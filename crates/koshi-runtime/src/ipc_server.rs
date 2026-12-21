@@ -1322,6 +1322,8 @@ fn serve_connection(
                 | IpcRequestKind::StartForward { .. }
                 | IpcRequestKind::ListPaneListeningPorts { .. }
                 | IpcRequestKind::Attach { .. }
+                | IpcRequestKind::OpenOnViewer { .. }
+                | IpcRequestKind::ClipboardRead { .. }
                 | IpcRequestKind::OfferDownload { .. }
                 | IpcRequestKind::Restart) => {
                     let dispatch_response = request_dispatcher_response(
@@ -2028,7 +2030,10 @@ fn serve_connection(
                     answer_result,
                 }
             }
-            IpcRequestKind::ClipboardRead { pane_id } => {
+            IpcRequestKind::ClipboardRead {
+                pane_id,
+                clipboard_targets,
+            } => {
                 let dispatch_response = request_dispatcher_response(
                     &served_connection.intake,
                     inbox_sender,
@@ -2038,6 +2043,7 @@ fn serve_connection(
                         caller_origin: handshake.get_client_origin(),
                         pane_id,
                         receiving_client_id: None,
+                        clipboard_targets,
                         response_sender,
                     },
                 );

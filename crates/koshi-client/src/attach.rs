@@ -4831,7 +4831,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 &|pane_id| screen.is_pane_content_drawn(pane_id),
                             );
                             viewer_socket_requests.reset_viewer_sockets(uplink, client);
-                            clipboard_read_requests.reset_clipboard_reads(client);
+                            clipboard_read_requests.reset_clipboard_reads(uplink, client);
                             if let Err(take_error) = client.take_held_command_rejections(
                                 &held_command_rejections,
                                 dropped_command_rejection_count,
@@ -5055,7 +5055,10 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         uplink,
                         client,
                         current_connection_index,
-                        viewer_consent.can_server_act_on_viewer,
+                        clipboard_read_request::can_home_receive_clipboard_reads(
+                            home,
+                            viewer_consent.can_server_act_on_viewer,
+                        ),
                     );
                 }
                 Incoming::ViewerOpenFinished {
@@ -5269,7 +5272,10 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 uplink,
                 client,
                 current_connection_index,
-                viewer_consent.can_server_act_on_viewer,
+                clipboard_read_request::can_home_receive_clipboard_reads(
+                    home,
+                    viewer_consent.can_server_act_on_viewer,
+                ),
             );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
@@ -5297,7 +5303,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         }
         let current_time = Instant::now();
         viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
-        clipboard_read_requests.expire_clipboard_read_questions(uplink, client, current_time);
+        clipboard_read_requests.expire_clipboard_reads(uplink, client, current_time);
         viewer_socket_requests.expire_ended_forward_ssh_agent_streams(uplink, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
             uplink.send_request(IpcRequestKind::Ping);
@@ -5337,7 +5343,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         uplink.apply_download_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
-        clipboard_read_requests.apply_clipboard_read_answers(uplink, client);
+        clipboard_read_requests.apply_clipboard_read_answers(uplink, client, current_time);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.

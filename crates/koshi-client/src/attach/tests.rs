@@ -10491,13 +10491,19 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
 
 #[test]
 fn a_clipboard_read_request_is_refused_as_not_read() {
-    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
         &mut build_test_client(),
         &mut build_test_screen(),
-        build_session_event_incoming(SessionEvent::ClipboardReadRequested {
-            clipboard_read_request_id: 19,
-            pane_id: PaneId::new(),
-        }),
+        vec![build_session_event_incoming(
+            SessionEvent::ClipboardReadRequested {
+                clipboard_read_request_id: 19,
+                pane_id: PaneId::new(),
+            },
+        )],
+        false,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_clipboard_read_answer,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);

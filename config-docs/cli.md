@@ -1829,6 +1829,29 @@ then changes only the clipboard of the session's machine.
 [`koshi.kdl`](koshi.md#pane-clipboard-writes) lists every copy it covers and
 every copy it does not.
 
+### Reads made in a pane
+
+`koshi paste` in a pane prints the clipboard text of the pane's receiving
+terminal. It fails with `koshi paste needs a koshi pane` outside a pane. The
+session finds the receiving terminal with the same rules as `koshi open` in
+[Opening files and links](#opening-files-and-links).
+
+The receiving terminal reads its clipboard only after you allow the read. When
+its clipboard holds the text that the session last copied to it, it answers
+without a question. Otherwise it shows an `Allow once` or `Deny` question for
+the pane. The question waits 30 seconds, and the whole request has 90 seconds.
+
+A read through the `pbpaste`, `wl-paste`, `xclip -o` or `xsel -o` stand-in uses
+`koshi paste`. A read through a stand-in succeeds only for the clipboard
+selection. On a failure, `koshi paste` prints the refusal and exits with code 1.
+The stand-in prints the same refusal with the tool name and exits with code 1.
+It does not run the real tool.
+
+Example: `xclip -o` in a pane where you typed last prints your laptop's
+clipboard text after you choose `Allow once`. `xclip -o -selection primary`
+prints `the receiving terminal cannot read the requested selection` and exits
+with code 1.
+
 ### Moving files
 
 Three verbs copy files and folders between two machines. The

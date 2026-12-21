@@ -103,13 +103,40 @@ fn xclip_in_copies_input_on_a_terminal() {
 fn the_last_of_xclip_in_and_out_decides() {
     assert_eq!(
         parse_piped_call("xclip", &["-in", "-out"]),
-        ClipboardToolCall::Read
+        ClipboardToolCall::Read {
+            clipboard_targets: "p"
+        }
     );
     assert_eq!(
         parse_piped_call("xclip", &["-out", "-in"]),
         build_standard_input_copy("p", false)
     );
-    assert_eq!(parse_piped_call("xclip", &["-o"]), ClipboardToolCall::Read);
+    assert_eq!(
+        parse_piped_call("xclip", &["-o"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "p"
+        }
+    );
+}
+
+#[test]
+fn xclip_read_target_follows_the_selection() {
+    assert_eq!(
+        parse_piped_call("xclip", &["-o", "-selection", "clipboard"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "c"
+        }
+    );
+    assert_eq!(
+        parse_piped_call("xclip", &["-out", "-sel", "secondary"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "q"
+        }
+    );
+    assert_eq!(
+        parse_piped_call("xclip", &["-o", "-sel", "buffer-cut"]),
+        ClipboardToolCall::PassThrough
+    );
 }
 
 #[test]
@@ -313,7 +340,9 @@ fn xsel_output_option_reads_even_with_input() {
     ] {
         assert_eq!(
             parse_piped_call("xsel", tool_arguments),
-            ClipboardToolCall::Read,
+            ClipboardToolCall::Read {
+                clipboard_targets: "p"
+            },
             "xsel {tool_arguments:?}"
         );
     }
@@ -352,7 +381,24 @@ fn xsel_option_letters_in_one_argument_read_one_by_one() {
         parse_piped_call("xsel", &["-is", "--trim"]),
         build_standard_input_copy("q", true)
     );
-    assert_eq!(parse_piped_call("xsel", &["-io"]), ClipboardToolCall::Read);
+    assert_eq!(
+        parse_piped_call("xsel", &["-io"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "p"
+        }
+    );
+    assert_eq!(
+        parse_piped_call("xsel", &["-ob"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "c"
+        }
+    );
+    assert_eq!(
+        parse_piped_call("xsel", &["-o", "-s"]),
+        ClipboardToolCall::Read {
+            clipboard_targets: "q"
+        }
+    );
 }
 
 #[test]
@@ -366,7 +412,9 @@ fn pbpaste_reads_only_the_general_plain_text_clipboard() {
     ] {
         assert_eq!(
             parse_piped_call("pbpaste", tool_arguments),
-            ClipboardToolCall::Read,
+            ClipboardToolCall::Read {
+                clipboard_targets: "c"
+            },
             "pbpaste {tool_arguments:?}"
         );
     }
@@ -391,13 +439,23 @@ fn wl_paste_reads_plain_text_and_passes_every_other_call() {
         &[][..],
         &["-n"][..],
         &["--no-newline"][..],
-        &["-p"][..],
         &["--type", "text/plain;charset=utf-8"][..],
         &["--type=UTF8_STRING"][..],
     ] {
         assert_eq!(
             parse_piped_call("wl-paste", tool_arguments),
-            ClipboardToolCall::Read,
+            ClipboardToolCall::Read {
+                clipboard_targets: "c"
+            },
+            "wl-paste {tool_arguments:?}"
+        );
+    }
+    for tool_arguments in [&["-p"][..], &["--primary"][..]] {
+        assert_eq!(
+            parse_piped_call("wl-paste", tool_arguments),
+            ClipboardToolCall::Read {
+                clipboard_targets: "p"
+            },
             "wl-paste {tool_arguments:?}"
         );
     }

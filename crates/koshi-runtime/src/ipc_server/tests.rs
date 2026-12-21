@@ -9936,6 +9936,7 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
             3,
             IpcRequestKind::ClipboardRead {
                 pane_id: PaneId::new(),
+                clipboard_targets: String::new(),
             },
             IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
                 refusal: ClipboardReadRefusal::NoReceivingTerminal,

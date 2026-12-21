@@ -310,11 +310,13 @@ impl Server {
                 caller_origin,
                 pane_id,
                 receiving_client_id,
+                clipboard_targets,
                 response_sender,
             } => self.read_clipboard_on_receiving_client(
                 caller_origin,
                 pane_id,
                 receiving_client_id,
+                clipboard_targets,
                 response_sender,
             ),
             RuntimeEvent::ClipboardReadAnswer {
@@ -322,17 +324,6 @@ impl Server {
                 clipboard_read_request_id,
                 outcome,
             } => self.answer_clipboard_read(client_id, clipboard_read_request_id, outcome),
-            RuntimeEvent::LocalClipboardReadFinished {
-                response_sender,
-                osc52_pane_id,
-                clipboard_targets,
-                outcome,
-            } => self.finish_local_clipboard_read(
-                response_sender,
-                osc52_pane_id,
-                &clipboard_targets,
-                outcome,
-            ),
             RuntimeEvent::IpcFindPaneLink {
                 caller_origin,
                 pane_id,

@@ -12,13 +12,9 @@ use std::collections::btree_map;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crate::runtime::event::RuntimeEvent;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use koshi_core::client::ClientOrigin;
-use koshi_host::clipboard_reader::read_clipboard_text;
-#[cfg(unix)]
-use koshi_host::clipboard_reader::ClipboardReadError;
 use koshi_ipc::protocol::{
     ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResult, PaneLink,
     ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
@@ -26,8 +22,8 @@ use koshi_ipc::protocol::{
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
-const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(30);
-const REMOTE_CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest time a clipboard read waits for the receiving terminal's answer.
+const REMOTE_CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(100);
 
 #[derive(Debug, Default)]
 pub(crate) struct WaitingViewerRequests {
@@ -186,6 +182,7 @@ impl Server {
         caller_origin: ClientOrigin,
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,
+        clipboard_targets: String,
         response_sender: Sender<IpcResult>,
     ) {
         self.request_clipboard_read(
@@ -194,7 +191,7 @@ impl Server {
             receiving_client_id,
             Some(response_sender),
             None,
-            String::new(),
+            clipboard_targets,
         );
     }
 
@@ -222,8 +219,8 @@ impl Server {
         osc52_pane_id: Option<PaneId>,
         clipboard_targets: String,
     ) {
-        let refuse = |this: &mut Self, refusal: ClipboardReadRefusal| {
-            this.settle_clipboard_read(
+        let refuse = |server: &mut Self, refusal: ClipboardReadRefusal| {
+            server.settle_clipboard_read(
                 response_sender.as_ref(),
                 osc52_pane_id,
                 &clipboard_targets,
@@ -259,6 +256,10 @@ impl Server {
             refuse(self, ClipboardReadRefusal::MissingAccess);
             return;
         }
+        if !clipboard_targets.is_empty() && clipboard_targets != "c" {
+            refuse(self, ClipboardReadRefusal::UnsupportedSelection);
+            return;
+        }
         let receiving_client_id = match self.select_receiving_client(pane_id, receiving_client_id) {
             ReceivingChoice::Client(client_id) => client_id,
             ReceivingChoice::Refused(ReceivingRefusal::Denied, _) => {
@@ -274,12 +275,13 @@ impl Server {
                 return;
             }
         };
-        let receiving_origin = self
-            .get_session_for_pane(pane_id)
-            .and_then(|session| session.clients.get_client_by_id(receiving_client_id))
-            .map(|client| client.get_origin());
-        if receiving_origin == Some(ClientOrigin::Local { is_same_user: true }) {
-            self.start_local_clipboard_read(response_sender, osc52_pane_id, clipboard_targets);
+        if self
+            .waiting_viewer_requests
+            .clipboard_read_by_request_id
+            .values()
+            .any(|waiting| waiting.client_id == receiving_client_id)
+        {
+            refuse(self, ClipboardReadRefusal::ReadingInProgress);
             return;
         }
         let Some(subscriber_id) = self.find_subscriber_id_by_client_id(receiving_client_id) else {
@@ -310,74 +312,6 @@ impl Server {
             );
     }
 
-    fn start_local_clipboard_read(
-        &mut self,
-        response_sender: Option<Sender<IpcResult>>,
-        osc52_pane_id: Option<PaneId>,
-        clipboard_targets: String,
-    ) {
-        let Some(runtime_inbox_sender) = self.runtime_inbox_sender.clone() else {
-            self.settle_clipboard_read(
-                response_sender.as_ref(),
-                osc52_pane_id,
-                &clipboard_targets,
-                ClipboardReadOutcome::Refused {
-                    refusal: ClipboardReadRefusal::ReadFailed,
-                },
-            );
-            return;
-        };
-        let deadline = Instant::now() + CLIPBOARD_READ_TIMEOUT;
-        let worker_response_sender = response_sender.clone();
-        let worker_clipboard_targets = clipboard_targets.clone();
-        let spawn_result = std::thread::Builder::new()
-            .name("koshi-clipboard-read".to_owned())
-            .spawn(move || {
-                let outcome = match read_clipboard_text(deadline) {
-                    Ok(clipboard_text) => ClipboardReadOutcome::Text { clipboard_text },
-                    Err(read_error) => {
-                        let refusal = match read_error {
-                            #[cfg(unix)]
-                            ClipboardReadError::TimedOut => ClipboardReadRefusal::TimedOut,
-                            _ => ClipboardReadRefusal::ReadFailed,
-                        };
-                        ClipboardReadOutcome::Refused { refusal }
-                    }
-                };
-                let _ = runtime_inbox_sender.send(RuntimeEvent::LocalClipboardReadFinished {
-                    response_sender: worker_response_sender,
-                    osc52_pane_id,
-                    clipboard_targets: worker_clipboard_targets,
-                    outcome,
-                });
-            });
-        if spawn_result.is_err() {
-            self.settle_clipboard_read(
-                response_sender.as_ref(),
-                osc52_pane_id,
-                &clipboard_targets,
-                ClipboardReadOutcome::Refused {
-                    refusal: ClipboardReadRefusal::ReadFailed,
-                },
-            );
-        }
-    }
-
-    pub(crate) fn finish_local_clipboard_read(
-        &mut self,
-        response_sender: Option<Sender<IpcResult>>,
-        osc52_pane_id: Option<PaneId>,
-        clipboard_targets: &str,
-        outcome: ClipboardReadOutcome,
-    ) {
-        if let Some(response_sender) = response_sender {
-            let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
-        }
-        if let Some(pane_id) = osc52_pane_id {
-            self.write_osc52_read_reply(pane_id, clipboard_targets, &outcome);
-        }
-    }
-
     fn settle_clipboard_read(
         &mut self,
         response_sender: Option<&Sender<IpcResult>>,
@@ -400,15 +334,15 @@ impl Server {
         outcome: &ClipboardReadOutcome,
     ) {
         let (reply_targets, clipboard_text) = match outcome {
-            ClipboardReadOutcome::Text { clipboard_text } => {
-                let reply_targets = if clipboard_targets.is_empty() {
-                    "c"
-                } else {
-                    clipboard_targets
-                };
-                (reply_targets, clipboard_text.as_str())
-            }
-            ClipboardReadOutcome::Refused { .. } => ("c", ""),
+            ClipboardReadOutcome::Text { clipboard_text } => ("c", clipboard_text.as_str()),
+            ClipboardReadOutcome::Refused { .. } => (
+                clipboard_targets
+                    .chars()
+                    .next()
+                    .map(|first_target| &clipboard_targets[..first_target.len_utf8()])
+                    .unwrap_or("c"),
+                "",
+            ),
         };
         let mut reply_bytes = Vec::with_capacity(
             "\x1b]52;".len() + reply_targets.len() + 2 + clipboard_text.len().div_ceil(3) * 4,

@@ -643,18 +643,36 @@ selection, `q` for the secondary selection, `s` for the selection, and `0` to
 `7` for the cut buffers. A copy that names none, such as
 `ESC ] 52 ; ; aGk= BEL`, lets that terminal choose. The copy keeps the decoded
 bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies the one
-byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal. An
-`OSC 52` request to read the clipboard gets no answer.
+byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
+
+With `allow #true`, an `OSC 52` request to read the clipboard, such as
+`ESC ] 52 ; c ; ? BEL`, reads the clipboard of the pane's receiving terminal.
+The receiving terminal is the pane's operator, or the only terminal attached
+to the session when the pane has no operator. The session applies the same
+receiving-terminal rules as [`koshi open`](cli.md#opening-files-and-links). A
+request that names a selection other than the clipboard alone, such as `p` or
+`pc`, is refused.
+
+The receiving terminal answers without a question when its clipboard holds the
+text that the session last copied to it. Otherwise it shows an `Allow once` or
+`Deny` question for the pane. `Allow once` reads the clipboard again and
+answers with its text. `Deny`, no answer within 30 seconds, or a closed
+terminal answers a refusal. A read request has 90 seconds in total. The
+session writes the text or an empty refusal as an `OSC 52` answer into the
+pane. Example: a pane prints `ESC ] 52 ; p ; ? BEL`, and the session answers
+`ESC ] 52 ; p ; ESC \` without reading any clipboard.
 
 On Linux and macOS, every pane has the session's viewer tools folder first on
 `PATH`: `session-<uuid>.viewer-tools`. The folder holds stand-ins for
 `xdg-open`, `x-www-browser` and `www-browser`, and for `open` on macOS. On
 Linux it holds an `open` stand-in when the session's `PATH` has no real `open`
 ([cli.md](cli.md#opening-files-and-links)). With `allow #true`, the folder also
-holds a stand-in for each of `pbcopy`, `xclip`, `xsel` and `wl-copy` that the
-session finds on its own `PATH` when it starts. A copy made through a stand-in
-goes to the pane's operator terminal, on this machine or on another one. The
-real tool runs too, with the same arguments and the same input, when one
+holds a stand-in for each of `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy`
+and `wl-paste` that the session finds on its own `PATH` when it starts. A copy
+made through a stand-in goes to the pane's operator terminal, on this machine
+or on another one. A read made through a stand-in goes to the pane's receiving
+terminal as [`koshi paste`](cli.md#reads-made-in-a-pane) describes. The real
+tool runs too for a copy, with the same arguments and the same input, when one
 exists. If a terminal took the copy, the stand-in exits with code 0 and hides
 the real tool's error text. If no terminal took the copy, the real tool's exit
 code and its error text pass through. A link that dropped still lets its
@@ -673,11 +691,16 @@ A terminal on another machine gets every copy as text. Example: `pbcopy` input
 that begins with an RTF header, which the real `pbcopy` keeps as rich text,
 arrives there as its RTF source.
 
+A read made through a stand-in runs `koshi paste`. A read of a selection other
+than the clipboard, such as `xclip -o -selection primary`, is refused. When
+the session refuses a read or cannot answer it, the stand-in prints the refusal
+and exits with code 1. The real tool does not run.
+
 The real tool runs as it does outside koshi, with the same arguments and
 input, for these calls:
 
-- a read, a clear, or a copy of another type than plain text, such as
-  `xclip -o`, `wl-copy --clear` or `xclip -target image/png`;
+- a clear, or a copy or read of another type than plain text, such as
+  `wl-copy --clear`, `xclip -target image/png` or `wl-paste --type image/png`;
 - a copy longer than `max-copy-bytes`, and a copy that is not UTF-8 text;
 - a copy that the session does not take within 5 seconds. A copy goes to
   the session in parts of up to 12582774 bytes as the stand-in reads it, and
@@ -711,7 +734,11 @@ On a Linux session machine with no display and no clipboard tool, Neovim with
 
 On Windows, no stand-in replaces a clipboard tool: `clip.exe`, `Set-Clipboard`
 and a program that calls the Windows clipboard copy on the session's machine
-only. An `OSC 52` copy follows the rule above.
+only. An `OSC 52` copy or read follows the rule above. A read uses the Windows
+clipboard of the receiving terminal.
+
+With `allow #false`, an `OSC 52` read still asks the receiving terminal and
+reads its clipboard only after `Allow once`.
 
 | Key | Value / type | Default | Since |
 |---|---|---|---|

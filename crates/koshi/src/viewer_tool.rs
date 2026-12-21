@@ -32,11 +32,13 @@
 //!   the parts. The bytes of a copy pick no type: `pbcopy` input that starts
 //!   with `{\rtf`, which the real `pbcopy` keeps as rich text, goes to the
 //!   session as its RTF source.
+//! - A plain-text read such as `xclip -o` runs `koshi paste` and its
+//!   `ClipboardRead` request. The session refuses a read of any selection
+//!   other than the clipboard.
 //! - Every other call runs the real tool in place of the stand-in, with
-//!   standard input untouched: a read such as `xclip -o`, a clear, a copy
-//!   whose arguments name another type than plain text, such as
-//!   `xclip -target image/png`, and every argument the stand-in does not
-//!   read.
+//!   standard input untouched: a clear, a copy whose arguments name another
+//!   type than plain text, such as `xclip -target image/png`, and every
+//!   argument the stand-in does not read.
 //!
 //! The real tool of a copy runs whenever one exists. When a terminal on
 //! another machine took the copy, the stand-in hides the real tool's error
@@ -119,8 +121,12 @@ pub enum ClipboardToolCall {
         /// Where the text of the copy comes from.
         copy_source: CopySource,
     },
-    /// Read the clipboard of the receiving terminal through `koshi paste`.
-    Read,
+    /// Read the selections `clipboard_targets` names from the receiving
+    /// terminal through `koshi paste`.
+    Read {
+        /// The `OSC 52` targets of the selection the real tool reads.
+        clipboard_targets: &'static str,
+    },
     /// Run the real tool with the same arguments, and with standard input
     /// untouched.
     PassThrough,
@@ -221,9 +227,9 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
         ),
         None => ClipboardToolCall::PassThrough,
     };
-    if clipboard_tool_call == ClipboardToolCall::Read {
+    if let ClipboardToolCall::Read { clipboard_targets } = clipboard_tool_call {
         if let Ok(Some(_)) = InSessionContext::from_env() {
-            return match crate::paste::run_paste_command() {
+            return match crate::paste::run_paste_command_with_targets(clipboard_targets) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(paste_error) => {
                     eprintln!("koshi: {tool_name}: {paste_error}");
@@ -437,21 +443,36 @@ impl<InputReader: Read> CopyInput<InputReader> {
 /// standard output are terminals: `xclip` and `xsel` choose between a copy and
 /// a read with them.
 ///
-/// Each tool makes a [`ClipboardToolCall::Copy`] only for these calls, and a
+/// Each tool makes a [`ClipboardToolCall::Copy`] for a copy call, a
+/// [`ClipboardToolCall::Read`] for a plain-text read call, and a
 /// [`ClipboardToolCall::PassThrough`] for every other call. A plain text type
 /// is `text/plain`, `text/plain;charset=utf-8`, `UTF8_STRING`, `STRING` or
 /// `TEXT`, spelled exactly so.
 ///
 /// - `pbcopy`: no argument, or `-pboard general`. The target is `c`.
+/// - `pbpaste`: no argument, `-Prefer txt`, or `-pboard general`, in any
+///   order. The target is `c`.
+/// - `wl-copy`: options come first, then the words to copy. Words make the
+///   argument text, and no words read standard input. The target is `c`.
+///   The other options are `-n`/`--trim-newline` (trims the last newline of
+///   standard input), `-f`/`--foreground`, `-s`/`--seat` with its value, and
+///   `-t`/`--type` with a plain text type. `--` ends the options, and
+///   `--seat=<seat>` and `--type=<type>` give the value in the same argument.
+///   `-o`/`--paste-once` and an argument that starts with `-` after the first
+///   word pass through.
+/// - `wl-paste`: plain-text read options with no words. The target is `p` with
+///   `-p`/`--primary`, else `c`. Every other call passes through.
 /// - `xclip`: each argument names the `xclip` option it spells whole, else the
 ///   one option it is the start of: `-sel` is `-selection`, and `-s`, the
-///   start of three options, names none. The call reads standard input:
-///   `-in`, or no `-out` and standard input is not a terminal. The last of
-///   `-in` and `-out` counts. The other options are `-selection` (its first
-///   letter, in any case: `c` gives `c`, `s` gives `q`, and every other
-///   letter but `b` gives `p`, the target with no `-selection`), `-rmlastnl`
+///   start of three options, names none. The call reads standard input: `-in`,
+///   or no `-out` and standard input is not a terminal. The last of `-in` and
+///   `-out` counts. The other options are `-selection` (its first letter, in
+///   any case: `c` gives `c`, `s` gives `q`, `b` passes through, and every
+///   other letter gives `p`, the target with no `-selection`), `-rmlastnl`
 ///   (trims the last newline), `-target` with a plain text type, `-loops`,
-///   `-display`, `-silent`, `-quiet`, `-verbose`, `-debug` and `-noutf8`.
+///   `-display`, `-silent`, `-quiet`, `-verbose`, `-debug` and `-noutf8`. A
+///   call with `-out` reads; a call without `-out` and with standard input
+///   not a terminal copies.
 /// - `xsel`: each argument of 3 or more characters that starts with one `-`
 ///   splits into one option per letter first, so `-ib` reads as `-i -b`. The
 ///   call reads standard input and writes nothing: `-i`/`--input` and no
@@ -460,18 +481,11 @@ impl<InputReader: Read> CopyInput<InputReader> {
 ///   `-p`/`--primary` and `-s`/`--secondary` is `-s`, else `p`. The other
 ///   options are `--trim` (trims the last newline), `-n`/`--nodetach`,
 ///   `-v`/`--verbose`, and `--display`, `-t`/`--selectionTimeout`,
-///   `-l`/`--logfile`, `-m`/`--name` and `--windowName` with their value.
-/// - `wl-copy`: options come first, then the words to copy. Words make the
-///   argument text, and no words read standard input. The target is `p` with
-///   `-p`/`--primary`, else `c`. The other options are `-n`/`--trim-newline`
-///   (trims the last newline of standard input), `-o`/`--paste-once`,
-///   `-f`/`--foreground`, `-s`/`--seat` with its value, and `-t`/`--type`
-///   with a plain text type. `--` ends the options, and `--seat=<seat>` and
-///   `--type=<type>` give the value in the same argument. An argument that
-///   starts with `-` after the first word passes through.
+///   `-l`/`--logfile`, `-m`/`--name` and `--windowName` with their value. A
+///   call with `-o`/`--output` reads; a read uses the same target as a copy.
 ///
 /// Example: `xclip` with `["-sel", "clip"]` and standard input from a pipe
-/// copies standard input to `c`, and `xclip` with `["-o"]` reads the clipboard.
+/// copies standard input to `c`, and `xclip` with `["-o"]` reads `p`.
 #[must_use]
 pub fn parse_clipboard_tool_call(
     tool_name: &str,
@@ -506,21 +520,24 @@ fn parse_pbpaste_call(tool_arguments: &[&str]) -> ClipboardToolCall {
         }
         argument_index += 1;
     }
-    ClipboardToolCall::Read
+    ClipboardToolCall::Read {
+        clipboard_targets: "c",
+    }
 }
 /// The `wl-paste` call `tool_arguments` makes, as
 /// [`parse_clipboard_tool_call`] states. A plain-text read with no words passes,
 /// with `-n`/`--no-newline`, `-p`/`--primary`, and a plain text `--type`.
 fn parse_wl_paste_call(tool_arguments: &[&str]) -> ClipboardToolCall {
     let mut argument_index = 0;
+    let mut is_primary_selection = false;
     while let Some(&tool_argument) = tool_arguments.get(argument_index) {
         if !tool_argument.starts_with('-') || tool_argument == "-" {
             return ClipboardToolCall::PassThrough;
         }
         argument_index += 1;
         match tool_argument {
-            "-n" | "--no-newline" | "-p" | "--primary" | "-o" | "--paste-once" | "-f"
-            | "--foreground" => {}
+            "-p" | "--primary" => is_primary_selection = true,
+            "-n" | "--no-newline" | "-o" | "--paste-once" | "-f" | "--foreground" => {}
             "-s" | "--seat" => {
                 if tool_arguments.get(argument_index).is_none() {
                     return ClipboardToolCall::PassThrough;
@@ -538,7 +555,9 @@ fn parse_wl_paste_call(tool_arguments: &[&str]) -> ClipboardToolCall {
             },
         }
     }
-    ClipboardToolCall::Read
+    ClipboardToolCall::Read {
+        clipboard_targets: if is_primary_selection { "p" } else { "c" },
+    }
 }
 
 /// The `pbcopy` call `tool_arguments` makes, as [`parse_clipboard_tool_call`]
@@ -591,12 +610,6 @@ fn parse_xclip_call(tool_arguments: &[&str], is_stdin_terminal: bool) -> Clipboa
             _ => return ClipboardToolCall::PassThrough,
         }
     }
-    if has_output_option {
-        return ClipboardToolCall::Read;
-    }
-    if !is_reading_input {
-        return ClipboardToolCall::PassThrough;
-    }
     let first_selection_letter = selection_name
         .bytes()
         .next()
@@ -607,6 +620,12 @@ fn parse_xclip_call(tool_arguments: &[&str], is_stdin_terminal: bool) -> Clipboa
         Some(b'b') => return ClipboardToolCall::PassThrough,
         _ => "p",
     };
+    if has_output_option {
+        return ClipboardToolCall::Read { clipboard_targets };
+    }
+    if !is_reading_input {
+        return ClipboardToolCall::PassThrough;
+    }
     ClipboardToolCall::Copy {
         clipboard_targets,
         copy_source: CopySource::StandardInput {
@@ -673,13 +692,6 @@ fn parse_xsel_call(
             _ => return ClipboardToolCall::PassThrough,
         }
     }
-    if has_output_option {
-        return ClipboardToolCall::Read;
-    }
-    let is_copy_from_input = has_input_option || (!is_stdin_terminal && is_stdout_terminal);
-    if !is_copy_from_input {
-        return ClipboardToolCall::PassThrough;
-    }
     let clipboard_targets = if has_clipboard_option {
         "c"
     } else if is_secondary_selection {
@@ -687,6 +699,13 @@ fn parse_xsel_call(
     } else {
         "p"
     };
+    if has_output_option {
+        return ClipboardToolCall::Read { clipboard_targets };
+    }
+    let is_copy_from_input = has_input_option || (!is_stdin_terminal && is_stdout_terminal);
+    if !is_copy_from_input {
+        return ClipboardToolCall::PassThrough;
+    }
     ClipboardToolCall::Copy {
         clipboard_targets,
         copy_source: CopySource::StandardInput {

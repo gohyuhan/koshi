@@ -607,6 +607,7 @@ pub fn submit_in_session_open_on_viewer(
 pub fn read_in_session_clipboard(
     in_session_context: &InSessionContext,
     pane_id: PaneId,
+    clipboard_targets: &str,
 ) -> Result<ClipboardReadOutcome, CliError> {
     run_session_exchange_across_restart(
         &resolve_runtime_directory()?,
@@ -615,7 +616,10 @@ pub fn read_in_session_clipboard(
         None,
         None,
         |endpoint_file| {
-            let clipboard_read_request_kind = IpcRequestKind::ClipboardRead { pane_id };
+            let clipboard_read_request_kind = IpcRequestKind::ClipboardRead {
+                pane_id,
+                clipboard_targets: clipboard_targets.to_owned(),
+            };
             let prepared_exchange = exchange_prepared_session_request(
                 endpoint_file,
                 in_session_context.session_id,

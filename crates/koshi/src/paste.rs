@@ -15,6 +15,11 @@ use koshi_link::ipc_client::read_in_session_clipboard;
 /// refusal from the session or the receiving terminal, or a failed write to
 /// standard output.
 pub fn run_paste_command() -> Result<(), CliError> {
+    run_paste_command_with_targets("c")
+}
+
+/// Run `koshi paste` for the OSC 52 clipboard targets `clipboard_targets`.
+pub fn run_paste_command_with_targets(clipboard_targets: &str) -> Result<(), CliError> {
     let in_session_context = match InSessionContext::from_env()? {
         Some(in_session_context) => in_session_context,
         None => {
@@ -23,7 +28,11 @@ pub fn run_paste_command() -> Result<(), CliError> {
             })
         }
     };
-    match read_in_session_clipboard(&in_session_context, in_session_context.pane_id)? {
+    match read_in_session_clipboard(
+        &in_session_context,
+        in_session_context.pane_id,
+        clipboard_targets,
+    )? {
         ClipboardReadOutcome::Text { clipboard_text } => {
             let mut stdout = std::io::stdout();
             stdout
@@ -56,6 +65,12 @@ fn format_paste_refusal(refusal: &ClipboardReadRefusal) -> String {
         ClipboardReadRefusal::TimedOut => "the clipboard read timed out".to_string(),
         ClipboardReadRefusal::ReadFailed => {
             "the receiving terminal could not read its clipboard".to_string()
+        }
+        ClipboardReadRefusal::UnsupportedSelection => {
+            "the receiving terminal cannot read the requested selection".to_string()
+        }
+        ClipboardReadRefusal::ReadingInProgress => {
+            "the receiving terminal is already answering another clipboard read".to_string()
         }
     }
 }

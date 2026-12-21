@@ -3,12 +3,14 @@
 //! and the read of this machine's clipboard.
 //!
 //! 1. A request is refused while this terminal does not allow the server to
-//!    act on it.
+//!    act on it, or while another request is in progress. A local session may
+//!    send requests; a remote session needs `can_server_act_on_viewer`.
 //! 2. The terminal reads its clipboard. When the text matches the last text
 //!    this terminal wrote for a pane copy, the terminal answers with the text
 //!    without asking.
-//! 3. Otherwise the terminal asks `Allow once` or `Deny`. The question waits
-//!    30 seconds. A denial, timeout or lost connection answers a refusal.
+//! 3. Otherwise the terminal asks `Allow once` or `Deny`. The whole request
+//!    has a 90 second deadline. The question waits 30 seconds. A denial,
+//!    timeout or lost connection answers a refusal.
 //! 4. `Allow once` reads the clipboard again and answers with the text or a
 //!    read failure.
 use super::{Home, Incoming, Uplink};
@@ -24,8 +26,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The time a clipboard read question waits for an answer.
-const CLIPBOARD_READ_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The time one clipboard read step waits: a worker read or a question.
+const CLIPBOARD_READ_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The longest time a clipboard read request may run from arrival to answer.
+const CLIPBOARD_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The clipboard read requests of one attachment.
 pub(super) struct ClipboardReadRequests {
@@ -33,10 +38,12 @@ pub(super) struct ClipboardReadRequests {
     incoming_sender: mpsc::SyncSender<Incoming>,
     /// The connection whose requests this manager tracks.
     connection_index: Option<u64>,
-    /// Whether the session may currently act on this terminal.
-    can_server_act_on_viewer: bool,
+    /// Whether this terminal currently handles clipboard read requests.
+    can_receive_clipboard_reads: bool,
     /// Requests waiting for a read or for the person's answer.
     pending_by_request_id: BTreeMap<u64, PendingClipboardRead>,
+    /// How many clipboard read worker threads are running.
+    active_reader_count: usize,
     /// Hash of the last clipboard text this terminal wrote for a pane copy.
     last_session_clipboard_hash: Option<[u8; 32]>,
 }
@@ -45,6 +52,8 @@ pub(super) struct ClipboardReadRequests {
 struct PendingClipboardRead {
     /// The connection the request arrived on.
     connection_index: u64,
+    /// The instant this request removes itself and answers a timeout.
+    request_deadline: Instant,
     /// What the request is doing now.
     stage: ClipboardReadStage,
 }
@@ -73,13 +82,14 @@ impl ClipboardReadRequests {
         ClipboardReadRequests {
             incoming_sender,
             connection_index: None,
-            can_server_act_on_viewer: false,
+            can_receive_clipboard_reads: false,
             pending_by_request_id: BTreeMap::new(),
+            active_reader_count: 0,
             last_session_clipboard_hash: None,
         }
     }
 
-    /// Record the session's permission to act on this terminal for
+    /// Record whether this terminal handles clipboard read requests for
     /// `connection_index`. A changed connection drops every pending request
     /// and sends nothing on the new connection. A revoked permission refuses
     /// waiters and removes every question.
@@ -88,17 +98,18 @@ impl ClipboardReadRequests {
         uplink: &mut Uplink,
         client: &mut Client,
         connection_index: u64,
-        can_server_act_on_viewer: bool,
+        can_receive_clipboard_reads: bool,
     ) {
         let did_connection_change = self
             .connection_index
             .is_some_and(|old_connection_index| old_connection_index != connection_index);
-        let did_permission_revoke = self.can_server_act_on_viewer && !can_server_act_on_viewer;
-        let did_access_change =
-            did_connection_change || self.can_server_act_on_viewer != can_server_act_on_viewer;
+        let did_permission_revoke =
+            self.can_receive_clipboard_reads && !can_receive_clipboard_reads;
+        let did_access_change = did_connection_change
+            || self.can_receive_clipboard_reads != can_receive_clipboard_reads;
         if did_access_change {
             self.connection_index = Some(connection_index);
-            self.can_server_act_on_viewer = can_server_act_on_viewer;
+            self.can_receive_clipboard_reads = can_receive_clipboard_reads;
         }
         if did_connection_change {
             self.last_session_clipboard_hash = None;
@@ -119,18 +130,25 @@ impl ClipboardReadRequests {
         }
     }
 
-    /// Remove every question and drop every pending request without an
-    /// answer. The last session clipboard copy stays recorded.
-    pub(super) fn reset_clipboard_reads(&mut self, client: &mut Client) {
+    /// Refuse every pending request as denied, remove every question, and keep
+    /// the last session clipboard copy recorded.
+    pub(super) fn reset_clipboard_reads(&mut self, uplink: &mut Uplink, client: &mut Client) {
         for (clipboard_read_request_id, _) in std::mem::take(&mut self.pending_by_request_id) {
             client.remove_clipboard_read_request_notification(clipboard_read_request_id);
+            send_clipboard_read_refusal(
+                uplink,
+                clipboard_read_request_id,
+                ClipboardReadRefusal::Denied,
+            );
         }
     }
 
     /// Remove every question, drop every pending request without an answer,
     /// and forget the last session clipboard copy.
     pub(super) fn drop_clipboard_reads(&mut self, client: &mut Client) {
-        self.reset_clipboard_reads(client);
+        for (clipboard_read_request_id, _) in std::mem::take(&mut self.pending_by_request_id) {
+            client.remove_clipboard_read_request_notification(clipboard_read_request_id);
+        }
         self.last_session_clipboard_hash = None;
     }
 
@@ -150,9 +168,23 @@ impl ClipboardReadRequests {
         clipboard_read_request_id: u64,
         pane_id: PaneId,
     ) {
-        let can_server_act_on_viewer = uplink.sent_viewer_consent.can_server_act_on_viewer;
-        self.update_viewer_access(uplink, client, connection_index, can_server_act_on_viewer);
-        if !can_server_act_on_viewer {
+        let can_receive_clipboard_reads = can_home_receive_clipboard_reads(
+            home,
+            uplink.sent_viewer_consent.can_server_act_on_viewer,
+        );
+        self.update_viewer_access(
+            uplink,
+            client,
+            connection_index,
+            can_receive_clipboard_reads,
+        );
+        if self
+            .pending_by_request_id
+            .contains_key(&clipboard_read_request_id)
+        {
+            return;
+        }
+        if !can_receive_clipboard_reads {
             send_clipboard_read_refusal(
                 uplink,
                 clipboard_read_request_id,
@@ -160,10 +192,12 @@ impl ClipboardReadRequests {
             );
             return;
         }
-        if self
-            .pending_by_request_id
-            .contains_key(&clipboard_read_request_id)
-        {
+        if !self.pending_by_request_id.is_empty() || self.active_reader_count > 0 {
+            send_clipboard_read_refusal(
+                uplink,
+                clipboard_read_request_id,
+                ClipboardReadRefusal::ReadingInProgress,
+            );
             return;
         }
         let server_reference = match home {
@@ -175,17 +209,21 @@ impl ClipboardReadRequests {
             }
             Home::Local { .. } => "this machine".to_owned(),
         };
+        let now = Instant::now();
+        let request_deadline = now + CLIPBOARD_READ_TOTAL_TIMEOUT;
         self.pending_by_request_id.insert(
             clipboard_read_request_id,
             PendingClipboardRead {
                 connection_index,
+                request_deadline,
                 stage: ClipboardReadStage::Comparing {
                     pane_id,
                     server_reference,
                 },
             },
         );
-        if !self.spawn_clipboard_read(connection_index, clipboard_read_request_id) {
+        let read_deadline = now + CLIPBOARD_READ_STEP_TIMEOUT;
+        if !self.spawn_clipboard_read(connection_index, clipboard_read_request_id, read_deadline) {
             self.pending_by_request_id
                 .remove(&clipboard_read_request_id);
             send_clipboard_read_refusal(
@@ -206,10 +244,8 @@ impl ClipboardReadRequests {
         outcome: ClipboardReadOutcome,
         now: Instant,
     ) {
-        let Some(pending) = self
-            .pending_by_request_id
-            .get_mut(&clipboard_read_request_id)
-        else {
+        self.active_reader_count = self.active_reader_count.saturating_sub(1);
+        let Some(pending) = self.pending_by_request_id.get(&clipboard_read_request_id) else {
             return;
         };
         if pending.connection_index != connection_index
@@ -219,17 +255,28 @@ impl ClipboardReadRequests {
                 .remove(&clipboard_read_request_id);
             return;
         }
+        let request_deadline = pending.request_deadline;
+        if now >= request_deadline {
+            self.pending_by_request_id
+                .remove(&clipboard_read_request_id);
+            client.remove_clipboard_read_request_notification(clipboard_read_request_id);
+            send_clipboard_read_refusal(
+                uplink,
+                clipboard_read_request_id,
+                ClipboardReadRefusal::TimedOut,
+            );
+            return;
+        }
         let ClipboardReadStage::Comparing {
             pane_id,
             server_reference,
         } = &pending.stage
         else {
-            let ClipboardReadStage::ReadingAllowed = pending.stage else {
-                return;
-            };
-            self.pending_by_request_id
-                .remove(&clipboard_read_request_id);
-            send_clipboard_read_outcome(uplink, clipboard_read_request_id, outcome);
+            if let ClipboardReadStage::ReadingAllowed = pending.stage {
+                self.pending_by_request_id
+                    .remove(&clipboard_read_request_id);
+                send_clipboard_read_outcome(uplink, clipboard_read_request_id, outcome);
+            }
             return;
         };
         let pane_id = *pane_id;
@@ -257,7 +304,8 @@ impl ClipboardReadRequests {
                     .get_mut(&clipboard_read_request_id)
                 {
                     pending.stage = ClipboardReadStage::WaitingAnswer {
-                        question_deadline: now + CLIPBOARD_READ_ANSWER_TIMEOUT,
+                        question_deadline: (now + CLIPBOARD_READ_STEP_TIMEOUT)
+                            .min(request_deadline),
                     };
                 }
             }
@@ -274,6 +322,7 @@ impl ClipboardReadRequests {
         &mut self,
         uplink: &mut Uplink,
         client: &mut Client,
+        now: Instant,
     ) {
         for (clipboard_read_request_id, clipboard_read_answer) in
             client.take_clipboard_read_answers()
@@ -286,6 +335,7 @@ impl ClipboardReadRequests {
             }
             client.remove_clipboard_read_request_notification(clipboard_read_request_id);
             let connection_index = pending.connection_index;
+            let request_deadline = pending.request_deadline;
             let is_current_connection = connection_index == self.connection_index.unwrap_or(0);
             self.pending_by_request_id
                 .remove(&clipboard_read_request_id);
@@ -297,7 +347,20 @@ impl ClipboardReadRequests {
                 );
                 continue;
             }
-            if !self.spawn_clipboard_read(connection_index, clipboard_read_request_id) {
+            if now >= request_deadline {
+                send_clipboard_read_refusal(
+                    uplink,
+                    clipboard_read_request_id,
+                    ClipboardReadRefusal::TimedOut,
+                );
+                continue;
+            }
+            let read_deadline = (now + CLIPBOARD_READ_STEP_TIMEOUT).min(request_deadline);
+            if !self.spawn_clipboard_read(
+                connection_index,
+                clipboard_read_request_id,
+                read_deadline,
+            ) {
                 send_clipboard_read_refusal(
                     uplink,
                     clipboard_read_request_id,
@@ -309,14 +372,16 @@ impl ClipboardReadRequests {
                 clipboard_read_request_id,
                 PendingClipboardRead {
                     connection_index,
+                    request_deadline,
                     stage: ClipboardReadStage::ReadingAllowed,
                 },
             );
         }
     }
 
-    /// Refuse clipboard read questions whose answer deadline passed.
-    pub(super) fn expire_clipboard_read_questions(
+    /// Refuse clipboard read requests whose question or whole request deadline
+    /// passed.
+    pub(super) fn expire_clipboard_reads(
         &mut self,
         uplink: &mut Uplink,
         client: &mut Client,
@@ -326,11 +391,12 @@ impl ClipboardReadRequests {
             .pending_by_request_id
             .iter()
             .filter(|(_, pending)| {
-                matches!(
-                    pending.stage,
-                    ClipboardReadStage::WaitingAnswer { question_deadline: deadline }
-                        if deadline <= now
-                )
+                pending.request_deadline <= now
+                    || matches!(
+                        pending.stage,
+                        ClipboardReadStage::WaitingAnswer { question_deadline: deadline }
+                            if deadline <= now
+                    )
             })
             .map(|(clipboard_read_request_id, _)| *clipboard_read_request_id)
             .collect();
@@ -346,27 +412,36 @@ impl ClipboardReadRequests {
         }
     }
 
-    /// The next instant a question expires.
+    /// The next instant a clipboard read or question expires.
     pub(super) fn compute_next_wakeup(&self, now: Instant) -> Option<Duration> {
         self.pending_by_request_id
             .values()
-            .filter_map(|pending| match pending.stage {
-                ClipboardReadStage::WaitingAnswer { question_deadline } => {
-                    Some(question_deadline.saturating_duration_since(now))
+            .map(|pending| {
+                let request_wait = pending.request_deadline.saturating_duration_since(now);
+                match pending.stage {
+                    ClipboardReadStage::WaitingAnswer { question_deadline } => {
+                        request_wait.min(question_deadline.saturating_duration_since(now))
+                    }
+                    ClipboardReadStage::Comparing { .. } | ClipboardReadStage::ReadingAllowed => {
+                        request_wait
+                    }
                 }
-                ClipboardReadStage::Comparing { .. } | ClipboardReadStage::ReadingAllowed => None,
             })
             .min()
     }
 
     /// Start one host clipboard reader and deliver its result to the loop.
     /// Returns `false` when the reader thread cannot start.
-    fn spawn_clipboard_read(&self, connection_index: u64, clipboard_read_request_id: u64) -> bool {
+    fn spawn_clipboard_read(
+        &mut self,
+        connection_index: u64,
+        clipboard_read_request_id: u64,
+        deadline: Instant,
+    ) -> bool {
         let incoming_sender = self.incoming_sender.clone();
-        thread::Builder::new()
+        let did_start = thread::Builder::new()
             .name("koshi-clipboard-read".to_owned())
             .spawn(move || {
-                let deadline = Instant::now() + CLIPBOARD_READ_ANSWER_TIMEOUT;
                 let outcome = match koshi_host::clipboard_reader::read_clipboard_text(deadline) {
                     Ok(clipboard_text) => ClipboardReadOutcome::Text { clipboard_text },
                     Err(clipboard_read_error) => {
@@ -386,7 +461,11 @@ impl ClipboardReadRequests {
                     outcome,
                 });
             })
-            .is_ok()
+            .is_ok();
+        if did_start {
+            self.active_reader_count += 1;
+        }
+        did_start
     }
 
     /// Whether `clipboard_text` is the last text this terminal wrote for a
@@ -397,6 +476,15 @@ impl ClipboardReadRequests {
         };
         hash_clipboard_text(clipboard_text) == last_session_clipboard_hash
     }
+}
+
+/// Whether `home` may handle clipboard read requests when the session has
+/// `can_server_act_on_viewer` permission.
+pub(super) fn can_home_receive_clipboard_reads(
+    home: &Home,
+    can_server_act_on_viewer: bool,
+) -> bool {
+    matches!(home, Home::Local { .. }) || can_server_act_on_viewer
 }
 
 /// The SHA-256 digest of `clipboard_text`.
