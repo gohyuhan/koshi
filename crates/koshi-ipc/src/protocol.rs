@@ -761,8 +761,8 @@ pub enum IpcRequestKind {
     /// [`IpcResult::ClipboardCopyPartTaken`] while every byte it holds stays
     /// within `max-copy-bytes`. A part that takes the held bytes past
     /// `max-copy-bytes`, or a session with `pane-clipboard-writes` off, gets
-    /// [`IpcResult::ClipboardCopyRouted`] with `is_copy_taken_by_terminal`
-    /// `false`, and the session drops every byte it held.
+    /// [`IpcResult::ClipboardCopyRefused`], and the session drops every byte
+    /// it held.
     ///
     /// The session refuses it with [`IpcErrorCode::RequestFailed`] on a
     /// connection from another machine or from another user of this machine.
@@ -780,22 +780,21 @@ pub enum IpcRequestKind {
     ///
     /// It travels inside a [`Prepare`](Self::Prepare), and the
     /// [`Commit`](Self::Commit) that runs it is answered with
-    /// [`IpcResult::ClipboardCopyRouted`]. The copy goes to the pane's
-    /// operator, or, with no operator, to the one client attached to the
-    /// pane's session when the session holds exactly one. A recipient on
-    /// another machine takes the copy as an `OSC 52` host write. A recipient
-    /// on this machine takes the copy through the real clipboard tool that
-    /// the stand-in runs. The operator is the client whose key, pasted text,
-    /// mouse button press, or key-binding write last reached the pane.
-    /// `is_copy_taken_by_terminal` is `true` when a recipient on another
-    /// machine took the host write, and `false` in every other case:
-    /// `pane-clipboard-writes` is off, the copy passes `max-copy-bytes`, the
-    /// session holds no such pane, the operator is no longer a client of the
-    /// session, the pane has no operator and zero or several attached
-    /// clients, the recipient is on this machine, or the recipient has no
-    /// subscriber or its waiting host writes refuse the copy. A client whose
-    /// link dropped takes the copy until the session notices the drop, and
-    /// its terminal does not get the copy.
+    /// [`IpcResult::ClipboardCopyRouted`] when the copy was routed, or
+    /// [`IpcResult::ClipboardCopyRefused`] with the reason when it was not.
+    /// The copy goes to the pane's operator, or, with no operator, to the one
+    /// client attached to the pane's session when the session holds exactly
+    /// one. A recipient on another machine takes the copy as an `OSC 52` host
+    /// write. A recipient on this machine takes the copy as an `OSC 52` host
+    /// write when the stand-in found no real clipboard tool, and through the
+    /// real clipboard tool that the stand-in runs when it found one. That
+    /// real-tool copy is answered with `is_copy_taken_by_terminal` `false`.
+    /// The operator is the client whose key, pasted text, mouse button press,
+    /// or key-binding write last reached the pane.
+    ///
+    /// `is_copy_taken_by_terminal` is `true` when the recipient took the host
+    /// write. [`ClipboardCopyRefusal`] names every case where the session
+    /// sends no host write and no copy is routed.
     ///
     /// The session refuses it with [`IpcErrorCode::RequestFailed`] on a
     /// connection from another machine or from another user of this machine.
@@ -812,6 +811,8 @@ pub enum IpcRequestKind {
         /// string.
         #[serde(with = "crate::bytes")]
         copied_bytes: Vec<u8>,
+        /// Whether the stand-in found a real clipboard tool on this machine.
+        has_local_clipboard_tool: bool,
     },
     /// Run `action_reference`, a viewer-local action, in one attached client,
     /// as that client's key would run it. Sent by `koshi actions run` on a
@@ -914,6 +915,10 @@ pub enum IpcRequestKind {
         /// The OSC 52 clipboard targets the pane requests. Empty names the
         /// clipboard.
         clipboard_targets: String,
+        /// Whether the caller is a clipboard read stand-in that prints the
+        /// text the session kept after the last pane copy when the receiving
+        /// terminal refuses or cannot receive.
+        is_read_stand_in: bool,
     },
     /// The receiving terminal's answer to one numbered clipboard request.
     ClipboardReadAnswer {
@@ -961,12 +966,15 @@ pub enum IpcRequestKind {
     /// nothing is held.
     ///
     /// The session answers [`IpcResult::Prepared`] once its dispatcher has
-    /// answered for the request. A `ClipboardCopy` whose host write no
-    /// terminal takes is answered at once with
-    /// [`IpcResult::ClipboardCopyRouted`] carrying
-    /// `is_copy_taken_by_terminal` `false`, and nothing is held: copies are
-    /// not allowed, the copy passes `max-copy-bytes`, the recipient is on this
-    /// machine, or the pane has no client that takes the copy. A
+    /// answered for the request. A `ClipboardCopy` whose session does not
+    /// allow the copy is answered at once with
+    /// [`IpcResult::ClipboardCopyRefused`], and nothing is held: copies are
+    /// not allowed, or the copy passes `max-copy-bytes`. The session routes an
+    /// accepted `ClipboardCopy` on `Commit`: it answers
+    /// [`IpcResult::ClipboardCopyRouted`] when the recipient takes the copy as
+    /// an OSC 52 host write, with `is_copy_taken_by_terminal` `false` when a
+    /// local stand-in with a real clipboard tool takes the copy, or
+    /// [`IpcResult::ClipboardCopyRefused`] when no recipient takes it. A
     /// `ClipboardCopy` from another machine or from another user of this
     /// machine is refused as it is without `Prepare`.
     ///
@@ -1197,16 +1205,16 @@ pub struct ClientActionRefusal {
 }
 
 /// The most `copied_bytes` one [`IpcRequestKind::ClipboardCopy`] or
-/// [`IpcRequestKind::ClipboardCopyPart`] carries: 12582774.
+/// [`IpcRequestKind::ClipboardCopyPart`] carries: 12582750.
 ///
 /// A [`Prepare`](IpcRequestKind::Prepare) carrying a `ClipboardCopy` with an
-/// empty copy, the request id 18446744073709551615 and 12 target bytes
-/// encodes to a frame of 184 bytes. A pane id always encodes to 36
-/// characters. Base64 writes each 3 bytes as 4 characters, so
-/// (16777216 - 184) / 4 * 3 = 12582774 bytes fit in one
+/// empty copy, the request id 18446744073709551615, 12 target bytes and
+/// `has_local_clipboard_tool` true encodes to a frame of 216 bytes. A pane id
+/// always encodes to 36 characters. Base64 writes each 3 bytes as 4
+/// characters, so (16777216 - 216) / 4 * 3 = 12582750 bytes fit in one
 /// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT) frame,
 /// and 3 bytes more do not.
-pub const MAX_CLIPBOARD_COPY_PART_BYTE_COUNT: usize = 12_582_774;
+pub const MAX_CLIPBOARD_COPY_PART_BYTE_COUNT: usize = 12_582_750;
 
 /// A caller on another machine, as the router's remote listener admitted it.
 /// The router writes it into the session-plane Hello of every connection it
@@ -1458,11 +1466,18 @@ pub enum IpcResult {
     /// [`IpcRequestKind::ClipboardCopyPart`] the session does not take: the
     /// copy is over, and the session holds none of its bytes.
     ClipboardCopyRouted {
-        /// `true` when the recipient on another machine took the copy as an
-        /// `OSC 52` host write. `false` in every other case, including a
-        /// recipient on this machine, writes that are off and a copy past
-        /// `max-copy-bytes`.
+        /// `true` when the recipient took the copy as an `OSC 52` host write,
+        /// whether on another machine or on this machine without a real
+        /// clipboard tool. `false` when the recipient is on this machine and
+        /// the stand-in runs a real clipboard tool with the copy.
         is_copy_taken_by_terminal: bool,
+    },
+    /// Answers [`IpcRequestKind::ClipboardCopy`] and an
+    /// [`IpcRequestKind::ClipboardCopyPart`] the session does not take: no
+    /// copy was routed, and the session holds none of its bytes.
+    ClipboardCopyRefused {
+        /// Why the copy was not routed.
+        refusal: ClipboardCopyRefusal,
     },
     /// Answers [`IpcRequestKind::Prepare`]: the session holds the request, and
     /// runs it when [`IpcRequestKind::Commit`] arrives.
@@ -1737,6 +1752,35 @@ pub enum ClipboardReadRefusal {
     ReadingInProgress,
 }
 
+/// Why a stand-in clipboard tool copy did not reach a terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardCopyRefusal {
+    /// `pane-clipboard-writes` does not allow writes.
+    PaneClipboardWritesDisabled,
+    /// The copy is longer than `max-copy-bytes`.
+    CopyTooLarge {
+        /// The most decoded bytes one copy may carry.
+        maximum_copy_byte_count: usize,
+    },
+    /// The session holds no such pane.
+    PaneNotFound,
+    /// The client that last operated the pane is no longer in its session.
+    OperatorLeft {
+        /// The label the operator had: `bob (laptop)`.
+        client_label: String,
+    },
+    /// No attached terminal can take the copy for the pane.
+    NoReceivingTerminal,
+    /// More than one terminal is attached to the pane's session and no
+    /// operator is recorded.
+    SeveralReceivingTerminals,
+    /// The receiving terminal did not take the host write.
+    ReceivingTerminalRefused {
+        /// The label of the receiving terminal: `bob (laptop)`.
+        client_label: String,
+    },
+}
+
 /// What a `FindPaneLink` found at the requested cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneLink {
@@ -1947,6 +1991,7 @@ impl WireVariants for IpcResult {
         "Error",
         "ClipboardCopyPartTaken",
         "ClipboardCopyRouted",
+        "ClipboardCopyRefused",
         "Prepared",
         "UploadOpened",
         "UploadRefused",
@@ -1979,6 +2024,7 @@ impl WireName for IpcResult {
             IpcResult::Error(_) => "Error",
             IpcResult::ClipboardCopyPartTaken => "ClipboardCopyPartTaken",
             IpcResult::ClipboardCopyRouted { .. } => "ClipboardCopyRouted",
+            IpcResult::ClipboardCopyRefused { .. } => "ClipboardCopyRefused",
             IpcResult::Prepared => "Prepared",
             IpcResult::UploadOpened { .. } => "UploadOpened",
             IpcResult::UploadRefused { .. } => "UploadRefused",

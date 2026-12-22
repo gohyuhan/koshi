@@ -741,7 +741,7 @@ impl Server {
         self.pty_size_by_pane_id.remove(&pane_id);
         self.terminal_engine_by_pane_id.remove(&pane_id);
         self.command_started_at_by_pane_id.remove(&pane_id);
-        self.last_operator_client_id_by_pane_id.remove(&pane_id);
+        self.last_operator_by_pane_id.remove(&pane_id);
         self.last_typist_client_id_by_pane_id.remove(&pane_id);
         self.notification_relay_windows_by_pane_id.remove(&pane_id);
         self.pane_animation_deadlines

@@ -7249,7 +7249,14 @@ fn spawn_clipboard_dispatcher(
                     held_copy_byte_count,
                     response_sender,
                 } => {
-                    let _ = response_sender.send(held_copy_byte_count <= maximum_copy_byte_count);
+                    let part_prepare_result = if held_copy_byte_count <= maximum_copy_byte_count {
+                        Ok(())
+                    } else {
+                        Err(koshi_ipc::protocol::ClipboardCopyRefusal::CopyTooLarge {
+                            maximum_copy_byte_count,
+                        })
+                    };
+                    let _ = response_sender.send(part_prepare_result);
                     ClipboardRequestReport::CopyPart {
                         held_copy_byte_count,
                     }
@@ -7259,7 +7266,14 @@ fn spawn_clipboard_dispatcher(
                     copied_byte_count,
                     response_sender,
                 } => {
-                    let _ = response_sender.send(copied_byte_count <= maximum_copy_byte_count);
+                    let copy_prepare_result = if copied_byte_count <= maximum_copy_byte_count {
+                        Ok(())
+                    } else {
+                        Err(koshi_ipc::protocol::ClipboardCopyRefusal::CopyTooLarge {
+                            maximum_copy_byte_count,
+                        })
+                    };
+                    let _ = response_sender.send(copy_prepare_result);
                     ClipboardRequestReport::CopyPrepare {
                         pane_id,
                         copied_byte_count,
@@ -7269,9 +7283,10 @@ fn spawn_clipboard_dispatcher(
                     pane_id,
                     clipboard_targets,
                     copied_bytes,
+                    has_local_clipboard_tool: _,
                     response_sender,
                 } => {
-                    let _ = response_sender.send(is_copy_taken_by_terminal);
+                    let _ = response_sender.send(Ok(is_copy_taken_by_terminal));
                     ClipboardRequestReport::Copy {
                         pane_id,
                         clipboard_targets,
@@ -7359,6 +7374,7 @@ fn build_copy_request(pane_id: PaneId, copied_bytes: &[u8]) -> IpcRequestKind {
         pane_id,
         clipboard_targets: "c".to_string(),
         copied_bytes: copied_bytes.to_vec(),
+        has_local_clipboard_tool: false,
     }
 }
 
@@ -7413,6 +7429,7 @@ fn a_copy_in_one_request_reaches_the_dispatcher_as_it_is_and_carries_its_answer_
             pane_id,
             clipboard_targets: "pX".to_string(),
             copied_bytes: b"hi".to_vec(),
+            has_local_clipboard_tool: false,
         })),
     );
     let commit_response = exchange_request(&mut connection, 3, IpcRequestKind::Commit);
@@ -7526,7 +7543,7 @@ fn taken_copy_parts_reach_the_dispatcher_with_the_last_request_as_one_copy() {
 }
 
 #[test]
-fn a_copy_part_the_session_does_not_take_drops_every_held_byte_and_says_run_the_real_tool() {
+fn a_copy_part_past_the_copy_limit_reports_refusal_and_drops_every_held_byte() {
     let (ipc_server, session_id, runtime_directory, dispatcher_thread, request_reports) =
         start_clipboard_test_server("clipboard-part-refused", 3, false);
     let mut connection = connect_greeted_connection(&runtime_directory, session_id);
@@ -7541,7 +7558,14 @@ fn a_copy_part_the_session_does_not_take_drops_every_held_byte_and_says_run_the_
     );
     assert_eq!(
         exchange_request(&mut connection, 3, build_copy_part_request(b"cd")),
-        build_copy_routed_response(3, false)
+        IpcResponse {
+            request_id: Some(3),
+            answer_result: IpcResult::ClipboardCopyRefused {
+                refusal: koshi_ipc::protocol::ClipboardCopyRefusal::CopyTooLarge {
+                    maximum_copy_byte_count: 3,
+                },
+            },
+        }
     );
     assert_eq!(
         exchange_request(
@@ -9036,7 +9060,7 @@ fn every_held_kind_without_prepare_a_kind_that_cannot_be_held_and_a_bare_commit_
 }
 
 #[test]
-fn a_clipboard_copy_the_session_would_not_route_says_run_the_real_tool_and_drops_every_held_byte() {
+fn a_clipboard_copy_past_the_copy_limit_reports_the_refusal_and_drops_every_held_byte() {
     let (ipc_server, session_id, runtime_directory, dispatcher_thread, request_reports) =
         start_clipboard_test_server("clipboard-prepare-unroutable", 3, false);
     let mut connection = connect_greeted_connection(&runtime_directory, session_id);
@@ -9055,7 +9079,14 @@ fn a_clipboard_copy_the_session_would_not_route_says_run_the_real_tool_and_drops
             3,
             build_copy_prepare_request(pane_id, b"cd")
         ),
-        build_copy_routed_response(3, false)
+        IpcResponse {
+            request_id: Some(3),
+            answer_result: IpcResult::ClipboardCopyRefused {
+                refusal: koshi_ipc::protocol::ClipboardCopyRefusal::CopyTooLarge {
+                    maximum_copy_byte_count: 3,
+                },
+            },
+        }
     );
     assert_eq!(
         exchange_request(&mut connection, 4, IpcRequestKind::Commit),
@@ -9937,6 +9968,7 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
             IpcRequestKind::ClipboardRead {
                 pane_id: PaneId::new(),
                 clipboard_targets: String::new(),
+                is_read_stand_in: false,
             },
             IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
                 refusal: ClipboardReadRefusal::NoReceivingTerminal,

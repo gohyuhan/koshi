@@ -370,6 +370,17 @@ pub struct TerminalState {
     /// Device-global: one queue regardless of the active screen. The resume
     /// file does not carry it: a state read back holds no reply.
     device_query_replies: Vec<u8>,
+    /// Whether `pane-clipboard-writes` allows the pane to copy. A state read
+    /// back holds `false`. The engine sets this when it starts or updates
+    /// clipboard copy reads.
+    is_clipboard_copy_allowed: bool,
+    /// Whether the current device control string is an XTGETTCAP request.
+    /// The resume file does not carry it: a state read back holds `false`.
+    is_xtgettcap_request_open: bool,
+    /// Bytes received in the body of the current XTGETTCAP request.
+    xtgettcap_request_bytes: Vec<u8>,
+    /// Whether the current XTGETTCAP request exceeded the byte limit.
+    is_xtgettcap_request_overflowed: bool,
 }
 
 #[derive(Serialize)]
@@ -1296,6 +1307,10 @@ impl TerminalState {
             cluster_base: fields.cluster_base,
             last_printed_character: fields.last_printed_character,
             device_query_replies: Vec::new(),
+            is_clipboard_copy_allowed: false,
+            is_xtgettcap_request_open: false,
+            xtgettcap_request_bytes: Vec::new(),
+            is_xtgettcap_request_overflowed: false,
         };
         terminal_state
             .restore_native_image_coverage()
@@ -1557,6 +1572,10 @@ impl TerminalState {
             cluster_base: None,
             last_printed_character: None,
             device_query_replies: Vec::new(),
+            is_clipboard_copy_allowed: false,
+            is_xtgettcap_request_open: false,
+            xtgettcap_request_bytes: Vec::new(),
+            is_xtgettcap_request_overflowed: false,
         }
     }
 

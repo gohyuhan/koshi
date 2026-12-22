@@ -57,8 +57,8 @@ use koshi_ipc::previous_release::{
     PreviousReleaseRequest, PreviousReleaseRequestKind, PreviousReleaseResult,
 };
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ConnectionToken, IncomingResponse, IpcErrorCode, IpcRequest,
-    IpcRequestKind, IpcResult, ProcessImageId, ViewerOpenOptions, ViewerOpenOutcome,
+    ClipboardCopyRefusal, ClipboardReadOutcome, ConnectionToken, IncomingResponse, IpcErrorCode,
+    IpcRequest, IpcRequestKind, IpcResult, ProcessImageId, ViewerOpenOptions, ViewerOpenOutcome,
     ViewerOpenTarget,
 };
 use koshi_ipc::transport::{
@@ -221,19 +221,21 @@ fn submit_command_via_runtime_directory(
 /// What the session answers to one part of the copy that a stand-in
 /// clipboard tool sends ([`open_clipboard_copy_exchange`],
 /// [`ClipboardCopyExchange::send_copy_part`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardCopyAnswer {
     /// The session holds the part, and the tool sends the next part.
     PartTaken,
     /// The copy is over, and the session holds none of its bytes.
     Routed {
-        /// `true` when the recipient on another machine took the copy as an
-        /// `OSC 52` host write. `false` in every other case:
-        /// `pane-clipboard-writes` is off, the copy passes `max-copy-bytes`,
-        /// the session holds no such pane, the pane has no client that takes
-        /// the copy, the recipient is on this machine, or the recipient has
-        /// no subscriber or its waiting host writes refuse the copy.
+        /// `true` when the recipient took the copy as an `OSC 52` host write.
+        /// `false` when the recipient is on this machine and the stand-in runs
+        /// a real clipboard tool with the copy.
         is_copy_taken_by_terminal: bool,
+    },
+    /// The session refused the copy with a typed reason.
+    Refused {
+        /// Why the copy did not reach a terminal.
+        refusal: ClipboardCopyRefusal,
     },
 }
 
@@ -252,6 +254,8 @@ pub struct ClipboardCopyExchange {
     pane_id: PaneId,
     /// The `OSC 52` targets the tool names, such as `c` for the clipboard.
     clipboard_targets: String,
+    /// Whether the stand-in found a real clipboard tool on this machine.
+    has_local_clipboard_tool: bool,
     /// How long the session has to answer a part, counted from the call
     /// that sends the part.
     answer_timeout: Duration,
@@ -279,10 +283,12 @@ pub struct ClipboardCopyExchange {
 /// Example: the copy `hi` in one part opens with one `Prepare`. A pane whose
 /// operator is on another machine gets `Prepared`, then the `Commit` gives
 /// `Routed { is_copy_taken_by_terminal: true }` when that terminal took the
-/// copy, and `Routed { is_copy_taken_by_terminal: false }` when its waiting
-/// host writes were refused. A pane whose operator is on this machine gets
-/// `Routed { is_copy_taken_by_terminal: false }`, and the stand-in runs the
-/// real clipboard tool.
+/// copy, and `Refused { refusal: ReceivingTerminalRefused { .. } }` when its
+/// waiting host writes were refused. A pane whose operator is on this machine
+/// without a real clipboard tool gets `Routed { is_copy_taken_by_terminal:
+/// true }`. A pane whose operator is on this machine with a real clipboard
+/// tool gets `Routed { is_copy_taken_by_terminal: false }`, and the stand-in
+/// runs that tool.
 ///
 /// # Errors
 /// - What [`run_session_exchange_across_restart`] gives: a session that is
@@ -303,6 +309,7 @@ pub fn open_clipboard_copy_exchange(
     clipboard_targets: &str,
     first_copy_part: &[u8],
     is_last_part: bool,
+    has_local_clipboard_tool: bool,
     answer_timeout: Duration,
 ) -> Result<(ClipboardCopyExchange, ClipboardCopyAnswer), CliError> {
     let answer_deadline = Instant::now() + answer_timeout;
@@ -324,6 +331,7 @@ pub fn open_clipboard_copy_exchange(
                         clipboard_targets,
                         first_copy_part,
                         is_last_part,
+                        has_local_clipboard_tool,
                     ),
                     Some(answer_deadline),
                 )?;
@@ -342,6 +350,7 @@ pub fn open_clipboard_copy_exchange(
                 last_request_id: first_request_id,
                 pane_id: in_session_context.pane_id,
                 clipboard_targets: clipboard_targets.to_string(),
+                has_local_clipboard_tool,
                 answer_timeout,
             };
             Ok((copy_exchange, first_copy_answer))
@@ -394,6 +403,7 @@ impl ClipboardCopyExchange {
             &self.clipboard_targets,
             copy_part,
             is_last_part,
+            self.has_local_clipboard_tool,
         );
         self.request_writer
             .send(&copy_request)
@@ -608,6 +618,7 @@ pub fn read_in_session_clipboard(
     in_session_context: &InSessionContext,
     pane_id: PaneId,
     clipboard_targets: &str,
+    is_read_stand_in: bool,
 ) -> Result<ClipboardReadOutcome, CliError> {
     run_session_exchange_across_restart(
         &resolve_runtime_directory()?,
@@ -619,6 +630,7 @@ pub fn read_in_session_clipboard(
             let clipboard_read_request_kind = IpcRequestKind::ClipboardRead {
                 pane_id,
                 clipboard_targets: clipboard_targets.to_owned(),
+                is_read_stand_in,
             };
             let prepared_exchange = exchange_prepared_session_request(
                 endpoint_file,
@@ -3108,6 +3120,7 @@ fn build_clipboard_copy_request(
     clipboard_targets: &str,
     copy_part: &[u8],
     is_last_part: bool,
+    has_local_clipboard_tool: bool,
 ) -> IpcRequest {
     let copied_bytes = copy_part.to_vec();
     let request_kind = if is_last_part {
@@ -3115,6 +3128,7 @@ fn build_clipboard_copy_request(
             pane_id,
             clipboard_targets: clipboard_targets.to_string(),
             copied_bytes,
+            has_local_clipboard_tool,
         }))
     } else {
         IpcRequestKind::ClipboardCopyPart { copied_bytes }
@@ -3154,7 +3168,9 @@ fn commit_prepared_clipboard_copy(
         Some(answer_timeout),
     )?;
     match committed_result {
-        IpcResult::ClipboardCopyRouted { .. } | IpcResult::Error(_) => Ok(committed_result),
+        IpcResult::ClipboardCopyRouted { .. }
+        | IpcResult::ClipboardCopyRefused { .. }
+        | IpcResult::Error(_) => Ok(committed_result),
         unexpected_result => Err(CliError::CommittedRequestUnanswered {
             detail: talk::SESSION_PEER_WORDS
                 .format_unexpected_reply_detail(unexpected_result.get_wire_name()),
@@ -3164,8 +3180,9 @@ fn commit_prepared_clipboard_copy(
 
 /// The [`ClipboardCopyAnswer`] in `copy_result`, the session's answer to one
 /// part of a clipboard copy: [`IpcResult::ClipboardCopyPartTaken`] to a part
-/// that is not the last gives `PartTaken`, and
-/// [`IpcResult::ClipboardCopyRouted`] gives `Routed`.
+/// that is not the last gives `PartTaken`,
+/// [`IpcResult::ClipboardCopyRouted`] gives `Routed`, and
+/// [`IpcResult::ClipboardCopyRefused`] gives `Refused`.
 ///
 /// # Errors
 /// - What [`build_peer_refusal_error`] gives for a refused part, such as a
@@ -3184,6 +3201,7 @@ fn parse_clipboard_copy_answer(
         } => Ok(ClipboardCopyAnswer::Routed {
             is_copy_taken_by_terminal,
         }),
+        IpcResult::ClipboardCopyRefused { refusal } => Ok(ClipboardCopyAnswer::Refused { refusal }),
         IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
         unexpected_result => {
             Err(talk::SESSION_PEER_WORDS.build_unexpected_reply_error(&unexpected_result))

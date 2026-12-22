@@ -1646,6 +1646,7 @@ impl TerminalEngine {
     /// in the next chunk. Example: the previous engine stopped after
     /// `ESC ] 52 ; c ; aG`, and the chunk `k= BEL` gives the copy `hi`.
     pub fn start_reading_clipboard_copies(&mut self, maximum_copy_byte_count: usize) {
+        self.terminal_state.set_clipboard_copy_allowed(true);
         let mut osc_reader = OscReader::with_maximum_copy_byte_count(maximum_copy_byte_count);
         osc_reader.process_terminal_bytes(&self.undecoded_terminal_bytes);
         self.osc_reader = osc_reader;
@@ -1660,6 +1661,8 @@ impl TerminalEngine {
     /// bytes, a limit of 2048 bytes, then `\`, gives the copy `hi`. `None`
     /// instead gives no copy.
     pub fn update_clipboard_copy_limit(&mut self, maximum_copy_byte_count: Option<usize>) {
+        self.terminal_state
+            .set_clipboard_copy_allowed(maximum_copy_byte_count.is_some());
         self.osc_reader.update_clipboard_copy_limit(
             maximum_copy_byte_count.map(ClipboardCopyLimit::with_maximum_copy_byte_count),
         );

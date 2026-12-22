@@ -379,6 +379,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"lo".to_vec(),
+            has_local_clipboard_tool: true,
         },
         build_run_client_action_request_kind(),
         IpcRequestKind::ClientActionAnswer {
@@ -452,6 +453,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "c".to_owned(),
+            is_read_stand_in: true,
         },
         IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 7,
@@ -632,6 +634,9 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         IpcResult::ClipboardCopyPartTaken,
         IpcResult::ClipboardCopyRouted {
             is_copy_taken_by_terminal: false,
+        },
+        IpcResult::ClipboardCopyRefused {
+            refusal: crate::protocol::ClipboardCopyRefusal::PaneNotFound,
         },
         IpcResult::Prepared,
         IpcResult::UploadOpened {
@@ -3600,6 +3605,7 @@ fn build_largest_prepared_clipboard_copy_request(copied_byte_count: usize) -> Ip
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "cpqs01234567".to_string(),
             copied_bytes: vec![0xff; copied_byte_count],
+            has_local_clipboard_tool: true,
         })),
     }
 }

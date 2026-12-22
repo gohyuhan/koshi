@@ -311,6 +311,27 @@ fn osc52_read_replies_name_the_refused_target_and_use_c_for_text() {
 }
 
 #[test]
+fn kept_clipboard_text_replaces_only_receiving_terminal_refusals() {
+    for refusal in [
+        ClipboardReadRefusal::NoReceivingTerminal,
+        ClipboardReadRefusal::Denied,
+        ClipboardReadRefusal::TimedOut,
+        ClipboardReadRefusal::ReceivingTerminalDisconnected,
+        ClipboardReadRefusal::ReadFailed,
+    ] {
+        assert!(should_use_kept_clipboard_text(&refusal), "{refusal:?}");
+    }
+    for refusal in [
+        ClipboardReadRefusal::MissingAccess,
+        ClipboardReadRefusal::SecretPane,
+        ClipboardReadRefusal::UnsupportedSelection,
+        ClipboardReadRefusal::ReadingInProgress,
+    ] {
+        assert!(!should_use_kept_clipboard_text(&refusal), "{refusal:?}");
+    }
+}
+
+#[test]
 fn clipboard_read_refuses_a_selection_other_than_the_clipboard() {
     for clipboard_targets in ["p", "pc", "s"] {
         let (mut runtime, _client_id, pane_id, delivery_receiver) =

@@ -20,6 +20,20 @@ pub fn run_paste_command() -> Result<(), CliError> {
 
 /// Run `koshi paste` for the OSC 52 clipboard targets `clipboard_targets`.
 pub fn run_paste_command_with_targets(clipboard_targets: &str) -> Result<(), CliError> {
+    run_paste_command_with_targets_and_flag(clipboard_targets, false)
+}
+
+/// Run a clipboard read stand-in for `clipboard_targets`: the stand-in prints
+/// the text the session kept after the last pane copy when the receiving
+/// terminal refuses or cannot receive.
+pub fn run_stand_in_paste_command_with_targets(clipboard_targets: &str) -> Result<(), CliError> {
+    run_paste_command_with_targets_and_flag(clipboard_targets, true)
+}
+
+fn run_paste_command_with_targets_and_flag(
+    clipboard_targets: &str,
+    is_read_stand_in: bool,
+) -> Result<(), CliError> {
     let in_session_context = match InSessionContext::from_env()? {
         Some(in_session_context) => in_session_context,
         None => {
@@ -32,6 +46,7 @@ pub fn run_paste_command_with_targets(clipboard_targets: &str) -> Result<(), Cli
         &in_session_context,
         in_session_context.pane_id,
         clipboard_targets,
+        is_read_stand_in,
     )? {
         ClipboardReadOutcome::Text { clipboard_text } => {
             let mut stdout = std::io::stdout();

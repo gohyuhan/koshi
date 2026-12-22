@@ -311,14 +311,27 @@ impl Server {
                 pane_id,
                 receiving_client_id,
                 clipboard_targets,
+                is_read_stand_in,
                 response_sender,
-            } => self.read_clipboard_on_receiving_client(
-                caller_origin,
-                pane_id,
-                receiving_client_id,
-                clipboard_targets,
-                response_sender,
-            ),
+            } => {
+                if is_read_stand_in {
+                    self.read_clipboard_on_receiving_client_for_stand_in(
+                        caller_origin,
+                        pane_id,
+                        receiving_client_id,
+                        clipboard_targets,
+                        response_sender,
+                    );
+                } else {
+                    self.read_clipboard_on_receiving_client(
+                        caller_origin,
+                        pane_id,
+                        receiving_client_id,
+                        clipboard_targets,
+                        response_sender,
+                    );
+                }
+            }
             RuntimeEvent::ClipboardReadAnswer {
                 client_id,
                 clipboard_read_request_id,
@@ -667,28 +680,32 @@ impl Server {
                 response_sender,
             } => {
                 let _ =
-                    response_sender.send(self.can_take_clipboard_tool_copy(held_copy_byte_count));
+                    response_sender.send(self.check_clipboard_copy_prepare(held_copy_byte_count));
             }
             RuntimeEvent::IpcPrepare { response_sender } => {
                 let _ = response_sender.send(());
             }
             RuntimeEvent::IpcClipboardCopyPrepare {
-                pane_id,
                 copied_byte_count,
                 response_sender,
+                ..
             } => {
-                let _ = response_sender
-                    .send(self.can_route_clipboard_tool_copy(pane_id, copied_byte_count));
+                let _ = response_sender.send(self.check_clipboard_copy_prepare(copied_byte_count));
             }
             RuntimeEvent::IpcClipboardCopy {
                 pane_id,
                 clipboard_targets,
                 copied_bytes,
+                has_local_clipboard_tool,
                 response_sender,
             } => {
-                let is_copy_taken_by_terminal =
-                    self.route_clipboard_tool_copy(pane_id, &clipboard_targets, &copied_bytes);
-                let _ = response_sender.send(is_copy_taken_by_terminal);
+                let copy_routing = self.route_clipboard_tool_copy(
+                    pane_id,
+                    &clipboard_targets,
+                    &copied_bytes,
+                    has_local_clipboard_tool,
+                );
+                let _ = response_sender.send(copy_routing);
             }
             RuntimeEvent::DropUnclaimedClients {
                 grace_window_id,

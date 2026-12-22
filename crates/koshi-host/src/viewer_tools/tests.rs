@@ -46,6 +46,18 @@ fn list_tool_links(clipboard_tool_directory: &Path) -> Vec<(String, PathBuf)> {
     tool_links
 }
 
+/// The clipboard links Linux adds without a real tool.
+fn linux_copy_tool_links() -> Vec<(String, PathBuf)> {
+    if cfg!(target_os = "linux") {
+        ["wl-copy", "xclip", "xsel"]
+            .into_iter()
+            .map(|tool_name| (tool_name.to_string(), PathBuf::from(TEST_PROGRAM_PATH)))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[test]
 fn the_real_tool_is_the_first_runnable_file_in_path_order() {
     let test_root = tempfile::tempdir().expect("a test folder");
@@ -159,19 +171,26 @@ fn a_refresh_makes_a_private_folder_holding_one_link_per_tool_found() {
         .permissions()
         .mode();
     assert_eq!(folder_mode & 0o777, 0o700);
+    let mut expected_tool_links = vec![
+        ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("wl-copy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        (
+            "x-www-browser".to_string(),
+            PathBuf::from(TEST_PROGRAM_PATH),
+        ),
+        ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+    ];
+    expected_tool_links.extend(
+        linux_copy_tool_links()
+            .into_iter()
+            .filter(|(tool_name, _)| tool_name == "xsel"),
+    );
+    expected_tool_links.sort();
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),
-        vec![
-            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("wl-copy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            (
-                "x-www-browser".to_string(),
-                PathBuf::from(TEST_PROGRAM_PATH)
-            ),
-            ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-        ]
+        expected_tool_links
     );
 }
 
@@ -231,19 +250,26 @@ fn a_refresh_removes_every_entry_but_the_links_of_the_tools_found() {
     )
     .expect("the folder is refreshed");
 
+    let mut expected_tool_links = vec![
+        ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("pbcopy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        (
+            "x-www-browser".to_string(),
+            PathBuf::from(TEST_PROGRAM_PATH),
+        ),
+        ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+    ];
+    expected_tool_links.extend(
+        linux_copy_tool_links()
+            .into_iter()
+            .filter(|(tool_name, _)| tool_name != "xclip"),
+    );
+    expected_tool_links.sort();
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),
-        vec![
-            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("pbcopy".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            (
-                "x-www-browser".to_string(),
-                PathBuf::from(TEST_PROGRAM_PATH)
-            ),
-            ("xclip".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-        ]
+        expected_tool_links
     );
 }
 
@@ -263,17 +289,20 @@ fn a_refresh_with_no_path_leaves_only_the_viewer_links() {
     )
     .expect("the folder is refreshed");
 
+    let mut expected_tool_links = vec![
+        ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+        (
+            "x-www-browser".to_string(),
+            PathBuf::from(TEST_PROGRAM_PATH),
+        ),
+        ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
+    ];
+    expected_tool_links.extend(linux_copy_tool_links());
+    expected_tool_links.sort();
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),
-        vec![
-            ("open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            ("www-browser".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-            (
-                "x-www-browser".to_string(),
-                PathBuf::from(TEST_PROGRAM_PATH)
-            ),
-            ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
-        ]
+        expected_tool_links
     );
 }
 

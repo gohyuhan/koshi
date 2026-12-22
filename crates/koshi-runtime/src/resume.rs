@@ -147,6 +147,16 @@ pub struct ResumeHeader {
     pub carried_panes: Vec<CarriedPane>,
 }
 
+/// One pane's last operator: the client that last reached the pane, with the
+/// label it carried when it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneOperator {
+    /// The client that last reached the pane.
+    pub client_id: ClientId,
+    /// The label the client carried: `bob (laptop)`.
+    pub client_label: String,
+}
+
 /// The half of the resume file that [`RESUME_FORMAT`] numbers. Its fields below
 /// are what a session server hands the image replacing it.
 #[derive(Debug, Serialize)]
@@ -191,7 +201,11 @@ pub struct ResumeBody {
     /// next image drops an entry whose pane the resumed session does not
     /// hold; an entry for a client that left stays. Empty in a body converted
     /// from format 6 or older.
-    pub last_operator_client_id_by_pane_id: HashMap<PaneId, ClientId>,
+    pub last_operator_by_pane_id: HashMap<PaneId, PaneOperator>,
+    /// The text of the last pane copy per session, at most
+    /// `max-copy-bytes`, in UTF-8. Empty in a body converted from format 6 or
+    /// older.
+    pub kept_clipboard_text_by_session_id: HashMap<SessionId, String>,
     /// Each pane's last typist, by pane id. The next image drops an entry
     /// whose pane or client the resumed session does not hold. Empty in a
     /// body converted from format 6 or older.
@@ -296,7 +310,8 @@ struct EncodedResumeBody {
     saved_view_store: SavedViewStore,
     left_running_child_process_ids: Vec<u32>,
     download_offers: Vec<CarriedDownloadOffer>,
-    last_operator_client_id_by_pane_id: HashMap<PaneId, ClientId>,
+    last_operator_by_pane_id: HashMap<PaneId, PaneOperator>,
+    kept_clipboard_text_by_session_id: HashMap<SessionId, String>,
     last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
 }
 
@@ -515,7 +530,8 @@ pub fn read_resume_body(
         saved_view_store: encoded_resume_body.saved_view_store,
         left_running_child_process_ids: encoded_resume_body.left_running_child_process_ids,
         download_offers: encoded_resume_body.download_offers,
-        last_operator_client_id_by_pane_id: encoded_resume_body.last_operator_client_id_by_pane_id,
+        last_operator_by_pane_id: encoded_resume_body.last_operator_by_pane_id,
+        kept_clipboard_text_by_session_id: encoded_resume_body.kept_clipboard_text_by_session_id,
         last_typist_client_id_by_pane_id: encoded_resume_body.last_typist_client_id_by_pane_id,
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),

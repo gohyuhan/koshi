@@ -3164,7 +3164,10 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&alice_client_id)
     );
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&alice_client_id)
     );
 
@@ -3174,7 +3177,10 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&bob_client_id)
     );
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&bob_client_id)
     );
 
@@ -3197,7 +3203,10 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&bob_client_id)
     );
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&alice_client_id)
     );
 
@@ -3228,7 +3237,10 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&bob_client_id)
     );
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&alice_client_id),
         "a wheel tick or pointer motion leaves the operator unchanged"
     );
@@ -3251,7 +3263,10 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&bob_client_id)
     );
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&alice_client_id),
         "alternate-screen scroll leaves the operator unchanged"
     );
@@ -3263,7 +3278,10 @@ fn recording_an_operator_for_a_client_with_no_session_inserts_nothing() {
     let pane_id = get_only_pane_id(&server);
     server.record_pane_operator(ClientId::new(), pane_id);
     assert_eq!(
-        server.last_operator_client_id_by_pane_id.get(&pane_id),
+        server
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         None
     );
 }

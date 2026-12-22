@@ -274,9 +274,9 @@ impl Server {
                     .map(|(pane_id, _)| *pane_id)
                     .collect();
                 taken_over_operator_pane_ids = self
-                    .last_operator_client_id_by_pane_id
+                    .last_operator_by_pane_id
                     .iter()
-                    .filter(|(_, operator_client_id)| **operator_client_id == previous_client_id)
+                    .filter(|(_, operator)| operator.client_id == previous_client_id)
                     .map(|(pane_id, _)| *pane_id)
                     .collect();
                 self.save_client_view(previous_client_id, attached_at);
@@ -355,9 +355,20 @@ impl Server {
             self.last_typist_client_id_by_pane_id
                 .insert(taken_over_pane_id, client_id);
         }
+        let attached_client_label = self
+            .session_by_id
+            .get(&session_id)
+            .and_then(|session| session.clients.get_client_by_id(client_id))
+            .map(|client| client.get_label().to_owned())
+            .unwrap_or_default();
         for taken_over_pane_id in taken_over_operator_pane_ids {
-            self.last_operator_client_id_by_pane_id
-                .insert(taken_over_pane_id, client_id);
+            self.last_operator_by_pane_id.insert(
+                taken_over_pane_id,
+                crate::resume::PaneOperator {
+                    client_id,
+                    client_label: attached_client_label.clone(),
+                },
+            );
         }
         if claimed_client_view.is_none() {
             if let Some(client) = self
