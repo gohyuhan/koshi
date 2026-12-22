@@ -17,12 +17,11 @@ use koshi_core::ids::SessionId;
 mod common;
 
 use common::session_connection::{create_pane, wait_for_session_connection};
-use common::terminal_client::{
-    start_terminal_koshi_command, RouterStartedByClient, TerminalKoshiCommand,
-};
+use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand};
 use common::{
     build_shell_spawn_spec, build_short_test_directory, resolve_runtime_directory_under_home,
-    start_session_server_under_home, wait_for_attached_client_count, SessionProcess,
+    start_session_server_under_home, wait_for_attached_client_count, RouterStartedByClient,
+    SessionProcess,
 };
 #[cfg(target_os = "macos")]
 use common::{POLL_INTERVAL_DURATION, WAIT_DURATION};

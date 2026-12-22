@@ -895,7 +895,8 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenRemotePort {
-            remote_listen_address: None,
+            caller_config_file_path: None,
+            is_default_port_approved: false,
         },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
@@ -939,9 +940,21 @@ fn sample_router_results() -> Vec<RouterResult> {
             certificate_fingerprint: None,
             remote_connection_count: 0,
         },
-        RouterResult::RemoteEnabled {
-            remote_listen_address: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-            certificate_fingerprint: String::new(),
+        RouterResult::RemotePortOpen {
+            remote_port: crate::router::RemotePort {
+                remote_listen_address: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                certificate_fingerprint: String::new(),
+            },
+            has_default_port_failed: false,
+            config_file: None,
+        },
+        RouterResult::RemotePortQuestion {
+            config_file_path: None,
+        },
+        RouterResult::RemotePortRefused {
+            open_refusal: String::new(),
+            is_remote_access_enabled: false,
+            remote_port: None,
         },
         RouterResult::ForwardsListed {
             forward_rows: Vec::new(),

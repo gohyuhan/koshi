@@ -276,7 +276,7 @@ fn an_attach_lookup_by_name_carries_the_name() {
 }
 
 #[test]
-fn the_remote_access_requests_travel_as_bare_names() {
+fn the_remote_access_requests_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 9,
@@ -288,10 +288,11 @@ fn the_remote_access_requests_travel_as_bare_names() {
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
             request_kind: RouterRequestKind::OpenRemotePort {
-                remote_listen_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
+                caller_config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
+                is_default_port_approved: true,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenRemotePort":{"remote_listen_address":"0.0.0.0:7654"}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenRemotePort":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
     );
 }
 
@@ -328,19 +329,132 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
         }),
         r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"certificate_fingerprint":null,"remote_connection_count":0}}}"#
     );
-    assert_eq!(
-        serialize_test_wire_message(&RouterResponse {
-            request_id: Some(10),
-            answer_result: RouterResult::RemoteEnabled {
-                remote_listen_address: SocketAddr::from(([0, 0, 0, 0], 7654)),
-                certificate_fingerprint: "ab".repeat(32),
-            },
-        }),
-        format!(
-            r#"{{"request_id":10,"answer_result":{{"RemoteEnabled":{{"remote_listen_address":"0.0.0.0:7654","certificate_fingerprint":"{}"}}}}}}"#,
-            "ab".repeat(32)
-        )
+    let remote_port = RemotePort {
+        remote_listen_address: SocketAddr::from(([0, 0, 0, 0], 7654)),
+        certificate_fingerprint: "ab".repeat(32),
+    };
+    let remote_port_text = format!(
+        r#"{{"remote_listen_address":"0.0.0.0:7654","certificate_fingerprint":"{}"}}"#,
+        "ab".repeat(32)
     );
+    for (answer_result, expected_result_text) in [
+        (
+            RouterResult::RemotePortOpen {
+                remote_port: remote_port.clone(),
+                has_default_port_failed: false,
+                config_file: Some(Box::new(RouterConfigFile {
+                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
+                    address_save: RemoteAddressSave::Saved,
+                })),
+            },
+            format!(
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":"Saved"}}}}}}"#
+            ),
+        ),
+        (
+            RouterResult::RemotePortOpen {
+                remote_port: remote_port.clone(),
+                has_default_port_failed: true,
+                config_file: Some(Box::new(RouterConfigFile {
+                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
+                    address_save: RemoteAddressSave::Failed {
+                        save_error: "disk full".to_string(),
+                    },
+                })),
+            },
+            format!(
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":true,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Failed":{{"save_error":"disk full"}}}}}}}}}}"#
+            ),
+        ),
+        (
+            RouterResult::RemotePortOpen {
+                remote_port: remote_port.clone(),
+                has_default_port_failed: false,
+                config_file: Some(Box::new(RouterConfigFile {
+                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
+                    address_save: RemoteAddressSave::Unneeded(RemoteListenSetting::Invalid {
+                        config_error: "it is not valid".to_string(),
+                    }),
+                })),
+            },
+            format!(
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Invalid":{{"config_error":"it is not valid"}}}}}}}}}}}}"#
+            ),
+        ),
+        (
+            RouterResult::RemotePortOpen {
+                remote_port: remote_port.clone(),
+                has_default_port_failed: false,
+                config_file: Some(Box::new(RouterConfigFile {
+                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
+                    address_save: RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
+                        SocketAddr::from(([0, 0, 0, 0], 7654)),
+                    )),
+                })),
+            },
+            format!(
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Address":"0.0.0.0:7654"}}}}}}}}}}"#
+            ),
+        ),
+        (
+            RouterResult::RemotePortOpen {
+                remote_port: remote_port.clone(),
+                has_default_port_failed: false,
+                config_file: None,
+            },
+            format!(
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":null}}}}"#
+            ),
+        ),
+        (
+            RouterResult::RemotePortQuestion {
+                config_file_path: None,
+            },
+            r#"{"RemotePortQuestion":{"config_file_path":null}}"#.to_string(),
+        ),
+        (
+            RouterResult::RemotePortRefused {
+                open_refusal: "in use".to_string(),
+                is_remote_access_enabled: true,
+                remote_port: Some(remote_port),
+            },
+            format!(
+                r#"{{"RemotePortRefused":{{"open_refusal":"in use","is_remote_access_enabled":true,"remote_port":{remote_port_text}}}}}"#
+            ),
+        ),
+    ] {
+        assert_eq!(
+            serialize_test_wire_message(&RouterResponse {
+                request_id: Some(10),
+                answer_result,
+            }),
+            format!(r#"{{"request_id":10,"answer_result":{expected_result_text}}}"#)
+        );
+    }
+}
+
+#[test]
+fn a_named_address_matches_an_open_port_by_address_scope_and_port_or_any_port_for_port_zero() {
+    for (named_text, open_text, is_match) in [
+        ("127.0.0.1:7654", "127.0.0.1:7654", true),
+        ("127.0.0.1:0", "127.0.0.1:49152", true),
+        ("[fe80::1%2]:7654", "[fe80::1%2]:7654", true),
+        ("[fe80::1%2]:0", "[fe80::1%2]:49152", true),
+        ("127.0.0.1:7654", "127.0.0.1:7655", false),
+        ("127.0.0.1:7654", "0.0.0.0:7654", false),
+        ("127.0.0.1:0", "0.0.0.0:49152", false),
+        ("[fe80::1%3]:7654", "[fe80::1%2]:7654", false),
+        ("[fe80::1%3]:0", "[fe80::1%2]:7654", false),
+    ] {
+        assert_eq!(
+            is_open_where_named(
+                named_text.parse().expect("an address literal"),
+                open_text.parse().expect("an address literal"),
+            ),
+            is_match,
+            "{named_text} named, {open_text} open"
+        );
+    }
 }
 
 #[test]
@@ -458,7 +572,8 @@ fn every_request_kind_names_itself_without_its_payload() {
     );
     assert_eq!(
         RouterRequestKind::OpenRemotePort {
-            remote_listen_address: None
+            caller_config_file_path: None,
+            is_default_port_approved: false,
         }
         .get_request_kind_name(),
         "OpenRemotePort"
@@ -496,7 +611,8 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenRemotePort {
-            remote_listen_address: None,
+            caller_config_file_path: None,
+            is_default_port_approved: false,
         },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
@@ -546,11 +662,29 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             "RemoteStatus",
         ),
         (
-            RouterResult::RemoteEnabled {
-                remote_listen_address: SocketAddr::from(([0, 0, 0, 0], 7654)),
-                certificate_fingerprint: "ab".repeat(32),
+            RouterResult::RemotePortOpen {
+                remote_port: RemotePort {
+                    remote_listen_address: SocketAddr::from(([0, 0, 0, 0], 7654)),
+                    certificate_fingerprint: "ab".repeat(32),
+                },
+                has_default_port_failed: false,
+                config_file: None,
             },
-            "RemoteEnabled",
+            "RemotePortOpen",
+        ),
+        (
+            RouterResult::RemotePortQuestion {
+                config_file_path: None,
+            },
+            "RemotePortQuestion",
+        ),
+        (
+            RouterResult::RemotePortRefused {
+                open_refusal: "in use".to_string(),
+                is_remote_access_enabled: false,
+                remote_port: None,
+            },
+            "RemotePortRefused",
         ),
         (
             RouterResult::ForwardsListed {
@@ -1149,7 +1283,8 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
             RouterRequestKind::OpenRemotePort {
-                remote_listen_address: None,
+                caller_config_file_path: None,
+                is_default_port_approved: false,
             },
             "OpenRemotePort",
         ),

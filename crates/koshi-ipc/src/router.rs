@@ -64,6 +64,76 @@ pub const ROUTER_RESTARTING_MESSAGE: &str =
 /// listen address.
 pub const DEFAULT_REMOTE_LISTEN_PORT: u16 = 7654;
 
+/// An open remote port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePort {
+    /// The IP address and port remote clients are served on, such as
+    /// `192.0.2.20:7654`.
+    pub remote_listen_address: SocketAddr,
+    /// The fingerprint of the certificate the port presents, as 64 lowercase
+    /// hex characters. A dialling client gives it with
+    /// `--certificate-fingerprint`.
+    pub certificate_fingerprint: String,
+}
+
+/// What the `remote-listen` line of one `koshi.kdl` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteListenSetting {
+    /// The file has no `remote-listen` line, or there is no file.
+    Unset,
+    /// The line names this IP address and port. Port `0` takes a free port
+    /// each time the port opens.
+    Address(SocketAddr),
+    /// The file cannot be read, is not a valid `koshi.kdl`, or has a
+    /// `remote-listen` line that names no IP address and port.
+    Invalid {
+        /// What is wrong, with no closing period, such as `it cannot be read:
+        /// Permission denied (os error 13)`.
+        config_error: String,
+    },
+}
+
+/// The `koshi.kdl` a router reads, once it served one
+/// [`RouterRequestKind::OpenRemotePort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterConfigFile {
+    /// The absolute path of the file. The file can be absent.
+    pub config_file_path: PathBuf,
+    /// Whether the request wrote the `remote-listen` line of the file.
+    pub address_save: RemoteAddressSave,
+}
+
+/// Whether one [`RouterRequestKind::OpenRemotePort`] wrote the
+/// `remote-listen` line of the router's `koshi.kdl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteAddressSave {
+    /// Nothing was written: the request opened no port, or the file has the
+    /// line. Carries what the line says once the request is served.
+    Unneeded(RemoteListenSetting),
+    /// The file has a new `remote-listen` line that names the open address.
+    Saved,
+    /// The line could not be written.
+    Failed {
+        /// Why, such as `write /home/user/.config/koshi/koshi.kdl: disk full`.
+        save_error: String,
+    },
+}
+
+/// Whether a port open on `open_address` is where `named_address` puts it:
+/// the same IP address, IPv6 scope and port, or any port when `named_address`
+/// names port `0`.
+///
+/// Example: `127.0.0.1:0` matches a port open on `127.0.0.1:49152`, and
+/// `[fe80::1%2]:7654` does not match one open on `[fe80::1%3]:7654`.
+#[must_use]
+pub fn is_open_where_named(named_address: SocketAddr, open_address: SocketAddr) -> bool {
+    let mut expected_address = named_address;
+    if named_address.port() == 0 {
+        expected_address.set_port(open_address.port());
+    }
+    expected_address == open_address
+}
+
 /// Which session a request means: the id, or the generated display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionSelector {
@@ -167,17 +237,24 @@ pub enum RouterRequestKind {
     /// Report where this machine would serve remote clients, and whether the
     /// operator has switched remote access on.
     RemoteStatus,
-    /// Open the remote port: generate this machine's certificate when it has
-    /// none, listen on the address, and record the operator's answer so the
-    /// listener opens on every start after this one. A router that listens on
-    /// another address moves to this one, and its open connections stay.
+    /// Open the remote port and switch remote access on, on the address the
+    /// `remote-listen` line of `koshi.kdl` names. The router reads the line
+    /// when it serves this request: from its own `koshi.kdl`, and from the
+    /// caller's when its own has no such line.
+    ///
+    /// A port that is open on another address moves to the named one, and its
+    /// open connections stay. A port that is open stays where it is when no
+    /// file has the line. With no line and no port open, the answer is
+    /// [`RouterResult::RemotePortQuestion`] until `is_default_port_approved`
+    /// is `true`.
     OpenRemotePort {
-        /// The IP address and port to listen on, such as `192.0.2.20:7654`, or
-        /// `None` when `koshi.kdl` names none. `None` keeps a listener that
-        /// is open where it is. With none open, it takes `0.0.0.0` at
-        /// [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when that one
-        /// cannot be opened.
-        remote_listen_address: Option<SocketAddr>,
+        /// The `koshi.kdl` the caller reads, as an absolute path, or `None`
+        /// when the caller has no config directory.
+        caller_config_file_path: Option<PathBuf>,
+        /// Whether the operator said yes to a port on every IPv4 address:
+        /// `0.0.0.0` at [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when
+        /// that one cannot be opened.
+        is_default_port_approved: bool,
     },
     /// List the forward records this router holds.
     ListForwards,
@@ -339,15 +416,34 @@ pub enum RouterResult {
         /// not.
         remote_connection_count: usize,
     },
-    /// Answers [`RouterRequestKind::OpenRemotePort`]: remote access is on.
-    RemoteEnabled {
-        /// The IP address and port remote clients are served on, such as
-        /// `192.0.2.20:7654`.
-        remote_listen_address: SocketAddr,
-        /// The fingerprint of the certificate the remote listener presents,
-        /// as 64 lowercase hex characters. A dialling client gives it with
-        /// `--certificate-fingerprint`.
-        certificate_fingerprint: String,
+    /// Answers [`RouterRequestKind::OpenRemotePort`]: the remote port is open.
+    RemotePortOpen {
+        /// Where the port is open.
+        remote_port: RemotePort,
+        /// Whether [`DEFAULT_REMOTE_LISTEN_PORT`] could not be opened and the
+        /// router took a free port in its place.
+        has_default_port_failed: bool,
+        /// The `koshi.kdl` this router reads, or `None` when it has no config
+        /// directory.
+        config_file: Option<Box<RouterConfigFile>>,
+    },
+    /// Answers [`RouterRequestKind::OpenRemotePort`]: no `koshi.kdl` has a
+    /// `remote-listen` line, no port is open, and the request carries no yes.
+    /// Nothing changed.
+    RemotePortQuestion {
+        /// The `koshi.kdl` this router reads, or `None` when it has no config
+        /// directory.
+        config_file_path: Option<PathBuf>,
+    },
+    /// Answers [`RouterRequestKind::OpenRemotePort`]: the port did not open on
+    /// the address, and `koshi.kdl` is unchanged.
+    RemotePortRefused {
+        /// Why, with no closing period.
+        open_refusal: String,
+        /// Whether the operator has switched remote access on.
+        is_remote_access_enabled: bool,
+        /// The port that is still open, or `None` when none is.
+        remote_port: Option<RemotePort>,
     },
     /// Answers [`RouterRequestKind::ListForwards`]: every forward record
     /// this router holds.
@@ -574,7 +670,9 @@ impl WireVariants for RouterResult {
         "Revoked",
         "Tokens",
         "RemoteStatus",
-        "RemoteEnabled",
+        "RemotePortOpen",
+        "RemotePortQuestion",
+        "RemotePortRefused",
         "ForwardsListed",
         "ForwardsClosed",
         "SessionFolderOpened",
@@ -594,7 +692,9 @@ impl WireName for RouterResult {
             RouterResult::Revoked(_) => "Revoked",
             RouterResult::Tokens(_) => "Tokens",
             RouterResult::RemoteStatus { .. } => "RemoteStatus",
-            RouterResult::RemoteEnabled { .. } => "RemoteEnabled",
+            RouterResult::RemotePortOpen { .. } => "RemotePortOpen",
+            RouterResult::RemotePortQuestion { .. } => "RemotePortQuestion",
+            RouterResult::RemotePortRefused { .. } => "RemotePortRefused",
             RouterResult::ForwardsListed { .. } => "ForwardsListed",
             RouterResult::ForwardsClosed { .. } => "ForwardsClosed",
             RouterResult::SessionFolderOpened { .. } => "SessionFolderOpened",

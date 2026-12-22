@@ -414,15 +414,40 @@ pub(crate) struct RemoteConnectionAdmission {
     pub remote_connection_id: u64,
 }
 
+/// What a TLS port presents to the clients that connect to it.
+#[derive(Clone)]
+pub(crate) struct RemoteListenerIdentity {
+    /// The TLS configuration, holding the certificate and its private key.
+    tls_config: Arc<ServerConfig>,
+    /// The fingerprint of that certificate, as 64 lowercase hex characters.
+    pub(crate) certificate_fingerprint: String,
+}
+
+impl RemoteListenerIdentity {
+    /// The identity of `certificate_file`, whose fingerprint is
+    /// `certificate_fingerprint`.
+    ///
+    /// # Errors
+    /// The certificate that could not be turned into a TLS configuration.
+    pub(crate) fn from_certificate_file(
+        certificate_file: &CertificateFile,
+        certificate_fingerprint: String,
+    ) -> io::Result<RemoteListenerIdentity> {
+        Ok(RemoteListenerIdentity {
+            tls_config: Arc::new(build_remote_server_tls_config(certificate_file)?),
+            certificate_fingerprint,
+        })
+    }
+}
+
 /// A TLS port this machine holds and is not yet serving on.
 ///
 /// Dropping this without calling [`BoundRemoteListener::start_serving`] gives the port back.
 pub(crate) struct BoundRemoteListener {
-    /// The address and port the OS bound.
+    /// The address that was asked for, with the port the OS bound.
     listen_address: SocketAddr,
-    /// The fingerprint of the certificate the port presents, as 64 lowercase
-    /// hex characters.
-    certificate_fingerprint: String,
+    /// What the port presents.
+    identity: RemoteListenerIdentity,
     /// Ends the accept thread once it serves.
     accept_stop: TcpAcceptStop,
     /// The accept thread, which holds the port.
@@ -439,11 +464,10 @@ pub(crate) struct BoundRemoteListener {
 /// Dropping this leaves the port open. [`ServingRemoteListener::stop_serving`]
 /// closes it.
 pub(crate) struct ServingRemoteListener {
-    /// The address and port the OS bound.
+    /// The address that was asked for, with the port the OS bound.
     pub(crate) listen_address: SocketAddr,
-    /// The fingerprint of the certificate the port presents, as 64 lowercase
-    /// hex characters.
-    pub(crate) certificate_fingerprint: String,
+    /// What the port presents.
+    pub(crate) identity: RemoteListenerIdentity,
     /// Ends the accept thread.
     accept_stop: TcpAcceptStop,
     /// The accept thread, which holds the port.
@@ -459,27 +483,27 @@ impl ServingRemoteListener {
     }
 }
 
-/// Take the TLS port at `remote_listen_address`, presenting
-/// `certificate_file`, whose fingerprint is `certificate_fingerprint`, without
+/// Take the TLS port at `remote_listen_address`, presenting `identity`, without
 /// serving on it yet. Port `0` takes a free port.
 ///
-/// Builds the TLS configuration, binds `remote_listen_address`, and starts the
-/// accept thread. That thread holds the port and accepts nobody until
+/// Binds `remote_listen_address` and starts the accept thread. That thread
+/// holds the port and accepts nobody until
 /// [`BoundRemoteListener::start_serving`] sends it the dispatcher's events
 /// sender. Dropping the [`BoundRemoteListener`] first ends the thread and
 /// releases the port.
 ///
 /// # Errors
-/// The certificate that could not be turned into a TLS configuration, the
-/// address that could not be bound, or the accept thread that could not start.
+/// The address that could not be bound, or the accept thread that could not
+/// start. An address and port that another socket holds is
+/// [`io::ErrorKind::AddrInUse`].
 pub(crate) fn bind_remote_listener(
     remote_listen_address: SocketAddr,
-    certificate_file: &CertificateFile,
-    certificate_fingerprint: String,
+    identity: RemoteListenerIdentity,
 ) -> io::Result<BoundRemoteListener> {
-    let tls_config = Arc::new(build_remote_server_tls_config(certificate_file)?);
+    let tls_config = Arc::clone(&identity.tls_config);
     let tcp_listener = TcpListener::bind(remote_listen_address)?;
-    let listen_address = tcp_listener.local_addr()?;
+    let mut listen_address = remote_listen_address;
+    listen_address.set_port(tcp_listener.local_addr()?.port());
     let (listener, accept_stop) = StoppableTcpListener::from_tcp_listener(tcp_listener)?;
     let (dispatcher_sender, dispatcher_receiver) =
         mpsc::channel::<(Sender<RouterEvent>, Arc<ExecutableWatch>)>();
@@ -499,7 +523,7 @@ pub(crate) fn bind_remote_listener(
         })?;
     Ok(BoundRemoteListener {
         listen_address,
-        certificate_fingerprint,
+        identity,
         accept_stop,
         accept_thread,
         dispatcher_sender,
@@ -524,7 +548,7 @@ impl BoundRemoteListener {
             .send((dispatcher_events_sender, executable_watch));
         ServingRemoteListener {
             listen_address: self.listen_address,
-            certificate_fingerprint: self.certificate_fingerprint,
+            identity: self.identity,
             accept_stop: self.accept_stop,
             accept_thread: self.accept_thread,
         }

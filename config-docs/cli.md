@@ -1275,38 +1275,55 @@ U+200B alone, prints `sees a generated name.`, and its clients get a
 generated label, such as `C-swift-otter`.
 
 After the token, `koshi share grant` opens the port that remote clients connect
-to. `koshi share open` does the same and mints no token. On a machine whose
-`koshi.kdl` names no `remote-listen` address, both ask one question first, with
-this machine's host name in it:
+to. `koshi share open` does the same and mints no token. The router reads the
+`remote-listen` line of `koshi.kdl` at that moment. When there is no such line
+and no port is open, both ask one question first, with this machine's host name
+in it:
 
 ```text
 Let other machines connect to desk on port 7654? [Y/n]
 ```
 
 Enter, `y` and `yes` open port 7654 on every IPv4 address of this machine. If
-that port cannot be opened, koshi takes a free one and says so. Koshi then saves
-the address as the `remote-listen` line of `koshi.kdl`, so the port opens again
-each time koshi starts:
+that port cannot be opened, koshi takes a free one and says so. The router then
+adds the address as a `remote-listen` line at the end of `koshi.kdl`, so the port
+opens again each time koshi starts:
 
 ```text
 saved `remote-listen "0.0.0.0:7654"` in /home/user/.config/koshi/koshi.kdl, so the port opens each time koshi starts.
 ```
 
-Any other answer leaves the port closed. The grant still prints its token, and
-names the way back:
+Any other answer, spaces included, leaves the port closed. The grant still prints
+its token, and names the way back:
 
 ```text
 the port stays closed. Run `koshi share open` to open it. This token cannot be used to connect until the port opens.
 ```
 
 With no terminal to ask in, such as in a script, the port stays closed and the
-message names the line to add to `koshi.kdl`. If koshi cannot write that file,
-the port stays open until the router ends, and the message names the reason and
-the line to add.
+message names the line to add to `koshi.kdl`. If the router cannot write that
+file, the port stays open until the router ends, and the message names the reason
+and the line to add.
 
 If `koshi.kdl` names an address, the port opens on it with no question. If the
 port is open on another address, it moves to the one the file names. No restart
-is needed, and connections that are open stay open.
+is needed, and connections that are open stay open. A line with port 0, such as
+`remote-listen "0.0.0.0:0"`, takes a free port, and an open port on that address
+stays where it is.
+
+If a port is open and the line is gone from `koshi.kdl`, the port stays open with
+no question. The line is not written back, and the message names the line to add
+and the command that closes the port. The router adds a line only when it opens or
+moves a port, and never changes a line that is there.
+
+If the line gives no IP address and port, or `koshi.kdl` cannot be read or
+parsed, nothing opens and nothing moves. The message names the file, the line and
+what is wrong. A port that is open stays open.
+
+A router can read another `koshi.kdl` than the `koshi` command you run, because
+it reads the file of the environment that started it. The router's file decides.
+When it has no `remote-listen` line, the line in the command's file decides, and
+the router saves the address it opened in its own file.
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:
@@ -1315,8 +1332,13 @@ remote access is on:
 remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi share open` once that is fixed. This token cannot be used to connect until the port opens.
 ```
 
+When a port that is open cannot move, it stays open where it was. The message
+says `the port did not move`, names the address that is still open, and prints
+the commands that connect to it. `koshi share open` then exits 1.
+
 A token stands from the moment it is minted, whatever the port does. It
-connects as soon as the port opens.
+connects as soon as the port opens. The router keeps running while the port is
+open, with no session running too.
 
 With the port open, the grant prints the command that connects to this
 machine. Each command carries `--certificate-fingerprint` with the fingerprint

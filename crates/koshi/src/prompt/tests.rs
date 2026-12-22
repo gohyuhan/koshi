@@ -24,13 +24,13 @@ fn every_other_answer_is_no() {
 
 #[test]
 fn enter_alone_and_a_yes_accept_a_question_whose_default_is_yes() {
-    for answer_text in ["", "\n", "\r\n", "  \n", "y", "Y\n", "yes", "YES\r\n"] {
+    for answer_text in ["", "y", "Y", " y ", "yes", "YES"] {
         assert!(
             is_default_yes_answer(answer_text),
             "{answer_text:?} is a yes"
         );
     }
-    for answer_text in ["n", "N\n", "no", "yep", "0", "q\r\n", "\u{4}"] {
+    for answer_text in [" ", "  ", "\t", "n", "N", "no", "yep", "0", "q", "\u{4}"] {
         assert!(
             !is_default_yes_answer(answer_text),
             "{answer_text:?} is a no"

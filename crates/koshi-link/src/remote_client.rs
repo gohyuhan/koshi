@@ -434,22 +434,51 @@ pub fn acquire_store_lock(
             lock_file_path.display()
         )
     })?;
+    match wait_for_file_lock(&lock_file, lock_wait_duration, held_lock_detail) {
+        Ok(()) => Ok(lock_file),
+        Err(FileLockError::Held(held_lock_detail)) => Err(held_lock_detail),
+        Err(FileLockError::Failed(io_error)) => Err(format!(
+            "{} could not be locked: {io_error}",
+            lock_file_path.display()
+        )),
+    }
+}
+
+/// Why [`wait_for_file_lock`] took no lock.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FileLockError {
+    /// Another process still held the lock at the deadline. Carries the
+    /// `held_lock_detail` of the call.
+    #[error("{0}")]
+    Held(String),
+    /// The operating system refused the lock.
+    #[error("{0}")]
+    Failed(io::Error),
+}
+
+/// Take the exclusive advisory lock on `lock_file`, trying every 20 ms for up
+/// to `lock_wait_duration`. `held_lock_detail` is the text of
+/// [`FileLockError::Held`].
+///
+/// # Errors
+/// [`FileLockError::Held`] at the deadline, and [`FileLockError::Failed`] for
+/// an attempt that fails with another error than a held lock.
+pub(crate) fn wait_for_file_lock(
+    lock_file: &File,
+    lock_wait_duration: Duration,
+    held_lock_detail: &str,
+) -> Result<(), FileLockError> {
     let lock_deadline = Instant::now() + lock_wait_duration;
     loop {
-        match FileExt::try_lock(&lock_file) {
-            Ok(()) => return Ok(lock_file),
+        match FileExt::try_lock(lock_file) {
+            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= lock_deadline {
-                    return Err(held_lock_detail.to_string());
+                    return Err(FileLockError::Held(held_lock_detail.to_string()));
                 }
                 std::thread::sleep(STORE_LOCK_POLL_INTERVAL_DURATION);
             }
-            Err(TryLockError::Error(io_error)) => {
-                return Err(format!(
-                    "{} could not be locked: {io_error}",
-                    lock_file_path.display()
-                ))
-            }
+            Err(TryLockError::Error(io_error)) => return Err(FileLockError::Failed(io_error)),
         }
     }
 }
@@ -978,15 +1007,17 @@ pub fn prompt_secret(prompt: &str) -> Result<String, CliError> {
 }
 
 /// Print `prompt` on standard error, then read one line from the terminal,
-/// which the terminal echoes, with surrounding whitespace trimmed. The answer
-/// can be empty.
+/// which the terminal echoes, without its line ending. Every other character
+/// stays: a space and Enter give `" "`. The answer can be empty.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when the terminal could not be read, and when the
 /// input ended before a line arrived.
 pub fn prompt_line(prompt: &str) -> Result<String, CliError> {
     eprint!("{prompt}");
-    Ok(read_terminal_line()?.trim().to_string())
+    Ok(read_terminal_line()?
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
 }
 
 /// Print `prompt` on standard error, then read one secret from the terminal

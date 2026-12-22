@@ -232,7 +232,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             command,
             InSessionContext::from_env()?.as_ref(),
             config_directory.as_deref(),
-            loaded_app_config.find_app_config_layer(),
         );
     }
 

@@ -46,14 +46,12 @@ use common::session_connection::{
     attach_client_on_connection, read_session_ending, wait_for_session_connection,
 };
 #[cfg(unix)]
-use common::terminal_client::{
-    start_terminal_koshi_command, RouterStartedByClient, APPLICATION_MODE_SETUP_BYTES,
-};
+use common::terminal_client::{start_terminal_koshi_command, APPLICATION_MODE_SETUP_BYTES};
 #[cfg(unix)]
 use common::{
     build_koshi_command_under_home, format_client_exit, read_client_output_text,
     resolve_runtime_directory_under_home, wait_for_attached_client_count, wait_for_client_exit,
-    write_test_config, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
+    write_test_config, RouterStartedByClient, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 use common::{build_short_test_directory, start_session_server_under_home};
 

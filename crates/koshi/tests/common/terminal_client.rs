@@ -1,41 +1,17 @@
 //! A `koshi` command on a pseudo terminal, the way a user runs it in a
-//! terminal window, and the router that such a command starts.
+//! terminal window.
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use koshi_ipc::endpoint::EndpointFile;
-use koshi_ipc::router::resolve_router_endpoint_path;
-
-use super::{
-    build_koshi_command_under_home, terminate_process, RunningClient, POLL_INTERVAL_DURATION,
-    WAIT_DURATION,
-};
-
-/// The router serving `runtime_directory`, which a command started on finding
-/// none running. Dropping it ends the process the router endpoint
-/// file names, and does nothing when that file cannot be read.
-pub struct RouterStartedByClient {
-    pub runtime_directory: PathBuf,
-}
-
-impl Drop for RouterStartedByClient {
-    fn drop(&mut self) {
-        let Ok(router_endpoint) =
-            EndpointFile::load_from_path(&resolve_router_endpoint_path(&self.runtime_directory))
-        else {
-            return;
-        };
-        terminate_process(router_endpoint.process_id);
-    }
-}
+use super::{build_koshi_command_under_home, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION};
 
 /// The bytes `koshi attach` writes to its terminal when it enters its modes.
 pub const APPLICATION_MODE_SETUP_BYTES: &[u8] =
@@ -63,6 +39,17 @@ impl TerminalKoshiCommand {
         self.leader_terminal
             .write_all(typed_text.as_bytes())
             .expect("the terminal takes the typed text");
+    }
+
+    /// Everything the command wrote to its terminal so far, as text.
+    pub fn read_terminal_text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .terminal_output_bytes
+                .lock()
+                .expect("the terminal output lock"),
+        )
+        .into_owned()
     }
 
     /// Wait until the bytes read from the terminal satisfy

@@ -25,12 +25,13 @@ pub(crate) fn read_yes_answer(prompt_text: &str) -> bool {
     prompt_line(prompt_text).is_ok_and(|answer_line| is_yes_answer(&answer_line))
 }
 
-/// True for an empty `answer_text`, once trimmed of surrounding whitespace, and
-/// for every answer [`is_yes_answer`] takes. False for every other answer.
+/// True for an empty `answer_line`, the line Enter alone gives, and for every
+/// answer [`is_yes_answer`] takes. False for every other answer, a line of
+/// spaces or tabs included.
 ///
-/// Example — `"\n"` is true, and `"yep"` is false.
-fn is_default_yes_answer(answer_text: &str) -> bool {
-    answer_text.trim().is_empty() || is_yes_answer(answer_text)
+/// Example — `""` is true, and `" "` and `"yep"` are false.
+fn is_default_yes_answer(answer_line: &str) -> bool {
+    answer_line.is_empty() || is_yes_answer(answer_line)
 }
 
 /// Print `prompt_text` on standard error and read one line from standard input

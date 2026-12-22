@@ -558,13 +558,15 @@ fn the_connect_command_a_grant_prints_runs_twice_with_the_same_answer_and_one_sa
     let grant_output = koshi::output::render_remote_ready(
         Some("alice"),
         &koshi::output::RemoteReady::On {
-            remote_listen_address: server_address
-                .parse()
-                .expect("the stand-in address is a socket address"),
-            host_addresses: Vec::new(),
-            host_name: Some("desk".to_string()),
-            certificate_fingerprint: certificate_fingerprint.clone(),
-            notes: Vec::new(),
+            connect_target: koshi::output::ConnectTarget {
+                remote_listen_address: server_address
+                    .parse()
+                    .expect("the stand-in address is a socket address"),
+                host_addresses: Vec::new(),
+                host_name: Some("desk".to_string()),
+                certificate_fingerprint: certificate_fingerprint.clone(),
+            },
+            remote_listen_notes: Vec::new(),
         },
     );
     let certificate_fingerprint_text = format!("sha256:{certificate_fingerprint}");

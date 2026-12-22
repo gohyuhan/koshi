@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use koshi_beta::beta_feature;
 use koshi_config::layer::PartialLoggingConfig;
@@ -2160,7 +2161,7 @@ fn parse_listen_address(address_text: &str) -> SocketAddr {
 }
 
 #[test]
-fn a_remote_listen_line_is_added_or_takes_the_address_and_every_other_byte_stays() {
+fn a_remote_listen_line_is_added_at_the_end_and_every_other_byte_stays() {
     for (config_text, expected_config_text) in [
         (
             "version 2\nreduced-motion #true",
@@ -2171,23 +2172,9 @@ fn a_remote_listen_line_is_added_or_takes_the_address_and_every_other_byte_stays
             "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n\
              remote-listen \"0.0.0.0:7654\"\n",
         ),
-        (
-            "remote-listen \"desk:7654\" // home\npane { gap 1 }\n",
-            "remote-listen \"0.0.0.0:7654\" // home\npane { gap 1 }\n",
-        ),
-        ("remote-listen   7654\n", "remote-listen \"0.0.0.0:7654\"\n"),
-        (
-            "remote-listen \"192.0.2.20:7654\" \"192.0.2.21:7654\"\n",
-            "remote-listen \"0.0.0.0:7654\"\n",
-        ),
-        ("remote-listen\n", "remote-listen \"0.0.0.0:7654\"\n"),
-        (
-            "remote-listen \"0.0.0.0:0\"\n",
-            "remote-listen \"0.0.0.0:7654\"\n",
-        ),
     ] {
         assert_eq!(
-            set_remote_listen_in_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            add_remote_listen_to_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
             Ok(Some(expected_config_text.to_string())),
             "from {config_text:?}"
         );
@@ -2195,26 +2182,29 @@ fn a_remote_listen_line_is_added_or_takes_the_address_and_every_other_byte_stays
 }
 
 #[test]
-fn a_remote_listen_line_that_names_an_address_stays_and_bad_kdl_is_refused() {
+fn a_remote_listen_line_that_is_there_stays_whatever_it_names_and_bad_kdl_is_refused() {
     for config_text in [
         "remote-listen \"192.0.2.20:7654\"\n",
-        "remote-listen \"0.0.0.0:7654\"\n",
-        "remote-listen \"[::1]:7654\"\n",
+        "remote-listen \" 127.0.0.1:7654 \"\n",
+        "remote-listen \"127.0.0.1:7654\" {}\n",
+        "remote-listen /* local tunnel */ \"127.0.0.1:0\"\n",
+        "remote-listen \"desk:7654\" // home\n",
+        "remote-listen\n",
     ] {
         assert_eq!(
-            set_remote_listen_in_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            add_remote_listen_to_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
             Ok(None),
             "from {config_text:?}"
         );
     }
     assert_eq!(
-        set_remote_listen_in_config_text("pane {\n", parse_listen_address("0.0.0.0:7654")),
+        add_remote_listen_to_config_text("pane {\n", parse_listen_address("0.0.0.0:7654")),
         Err(())
     );
 }
 
 #[test]
-fn saving_a_remote_listen_address_writes_a_missing_file_and_keeps_one_that_names_an_address() {
+fn adding_a_remote_listen_address_writes_a_missing_file_once() {
     let config_directory = tempfile::tempdir().expect("a test directory");
     let missing_directory = config_directory.path().join("koshi");
     let config_path = missing_directory.join(APP_CONFIG_FILE_NAME);
@@ -2223,23 +2213,149 @@ fn saving_a_remote_listen_address_writes_a_missing_file_and_keeps_one_that_names
         koshi_config::types::SCHEMA_VERSION
     );
 
-    let first_saved_address =
-        save_remote_listen_to_config(&missing_directory, parse_listen_address("0.0.0.0:7654"))
+    let has_added_first =
+        add_remote_listen_to_config(&missing_directory, parse_listen_address("0.0.0.0:7654"))
             .expect("the file is written");
-    let second_saved_address =
-        save_remote_listen_to_config(&missing_directory, parse_listen_address("192.0.2.20:9000"))
+    let has_added_second =
+        add_remote_listen_to_config(&missing_directory, parse_listen_address("192.0.2.20:9000"))
             .expect("the file stays");
 
-    assert_eq!(first_saved_address, parse_listen_address("0.0.0.0:7654"));
-    assert_eq!(second_saved_address, parse_listen_address("0.0.0.0:7654"));
+    assert!(has_added_first);
+    assert!(!has_added_second);
     assert_eq!(
         fs::read_to_string(&config_path).expect("the file reads"),
         expected_config_text
     );
     assert_eq!(
-        load_server_config_file(&config_path).remote_listen_address,
-        Some(parse_listen_address("0.0.0.0:7654"))
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Address(parse_listen_address("0.0.0.0:7654"))
     );
+}
+
+#[test]
+fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Unset,
+        "no file"
+    );
+
+    for (config_text, expected_setting) in [
+        ("version 2\n", RemoteListenSetting::Unset),
+        (
+            "version 2\nfrobnicate \"remote-listen\"\n",
+            RemoteListenSetting::Unset,
+        ),
+        (
+            "version 2\nremote-listen \" 127.0.0.1:7654 \"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654")),
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:0")),
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:7654\"\nremote-listen \"desk:7654\"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654")),
+        ),
+        (
+            "version 2\nremote-listen \"desk:7654\"\nremote-listen \"127.0.0.1:7654\"\n",
+            RemoteListenSetting::Invalid {
+                config_error: "line 2, column 1: ignored `remote-listen`: `desk:7654` is not an \
+                               IP address and port, such as `192.0.2.20:7654`; fix or delete that \
+                               line"
+                    .to_string(),
+            },
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:7654\" {}\n",
+            RemoteListenSetting::Invalid {
+                config_error: "line 2, column 1: ignored `remote-listen`: takes no children; fix \
+                               or delete that line"
+                    .to_string(),
+            },
+        ),
+    ] {
+        fs::write(&config_path, config_text).expect("the file is written");
+        assert_eq!(
+            load_remote_listen_setting(&config_path),
+            expected_setting,
+            "from {config_text:?}"
+        );
+    }
+
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+    let RemoteListenSetting::Invalid { config_error } = load_remote_listen_setting(&config_path)
+    else {
+        panic!("a file that is not KDL names no address");
+    };
+    assert!(
+        config_error.starts_with("it is not valid: "),
+        "{config_error}"
+    );
+
+    fs::write(&config_path, b"\xff").expect("the file is written");
+    let read_error = fs::read_to_string(&config_path).expect_err("the bytes are not UTF-8");
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Invalid {
+            config_error: format!("it cannot be read: {read_error}"),
+        }
+    );
+}
+
+/// A folder that takes a new file and cannot be opened for the sync that
+/// follows: the replacement lands, and `write_atomic` reports a failure.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_in_a_folder_that_cannot_be_synced_counts_as_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: `geteuid` reads the user id of this process and takes no argument.
+    if unsafe { libc::geteuid() } == 0 {
+        // The root user opens every folder.
+        return;
+    }
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\n").expect("the file is written");
+    let set_directory_mode = |mode| {
+        fs::set_permissions(config_directory.path(), fs::Permissions::from_mode(mode))
+            .expect("the folder's mode is set");
+    };
+    set_directory_mode(0o300);
+    koshi_storage::atomic::write_atomic(&config_path, b"version 2\n")
+        .expect_err("the folder cannot be opened for its sync");
+
+    let add_result = add_remote_listen_to_config(
+        config_directory.path(),
+        parse_listen_address("0.0.0.0:7654"),
+    );
+    set_directory_mode(0o700);
+
+    assert!(add_result.expect("the line is in the file"));
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\nremote-listen \"0.0.0.0:7654\"\n"
+    );
+}
+
+#[test]
+fn a_config_lock_that_another_koshi_holds_is_an_error_at_the_deadline() {
+    let lock_directory = tempfile::tempdir().expect("a test directory");
+    let lock_file_path = lock_directory.path().join(".migration.lock");
+    let held_lock_file = fs::File::create(&lock_file_path).expect("the lock file is made");
+    held_lock_file.lock().expect("the lock is free");
+    let waiting_lock_file = fs::File::open(&lock_file_path).expect("the lock file opens");
+
+    let lock_error = wait_for_file_lock(&waiting_lock_file, Duration::ZERO, "try again")
+        .expect_err("the lock is held");
+    assert_eq!(lock_error.to_string(), "try again");
+
+    drop(held_lock_file);
+    wait_for_file_lock(&waiting_lock_file, Duration::ZERO, "try again").expect("the lock is free");
 }
 
 #[test]
@@ -2248,7 +2364,7 @@ fn saving_a_remote_listen_address_in_a_file_that_is_not_kdl_changes_nothing() {
     let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
     fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
 
-    let save_error = save_remote_listen_to_config(
+    let save_error = add_remote_listen_to_config(
         config_directory.path(),
         parse_listen_address("0.0.0.0:7654"),
     )

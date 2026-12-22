@@ -355,11 +355,12 @@ fn prompt_until_valid_answer(
         None => format!("{prompt_label}: "),
     };
     loop {
-        let entered_answer = prompt_line(&prompt_text)?;
+        let entered_line = prompt_line(&prompt_text)?;
+        let entered_answer = entered_line.trim();
         let accepted_answer = if entered_answer.is_empty() {
             previous_answer.unwrap_or_default()
         } else {
-            &entered_answer
+            entered_answer
         };
         match parse_entered_answer(accepted_answer) {
             Ok(settled_answer) => return Ok(settled_answer),

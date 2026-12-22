@@ -7702,13 +7702,13 @@ fn open_test_remote_listener(
     router_events_sender: &Sender<RouterEvent>,
 ) -> ServingRemoteListener {
     let certificate_fingerprint = tls::compute_certificate_fingerprint(&certificate_file.cert_der);
+    let identity =
+        RemoteListenerIdentity::from_certificate_file(certificate_file, certificate_fingerprint)
+            .expect("the certificate serves");
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
         let loopback_address = find_free_loopback_address();
-        let bound_listener_result = remote_listener::bind_remote_listener(
-            loopback_address,
-            certificate_file,
-            certificate_fingerprint.clone(),
-        );
+        let bound_listener_result =
+            remote_listener::bind_remote_listener(loopback_address, identity.clone());
         if let Ok(bound_listener) = bound_listener_result {
             return bound_listener.start_serving(
                 router_events_sender.clone(),
@@ -7724,7 +7724,7 @@ fn open_test_remote_listener(
 fn open_remote_port_on_a_free_port(
     remote_state: &mut RemoteState,
     router_events_sender: &Sender<RouterEvent>,
-) -> RouterResult {
+) -> RemotePort {
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
         let open_result = open_remote_port(
             remote_state,
@@ -7732,8 +7732,8 @@ fn open_remote_port_on_a_free_port(
             &build_unread_executable_watch(),
             router_events_sender,
         );
-        if matches!(open_result, RouterResult::RemoteEnabled { .. }) {
-            return open_result;
+        if let Ok((remote_port, RemotePortChange::Opened)) = open_result {
+            return remote_port;
         }
     }
     panic!("no loopback port could be opened in {MAX_ADDRESS_ATTEMPT_COUNT} tries");
@@ -8010,16 +8010,15 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         "the connection carrying a session ended at the revoke"
     );
 
-    // The stand-in session ends, and then its exit is reported. Nothing listens
-    // at its address, so the router removes it and goes idle.
     drop(stop_sender);
     session_server_thread
         .join()
         .expect("the stand-in session ended");
+    // The port is open, so the loop has no idle exit. A restart ends it.
     test_router_event_sender
-        .send(RouterEvent::ChildExited(session_id))
-        .expect("the exit is queued");
-    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Idle);
+        .send(RouterEvent::RestartDue)
+        .expect("the restart is queued");
+    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
 }
 
 #[test]
@@ -9254,13 +9253,35 @@ fn get_served_fingerprint(remote_state: &RemoteState) -> Option<String> {
     remote_state
         .serving_remote_listener
         .as_ref()
-        .map(|serving_listener| serving_listener.certificate_fingerprint.clone())
+        .map(|serving_listener| serving_listener.identity.certificate_fingerprint.clone())
 }
 
 /// Write the remote access record in `data_directory`.
 fn write_remote_access_record(data_directory: &Path) {
     write_remote_access_record_if_absent(data_directory)
         .expect("the remote access record is written");
+}
+
+/// Assert that `remote_state` serves nowhere, or on `remote_port`, and that the
+/// port answers.
+fn assert_serves(remote_state: &RemoteState, remote_port: Option<&RemotePort>) {
+    assert_eq!(
+        remote_state
+            .serving_remote_listener
+            .as_ref()
+            .map(build_remote_port)
+            .as_ref(),
+        remote_port
+    );
+    if let Some(remote_port) = remote_port {
+        let listen_address = remote_port.remote_listen_address;
+        let dial_address = if listen_address.ip().is_unspecified() {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, listen_address.port()))
+        } else {
+            listen_address
+        };
+        TcpStream::connect(dial_address).expect("the open port answers");
+    }
 }
 
 #[test]
@@ -9279,11 +9300,12 @@ fn opening_the_port_with_no_data_directory_is_refused() {
 
     assert_eq!(
         open_result,
-        build_expected_refusal(
+        Err(
             "this machine has no data directory, so remote access cannot be switched on"
+                .to_string()
         )
     );
-    assert!(remote_state.serving_remote_listener.is_none());
+    assert_serves(&remote_state, None);
 }
 
 #[test]
@@ -9313,10 +9335,13 @@ fn opening_the_port_where_it_is_open_keeps_the_listener_and_writes_a_missing_rec
                 &build_unread_executable_watch(),
                 &router_events_sender,
             ),
-            RouterResult::RemoteEnabled {
-                remote_listen_address: listen_address,
-                certificate_fingerprint: certificate_fingerprint.clone(),
-            },
+            Ok((
+                RemotePort {
+                    remote_listen_address: listen_address,
+                    certificate_fingerprint: certificate_fingerprint.clone(),
+                },
+                RemotePortChange::Kept
+            )),
             "requested {requested_address:?}"
         );
     }
@@ -9334,37 +9359,40 @@ fn opening_another_address_moves_the_listener_and_keeps_an_accepted_connection()
     let data_directory = runtime_directory.path().join("data");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_closed_remote_state(None, &data_directory);
-    let first_open_result =
-        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
-    let RouterResult::RemoteEnabled {
-        remote_listen_address: first_address,
-        certificate_fingerprint: first_fingerprint,
-    } = first_open_result
-    else {
-        panic!("the first address opens, got {first_open_result:?}");
-    };
-    let mut accepted_stream = TcpStream::connect(first_address).expect("the first port answers");
+    let first_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let first_address = first_port.remote_listen_address;
+    // A handshake that ends proves that the router accepted the connection.
+    let (accepted_reader, _accepted_writer) = tls::connect_tls_stream(
+        &first_address.to_string(),
+        &first_port.certificate_fingerprint,
+        DIAL_TIMEOUT_DURATION,
+    )
+    .expect("the first port serves");
+    let mut accepted_stream = accepted_reader
+        .try_clone_socket()
+        .expect("the socket is duplicated");
 
-    let second_open_result =
-        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let second_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
 
-    let RouterResult::RemoteEnabled {
-        remote_listen_address: second_address,
-        certificate_fingerprint: second_fingerprint,
-    } = second_open_result
-    else {
-        panic!("the second address opens, got {second_open_result:?}");
-    };
-    assert_ne!(second_address, first_address);
-    assert_eq!(second_fingerprint, first_fingerprint);
+    assert_ne!(second_port.remote_listen_address, first_address);
+    assert_eq!(
+        second_port.certificate_fingerprint,
+        first_port.certificate_fingerprint
+    );
+    assert_serves(&remote_state, Some(&second_port));
     TcpListener::bind(first_address).expect("the first port is free once the answer is given");
-    TcpStream::connect(second_address).expect("the second port answers");
-    // A connection that was not accepted, or was closed, reads its end at once.
+    // A closed connection reads its end at once.
     accepted_stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .expect("the read limit is set");
-    let read_error = std::io::Read::read(&mut accepted_stream, &mut [0u8; 1])
-        .expect_err("the accepted connection stays open and sends nothing");
+    let read_error = loop {
+        // The first reads can hold what the server sent after its handshake.
+        match std::io::Read::read(&mut accepted_stream, &mut [0u8; 1024]) {
+            Ok(0) => panic!("the accepted connection was closed"),
+            Ok(_) => {}
+            Err(read_error) => break read_error,
+        }
+    };
     assert!(
         matches!(
             read_error.kind(),
@@ -9382,18 +9410,15 @@ fn opening_an_overlapping_address_on_the_same_port_moves_the_listener() {
     let data_directory = runtime_directory.path().join("data");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_closed_remote_state(None, &data_directory);
-    let first_open_result =
-        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
-    let RouterResult::RemoteEnabled {
-        remote_listen_address: loopback_address,
-        certificate_fingerprint,
-    } = first_open_result
-    else {
-        panic!("the loopback address opens, got {first_open_result:?}");
-    };
+    let loopback_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let loopback_address = loopback_port.remote_listen_address;
     let every_address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, loopback_address.port()));
 
     for requested_address in [every_address, loopback_address] {
+        let expected_port = RemotePort {
+            remote_listen_address: requested_address,
+            certificate_fingerprint: loopback_port.certificate_fingerprint.clone(),
+        };
         assert_eq!(
             open_remote_port(
                 &mut remote_state,
@@ -9401,111 +9426,647 @@ fn opening_an_overlapping_address_on_the_same_port_moves_the_listener() {
                 &build_unread_executable_watch(),
                 &router_events_sender,
             ),
-            RouterResult::RemoteEnabled {
-                remote_listen_address: requested_address,
-                certificate_fingerprint: certificate_fingerprint.clone(),
-            }
+            Ok((expected_port.clone(), RemotePortChange::Opened))
         );
-        TcpStream::connect(loopback_address).expect("the moved listener answers");
+        assert_serves(&remote_state, Some(&expected_port));
     }
+}
+
+#[test]
+fn a_move_reads_no_certificate_file() {
+    // The certificate on disk is not readable by the time the port moves, to a
+    // free port and to an address that overlaps on the same port.
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+    let first_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    std::fs::write(
+        CertificateFile::resolve_certificate_file_path(&data_directory),
+        b"unreadable certificate",
+    )
+    .expect("the certificate file is overwritten");
+
+    let every_address = SocketAddr::from((
+        Ipv4Addr::UNSPECIFIED,
+        first_port.remote_listen_address.port(),
+    ));
+    let (moved_port, port_change) = open_remote_port(
+        &mut remote_state,
+        Some(every_address),
+        &build_unread_executable_watch(),
+        &router_events_sender,
+    )
+    .expect("the port moves");
+
+    assert_eq!(
+        moved_port,
+        RemotePort {
+            remote_listen_address: every_address,
+            certificate_fingerprint: first_port.certificate_fingerprint,
+        }
+    );
+    assert_eq!(port_change, RemotePortChange::Opened);
+    assert_serves(&remote_state, Some(&moved_port));
 }
 
 #[test]
 fn an_address_that_does_not_open_leaves_the_open_listener_where_it_was() {
     // `192.0.2.1` is a documentation address that no interface holds. The
-    // second request names the port of the open listener: that listener closes,
-    // the bind fails again, and it opens again.
+    // third request names a port that another socket holds.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_closed_remote_state(None, &data_directory);
-    let first_open_result =
-        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
-    let RouterResult::RemoteEnabled {
-        remote_listen_address: listen_address,
-        certificate_fingerprint,
-    } = first_open_result
-    else {
-        panic!("the first address opens, got {first_open_result:?}");
-    };
-    let other_port = if listen_address.port() == 7654 {
-        7655
-    } else {
-        7654
-    };
+    let open_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let listen_port = open_port.remote_listen_address.port();
+    let occupied_listener = TcpListener::bind("127.0.0.1:0").expect("hold a loopback address");
+    let occupied_address = occupied_listener
+        .local_addr()
+        .expect("read the held address");
 
-    for requested_port in [other_port, listen_address.port()] {
-        let absent_address = SocketAddr::from(([192, 0, 2, 1], requested_port));
-        let bind_error = TcpListener::bind(absent_address).expect_err("no interface holds it");
+    for refused_address in [
+        SocketAddr::from((
+            [192, 0, 2, 1],
+            if listen_port == 7654 { 7655 } else { 7654 },
+        )),
+        SocketAddr::from(([192, 0, 2, 1], listen_port)),
+        occupied_address,
+    ] {
+        let bind_error = TcpListener::bind(refused_address).expect_err("the bind is refused");
 
         assert_eq!(
             open_remote_port(
                 &mut remote_state,
-                Some(absent_address),
+                Some(refused_address),
                 &build_unread_executable_watch(),
                 &router_events_sender,
             ),
-            build_expected_refusal(&format!(
-                "the remote listener could not open {absent_address}: {bind_error}; the router \
-                 still listens on {listen_address}"
+            Err(format!(
+                "the remote listener could not open {refused_address}: {bind_error}"
             ))
         );
-        assert_eq!(
-            build_remote_status_result(&remote_state, None),
-            RouterResult::RemoteStatus {
-                remote_listen_address: Some(listen_address),
-                config_file_path: None,
-                is_remote_access_enabled: true,
-                is_listening: true,
-                certificate_fingerprint: Some(certificate_fingerprint.clone()),
-                remote_connection_count: 0,
-            }
-        );
-        TcpStream::connect(listen_address).expect("the listener answers");
+        assert_serves(&remote_state, Some(&open_port));
     }
 }
 
 #[test]
-fn opening_with_no_address_takes_every_ipv4_address_and_a_free_port_when_7654_is_held() {
-    // The holder makes the port unavailable when no other program has it.
+fn only_an_address_in_use_on_a_port_the_open_listener_covers_closes_it_first() {
+    let in_use_error = || std::io::Error::from(std::io::ErrorKind::AddrInUse);
+    for (requested_text, open_text, is_held) in [
+        ("192.0.2.20:7654", "0.0.0.0:7654", true),
+        ("0.0.0.0:7654", "192.0.2.20:7654", true),
+        ("[::]:7654", "0.0.0.0:7654", true),
+        ("0.0.0.0:7654", "[::]:7654", true),
+        ("[::ffff:192.0.2.20]:7654", "192.0.2.20:7654", true),
+        ("[fe80::1%3]:7654", "[fe80::1%2]:7654", true),
+        ("192.0.2.21:7654", "192.0.2.20:7654", false),
+        ("0.0.0.0:7655", "0.0.0.0:7654", false),
+        ("192.0.2.20:7655", "0.0.0.0:7654", false),
+    ] {
+        let requested_address = requested_text.parse().expect("an address literal");
+        let open_address = open_text.parse().expect("an address literal");
+        assert_eq!(
+            is_port_held_by_listener(&in_use_error(), requested_address, open_address),
+            is_held,
+            "{requested_text} requested, {open_text} open"
+        );
+        assert!(!is_port_held_by_listener(
+            &std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
+            requested_address,
+            open_address
+        ));
+    }
+}
+
+#[test]
+fn the_default_port_opens_or_a_free_port_does_while_another_socket_holds_it() {
     let runtime_directory = build_test_runtime_directory();
-    let data_directory = runtime_directory.path().join("data");
-    let _default_port_holder =
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_REMOTE_LISTEN_PORT));
+    let identity = load_remote_listener_identity(&runtime_directory.path().join("data"))
+        .expect("this machine's certificate");
+    let default_port_holder = TcpListener::bind("127.0.0.1:0").expect("hold a loopback address");
+    let default_address = default_port_holder
+        .local_addr()
+        .expect("read the held address");
+
+    let (bound_listener, port_change) =
+        bind_default_remote_listener(default_address, identity.clone())
+            .unwrap_or_else(|open_refusal| panic!("a free port opens, got {open_refusal}"));
+
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = build_closed_remote_state(None, &data_directory);
-
-    let first_open_result = open_remote_port(
-        &mut remote_state,
-        None,
-        &build_unread_executable_watch(),
-        &router_events_sender,
-    );
-    let second_open_result = open_remote_port(
-        &mut remote_state,
-        None,
-        &build_unread_executable_watch(),
-        &router_events_sender,
-    );
-
-    let RouterResult::RemoteEnabled {
-        remote_listen_address,
-        ..
-    } = first_open_result
-    else {
-        panic!("a free port opens, got {first_open_result:?}");
-    };
-    assert_eq!(remote_listen_address.ip(), Ipv4Addr::UNSPECIFIED);
+    let serving_listener =
+        bound_listener.start_serving(router_events_sender, build_unread_executable_watch());
+    assert_eq!(port_change, RemotePortChange::OpenedOnFreePort);
+    assert_eq!(serving_listener.listen_address.ip(), default_address.ip());
     assert!(
-        ![0, DEFAULT_REMOTE_LISTEN_PORT].contains(&remote_listen_address.port()),
-        "the answer names the port that was taken, got {remote_listen_address}"
+        ![0, default_address.port()].contains(&serving_listener.listen_address.port()),
+        "the listener names the port that was taken, got {}",
+        serving_listener.listen_address
+    );
+    TcpStream::connect(serving_listener.listen_address).expect("the free port answers");
+    serving_listener.stop_serving();
+}
+
+/// Write `config_text` as the `koshi.kdl` in `config_directory`, and hand back
+/// its path.
+fn write_koshi_config(config_directory: &Path, config_text: &str) -> PathBuf {
+    std::fs::create_dir_all(config_directory).expect("the config directory is made");
+    let config_file_path = config_directory.join(APP_CONFIG_FILE_NAME);
+    std::fs::write(&config_file_path, config_text).expect("the koshi.kdl is written");
+    config_file_path
+}
+
+/// A router's state, its config directory, and the caller's `koshi.kdl`, for
+/// the tests of one whole open request.
+struct OpenRequestScene {
+    /// Holds every folder of the scene.
+    _runtime_directory: tempfile::TempDir,
+    /// The router's config directory. It exists once a file is written there.
+    config_directory: PathBuf,
+    /// The router's `koshi.kdl`.
+    config_file_path: PathBuf,
+    /// The caller's `koshi.kdl`. It exists once it is written.
+    caller_config_file_path: PathBuf,
+    remote_state: RemoteState,
+    router_events_sender: Sender<RouterEvent>,
+}
+
+impl OpenRequestScene {
+    /// A router with no port open and no `koshi.kdl` anywhere.
+    fn with_no_port_open() -> OpenRequestScene {
+        let runtime_directory = build_test_runtime_directory();
+        let config_directory = runtime_directory.path().join("router-config");
+        OpenRequestScene {
+            config_file_path: config_directory.join(APP_CONFIG_FILE_NAME),
+            config_directory,
+            caller_config_file_path: runtime_directory
+                .path()
+                .join("caller-config")
+                .join(APP_CONFIG_FILE_NAME),
+            remote_state: build_closed_remote_state(None, &runtime_directory.path().join("data")),
+            router_events_sender: mpsc::channel().0,
+            _runtime_directory: runtime_directory,
+        }
+    }
+
+    /// Open the port on a free loopback address, with no `koshi.kdl`.
+    fn open_port(&mut self) -> RemotePort {
+        open_remote_port_on_a_free_port(&mut self.remote_state, &self.router_events_sender)
+    }
+
+    /// Serve one open request of a caller that reads
+    /// `caller_config_file_path`.
+    fn serve(&mut self, is_default_port_approved: bool) -> RouterResult {
+        serve_open_remote_port(
+            &mut self.remote_state,
+            Some(&self.config_directory),
+            Some(&self.caller_config_file_path),
+            is_default_port_approved,
+            &build_unread_executable_watch(),
+            &self.router_events_sender,
+        )
+    }
+
+    /// The answer for a kept or opened `remote_port`.
+    fn build_open_result(
+        &self,
+        remote_port: &RemotePort,
+        address_save: RemoteAddressSave,
+    ) -> RouterResult {
+        RouterResult::RemotePortOpen {
+            remote_port: remote_port.clone(),
+            has_default_port_failed: false,
+            config_file: Some(Box::new(RouterConfigFile {
+                config_file_path: self.config_file_path.clone(),
+                address_save,
+            })),
+        }
+    }
+
+    /// The port that is open now.
+    fn get_open_port(&self) -> RemotePort {
+        build_remote_port(
+            self.remote_state
+                .serving_remote_listener
+                .as_ref()
+                .expect("a port is open"),
+        )
+    }
+}
+
+#[test]
+fn an_open_request_with_no_line_and_no_port_asks_first_and_changes_nothing() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+
+    assert_eq!(
+        scene.serve(false),
+        RouterResult::RemotePortQuestion {
+            config_file_path: Some(scene.config_file_path.clone()),
+        }
+    );
+    assert_serves(&scene.remote_state, None);
+    assert!(!scene.config_file_path.exists());
+}
+
+#[test]
+fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+
+    let open_result = scene.serve(true);
+
+    let remote_port = scene.get_open_port();
+    assert_eq!(
+        remote_port.remote_listen_address.ip(),
+        Ipv4Addr::UNSPECIFIED
+    );
+    // Another program can hold port 7654 while the test runs.
+    assert_eq!(
+        open_result,
+        RouterResult::RemotePortOpen {
+            remote_port: remote_port.clone(),
+            has_default_port_failed: remote_port.remote_listen_address.port()
+                != DEFAULT_REMOTE_LISTEN_PORT,
+            config_file: Some(Box::new(RouterConfigFile {
+                config_file_path: scene.config_file_path.clone(),
+                address_save: RemoteAddressSave::Saved,
+            })),
+        }
     );
     assert_eq!(
-        second_open_result, first_open_result,
-        "a second command gets the address of the first"
+        load_remote_listen_setting(&scene.config_file_path),
+        RemoteListenSetting::Address(remote_port.remote_listen_address)
     );
-    TcpStream::connect((Ipv4Addr::LOCALHOST, remote_listen_address.port()))
-        .expect("the port answers");
+
+    assert_eq!(
+        scene.serve(true),
+        scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
+                remote_port.remote_listen_address
+            ))
+        ),
+        "a second command gets the port of the first"
+    );
+
+    // The first router, or another program, holds port 7654.
+    let mut second_scene = OpenRequestScene::with_no_port_open();
+    let second_open_result = second_scene.serve(true);
+    let second_port = second_scene.get_open_port();
+    assert_ne!(
+        second_port.remote_listen_address.port(),
+        DEFAULT_REMOTE_LISTEN_PORT
+    );
+    assert_eq!(
+        second_open_result,
+        RouterResult::RemotePortOpen {
+            remote_port: second_port,
+            has_default_port_failed: true,
+            config_file: Some(Box::new(RouterConfigFile {
+                config_file_path: second_scene.config_file_path.clone(),
+                address_save: RemoteAddressSave::Saved,
+            })),
+        }
+    );
+}
+
+#[test]
+fn an_approval_opens_the_address_a_line_names_by_then() {
+    // The line was added while the question waited for its answer.
+    let mut scene = OpenRequestScene::with_no_port_open();
+    let config_text = "version 2\nremote-listen \" 127.0.0.1:0 \"\n";
+    write_koshi_config(&scene.config_directory, config_text);
+
+    let open_result = scene.serve(true);
+
+    let remote_port = scene.get_open_port();
+    assert_eq!(remote_port.remote_listen_address.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(remote_port.remote_listen_address.port(), 0);
+    assert_eq!(
+        open_result,
+        scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
+                [127, 0, 0, 1],
+                0
+            ))))
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
+        config_text
+    );
+}
+
+#[test]
+fn a_line_that_was_deleted_keeps_the_port_and_stays_deleted() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    let remote_port = scene.open_port();
+    write_koshi_config(&scene.config_directory, "version 2\n");
+
+    for is_default_port_approved in [false, true] {
+        assert_eq!(
+            scene.serve(is_default_port_approved),
+            scene.build_open_result(
+                &remote_port,
+                RemoteAddressSave::Unneeded(RemoteListenSetting::Unset)
+            )
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
+        "version 2\n"
+    );
+}
+
+#[test]
+fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
+    // The caller's own file names an address, and the router's file decides.
+    for (config_text, expected_error_start) in [
+        ("version 2\npane {\n", "it is not valid: "),
+        (
+            "version 2\nremote-listen \"desk:7654\"\n",
+            "line 2, column 1: ignored `remote-listen`: ",
+        ),
+    ] {
+        let mut scene = OpenRequestScene::with_no_port_open();
+        write_koshi_config(&scene.config_directory, config_text);
+        write_koshi_config(
+            scene
+                .caller_config_file_path
+                .parent()
+                .expect("the caller's folder"),
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+        );
+        let remote_listen_setting = load_remote_listen_setting(&scene.config_file_path);
+        let RemoteListenSetting::Invalid { config_error } = &remote_listen_setting else {
+            panic!("the setting is not valid, got {remote_listen_setting:?}");
+        };
+        assert!(
+            config_error.starts_with(expected_error_start),
+            "{config_error}"
+        );
+
+        assert_eq!(
+            scene.serve(true),
+            RouterResult::RemotePortRefused {
+                open_refusal: format!(
+                    "{} gives no remote listen address that can be used: {config_error}",
+                    scene.config_file_path.display()
+                ),
+                is_remote_access_enabled: false,
+                remote_port: None,
+            }
+        );
+        assert_serves(&scene.remote_state, None);
+
+        let remote_port = scene.open_port();
+        assert_eq!(
+            scene.serve(true),
+            scene.build_open_result(
+                &remote_port,
+                RemoteAddressSave::Unneeded(remote_listen_setting)
+            )
+        );
+        assert_serves(&scene.remote_state, Some(&remote_port));
+        assert_eq!(
+            std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
+            config_text
+        );
+    }
+}
+
+#[test]
+fn the_callers_file_names_the_address_only_when_the_routers_has_no_line() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    write_koshi_config(&scene.config_directory, "version 2\n");
+    let caller_config_text = "version 2\nremote-listen \"127.0.0.1:0\"\n";
+    write_koshi_config(
+        scene
+            .caller_config_file_path
+            .parent()
+            .expect("the caller's folder"),
+        caller_config_text,
+    );
+
+    let open_result = scene.serve(false);
+
+    let remote_port = scene.get_open_port();
+    let saved_setting = RemoteListenSetting::Address(remote_port.remote_listen_address);
+    assert_eq!(
+        open_result,
+        scene.build_open_result(&remote_port, RemoteAddressSave::Saved)
+    );
+    assert_eq!(
+        load_remote_listen_setting(&scene.config_file_path),
+        saved_setting
+    );
+    assert_eq!(
+        std::fs::read_to_string(&scene.caller_config_file_path).expect("the koshi.kdl reads"),
+        caller_config_text
+    );
+}
+
+#[test]
+fn a_callers_setting_that_is_not_valid_is_refused_by_name() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    write_koshi_config(
+        scene
+            .caller_config_file_path
+            .parent()
+            .expect("the caller's folder"),
+        "version 2\nremote-listen \"127.0.0.1:99999\"\n",
+    );
+
+    let open_result = scene.serve(true);
+
+    let RouterResult::RemotePortRefused { open_refusal, .. } = open_result else {
+        panic!("the request is refused, got {open_result:?}");
+    };
+    assert!(
+        open_refusal.starts_with(&format!(
+            "{} gives no remote listen address that can be used: ",
+            scene.caller_config_file_path.display()
+        )),
+        "{open_refusal}"
+    );
+    assert_serves(&scene.remote_state, None);
+}
+
+#[test]
+fn a_line_that_cannot_be_written_leaves_the_port_open_and_says_why() {
+    // A folder stands where the config lock file goes.
+    let mut scene = OpenRequestScene::with_no_port_open();
+    std::fs::create_dir_all(scene.config_directory.join(".migration.lock"))
+        .expect("the folder in the lock file's place is made");
+    write_koshi_config(
+        scene
+            .caller_config_file_path
+            .parent()
+            .expect("the caller's folder"),
+        "version 2\nremote-listen \"127.0.0.1:0\"\n",
+    );
+
+    let open_result = scene.serve(false);
+
+    let remote_port = scene.get_open_port();
+    let RouterResult::RemotePortOpen {
+        config_file: Some(config_file),
+        ..
+    } = &open_result
+    else {
+        panic!("the port opens, got {open_result:?}");
+    };
+    let RemoteAddressSave::Failed { save_error } = &config_file.address_save else {
+        panic!("the save fails, got {open_result:?}");
+    };
+    assert_eq!(
+        open_result,
+        scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Failed {
+                save_error: save_error.clone(),
+            }
+        )
+    );
+    assert_serves(&scene.remote_state, Some(&remote_port));
+}
+
+#[test]
+fn a_line_that_is_there_needs_no_write_in_a_folder_that_takes_none() {
+    // A folder stands where the config lock file goes.
+    let mut scene = OpenRequestScene::with_no_port_open();
+    std::fs::create_dir_all(scene.config_directory.join(".migration.lock"))
+        .expect("the folder in the lock file's place is made");
+    write_koshi_config(
+        &scene.config_directory,
+        "version 2\nremote-listen \"127.0.0.1:0\"\n",
+    );
+
+    let open_result = scene.serve(false);
+
+    let remote_port = scene.get_open_port();
+    assert_eq!(
+        open_result,
+        scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                0
+            ))))
+        )
+    );
+}
+
+#[test]
+fn a_named_address_that_does_not_open_names_the_port_that_is_still_open() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    let remote_port = scene.open_port();
+    let occupied_listener = TcpListener::bind("127.0.0.1:0").expect("hold a loopback address");
+    let occupied_address = occupied_listener
+        .local_addr()
+        .expect("read the held address");
+    let bind_error = TcpListener::bind(occupied_address).expect_err("the address is held");
+    write_koshi_config(
+        &scene.config_directory,
+        &format!("version 2\nremote-listen \"{occupied_address}\"\n"),
+    );
+
+    assert_eq!(
+        scene.serve(false),
+        RouterResult::RemotePortRefused {
+            open_refusal: format!(
+                "the remote listener could not open {occupied_address}: {bind_error}"
+            ),
+            is_remote_access_enabled: true,
+            remote_port: Some(remote_port.clone()),
+        }
+    );
+    assert_serves(&scene.remote_state, Some(&remote_port));
+}
+
+#[test]
+fn a_router_with_no_config_directory_opens_the_callers_address_and_saves_nothing() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    write_koshi_config(
+        scene
+            .caller_config_file_path
+            .parent()
+            .expect("the caller's folder"),
+        "version 2\nremote-listen \"127.0.0.1:0\"\n",
+    );
+
+    let open_result = serve_open_remote_port(
+        &mut scene.remote_state,
+        None,
+        Some(&scene.caller_config_file_path),
+        false,
+        &build_unread_executable_watch(),
+        &scene.router_events_sender,
+    );
+
+    assert_eq!(
+        open_result,
+        RouterResult::RemotePortOpen {
+            remote_port: scene.get_open_port(),
+            has_default_port_failed: false,
+            config_file: None,
+        }
+    );
+}
+
+#[test]
+fn the_loop_does_not_end_idle_while_a_remote_port_is_open() {
+    let runtime_directory = build_test_runtime_directory();
+    let held_runtime_directory = runtime_directory.path().to_path_buf();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &runtime_directory.path().join("data"));
+    open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let loop_events_sender = router_events_sender.clone();
+    let loop_thread = std::thread::spawn(move || {
+        run_dispatch_loop(
+            &held_runtime_directory,
+            None,
+            &build_test_executable_watch(),
+            None,
+            &loop_events_sender,
+            &router_events_receiver,
+            &RouterRequestGate::default(),
+            TEST_IDLE_EXIT_DURATION,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut RouterSessions::from_session_registry(SessionRegistry::new()),
+            &mut remote_state,
+        )
+    });
+
+    // Many idle windows pass before the request arrives, and the loop serves it.
+    std::thread::sleep(TEST_IDLE_EXIT_DURATION * 5);
+    let (response_sender, response_receiver) = mpsc::channel();
+    router_events_sender
+        .send(RouterEvent::Request {
+            request_kind: RouterRequestKind::RemoteStatus,
+            response_sender,
+        })
+        .expect("the loop runs");
+    let status_result = response_receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the loop answers");
+    assert!(
+        matches!(
+            status_result,
+            RouterResult::RemoteStatus {
+                is_listening: true,
+                ..
+            }
+        ),
+        "{status_result:?}"
+    );
+    router_events_sender
+        .send(RouterEvent::RestartDue)
+        .expect("the loop runs");
+    assert_eq!(
+        loop_thread.join().expect("the loop ends"),
+        RouterExit::Restart
+    );
 }
 
 #[test]
@@ -9611,7 +10172,7 @@ fn an_address_that_cannot_be_taken_writes_no_record_of_the_answer() {
 
     assert_eq!(
         open_result,
-        build_expected_refusal(&format!(
+        Err(format!(
             "the remote listener could not open {occupied_socket_address}: {bind_error}"
         ))
     );
@@ -9650,7 +10211,7 @@ fn a_certificate_that_cannot_be_read_refuses_the_open_and_names_the_address() {
 
         assert_eq!(
             open_result,
-            build_expected_refusal(&format!(
+            Err(format!(
                 "the remote listener could not open {refused_address}: {certificate_error}"
             ))
         );
@@ -9688,10 +10249,7 @@ fn a_record_that_cannot_be_written_gives_the_port_back() {
         &router_events_sender,
     );
 
-    assert_eq!(
-        open_result,
-        build_expected_refusal(&record_write_error.to_string())
-    );
+    assert_eq!(open_result, Err(record_write_error.to_string()));
     assert!(remote_state.serving_remote_listener.is_none());
 }
 
@@ -9702,25 +10260,15 @@ fn taking_the_address_writes_the_record_and_serves_on_it() {
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_closed_remote_state(None, &data_directory);
 
-    let open_result = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let remote_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
 
     let (_certificate_file, disk_certificate_fingerprint) =
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
-    let serving_listener = remote_state
-        .serving_remote_listener
-        .as_ref()
-        .expect("the port is served");
     assert_eq!(
-        open_result,
-        RouterResult::RemoteEnabled {
-            remote_listen_address: serving_listener.listen_address,
-            certificate_fingerprint: disk_certificate_fingerprint.clone(),
-        }
-    );
-    assert_eq!(
-        serving_listener.certificate_fingerprint,
+        remote_port.certificate_fingerprint,
         disk_certificate_fingerprint
     );
+    assert_serves(&remote_state, Some(&remote_port));
     assert!(
         is_remote_access_enabled(&data_directory),
         "the remote access record is written in the data directory"
@@ -9810,16 +10358,12 @@ fn a_bound_port_that_is_never_served_is_given_back() {
     // binds again after the drop.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    let (certificate_file, certificate_fingerprint) =
-        load_or_create_certificate(&data_directory).expect("this machine's certificate");
+    let identity =
+        load_remote_listener_identity(&data_directory).expect("this machine's certificate");
     let remote_listen_address = find_free_loopback_address();
 
-    let bound_listener = remote_listener::bind_remote_listener(
-        remote_listen_address,
-        &certificate_file,
-        certificate_fingerprint,
-    )
-    .expect("the port is taken");
+    let bound_listener = remote_listener::bind_remote_listener(remote_listen_address, identity)
+        .expect("the port is taken");
     drop(bound_listener);
 
     // The accept thread the bind started ends once its sender drops, and

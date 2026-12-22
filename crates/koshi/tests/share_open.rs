@@ -6,8 +6,7 @@
 //! the test starts or the one the command starts. A listen address a test names
 //! is a loopback port found by binding port `0` and releasing it, and another
 //! program can take it before the router binds it: a test that meets the
-//! refusal naming its port tries a new one. A test that answers the question
-//! reads the address the router took from the `koshi.kdl` it saved.
+//! refusal naming its port tries a new one.
 
 mod common;
 
@@ -21,8 +20,9 @@ use koshi_pty::working_directory::get_local_hostname;
 
 use common::{
     build_koshi_command_under_home, build_short_test_directory, connect_to_router,
-    resolve_config_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
-    start_router_process, terminate_process, write_test_config,
+    read_router_process_image_id, resolve_config_directory_under_home,
+    resolve_runtime_directory_under_home, send_router_request, start_router_process,
+    start_router_with_remote_access, terminate_process, write_test_config,
 };
 
 /// How many free ports a test tries before it gives up.
@@ -103,11 +103,13 @@ fn build_expected_loopback_block(
     koshi::output::render_remote_ready(
         None,
         &koshi::output::RemoteReady::On {
-            remote_listen_address,
-            host_addresses: Vec::new(),
-            host_name: get_local_hostname(),
-            certificate_fingerprint: certificate_fingerprint.to_string(),
-            notes: Vec::new(),
+            connect_target: koshi::output::ConnectTarget {
+                remote_listen_address,
+                host_addresses: Vec::new(),
+                host_name: get_local_hostname(),
+                certificate_fingerprint: certificate_fingerprint.to_string(),
+            },
+            remote_listen_notes: Vec::new(),
         },
     )
 }
@@ -126,8 +128,8 @@ fn a_remote_listen_added_or_changed_after_the_router_started_opens_with_no_resta
     let test_home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
     write_remote_listen_config(test_home_directory.path(), None);
-    let router = start_router_process(test_home_directory.path(), &runtime_directory);
-    drop(connect_to_router(&runtime_directory));
+    let _router = start_router_process(test_home_directory.path(), &runtime_directory);
+    let first_process_image_id = read_router_process_image_id(&runtime_directory);
 
     let mut opened_addresses: Vec<SocketAddr> = Vec::new();
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
@@ -136,7 +138,7 @@ fn a_remote_listen_added_or_changed_after_the_router_started_opens_with_no_resta
 
         let open_output = run_koshi(test_home_directory.path(), &["share", "open"]);
         if String::from_utf8_lossy(&open_output.stderr).contains(&format!(
-            "the port did not open: the remote listener could not open {remote_listen_address}: "
+            "the remote listener could not open {remote_listen_address}: "
         )) {
             continue;
         }
@@ -151,13 +153,10 @@ fn a_remote_listen_added_or_changed_after_the_router_started_opens_with_no_resta
         opened_addresses.push(remote_listen_address);
         if let [first_address, _] = opened_addresses[..] {
             TcpStream::connect(first_address).expect_err("the port that moved is closed");
-            let router_endpoint =
-                EndpointFile::load_from_path(&resolve_router_endpoint_path(&runtime_directory))
-                    .expect("the router is advertised");
             assert_eq!(
-                router_endpoint.process_id,
-                router.get_process_id(),
-                "one router opened both ports"
+                read_router_process_image_id(&runtime_directory),
+                first_process_image_id,
+                "one router opened both ports with no restart"
             );
             return;
         }
@@ -249,4 +248,65 @@ fn share_open_on_a_port_another_program_holds_prints_the_routers_reason() {
     );
     assert_eq!(String::from_utf8_lossy(&open_output.stdout), "");
     assert_eq!(open_output.status.code(), Some(RUNTIME_ACTION_EXIT_CODE));
+}
+
+#[test]
+fn share_open_after_the_line_was_deleted_keeps_the_port_and_does_not_write_the_line_back() {
+    let test_home_directory = build_short_test_directory();
+    let (_router, _router_connection, remote_listen_address, certificate_fingerprint) =
+        start_router_with_remote_access(
+            test_home_directory.path(),
+            &resolve_runtime_directory_under_home(test_home_directory.path()),
+            "",
+        );
+    write_remote_listen_config(test_home_directory.path(), None);
+    let config_file_path = resolve_config_file_path(test_home_directory.path());
+
+    let open_output = run_koshi(test_home_directory.path(), &["share", "open"]);
+
+    assert_eq!(
+        String::from_utf8_lossy(&open_output.stdout),
+        format!(
+            "{}{} names no remote listen address, and the running router listens on the remote \
+             listen address {remote_listen_address}. Add `remote-listen \
+             \"{remote_listen_address}\"` to that file to open the port each time koshi starts, or \
+             run `koshi restart-servers` to close it.\n",
+            build_expected_loopback_block(remote_listen_address, &certificate_fingerprint),
+            config_file_path.display()
+        )
+    );
+    assert_eq!(open_output.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&config_file_path).expect("the koshi.kdl reads"),
+        "version 2\n"
+    );
+}
+
+#[test]
+fn share_open_with_a_line_that_is_not_valid_names_the_line_and_opens_nothing() {
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
+    let config_text = "version 2\nremote-listen \"desk:7654\"\n";
+    write_test_config(test_home_directory.path(), config_text);
+    let config_file_path = resolve_config_file_path(test_home_directory.path());
+
+    let open_output = run_koshi(test_home_directory.path(), &["share", "open"]);
+    end_advertised_router(&runtime_directory);
+
+    let error_text = String::from_utf8_lossy(&open_output.stderr).into_owned();
+    assert!(
+        error_text.ends_with(&format!(
+            "koshi: remote access stays off, and the port did not open: {} gives no remote listen \
+             address that can be used: line 2, column 1: ignored `remote-listen`: `desk:7654` is \
+             not an IP address and port, such as `192.0.2.20:7654`; fix or delete that line. Run \
+             `koshi share open` once that is fixed.\n",
+            config_file_path.display()
+        )),
+        "{error_text}"
+    );
+    assert_eq!(open_output.status.code(), Some(RUNTIME_ACTION_EXIT_CODE));
+    assert_eq!(
+        std::fs::read_to_string(&config_file_path).expect("the koshi.kdl reads"),
+        config_text
+    );
 }

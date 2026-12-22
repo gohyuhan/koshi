@@ -32,8 +32,9 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
-use crate::share::{find_config_mismatch, read_router_configured_address};
-use koshi_link::config::{AppConfigOutcome, LoadedAppConfig};
+use crate::share::{find_config_mismatch, load_own_setting};
+use koshi_ipc::router::RemoteListenSetting;
+use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
@@ -350,17 +351,18 @@ impl DoctorContext {
             .as_deref()
             .map(|config_directory| config_directory.join("koshi.kdl"));
         let remote_config_mismatch = match &router_remote_status {
-            RunningRouterRemoteStatus::Answered(remote_access_status) => find_config_mismatch(
-                remote_access_status.remote_listen_address,
-                remote_access_status.config_file_path.as_deref(),
-                read_router_configured_address(
-                    remote_access_status.config_file_path.as_deref(),
+            RunningRouterRemoteStatus::Answered(remote_access_status) => {
+                let router_config_file_path = remote_access_status.config_file_path.as_deref();
+                find_config_mismatch(
+                    remote_access_status.remote_listen_address,
+                    remote_access_status.is_listening,
+                    router_config_file_path,
+                    &router_config_file_path
+                        .map_or(RemoteListenSetting::Unset, load_remote_listen_setting),
                     config_file_path.as_deref(),
-                    server_config.remote_listen_address,
-                ),
-                config_file_path.as_deref(),
-                server_config.remote_listen_address,
-            ),
+                    &load_own_setting(router_config_file_path, config_file_path.as_deref()),
+                )
+            }
             RunningRouterRemoteStatus::NotRunning
             | RunningRouterRemoteStatus::OlderBuild
             | RunningRouterRemoteStatus::PreviousRelease
@@ -985,11 +987,18 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
                 router_config_file_path.display()
             ),
             ConfigMismatch::FileChanged {
-                configured_address: Some(_),
+                remote_listen_setting: RemoteListenSetting::Address(_),
                 ..
             } => "run: koshi share open".to_string(),
             ConfigMismatch::FileChanged {
-                configured_address: None,
+                config_file_path,
+                remote_listen_setting: RemoteListenSetting::Invalid { .. },
+            } => format!(
+                "fix remote-listen in {}, then run: koshi share open",
+                config_file_path.display()
+            ),
+            ConfigMismatch::FileChanged {
+                remote_listen_setting: RemoteListenSetting::Unset,
                 ..
             }
             | ConfigMismatch::OtherFile {

@@ -28,7 +28,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_PROTOCOL_VERSION,
 };
 use koshi_ipc::router::{
-    resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionSelector,
+    resolve_router_endpoint_path, RemotePort, RouterRequestKind, RouterResult, SessionSelector,
 };
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transport::{build_frame_halves, Connection};
@@ -2145,12 +2145,17 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
         match send_router_request(
             &mut router_connection,
             RouterRequestKind::OpenRemotePort {
-                remote_listen_address: Some(remote_listen_address),
+                caller_config_file_path: None,
+                is_default_port_approved: false,
             },
         ) {
-            RouterResult::RemoteEnabled {
-                remote_listen_address,
-                certificate_fingerprint,
+            RouterResult::RemotePortOpen {
+                remote_port:
+                    RemotePort {
+                        remote_listen_address,
+                        certificate_fingerprint,
+                    },
+                ..
             } => {
                 let created_session = create_session(&mut router_connection);
                 let session_id = created_session.session_id;

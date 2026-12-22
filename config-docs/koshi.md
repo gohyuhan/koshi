@@ -1468,11 +1468,14 @@ This only says where the sockets go. Nobody else reaches them until
 does nothing else: writing this line opens no port and makes this machine
 reachable by nobody. The port opens the first time you run `koshi share open` or
 `koshi share grant`, and on every start after that. When the file has no such
-line, those commands ask before they open a port, and then write the line, as
-`koshi share grant` in `cli.md` shows.
+line and no port is open, those commands ask before they open a port. The router
+then adds the line at the end of the file, as `koshi share grant` in `cli.md`
+shows. It never changes a line that is there.
 The value is an IP address and a port: IPv4 such as `192.0.2.20:7654`, or
 IPv6 in brackets such as `[::1]:7654`. A host name, such as
-`laptop.local:7654`, is ignored with a warning, and nothing binds. `0.0.0.0`
+`laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi share
+open` and `koshi share grant` then open and move nothing, and name that line
+until you fix or delete it. `0.0.0.0`
 and `[::]` accept connections on every IPv4 or IPv6 address of this machine.
 `koshi share grant` and `koshi share open` then name each of those addresses
 in their connect command, as `koshi share grant` in `cli.md` shows.
@@ -1481,13 +1484,17 @@ The router reads this line when it starts. To apply a line you add or change
 while the router runs, run `koshi share open`: the port opens on the new address
 or moves to it, with no restart, and connections that are open stay open. If you
 remove the line, the port closes after `koshi restart-servers`, which restarts
-every session and the router with their panes kept. `koshi doctor` compares the
+every session and the router with their panes kept. Until then the port stays
+open, and `koshi share open` does not write the line back. The router keeps
+running while the port is open, with no session running too. `koshi doctor` compares the
 address of the router with the line, and names the step when the two differ.
 
 The router reads the `koshi.kdl` of the environment that started it. When it
 reads another `koshi.kdl` than the `koshi` command you run, the port opens on the
-address in the router's file, and the message names both files. The line to
-change is the one in the router's file.
+address in the router's file, and the message names both files when their
+addresses differ. The line to change is the one in the router's file. When that
+file has no line, the port opens on the address in the command's file, and the
+router adds the line to its own file.
 
 `allow-other-users` is a separate switch, about other users logged in to this
 same machine. Neither key turns the other on.

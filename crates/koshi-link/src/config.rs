@@ -47,12 +47,14 @@ use koshi_config::parser::ParsedConfigFile;
 use koshi_config::profile::{parse_profile, ProfileError};
 use koshi_config::theme::parse_theme;
 use koshi_config::types::{ClientConfig, ServerConfig, DEFAULT_THEME_NAME};
+use koshi_ipc::router::RemoteListenSetting;
 use koshi_layout::template::ProfileTemplate;
 use koshi_observability::logging::{LogFileOwner, LoggingParameters};
 #[cfg(unix)]
 use koshi_runtime::ipc_server::{OtherUsers, OtherUsersSetting};
 
 use crate::error::CliError;
+use crate::remote_client::{wait_for_file_lock, STORE_LOCK_TIMEOUT_DURATION};
 
 #[cfg(test)]
 mod tests;
@@ -442,6 +444,46 @@ pub fn load_server_config_file(app_config_path: &Path) -> ServerConfig {
             .into_iter()
             .collect(),
     )
+}
+
+/// What the `remote-listen` line of the `koshi.kdl` at `app_config_path` says
+/// right now. Reads and parses the file on each call.
+///
+/// The first `remote-listen` line decides, as in every read of `koshi.kdl`.
+///
+/// Example: a second line `remote-listen "desk:7654"` gives `Invalid` with
+/// ``line 2, column 1: ignored `remote-listen`: `desk:7654` is not an IP address
+/// and port, such as `192.0.2.20:7654`; fix or delete that line``.
+#[must_use]
+pub fn load_remote_listen_setting(app_config_path: &Path) -> RemoteListenSetting {
+    let app_config_file = match load_app_config_at(app_config_path).0.app_config_outcome {
+        AppConfigOutcome::Absent => return RemoteListenSetting::Unset,
+        AppConfigOutcome::Unreadable { read_error_text } => {
+            return RemoteListenSetting::Invalid {
+                config_error: format!("it cannot be read: {read_error_text}"),
+            }
+        }
+        AppConfigOutcome::Refused { config_error } => {
+            return RemoteListenSetting::Invalid {
+                config_error: format!("it is not valid: {config_error}"),
+            }
+        }
+        AppConfigOutcome::Parsed { app_config_file } => app_config_file,
+    };
+    if let Some(listen_address) = app_config_file.layer.remote_listen_address.flatten() {
+        return RemoteListenSetting::Address(listen_address);
+    }
+    // The parser drops a `remote-listen` line it cannot use, with this warning.
+    match app_config_file
+        .parse_warnings
+        .iter()
+        .find(|parse_warning| parse_warning.contains("ignored `remote-listen`: "))
+    {
+        Some(parse_warning) => RemoteListenSetting::Invalid {
+            config_error: format!("{parse_warning}; fix or delete that line"),
+        },
+        None => RemoteListenSetting::Unset,
+    }
 }
 
 /// The `allow-other-users` answer for one text of `koshi.kdl`.
@@ -976,9 +1018,10 @@ pub fn resolve_config_write_path(config_path: &Path) -> Result<Option<PathBuf>, 
 }
 
 /// Opens `<config_directory>/.migration.lock`, creating it with mode `0600` on
-/// Unix, and takes its exclusive lock. A config migration and every change of
-/// one setting each hold it while they write. `Ok(None)` when
-/// `config_directory` does not exist.
+/// Unix, and takes its exclusive lock, waiting up to
+/// [`STORE_LOCK_TIMEOUT_DURATION`] for another koshi to finish its change. A
+/// config migration and every change of one setting each hold it while they
+/// write. `Ok(None)` when `config_directory` does not exist.
 ///
 /// # Errors
 /// Returns [`CliError::Config`] with `<directory> is not a directory`,
@@ -1019,11 +1062,14 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
             .map_err(|open_error| CliError::Config {
                 detail: format!("open {}: {open_error}", migration_lock_path.display()),
             })?;
-    migration_lock_file
-        .lock()
-        .map_err(|lock_error| CliError::Config {
-            detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
-        })?;
+    wait_for_file_lock(
+        &migration_lock_file,
+        STORE_LOCK_TIMEOUT_DURATION,
+        "another koshi is changing the config files; try again",
+    )
+    .map_err(|lock_error| CliError::Config {
+        detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
+    })?;
     Ok(Some(migration_lock_file))
 }
 
@@ -1035,7 +1081,8 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
 /// to leave the file as it is. `is_setting_listed` says whether the settings
 /// read from the resulting text hold the change. The file is replaced
 /// atomically, through a symbolic link's target
-/// ([`resolve_config_write_path`]). `setting_name` is the key that the errors
+/// ([`resolve_config_write_path`]). A file that was replaced counts as changed
+/// when its folder cannot be synced to disk, which logs a warning. `setting_name` is the key that the errors
 /// name, such as `open-url-schemes`.
 ///
 /// # Errors
@@ -1098,11 +1145,25 @@ fn update_app_config_file(
     let Some(changed_config_text) = changed_config_text else {
         return Ok(());
     };
-    koshi_storage::atomic::write_atomic(&config_write_path, changed_config_text.as_bytes()).map_err(
-        |write_error| CliError::Config {
-            detail: format!("write {}: {write_error}", config_write_path.display()),
-        },
-    )
+    let Err(write_error) =
+        koshi_storage::atomic::write_atomic(&config_write_path, changed_config_text.as_bytes())
+    else {
+        return Ok(());
+    };
+    // `write_atomic` syncs the folder after it replaces the file.
+    let has_replaced_file = fs::read_to_string(&config_write_path)
+        .is_ok_and(|written_config_text| written_config_text == changed_config_text);
+    if has_replaced_file {
+        tracing::warn!(
+            config_path = %config_write_path.display(),
+            %write_error,
+            "the config file was replaced, and its folder could not be synced to disk"
+        );
+        return Ok(());
+    }
+    Err(CliError::Config {
+        detail: format!("write {}: {write_error}", config_write_path.display()),
+    })
 }
 
 /// `config_text` with `added_node_text` and a line break after it, on a line
@@ -1148,85 +1209,54 @@ pub fn add_open_url_scheme_to_config(
     )
 }
 
-/// Write `remote-listen "<listen_address>"` into the `koshi.kdl` in
-/// `config_directory`, as `update_app_config_file` writes it, and hand back
-/// the address the file names then:
-///
-/// 1. A file with no `remote-listen` line gains that line at its end.
-/// 2. A first `remote-listen` line that names no IP address and port, or names
-///    port `0`, takes `listen_address` as its value. Every other byte of the
-///    file stays.
-/// 3. A first line that names another address and port leaves the file as it
-///    is, and that address comes back.
+/// Add the line `remote-listen "<listen_address>"` at the end of the
+/// `koshi.kdl` in `config_directory`, as `update_app_config_file` writes it, and
+/// say whether the line was added. A file that has a `remote-listen` line,
+/// whatever it names, stays as it is and gives `false`.
 ///
 /// # Errors
 /// What `update_app_config_file` gives.
-pub fn save_remote_listen_to_config(
+pub fn add_remote_listen_to_config(
     config_directory: &Path,
     listen_address: SocketAddr,
-) -> Result<SocketAddr, CliError> {
-    let mut saved_listen_address = listen_address;
+) -> Result<bool, CliError> {
+    let mut has_added_line = false;
     update_app_config_file(
         config_directory,
         "remote-listen",
-        |config_text| set_remote_listen_in_config_text(config_text, listen_address),
-        |app_config_layer| match app_config_layer.remote_listen_address.flatten() {
-            Some(named_listen_address) => {
-                saved_listen_address = named_listen_address;
-                true
-            }
-            None => false,
+        |config_text| {
+            let changed_config_text =
+                add_remote_listen_to_config_text(config_text, listen_address)?;
+            has_added_line = changed_config_text.is_some();
+            Ok(changed_config_text)
         },
+        // The file has a line of its own, or the one added here.
+        |_| true,
     )?;
-    Ok(saved_listen_address)
+    Ok(has_added_line)
 }
 
-/// `config_text` with its first top-level `remote-listen` line naming
-/// `listen_address`, or with that line as a new last line when it has none.
-/// `Ok(None)` when the line already names an IP address and a port other than
-/// `0`. Every other byte stays.
+/// `config_text` with `remote-listen "<listen_address>"` as a new last line.
+/// `Ok(None)` when it has a top-level `remote-listen` line. Every other byte
+/// stays.
 ///
-/// Example: `version 2\nremote-listen "desk:7654" // home\n` and `0.0.0.0:7654`
-/// give `version 2\nremote-listen "0.0.0.0:7654" // home\n`.
+/// Example: `version 2\n` and `0.0.0.0:7654` give
+/// `version 2\nremote-listen "0.0.0.0:7654"\n`.
 ///
 /// # Errors
 /// `Err(())` for a text that is not KDL.
-fn set_remote_listen_in_config_text(
+fn add_remote_listen_to_config_text(
     config_text: &str,
     listen_address: SocketAddr,
 ) -> Result<Option<String>, ()> {
     let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
-    let Some(listen_node) = config_document
-        .nodes()
-        .iter()
-        .find(|config_node| config_node.name().value() == "remote-listen")
-    else {
-        return Ok(Some(append_config_node(
-            config_text,
-            &format!("remote-listen \"{listen_address}\""),
-        )));
-    };
-    let named_listen_address: Option<SocketAddr> = match listen_node.entries() {
-        [address_entry] if address_entry.name().is_none() => address_entry
-            .value()
-            .as_string()
-            .and_then(|address_text| address_text.parse().ok()),
-        _ => None,
-    };
-    if named_listen_address.is_some_and(|named_listen_address| named_listen_address.port() != 0) {
+    if config_document.get("remote-listen").is_some() {
         return Ok(None);
     }
-    let name_span = listen_node.name().span();
-    let value_start = name_span.offset() + name_span.len();
-    let value_end = listen_node
-        .entries()
-        .last()
-        .map_or(value_start, |last_entry| {
-            last_entry.span().offset() + last_entry.span().len()
-        });
-    let mut updated_config_text = config_text.to_string();
-    updated_config_text.replace_range(value_start..value_end, &format!(" \"{listen_address}\""));
-    Ok(Some(updated_config_text))
+    Ok(Some(append_config_node(
+        config_text,
+        &format!("remote-listen \"{listen_address}\""),
+    )))
 }
 
 /// `config_text` with `url_scheme` added to its first top-level

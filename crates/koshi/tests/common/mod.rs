@@ -5,7 +5,8 @@
 //! a test pane runs.
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
-//! `terminal_client` runs a `koshi` command on a pseudo terminal, on Unix only.
+//! `terminal_client` runs a `koshi` command on a pseudo terminal.
+//! [`RouterStartedByClient`] ends a router that such a command started.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
 //! below read what it did. [`spawn_stand_in_remote_server`] answers each remote
 //! connection with the frames a test gives it, and
@@ -24,6 +25,9 @@ pub mod in_process_session;
 pub mod session_connection;
 #[cfg(unix)]
 pub mod terminal_client;
+#[cfg(windows)]
+#[path = "terminal_client_windows.rs"]
+pub mod terminal_client;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -39,12 +43,12 @@ use koshi_core::ids::SessionId;
 use koshi_core::process::{ShellKind, SpawnSpec};
 use koshi_host::process_tree;
 use koshi_ipc::endpoint::EndpointFile;
-use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
+use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer, ServerStore};
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
-    resolve_router_endpoint_path, RouterRequest, RouterRequestKind, RouterResponse, RouterResult,
-    SessionAddress, SessionSelector,
+    resolve_router_endpoint_path, RemotePort, RouterRequest, RouterRequestKind, RouterResponse,
+    RouterResult, SessionAddress, SessionSelector,
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
@@ -733,10 +737,24 @@ pub fn start_router_process(home_directory: &Path, runtime_directory: &Path) -> 
 /// Open a connection to the router serving `runtime_directory`, with its
 /// handshake already done, retrying until one answers.
 pub fn connect_to_router(runtime_directory: &Path) -> Connection {
+    wait_for_router_hello(runtime_directory).0
+}
+
+/// The id of the process image of the router serving `runtime_directory`. A
+/// restart changes it, also one that keeps the process id.
+pub fn read_router_process_image_id(runtime_directory: &Path) -> ProcessImageId {
+    wait_for_router_hello(runtime_directory)
+        .1
+        .expect("a router of this build names its image")
+}
+
+/// The connection of [`connect_to_router`], and the process image id the
+/// router named in its Hello.
+fn wait_for_router_hello(runtime_directory: &Path) -> (Connection, Option<ProcessImageId>) {
     let wait_deadline = Instant::now() + WAIT_DURATION;
     loop {
-        if let Some(connection) = try_connect_to_router(runtime_directory) {
-            return connection;
+        if let Some(connection_and_image_id) = try_connect_to_router(runtime_directory) {
+            return connection_and_image_id;
         }
         assert!(
             Instant::now() < wait_deadline,
@@ -754,7 +772,7 @@ pub fn connect_to_router(runtime_directory: &Path) -> Connection {
 /// another writes its own endpoint file a moment after it binds, so a Hello
 /// carrying the older file's token is refused; the next attempt reads the new
 /// file.
-fn try_connect_to_router(runtime_directory: &Path) -> Option<Connection> {
+fn try_connect_to_router(runtime_directory: &Path) -> Option<(Connection, Option<ProcessImageId>)> {
     let router_endpoint_file =
         EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory)).ok()?;
     let mut connection = Connection::connect(&router_endpoint_file.socket_address).ok()?;
@@ -765,7 +783,9 @@ fn try_connect_to_router(runtime_directory: &Path) -> Option<Connection> {
     connection.send(&hello_request).ok()?;
     let router_response: RouterResponse = connection.recv().ok()?;
     match router_response.answer_result {
-        RouterResult::Hello { .. } => Some(connection),
+        RouterResult::Hello {
+            process_image_id, ..
+        } => Some((connection, process_image_id)),
         RouterResult::Error(_) => None,
         unexpected_result => panic!("the Hello was answered with {unexpected_result:?}"),
     }
@@ -803,7 +823,7 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 /// then `remote_config_text`, such as `remote-reconnect #false` and a line
 /// break. The port is found by binding port `0` and releasing it, and another
 /// program can take it before the router binds it. A router that answers the
-/// switch with anything else than `RemoteEnabled` is ended, and the next try
+/// switch with anything else than `RemotePortOpen` is ended, and the next try
 /// writes a new port.
 ///
 /// # Panics
@@ -833,12 +853,17 @@ pub fn start_router_with_remote_access(
         match send_router_request(
             &mut router_connection,
             RouterRequestKind::OpenRemotePort {
-                remote_listen_address: Some(remote_listen_address),
+                caller_config_file_path: None,
+                is_default_port_approved: false,
             },
         ) {
-            RouterResult::RemoteEnabled {
-                remote_listen_address,
-                certificate_fingerprint,
+            RouterResult::RemotePortOpen {
+                remote_port:
+                    RemotePort {
+                        remote_listen_address,
+                        certificate_fingerprint,
+                    },
+                ..
             } => {
                 return (
                     router,
@@ -913,6 +938,24 @@ pub fn build_no_such_session_result(session_id: SessionId) -> RouterResult {
         code: IpcErrorCode::NotFound,
         message: format!("no session {session_id} is running"),
     })
+}
+
+/// The router serving `runtime_directory`, which a command started on finding
+/// none running. Dropping it ends the process the router endpoint
+/// file names, and does nothing when that file cannot be read.
+pub struct RouterStartedByClient {
+    pub runtime_directory: PathBuf,
+}
+
+impl Drop for RouterStartedByClient {
+    fn drop(&mut self) {
+        let Ok(router_endpoint) =
+            EndpointFile::load_from_path(&resolve_router_endpoint_path(&self.runtime_directory))
+        else {
+            return;
+        };
+        terminate_process(router_endpoint.process_id);
+    }
 }
 
 /// A `koshi` client the test started. Dropping it ends the process.

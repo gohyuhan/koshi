@@ -16,7 +16,7 @@
 //! open while its session keeps emitting events.
 
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::*;
 
@@ -1415,22 +1415,20 @@ fn build_accepting_listener(listener: TcpListener) -> StoppableTcpListener {
 }
 
 #[test]
-fn a_certificate_no_tls_configuration_accepts_takes_no_port() {
+fn bytes_that_are_no_certificate_give_no_listener_identity() {
     let certificate_file = CertificateFile {
         file_format: CERTIFICATE_FILE_FORMAT,
         cert_der: vec![1, 2, 3],
         key_der: vec![4, 5, 6],
     };
 
-    let Err(bind_error) = bind_remote_listener(
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        &certificate_file,
-        "a".repeat(64),
-    ) else {
+    let Err(identity_error) =
+        RemoteListenerIdentity::from_certificate_file(&certificate_file, "a".repeat(64))
+    else {
         panic!("bytes that are not a certificate build no TLS configuration");
     };
 
-    assert_eq!(bind_error.kind(), io::ErrorKind::Other);
+    assert_eq!(identity_error.kind(), io::ErrorKind::Other);
 }
 
 /// The bytes of one TLS record carrying a ClientHello that offers TLS 1.2

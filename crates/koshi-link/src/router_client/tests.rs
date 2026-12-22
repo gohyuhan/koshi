@@ -524,7 +524,7 @@ fn a_refused_restart_reports_the_reason_the_router_gave() {
 }
 
 #[test]
-fn a_router_on_this_build_has_its_unknown_kind_refusal_left_alone() {
+fn a_router_of_another_build_with_this_version_is_named_with_restart_servers() {
     let runtime_directory = build_test_runtime_directory();
     let router_thread = spawn_fake_router(
         runtime_directory.path(),
@@ -547,7 +547,14 @@ fn a_router_on_this_build_has_its_unknown_kind_refusal_left_alone() {
     else {
         panic!("expected IpcUnavailable, got {router_restart_error:?}");
     };
-    assert_eq!(error_detail, "this build has no request kind named Restart");
+    assert_eq!(
+        error_detail,
+        format!(
+            "this build has no request kind named Restart — the running router is another build of \
+             koshi {}; run: koshi restart-servers",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     router_thread.join().expect("the stand-in router exits");
 }
 

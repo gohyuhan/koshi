@@ -1363,7 +1363,10 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
     doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
-        configured_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
+        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from((
+            [127, 0, 0, 1],
+            7654,
+        ))),
     });
 
     assert_eq!(
@@ -1389,7 +1392,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
         RunningRouterRemoteStatus::Answered(build_remote_access_status(1));
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
-        configured_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
+        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
     });
 
     assert_eq!(
@@ -1410,12 +1413,26 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
 
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
-        configured_address: None,
+        remote_listen_setting: RemoteListenSetting::Unset,
     });
     assert_eq!(
         check_remote_listener(&doctor_context).help,
         Some("run: koshi restart-servers".to_string()),
         "a restart closes a port no file names"
+    );
+
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        remote_listen_setting: RemoteListenSetting::Invalid {
+            config_error: "line 2, column 1: ignored `remote-listen`".to_string(),
+        },
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context).help,
+        Some(format!(
+            "fix remote-listen in {}, then run: koshi share open",
+            build_router_config_file_path().display()
+        ))
     );
 }
 
@@ -1432,7 +1449,7 @@ fn remote_listener_names_both_files_when_the_router_reads_another_one() {
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::OtherFile {
         router_config_file_path: Some(build_router_config_file_path()),
         config_file_path: Some(config_file_path.clone()),
-        configured_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
+        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
     });
 
     assert_eq!(

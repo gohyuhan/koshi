@@ -336,35 +336,6 @@ pub struct RemoteAccessStatus {
     pub remote_connection_count: usize,
 }
 
-impl RemoteAccessStatus {
-    /// The status a [`RouterResult::RemoteStatus`] answer carries.
-    ///
-    /// # Errors
-    /// Every other answer, handed back unchanged.
-    pub fn from_router_result(
-        router_result: RouterResult,
-    ) -> Result<RemoteAccessStatus, RouterResult> {
-        match router_result {
-            RouterResult::RemoteStatus {
-                remote_listen_address,
-                config_file_path,
-                is_remote_access_enabled,
-                is_listening,
-                certificate_fingerprint,
-                remote_connection_count,
-            } => Ok(RemoteAccessStatus {
-                remote_listen_address,
-                config_file_path,
-                is_remote_access_enabled,
-                is_listening,
-                certificate_fingerprint,
-                remote_connection_count,
-            }),
-            other_router_result => Err(other_router_result),
-        }
-    }
-}
-
 /// What asking the running router for its remote access status produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunningRouterRemoteStatus {
@@ -424,18 +395,30 @@ pub fn query_running_router_remote_status(
         Some(answer_deadline),
     ) {
         Ok(None) => return RunningRouterRemoteStatus::NotRunning,
-        Ok(Some(router_result)) => match RemoteAccessStatus::from_router_result(router_result) {
-            Ok(remote_access_status) => {
-                return RunningRouterRemoteStatus::Answered(remote_access_status)
-            }
-            Err(RouterResult::Error(refusal)) if refusal.code == IpcErrorCode::UnsupportedKind => {
-                return RunningRouterRemoteStatus::OlderBuild
-            }
-            Err(RouterResult::Error(refusal)) => refusal.message,
-            Err(unexpected_router_result) => talk::ROUTER_PEER_WORDS
-                .build_unexpected_reply_error(&unexpected_router_result)
-                .to_string(),
-        },
+        Ok(Some(RouterResult::RemoteStatus {
+            remote_listen_address,
+            config_file_path,
+            is_remote_access_enabled,
+            is_listening,
+            certificate_fingerprint,
+            remote_connection_count,
+        })) => {
+            return RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
+                remote_listen_address,
+                config_file_path,
+                is_remote_access_enabled,
+                is_listening,
+                certificate_fingerprint,
+                remote_connection_count,
+            })
+        }
+        Ok(Some(RouterResult::Error(refusal))) if refusal.code == IpcErrorCode::UnsupportedKind => {
+            return RunningRouterRemoteStatus::OlderBuild
+        }
+        Ok(Some(RouterResult::Error(refusal))) => refusal.message,
+        Ok(Some(unexpected_router_result)) => talk::ROUTER_PEER_WORDS
+            .build_unexpected_reply_error(&unexpected_router_result)
+            .to_string(),
         Err(CliError::PreviousReleaseServer { .. }) => {
             return RunningRouterRemoteStatus::PreviousRelease
         }
@@ -924,10 +907,11 @@ fn exchange_router_request_on_connection(
 /// [`MAX_REPORTED_TEXT_BYTE_COUNT`](koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT) of
 /// what the router sent.
 ///
-/// Only [`IpcErrorCode::UnsupportedKind`] is restated, and only when the
-/// router reports a build other than this one: the sentence then names both
-/// builds and ends `run: koshi restart-servers`. Every answer that is not a
-/// refusal passes through unchanged.
+/// Only [`IpcErrorCode::UnsupportedKind`] is restated, and the sentence ends
+/// `run: koshi restart-servers`. A router that reports another version gives a
+/// sentence that names both. A router that reports this version is another
+/// build of it, and the sentence says so. Every answer that is not a refusal
+/// passes through unchanged.
 ///
 /// `router_version` is the build the router reported in its Hello.
 fn rewrite_router_result_for_build(
@@ -939,17 +923,24 @@ fn rewrite_router_result_for_build(
         return router_result;
     };
     let sanitized_refusal_message = sanitize_reported_text(&refusal.message);
-    if refusal.code != IpcErrorCode::UnsupportedKind || router_version == current_build_version {
+    if refusal.code != IpcErrorCode::UnsupportedKind {
         return RouterResult::Error(IpcErrorPayload {
             code: refusal.code,
             message: sanitized_refusal_message,
         });
     }
+    let build_difference = if router_version == current_build_version {
+        format!("the running router is another build of koshi {current_build_version}")
+    } else {
+        format!(
+            "the running router is koshi {router_version} and this command is koshi \
+             {current_build_version}"
+        )
+    };
     RouterResult::Error(IpcErrorPayload {
         code: refusal.code,
         message: format!(
-            "{sanitized_refusal_message} — the running router is koshi {router_version} \
-             and this command is koshi {current_build_version}; run: koshi restart-servers"
+            "{sanitized_refusal_message} — {build_difference}; run: koshi restart-servers"
         ),
     })
 }
