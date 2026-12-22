@@ -399,9 +399,8 @@ pub struct Server {
     /// that leaves keeps its entries.
     pub(crate) last_operator_by_pane_id: HashMap<PaneId, PaneOperator>,
     /// The text of the last pane copy per session, in UTF-8, at most
-    /// `max-copy-bytes` while `pane-clipboard-writes` allows writes. An image
-    /// swap carries the map ([`carry_out`](Self::carry_out),
-    /// [`resume`](Self::resume)).
+    /// `max-copy-bytes` while `pane-clipboard-writes` allows writes. The text
+    /// stays in memory and is dropped on restart.
     pub(crate) kept_clipboard_text_by_session_id: HashMap<SessionId, String>,
     /// The client whose keys, paste, or binding write last reached each pane
     /// ([`record_pane_typist`](Self::record_pane_typist)), by pane. An entry

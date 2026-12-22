@@ -730,7 +730,7 @@ fn fit_clipboard_read_outcome_in_reply_frame(
     let ClipboardReadOutcome::Text { clipboard_text } = &outcome else {
         return outcome;
     };
-    if clipboard_read_reply_byte_count(clipboard_text) > MAX_FRAME_BYTE_COUNT as usize {
+    if compute_clipboard_read_reply_byte_count(clipboard_text) > MAX_FRAME_BYTE_COUNT as usize {
         return ClipboardReadOutcome::Refused {
             refusal: ClipboardReadRefusal::ReplyTooLarge {
                 maximum_reply_byte_count: MAX_FRAME_BYTE_COUNT as usize,
@@ -742,7 +742,7 @@ fn fit_clipboard_read_outcome_in_reply_frame(
 
 /// The JSON byte count of a clipboard read reply frame that carries
 /// `clipboard_text`.
-fn clipboard_read_reply_byte_count(clipboard_text: &str) -> usize {
+fn compute_clipboard_read_reply_byte_count(clipboard_text: &str) -> usize {
     struct ByteCounter(usize);
     impl std::io::Write for ByteCounter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
