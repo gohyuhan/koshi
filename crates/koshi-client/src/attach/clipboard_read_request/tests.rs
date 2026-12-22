@@ -392,7 +392,7 @@ fn run_without_link_releases_a_clipboard_reader_from_the_previous_connection() {
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
-    let result = viewer.run_without_link_on_uplink_with_clipboard_reads(
+    let reconnect_outcome = viewer.run_without_link_on_uplink_with_clipboard_reads(
         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
         vec![finished_event, quit_event],
         attempt_rejoin,
@@ -400,7 +400,10 @@ fn run_without_link_releases_a_clipboard_reader_from_the_previous_connection() {
         &mut clipboard_read_requests,
     );
 
-    assert_eq!(result.err(), Some(AttachmentEnding::LeftWhileReconnecting));
+    assert_eq!(
+        reconnect_outcome.err(),
+        Some(AttachmentEnding::LeftWhileReconnecting)
+    );
     assert_eq!(clipboard_read_requests.active_reader_count, 0);
     assert!(matches!(
         request_receiver.try_recv(),
