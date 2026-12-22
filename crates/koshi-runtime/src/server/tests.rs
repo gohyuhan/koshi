@@ -38,6 +38,7 @@ use koshi_core::notification::{
     NotificationSubject,
 };
 use koshi_core::process::PtySize;
+use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_layout::mode::LayoutMode;
 use koshi_layout::tree::LayoutNode;
@@ -50,7 +51,9 @@ use koshi_terminal::graphics::{
 use koshi_test_support::fake_pty::FakePtyBackend;
 
 use super::*;
-use crate::runtime::bus::tests::build_test_pane_placement_committed;
+use crate::runtime::bus::tests::{
+    build_test_copy, build_test_copy_event, build_test_pane_placement_committed,
+};
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::command::tests::{
     attach_client_through_server, build_floating_new_pane_args, build_tab, create_floating_pane,
@@ -63,33 +66,29 @@ use crate::runtime::render_schedule::tests::{
 use crate::runtime::saved_view::SavedView;
 
 impl Server {
-    /// Every host-write byte that `delivery_receiver`, a subscription that
-    /// views `client_id`, hands the thread that writes its connection, read
-    /// the way that thread reads it: after each delivery it reads, it takes
-    /// every byte that waits, and a [`Delivery::HostWrite`] clears the queued
-    /// wake first. Every other delivery read is dropped. `None` when no byte
-    /// is taken, which a subscription the bus removed matches too.
+    /// The frames of every host write that `delivery_receiver`, a subscription
+    /// that views `client_id`, hands the thread that writes its connection,
+    /// read the way that thread reads it: after each delivery it reads, it
+    /// takes every host write that waits, and a [`Delivery::HostWrite`] clears
+    /// the queued wake first. Every other delivery read is dropped. `None`
+    /// when no host write is taken, which a subscription the bus removed
+    /// matches too.
     pub(crate) fn take_host_writes(
         &self,
         client_id: ClientId,
         delivery_receiver: &DeliveryReceiver,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Vec<SessionEvent>> {
         let writer_handoff = self
             .find_subscriber_id_by_client_id(client_id)
             .and_then(|subscriber_id| self.event_bus.find_writer_handoff(subscriber_id))?;
-        let mut taken_host_write_bytes: Option<Vec<u8>> = None;
+        let mut taken_host_write_events = Vec::new();
         for delivery in delivery_receiver.try_iter() {
             if delivery == Delivery::HostWrite {
                 writer_handoff.clear_queued_wake();
             }
-            let host_write_bytes = writer_handoff.take_host_write_bytes();
-            if !host_write_bytes.is_empty() {
-                taken_host_write_bytes
-                    .get_or_insert_with(Vec::new)
-                    .extend(host_write_bytes);
-            }
+            taken_host_write_events.extend(writer_handoff.take_host_write_events());
         }
-        taken_host_write_bytes
+        (!taken_host_write_events.is_empty()).then_some(taken_host_write_events)
     }
 
     /// Borrow what this session and its clients' writing threads share about
@@ -1161,8 +1160,8 @@ fn a_host_write_queues_its_wake_ahead_of_the_next_frame() {
     let (mut server, client_id) = boot_server();
     let (delivery_receiver, writer_handoff) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
-    // An OSC 52 copy of "hello", as `copy_to_clipboard` queues it.
-    assert!(server.queue_host_write(client_id, &HostWrite::from_clipboard_copy("c", b"hello")));
+    // A copy of "hello", as `copy_to_clipboard` queues it.
+    assert!(server.queue_host_write(client_id, build_test_copy("c", b"hello")));
     let expected_render_snapshot = server.build_snapshot(client_id).expect("frame");
 
     server.push_frames(Instant::now());
@@ -1175,8 +1174,8 @@ fn a_host_write_queues_its_wake_ahead_of_the_next_frame() {
         ]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        b"\x1b]52;c;aGVsbG8=\x07"
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"hello")]
     );
 }
 
@@ -1184,7 +1183,7 @@ fn a_host_write_queues_its_wake_ahead_of_the_next_frame() {
 fn a_host_write_for_a_client_with_no_subscriber_is_dropped() {
     let (mut server, client_id) = boot_server();
 
-    assert!(!server.queue_host_write(client_id, &HostWrite::from_clipboard_copy("c", b"hello")));
+    assert!(!server.queue_host_write(client_id, build_test_copy("c", b"hello")));
 
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
@@ -1199,22 +1198,13 @@ fn a_detach_leaves_the_waiting_bytes_to_the_connection_writer_and_adds_none() {
     let (delivery_receiver, writer_handoff) = server.subscribe(remote_client_id, 60, None);
     server.handle_attach_answer_received(remote_client_id);
     let subscriber_id = server.subscriptions[0].subscriber_id;
-    assert!(server.queue_host_write(
-        remote_client_id,
-        &HostWrite::from_clipboard_copy("c", b"one")
-    ));
-    assert!(server.queue_host_write(
-        remote_client_id,
-        &HostWrite::from_clipboard_copy("p", b"two")
-    ));
+    assert!(server.queue_host_write(remote_client_id, build_test_copy("c", b"one")));
+    assert!(server.queue_host_write(remote_client_id, build_test_copy("p", b"two")));
 
     let _ = server.handle_client_detach(remote_client_id);
 
     assert!(!server.event_bus.has_subscriber(subscriber_id));
-    assert!(!server.queue_host_write(
-        remote_client_id,
-        &HostWrite::from_clipboard_copy("c", b"three")
-    ));
+    assert!(!server.queue_host_write(remote_client_id, build_test_copy("c", b"three")));
     assert_eq!(
         delivery_receiver
             .try_iter()
@@ -1223,8 +1213,11 @@ fn a_detach_leaves_the_waiting_bytes_to_the_connection_writer_and_adds_none() {
         1
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        b"\x1b]52;c;b25l\x07\x1b]52;p;dHdv\x07"
+        writer_handoff.take_host_write_events(),
+        vec![
+            build_test_copy_event("c", b"one"),
+            build_test_copy_event("p", b"two"),
+        ]
     );
 }
 

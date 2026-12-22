@@ -22,13 +22,13 @@
 //!   The copy goes to the pane's operator, or, with no operator, to the one
 //!   client attached to its session when the session holds exactly one. A
 //!   recipient on another machine, or on this machine when the stand-in found
-//!   no real tool, gets the copy as an `OSC 52` host write. A recipient on
+//!   no real tool, takes the copy and writes its own clipboard. A recipient on
 //!   this machine with a real tool gets it through the real tool. The
 //!   stand-in runs the real tool with the same arguments and the same input
-//!   whenever one exists. When a terminal took the copy as an `OSC 52` host
-//!   write, the stand-in hides the real tool's error text and exits with code
-//!   0. Otherwise the stand-in exits with the real tool's exit code. When the
-//!   session refuses the copy and no real tool exists, the stand-in prints
+//!   whenever one exists. When a terminal took the copy, the stand-in hides
+//!   the real tool's error text and exits with code 0, also when no real tool
+//!   exists. Otherwise the stand-in exits with the real tool's exit code. When
+//!   the session refuses the copy and no real tool exists, the stand-in prints
 //!   the reason and exits with code 1. The stand-in holds every byte it read
 //!   for the real tool: at most `max-copy-bytes` plus one part and one byte
 //!   while the session takes the parts. The bytes of a copy pick no type:
@@ -43,14 +43,6 @@
 //!   standard input untouched: a clear, a copy whose arguments name another
 //!   type than plain text, such as `xclip -target image/png`, and every
 //!   argument the stand-in does not read.
-//!
-//! The real tool of a copy runs whenever one exists. When a terminal took the
-//! copy as an `OSC 52` host write, the stand-in hides the real tool's error
-//! text and exits with code 0. Otherwise the stand-in exits with the real
-//! tool's exit code. When no real tool exists and a terminal took the copy as
-//! an `OSC 52` host write, the stand-in exits with code 0. When no real tool
-//! exists and the session refuses the copy, the stand-in prints the reason and
-//! exits with code 1.
 //!
 //! Example: `printf hi | xclip -selection clipboard` in a pane whose operator
 //! is a terminal on another machine puts `hi` on that terminal's clipboard
@@ -197,20 +189,19 @@ pub fn run_viewer_tool(tool_name: &str) -> ExitCode {
 ///    [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`] bytes, or the argument text.
 ///    When the session did not take the whole copy and did not refuse it, the
 ///    stand-in runs the real tool when one exists and exits with its exit
-///    code. When a terminal took the whole copy as an `OSC 52` host write, the
-///    stand-in runs the real tool when one exists, hides its error text, and
-///    exits with code 0. When the session refused the copy, the stand-in runs
-///    the real tool when one exists and exits with its exit code; with no
-///    real tool it prints the refusal reason and exits with code 1. When the
-///    session took the whole copy and gave no answer, the stand-in prints that
-///    failure and exits with code 1, and the real tool does not run.
+///    code. When a terminal took the whole copy, the stand-in runs the real
+///    tool when one exists, hides its error text, and exits with code 0. When
+///    the session refused the copy, the stand-in runs the real tool when one
+///    exists and exits with its exit code; with no real tool it prints the
+///    refusal reason and exits with code 1. When the session took the whole
+///    copy and gave no answer, the stand-in prints that failure and exits with
+///    code 1, and the real tool does not run.
 /// 4. The real tool of a copy of standard input reads every byte the stand-in
 ///    read, before any newline was trimmed, then the rest of standard input.
 ///    The stand-in exits with the real tool's exit code, or with 128 plus the
 ///    number of the signal that ended it. The real tool of a copy of argument
-///    text runs in place of this process unless a terminal took the copy as an
-///    `OSC 52` host write; then the stand-in waits for it and exits with code
-///    0.
+///    text runs in place of this process unless a terminal took the copy; then
+///    the stand-in waits for it and exits with code 0.
 /// 5. A failed read of standard input prints the failure and exits with
 ///    code 1, also after the real tool ran.
 ///
@@ -896,9 +887,8 @@ fn is_plain_text_type(content_type: &str) -> bool {
 /// What became of a copy that [`route_copy_input`] handed to the session.
 #[derive(Debug)]
 enum CopyRouting {
-    /// A terminal took the copy as an `OSC 52` host write. The stand-in runs
-    /// the real tool when one exists, hides its error text, and exits with
-    /// code 0.
+    /// A terminal took the copy. The stand-in runs the real tool when one
+    /// exists, hides its error text, and exits with code 0.
     TookByTerminal,
     /// The session did not take or refuse the copy. The stand-in runs the real
     /// tool when one exists and exits with its exit code and error text.
@@ -1000,10 +990,10 @@ fn route_copy_input(
 ///    step 1 opens it.
 /// 3. [`CopyRouting::NotTakenByTerminal`] when the bytes read are not UTF-8,
 ///    when asking the session fails before it took the whole copy, and when
-///    the session answers that the copy was not taken as an OSC 52 host write
-///    or refused. [`CopyRouting::Refused`] carries the typed refusal when the
-///    session refuses the copy. The exchange closes, and the session drops
-///    every part it holds.
+///    the session answers that no terminal took the copy.
+///    [`CopyRouting::Refused`] carries the typed refusal when the session
+///    refuses the copy. The exchange closes, and the session drops every part
+///    it holds.
 /// 4. [`CopyRouting::Unanswered`] when the session took the whole copy and
 ///    its answer did not come ([`classify_copy_failure`]).
 ///

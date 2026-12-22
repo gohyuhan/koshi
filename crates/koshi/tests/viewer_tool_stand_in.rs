@@ -324,22 +324,35 @@ fn attach_client_from_another_machine(
     forward_session_events(session_frame_reader, client_frame_writer)
 }
 
-/// The bytes of the next host write among `session_events`, the session
-/// events a client reads. Every other event before it is passed over.
+/// Assert that the next clipboard copy among `session_events`, the session
+/// events a client reads, is `copied_bytes` for the clipboard from `session`'s
+/// root pane. Every other event before it is passed over.
 ///
 /// # Panics
-/// When no host write comes within [`WAIT_DURATION`].
+/// When no copy comes within [`WAIT_DURATION`], and when another copy comes.
 #[cfg(unix)]
-fn wait_for_next_host_write(session_events: &std::sync::mpsc::Receiver<SessionEvent>) -> Vec<u8> {
+fn assert_next_clipboard_copy(
+    session: &RunningSession,
+    session_events: &std::sync::mpsc::Receiver<SessionEvent>,
+    copied_bytes: &[u8],
+) {
     let wait_deadline = Instant::now() + WAIT_DURATION;
-    loop {
+    let clipboard_copy = loop {
         let session_event = session_events
             .recv_timeout(wait_deadline.saturating_duration_since(Instant::now()))
-            .expect("the session writes the copy to the client's terminal");
-        if let SessionEvent::HostWrite { host_write_bytes } = session_event {
-            return host_write_bytes;
+            .expect("the session sends the copy to the client");
+        if let SessionEvent::ClipboardCopyRequested { .. } = session_event {
+            break session_event;
         }
-    }
+    };
+    assert_eq!(
+        clipboard_copy,
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: session.list_pane_ids()[0],
+            clipboard_targets: "c".to_string(),
+            copied_bytes: copied_bytes.to_vec(),
+        }
+    );
 }
 
 #[cfg(unix)]
@@ -491,10 +504,7 @@ fn a_copy_in_a_pane_only_a_client_on_another_machine_focuses_reaches_that_client
         stand_in_fixture.read_recorded_file("input.bin"),
         Some(b"hi\n".to_vec())
     );
-    assert_eq!(
-        wait_for_next_host_write(&remote_session_events),
-        b"\x1b]52;c;aGk=\x07"
-    );
+    assert_next_clipboard_copy(&session, &remote_session_events, b"hi");
 }
 
 #[cfg(unix)]
@@ -523,10 +533,7 @@ fn a_copy_a_terminal_takes_runs_the_real_tool_hides_its_error_text_and_exits_zer
         stand_in_fixture.read_recorded_file("input.bin"),
         Some(b"hi\n".to_vec())
     );
-    assert_eq!(
-        wait_for_next_host_write(&remote_session_events),
-        b"\x1b]52;c;aGk=\x07"
-    );
+    assert_next_clipboard_copy(&session, &remote_session_events, b"hi");
 }
 
 #[cfg(unix)]
@@ -546,10 +553,7 @@ fn a_copy_a_terminal_takes_runs_with_no_real_tool_and_exits_zero() {
 
     assert_eq!(stand_in_output.status.code(), Some(0));
     assert_eq!(stand_in_output.stderr, b"");
-    assert_eq!(
-        wait_for_next_host_write(&remote_session_events),
-        b"\x1b]52;c;aGk=\x07"
-    );
+    assert_next_clipboard_copy(&session, &remote_session_events, b"hi");
 }
 
 #[cfg(unix)]
@@ -577,10 +581,7 @@ fn a_copy_of_argument_text_a_terminal_takes_runs_the_real_tool_and_exits_zero() 
         stand_in_fixture.read_recorded_file("input.bin"),
         Some(Vec::new())
     );
-    assert_eq!(
-        wait_for_next_host_write(&remote_session_events),
-        b"\x1b]52;c;aGkgdGhlcmU=\x07"
-    );
+    assert_next_clipboard_copy(&session, &remote_session_events, b"hi there");
 }
 
 #[cfg(unix)]
@@ -612,10 +613,7 @@ fn a_copy_that_is_not_utf8_runs_the_real_tool_and_reaches_no_client() {
         &build_root_pane_variables(&session),
     );
     assert_eq!(utf8_stand_in_output.status.code(), Some(0));
-    assert_eq!(
-        wait_for_next_host_write(&remote_session_events),
-        b"\x1b]52;c;b2s=\x07"
-    );
+    assert_next_clipboard_copy(&session, &remote_session_events, b"ok");
 }
 
 #[cfg(unix)]
@@ -671,8 +669,8 @@ fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_runs_the_real_tool_wi
 
 #[cfg(unix)]
 #[test]
-fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_without_a_real_tool_reaches_that_client_by_osc_52(
-) {
+fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_without_a_real_tool_reaches_that_client()
+{
     let session = start_session_allowing_pane_clipboard_writes();
     let local_client = attach_test_client(&session);
     let stand_in_fixture = build_stand_in_fixture("xclip", None);
@@ -687,10 +685,7 @@ fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_without_a_real_tool_r
 
     assert_eq!(stand_in_output.status.code(), Some(0));
     assert_eq!(stand_in_output.stderr, b"");
-    assert_eq!(
-        wait_for_next_host_write(&local_client.session_events),
-        b"\x1b]52;c;aGk=\x07"
-    );
+    assert_next_clipboard_copy(&session, &local_client.session_events, b"hi");
 }
 
 #[cfg(unix)]

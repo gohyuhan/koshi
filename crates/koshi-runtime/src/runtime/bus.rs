@@ -13,11 +13,11 @@
 //! `EventBus::try_send_mouse_answer` puts one round of mouse answers on it,
 //! `EventBus::try_send_client_action_request` puts one viewer-local action
 //! the subscriber's client is asked to run on it,
-//! `EventBus::queue_host_write` adds bytes aimed at that subscriber's own
-//! terminal to its waiting host writes, and `EventBus::try_send_switch` puts
-//! the session that subscriber's client moves to on its queue, and
-//! `EventBus::send_command_rejection` puts the session's rejection of a
-//! command from that subscriber's client on it. Delivery never blocks the
+//! `EventBus::queue_host_write` adds a clipboard copy or a notification aimed
+//! at that subscriber's own machine to its waiting host writes, and
+//! `EventBus::try_send_switch` puts the session that subscriber's client moves
+//! to on its queue, and `EventBus::send_command_rejection` puts the session's
+//! rejection of a command from that subscriber's client on it. Delivery never blocks the
 //! dispatcher: a subscriber whose receiver was dropped is removed on the next
 //! publish.
 //!
@@ -50,7 +50,7 @@
 //! resync snapshot when it is paused. Until the mark is taken, the session
 //! builds that subscriber no frame and no resync snapshot.
 //!
-//! Host-write bytes never wait for room on the queue. They wait in the
+//! Host writes never wait for room on the queue. They wait in the
 //! subscriber's [`WriterHandoff`], which the thread that writes the
 //! subscriber's connection empties before each delivery it reads. A
 //! [`Delivery::HostWrite`] on the queue only wakes that thread, and a full
@@ -75,8 +75,8 @@
 //!
 //! A subscriber in another process works in the wire spellings from
 //! `koshi-ipc` instead. [`build_wire_event`] turns one queue item into the
-//! frame that client is sent, and [`build_wire_host_write_events`] turns the
-//! waiting host-write bytes into the frames that client is sent.
+//! frame that client is sent, and [`WriterHandoff::take_host_write_events`]
+//! turns the waiting host writes into the frames that client is sent.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -94,17 +94,21 @@ use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
     NotificationEntry, NotificationQueue, MAX_QUEUED_NOTIFICATION_COUNT,
 };
-use koshi_ipc::event::{HeldDownloadOffer, SessionEvent, MAX_HOST_WRITE_BYTE_COUNT};
+use koshi_ipc::event::{HeldDownloadOffer, SessionEvent};
+use koshi_ipc::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::snapshot::{Delivery, DownloadOfferDelivery, RenderSnapshot};
 
-use crate::runtime::clipboard::encode_osc52_copy;
 use crate::runtime::delivery_queue::{create_delivery_queue, DeliveryReceiver, DeliverySender};
 use crate::runtime::event::{EndingNotice, SessionEnding};
 
 /// How many undelivered items one subscriber's queue holds. Anything put on a
 /// full queue is dropped for that subscriber, apart from a command rejection.
 pub(crate) const SUBSCRIBER_QUEUE_CAPACITY: usize = 1024;
+
+/// The most bytes several waiting host writes of one subscriber hold together:
+/// 12 MiB. One host write waits alone at any size.
+pub(crate) const MAX_WAITING_HOST_WRITE_BYTE_COUNT: usize = 12 * 1024 * 1024;
 
 /// The most runs of command rejections one desynced subscriber holds: 256,
 /// the most entries a client's notification queue holds.
@@ -182,14 +186,14 @@ struct Subscriber {
 
 /// What the bus leaves beside one subscriber's queue for the thread that
 /// writes that subscriber's client connection: the host writes that wait for
-/// the terminal the client runs in, and whether a frame or resync snapshot
+/// the machine the client runs on, and whether a frame or resync snapshot
 /// found the queue full.
 ///
-/// The host writes are whole `OSC 52` sequences, oldest first. The bus adds to
-/// them, and the writing thread takes all of them before each delivery it
-/// reads. The bus marks a frame owed when a frame or resync snapshot finds the
-/// queue full, and the writing thread takes the mark after each delivery it
-/// reads ([`take_owed_frame_mark`](Self::take_owed_frame_mark)).
+/// The host writes wait oldest first. The bus adds to them, and the writing
+/// thread takes all of them before each delivery it reads. The bus marks a frame
+/// owed when a frame or resync snapshot finds the queue full, and the writing
+/// thread takes the mark after each delivery it reads
+/// ([`take_owed_frame_mark`](Self::take_owed_frame_mark)).
 #[derive(Debug, Default)]
 pub struct WriterHandoff {
     /// The host writes that wait, oldest first.
@@ -205,68 +209,66 @@ pub struct WriterHandoff {
     is_frame_owed: Mutex<bool>,
 }
 
-/// One write for the terminal a client runs in: a whole escape sequence the
-/// bus hands to that terminal as host-write bytes.
-#[derive(Debug, Clone)]
-pub(crate) struct HostWrite {
-    /// What the write is.
-    kind: HostWriteKind,
-    /// The whole sequence.
-    host_write_bytes: Vec<u8>,
-}
-
-/// What a [`HostWrite`] is.
+/// One write for the machine a client runs on: a clipboard copy, or bytes for
+/// the client's terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum HostWriteKind {
-    /// An `OSC 52` clipboard copy setting `sorted_clipboard_targets`, in byte
-    /// order: targets `pc` are kept as `cp`.
+pub(crate) enum HostWrite {
+    /// A copy for the client's clipboard.
     ClipboardCopy {
-        /// The clipboard targets the sequence sets, in byte order.
-        sorted_clipboard_targets: Vec<u8>,
+        /// The pane the copy was made in.
+        pane_id: PaneId,
+        /// The `OSC 52` targets of the copy, in byte order.
+        clipboard_targets: String,
+        /// The whole copy.
+        copied_bytes: Vec<u8>,
     },
-    /// A program notification relayed to the terminal.
-    ProgramNotification,
+    /// A program notification relayed to the client's terminal.
+    ProgramNotification {
+        /// The whole escape sequence.
+        host_write_bytes: Vec<u8>,
+    },
 }
 
 impl HostWrite {
-    /// The `OSC 52` sequence that [`encode_osc52_copy`] writes for
-    /// `clipboard_targets` and `copied_bytes`, with the targets it sets.
+    /// The copy `copied_bytes` that `pane_id` makes for `clipboard_targets`,
+    /// with the targets in byte order.
     ///
-    /// Example: `pc` and `hello` give the sequence `\x1b]52;pc;aGVsbG8=\x07`,
-    /// which sets the targets `cp`.
+    /// Example: the targets `pc` are kept as `cp`.
     #[must_use]
-    pub(crate) fn from_clipboard_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> HostWrite {
-        let mut sorted_clipboard_targets = clipboard_targets.as_bytes().to_vec();
-        sorted_clipboard_targets.sort_unstable();
-        HostWrite {
-            kind: HostWriteKind::ClipboardCopy {
-                sorted_clipboard_targets,
-            },
-            host_write_bytes: encode_osc52_copy(clipboard_targets, copied_bytes),
+    pub(crate) fn from_clipboard_copy(
+        pane_id: PaneId,
+        clipboard_targets: &str,
+        copied_bytes: Vec<u8>,
+    ) -> HostWrite {
+        let mut sorted_targets: Vec<char> = clipboard_targets.chars().collect();
+        sorted_targets.sort_unstable();
+        HostWrite::ClipboardCopy {
+            pane_id,
+            clipboard_targets: sorted_targets.into_iter().collect(),
+            copied_bytes,
         }
     }
 
-    /// The program notification sequence `host_write_bytes`.
-    ///
-    /// Example: `b"\x1b]9;done\x1b\\"` gives a write holding those bytes.
-    #[must_use]
-    pub(crate) fn from_program_notification(host_write_bytes: Vec<u8>) -> HostWrite {
-        HostWrite {
-            kind: HostWriteKind::ProgramNotification,
-            host_write_bytes,
+    /// How many bytes this write carries: the copy, or the escape sequence.
+    fn get_byte_count(&self) -> usize {
+        match self {
+            HostWrite::ClipboardCopy { copied_bytes, .. } => copied_bytes.len(),
+            HostWrite::ProgramNotification { host_write_bytes } => host_write_bytes.len(),
         }
     }
 
     /// Whether this write and `other_write` are clipboard copies setting the
     /// same targets.
     fn is_clipboard_copy_for_same_targets(&self, other_write: &HostWrite) -> bool {
-        match (&self.kind, &other_write.kind) {
+        match (self, other_write) {
             (
-                HostWriteKind::ClipboardCopy {
-                    sorted_clipboard_targets: own_targets,
+                HostWrite::ClipboardCopy {
+                    clipboard_targets: own_targets,
+                    ..
                 },
-                HostWriteKind::ClipboardCopy {
-                    sorted_clipboard_targets: other_targets,
+                HostWrite::ClipboardCopy {
+                    clipboard_targets: other_targets,
+                    ..
                 },
             ) => own_targets == other_targets,
             _ => false,
@@ -275,23 +277,55 @@ impl HostWrite {
 }
 
 impl WriterHandoff {
-    /// Take the bytes of every host write that waits, oldest first, and leave
-    /// none. Empty when none waits.
+    /// Take every host write that waits, and leave none: the frames the client
+    /// is sent for them, oldest write first. Empty when none waits.
+    ///
+    /// A program notification is one [`SessionEvent::HostWrite`]. A clipboard
+    /// copy is one [`SessionEvent::ClipboardCopyPart`] for each run of
+    /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`] bytes before the last run, then
+    /// one [`SessionEvent::ClipboardCopyRequested`] with the last run.
+    ///
+    /// Example: a copy of 30000000 bytes is two `ClipboardCopyPart` frames of
+    /// 12582747 bytes, then one `ClipboardCopyRequested` frame of 4834506
+    /// bytes.
     ///
     /// # Panics
     /// When a thread panicked while it held the host writes.
     #[must_use]
-    pub fn take_host_write_bytes(&self) -> Vec<u8> {
-        let mut waiting_host_writes =
-            std::mem::take(&mut *self.host_writes.lock().expect("waiting host writes")).into_iter();
-        let Some(oldest_host_write) = waiting_host_writes.next() else {
-            return Vec::new();
-        };
-        let mut host_write_bytes = oldest_host_write.host_write_bytes;
+    pub fn take_host_write_events(&self) -> Vec<SessionEvent> {
+        let waiting_host_writes =
+            std::mem::take(&mut *self.host_writes.lock().expect("waiting host writes"));
+        let mut host_write_events = Vec::with_capacity(waiting_host_writes.len());
         for waiting_host_write in waiting_host_writes {
-            host_write_bytes.extend_from_slice(&waiting_host_write.host_write_bytes);
+            match waiting_host_write {
+                HostWrite::ClipboardCopy {
+                    pane_id,
+                    clipboard_targets,
+                    mut copied_bytes,
+                } => {
+                    let part_count =
+                        copied_bytes.len().saturating_sub(1) / MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
+                    let last_run_start = part_count * MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
+                    for part_bytes in
+                        copied_bytes[..last_run_start].chunks(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT)
+                    {
+                        host_write_events.push(SessionEvent::ClipboardCopyPart {
+                            copied_bytes: part_bytes.to_vec(),
+                        });
+                    }
+                    copied_bytes.drain(..last_run_start);
+                    host_write_events.push(SessionEvent::ClipboardCopyRequested {
+                        pane_id,
+                        clipboard_targets,
+                        copied_bytes,
+                    });
+                }
+                HostWrite::ProgramNotification { host_write_bytes } => {
+                    host_write_events.push(SessionEvent::HostWrite { host_write_bytes });
+                }
+            }
         }
-        host_write_bytes
+        host_write_events
     }
 
     /// Record that no [`Delivery::HostWrite`] waits on the subscriber's queue:
@@ -1111,8 +1145,8 @@ impl EventBus {
         self.find_subscriber_index(subscriber_id).is_some()
     }
 
-    /// Add `host_write` behind the host writes that wait for the terminal
-    /// subscriber `subscriber_id`'s client runs in, live or desynced alike. A
+    /// Add `host_write` behind the host writes that wait for the machine
+    /// subscriber `subscriber_id`'s client runs on, live or desynced alike. A
     /// waiting clipboard copy that sets the same clipboard targets, in any
     /// order, is removed first: `pc` and `cp` are the same targets, and `c`
     /// and `pc` are not. A program notification replaces no waiting write,
@@ -1124,11 +1158,11 @@ impl EventBus {
     ///
     /// When host writes the new write does not replace wait, and their bytes
     /// and the bytes of `host_write` together are more than
-    /// [`MAX_HOST_WRITE_BYTE_COUNT`], `host_write` is refused: no waiting host
-    /// write changes, no wake is queued, and a warning is logged. Example:
-    /// while a 7 MiB sequence for `c` waits, a 7 MiB sequence for `p` is
-    /// refused, and a 7 MiB sequence for `c` replaces the one that waits. A
-    /// sequence longer than [`MAX_HOST_WRITE_BYTE_COUNT`] waits when no host
+    /// [`MAX_WAITING_HOST_WRITE_BYTE_COUNT`], `host_write` is refused: no
+    /// waiting host write changes, no wake is queued, and a warning is logged.
+    /// Example: while a 7 MiB copy for `c` waits, a 7 MiB copy for `p` is
+    /// refused, and a 7 MiB copy for `c` replaces the one that waits. A copy
+    /// longer than [`MAX_WAITING_HOST_WRITE_BYTE_COUNT`] waits when no host
     /// write it does not replace waits.
     ///
     /// Returns `true` once `host_write` waits. Returns `false`, and adds
@@ -1146,7 +1180,7 @@ impl EventBus {
     pub(crate) fn queue_host_write(
         &mut self,
         subscriber_id: SubscriberId,
-        host_write: &HostWrite,
+        host_write: HostWrite,
     ) -> bool {
         let Some(subscriber_index) = self.find_subscriber_index(subscriber_id) else {
             return false;
@@ -1166,15 +1200,15 @@ impl EventBus {
                 .filter(|waiting_host_write| {
                     !host_write.is_clipboard_copy_for_same_targets(waiting_host_write)
                 })
-                .map(|waiting_host_write| waiting_host_write.host_write_bytes.len())
+                .map(HostWrite::get_byte_count)
                 .sum();
             if kept_byte_count > 0
-                && kept_byte_count + host_write.host_write_bytes.len() > MAX_HOST_WRITE_BYTE_COUNT
+                && kept_byte_count + host_write.get_byte_count() > MAX_WAITING_HOST_WRITE_BYTE_COUNT
             {
                 tracing::warn!(
                     subscriber_id = %subscriber_id,
                     waiting_byte_count = kept_byte_count,
-                    refused_byte_count = host_write.host_write_bytes.len(),
+                    refused_byte_count = host_write.get_byte_count(),
                     "host write refused; the client reads host writes slower than they arrive"
                 );
                 return false;
@@ -1182,7 +1216,7 @@ impl EventBus {
             waiting_host_writes.retain(|waiting_host_write| {
                 !host_write.is_clipboard_copy_for_same_targets(waiting_host_write)
             });
-            waiting_host_writes.push(host_write.clone());
+            waiting_host_writes.push(host_write);
         }
         if subscriber
             .writer_handoff
@@ -1208,7 +1242,7 @@ impl EventBus {
     /// subscriber's queue: `session_id`, and `owner_user_id`, the user id whose
     /// folder of the shared directory advertises it, or `None` for a lookup by
     /// id alone. The thread that writes the client's connection
-    /// writes the host-write bytes that waited before the switch was queued
+    /// writes the host writes that waited before the switch was queued
     /// ahead of it.
     ///
     /// Returns `true` once the switch is queued, `false` otherwise
@@ -1382,8 +1416,8 @@ fn hold_command_rejection(
 /// the id of the round it answers and that round's answers.
 ///
 /// A [`Delivery::HostWrite`] gives `None`: it only wakes the writing thread,
-/// and the waiting bytes go out as the frames [`build_wire_host_write_events`]
-/// lists.
+/// and the waiting host writes go out as the frames
+/// [`WriterHandoff::take_host_write_events`] lists.
 ///
 /// A [`Delivery::SwitchTo`] becomes [`SessionEvent::SwitchTo`] carrying the id
 /// of the session the client attaches to next and the user id whose shared
@@ -1578,28 +1612,6 @@ fn build_held_download_offer(download_offer_delivery: &DownloadOfferDelivery) ->
         download_id: TransferId::from_bytes(download_offer_delivery.download_id_bytes),
         offer_summary: download_offer_delivery.offer_summary.clone(),
     }
-}
-
-/// The frames one host write of `host_write_bytes` goes out as, in order: one
-/// [`SessionEvent::HostWritePart`] for each run of [`MAX_HOST_WRITE_BYTE_COUNT`]
-/// bytes before the last run, then one [`SessionEvent::HostWrite`] carrying the
-/// last run. Each frame carries a copy of its run.
-///
-/// Example: 30000000 bytes go out as two `HostWritePart` frames of 12582879
-/// bytes, then one `HostWrite` frame of 4834242 bytes. No bytes go out as one
-/// empty `HostWrite` frame.
-pub fn build_wire_host_write_events(
-    host_write_bytes: &[u8],
-) -> impl Iterator<Item = SessionEvent> + '_ {
-    let mut host_write_runs = host_write_bytes.chunks(MAX_HOST_WRITE_BYTE_COUNT);
-    let last_host_write_run = host_write_runs.next_back().unwrap_or_default();
-    host_write_runs
-        .map(|host_write_run| SessionEvent::HostWritePart {
-            host_write_bytes: host_write_run.to_vec(),
-        })
-        .chain(std::iter::once(SessionEvent::HostWrite {
-            host_write_bytes: last_host_write_run.to_vec(),
-        }))
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 //! a test pane runs.
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
+//! `terminal_client` runs `koshi attach` on a pseudo terminal, on Unix only.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
 //! below read what it did. [`spawn_stand_in_remote_server`] answers each remote
 //! connection with the frames a test gives it, and
@@ -21,6 +22,8 @@
 
 pub mod in_process_session;
 pub mod session_connection;
+#[cfg(unix)]
+pub mod terminal_client;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};

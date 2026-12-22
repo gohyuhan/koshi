@@ -111,7 +111,7 @@ use koshi_renderer::snapshot::{Delivery, ImagePlacementSnapshot, RenderSnapshot}
 use koshi_terminal::graphics::{DecodedAnimation, DecodedImage, ImageRecord};
 
 use crate::executable_watch::ExecutableWatch;
-use crate::runtime::bus::{build_wire_event, build_wire_host_write_events, WriterHandoff};
+use crate::runtime::bus::{build_wire_event, WriterHandoff};
 use crate::runtime::command::download_offer::{RemoteAttachment, RemoteGrant};
 use crate::runtime::delivery_queue::{DeliveryReceiver, PacedReceive, PaintedUpdateReport};
 use crate::runtime::event::{EndingNotice, RunningCount, RuntimeEvent, SessionEnding};
@@ -540,7 +540,7 @@ struct AttachedStream {
     client_id: ClientId,
     /// Deliveries waiting to be written to the client.
     deliveries: DeliveryReceiver,
-    /// The host-write bytes that wait for the client's own terminal, which the
+    /// The host writes that wait for the client's own terminal, which the
     /// writer takes before each delivery and before its last frame, and the
     /// owed-frame mark, which the writer takes after each delivery.
     writer_handoff: Arc<WriterHandoff>,
@@ -2188,11 +2188,11 @@ fn serve_connection(
 /// the queue busy, a `Pong` that falls due while the writing thread works on
 /// one frame goes out before the next frame is taken.
 ///
-/// Before each delivery it reads, the writing thread takes every byte in the
-/// stream's waiting host writes and writes them as the frames
-/// [`build_wire_host_write_events`] gives. A [`Delivery::HostWrite`] only
-/// wakes it for that. When the writing thread ends, it drops its queue's
-/// receiver, then clears the wake it did not read
+/// Before each delivery it reads, the writing thread takes the stream's
+/// waiting host writes and writes them as the frames
+/// [`WriterHandoff::take_host_write_events`] gives. A
+/// [`Delivery::HostWrite`] only wakes it for that. When the writing thread
+/// ends, it drops its queue's receiver, then clears the wake it did not read
 /// ([`WriterHandoff::clear_queued_wake`]). The next host write that the
 /// bus adds for this client then finds the receiver gone, and the bus takes
 /// none. Example: a write that fails on a large frame, with a wake queued
@@ -2247,9 +2247,9 @@ fn serve_connection(
 /// changes nothing.
 ///
 /// A detach the server starts closes the client's queue: the writing thread
-/// writes what is already queued and the waiting host-write bytes, then
+/// writes what is already queued and the waiting host writes, then
 /// [`SessionEvent::Detached`] as its last frame, and ends. A session ending at
-/// the same moment writes only the waiting host-write bytes, and the goodbye
+/// the same moment writes only the waiting host writes, and the goodbye
 /// is still what this client reads. The reading half keeps reading until the
 /// client closes its end, and that close reads as end of stream — a second
 /// detach for a client already gone. A `Leaving` request ends the reading half
@@ -2265,7 +2265,7 @@ fn serve_connection(
 ///
 /// `ending_notice` is what the session raises when it ends — see
 /// [`EndingNotice`]. The writing thread reads it at the top of each turn. It
-/// writes the waiting host-write bytes, then each
+/// writes the waiting host writes, then each
 /// [`SessionEvent::ClientActionRequested`] still queued, in queue order, then
 /// the frame the notice names, [`SessionEvent::Quit`] or
 /// [`SessionEvent::Restarting`]. Every other delivery still queued goes
@@ -2329,7 +2329,7 @@ fn stream_events(
         let mut paint_window = PaintWindow::new();
         let should_close_read_direction = loop {
             // The session is ending. This client is told at once: the
-            // host-write bytes that wait for it go out first, then each
+            // host writes that wait for it go out first, then each
             // viewer action request still queued, in queue order. Everything
             // else still queued goes unwritten. A queue the server already
             // closed detached this client before the session ended: its own
@@ -2459,7 +2459,7 @@ fn stream_events(
                     );
                 }),
                 // The wake is read. The top of the next turn writes the
-                // waiting bytes.
+                // waiting host writes.
                 Delivery::HostWrite => {
                     writer_handoff.clear_queued_wake();
                     continue;
@@ -3181,9 +3181,9 @@ fn build_detach_goodbye(is_link_lost: &AtomicBool) -> Option<SessionEvent> {
     Some(SessionEvent::Detached)
 }
 
-/// Take every host-write byte waiting in `writer_handoff` and send them as
-/// one host write, as [`send_host_write`] does. Sends nothing when no byte
-/// waits.
+/// Take every host write waiting in `writer_handoff` and send its frames, as
+/// [`WriterHandoff::take_host_write_events`] lists them. Sends nothing when
+/// none waits. The first failed write stops the sending.
 ///
 /// # Errors
 /// The [`IpcError`] of the first frame that could not be written.
@@ -3191,11 +3191,10 @@ fn send_waiting_host_writes(
     frame_writer: &mut FrameWriter,
     writer_handoff: &WriterHandoff,
 ) -> Result<(), IpcError> {
-    let host_write_bytes = writer_handoff.take_host_write_bytes();
-    if host_write_bytes.is_empty() {
-        return Ok(());
+    for host_write_event in writer_handoff.take_host_write_events() {
+        frame_writer.send(&host_write_event)?;
     }
-    send_host_write(frame_writer, &host_write_bytes)
+    Ok(())
 }
 
 /// Record in `paint_window` the update that `painted_update_sender` built
@@ -3359,24 +3358,6 @@ fn send_painted_update(
         }
     }
     Ok(true)
-}
-
-/// Send `host_write_bytes` as the frames [`build_wire_host_write_events`]
-/// lists: `HostWritePart` frames of
-/// [`MAX_HOST_WRITE_BYTE_COUNT`](koshi_ipc::event::MAX_HOST_WRITE_BYTE_COUNT)
-/// bytes, then one `HostWrite` frame with the bytes that are left. The first
-/// failed write stops the sending.
-///
-/// # Errors
-/// The [`IpcError`] of the first frame that could not be written.
-fn send_host_write(
-    frame_writer: &mut FrameWriter,
-    host_write_bytes: &[u8],
-) -> Result<(), IpcError> {
-    for host_write_event in build_wire_host_write_events(host_write_bytes) {
-        frame_writer.send(&host_write_event)?;
-    }
-    Ok(())
 }
 
 /// Send `released_image_content_ids` as `ImageContentReleased` frames of at

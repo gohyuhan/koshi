@@ -874,11 +874,12 @@ fn a_client_reads_the_quit_frame_alone_when_the_events_that_ended_the_session_ar
 #[test]
 fn host_writes_queued_before_the_session_ends_reach_the_client_ahead_of_its_last_frame() {
     // Both host writes wait behind one wake. The ending drops the placement
-    // and the wake, writes the waiting bytes as one host write, then the last
+    // and the wake, writes each waiting copy as its own frame, then the last
     // frame.
     use koshi_core::event::{Event, QuitCause};
 
-    use crate::runtime::bus::{EventBus, HostWrite};
+    use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event};
+    use crate::runtime::bus::EventBus;
 
     for (ending_event, ending_frame, directory_tag) in [
         (
@@ -896,12 +897,8 @@ fn host_writes_queued_before_the_session_ends_reach_the_client_ahead_of_its_last
         let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
         event_bus.release_attach_answer_hold(subscriber_id);
         event_bus.publish(&build_test_placement_event(TabId::new()));
-        assert!(
-            event_bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("c", b"one"))
-        );
-        assert!(
-            event_bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("p", b"two"))
-        );
+        assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
+        assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
         event_bus.publish(&ending_event);
 
@@ -911,12 +908,11 @@ fn host_writes_queued_before_the_session_ends_reach_the_client_ahead_of_its_last
                 delivery_receiver,
                 writer_handoff,
                 &ending_notice,
-                2
+                3
             ),
             vec![
-                SessionEvent::HostWrite {
-                    host_write_bytes: b"\x1b]52;c;b25l\x07\x1b]52;p;dHdv\x07".to_vec(),
-                },
+                build_test_copy_event("c", b"one"),
+                build_test_copy_event("p", b"two"),
                 ending_frame,
             ]
         );
@@ -983,14 +979,15 @@ fn viewer_action_requests_queued_before_the_session_ends_reach_the_client_ahead_
 fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_them() {
     // Both host writes wait behind one wake, which the switch and the closed
     // queue follow.
-    use crate::runtime::bus::{EventBus, HostWrite};
+    use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event};
+    use crate::runtime::bus::EventBus;
 
     let next_session_id = SessionId::new();
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    assert!(event_bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("c", b"one")));
-    assert!(event_bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("p", b"two")));
+    assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
+    assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
     assert!(event_bus.try_send_switch(subscriber_id, next_session_id, None));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
@@ -1001,12 +998,11 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
             delivery_receiver,
             writer_handoff,
             &ending_notice,
-            3
+            4
         ),
         vec![
-            SessionEvent::HostWrite {
-                host_write_bytes: b"\x1b]52;c;b25l\x07\x1b]52;p;dHdv\x07".to_vec(),
-            },
+            build_test_copy_event("c", b"one"),
+            build_test_copy_event("p", b"two"),
             SessionEvent::SwitchTo {
                 session_id: next_session_id,
                 owner_user_id: None,
@@ -1019,9 +1015,10 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
 #[test]
 fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
     // The queue holds its full 1024 deliveries, so the wake is dropped. The
-    // waiting bytes go out before the first delivery the writing thread
+    // waiting copy goes out before the first delivery the writing thread
     // reads.
-    use crate::runtime::bus::{EventBus, HostWrite, SUBSCRIBER_QUEUE_CAPACITY};
+    use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event};
+    use crate::runtime::bus::{EventBus, SUBSCRIBER_QUEUE_CAPACITY};
 
     let tab_id = TabId::new();
     let mut event_bus = EventBus::new();
@@ -1030,7 +1027,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
         event_bus.publish(&build_test_placement_event(tab_id));
     }
-    assert!(event_bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("c", b"one")));
+    assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
 
@@ -1042,9 +1039,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
         SUBSCRIBER_QUEUE_CAPACITY + 2,
     );
 
-    let mut expected_frames = vec![SessionEvent::HostWrite {
-        host_write_bytes: b"\x1b]52;c;b25l\x07".to_vec(),
-    }];
+    let mut expected_frames = vec![build_test_copy_event("c", b"one")];
     expected_frames.extend(vec![
         build_test_placement_frame(tab_id);
         SUBSCRIBER_QUEUE_CAPACITY
@@ -1258,40 +1253,33 @@ fn the_writing_thread_tells_the_dispatcher_once_when_it_takes_the_frame_the_disp
 }
 
 #[test]
-fn a_host_write_longer_than_one_frame_reaches_the_client_as_parts_then_its_last_run() {
-    use koshi_ipc::event::MAX_HOST_WRITE_BYTE_COUNT;
+fn a_copy_longer_than_one_event_reaches_the_client_as_parts_then_its_last_run() {
+    use koshi_ipc::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
 
-    use crate::runtime::bus::{EventBus, HostWrite};
-    use crate::runtime::clipboard::encode_osc52_copy;
+    use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event};
+    use crate::runtime::bus::EventBus;
 
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    let copied_bytes = vec![b'a'; MAX_HOST_WRITE_BYTE_COUNT];
-    let host_write_bytes = encode_osc52_copy("c", &copied_bytes);
-    assert_eq!(host_write_bytes.len(), 16_777_180);
-    assert!(event_bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", &copied_bytes)
-    ));
+    let copied_bytes = vec![b'a'; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT + 2];
+    assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", &copied_bytes)));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
 
     assert_eq!(
         read_events_of_ending_session(
-            "host-write-parts",
+            "copy-parts",
             delivery_receiver,
             writer_handoff,
             &ending_notice,
             3
         ),
         vec![
-            SessionEvent::HostWritePart {
-                host_write_bytes: host_write_bytes[..MAX_HOST_WRITE_BYTE_COUNT].to_vec(),
+            SessionEvent::ClipboardCopyPart {
+                copied_bytes: vec![b'a'; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
             },
-            SessionEvent::HostWrite {
-                host_write_bytes: host_write_bytes[MAX_HOST_WRITE_BYTE_COUNT..].to_vec(),
-            },
+            build_test_copy_event("c", b"aa"),
             SessionEvent::Detached,
         ]
     );
@@ -1299,7 +1287,8 @@ fn a_host_write_longer_than_one_frame_reaches_the_client_as_parts_then_its_last_
 
 #[test]
 fn a_host_write_after_the_writing_thread_ended_with_its_wake_unread_is_not_taken() {
-    use crate::runtime::bus::{EventBus, HostWrite};
+    use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event};
+    use crate::runtime::bus::EventBus;
 
     let client_id = ClientId::new();
     let session_id = SessionId::new();
@@ -1323,8 +1312,7 @@ fn a_host_write_after_the_writing_thread_ended_with_its_wake_unread_is_not_taken
         event_bus.try_send_frame(subscriber_id, Box::new(large_snapshot)),
         Some(1)
     );
-    let host_write = HostWrite::from_clipboard_copy("c", b"hi");
-    assert!(event_bus.queue_host_write(subscriber_id, &host_write));
+    assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"hi")));
     let ending_notice = Arc::new(EndingNotice::default());
     let runtime_directory = build_test_runtime_directory("host-write-after-writer-end");
     let (inbox_sender, inbox_receiver) = mpsc::channel();
@@ -1351,9 +1339,7 @@ fn a_host_write_after_the_writing_thread_ended_with_its_wake_unread_is_not_taken
         connection
             .recv::<SessionEvent>()
             .expect("the host write that waited"),
-        SessionEvent::HostWrite {
-            host_write_bytes: b"\x1b]52;c;aGk=\x07".to_vec(),
-        }
+        build_test_copy_event("c", b"hi")
     );
 
     // The client closes the connection: the frame write fails, and the
@@ -1365,7 +1351,7 @@ fn a_host_write_after_the_writing_thread_ended_with_its_wake_unread_is_not_taken
         "the writing thread must end once its frame write fails"
     );
 
-    assert!(!event_bus.queue_host_write(subscriber_id, &host_write));
+    assert!(!event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"hi")));
     assert!(!event_bus.has_subscriber(subscriber_id));
 
     ipc_server.shutdown();

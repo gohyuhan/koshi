@@ -107,7 +107,7 @@ impl Server {
         );
         if !self.queue_host_write(
             client_id,
-            &HostWrite::from_program_notification(host_write_bytes),
+            HostWrite::ProgramNotification { host_write_bytes },
         ) {
             tracing::debug!(%pane_id, %client_id, "program notification host write refused");
         }
@@ -151,13 +151,15 @@ impl Server {
             })
             .map(|client| client.get_client_id())
             .collect();
-        let host_write = HostWrite::from_program_notification(build_notification_withdrawal_bytes(
-            session_id,
-            pane_id,
-            notification_id,
-        ));
+        let host_write = HostWrite::ProgramNotification {
+            host_write_bytes: build_notification_withdrawal_bytes(
+                session_id,
+                pane_id,
+                notification_id,
+            ),
+        };
         for client_id in receiving_client_ids {
-            if !self.queue_host_write(client_id, &host_write) {
+            if !self.queue_host_write(client_id, host_write.clone()) {
                 tracing::debug!(%pane_id, %client_id, "program notification withdrawal host write refused");
             }
         }

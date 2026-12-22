@@ -139,8 +139,8 @@
 //! Every request leaves on its own writer thread, so a session slow to take
 //! the bytes backs that thread up and never this terminal's input. The stream
 //! also carries escapes a pane sent to this terminal itself rather than to the
-//! picture — an OSC 52 clipboard write — which the loop writes straight to
-//! stdout.
+//! picture — an OSC 9 notification — which the loop writes straight to stdout,
+//! and copies for this machine's clipboard (`clipboard_copy`).
 //!
 //! The mouse is captured for this terminal, and the frame each paint drew is
 //! kept beside the viewer, so a mouse event can be placed against the surfaces
@@ -263,6 +263,7 @@ use pane_download::{EndedDownloadAttempt, PaneDownload};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
 mod automatic_forward;
+mod clipboard_copy;
 mod clipboard_read_request;
 mod forward_worker;
 /// Rebuilding the snapshot this terminal paints from the frame the session
@@ -2391,6 +2392,9 @@ enum Incoming {
         /// The clipboard text or why the read failed.
         outcome: ClipboardReadOutcome,
     },
+    /// A worker ended its write of this machine's clipboard
+    /// (`clipboard_copy::ClipboardCopies::settle_host_write`).
+    HostClipboardWriteEnded,
 }
 
 /// What one attempt to get the link back ended with, as its
@@ -4367,12 +4371,17 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// with the secret its own attach minted.
 ///
 /// `terminal_writer` takes the bytes this client writes to its terminal
-/// outside a painted frame: each Shift mouse reporting change, and each host
-/// write. A host write is the bytes of every `HostWritePart` read on the
-/// current connection since its last `HostWrite`, then that `HostWrite`'s
-/// bytes, in one `write_all`. A new connection drops the parts held from the
-/// connection before it. Example: the parts `ab` and `cd`, then `HostWrite`
-/// `ef`, write `abcdef` once.
+/// outside a painted frame: each Shift mouse reporting change, each host
+/// write, and each clipboard copy that goes out as `OSC 52`
+/// (`clipboard_copy`).
+///
+/// A clipboard copy is the bytes of every `ClipboardCopyPart` read on the
+/// current connection since its last `ClipboardCopyRequested`, then that
+/// event's bytes. A new connection drops the parts held from the connection
+/// before it. Example: the parts `ab` and `cd`, then `ClipboardCopyRequested`
+/// `ef`, copy `abcdef` once. A loop that ends waits for the write of this
+/// machine's clipboard that runs and for the one that waits, at most 5 seconds
+/// each.
 ///
 /// `config_directory` is the folder of this user's `koshi.kdl`, where an
 /// `Always` answer to an open request's question adds its URL scheme
@@ -4394,7 +4403,7 @@ fn run_attachment<B: Backend, W: Write>(
     incoming_receiver: mpsc::Receiver<Incoming>,
     config_directory: Option<&Path>,
 ) -> AttachmentEnding {
-    run_attachment_with_opener(
+    run_attachment_with_host_tools(
         home,
         session_id,
         client_id,
@@ -4410,11 +4419,17 @@ fn run_attachment<B: Backend, W: Write>(
         incoming_receiver,
         config_directory,
         crate::viewer_opener::open_on_viewer,
+        clipboard_copy::find_host_clipboard_writer(),
+        clipboard_read_request::read_host_clipboard,
     )
 }
 
+/// [`run_attachment`] with the programs of this machine it uses:
+/// `open_viewer_targets` opens the targets of an open request,
+/// `host_clipboard_writer` writes the clipboard, or is `None` where every copy
+/// goes out as `OSC 52`, and `host_clipboard_reader` reads the clipboard.
 #[allow(clippy::too_many_arguments)]
-fn run_attachment_with_opener<B: Backend, W: Write>(
+fn run_attachment_with_host_tools<B: Backend, W: Write>(
     home: &Home,
     session_id: SessionId,
     mut client_id: ClientId,
@@ -4430,6 +4445,8 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
     incoming_receiver: mpsc::Receiver<Incoming>,
     config_directory: Option<&Path>,
     open_viewer_targets: viewer_open_request::ViewerOpenTargetOpener,
+    host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
+    host_clipboard_reader: clipboard_read_request::HostClipboardReader,
 ) -> AttachmentEnding {
     // Which connection the loop is reading. Coming back after the session
     // replaces its own process image counts up, and the loop drops every frame
@@ -4446,8 +4463,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
         local_runtime_directory,
         incoming_sender.clone(),
     );
-    let mut clipboard_read_requests =
-        clipboard_read_request::ClipboardReadRequests::new(incoming_sender.clone());
+    let mut clipboard_read_requests = clipboard_read_request::ClipboardReadRequests::new(
+        incoming_sender.clone(),
+        host_clipboard_reader,
+    );
+    let mut clipboard_copies =
+        clipboard_copy::ClipboardCopies::new(incoming_sender.clone(), host_clipboard_writer);
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4461,10 +4482,11 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
     // answer, so these are the cells the next move for the same border must not
     // ask for a second time.
     let mut sent_border_moves: Vec<SentBorderMove> = Vec::new();
-    // The bytes of every `HostWritePart` read on the current connection since
-    // its last `HostWrite`. The next `HostWrite` writes them before its own
-    // bytes, in one write. A new connection starts with none.
-    let mut held_host_write_bytes: Vec<u8> = Vec::new();
+    // The bytes of every `ClipboardCopyPart` read on the current connection
+    // since its last `ClipboardCopyRequested`. The next
+    // `ClipboardCopyRequested` puts them before its own bytes. A new
+    // connection starts with none.
+    let mut held_copy_bytes: Vec<u8> = Vec::new();
     // A remote home sends a `Ping` at once, then every third of the link
     // timeout on whichever link the loop holds; a local home sends none.
     let remote_link_timeout_ms = uplink.remote_link_timeout_ms;
@@ -4650,6 +4672,12 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                         outcome,
                         Instant::now(),
                     );
+                }
+                Incoming::HostClipboardWriteEnded => {
+                    clipboard_copies.settle_host_write(terminal_writer);
+                    if !clipboard_copies.is_writing() {
+                        clipboard_read_requests.start_waiting_read(uplink);
+                    }
                 }
                 Incoming::ViewerSocketLocalBytes {
                     connection_index,
@@ -4837,23 +4865,38 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 tracing::warn!(%take_error, "the session's held command rejections were not taken");
                             }
                         }
-                        // The first bytes of a long host write wait for the
-                        // `HostWrite` that ends it.
-                        Ok(SessionEvent::HostWritePart { host_write_bytes }) => {
-                            held_host_write_bytes.extend_from_slice(&host_write_bytes);
-                        }
-                        // Bytes a pane aimed at this terminal, such as an OSC 52
-                        // clipboard write, go to it verbatim: the held parts,
-                        // then these bytes, in one write.
+                        // Bytes a pane aimed at this terminal, such as an OSC 9
+                        // notification, go to it verbatim.
                         Ok(SessionEvent::HostWrite { host_write_bytes }) => {
-                            held_host_write_bytes.extend_from_slice(&host_write_bytes);
-                            clipboard_read_request::record_osc52_clipboard_copies(
-                                &held_host_write_bytes,
-                                &mut clipboard_read_requests,
-                            );
-                            let _ = terminal_writer.write_all(&held_host_write_bytes);
+                            let _ = terminal_writer.write_all(&host_write_bytes);
                             let _ = terminal_writer.flush();
-                            held_host_write_bytes = Vec::new();
+                        }
+                        // The first bytes of a long copy wait for the
+                        // `ClipboardCopyRequested` that ends it.
+                        Ok(SessionEvent::ClipboardCopyPart { copied_bytes }) => {
+                            held_copy_bytes.extend_from_slice(&copied_bytes);
+                        }
+                        Ok(SessionEvent::ClipboardCopyRequested {
+                            clipboard_targets,
+                            copied_bytes,
+                            ..
+                        }) => {
+                            // A copy that came in one event moves on as it is.
+                            let whole_copy_bytes = if held_copy_bytes.is_empty() {
+                                copied_bytes
+                            } else {
+                                held_copy_bytes.extend_from_slice(&copied_bytes);
+                                std::mem::take(&mut held_copy_bytes)
+                            };
+                            clipboard_read_requests.record_session_clipboard_copy(
+                                &clipboard_targets,
+                                &whole_copy_bytes,
+                            );
+                            clipboard_copies.take_clipboard_copy(
+                                terminal_writer,
+                                &clipboard_targets,
+                                whole_copy_bytes,
+                            );
                         }
                         // `koshi actions run` asked this viewer to run one
                         // viewer-local action; the answer names the request.
@@ -4970,6 +5013,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                                 current_connection_index,
                                 clipboard_read_request_id,
                                 pane_id,
+                                clipboard_copies.is_writing(),
                             );
                         }
                         // A `PaneAttentionRaised` frame changes nothing in this
@@ -5201,6 +5245,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
                 terminal_writer,
                 cell_size_query,
                 &mut clipboard_read_requests,
+                &mut clipboard_copies,
                 &incoming_sender,
                 &incoming_receiver,
             ) {
@@ -5233,7 +5278,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             last_mouse_frame = None;
             current_connection_index += 1;
             image_cache.clear_image_cache();
-            held_host_write_bytes = Vec::new();
+            held_copy_bytes = Vec::new();
             spawn_frame_reader(
                 joined_session.reader,
                 current_connection_index,
@@ -5381,6 +5426,7 @@ fn run_attachment_with_opener<B: Backend, W: Write>(
             tracing::warn!("the connection did not take the leave in time; leaving without it");
         }
     }
+    clipboard_copies.finish_host_writes(terminal_writer);
     attachment_ending
 }
 
@@ -5437,7 +5483,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerSocketLocalWriterFinished { .. }
         | Incoming::ViewerSocketShareSaveFinished { .. }
         | Incoming::ViewerSocketLocalConnectFinished { .. }
-        | Incoming::ClipboardReadFinished { .. } => 0,
+        | Incoming::ClipboardReadFinished { .. }
+        | Incoming::HostClipboardWriteEnded => 0,
     }
 }
 
@@ -6486,6 +6533,7 @@ fn run_without_link<B: Backend, W: Write>(
     terminal_writer: &mut W,
     cell_size_query: &mut terminal::CellSizeQuery,
     clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
+    clipboard_copies: &mut clipboard_copy::ClipboardCopies,
     incoming_sender: &mpsc::SyncSender<Incoming>,
     incoming_receiver: &mpsc::Receiver<Incoming>,
 ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
@@ -6587,6 +6635,9 @@ fn run_without_link<B: Backend, W: Write>(
                     outcome,
                     Instant::now(),
                 );
+            }
+            Incoming::HostClipboardWriteEnded => {
+                clipboard_copies.settle_host_write(terminal_writer);
             }
             Incoming::ViewerSocketShareSaveFinished {
                 share_socket_save_failure_detail,

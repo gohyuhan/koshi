@@ -1,6 +1,6 @@
-//! Reads of this machine's clipboard for the file upload flow: its text, which
-//! tells a drop of paths from a paste of copied paths, and its PNG image, which
-//! a clipboard image upload sends.
+//! Reads of this machine's clipboard: its text, which tells a drop of paths
+//! from a paste of copied paths and answers a clipboard read of a pane, and its
+//! PNG image, which a clipboard image upload sends.
 //!
 //! | Platform | Text | Image |
 //! |---|---|---|
@@ -102,143 +102,21 @@ fn parse_osascript_png_data(osascript_output: &str) -> Option<Vec<u8>> {
 
 #[cfg(unix)]
 mod platform {
-    use std::io::Read;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
     use std::time::Instant;
 
-    use crate::viewer_tools::find_real_viewer_tool;
-    use koshi_core::text::sanitize_reported_text;
-
     use super::ClipboardReadError;
+    use crate::clipboard_tool::{run_clipboard_tool, ClipboardToolError};
 
-    /// Run `tool_name`, found by [`find_real_viewer_tool`] on this
-    /// process's `PATH`, with `tool_arguments` ([`run_tool_by_deadline`]).
-    ///
-    /// # Errors
-    /// [`ClipboardReadError::NoReader`] when the tool is not found, and what
-    /// [`run_tool_by_deadline`] gives.
-    fn run_clipboard_tool(
-        tool_name: &str,
-        tool_arguments: &[&str],
-        deadline: Instant,
-    ) -> Result<Vec<u8>, ClipboardReadError> {
-        let path_entries = std::env::var_os("PATH");
-        let tool_path = find_real_viewer_tool(tool_name, path_entries.as_deref())
-            .ok_or(ClipboardReadError::NoReader)?;
-        run_tool_by_deadline(&tool_path, tool_name, tool_arguments, deadline)
-    }
-
-    /// Run the program at `tool_path`, named `tool_name` in errors, with
-    /// `tool_arguments`, and hand back what it printed once it exited. A
-    /// thread reads its output to the end, then waits for its exit without
-    /// reaping it. A program that has not printed its output and exited at
-    /// `deadline` is killed and reaped.
-    ///
-    /// # Errors
-    /// [`ClipboardReadError::TimedOut`] at the deadline, and
-    /// [`ClipboardReadError::ReadFailed`] when it cannot start, its output
-    /// cannot be read, or it exits with a failure.
-    pub(super) fn run_tool_by_deadline(
-        tool_path: &Path,
-        tool_name: &str,
-        tool_arguments: &[&str],
-        deadline: Instant,
-    ) -> Result<Vec<u8>, ClipboardReadError> {
-        let mut tool_process = Command::new(tool_path)
-            .args(tool_arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|spawn_error| ClipboardReadError::ReadFailed {
-                error_detail: format!(
-                    "{tool_name} cannot start: {}",
-                    sanitize_reported_text(&spawn_error.to_string())
-                ),
-            })?;
-        let Some(mut tool_output) = tool_process.stdout.take() else {
-            let _ = tool_process.kill();
-            let _ = tool_process.wait();
-            return Err(ClipboardReadError::ReadFailed {
-                error_detail: format!("{tool_name} gave no output pipe"),
-            });
-        };
-        let tool_process_id = tool_process.id();
-        let thread_tool_name = tool_name.to_string();
-        let (output_sender, output_receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut output_bytes = Vec::new();
-            let output_result = match tool_output.read_to_end(&mut output_bytes) {
-                Ok(_) => wait_for_exit_without_reaping(tool_process_id)
-                    .map(|()| output_bytes)
-                    .map_err(|wait_error| {
-                        format!("{thread_tool_name} cannot be waited for: {wait_error}")
-                    }),
-                Err(read_error) => Err(format!(
-                    "{thread_tool_name} output cannot be read: {read_error}"
-                )),
-            };
-            let _ = output_sender.send(output_result);
-        });
-        let remaining_duration = deadline.saturating_duration_since(Instant::now());
-        let output_bytes = match output_receiver.recv_timeout(remaining_duration) {
-            Ok(Ok(output_bytes)) => output_bytes,
-            Ok(Err(error_detail)) => {
-                let _ = tool_process.kill();
-                let _ = tool_process.wait();
-                return Err(ClipboardReadError::ReadFailed {
-                    error_detail: sanitize_reported_text(&error_detail),
-                });
-            }
-            Err(_) => {
-                let _ = tool_process.kill();
-                let _ = tool_process.wait();
-                return Err(ClipboardReadError::TimedOut);
-            }
-        };
-        let exit_status =
-            tool_process
-                .wait()
-                .map_err(|wait_error| ClipboardReadError::ReadFailed {
-                    error_detail: sanitize_reported_text(&wait_error.to_string()),
-                })?;
-        if !exit_status.success() {
-            return Err(ClipboardReadError::ReadFailed {
-                error_detail: format!("{tool_name} ended with {exit_status}"),
-            });
-        }
-        Ok(output_bytes)
-    }
-
-    /// Block until the child `process_id` exits, and leave it unreaped, so
-    /// its id stays its own until its `Child` waits for it
-    /// (`waitid` with `WEXITED | WNOWAIT`). An interrupted wait waits again.
-    ///
-    /// # Errors
-    /// The error `waitid` gives for anything but `EINTR`.
-    fn wait_for_exit_without_reaping(process_id: u32) -> std::io::Result<()> {
-        // SAFETY: `siginfo_t` is a plain C struct, and all zero bytes is a
-        // valid value of it.
-        let mut exit_info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        loop {
-            // SAFETY: `exit_info` is a writable `siginfo_t` that outlives the
-            // call, and `WNOWAIT` leaves the child for its `Child` to reap.
-            let wait_status = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    process_id as libc::id_t,
-                    &mut exit_info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if wait_status == 0 {
-                return Ok(());
-            }
-            let wait_error = std::io::Error::last_os_error();
-            if wait_error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(wait_error);
+    impl From<ClipboardToolError> for ClipboardReadError {
+        /// `NotFound` is [`ClipboardReadError::NoReader`]. `TimedOut` and
+        /// `Failed` keep their meaning.
+        fn from(tool_error: ClipboardToolError) -> ClipboardReadError {
+            match tool_error {
+                ClipboardToolError::NotFound { .. } => ClipboardReadError::NoReader,
+                ClipboardToolError::TimedOut => ClipboardReadError::TimedOut,
+                ClipboardToolError::Failed { error_detail } => {
+                    ClipboardReadError::ReadFailed { error_detail }
+                }
             }
         }
     }
@@ -252,7 +130,7 @@ mod platform {
 
     #[cfg(target_os = "macos")]
     pub(super) fn read_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
-        let text_bytes = run_clipboard_tool("pbpaste", &[], deadline)?;
+        let text_bytes = run_clipboard_tool("pbpaste", &[], None, deadline)?;
         Ok(String::from_utf8_lossy(&text_bytes).into_owned())
     }
 
@@ -260,13 +138,15 @@ mod platform {
     pub(super) fn read_clipboard_png(
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ClipboardReadError> {
-        let clipboard_info = run_clipboard_tool("osascript", &["-e", "clipboard info"], deadline)?;
+        let clipboard_info =
+            run_clipboard_tool("osascript", &["-e", "clipboard info"], None, deadline)?;
         if !String::from_utf8_lossy(&clipboard_info).contains("«class PNGf»") {
             return Ok(None);
         }
         let png_data = run_clipboard_tool(
             "osascript",
             &["-e", "the clipboard as «class PNGf»"],
+            None,
             deadline,
         )?;
         super::parse_osascript_png_data(&String::from_utf8_lossy(&png_data))
@@ -279,9 +159,9 @@ mod platform {
     #[cfg(not(target_os = "macos"))]
     pub(super) fn read_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
         let text_bytes = if is_variable_set("WAYLAND_DISPLAY") {
-            run_clipboard_tool("wl-paste", &["--no-newline"], deadline)?
+            run_clipboard_tool("wl-paste", &["--no-newline"], None, deadline)?
         } else if is_variable_set("DISPLAY") {
-            run_clipboard_tool("xclip", &["-selection", "clipboard", "-o"], deadline)?
+            run_clipboard_tool("xclip", &["-selection", "clipboard", "-o"], None, deadline)?
         } else {
             return Err(ClipboardReadError::NoReader);
         };
@@ -292,7 +172,7 @@ mod platform {
     pub(super) fn read_clipboard_png(
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ClipboardReadError> {
-        let (tool_name, list_arguments, read_arguments): (&str, &[&str], &[&str]) =
+        let (tool_name, list_arguments, read_arguments): (&'static str, &[&str], &[&str]) =
             if is_variable_set("WAYLAND_DISPLAY") {
                 ("wl-paste", &["--list-types"], &["--type", "image/png"])
             } else if is_variable_set("DISPLAY") {
@@ -304,14 +184,15 @@ mod platform {
             } else {
                 return Err(ClipboardReadError::NoReader);
             };
-        let type_list = run_clipboard_tool(tool_name, list_arguments, deadline)?;
+        let type_list = run_clipboard_tool(tool_name, list_arguments, None, deadline)?;
         let has_png = String::from_utf8_lossy(&type_list)
             .lines()
             .any(|type_name| type_name.trim() == "image/png");
         if !has_png {
             return Ok(None);
         }
-        run_clipboard_tool(tool_name, read_arguments, deadline).map(Some)
+        let png_bytes = run_clipboard_tool(tool_name, read_arguments, None, deadline)?;
+        Ok(Some(png_bytes))
     }
 }
 

@@ -1826,6 +1826,10 @@ Example: `printf hi | xclip -selection clipboard` in a pane where you typed
 last puts `hi` on your laptop's clipboard. Another terminal that watches the
 pane keeps its clipboard. `allow #false` turns copies off, and a clipboard tool
 then changes only the clipboard of the session's machine.
+
+When your laptop is a Mac, koshi writes the Mac's clipboard itself, and a terminal
+app that blocks `OSC 52` does not block the copy. Only the `koshi.kdl` of the
+session's machine turns these copies off.
 [`koshi.kdl`](koshi.md#pane-clipboard-writes) lists every copy it covers and
 every copy it does not.
 

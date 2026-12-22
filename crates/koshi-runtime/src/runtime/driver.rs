@@ -701,7 +701,7 @@ impl Server {
                 let copy_routing = self.route_clipboard_tool_copy(
                     pane_id,
                     &clipboard_targets,
-                    &copied_bytes,
+                    copied_bytes,
                     has_local_clipboard_tool,
                 );
                 let _ = response_sender.send(copy_routing);

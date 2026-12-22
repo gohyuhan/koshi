@@ -227,7 +227,7 @@ pub enum ClipboardCopyAnswer {
     PartTaken,
     /// The copy is over, and the session holds none of its bytes.
     Routed {
-        /// `true` when the recipient took the copy as an `OSC 52` host write.
+        /// `true` when the copy waits for the recipient's connection.
         /// `false` when the recipient is on this machine and the stand-in runs
         /// a real clipboard tool with the copy.
         is_copy_taken_by_terminal: bool,

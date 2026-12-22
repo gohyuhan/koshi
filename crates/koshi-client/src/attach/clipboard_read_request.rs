@@ -5,19 +5,17 @@
 //! 1. A request is refused while this terminal does not allow the server to
 //!    act on it, or while another request is in progress. A local session may
 //!    send requests; a remote session needs `can_server_act_on_viewer`.
-//! 2. The terminal reads its clipboard. When the text matches the last text
-//!    this terminal wrote for a pane copy, the terminal answers with the text
-//!    without asking.
+//! 2. The terminal reads its clipboard once no worker writes it. When the text
+//!    matches the last copy the session sent this terminal, the terminal
+//!    answers with the text without asking.
 //! 3. Otherwise the terminal asks `Allow once` or `Deny`. The whole request
 //!    has a 90 second deadline. The question waits 30 seconds. A denial,
 //!    timeout or lost connection answers a refusal.
 //! 4. `Allow once` reads the clipboard again and answers with the text or a
 //!    read failure.
+use super::clipboard_copy::has_clipboard_target;
 use super::{Home, Incoming, Uplink};
 use crate::{Client, ClipboardReadAnswer};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
-use koshi_core::clipboard::filter_clipboard_targets;
 use koshi_core::ids::PaneId;
 use koshi_ipc::protocol::{ClipboardReadOutcome, ClipboardReadRefusal, IpcRequestKind};
 use sha2::{Digest, Sha256};
@@ -32,10 +30,15 @@ const CLIPBOARD_READ_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest time a clipboard read request may run from arrival to answer.
 const CLIPBOARD_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Reads the text on this machine's clipboard by a deadline.
+pub(super) type HostClipboardReader = fn(Instant) -> ClipboardReadOutcome;
+
 /// The clipboard read requests of one attachment.
 pub(super) struct ClipboardReadRequests {
     /// The attach loop's incoming channel, for clipboard read worker threads.
     incoming_sender: mpsc::SyncSender<Incoming>,
+    /// Reads this machine's clipboard.
+    host_clipboard_reader: HostClipboardReader,
     /// The connection whose requests this manager tracks.
     connection_index: Option<u64>,
     /// Whether this terminal currently handles clipboard read requests.
@@ -44,7 +47,7 @@ pub(super) struct ClipboardReadRequests {
     pending_by_request_id: BTreeMap<u64, PendingClipboardRead>,
     /// How many clipboard read worker threads are running.
     active_reader_count: usize,
-    /// Hash of the last clipboard text this terminal wrote for a pane copy.
+    /// Hash of the last clipboard text the session sent this terminal.
     last_session_clipboard_hash: Option<[u8; 32]>,
 }
 
@@ -60,12 +63,15 @@ struct PendingClipboardRead {
 
 /// What one clipboard read request is doing now.
 enum ClipboardReadStage {
-    /// Comparing the clipboard text with the last pane copy.
+    /// Comparing the clipboard text with the session's last copy.
     Comparing {
         /// The pane that asked.
         pane_id: PaneId,
         /// The server name the question names.
         server_reference: String,
+        /// Whether the read started. `false` while the request waits for the
+        /// end of a write of this machine's clipboard.
+        is_read_started: bool,
     },
     /// Waiting for the person's answer.
     WaitingAnswer {
@@ -77,10 +83,15 @@ enum ClipboardReadStage {
 }
 
 impl ClipboardReadRequests {
-    /// A manager whose read workers send their results on `incoming_sender`.
-    pub(super) fn new(incoming_sender: mpsc::SyncSender<Incoming>) -> Self {
+    /// A manager whose read workers read with `host_clipboard_reader` and send
+    /// their results on `incoming_sender`.
+    pub(super) fn new(
+        incoming_sender: mpsc::SyncSender<Incoming>,
+        host_clipboard_reader: HostClipboardReader,
+    ) -> Self {
         ClipboardReadRequests {
             incoming_sender,
+            host_clipboard_reader,
             connection_index: None,
             can_receive_clipboard_reads: false,
             pending_by_request_id: BTreeMap::new(),
@@ -152,13 +163,26 @@ impl ClipboardReadRequests {
         self.last_session_clipboard_hash = None;
     }
 
-    /// Record the text of one session-written clipboard copy, or `None` when
-    /// the copy's text cannot be decoded.
-    pub(super) fn record_session_clipboard_copy(&mut self, clipboard_text: Option<&str>) {
-        self.last_session_clipboard_hash = clipboard_text.map(hash_clipboard_text);
+    /// Record a copy of `copied_bytes` for `clipboard_targets` that the
+    /// session sent this terminal. A copy that does not set the clipboard
+    /// changes nothing. Bytes that are not UTF-8 match no clipboard text.
+    pub(super) fn record_session_clipboard_copy(
+        &mut self,
+        clipboard_targets: &str,
+        copied_bytes: &[u8],
+    ) {
+        if !has_clipboard_target(clipboard_targets) {
+            return;
+        }
+        self.last_session_clipboard_hash = std::str::from_utf8(copied_bytes)
+            .ok()
+            .map(hash_clipboard_text);
     }
 
-    /// Start one clipboard read request for `pane_id`.
+    /// Start one clipboard read request for `pane_id`. While
+    /// `is_clipboard_write_running`, the read waits for
+    /// [`start_waiting_read`](Self::start_waiting_read).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn take_clipboard_read_request(
         &mut self,
         uplink: &mut Uplink,
@@ -167,6 +191,7 @@ impl ClipboardReadRequests {
         connection_index: u64,
         clipboard_read_request_id: u64,
         pane_id: PaneId,
+        is_clipboard_write_running: bool,
     ) {
         let can_receive_clipboard_reads = can_home_receive_clipboard_reads(
             home,
@@ -209,20 +234,47 @@ impl ClipboardReadRequests {
             }
             Home::Local { .. } => "this machine".to_owned(),
         };
-        let now = Instant::now();
-        let request_deadline = now + CLIPBOARD_READ_TOTAL_TIMEOUT;
         self.pending_by_request_id.insert(
             clipboard_read_request_id,
             PendingClipboardRead {
                 connection_index,
-                request_deadline,
+                request_deadline: Instant::now() + CLIPBOARD_READ_TOTAL_TIMEOUT,
                 stage: ClipboardReadStage::Comparing {
                     pane_id,
                     server_reference,
+                    is_read_started: false,
                 },
             },
         );
-        let read_deadline = now + CLIPBOARD_READ_STEP_TIMEOUT;
+        if !is_clipboard_write_running {
+            self.start_waiting_read(uplink);
+        }
+    }
+
+    /// Start the clipboard read of the request that waits for the end of the
+    /// write of this machine's clipboard. Changes nothing when none waits. A
+    /// read whose thread does not start is refused.
+    pub(super) fn start_waiting_read(&mut self, uplink: &mut Uplink) {
+        let waiting_request = self.pending_by_request_id.iter_mut().find_map(
+            |(clipboard_read_request_id, pending)| match &mut pending.stage {
+                ClipboardReadStage::Comparing {
+                    is_read_started, ..
+                } if !*is_read_started => {
+                    *is_read_started = true;
+                    Some((
+                        *clipboard_read_request_id,
+                        pending.connection_index,
+                        pending.request_deadline,
+                    ))
+                }
+                _ => None,
+            },
+        );
+        let Some((clipboard_read_request_id, connection_index, request_deadline)) = waiting_request
+        else {
+            return;
+        };
+        let read_deadline = (Instant::now() + CLIPBOARD_READ_STEP_TIMEOUT).min(request_deadline);
         if !self.spawn_clipboard_read(connection_index, clipboard_read_request_id, read_deadline) {
             self.pending_by_request_id
                 .remove(&clipboard_read_request_id);
@@ -271,6 +323,7 @@ impl ClipboardReadRequests {
         let ClipboardReadStage::Comparing {
             pane_id,
             server_reference,
+            ..
         } = &pending.stage
         else {
             if let ClipboardReadStage::ReadingAllowed = pending.stage {
@@ -440,26 +493,14 @@ impl ClipboardReadRequests {
         deadline: Instant,
     ) -> bool {
         let incoming_sender = self.incoming_sender.clone();
+        let host_clipboard_reader = self.host_clipboard_reader;
         let did_start = thread::Builder::new()
             .name("koshi-clipboard-read".to_owned())
             .spawn(move || {
-                let outcome = match koshi_host::clipboard_reader::read_clipboard_text(deadline) {
-                    Ok(clipboard_text) => ClipboardReadOutcome::Text { clipboard_text },
-                    Err(clipboard_read_error) => {
-                        let refusal = match clipboard_read_error {
-                            #[cfg(unix)]
-                            koshi_host::clipboard_reader::ClipboardReadError::TimedOut => {
-                                ClipboardReadRefusal::TimedOut
-                            }
-                            _ => ClipboardReadRefusal::ReadFailed,
-                        };
-                        ClipboardReadOutcome::Refused { refusal }
-                    }
-                };
                 let _ = incoming_sender.send(Incoming::ClipboardReadFinished {
                     connection_index,
                     clipboard_read_request_id,
-                    outcome,
+                    outcome: host_clipboard_reader(deadline),
                 });
             })
             .is_ok();
@@ -469,14 +510,29 @@ impl ClipboardReadRequests {
         did_start
     }
 
-    /// Whether `clipboard_text` is the last text this terminal wrote for a
-    /// pane copy.
+    /// Whether `clipboard_text` is the last clipboard text the session sent
+    /// this terminal.
     fn is_matching_session_copy(&self, clipboard_text: &str) -> bool {
         let Some(last_session_clipboard_hash) = self.last_session_clipboard_hash else {
             return false;
         };
         hash_clipboard_text(clipboard_text) == last_session_clipboard_hash
     }
+}
+
+/// Read the text on this machine's clipboard by `deadline`. A read that runs
+/// into the deadline is refused as timed out, and every other failure as not
+/// read.
+pub(super) fn read_host_clipboard(deadline: Instant) -> ClipboardReadOutcome {
+    let refusal = match koshi_host::clipboard_reader::read_clipboard_text(deadline) {
+        Ok(clipboard_text) => return ClipboardReadOutcome::Text { clipboard_text },
+        #[cfg(unix)]
+        Err(koshi_host::clipboard_reader::ClipboardReadError::TimedOut) => {
+            ClipboardReadRefusal::TimedOut
+        }
+        Err(_) => ClipboardReadRefusal::ReadFailed,
+    };
+    ClipboardReadOutcome::Refused { refusal }
 }
 
 /// Whether `home` may handle clipboard read requests when the session has
@@ -496,66 +552,6 @@ fn hash_clipboard_text(clipboard_text: &str) -> [u8; 32] {
     let mut hash = [0_u8; 32];
     hash.copy_from_slice(&digest);
     hash
-}
-
-/// Record every OSC 52 clipboard copy in `bytes` as the last text this
-/// terminal wrote for a pane copy.
-pub(super) fn record_osc52_clipboard_copies(
-    bytes: &[u8],
-    clipboard_read_requests: &mut ClipboardReadRequests,
-) {
-    let mut remaining = bytes;
-    while let Some(start_index) = find_bytes(remaining, b"\x1b]52;") {
-        let after_prefix = &remaining[start_index + 5..];
-        let Some(end_index) = find_osc52_end(after_prefix) else {
-            return;
-        };
-        let sequence_body = &after_prefix[..end_index];
-        let terminator_byte_count = if after_prefix.get(end_index) == Some(&0x07) {
-            1
-        } else {
-            2
-        };
-        let mut header_parts = sequence_body.splitn(2, |byte| *byte == b';');
-        let Some(targets) = header_parts.next() else {
-            remaining = &after_prefix[end_index + terminator_byte_count..];
-            continue;
-        };
-        let Some(payload) = header_parts.next() else {
-            remaining = &after_prefix[end_index + terminator_byte_count..];
-            continue;
-        };
-        let clipboard_targets = filter_clipboard_targets(targets);
-        let is_clipboard_copy =
-            payload != b"?" && (clipboard_targets.is_empty() || clipboard_targets.contains('c'));
-        if is_clipboard_copy {
-            let clipboard_text = BASE64_STANDARD
-                .decode(payload)
-                .ok()
-                .and_then(|payload_bytes| String::from_utf8(payload_bytes).ok());
-            clipboard_read_requests.record_session_clipboard_copy(clipboard_text.as_deref());
-        }
-        remaining = &after_prefix[end_index + terminator_byte_count..];
-    }
-}
-
-/// The index of the first byte sequence `needle` in `haystack`.
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// The index where the OSC 52 body that starts at `bytes` ends: before BEL or
-/// ESC `\`.
-fn find_osc52_end(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().enumerate().find_map(|(index, byte)| {
-        if *byte == 0x07 || (*byte == 0x1b && bytes.get(index + 1) == Some(&b'\\')) {
-            Some(index)
-        } else {
-            None
-        }
-    })
 }
 
 /// Send the outcome of one clipboard read request to the session.
@@ -584,4 +580,4 @@ fn send_clipboard_read_refusal(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

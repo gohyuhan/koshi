@@ -737,8 +737,7 @@ pub enum VisualCommand {
     SetSelection(SetSelectionArgs),
     /// Clear one pane's selection, leaving visual mode for that pane.
     ClearSelection(ClearSelectionArgs),
-    /// Copy one pane's selection to the issuing client's clipboard through
-    /// OSC 52.
+    /// Copy one pane's selection to the issuing client's clipboard.
     Copy(CopyArgs),
 }
 

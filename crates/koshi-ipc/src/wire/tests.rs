@@ -787,8 +787,13 @@ fn sample_events() -> Vec<SessionEvent> {
         SessionEvent::HostWrite {
             host_write_bytes: Vec::new(),
         },
-        SessionEvent::HostWritePart {
-            host_write_bytes: Vec::new(),
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::new(),
+            clipboard_targets: String::new(),
+            copied_bytes: Vec::new(),
+        },
+        SessionEvent::ClipboardCopyPart {
+            copied_bytes: Vec::new(),
         },
         SessionEvent::SwitchTo {
             session_id: SessionId::new(),

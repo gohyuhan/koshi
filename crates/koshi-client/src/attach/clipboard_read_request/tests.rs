@@ -4,15 +4,24 @@ use super::super::tests::{
     build_counted_attempt, build_quit_chord, build_test_uplink, TestViewerWithoutLink,
 };
 use super::*;
+use crate::attach::clipboard_copy::ClipboardCopies;
 use crate::attach::{AttachmentEnding, LinkRecovery, RedialSchedule};
 use crate::tests::build_test_client;
 use crate::ClipboardReadAnswer;
 use koshi_ipc::protocol::IpcRequest;
 
+/// A host clipboard reader whose clipboard gives no text.
+pub(in crate::attach) fn refuse_every_host_read(_read_deadline: Instant) -> ClipboardReadOutcome {
+    ClipboardReadOutcome::Refused {
+        refusal: ClipboardReadRefusal::ReadFailed,
+    }
+}
+
+/// Requests whose read workers read no text, and the loop's channel they wake.
 fn build_clipboard_read_requests() -> (ClipboardReadRequests, mpsc::Receiver<Incoming>) {
     let (incoming_sender, incoming_receiver) = mpsc::sync_channel(1);
     (
-        ClipboardReadRequests::new(incoming_sender),
+        ClipboardReadRequests::new(incoming_sender, refuse_every_host_read),
         incoming_receiver,
     )
 }
@@ -52,37 +61,28 @@ fn insert_pending_request(
 }
 
 #[test]
-fn osc52_copies_record_only_clipboard_text_and_queries_keep_it() {
+fn only_utf8_copies_for_the_clipboard_are_recorded() {
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
 
-    record_osc52_clipboard_copies(b"\x1b]52;c;aGk=\x1b\\", &mut clipboard_read_requests);
+    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
     assert_eq!(
         clipboard_read_requests.last_session_clipboard_hash,
         Some(hash_clipboard_text("hi"))
     );
 
-    record_osc52_clipboard_copies(b"\x1b]52;c;?\x1b\\", &mut clipboard_read_requests);
+    clipboard_read_requests.record_session_clipboard_copy("p", b"other");
     assert_eq!(
         clipboard_read_requests.last_session_clipboard_hash,
         Some(hash_clipboard_text("hi"))
     );
 
-    record_osc52_clipboard_copies(b"\x1b]52;p;aGk=\x07", &mut clipboard_read_requests);
-    assert_eq!(
-        clipboard_read_requests.last_session_clipboard_hash,
-        Some(hash_clipboard_text("hi"))
-    );
-
-    record_osc52_clipboard_copies(b"\x1b]52;c;@@@\x1b\\", &mut clipboard_read_requests);
+    clipboard_read_requests.record_session_clipboard_copy("c", b"\xff");
     assert_eq!(clipboard_read_requests.last_session_clipboard_hash, None);
 
-    record_osc52_clipboard_copies(b"\x1b]52;;/w==\x1b\\", &mut clipboard_read_requests);
-    assert_eq!(clipboard_read_requests.last_session_clipboard_hash, None);
-
-    record_osc52_clipboard_copies(b"\x1b]52;;aGk=\x1b\\", &mut clipboard_read_requests);
+    clipboard_read_requests.record_session_clipboard_copy("", "héllo".as_bytes());
     assert_eq!(
         clipboard_read_requests.last_session_clipboard_hash,
-        Some(hash_clipboard_text("hi"))
+        Some(hash_clipboard_text("héllo"))
     );
 }
 
@@ -92,7 +92,7 @@ fn connection_change_forgets_the_last_session_clipboard_copy() {
     let mut uplink = build_test_uplink(request_sender);
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy(Some("hi"));
+    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
 
     clipboard_read_requests.update_viewer_access(&mut uplink, &mut client, 1, true);
     assert_eq!(
@@ -112,7 +112,7 @@ fn connection_change_forgets_the_last_session_clipboard_copy() {
 fn reset_keeps_the_last_session_clipboard_copy_and_drop_forgets_it() {
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy(Some("hi"));
+    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
 
     let (request_sender, _request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
@@ -132,7 +132,7 @@ fn matching_session_copy_answers_without_a_question() {
     let mut uplink = build_test_uplink(request_sender);
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy(Some("hi"));
+    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
     insert_pending_request(
         &mut clipboard_read_requests,
         1,
@@ -141,6 +141,7 @@ fn matching_session_copy_answers_without_a_question() {
         ClipboardReadStage::Comparing {
             pane_id: PaneId::new(),
             server_reference: "this machine".to_owned(),
+            is_read_started: true,
         },
     );
     clipboard_read_requests.handle_clipboard_read_finished(
@@ -187,6 +188,7 @@ fn differing_clipboard_asks_and_deny_answers_denied() {
         ClipboardReadStage::Comparing {
             pane_id: PaneId::new(),
             server_reference: "this machine".to_owned(),
+            is_read_started: true,
         },
     );
     clipboard_read_requests.handle_clipboard_read_finished(
@@ -370,6 +372,8 @@ fn stale_connection_finish_keeps_a_new_connection_request_with_the_same_id() {
 fn run_without_link_releases_a_clipboard_reader_from_the_previous_connection() {
     let mut viewer = TestViewerWithoutLink::new();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    let (incoming_sender, _copy_receiver) = mpsc::sync_channel(1);
+    let mut clipboard_copies = ClipboardCopies::new(incoming_sender, None);
     insert_pending_request(
         &mut clipboard_read_requests,
         1,
@@ -392,12 +396,14 @@ fn run_without_link_releases_a_clipboard_reader_from_the_previous_connection() {
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
-    let reconnect_outcome = viewer.run_without_link_on_uplink_with_clipboard_reads(
+    let reconnect_outcome = viewer.run_without_link_with_clipboard(
         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
         vec![finished_event, quit_event],
         attempt_rejoin,
         &mut uplink,
+        &mut Vec::new(),
         &mut clipboard_read_requests,
+        &mut clipboard_copies,
     );
 
     assert_eq!(
@@ -472,6 +478,7 @@ fn revoked_permission_refuses_pending_requests_and_resync_does_too() {
         ClipboardReadStage::Comparing {
             pane_id: PaneId::new(),
             server_reference: "this machine".to_owned(),
+            is_read_started: true,
         },
     );
     clipboard_read_requests.update_viewer_access(&mut uplink, &mut client, 1, false);
@@ -494,6 +501,7 @@ fn revoked_permission_refuses_pending_requests_and_resync_does_too() {
         ClipboardReadStage::Comparing {
             pane_id: PaneId::new(),
             server_reference: "this machine".to_owned(),
+            is_read_started: true,
         },
     );
     clipboard_read_requests.reset_clipboard_reads(&mut uplink, &mut client);
@@ -507,4 +515,87 @@ fn revoked_permission_refuses_pending_requests_and_resync_does_too() {
         )
     );
     assert!(clipboard_read_requests.pending_by_request_id.is_empty());
+}
+
+#[test]
+fn a_read_during_a_clipboard_write_starts_once_when_the_write_ended() {
+    let now = Instant::now();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut client = build_test_client();
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        1,
+        13,
+        now,
+        ClipboardReadStage::Comparing {
+            pane_id: PaneId::new(),
+            server_reference: "this machine".to_owned(),
+            is_read_started: false,
+        },
+    );
+    assert_eq!(clipboard_read_requests.active_reader_count, 0);
+
+    clipboard_read_requests.start_waiting_read(&mut uplink);
+    clipboard_read_requests.start_waiting_read(&mut uplink);
+
+    assert_eq!(clipboard_read_requests.active_reader_count, 1);
+    assert!(matches!(
+        clipboard_read_requests
+            .pending_by_request_id
+            .get(&13)
+            .map(|pending| &pending.stage),
+        Some(ClipboardReadStage::Comparing {
+            is_read_started: true,
+            ..
+        })
+    ));
+    clipboard_read_requests.drop_clipboard_reads(&mut client);
+    assert!(matches!(
+        request_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
+
+#[test]
+fn a_read_that_waits_past_its_whole_deadline_answers_timed_out() {
+    let now = Instant::now();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut client = build_test_client();
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        1,
+        14,
+        now,
+        ClipboardReadStage::Comparing {
+            pane_id: PaneId::new(),
+            server_reference: "this machine".to_owned(),
+            is_read_started: false,
+        },
+    );
+    assert_eq!(
+        clipboard_read_requests.compute_next_wakeup(now),
+        Some(CLIPBOARD_READ_TOTAL_TIMEOUT)
+    );
+
+    clipboard_read_requests.expire_clipboard_reads(
+        &mut uplink,
+        &mut client,
+        now + CLIPBOARD_READ_TOTAL_TIMEOUT,
+    );
+    clipboard_read_requests.start_waiting_read(&mut uplink);
+
+    assert_eq!(
+        expect_clipboard_read_answer(&request_receiver),
+        (
+            14,
+            ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::TimedOut
+            }
+        )
+    );
+    assert_eq!(clipboard_read_requests.active_reader_count, 0);
 }

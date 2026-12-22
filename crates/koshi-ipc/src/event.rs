@@ -34,10 +34,13 @@
 //! or [`IpcRequestKind::NumberedMouse`](crate::protocol::IpcRequestKind::NumberedMouse)
 //! request and goes to the client that sent it.
 //! [`HostWrite`](crate::event::SessionEvent::HostWrite) is the third: bytes
-//! for the terminal the client runs in, such as an OSC 52 clipboard write.
-//! [`HostWritePart`](crate::event::SessionEvent::HostWritePart) is the fourth:
-//! the first bytes of a host write longer than
-//! [`MAX_HOST_WRITE_BYTE_COUNT`](crate::event::MAX_HOST_WRITE_BYTE_COUNT).
+//! for the terminal the client runs in, such as an OSC 9 notification.
+//! [`ClipboardCopyRequested`](crate::event::SessionEvent::ClipboardCopyRequested)
+//! is the fourth: a copy for the client's clipboard. The first bytes of a copy
+//! longer than
+//! [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT)
+//! go ahead of it as
+//! [`ClipboardCopyPart`](crate::event::SessionEvent::ClipboardCopyPart) frames.
 //! [`SwitchTo`](crate::event::SessionEvent::SwitchTo) is the fifth: it names
 //! the session the client leaves this one for.
 //! [`CommandRejected`](crate::event::SessionEvent::CommandRejected) is the
@@ -75,17 +78,6 @@ use crate::wire::{MaybeKnown, WireName, WireVariants};
 /// An event as a client reads it: it may name a frame this build does not
 /// have.
 pub type IncomingEvent = MaybeKnown<SessionEvent>;
-
-/// The most `host_write_bytes` one [`SessionEvent::HostWrite`] or
-/// [`SessionEvent::HostWritePart`] frame carries: 12582879.
-///
-/// A `HostWritePart` frame with no bytes is
-/// `{"HostWritePart":{"host_write_bytes":""}}`, 41 bytes, and a `HostWrite`
-/// frame is 4 bytes shorter. Base64 writes each 3 bytes as 4 characters, so
-/// (16777216 - 41) / 4 * 3 = 12582879 bytes fit in one
-/// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT) frame of
-/// either kind, and 3 bytes more do not fit a `HostWritePart` frame.
-pub const MAX_HOST_WRITE_BYTE_COUNT: usize = 12_582_879;
 
 /// The most identities one [`SessionEvent::ImageContentReleased`] frame
 /// names: 4096.
@@ -241,30 +233,47 @@ pub enum SessionEvent {
         /// session ran the round and had nothing to say.
         mouse_answers: Vec<koshi_core::mouse::MouseAnswer>,
     },
-    /// Bytes for the terminal this client runs in, written to it verbatim.
-    ///
-    /// The client writes the bytes of every
-    /// [`HostWritePart`](Self::HostWritePart) it read since its last
-    /// `HostWrite`, then these bytes, to its terminal in one write.
+    /// Bytes for the terminal this client runs in, written to it verbatim in
+    /// one write.
     HostWrite {
-        /// The last bytes of the host write, in the order the session queued
-        /// them, at most [`MAX_HOST_WRITE_BYTE_COUNT`]. Written as one base64
-        /// string: the two bytes `[104, 105]` are `"aGk="`.
+        /// The whole host write. Written as one base64 string: the two bytes
+        /// `[104, 105]` are `"aGk="`.
         #[serde(with = "crate::bytes")]
         host_write_bytes: Vec<u8>,
     },
-    /// The first bytes of a host write longer than
-    /// [`MAX_HOST_WRITE_BYTE_COUNT`]. The client holds them, and writes them
-    /// with the bytes of the [`HostWrite`](Self::HostWrite) that follows. A
-    /// client whose link to the session drops discards the bytes it holds.
+    /// Put a copy on this client's clipboard.
     ///
-    /// Example: a host write of 30000000 bytes arrives as two `HostWritePart`
-    /// frames of 12582879 bytes, then one `HostWrite` frame of 4834242 bytes.
-    HostWritePart {
-        /// Exactly [`MAX_HOST_WRITE_BYTE_COUNT`] bytes. Written as one base64
-        /// string.
+    /// The copy is the bytes of every
+    /// [`ClipboardCopyPart`](Self::ClipboardCopyPart) the client read since
+    /// its last `ClipboardCopyRequested`, then these bytes.
+    ClipboardCopyRequested {
+        /// The pane the copy was made in.
+        pane_id: PaneId,
+        /// The `OSC 52` targets of the copy: each of `c`, `p`, `q`, `s` and
+        /// `0` to `7` at most once, in byte order. Empty for the default
+        /// target of the client's terminal.
+        clipboard_targets: String,
+        /// The last bytes of the copy, at most
+        /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
+        /// Written as one base64 string.
         #[serde(with = "crate::bytes")]
-        host_write_bytes: Vec<u8>,
+        copied_bytes: Vec<u8>,
+    },
+    /// The first bytes of a copy longer than
+    /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
+    /// The client holds them until the
+    /// [`ClipboardCopyRequested`](Self::ClipboardCopyRequested) that follows.
+    /// A client whose link to the session drops discards the bytes it holds.
+    ///
+    /// Example: a copy of 30000000 bytes arrives as two `ClipboardCopyPart`
+    /// frames of 12582747 bytes, then one `ClipboardCopyRequested` frame of
+    /// 4834506 bytes.
+    ClipboardCopyPart {
+        /// Exactly
+        /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT)
+        /// bytes. Written as one base64 string.
+        #[serde(with = "crate::bytes")]
+        copied_bytes: Vec<u8>,
     },
     /// The client drops this session and attaches to the named one.
     SwitchTo {
@@ -425,7 +434,8 @@ impl SessionEvent {
             SessionEvent::NotificationPosted { .. } => "NotificationPosted",
             SessionEvent::MouseAnswer { .. } => "MouseAnswer",
             SessionEvent::HostWrite { .. } => "HostWrite",
-            SessionEvent::HostWritePart { .. } => "HostWritePart",
+            SessionEvent::ClipboardCopyRequested { .. } => "ClipboardCopyRequested",
+            SessionEvent::ClipboardCopyPart { .. } => "ClipboardCopyPart",
             SessionEvent::SwitchTo { .. } => "SwitchTo",
             SessionEvent::CommandRejected { .. } => "CommandRejected",
             SessionEvent::Pong => "Pong",
@@ -459,7 +469,8 @@ impl WireVariants for SessionEvent {
         "NotificationPosted",
         "MouseAnswer",
         "HostWrite",
-        "HostWritePart",
+        "ClipboardCopyRequested",
+        "ClipboardCopyPart",
         "SwitchTo",
         "CommandRejected",
         "Pong",
