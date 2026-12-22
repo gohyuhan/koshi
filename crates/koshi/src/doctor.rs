@@ -32,7 +32,7 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
-use crate::share::find_config_mismatch;
+use crate::share::{find_config_mismatch, read_router_configured_address};
 use koshi_link::config::{AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -346,14 +346,19 @@ impl DoctorContext {
             ),
             None => RunningRouterRemoteStatus::NotRunning,
         };
+        let config_file_path = config_directory
+            .as_deref()
+            .map(|config_directory| config_directory.join("koshi.kdl"));
         let remote_config_mismatch = match &router_remote_status {
             RunningRouterRemoteStatus::Answered(remote_access_status) => find_config_mismatch(
                 remote_access_status.remote_listen_address,
                 remote_access_status.config_file_path.as_deref(),
-                config_directory
-                    .as_deref()
-                    .map(|config_directory| config_directory.join("koshi.kdl"))
-                    .as_deref(),
+                read_router_configured_address(
+                    remote_access_status.config_file_path.as_deref(),
+                    config_file_path.as_deref(),
+                    server_config.remote_listen_address,
+                ),
+                config_file_path.as_deref(),
                 server_config.remote_listen_address,
             ),
             RunningRouterRemoteStatus::NotRunning
@@ -931,13 +936,13 @@ fn check_remote_access(doctor_context: &DoctorContext) -> DoctorOutcome {
 
 /// The remote listener check: where the running router listens and the
 /// fingerprint of the certificate it presents, and whether `koshi.kdl` names
-/// the address the router read when it started.
+/// the address of the router.
 ///
 /// A router that serves `0.0.0.0:7654` with the fingerprint `3f6a…` gives the
 /// reason `"the router serves 0.0.0.0:7654 with the certificate fingerprint
 /// sha256:3f6a…"`. A [`DoctorContext::remote_config_mismatch`] makes the row `warn`:
 /// its facts follow the fingerprint, or stand alone while nothing listens, and
-/// the help names the step that makes the router read the file again. A
+/// the help names the step that makes the router listen on the named address. A
 /// running router that gave no remote access status makes the row `warn` with
 /// [`build_unknown_remote_status_outcome`].
 fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
@@ -969,16 +974,24 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
         let mismatch_fact = output::render_config_mismatch_fact(
             config_mismatch,
             remote_access_status.remote_listen_address,
+            remote_access_status.is_listening,
         );
         let mismatch_help = match config_mismatch {
             ConfigMismatch::OtherFile {
                 router_config_file_path: Some(router_config_file_path),
                 ..
             } => format!(
-                "set remote-listen in {}, then run: koshi restart-servers",
+                "set remote-listen in {}, then run: koshi share open",
                 router_config_file_path.display()
             ),
-            ConfigMismatch::FileChanged { .. }
+            ConfigMismatch::FileChanged {
+                configured_address: Some(_),
+                ..
+            } => "run: koshi share open".to_string(),
+            ConfigMismatch::FileChanged {
+                configured_address: None,
+                ..
+            }
             | ConfigMismatch::OtherFile {
                 router_config_file_path: None,
                 ..
@@ -995,7 +1008,8 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
     }
     let Some(remote_listen_address) = remote_access_status.remote_listen_address else {
         return DoctorOutcome::build_success_outcome(
-            "the router read no remote listen address when it started, so nothing is listening"
+            "the router read no remote listen address when it started, so nothing is listening; \
+             `koshi share open` opens a port"
                 .to_string(),
         );
     };

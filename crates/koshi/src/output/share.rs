@@ -13,39 +13,33 @@ use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses::HostAddress;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::{TokenEntry, TokenScope};
+use koshi_ipc::router::DEFAULT_REMOTE_LISTEN_PORT;
 use koshi_ipc::tls::format_certificate_fingerprint;
 
 /// What this machine's remote access leaves a fresh grant able to do, which
 /// decides the block a `share grant` and a `share open` close with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteReady {
-    /// The running router read no listen address from `koshi.kdl` when it
-    /// started, and `koshi.kdl` names none now.
-    NoAddress,
-    /// The address is set and the operator answered no to switching remote
-    /// access on.
+    /// No `koshi.kdl` names a listen address, no port is open, and there is no
+    /// terminal to ask in.
+    NoTerminal {
+        /// The `koshi.kdl` the router reads, or `None` when it reads none.
+        router_config_file_path: Option<PathBuf>,
+    },
+    /// The operator answered no to letting other machines connect.
     Off,
     /// This machine's remote access could not be read. The reason is written to
     /// stderr as it happens.
     Unknown,
-    /// The port is not open.
+    /// The router refused to open the port.
     Blocked {
-        /// The IP address and port that is not open.
-        remote_listen_address: SocketAddr,
         /// Whether remote access is switched on.
         is_remote_access_enabled: bool,
-        /// The sentence the router refused to open the port with, or `None`
-        /// when the router was not asked to open it.
-        open_refusal: Option<String>,
-    },
-    /// The port is not open, and the running router read another listen
-    /// address than the one `koshi.kdl` names now.
-    ConfigMismatched {
-        /// The IP address and port the router read when it started, or `None`
-        /// when it read none.
-        router_listen_address: Option<SocketAddr>,
-        /// Which `koshi.kdl` names what.
-        config_mismatch: ConfigMismatch,
+        /// Whether a port was open before the refusal.
+        was_listening: bool,
+        /// The sentence the router refused with. It names the address that did
+        /// not open, and the one the router still listens on, if any.
+        open_refusal: String,
     },
     /// Remote access is on, and this is where it serves.
     On {
@@ -72,27 +66,53 @@ pub enum RemoteReady {
         /// as 64 lowercase hex characters. The connect commands print it as
         /// `sha256:` followed by those characters.
         certificate_fingerprint: String,
-        /// Which `koshi.kdl` names another listen address than
-        /// `remote_listen_address`, or `None` when `koshi.kdl` names that one.
-        config_mismatch: Option<ConfigMismatch>,
+        /// What the block says about the port and `koshi.kdl`, one line each,
+        /// in this order.
+        notes: Vec<RemoteListenNote>,
     },
 }
 
-/// Why the listen address the running router read when it started is not the
-/// one `koshi.kdl` names now.
+/// One line about an open port and the `koshi.kdl` that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteListenNote {
+    /// [`DEFAULT_REMOTE_LISTEN_PORT`] could not be opened, and the router took
+    /// a free port.
+    DefaultPortTaken,
+    /// The `koshi.kdl` the router reads now names the open address.
+    AddressSaved {
+        /// That file.
+        config_file_path: PathBuf,
+    },
+    /// The `koshi.kdl` the router reads could not be changed, so the port
+    /// stays closed after the router ends.
+    AddressNotSaved {
+        /// That file.
+        config_file_path: PathBuf,
+        /// Why it was not changed.
+        save_error: String,
+    },
+    /// The router names no `koshi.kdl` that it reads, so the port stays closed
+    /// after the router ends.
+    NoConfigFile,
+    /// A `koshi.kdl` names another listen address than the open one.
+    ConfigMismatched(ConfigMismatch),
+}
+
+/// Why the listen address of the running router is not the one `koshi.kdl`
+/// names now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigMismatch {
-    /// The running router read `config_file_path` when it started, and that
-    /// file now names `configured_address`.
+    /// The running router reads `config_file_path`, and that file now names
+    /// `configured_address`.
     FileChanged {
-        /// The `koshi.kdl` the router read.
+        /// The `koshi.kdl` the router reads.
         config_file_path: PathBuf,
         /// The listen address that file names now, or `None` when it names
         /// none.
         configured_address: Option<SocketAddr>,
     },
     /// The running router reads another `koshi.kdl` than this koshi, and that
-    /// file still names what the router read.
+    /// file names the router's own address.
     OtherFile {
         /// The `koshi.kdl` the router reads, or `None` when the router names
         /// none.
@@ -159,15 +179,11 @@ const TOKEN_WAITS_FOR_PORT_SENTENCE: &str =
 ///
 /// `token_identity` names the grant the block follows, or is `None` for the
 /// block `koshi share open` prints. One block per [`RemoteReady`] case.
-/// [`RemoteReady::On`] renders what `render_connect_commands` gives, then,
-/// when `koshi.kdl` names another address, one line: the facts
-/// [`render_config_mismatch_fact`] gives and the step that makes the router
-/// read the file again. [`RemoteReady::ConfigMismatched`] renders that line
-/// alone, with the step ending in `koshi share open` where opening the port
-/// is left to do. The secret never appears in it.
+/// [`RemoteReady::On`] renders what `render_connect_commands` gives, then one
+/// line per note. The secret never appears in it.
 ///
-/// Example: [`RemoteReady::Blocked`] for `192.0.2.20:7654`, remote access off,
-/// and the refusal `the remote listener could not open 192.0.2.20:7654:
+/// Example: [`RemoteReady::Blocked`] with remote access off, no port open
+/// before, and the refusal `the remote listener could not open 192.0.2.20:7654:
 /// Address already in use`, after a grant to `alice`, renders `remote access
 /// stays off, and the port did not open: the remote listener could not open
 /// 192.0.2.20:7654: Address already in use. Run `koshi share open` once that is
@@ -179,19 +195,22 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
         None => "",
     };
     match remote_ready {
-        RemoteReady::NoAddress => match token_identity {
-            Some(_) => "koshi.kdl names no remote listen address, so this token cannot be used to \
-                        connect yet. Set `remote-listen \"<ip>:<port>\"` in koshi.kdl, run `koshi \
-                        restart-servers`, then run `koshi share open`.\n"
-                .to_string(),
-            None => "koshi.kdl names no remote listen address. Set `remote-listen \
-                     \"<ip>:<port>\"` in koshi.kdl, run `koshi restart-servers`, then run `koshi \
-                     share open` again.\n"
-                .to_string(),
-        },
-        RemoteReady::Off => format!(
-            "remote access stays off. Run `koshi share open` to open the port.{token_sentence}\n"
-        ),
+        RemoteReady::NoTerminal {
+            router_config_file_path,
+        } => {
+            let config_file_description = match router_config_file_path {
+                Some(router_config_file_path) => router_config_file_path.display().to_string(),
+                None => "koshi.kdl".to_string(),
+            };
+            format!(
+                "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
+                 `remote-listen \"0.0.0.0:{DEFAULT_REMOTE_LISTEN_PORT}\"` to \
+                 {config_file_description}, then run `koshi share open`.{token_sentence}\n"
+            )
+        }
+        RemoteReady::Off => {
+            format!("the port stays closed. Run `koshi share open` to open it.{token_sentence}\n")
+        }
         RemoteReady::Unknown => match token_identity {
             Some(_) => "this machine's remote access could not be read, so whether this token \
                         can connect is unknown; check the reason printed above, then run `koshi \
@@ -202,8 +221,8 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
                 .to_string(),
         },
         RemoteReady::Blocked {
-            remote_listen_address,
             is_remote_access_enabled,
+            was_listening,
             open_refusal,
         } => {
             let remote_access_state = if *is_remote_access_enabled {
@@ -211,32 +230,19 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
             } else {
                 "remote access stays off"
             };
-            match open_refusal {
-                Some(open_refusal) => format!(
-                    "{remote_access_state}, and the port did not open: {open_refusal}. Run `koshi \
-                     share open` once that is fixed.{token_sentence}\n"
-                ),
-                None => format!(
-                    "{remote_access_state}, and nothing is listening on {remote_listen_address}: \
-                     the router could not open it when it started. Run `koshi share open` to try \
-                     again.{token_sentence}\n"
-                ),
-            }
+            // The refusal names the address a port that was open serves now.
+            let token_sentence = if *was_listening { "" } else { token_sentence };
+            format!(
+                "{remote_access_state}, and the port did not open: {open_refusal}. Run `koshi share \
+                 open` once that is fixed.{token_sentence}\n"
+            )
         }
-        RemoteReady::ConfigMismatched {
-            router_listen_address,
-            config_mismatch,
-        } => format!(
-            "{}. {}.{token_sentence}\n",
-            render_config_mismatch_fact(config_mismatch, *router_listen_address),
-            render_config_mismatch_step(config_mismatch, false)
-        ),
         RemoteReady::On {
             remote_listen_address,
             host_addresses,
             host_name,
             certificate_fingerprint,
-            config_mismatch,
+            notes,
         } => {
             let mut rendered_output = render_connect_commands(
                 token_identity,
@@ -245,21 +251,50 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
                 host_name.as_deref(),
                 certificate_fingerprint,
             );
-            if let Some(config_mismatch) = config_mismatch {
-                rendered_output.push_str(&format!(
-                    "{}. {}.\n",
-                    render_config_mismatch_fact(config_mismatch, Some(*remote_listen_address)),
-                    render_config_mismatch_step(config_mismatch, true)
-                ));
+            for note in notes {
+                rendered_output.push_str(&render_remote_listen_note(note, *remote_listen_address));
             }
             rendered_output
         }
     }
 }
 
+/// The line `note` prints below the connect commands of a port open on
+/// `remote_listen_address`.
+fn render_remote_listen_note(note: &RemoteListenNote, remote_listen_address: SocketAddr) -> String {
+    match note {
+        RemoteListenNote::DefaultPortTaken => format!(
+            "port {DEFAULT_REMOTE_LISTEN_PORT} could not be opened, so the router took port {}.\n",
+            remote_listen_address.port()
+        ),
+        RemoteListenNote::AddressSaved { config_file_path } => format!(
+            "saved `remote-listen \"{remote_listen_address}\"` in {}, so the port opens each time \
+             koshi starts.\n",
+            config_file_path.display()
+        ),
+        RemoteListenNote::AddressNotSaved {
+            config_file_path,
+            save_error,
+        } => format!(
+            "the port is open until the router ends, because {} was not changed: {save_error}. To \
+             open it each time koshi starts, add `remote-listen \"{remote_listen_address}\"` to that \
+             file.\n",
+            config_file_path.display()
+        ),
+        RemoteListenNote::NoConfigFile => "the port is open until the router ends, because the \
+                                           router names no koshi.kdl that it reads.\n"
+            .to_string(),
+        RemoteListenNote::ConfigMismatched(config_mismatch) => format!(
+            "{}. {}.\n",
+            render_config_mismatch_fact(config_mismatch, Some(remote_listen_address), true),
+            render_config_mismatch_step(config_mismatch)
+        ),
+    }
+}
+
 /// `the remote listen address <address>` for `Some`, `no remote listen
 /// address` for `None`.
-fn describe_listen_address(remote_listen_address: Option<SocketAddr>) -> String {
+pub(crate) fn describe_listen_address(remote_listen_address: Option<SocketAddr>) -> String {
     match remote_listen_address {
         Some(remote_listen_address) => format!("the remote listen address {remote_listen_address}"),
         None => "no remote listen address".to_string(),
@@ -283,17 +318,19 @@ fn describe_config_file(
 }
 
 /// The facts behind `config_mismatch`, with no step and no closing period.
-/// `router_listen_address` is the address the running router read when it
-/// started.
+/// `router_listen_address` is the address the running router listens on while
+/// `is_listening` holds, and else the one it read when it started.
 ///
 /// - [`ConfigMismatch::FileChanged`]: `<path> names <configured>, and the
-///   running router read <router address> from it when it started`.
+///   running router listens on <address>`, or `and the running router read
+///   <router address> from it when it started` while nothing listens.
 /// - [`ConfigMismatch::OtherFile`] naming the router's file: `the running
 ///   router reads <router path>, which names <router address>, and this koshi
 ///   reads <path>, which names <configured>`.
 /// - [`ConfigMismatch::OtherFile`] naming no router file: `the running router
-///   does not name the koshi.kdl it reads, and read <router address> when it
-///   started; this koshi reads <path>, which names <configured>`.
+///   does not name the koshi.kdl it reads, and listens on <address>`, or `and
+///   read <router address> when it started` while nothing listens, then `;
+///   this koshi reads <path>, which names <configured>`.
 ///
 /// Example: `FileChanged` for `/home/user/.config/koshi/koshi.kdl` naming
 /// `127.0.0.1:7654`, and a router that read none, gives
@@ -304,18 +341,25 @@ fn describe_config_file(
 pub fn render_config_mismatch_fact(
     config_mismatch: &ConfigMismatch,
     router_listen_address: Option<SocketAddr>,
+    is_listening: bool,
 ) -> String {
     let router_address_description = describe_listen_address(router_listen_address);
     match config_mismatch {
         ConfigMismatch::FileChanged {
             config_file_path,
             configured_address,
-        } => format!(
-            "{} names {}, and the running router read {router_address_description} from it when \
-             it started",
-            config_file_path.display(),
-            describe_listen_address(*configured_address)
-        ),
+        } => {
+            let router_fact = if is_listening {
+                format!("listens on {router_address_description}")
+            } else {
+                format!("read {router_address_description} from it when it started")
+            };
+            format!(
+                "{} names {}, and the running router {router_fact}",
+                config_file_path.display(),
+                describe_listen_address(*configured_address)
+            )
+        }
         ConfigMismatch::OtherFile {
             router_config_file_path: Some(router_config_file_path),
             config_file_path,
@@ -330,55 +374,54 @@ pub fn render_config_mismatch_fact(
             router_config_file_path: None,
             config_file_path,
             configured_address,
-        } => format!(
-            "the running router does not name the koshi.kdl it reads, and read \
-             {router_address_description} when it started; this koshi reads {}",
-            describe_config_file(config_file_path.as_deref(), *configured_address)
-        ),
+        } => {
+            let router_fact = if is_listening {
+                format!("listens on {router_address_description}")
+            } else {
+                format!("read {router_address_description} when it started")
+            };
+            format!(
+                "the running router does not name the koshi.kdl it reads, and {router_fact}; this \
+                 koshi reads {}",
+                describe_config_file(config_file_path.as_deref(), *configured_address)
+            )
+        }
     }
 }
 
-/// The step that makes the running router serve what `koshi.kdl` names, with
-/// no closing period. `is_listening` says whether the router holds the port: a
-/// router that holds it opens it again on its next start, and the step then
-/// ends at the restart.
+/// The step that makes the running router listen on the address `koshi.kdl`
+/// names, with no closing period.
 ///
-/// - [`ConfigMismatch::FileChanged`]: `Run `koshi restart-servers` so the
-///   router reads it again`, then `, then run `koshi share open`` while the
-///   port is not open and the file names an address.
+/// - [`ConfigMismatch::FileChanged`] with an address: `Run `koshi share open`
+///   to listen on that address`.
+/// - [`ConfigMismatch::FileChanged`] with none: `Run `koshi restart-servers` to
+///   close the port`.
 /// - [`ConfigMismatch::OtherFile`] naming the router's file: `Set
-///   remote-listen in <router path>, then run `koshi restart-servers``, then
-///   `, then run `koshi share open`` while the port is not open.
+///   remote-listen in <router path>, then run `koshi share open``.
 /// - [`ConfigMismatch::OtherFile`] naming no router file: `Run `koshi
-///   restart-servers``, then `, then run `koshi share open`` while the port is
-///   not open.
-fn render_config_mismatch_step(config_mismatch: &ConfigMismatch, is_listening: bool) -> String {
-    let (restart_step, can_open_after_restart) = match config_mismatch {
+///   restart-servers`, then run `koshi share open``.
+fn render_config_mismatch_step(config_mismatch: &ConfigMismatch) -> String {
+    match config_mismatch {
         ConfigMismatch::FileChanged {
-            configured_address, ..
-        } => (
-            "Run `koshi restart-servers` so the router reads it again".to_string(),
-            configured_address.is_some(),
-        ),
+            configured_address: Some(_),
+            ..
+        } => "Run `koshi share open` to listen on that address".to_string(),
+        ConfigMismatch::FileChanged {
+            configured_address: None,
+            ..
+        } => "Run `koshi restart-servers` to close the port".to_string(),
         ConfigMismatch::OtherFile {
             router_config_file_path: Some(router_config_file_path),
             ..
-        } => (
-            format!(
-                "Set remote-listen in {}, then run `koshi restart-servers`",
-                router_config_file_path.display()
-            ),
-            true,
+        } => format!(
+            "Set remote-listen in {}, then run `koshi share open`",
+            router_config_file_path.display()
         ),
         ConfigMismatch::OtherFile {
             router_config_file_path: None,
             ..
-        } => ("Run `koshi restart-servers`".to_string(), true),
-    };
-    if is_listening || !can_open_after_restart {
-        return restart_step;
+        } => "Run `koshi restart-servers`, then run `koshi share open`".to_string(),
     }
-    format!("{restart_step}, then run `koshi share open`")
 }
 
 /// The line naming where the secret goes after a grant, written after the
@@ -409,7 +452,7 @@ const GRANTED_SECRET_LINE: &str =
 ///   under `connect from this machine:`, and a line saying that no other
 ///   machine can connect to it and naming `0.0.0.0:<port>` as a
 ///   `remote-listen` value that lets another machine connect after `koshi
-///   restart-servers`.
+///   share open`.
 /// - Any other address, such as `192.0.2.20:7654`: one command with it, and
 ///   a line saying this machine accepts connections on that address only.
 ///
@@ -449,7 +492,7 @@ fn render_connect_commands(
                  the router listens on {remote_listen_address}, a loopback address, so no other \
                  machine can connect to it. To let another machine connect, set remote-listen in \
                  koshi.kdl to an address of this machine, such as 0.0.0.0:{listen_port}, then run \
-                 `koshi restart-servers`.\n"
+                 `koshi share open`.\n"
             );
         }
         return format!(

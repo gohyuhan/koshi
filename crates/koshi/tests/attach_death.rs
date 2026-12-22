@@ -47,7 +47,7 @@ use common::session_connection::{
 };
 #[cfg(unix)]
 use common::terminal_client::{
-    start_terminal_attaching_client, RouterStartedByClient, APPLICATION_MODE_SETUP_BYTES,
+    start_terminal_koshi_command, RouterStartedByClient, APPLICATION_MODE_SETUP_BYTES,
 };
 #[cfg(unix)]
 use common::{
@@ -412,8 +412,11 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     };
 
     wait_for_session_server(&runtime_directory, session_id);
-    let mut terminal_attaching_client =
-        start_terminal_attaching_client(home_directory.path(), session_id, &[]);
+    let mut terminal_attaching_client = start_terminal_koshi_command(
+        home_directory.path(),
+        &["attach", &session_id.to_string()],
+        &[],
+    );
     // The client starts its signal watch before it writes its terminal modes.
     terminal_attaching_client.wait_for_terminal_output(
         "entered the client's modes",

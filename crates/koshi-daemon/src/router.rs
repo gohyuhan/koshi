@@ -110,7 +110,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,7 +152,7 @@ use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, resolve_router_lock_path,
     resolve_router_program_file_path, ControlPlane, RouterHandshake, RouterRequestKind,
     RouterResponse, RouterResult, SessionAddress, SessionSelector, SessionServerReady,
-    ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
+    DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{self, Connection, Listener};
@@ -177,7 +177,8 @@ use crate::process;
 use crate::remote_listener::{
     self, AdmissionAsk, BoundRemoteListener, FileServiceAdmission, FileServiceAdmissionRefusal,
     ForwardAdmission, ForwardRefusal, LocateRefusal, LocatedSession, RemoteConnectionAdmission,
-    RemoteLocatePurpose, RemoteSessionOpening, TransferAdmission, TransferRefusal,
+    RemoteLocatePurpose, RemoteSessionOpening, ServingRemoteListener, TransferAdmission,
+    TransferRefusal,
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
@@ -838,13 +839,12 @@ pub(crate) const MAX_LIVE_REMOTE_CONNECTION_COUNT: usize = 128;
 struct RemoteState {
     /// The IP address and port `koshi.kdl` named when this router started, or
     /// `None` when it named none. Nothing changes it while this router runs.
-    remote_listen_address: Option<SocketAddr>,
+    startup_listen_address: Option<SocketAddr>,
     /// The koshi data directory holding the certificate and the record of the
     /// operator's yes, or `None` when this machine has none.
     data_directory: Option<PathBuf>,
-    /// The fingerprint of the certificate the open listener presents, as 64
-    /// lowercase hex characters, or `None` while the listener is not open.
-    served_certificate_fingerprint: Option<String>,
+    /// The open remote listener, or `None` while no remote port is open.
+    serving_remote_listener: Option<ServingRemoteListener>,
     /// The remote connections this machine has admitted, whether they have
     /// attached to a session or not. Never longer than [`MAX_LIVE_REMOTE_CONNECTION_COUNT`].
     admitted_remote_connections: Vec<AdmittedRemoteConnection>,
@@ -1923,9 +1923,9 @@ pub fn run_router(
     let _ = carried_session_folders;
 
     let mut remote_state = RemoteState {
-        remote_listen_address: startup_server_config.remote_listen_address,
+        startup_listen_address: startup_server_config.remote_listen_address,
         data_directory,
-        served_certificate_fingerprint: None,
+        serving_remote_listener: None,
         admitted_remote_connections: Vec::new(),
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
@@ -2159,9 +2159,8 @@ fn take_router_lock(lock_file: &File, should_wait_for_lock: bool) -> std::io::Re
 /// has switched remote access on.
 ///
 /// An address alone opens nothing. The port opens the first time the operator
-/// runs `koshi share open` or answers yes to the offer `koshi share grant`
-/// makes, and on every start after that, which is what the record beside the
-/// certificate remembers.
+/// runs `koshi share open` or `koshi share grant`, and on every start after
+/// that, which is what the record beside the certificate remembers.
 ///
 /// A certificate that cannot be made and an address that cannot be bound are
 /// both reported and nothing else changes: local clients are served whatever
@@ -2171,7 +2170,7 @@ fn open_remote_listener(
     executable_watch: &Arc<ExecutableWatch>,
     router_events_sender: &Sender<RouterEvent>,
 ) {
-    let Some(remote_listen_address) = remote_state.remote_listen_address else {
+    let Some(startup_listen_address) = remote_state.startup_listen_address else {
         return;
     };
     let Some(data_directory) = remote_state
@@ -2180,29 +2179,27 @@ fn open_remote_listener(
         .filter(|data_directory| is_remote_access_enabled(data_directory))
     else {
         tracing::info!(
-            "remote listen address {remote_listen_address} is set, but remote access was never switched on; \
+            "remote listen address {startup_listen_address} is set, but remote access was never switched on; \
              run `koshi share open` to switch it on"
         );
         return;
     };
-    let (bound_listener, certificate_fingerprint) =
-        match bind_remote_listener_with_certificate(&data_directory, remote_listen_address) {
-            Ok(bound_listener_and_fingerprint) => bound_listener_and_fingerprint,
-            Err(listener_open_error) => {
-                tracing::warn!("{listener_open_error}; local clients are unaffected");
-                return;
-            }
-        };
-    bound_listener.start_serving(router_events_sender.clone(), Arc::clone(executable_watch));
-    remote_state.served_certificate_fingerprint = Some(certificate_fingerprint);
+    match bind_remote_listener_with_certificate(&data_directory, startup_listen_address) {
+        Ok(bound_listener) => {
+            remote_state.serving_remote_listener = Some(
+                bound_listener
+                    .start_serving(router_events_sender.clone(), Arc::clone(executable_watch)),
+            );
+        }
+        Err(listener_open_error) => {
+            tracing::warn!("{listener_open_error}; local clients are unaffected");
+        }
+    }
 }
 
 /// Take the port at `remote_listen_address`, presenting this machine's
 /// certificate from `data_directory` ([`load_or_create_certificate`]), without
 /// serving on it yet ([`remote_listener::bind_remote_listener`]).
-///
-/// Returns the bound listener and the fingerprint of the certificate it
-/// presents.
 ///
 /// # Errors
 /// The sentence `the remote listener could not open <address>: <cause>`. The
@@ -2211,16 +2208,18 @@ fn open_remote_listener(
 fn bind_remote_listener_with_certificate(
     data_directory: &Path,
     remote_listen_address: SocketAddr,
-) -> Result<(BoundRemoteListener, String), String> {
+) -> Result<BoundRemoteListener, String> {
     let build_open_error = |open_error: &dyn fmt::Display| {
         format!("the remote listener could not open {remote_listen_address}: {open_error}")
     };
     let (certificate_file, certificate_fingerprint) = load_or_create_certificate(data_directory)
         .map_err(|certificate_error| build_open_error(&certificate_error))?;
-    let bound_listener =
-        remote_listener::bind_remote_listener(remote_listen_address, &certificate_file)
-            .map_err(|bind_error| build_open_error(&bind_error))?;
-    Ok((bound_listener, certificate_fingerprint))
+    remote_listener::bind_remote_listener(
+        remote_listen_address,
+        &certificate_file,
+        certificate_fingerprint,
+    )
+    .map_err(|bind_error| build_open_error(&bind_error))
 }
 
 /// This machine's certificate and its fingerprint, generating one when there is
@@ -3360,9 +3359,14 @@ fn serve_router_request(
         RouterRequestKind::RemoteStatus => {
             build_remote_status_result(remote_state, config_directory)
         }
-        RouterRequestKind::EnableRemote => {
-            enable_remote_access(remote_state, executable_watch, router_events_sender)
-        }
+        RouterRequestKind::OpenRemotePort {
+            remote_listen_address,
+        } => open_remote_port(
+            remote_state,
+            remote_listen_address,
+            executable_watch,
+            router_events_sender,
+        ),
         RouterRequestKind::ListForwards => RouterResult::ForwardsListed {
             forward_rows: remote_state
                 .forward_records
@@ -3868,101 +3872,215 @@ fn locate_remote_session(
     })
 }
 
-/// What this machine's remote access is set to: the address this router read
-/// from `koshi.kdl` when it started, the path of that `koshi.kdl` in
-/// `config_directory`, whether the operator has switched remote access on,
-/// whether this router is holding the port right now, the fingerprint of the
-/// certificate the open listener presents, and how many connections from
-/// another machine this router holds admitted.
+/// What this machine's remote access is set to: the address the remote
+/// listener is open on, the path of the `koshi.kdl` in `config_directory`,
+/// whether the operator has switched remote access on, whether this router is
+/// holding the port right now, the fingerprint of the certificate the open
+/// listener presents, and how many connections from another machine this
+/// router holds admitted.
 ///
-/// `is_remote_access_enabled` and `is_listening` are separate answers: an
-/// operator who said yes on a machine whose address something else holds reads
-/// `is_remote_access_enabled: true` and `is_listening: false`.
-/// `certificate_fingerprint` is `Some` exactly when `is_listening` is `true`.
-/// `config_file_path` is `None` when `config_directory` is `None`.
+/// With no listener open, the address is the one this router read from
+/// `koshi.kdl` when it started. `is_remote_access_enabled` and `is_listening`
+/// are separate answers: an operator who said yes on a machine whose address
+/// something else holds reads `is_remote_access_enabled: true` and
+/// `is_listening: false`. `certificate_fingerprint` is `Some` exactly when
+/// `is_listening` is `true`. `config_file_path` is `None` when
+/// `config_directory` is `None`.
 fn build_remote_status_result(
     remote_state: &RemoteState,
     config_directory: Option<&Path>,
 ) -> RouterResult {
+    let serving_remote_listener = remote_state.serving_remote_listener.as_ref();
     RouterResult::RemoteStatus {
-        remote_listen_address: remote_state.remote_listen_address,
+        remote_listen_address: serving_remote_listener
+            .map(|serving_listener| serving_listener.listen_address)
+            .or(remote_state.startup_listen_address),
         config_file_path: config_directory
             .map(|config_directory| config_directory.join("koshi.kdl")),
         is_remote_access_enabled: remote_state
             .data_directory
             .as_deref()
             .is_some_and(is_remote_access_enabled),
-        is_listening: remote_state.served_certificate_fingerprint.is_some(),
-        certificate_fingerprint: remote_state.served_certificate_fingerprint.clone(),
+        is_listening: serving_remote_listener.is_some(),
+        certificate_fingerprint: serving_remote_listener
+            .map(|serving_listener| serving_listener.certificate_fingerprint.clone()),
         remote_connection_count: remote_state.admitted_remote_connections.len(),
     }
 }
 
-/// Switch remote access on, in four steps: make this machine's certificate when
-/// it has none, take the port when it is not already held, write the record that
-/// reopens it on the next start, then serve.
+/// Open the remote port on `requested_address`, and switch remote access on.
 ///
-/// A router that read no listen address from `koshi.kdl` when it started is
-/// refused with ``this router read no remote listen address from koshi.kdl when
-/// it started; set …, then run `koshi restart-servers` ``. A certificate that
-/// cannot be made and a port that cannot be taken are refused with `the remote
-/// listener could not open <address>: <cause>`, and write no record. A record
-/// that cannot be written gives the port back. Serving is last and cannot fail.
+/// A listener that is open already on `requested_address` stays, and so does
+/// one on the same IP address when `requested_address` names port `0`. With
+/// `requested_address` `None`, any open listener stays, and with none open the
+/// port opens as [`bind_default_remote_listener`] states. Else the steps are:
 ///
-/// An address already being listened on skips the certificate, the bind and
-/// the serve, and is answered with the fingerprint of the certificate the
-/// listener presents. The certificate file is not read then.
-fn enable_remote_access(
+/// 1. Take the new port, as [`bind_moved_remote_listener`] states while
+///    another listener is open.
+/// 2. Write the record that opens the port on every start, when this machine
+///    has none. With a listener open, this comes first.
+/// 3. Serve on the new port, and close the one before it. The connections
+///    accepted on it go on.
+///
+/// A refusal leaves a listener that was open where it was, except for the case
+/// [`bind_moved_remote_listener`] names. A certificate that cannot be made and
+/// a port that cannot be taken are refused with `the remote listener could not
+/// open <address>: <cause>`, and write no record. A record that cannot be
+/// written gives the new port back.
+fn open_remote_port(
     remote_state: &mut RemoteState,
+    requested_address: Option<SocketAddr>,
     executable_watch: &Arc<ExecutableWatch>,
     router_events_sender: &Sender<RouterEvent>,
 ) -> RouterResult {
-    let Some(remote_listen_address) = remote_state.remote_listen_address else {
-        return build_refused_result(
-            "this router read no remote listen address from koshi.kdl when it started; set \
-             `remote-listen \"<ip>:<port>\"` in koshi.kdl, then run `koshi restart-servers`"
-                .to_string(),
-        );
-    };
     let Some(data_directory) = remote_state.data_directory.clone() else {
         return build_refused_result(
             "this machine has no data directory, so remote access cannot be switched on"
                 .to_string(),
         );
     };
-    let served_certificate_fingerprint = remote_state.served_certificate_fingerprint.clone();
-    let (bound_listener, certificate_fingerprint) = match served_certificate_fingerprint {
-        Some(served_certificate_fingerprint) => (None, served_certificate_fingerprint),
-        None => {
-            match bind_remote_listener_with_certificate(&data_directory, remote_listen_address) {
-                Ok((bound_listener, certificate_fingerprint)) => {
-                    (Some(bound_listener), certificate_fingerprint)
-                }
-                Err(listener_open_error) => return build_refused_result(listener_open_error),
-            }
+    if let Some(serving_listener) = &remote_state.serving_remote_listener {
+        if let Err(record_write_error) = write_remote_access_record_if_absent(&data_directory) {
+            return build_refused_result(record_write_error.to_string());
         }
-    };
+        let listen_address = serving_listener.listen_address;
+        let is_open_where_requested = requested_address.is_none_or(|requested_address| {
+            requested_address.ip() == listen_address.ip()
+                && [0, listen_address.port()].contains(&requested_address.port())
+        });
+        if is_open_where_requested {
+            return build_remote_enabled_result(serving_listener);
+        }
+    }
 
-    let remote_access_record = RemoteAccessRecord {
-        file_format: REMOTE_ACCESS_RECORD_FILE_FORMAT,
-        enabled_at: SystemTime::now(),
+    let bind_result = match requested_address {
+        Some(requested_address) => bind_moved_remote_listener(
+            remote_state,
+            &data_directory,
+            requested_address,
+            executable_watch,
+            router_events_sender,
+        ),
+        None => bind_default_remote_listener(&data_directory),
     };
-    if let Err(remote_access_record_write_error) = remote_access_record.write_to_path(
-        &RemoteAccessRecord::resolve_remote_access_record_path(&data_directory),
-    ) {
+    let bound_listener = match bind_result {
+        Ok(bound_listener) => bound_listener,
+        Err(listener_open_error) => return build_refused_result(listener_open_error),
+    };
+    if let Err(record_write_error) = write_remote_access_record_if_absent(&data_directory) {
         // Dropping the bound port gives it back.
         drop(bound_listener);
-        return build_refused_result(remote_access_record_write_error.to_string());
+        return build_refused_result(record_write_error.to_string());
     }
-
-    if let Some(bound_listener) = bound_listener {
+    let serving_listener =
         bound_listener.start_serving(router_events_sender.clone(), Arc::clone(executable_watch));
-        remote_state.served_certificate_fingerprint = Some(certificate_fingerprint.clone());
+    let remote_enabled_result = build_remote_enabled_result(&serving_listener);
+    if let Some(previous_listener) = remote_state
+        .serving_remote_listener
+        .replace(serving_listener)
+    {
+        previous_listener.stop_serving();
     }
+    remote_enabled_result
+}
+
+/// The answer that names where `serving_listener` serves and the certificate it
+/// presents.
+fn build_remote_enabled_result(serving_listener: &ServingRemoteListener) -> RouterResult {
     RouterResult::RemoteEnabled {
-        remote_listen_address,
-        certificate_fingerprint,
+        remote_listen_address: serving_listener.listen_address,
+        certificate_fingerprint: serving_listener.certificate_fingerprint.clone(),
     }
+}
+
+/// Take `0.0.0.0` at [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when
+/// that one cannot be opened.
+///
+/// # Errors
+/// What [`bind_remote_listener_with_certificate`] gives for
+/// [`DEFAULT_REMOTE_LISTEN_PORT`], when no free port opens either.
+fn bind_default_remote_listener(data_directory: &Path) -> Result<BoundRemoteListener, String> {
+    let build_every_address = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    bind_remote_listener_with_certificate(
+        data_directory,
+        build_every_address(DEFAULT_REMOTE_LISTEN_PORT),
+    )
+    .or_else(|default_port_error| {
+        bind_remote_listener_with_certificate(data_directory, build_every_address(0))
+            .map_err(|_| default_port_error)
+    })
+}
+
+/// Take the port at `requested_address` while the listener of `remote_state`,
+/// if one is open, may hold the same port.
+///
+/// The open listener serves until the new port is taken. When the bind fails
+/// and the open listener has the port number of `requested_address`, that
+/// listener closes first and the bind runs once more. Example: `0.0.0.0:7654`
+/// closes before `192.0.2.20:7654` opens on Linux, which refuses two
+/// listeners whose addresses overlap on one port. A second failure opens the
+/// closed listener again.
+///
+/// # Errors
+/// What [`bind_remote_listener_with_certificate`] gives for
+/// `requested_address`. While a listener is open, `; the router still listens
+/// on <address>` follows it. When the closed listener cannot open again, the
+/// failure of that bind follows it, and no remote port is open.
+fn bind_moved_remote_listener(
+    remote_state: &mut RemoteState,
+    data_directory: &Path,
+    requested_address: SocketAddr,
+    executable_watch: &Arc<ExecutableWatch>,
+    router_events_sender: &Sender<RouterEvent>,
+) -> Result<BoundRemoteListener, String> {
+    let first_open_error =
+        match bind_remote_listener_with_certificate(data_directory, requested_address) {
+            Ok(bound_listener) => return Ok(bound_listener),
+            Err(listener_open_error) => listener_open_error,
+        };
+    let Some(previous_listener) = remote_state.serving_remote_listener.take() else {
+        return Err(first_open_error);
+    };
+    let previous_address = previous_listener.listen_address;
+    let still_listening_clause = format!("; the router still listens on {previous_address}");
+    if previous_address.port() != requested_address.port() {
+        remote_state.serving_remote_listener = Some(previous_listener);
+        return Err(first_open_error + &still_listening_clause);
+    }
+    previous_listener.stop_serving();
+    let second_open_error =
+        match bind_remote_listener_with_certificate(data_directory, requested_address) {
+            Ok(bound_listener) => return Ok(bound_listener),
+            Err(listener_open_error) => listener_open_error,
+        };
+    match bind_remote_listener_with_certificate(data_directory, previous_address) {
+        Ok(bound_listener) => {
+            remote_state.serving_remote_listener = Some(
+                bound_listener
+                    .start_serving(router_events_sender.clone(), Arc::clone(executable_watch)),
+            );
+            Err(second_open_error + &still_listening_clause)
+        }
+        Err(reopen_error) => Err(format!("{second_open_error}; {reopen_error}")),
+    }
+}
+
+/// Write the record that says the operator switched remote access on, when
+/// `data_directory` holds none.
+///
+/// # Errors
+/// [`IpcError::RemoteFileWrite`] for a record that cannot be written.
+fn write_remote_access_record_if_absent(data_directory: &Path) -> Result<(), IpcError> {
+    if is_remote_access_enabled(data_directory) {
+        return Ok(());
+    }
+    RemoteAccessRecord {
+        file_format: REMOTE_ACCESS_RECORD_FILE_FORMAT,
+        enabled_at: SystemTime::now(),
+    }
+    .write_to_path(&RemoteAccessRecord::resolve_remote_access_record_path(
+        data_directory,
+    ))
 }
 
 /// The path of the remote access token store. `None` means this machine has

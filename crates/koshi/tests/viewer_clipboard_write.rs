@@ -18,7 +18,7 @@ mod common;
 
 use common::session_connection::{create_pane, wait_for_session_connection};
 use common::terminal_client::{
-    start_terminal_attaching_client, RouterStartedByClient, TerminalAttachingClient,
+    start_terminal_koshi_command, RouterStartedByClient, TerminalKoshiCommand,
 };
 use common::{
     build_shell_spawn_spec, build_short_test_directory, resolve_runtime_directory_under_home,
@@ -58,7 +58,7 @@ fn write_fake_pbcopy(home_directory: &Path) {
 /// processes behind it.
 struct CopyingSession {
     /// The client.
-    terminal_client: TerminalAttachingClient,
+    terminal_client: TerminalKoshiCommand,
     /// The session server.
     _session_process: SessionProcess,
     /// The router that the client started.
@@ -84,8 +84,11 @@ fn start_copying_session(
     let program_directory = home_directory.join("bin");
     let mut client_variables = vec![("PATH", program_directory.as_os_str())];
     client_variables.extend_from_slice(ssh_variables);
-    let mut terminal_client =
-        start_terminal_attaching_client(home_directory, session_id, &client_variables);
+    let mut terminal_client = start_terminal_koshi_command(
+        home_directory,
+        &["attach", &session_id.to_string()],
+        &client_variables,
+    );
     wait_for_attached_client_count(
         &runtime_directory,
         session_id,

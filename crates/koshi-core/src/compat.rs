@@ -106,12 +106,19 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// speaking 3 answers them with the `UnsupportedKind` refusal, which
 /// the caller restates with both builds named.
 ///
+/// Version 4 has the `OpenRemotePort` request, which carries the address to
+/// listen on, in place of `EnableRemote`, which carries none. A router speaking
+/// 3 answers `OpenRemotePort` with the `UnsupportedKind` refusal.
+///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
 /// `v0.5.0` router leaves it out, and a `v0.5.0` caller ignores it.
 ///
-/// The `RemoteStatus` answer carries `config_file_path`: the `koshi.kdl` the
-/// answering router read when it started. A `v0.5.0` router leaves it out,
+/// The `RemoteStatus` answer carries `remote_listen_address`: the address of
+/// the open remote listener, and with none open the one the router read when it
+/// started. A router speaking 3 always names the one it read, which is where
+/// its listener is. The answer also carries `config_file_path`: the `koshi.kdl`
+/// the answering router read when it started. A `v0.5.0` router leaves it out,
 /// which reads as `None`, and a `v0.5.0` caller ignores it.
 ///
 /// A request the router reads and refuses, other than one naming a session it

@@ -5,7 +5,7 @@
 //! a test pane runs.
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
-//! `terminal_client` runs `koshi attach` on a pseudo terminal, on Unix only.
+//! `terminal_client` runs a `koshi` command on a pseudo terminal, on Unix only.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
 //! below read what it did. [`spawn_stand_in_remote_server`] answers each remote
 //! connection with the frames a test gives it, and
@@ -816,22 +816,26 @@ pub fn start_router_with_remote_access(
 ) -> (RunningRouter, Connection, SocketAddr, String) {
     let mut last_router_result = None;
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        let remote_listen_port = TcpListener::bind("127.0.0.1:0")
+        let remote_listen_address = TcpListener::bind("127.0.0.1:0")
             .expect("a free loopback port")
             .local_addr()
-            .expect("the free port's address can be read")
-            .port();
+            .expect("the free port's address can be read");
         write_test_config(
             home_directory,
             &format!(
                 "version 2\n\
-                 remote-listen \"127.0.0.1:{remote_listen_port}\"\n\
+                 remote-listen \"{remote_listen_address}\"\n\
                  {remote_config_text}"
             ),
         );
         let router = start_router_process(home_directory, runtime_directory);
         let mut router_connection = connect_to_router(runtime_directory);
-        match send_router_request(&mut router_connection, RouterRequestKind::EnableRemote) {
+        match send_router_request(
+            &mut router_connection,
+            RouterRequestKind::OpenRemotePort {
+                remote_listen_address: Some(remote_listen_address),
+            },
+        ) {
             RouterResult::RemoteEnabled {
                 remote_listen_address,
                 certificate_fingerprint,

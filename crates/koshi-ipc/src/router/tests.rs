@@ -287,9 +287,11 @@ fn the_remote_access_requests_travel_as_bare_names() {
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
-            request_kind: RouterRequestKind::EnableRemote,
+            request_kind: RouterRequestKind::OpenRemotePort {
+                remote_listen_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
+            },
         }),
-        r#"{"request_id":10,"request_kind":"EnableRemote"}"#
+        r#"{"request_id":10,"request_kind":{"OpenRemotePort":{"remote_listen_address":"0.0.0.0:7654"}}}"#
     );
 }
 
@@ -455,8 +457,11 @@ fn every_request_kind_names_itself_without_its_payload() {
         "RemoteStatus"
     );
     assert_eq!(
-        RouterRequestKind::EnableRemote.get_request_kind_name(),
-        "EnableRemote"
+        RouterRequestKind::OpenRemotePort {
+            remote_listen_address: None
+        }
+        .get_request_kind_name(),
+        "OpenRemotePort"
     );
 }
 
@@ -490,7 +495,9 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::EnableRemote,
+        RouterRequestKind::OpenRemotePort {
+            remote_listen_address: None,
+        },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
         RouterRequestKind::OpenSessionFolder {
@@ -1140,7 +1147,12 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         ),
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
-        (RouterRequestKind::EnableRemote, "EnableRemote"),
+        (
+            RouterRequestKind::OpenRemotePort {
+                remote_listen_address: None,
+            },
+            "OpenRemotePort",
+        ),
     ];
     let mut router_handshake =
         RouterHandshake::from_connection_token(build_test_connection_token());

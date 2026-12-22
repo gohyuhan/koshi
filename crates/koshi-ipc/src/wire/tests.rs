@@ -894,7 +894,9 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::EnableRemote,
+        RouterRequestKind::OpenRemotePort {
+            remote_listen_address: None,
+        },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
         RouterRequestKind::OpenSessionFolder {

@@ -564,7 +564,7 @@ fn the_connect_command_a_grant_prints_runs_twice_with_the_same_answer_and_one_sa
             host_addresses: Vec::new(),
             host_name: Some("desk".to_string()),
             certificate_fingerprint: certificate_fingerprint.clone(),
-            config_mismatch: None,
+            notes: Vec::new(),
         },
     );
     let certificate_fingerprint_text = format!("sha256:{certificate_fingerprint}");

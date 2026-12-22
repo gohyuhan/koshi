@@ -316,10 +316,11 @@ pub fn restart_running_router(
 /// [`RouterResult::RemoteStatus`] answer carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAccessStatus {
-    /// The IP address and port the router read from `koshi.kdl` when it
-    /// started, or `None` when that file named none.
+    /// The IP address and port the router listens on. With no port open, the
+    /// one it read from `koshi.kdl` when it started, or `None` when that file
+    /// named none.
     pub remote_listen_address: Option<SocketAddr>,
-    /// The `koshi.kdl` the router read `remote_listen_address` from, or `None`
+    /// The `koshi.kdl` the router read when it started, or `None`
     /// when the router names none: a router with no config directory, and a
     /// koshi 0.5.0 router.
     pub config_file_path: Option<PathBuf>,

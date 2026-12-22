@@ -866,3 +866,46 @@ fn an_ipv6_listener_is_not_inherited_by_child_processes() {
     assert!(has_read_flags, "GetHandleInformation reads the flags");
     assert_eq!(handle_flags & HANDLE_FLAG_INHERIT, 0);
 }
+
+#[test]
+fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let listen_address = tcp_listener.local_addr().expect("the bound address");
+    let (listener, accept_stop) =
+        StoppableTcpListener::from_tcp_listener(tcp_listener).expect("the stoppable listener");
+
+    let caller_stream = std::net::TcpStream::connect(listen_address).expect("the caller connects");
+    let (accepted_stream, peer_address) = listener
+        .accept()
+        .expect("the accept succeeds")
+        .expect("no stop ran");
+    assert_eq!(
+        peer_address,
+        caller_stream.local_addr().expect("the caller's address")
+    );
+    // A blocking stream waits for its read limit; a non-blocking one fails at once.
+    let read_limit = std::time::Duration::from_millis(100);
+    accepted_stream
+        .set_read_timeout(Some(read_limit))
+        .expect("the read limit is set");
+    let read_started_at = std::time::Instant::now();
+    std::io::Read::read(&mut &accepted_stream, &mut [0u8; 1]).expect_err("the caller sent nothing");
+    assert!(read_started_at.elapsed() >= read_limit / 2);
+
+    let accept_thread = std::thread::spawn(move || {
+        let waiting_accept = listener.accept().map(|accepted| accepted.is_none());
+        let _late_caller = std::net::TcpStream::connect(listen_address);
+        let next_accept = listener.accept().map(|accepted| accepted.is_none());
+        (
+            waiting_accept.expect("the wait ends"),
+            next_accept.expect("the wait ends"),
+        )
+    });
+    accept_stop.stop_accepting();
+
+    assert_eq!(
+        accept_thread.join().expect("the accept thread ends"),
+        (true, true)
+    );
+    TcpListener::bind(listen_address).expect("the port is free once the listener is dropped");
+}

@@ -1407,6 +1407,13 @@ fn the_hello_the_router_sends_for_a_remote_caller_says_so_and_names_its_grant() 
     );
 }
 
+/// `listener` as the accept loop takes it, with no stop kept.
+fn build_accepting_listener(listener: TcpListener) -> StoppableTcpListener {
+    let (stoppable_listener, _accept_stop) = StoppableTcpListener::from_tcp_listener(listener)
+        .expect("the listener becomes non-blocking");
+    stoppable_listener
+}
+
 #[test]
 fn a_certificate_no_tls_configuration_accepts_takes_no_port() {
     let certificate_file = CertificateFile {
@@ -1415,9 +1422,11 @@ fn a_certificate_no_tls_configuration_accepts_takes_no_port() {
         key_der: vec![4, 5, 6],
     };
 
-    let Err(bind_error) =
-        bind_remote_listener(SocketAddr::from(([127, 0, 0, 1], 0)), &certificate_file)
-    else {
+    let Err(bind_error) = bind_remote_listener(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &certificate_file,
+        "a".repeat(64),
+    ) else {
         panic!("bytes that are not a certificate build no TLS configuration");
     };
 
@@ -1506,7 +1515,7 @@ fn a_remote_connection_makes_the_restart_due_when_the_program_file_holds_another
     let (router_events_sender, router_events_receiver) = mpsc::channel();
     std::thread::spawn(move || {
         run_remote_accept_loop(
-            &listener,
+            &build_accepting_listener(listener),
             &tls_config,
             &router_events_sender,
             &executable_watch,
@@ -1684,7 +1693,7 @@ mod admission_answers {
 
         std::thread::spawn(move || {
             run_remote_accept_loop(
-                &listener,
+                &build_accepting_listener(listener),
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
@@ -2004,7 +2013,7 @@ mod admission_answers {
         ));
         std::thread::spawn(move || {
             run_remote_accept_loop(
-                &listener,
+                &build_accepting_listener(listener),
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
@@ -2378,7 +2387,7 @@ mod admission_answers {
         let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
         std::thread::spawn(move || {
             run_remote_accept_loop(
-                &listener,
+                &build_accepting_listener(listener),
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,

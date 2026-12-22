@@ -1375,7 +1375,7 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
                  no remote listen address from it when it started",
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run: koshi share open".to_string()),
             detail: None,
         }
     );
@@ -1398,14 +1398,24 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
             verdict: Verdict::Warn,
             reason: format!(
                 "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; {} \
-                 names the remote listen address 0.0.0.0:7654, and the running router read the \
-                 remote listen address 127.0.0.1:7654 from it when it started",
+                 names the remote listen address 0.0.0.0:7654, and the running router listens on \
+                 the remote listen address 127.0.0.1:7654",
                 "a".repeat(64),
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run: koshi share open".to_string()),
             detail: None,
         }
+    );
+
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        configured_address: None,
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context).help,
+        Some("run: koshi restart-servers".to_string()),
+        "a restart closes a port no file names"
     );
 }
 
@@ -1437,7 +1447,7 @@ fn remote_listener_names_both_files_when_the_router_reads_another_one() {
                 config_file_path.display()
             ),
             help: Some(format!(
-                "set remote-listen in {}, then run: koshi restart-servers",
+                "set remote-listen in {}, then run: koshi share open",
                 build_router_config_file_path().display()
             )),
             detail: None,
@@ -1460,7 +1470,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: "the router read no remote listen address when it started, so nothing is \
-                     listening"
+                     listening; `koshi share open` opens a port"
                 .to_string(),
             help: None,
             detail: None,

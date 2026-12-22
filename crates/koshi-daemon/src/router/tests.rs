@@ -1718,9 +1718,9 @@ fn build_unread_executable_watch() -> Arc<ExecutableWatch> {
 /// remote connection.
 fn build_no_remote_state() -> RemoteState {
     RemoteState {
-        remote_listen_address: None,
+        startup_listen_address: None,
         data_directory: None,
-        served_certificate_fingerprint: None,
+        serving_remote_listener: None,
         admitted_remote_connections: Vec::new(),
         forward_registry: ForwardConnectionRegistry::default(),
         forward_records: ForwardRecordRegistry::default(),
@@ -7686,7 +7686,7 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 ///
 /// Binds port `0` on `127.0.0.1`, reads the port the OS picked, and releases
 /// it. Another program can take the port before the caller binds it:
-/// [`open_test_remote_listener`] and [`enable_remote_on_a_free_port`] try
+/// [`open_test_remote_listener`] and [`open_remote_port_on_a_free_port`] try
 /// again on a new port.
 fn find_free_loopback_address() -> SocketAddr {
     let probe_listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
@@ -7696,47 +7696,47 @@ fn find_free_loopback_address() -> SocketAddr {
 }
 
 /// Open the real remote listener on a loopback port, trying up to
-/// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports, and hand back the address it bound.
+/// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports, and hand it back.
 fn open_test_remote_listener(
     certificate_file: &CertificateFile,
     router_events_sender: &Sender<RouterEvent>,
-) -> SocketAddr {
+) -> ServingRemoteListener {
+    let certificate_fingerprint = tls::compute_certificate_fingerprint(&certificate_file.cert_der);
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
         let loopback_address = find_free_loopback_address();
-        let bound_listener_result =
-            remote_listener::bind_remote_listener(loopback_address, certificate_file);
+        let bound_listener_result = remote_listener::bind_remote_listener(
+            loopback_address,
+            certificate_file,
+            certificate_fingerprint.clone(),
+        );
         if let Ok(bound_listener) = bound_listener_result {
-            bound_listener.start_serving(
+            return bound_listener.start_serving(
                 router_events_sender.clone(),
                 build_unread_executable_watch(),
             );
-            return loopback_address;
         }
     }
     panic!("no loopback port could be bound in {MAX_ADDRESS_ATTEMPT_COUNT} tries");
 }
 
-/// Switch remote access on at a free loopback port, trying up to
+/// Open the remote port on a free loopback port, trying up to
 /// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports.
-///
-/// Sets `remote_state.remote_listen_address` to each port it tries and leaves
-/// it at the one that worked.
-fn enable_remote_on_a_free_port(
+fn open_remote_port_on_a_free_port(
     remote_state: &mut RemoteState,
     router_events_sender: &Sender<RouterEvent>,
 ) -> RouterResult {
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        remote_state.remote_listen_address = Some(find_free_loopback_address());
-        let remote_enable_result = enable_remote_access(
+        let open_result = open_remote_port(
             remote_state,
+            Some(find_free_loopback_address()),
             &build_unread_executable_watch(),
             router_events_sender,
         );
-        if matches!(remote_enable_result, RouterResult::RemoteEnabled { .. }) {
-            return remote_enable_result;
+        if matches!(open_result, RouterResult::RemoteEnabled { .. }) {
+            return open_result;
         }
     }
-    panic!("no loopback port could be enabled in {MAX_ADDRESS_ATTEMPT_COUNT} tries");
+    panic!("no loopback port could be opened in {MAX_ADDRESS_ATTEMPT_COUNT} tries");
 }
 
 /// A stand-in session server behind the bridge, bound at `socket_address`. It
@@ -7864,12 +7864,12 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     .expect("the endpoint file is written");
 
     let (router_events_sender, router_events_receiver) = mpsc::channel();
-    let remote_listen_address = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let remote_listen_address = serving_listener.listen_address;
     let test_router_event_sender = router_events_sender.clone();
     let held_runtime_directory = runtime_directory.path().to_path_buf();
     let held_token_store_path = token_store_path.clone();
     let held_data_directory = data_directory.clone();
-    let held_certificate_fingerprint = certificate_fingerprint.clone();
     let loop_thread = std::thread::spawn(move || {
         // The session is listed at the address its stand-in serves.
         let mut session_registry = build_session_registry(&[(session_id, "S-quiet-lake")]);
@@ -7878,9 +7878,9 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             .expect("the session is listed")
             .socket_address = listed_socket_address;
         let mut remote_state = RemoteState {
-            remote_listen_address: Some(remote_listen_address),
+            startup_listen_address: Some(remote_listen_address),
             data_directory: Some(held_data_directory),
-            served_certificate_fingerprint: Some(held_certificate_fingerprint),
+            serving_remote_listener: Some(serving_listener),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -8552,7 +8552,8 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
 
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let remote_listen_address = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let remote_listen_address = serving_listener.listen_address;
 
     let offered_remote_protocol_version = REMOTE_PROTOCOL_VERSION + 1;
     let hello_frame = RemoteClientFrame::Hello {
@@ -8619,17 +8620,17 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
 
     let (router_events_sender, router_events_receiver) = mpsc::channel();
-    let remote_listen_address = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let remote_listen_address = serving_listener.listen_address;
     let held_runtime_directory = runtime_directory.path().to_path_buf();
     let held_token_store_path = token_store_path.clone();
     let held_data_directory = data_directory.clone();
-    let held_certificate_fingerprint = certificate_fingerprint.clone();
     let loop_thread = std::thread::spawn(move || {
         let session_registry = build_session_registry(&[]);
         let mut remote_state = RemoteState {
-            remote_listen_address: Some(remote_listen_address),
+            startup_listen_address: Some(remote_listen_address),
             data_directory: Some(held_data_directory),
-            served_certificate_fingerprint: Some(held_certificate_fingerprint),
+            serving_remote_listener: Some(serving_listener),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -9234,120 +9235,277 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
     );
 }
 
-#[test]
-fn switching_remote_access_on_with_no_listen_address_is_refused() {
-    // A router that read no `remote-listen` address when it started names
-    // the line to set and the restart that makes the router read it.
-    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+/// The remote state of a router that read `startup_listen_address` when it
+/// started, keeps its remote access files in `data_directory`, and has no
+/// remote port open.
+fn build_closed_remote_state(
+    startup_listen_address: Option<SocketAddr>,
+    data_directory: &Path,
+) -> RemoteState {
     let mut remote_state = build_no_remote_state();
+    remote_state.startup_listen_address = startup_listen_address;
+    remote_state.data_directory = Some(data_directory.to_path_buf());
+    remote_state
+}
 
-    let enable_result = enable_remote_access(
-        &mut remote_state,
-        &build_unread_executable_watch(),
-        &router_events_sender,
-    );
+/// The fingerprint of the certificate the open listener of `remote_state`
+/// presents, or `None` while none is open.
+fn get_served_fingerprint(remote_state: &RemoteState) -> Option<String> {
+    remote_state
+        .serving_remote_listener
+        .as_ref()
+        .map(|serving_listener| serving_listener.certificate_fingerprint.clone())
+}
 
-    assert_eq!(
-        enable_result,
-        build_expected_refusal(
-            "this router read no remote listen address from koshi.kdl when it started; set \
-             `remote-listen \"<ip>:<port>\"` in koshi.kdl, then run `koshi restart-servers`"
-        )
-    );
-    assert_eq!(
-        remote_state.served_certificate_fingerprint, None,
-        "no port is open"
-    );
+/// Write the remote access record in `data_directory`.
+fn write_remote_access_record(data_directory: &Path) {
+    write_remote_access_record_if_absent(data_directory)
+        .expect("the remote access record is written");
 }
 
 #[test]
-fn switching_remote_access_on_with_no_data_directory_is_refused() {
+fn opening_the_port_with_no_data_directory_is_refused() {
     // The certificate and the remote access record both live in the data
     // directory. A machine with no data directory is refused.
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_no_remote_state();
-    remote_state.remote_listen_address = Some(SocketAddr::from(([127, 0, 0, 1], 7654)));
 
-    let enable_result = enable_remote_access(
+    let open_result = open_remote_port(
         &mut remote_state,
+        Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
         &build_unread_executable_watch(),
         &router_events_sender,
     );
 
     assert_eq!(
-        enable_result,
+        open_result,
         build_expected_refusal(
             "this machine has no data directory, so remote access cannot be switched on"
         )
     );
-    assert_eq!(
-        remote_state.served_certificate_fingerprint, None,
-        "no port is open"
-    );
+    assert!(remote_state.serving_remote_listener.is_none());
 }
 
 #[test]
-fn switching_remote_access_on_while_this_router_serves_answers_with_the_served_certificate() {
-    // The listener already serves the certificate whose fingerprint is 64 `a`
-    // characters, and no certificate file exists: the router skips the
-    // certificate and the bind, so an address another socket holds is not
-    // refused and no certificate file is made.
+fn opening_the_port_where_it_is_open_keeps_the_listener_and_writes_a_missing_record() {
+    // The listener presents a certificate that the data directory does not
+    // hold: a new bind would make one there and answer with its fingerprint.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    let occupied_listener = TcpListener::bind("127.0.0.1:0").expect("hold a loopback address");
-    let remote_listen_address = occupied_listener
-        .local_addr()
-        .expect("read the held address");
+    let (certificate_file, certificate_fingerprint) =
+        load_or_create_certificate(&runtime_directory.path().join("other"))
+            .expect("the listener's certificate");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: Some(remote_listen_address),
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: Some("a".repeat(64)),
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let listen_address = serving_listener.listen_address;
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+    remote_state.serving_remote_listener = Some(serving_listener);
 
-    let enable_result = enable_remote_access(
-        &mut remote_state,
-        &build_unread_executable_watch(),
-        &router_events_sender,
-    );
+    for requested_address in [
+        None,
+        Some(listen_address),
+        Some(SocketAddr::new(listen_address.ip(), 0)),
+    ] {
+        assert_eq!(
+            open_remote_port(
+                &mut remote_state,
+                requested_address,
+                &build_unread_executable_watch(),
+                &router_events_sender,
+            ),
+            RouterResult::RemoteEnabled {
+                remote_listen_address: listen_address,
+                certificate_fingerprint: certificate_fingerprint.clone(),
+            },
+            "requested {requested_address:?}"
+        );
+    }
 
-    assert_eq!(
-        enable_result,
-        RouterResult::RemoteEnabled {
-            remote_listen_address,
-            certificate_fingerprint: "a".repeat(64),
-        }
-    );
-    assert_eq!(
-        remote_state.served_certificate_fingerprint,
-        Some("a".repeat(64)),
-        "the listener keeps serving the certificate it held"
-    );
     assert!(
         !CertificateFile::resolve_certificate_file_path(&data_directory).exists(),
         "the certificate file was neither read nor made"
     );
+    assert!(is_remote_access_enabled(&data_directory));
+}
+
+#[test]
+fn opening_another_address_moves_the_listener_and_keeps_an_accepted_connection() {
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+    let first_open_result =
+        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let RouterResult::RemoteEnabled {
+        remote_listen_address: first_address,
+        certificate_fingerprint: first_fingerprint,
+    } = first_open_result
+    else {
+        panic!("the first address opens, got {first_open_result:?}");
+    };
+    let mut accepted_stream = TcpStream::connect(first_address).expect("the first port answers");
+
+    let second_open_result =
+        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+
+    let RouterResult::RemoteEnabled {
+        remote_listen_address: second_address,
+        certificate_fingerprint: second_fingerprint,
+    } = second_open_result
+    else {
+        panic!("the second address opens, got {second_open_result:?}");
+    };
+    assert_ne!(second_address, first_address);
+    assert_eq!(second_fingerprint, first_fingerprint);
+    TcpListener::bind(first_address).expect("the first port is free once the answer is given");
+    TcpStream::connect(second_address).expect("the second port answers");
+    // A connection that was not accepted, or was closed, reads its end at once.
+    accepted_stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("the read limit is set");
+    let read_error = std::io::Read::read(&mut accepted_stream, &mut [0u8; 1])
+        .expect_err("the accepted connection stays open and sends nothing");
     assert!(
-        is_remote_access_enabled(&data_directory),
-        "the remote access record is written in the data directory"
+        matches!(
+            read_error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "the read ran into its limit, got {read_error:?}"
+    );
+}
+
+#[test]
+fn opening_an_overlapping_address_on_the_same_port_moves_the_listener() {
+    // Linux refuses a second listener on one port while the first one's
+    // address covers it, so the first one closes before the second opens.
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+    let first_open_result =
+        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let RouterResult::RemoteEnabled {
+        remote_listen_address: loopback_address,
+        certificate_fingerprint,
+    } = first_open_result
+    else {
+        panic!("the loopback address opens, got {first_open_result:?}");
+    };
+    let every_address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, loopback_address.port()));
+
+    for requested_address in [every_address, loopback_address] {
+        assert_eq!(
+            open_remote_port(
+                &mut remote_state,
+                Some(requested_address),
+                &build_unread_executable_watch(),
+                &router_events_sender,
+            ),
+            RouterResult::RemoteEnabled {
+                remote_listen_address: requested_address,
+                certificate_fingerprint: certificate_fingerprint.clone(),
+            }
+        );
+        TcpStream::connect(loopback_address).expect("the moved listener answers");
+    }
+}
+
+#[test]
+fn an_address_that_does_not_open_leaves_the_open_listener_where_it_was() {
+    // `192.0.2.1` is a documentation address that no interface holds. The
+    // second request names the port of the open listener: that listener closes,
+    // the bind fails again, and it opens again.
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+    let first_open_result =
+        open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
+    let RouterResult::RemoteEnabled {
+        remote_listen_address: listen_address,
+        certificate_fingerprint,
+    } = first_open_result
+    else {
+        panic!("the first address opens, got {first_open_result:?}");
+    };
+    let other_port = if listen_address.port() == 7654 {
+        7655
+    } else {
+        7654
+    };
+
+    for requested_port in [other_port, listen_address.port()] {
+        let absent_address = SocketAddr::from(([192, 0, 2, 1], requested_port));
+        let bind_error = TcpListener::bind(absent_address).expect_err("no interface holds it");
+
+        assert_eq!(
+            open_remote_port(
+                &mut remote_state,
+                Some(absent_address),
+                &build_unread_executable_watch(),
+                &router_events_sender,
+            ),
+            build_expected_refusal(&format!(
+                "the remote listener could not open {absent_address}: {bind_error}; the router \
+                 still listens on {listen_address}"
+            ))
+        );
+        assert_eq!(
+            build_remote_status_result(&remote_state, None),
+            RouterResult::RemoteStatus {
+                remote_listen_address: Some(listen_address),
+                config_file_path: None,
+                is_remote_access_enabled: true,
+                is_listening: true,
+                certificate_fingerprint: Some(certificate_fingerprint.clone()),
+                remote_connection_count: 0,
+            }
+        );
+        TcpStream::connect(listen_address).expect("the listener answers");
+    }
+}
+
+#[test]
+fn opening_with_no_address_takes_every_ipv4_address_and_a_free_port_when_7654_is_held() {
+    // The holder makes the port unavailable when no other program has it.
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let _default_port_holder =
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_REMOTE_LISTEN_PORT));
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+
+    let first_open_result = open_remote_port(
+        &mut remote_state,
+        None,
+        &build_unread_executable_watch(),
+        &router_events_sender,
+    );
+    let second_open_result = open_remote_port(
+        &mut remote_state,
+        None,
+        &build_unread_executable_watch(),
+        &router_events_sender,
     );
 
-    drop(occupied_listener);
+    let RouterResult::RemoteEnabled {
+        remote_listen_address,
+        ..
+    } = first_open_result
+    else {
+        panic!("a free port opens, got {first_open_result:?}");
+    };
+    assert_eq!(remote_listen_address.ip(), Ipv4Addr::UNSPECIFIED);
+    assert!(
+        ![0, DEFAULT_REMOTE_LISTEN_PORT].contains(&remote_listen_address.port()),
+        "the answer names the port that was taken, got {remote_listen_address}"
+    );
+    assert_eq!(
+        second_open_result, first_open_result,
+        "a second command gets the address of the first"
+    );
+    TcpStream::connect((Ipv4Addr::LOCALHOST, remote_listen_address.port()))
+        .expect("the port answers");
 }
 
 #[test]
@@ -9361,10 +9519,7 @@ fn the_start_up_open_with_no_listen_address_takes_no_port() {
         &router_events_sender,
     );
 
-    assert_eq!(
-        remote_state.served_certificate_fingerprint, None,
-        "no address opens no port"
-    );
+    assert!(remote_state.serving_remote_listener.is_none());
 }
 
 #[test]
@@ -9374,26 +9529,8 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: Some(find_free_loopback_address()),
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let mut remote_state =
+        build_closed_remote_state(Some(find_free_loopback_address()), &data_directory);
 
     open_remote_listener(
         &mut remote_state,
@@ -9401,10 +9538,7 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
         &router_events_sender,
     );
 
-    assert_eq!(
-        remote_state.served_certificate_fingerprint, None,
-        "no remote access record, so no port"
-    );
+    assert!(remote_state.serving_remote_listener.is_none());
     assert!(
         !CertificateFile::resolve_certificate_file_path(&data_directory).exists(),
         "the open stopped before it made this machine's certificate"
@@ -9417,44 +9551,18 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
     // start after the one that wrote it, with nobody asked again.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    RemoteAccessRecord {
-        file_format: REMOTE_ACCESS_RECORD_FILE_FORMAT,
-        enabled_at: SystemTime::now(),
-    }
-    .write_to_path(&RemoteAccessRecord::resolve_remote_access_record_path(
-        &data_directory,
-    ))
-    .expect("the remote access record is written");
+    write_remote_access_record(&data_directory);
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: None,
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
 
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        remote_state.remote_listen_address = Some(find_free_loopback_address());
+        remote_state.startup_listen_address = Some(find_free_loopback_address());
         open_remote_listener(
             &mut remote_state,
             &build_unread_executable_watch(),
             &router_events_sender,
         );
-        if remote_state.served_certificate_fingerprint.is_some() {
+        if remote_state.serving_remote_listener.is_some() {
             break;
         }
     }
@@ -9462,16 +9570,16 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
     let (_certificate_file, disk_certificate_fingerprint) =
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
     assert_eq!(
-        remote_state.served_certificate_fingerprint,
+        get_served_fingerprint(&remote_state),
         Some(disk_certificate_fingerprint),
         "the listener serves the certificate this machine holds; `None` means no loopback port \
          opened in {MAX_ADDRESS_ATTEMPT_COUNT} tries"
     );
-    let remote_listen_address = remote_state
-        .remote_listen_address
+    let startup_listen_address = remote_state
+        .startup_listen_address
         .expect("the address it took");
     assert_eq!(
-        TcpListener::bind(remote_listen_address)
+        TcpListener::bind(startup_listen_address)
             .expect_err("the router is holding the address")
             .kind(),
         std::io::ErrorKind::AddrInUse
@@ -9480,67 +9588,43 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
 
 #[test]
 fn an_address_that_cannot_be_taken_writes_no_record_of_the_answer() {
-    // `enable_remote_access` binds the port before it writes the remote access record.
-    // An address another socket holds is refused, and no remote access record is
-    // written.
+    // `open_remote_port` binds the port before it writes the remote access
+    // record. An address another socket holds is refused, and no remote access
+    // record is written.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-
     let occupied_listener = TcpListener::bind("127.0.0.1:0").expect("hold a loopback address");
     let occupied_socket_address = occupied_listener
         .local_addr()
         .expect("read the held address");
-
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: Some(occupied_socket_address),
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
-
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
     let bind_error =
         TcpListener::bind(occupied_socket_address).expect_err("the address is already held");
-    let enable_result = enable_remote_access(
+
+    let open_result = open_remote_port(
         &mut remote_state,
+        Some(occupied_socket_address),
         &build_unread_executable_watch(),
         &router_events_sender,
     );
 
     assert_eq!(
-        enable_result,
+        open_result,
         build_expected_refusal(&format!(
             "the remote listener could not open {occupied_socket_address}: {bind_error}"
         ))
     );
-    assert_eq!(
-        remote_state.served_certificate_fingerprint, None,
-        "nothing is being served on an address that was never taken"
-    );
+    assert!(remote_state.serving_remote_listener.is_none());
     assert!(
         !RemoteAccessRecord::resolve_remote_access_record_path(&data_directory).exists(),
         "the remote access record was never written"
     );
-
     drop(occupied_listener);
 }
 
 #[test]
-fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address() {
+fn a_certificate_that_cannot_be_read_refuses_the_open_and_names_the_address() {
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let certificate_path = CertificateFile::resolve_certificate_file_path(&data_directory);
@@ -9550,42 +9634,28 @@ fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address
         .expect("write unreadable certificate");
     let certificate_error =
         load_or_create_certificate(&data_directory).expect_err("the certificate cannot be read");
-    let remote_listen_address = SocketAddr::from(([127, 0, 0, 1], 0));
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: Some(remote_listen_address),
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
 
-    let enable_result = enable_remote_access(
-        &mut remote_state,
-        &build_unread_executable_watch(),
-        &router_events_sender,
-    );
+    for (requested_address, refused_address) in [
+        (Some(SocketAddr::from(([127, 0, 0, 1], 0))), "127.0.0.1:0"),
+        (None, "0.0.0.0:7654"),
+    ] {
+        let open_result = open_remote_port(
+            &mut remote_state,
+            requested_address,
+            &build_unread_executable_watch(),
+            &router_events_sender,
+        );
 
-    assert_eq!(
-        enable_result,
-        build_expected_refusal(&format!(
-            "the remote listener could not open 127.0.0.1:0: {certificate_error}"
-        ))
-    );
-    assert_eq!(remote_state.served_certificate_fingerprint, None);
+        assert_eq!(
+            open_result,
+            build_expected_refusal(&format!(
+                "the remote listener could not open {refused_address}: {certificate_error}"
+            ))
+        );
+    }
+    assert!(remote_state.serving_remote_listener.is_none());
     assert!(
         !RemoteAccessRecord::resolve_remote_access_record_path(&data_directory).exists(),
         "the remote access record was never written"
@@ -9597,57 +9667,59 @@ fn a_certificate_that_cannot_be_read_refuses_the_switch_on_and_names_the_address
 }
 
 #[test]
+fn a_record_that_cannot_be_written_gives_the_port_back() {
+    // A folder stands where the remote access record goes.
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let remote_access_record_path =
+        RemoteAccessRecord::resolve_remote_access_record_path(&data_directory);
+    std::fs::create_dir_all(remote_access_record_path.join("held"))
+        .expect("the folder in the record's place is made");
+    let record_write_error = write_remote_access_record_if_absent(&data_directory)
+        .expect_err("the record cannot be written");
+    let requested_address = find_free_loopback_address();
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
+
+    let open_result = open_remote_port(
+        &mut remote_state,
+        Some(requested_address),
+        &build_unread_executable_watch(),
+        &router_events_sender,
+    );
+
+    assert_eq!(
+        open_result,
+        build_expected_refusal(&record_write_error.to_string())
+    );
+    assert!(remote_state.serving_remote_listener.is_none());
+}
+
+#[test]
 fn taking_the_address_writes_the_record_and_serves_on_it() {
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
-    let mut remote_state = RemoteState {
-        remote_listen_address: None,
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let mut remote_state = build_closed_remote_state(None, &data_directory);
 
-    let enable_result = enable_remote_on_a_free_port(&mut remote_state, &router_events_sender);
+    let open_result = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
 
-    let RouterResult::RemoteEnabled {
-        remote_listen_address: served_remote_listen_address,
-        certificate_fingerprint,
-    } = enable_result
-    else {
-        panic!("an address that can be taken is enabled, and got {enable_result:?}");
-    };
-    assert_eq!(
-        served_remote_listen_address,
-        remote_state
-            .remote_listen_address
-            .expect("the address it took")
-    );
     let (_certificate_file, disk_certificate_fingerprint) =
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
+    let serving_listener = remote_state
+        .serving_remote_listener
+        .as_ref()
+        .expect("the port is served");
     assert_eq!(
-        certificate_fingerprint, disk_certificate_fingerprint,
-        "the answer names the certificate this machine now presents"
+        open_result,
+        RouterResult::RemoteEnabled {
+            remote_listen_address: serving_listener.listen_address,
+            certificate_fingerprint: disk_certificate_fingerprint.clone(),
+        }
     );
     assert_eq!(
-        remote_state.served_certificate_fingerprint,
-        Some(certificate_fingerprint),
-        "the port is being served with that certificate"
+        serving_listener.certificate_fingerprint,
+        disk_certificate_fingerprint
     );
     assert!(
         is_remote_access_enabled(&data_directory),
@@ -9657,90 +9729,45 @@ fn taking_the_address_writes_the_record_and_serves_on_it() {
 
 #[test]
 fn the_status_separates_the_answer_given_from_the_port_being_open() {
-    // The remote access record and the certificate file exist, and no port is
-    // open: the status reports `is_remote_access_enabled` as `true`,
-    // `is_listening` as `false`, and no certificate fingerprint.
+    // The remote access record exists and no port is open: the status names
+    // the address the router read when it started.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    RemoteAccessRecord {
-        file_format: REMOTE_ACCESS_RECORD_FILE_FORMAT,
-        enabled_at: SystemTime::now(),
-    }
-    .write_to_path(&RemoteAccessRecord::resolve_remote_access_record_path(
-        &data_directory,
-    ))
-    .expect("the remote access record is written");
+    write_remote_access_record(&data_directory);
+    let startup_listen_address = SocketAddr::from(([127, 0, 0, 1], 7654));
+    let remote_state = build_closed_remote_state(Some(startup_listen_address), &data_directory);
 
-    let (_certificate_file, _certificate_fingerprint) =
-        load_or_create_certificate(&data_directory).expect("this machine's certificate");
-
-    let remote_state = RemoteState {
-        remote_listen_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
-        data_directory: Some(data_directory),
-        served_certificate_fingerprint: None,
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
-
-    let RouterResult::RemoteStatus {
-        is_remote_access_enabled,
-        is_listening,
-        certificate_fingerprint,
-        ..
-    } = build_remote_status_result(&remote_state, None)
-    else {
-        panic!("a status request is answered with a status");
-    };
-    assert!(is_remote_access_enabled, "the operator did say yes");
-    assert!(!is_listening, "and this run is holding no port");
     assert_eq!(
-        certificate_fingerprint, None,
-        "and no listener presents a certificate"
+        build_remote_status_result(&remote_state, None),
+        RouterResult::RemoteStatus {
+            remote_listen_address: Some(startup_listen_address),
+            config_file_path: None,
+            is_remote_access_enabled: true,
+            is_listening: false,
+            certificate_fingerprint: None,
+            remote_connection_count: 0,
+        }
     );
 }
 
 #[test]
-fn the_status_names_the_served_certificate_the_connection_count_and_the_config_file() {
-    // The listener serves the certificate whose fingerprint is 64 `a`
-    // characters, and no certificate file exists: the status names that
-    // fingerprint, the count of admitted connections, and the `koshi.kdl` in
-    // the config directory. No remote access record reports
+fn the_status_names_the_open_address_the_connection_count_and_the_config_file() {
+    // The router read another address when it started than the one its
+    // listener is open on. No remote access record reports
     // `is_remote_access_enabled` as `false`.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    let mut remote_state = RemoteState {
-        remote_listen_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
-        data_directory: Some(data_directory.clone()),
-        served_certificate_fingerprint: Some("a".repeat(64)),
-        admitted_remote_connections: Vec::new(),
-        forward_registry: ForwardConnectionRegistry::default(),
-        forward_records: ForwardRecordRegistry::default(),
-        next_remote_connection_id: 0,
-        full_capacity_warning: WarningRateLimiter::new(),
-        token_use_writer: None,
-        file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
-            0,
-        ),
-        file_service_write_context: crate::file_service::write::create_write_context(
-            None,
-            mpsc::channel().0,
-        ),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        session_folder_service: crate::session_folder_service::SessionFolderService::default(),
-    };
+    let (certificate_file, certificate_fingerprint) =
+        load_or_create_certificate(&runtime_directory.path().join("other"))
+            .expect("the listener's certificate");
+    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
+    let listen_address = serving_listener.listen_address;
+    let mut remote_state = build_closed_remote_state(
+        Some(SocketAddr::from(([192, 0, 2, 20], 7654))),
+        &data_directory,
+    );
+    remote_state.serving_remote_listener = Some(serving_listener);
     let _served_streams: Vec<TcpStream> = (0..3u64)
         .map(|remote_connection_id| {
             let (caller_stream, served_stream) = build_loopback_connection_pair();
@@ -9762,11 +9789,11 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
     assert_eq!(
         build_remote_status_result(&remote_state, Some(Path::new("/home/user/.config/koshi"))),
         RouterResult::RemoteStatus {
-            remote_listen_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
+            remote_listen_address: Some(listen_address),
             config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
             is_remote_access_enabled: false,
             is_listening: true,
-            certificate_fingerprint: Some("a".repeat(64)),
+            certificate_fingerprint: Some(certificate_fingerprint),
             remote_connection_count: 3,
         }
     );
@@ -9778,18 +9805,21 @@ fn the_status_names_the_served_certificate_the_connection_count_and_the_config_f
 
 #[test]
 fn a_bound_port_that_is_never_served_is_given_back() {
-    // `enable_remote_access` binds the port, writes the remote access record, then
+    // `open_remote_port` binds the port, writes the remote access record, then
     // starts serving. A failed write drops the bound listener: the same address
     // binds again after the drop.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
-    let (certificate_file, _) =
+    let (certificate_file, certificate_fingerprint) =
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
     let remote_listen_address = find_free_loopback_address();
 
-    let bound_listener =
-        remote_listener::bind_remote_listener(remote_listen_address, &certificate_file)
-            .expect("the port is taken");
+    let bound_listener = remote_listener::bind_remote_listener(
+        remote_listen_address,
+        &certificate_file,
+        certificate_fingerprint,
+    )
+    .expect("the port is taken");
     drop(bound_listener);
 
     // The accept thread the bind started ends once its sender drops, and

@@ -2153,3 +2153,116 @@ fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
         invalid_text
     );
 }
+
+/// `address_text`, such as `192.0.2.20:7654`, as an address.
+fn parse_listen_address(address_text: &str) -> SocketAddr {
+    address_text.parse().expect("an address literal")
+}
+
+#[test]
+fn a_remote_listen_line_is_added_or_takes_the_address_and_every_other_byte_stays() {
+    for (config_text, expected_config_text) in [
+        (
+            "version 2\nreduced-motion #true",
+            "version 2\nreduced-motion #true\nremote-listen \"0.0.0.0:7654\"\n",
+        ),
+        (
+            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n",
+            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n\
+             remote-listen \"0.0.0.0:7654\"\n",
+        ),
+        (
+            "remote-listen \"desk:7654\" // home\npane { gap 1 }\n",
+            "remote-listen \"0.0.0.0:7654\" // home\npane { gap 1 }\n",
+        ),
+        ("remote-listen   7654\n", "remote-listen \"0.0.0.0:7654\"\n"),
+        (
+            "remote-listen \"192.0.2.20:7654\" \"192.0.2.21:7654\"\n",
+            "remote-listen \"0.0.0.0:7654\"\n",
+        ),
+        ("remote-listen\n", "remote-listen \"0.0.0.0:7654\"\n"),
+        (
+            "remote-listen \"0.0.0.0:0\"\n",
+            "remote-listen \"0.0.0.0:7654\"\n",
+        ),
+    ] {
+        assert_eq!(
+            set_remote_listen_in_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            Ok(Some(expected_config_text.to_string())),
+            "from {config_text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_listen_line_that_names_an_address_stays_and_bad_kdl_is_refused() {
+    for config_text in [
+        "remote-listen \"192.0.2.20:7654\"\n",
+        "remote-listen \"0.0.0.0:7654\"\n",
+        "remote-listen \"[::1]:7654\"\n",
+    ] {
+        assert_eq!(
+            set_remote_listen_in_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            Ok(None),
+            "from {config_text:?}"
+        );
+    }
+    assert_eq!(
+        set_remote_listen_in_config_text("pane {\n", parse_listen_address("0.0.0.0:7654")),
+        Err(())
+    );
+}
+
+#[test]
+fn saving_a_remote_listen_address_writes_a_missing_file_and_keeps_one_that_names_an_address() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let missing_directory = config_directory.path().join("koshi");
+    let config_path = missing_directory.join(APP_CONFIG_FILE_NAME);
+    let expected_config_text = format!(
+        "version {}\nremote-listen \"0.0.0.0:7654\"\n",
+        koshi_config::types::SCHEMA_VERSION
+    );
+
+    let first_saved_address =
+        save_remote_listen_to_config(&missing_directory, parse_listen_address("0.0.0.0:7654"))
+            .expect("the file is written");
+    let second_saved_address =
+        save_remote_listen_to_config(&missing_directory, parse_listen_address("192.0.2.20:9000"))
+            .expect("the file stays");
+
+    assert_eq!(first_saved_address, parse_listen_address("0.0.0.0:7654"));
+    assert_eq!(second_saved_address, parse_listen_address("0.0.0.0:7654"));
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        expected_config_text
+    );
+    assert_eq!(
+        load_server_config_file(&config_path).remote_listen_address,
+        Some(parse_listen_address("0.0.0.0:7654"))
+    );
+}
+
+#[test]
+fn saving_a_remote_listen_address_in_a_file_that_is_not_kdl_changes_nothing() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+
+    let save_error = save_remote_listen_to_config(
+        config_directory.path(),
+        parse_listen_address("0.0.0.0:7654"),
+    )
+    .expect_err("the file is not KDL");
+
+    assert_eq!(
+        save_error.to_string(),
+        format!(
+            "config failed: {} is not KDL; add remote-listen by hand",
+            config_path.display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\npane {\n"
+    );
+}

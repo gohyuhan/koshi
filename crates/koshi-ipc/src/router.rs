@@ -60,6 +60,10 @@ pub const MIN_ROUTER_PROTOCOL_VERSION: u32 = CONTROL_PROTOCOL.minimum_version;
 pub const ROUTER_RESTARTING_MESSAGE: &str =
     "the router is restarting into a new build; run the command again";
 
+/// The port the router listens on for other machines when `koshi.kdl` names no
+/// listen address.
+pub const DEFAULT_REMOTE_LISTEN_PORT: u16 = 7654;
+
 /// Which session a request means: the id, or the generated display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionSelector {
@@ -163,10 +167,18 @@ pub enum RouterRequestKind {
     /// Report where this machine would serve remote clients, and whether the
     /// operator has switched remote access on.
     RemoteStatus,
-    /// Switch remote access on: generate this machine's certificate when it
-    /// has none, open the listener, and record the operator's answer so the
-    /// listener opens on every start after this one.
-    EnableRemote,
+    /// Open the remote port: generate this machine's certificate when it has
+    /// none, listen on the address, and record the operator's answer so the
+    /// listener opens on every start after this one. A router that listens on
+    /// another address moves to this one, and its open connections stay.
+    OpenRemotePort {
+        /// The IP address and port to listen on, such as `192.0.2.20:7654`, or
+        /// `None` when `koshi.kdl` names none. `None` keeps a listener that
+        /// is open where it is. With none open, it takes `0.0.0.0` at
+        /// [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when that one
+        /// cannot be opened.
+        remote_listen_address: Option<SocketAddr>,
+    },
     /// List the forward records this router holds.
     ListForwards,
     /// End one forward record, or every forward record with `None`.
@@ -213,7 +225,7 @@ impl RouterRequestKind {
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
             RouterRequestKind::ListTokens { .. } => "ListTokens",
             RouterRequestKind::RemoteStatus => "RemoteStatus",
-            RouterRequestKind::EnableRemote => "EnableRemote",
+            RouterRequestKind::OpenRemotePort { .. } => "OpenRemotePort",
             RouterRequestKind::ListForwards => "ListForwards",
             RouterRequestKind::CloseForward { .. } => "CloseForward",
             RouterRequestKind::OpenSessionFolder { .. } => "OpenSessionFolder",
@@ -301,12 +313,12 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::RemoteStatus`]: what this machine's
     /// remote access is set to.
     RemoteStatus {
-        /// The IP address and port this router read from `koshi.kdl` when it
-        /// started, such as `192.0.2.20:7654`, or `None` when that file named
-        /// no listen address. The listener opens on this address only. A line
-        /// written to the file after the start does not change it.
+        /// The IP address and port the listener is open on, such as
+        /// `192.0.2.20:7654`. While `is_listening` is `false`, the address
+        /// this router read from `koshi.kdl` when it started, or `None` when
+        /// that file named none.
         remote_listen_address: Option<SocketAddr>,
-        /// The `koshi.kdl` this router read `remote_listen_address` from, such
+        /// The `koshi.kdl` this router reads its listen address from, such
         /// as `/home/user/.config/koshi/koshi.kdl`, or `None` when this router
         /// has no config directory. A koshi 0.5.0 router leaves the field out,
         /// which reads as `None`.
@@ -327,7 +339,7 @@ pub enum RouterResult {
         /// not.
         remote_connection_count: usize,
     },
-    /// Answers [`RouterRequestKind::EnableRemote`]: remote access is on.
+    /// Answers [`RouterRequestKind::OpenRemotePort`]: remote access is on.
     RemoteEnabled {
         /// The IP address and port remote clients are served on, such as
         /// `192.0.2.20:7654`.
@@ -536,7 +548,7 @@ impl WireVariants for RouterRequestKind {
         "RevokeToken",
         "ListTokens",
         "RemoteStatus",
-        "EnableRemote",
+        "OpenRemotePort",
         "ListForwards",
         "CloseForward",
         "OpenSessionFolder",

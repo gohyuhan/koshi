@@ -7,20 +7,20 @@
 //! discovery queries use: a name that matches no running session, or two of
 //! them, is refused before the router is asked anything.
 //!
-//! A grant also asks the router where this machine serves remote clients. With
-//! an address set and remote access switched off, the grant offers to switch
-//! it on, and opens the port on a yes. The token is minted first and the offer
-//! follows it: a grant that fails opens no port. A granted token stands from
-//! the moment it is minted. Its secret is printed once, whatever the offer
-//! does, and nothing prints it again.
+//! A grant and `koshi share open` then make this machine reachable, in one
+//! step they share. The router listens on the address that its `koshi.kdl`
+//! names. With no address named and no port open, the step asks one question,
+//! opens the port on a yes, and saves the address in that `koshi.kdl`. A
+//! router that listens on another address than the file names moves to that
+//! one, and its open connections stay.
 //!
-//! `koshi share open` opens the port with no question and mints no token, then
-//! prints the connect commands a grant prints. On a port that is already open
-//! it opens nothing and prints the same commands, fingerprint included.
+//! The token of a grant is minted before that step: a grant that fails opens
+//! no port. A granted token stands from the moment it is minted. Its secret is
+//! printed once, whatever the step does, and nothing prints it again.
 //!
-//! The router reads `remote-listen` when it starts. Both verbs compare that
-//! address with the one `koshi.kdl` names when the verb starts, and name the
-//! step that makes the router read the file again when the two differ.
+//! `koshi share open` mints no token, and prints the connect commands a grant
+//! prints. On a port that is already open on the named address it opens
+//! nothing and prints the same commands, fingerprint included.
 //!
 //! A verb run outside every pane is never refused, the revoke that cuts a live
 //! connection included. A verb run in a pane is refused while any client is
@@ -40,16 +40,19 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::discovery::{ClientDiscovery, SessionOverview};
 use koshi_core::event::RejectReason;
 use koshi_core::ids::SessionId;
+use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses::{self, HostAddress};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
-use koshi_ipc::router::{RouterRequestKind, RouterResult};
+use koshi_ipc::router::{RouterRequestKind, RouterResult, DEFAULT_REMOTE_LISTEN_PORT};
 use koshi_ipc::wire::WireName;
 
 use crate::cli::{Expiry, SessionReference, ShareCommand};
-use crate::output::{ConfigMismatch, RemoteReady};
+use crate::output::{ConfigMismatch, RemoteListenNote, RemoteReady};
 use crate::{output, prompt, targeting};
-use koshi_link::config::{load_server_config_file, resolve_server_config};
+use koshi_link::config::{
+    load_server_config_file, resolve_server_config, save_remote_listen_to_config,
+};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::router_client::RemoteAccessStatus;
@@ -115,7 +118,7 @@ fn refuse_while_watched_from_another_machine(
 /// refuses the request is [`CliError::Runtime`] carrying the router's own
 /// message. `config_directory` holds the `koshi.kdl` this koshi read at start,
 /// and `app_config_layer` holds the settings that read gave. A grant and an
-/// open compare its `remote-listen` address with the address the router read.
+/// open run `resolve_remote_access_ready` with its `remote-listen` address.
 /// A `config_directory` of `None` names no file.
 ///
 /// An open that leaves the port shut prints nothing on standard output and is
@@ -143,6 +146,17 @@ pub fn run_share_command(
             )
         })?;
     }
+    let open_remote_access = || {
+        resolve_remote_access_ready(
+            config_file_path.as_deref(),
+            configured_address,
+            get_local_hostname(),
+            prompt::read_default_yes_answer,
+            |router_request_kind| {
+                router_client::submit_router_request(&runtime_directory, router_request_kind)
+            },
+        )
+    };
     match command {
         ShareCommand::Grant {
             identity,
@@ -172,20 +186,7 @@ pub fn run_share_command(
                         identity,
                         &token_scope,
                         has_replaced_active_grant,
-                        || {
-                            resolve_remote_ready_or_unknown(resolve_remote_access_ready(
-                                config_file_path.as_deref(),
-                                configured_address,
-                                get_local_hostname(),
-                                prompt::read_yes_answer,
-                                |router_request_kind| {
-                                    router_client::submit_router_request(
-                                        &runtime_directory,
-                                        router_request_kind,
-                                    )
-                                },
-                            ))
-                        },
+                        || resolve_remote_ready_or_unknown(open_remote_access()),
                     )
                     .map_err(|write_error| CliError::Runtime {
                         detail: format!("the grant could not be printed: {write_error}"),
@@ -195,27 +196,17 @@ pub fn run_share_command(
             }
         }
         ShareCommand::Open => {
-            // The offer is answered yes, and no question is printed.
-            let remote_ready = resolve_remote_access_ready(
-                config_file_path.as_deref(),
-                configured_address,
-                get_local_hostname(),
-                |_| true,
-                |router_request_kind| {
-                    router_client::submit_router_request(&runtime_directory, router_request_kind)
-                },
-            )?;
+            let remote_ready = open_remote_access()?;
             let rendered_remote_ready = output::render_remote_ready(None, &remote_ready);
             match remote_ready {
                 RemoteReady::On { .. } => {
                     print!("{rendered_remote_ready}");
                     Ok(())
                 }
-                RemoteReady::NoAddress
+                RemoteReady::NoTerminal { .. }
                 | RemoteReady::Off
                 | RemoteReady::Unknown
-                | RemoteReady::Blocked { .. }
-                | RemoteReady::ConfigMismatched { .. } => Err(CliError::Runtime {
+                | RemoteReady::Blocked { .. } => Err(CliError::Runtime {
                     detail: rendered_remote_ready.trim_end().to_string(),
                 }),
             }
@@ -431,39 +422,31 @@ fn resolve_remote_ready_or_unknown(
     }
 }
 
-/// What a fresh grant can reach, and the offer that changes the answer.
+/// Make this machine reachable from another machine, and say what a fresh grant
+/// can reach.
 ///
-/// Asks the router for the listen address it read when it started, the
-/// `koshi.kdl` it read it from, whether remote access is switched on, whether
-/// the port is held right now, and the fingerprint of the certificate the
-/// listener presents. Then compares that address with `configured_address`,
-/// the address the `koshi.kdl` at `config_file_path` named when this koshi
-/// read it at start, as [`find_config_mismatch`] does, and:
+/// Asks the router for its `koshi.kdl`, the address it listens on, whether
+/// remote access is switched on, and the fingerprint of the certificate the
+/// listener presents. `config_file_path` is the `koshi.kdl` this koshi read at
+/// start, and `configured_address` the address that read gave. The address to
+/// listen on is the one the router's file names, else `configured_address`.
 ///
-/// - on and listening — [`RemoteReady::On`] carrying that fingerprint and the
-///   mismatch, if any, nothing asked; a router that names no fingerprint then
-///   is a [`CliError::Runtime`];
-/// - a mismatch, the port shut — [`RemoteReady::ConfigMismatched`], nothing
-///   asked;
-/// - no address — [`RemoteReady::NoAddress`], nothing asked;
-/// - otherwise asks `confirm_enable`, and a yes sends
-///   [`RouterRequestKind::EnableRemote`]. With remote access off, the question
-///   reads `remote access is off.` then `turn it on and open <address>? [y/N]`;
-///   with it on and nothing listening, `remote access is on, and nothing is
-///   listening on <address>.` then `try to open <address> now? [y/N]`.
+/// 1. With no address named and no port open, asks `confirm_open` once: `Let
+///    other machines connect to <host_name> on port 7654? [Y/n]`. A no is
+///    [`RemoteReady::Off`]. `None`, no terminal to ask in, is
+///    [`RemoteReady::NoTerminal`]. Neither sends another request.
+/// 2. Sends [`RouterRequestKind::OpenRemotePort`], unless the port is open on
+///    the named address already, or is open and no address is named. A refusal
+///    is [`RemoteReady::Blocked`].
+/// 3. Saves the open address in the router's file when that file names another
+///    or none ([`save_remote_listen_to_config`]).
 ///
-/// A yes that opens the port is [`RemoteReady::On`] carrying the fingerprint
-/// the enable answer names. Every [`RemoteReady::On`] carries `host_name`, the
-/// name this machine goes by, or `None` when the OS cannot say. A no is
-/// [`RemoteReady::Off`] when remote access was off, and
-/// [`RemoteReady::Blocked`] with no refusal when it was on. A
-/// refused enable is [`RemoteReady::Blocked`] carrying the router's sentence
-/// and whether remote access was on before the request. A refused enable
-/// writes no record and leaves that answer as it was.
+/// An open port is [`RemoteReady::On`], whose notes say what step 3 did, and
+/// which `koshi.kdl` names another address ([`find_config_mismatch`]). A file
+/// that could not be changed leaves the port open. `host_name` is the name this
+/// machine goes by, or `None` when the OS cannot say; the question then reads
+/// `this machine`.
 ///
-/// `confirm_enable` is asked at most once, with the question to print; a grant
-/// passes `prompt::read_yes_answer`, which prints it on standard error, and
-/// `share open` passes a function that answers yes and prints nothing.
 /// `request_router` carries one control-plane request to the router and hands
 /// back its answer; the command passes
 /// [`router_client::submit_router_request`].
@@ -477,121 +460,194 @@ fn resolve_remote_access_ready(
     config_file_path: Option<&Path>,
     configured_address: Option<SocketAddr>,
     host_name: Option<String>,
-    confirm_enable: impl FnOnce(&str) -> bool,
+    confirm_open: impl FnOnce(&str) -> Option<bool>,
     mut request_router: impl FnMut(RouterRequestKind) -> Result<RouterResult, CliError>,
 ) -> Result<RemoteReady, CliError> {
-    let remote_access_status =
-        RemoteAccessStatus::from_router_result(request_router(RouterRequestKind::RemoteStatus)?)
-            .map_err(|unexpected_router_result| build_router_refusal(&unexpected_router_result))?;
-    let config_mismatch = find_config_mismatch(
-        remote_access_status.remote_listen_address,
-        remote_access_status.config_file_path.as_deref(),
-        config_file_path,
-        configured_address,
-    );
     let RemoteAccessStatus {
         remote_listen_address: router_listen_address,
+        config_file_path: router_config_file_path,
         is_remote_access_enabled,
         is_listening,
         certificate_fingerprint: served_certificate_fingerprint,
         ..
-    } = remote_access_status;
-    let Some(remote_listen_address) = router_listen_address else {
-        return Ok(match config_mismatch {
-            Some(config_mismatch) => RemoteReady::ConfigMismatched {
-                router_listen_address: None,
-                config_mismatch,
-            },
-            None => RemoteReady::NoAddress,
-        });
-    };
-    if is_remote_access_enabled && is_listening {
-        let Some(certificate_fingerprint) = served_certificate_fingerprint else {
+    } = RemoteAccessStatus::from_router_result(request_router(RouterRequestKind::RemoteStatus)?)
+        .map_err(|unexpected_router_result| build_router_refusal(&unexpected_router_result))?;
+    let router_configured_address = read_router_configured_address(
+        router_config_file_path.as_deref(),
+        config_file_path,
+        configured_address,
+    );
+    let requested_address = router_configured_address.or(configured_address);
+
+    let is_question_needed = requested_address.is_none() && !is_listening;
+    if is_question_needed {
+        let machine_name = match &host_name {
+            Some(host_name) => sanitize_reported_text(host_name),
+            None => "this machine".to_string(),
+        };
+        match confirm_open(&format!(
+            "Let other machines connect to {machine_name} on port {DEFAULT_REMOTE_LISTEN_PORT}? \
+             [Y/n] "
+        )) {
+            Some(true) => {}
+            Some(false) => return Ok(RemoteReady::Off),
+            None => {
+                return Ok(RemoteReady::NoTerminal {
+                    router_config_file_path,
+                })
+            }
+        }
+    }
+
+    let is_open_where_requested = is_remote_access_enabled
+        && is_listening
+        && (requested_address.is_none() || requested_address == router_listen_address);
+    let (remote_listen_address, certificate_fingerprint) = if is_open_where_requested {
+        let (Some(router_listen_address), Some(certificate_fingerprint)) =
+            (router_listen_address, served_certificate_fingerprint)
+        else {
             return Err(CliError::Runtime {
                 detail: format!(
-                    "the router serves {remote_listen_address} and named no certificate \
-                     fingerprint"
+                    "the router serves {} and named no certificate fingerprint",
+                    output::describe_listen_address(router_listen_address)
                 ),
             });
         };
-        return Ok(RemoteReady::On {
-            host_addresses: list_host_addresses_for_listen_address(
-                remote_listen_address,
-                host_addresses::list_host_addresses,
-            ),
-            host_name,
-            remote_listen_address,
-            certificate_fingerprint,
-            config_mismatch,
-        });
-    }
-    if let Some(config_mismatch) = config_mismatch {
-        return Ok(RemoteReady::ConfigMismatched {
-            router_listen_address: Some(remote_listen_address),
-            config_mismatch,
-        });
-    }
-    let prompt_text = if is_remote_access_enabled {
-        format!(
-            "remote access is on, and nothing is listening on {remote_listen_address}.\n\
-             try to open {remote_listen_address} now? [y/N] "
-        )
+        (router_listen_address, certificate_fingerprint)
     } else {
-        format!("remote access is off.\nturn it on and open {remote_listen_address}? [y/N] ")
-    };
-    if !confirm_enable(&prompt_text) {
-        return Ok(if is_remote_access_enabled {
-            RemoteReady::Blocked {
+        match request_router(RouterRequestKind::OpenRemotePort {
+            remote_listen_address: requested_address,
+        })? {
+            RouterResult::RemoteEnabled {
                 remote_listen_address,
-                is_remote_access_enabled,
-                open_refusal: None,
+                certificate_fingerprint,
+            } => (remote_listen_address, certificate_fingerprint),
+            RouterResult::Error(refusal_payload) => {
+                return Ok(RemoteReady::Blocked {
+                    is_remote_access_enabled,
+                    was_listening: is_listening,
+                    open_refusal: refusal_payload.message,
+                })
             }
-        } else {
-            RemoteReady::Off
-        });
+            unexpected_router_result => {
+                return Err(build_router_refusal(&unexpected_router_result))
+            }
+        }
+    };
+
+    let mut notes = Vec::new();
+    if is_question_needed && remote_listen_address.port() != DEFAULT_REMOTE_LISTEN_PORT {
+        notes.push(RemoteListenNote::DefaultPortTaken);
     }
-    match request_router(RouterRequestKind::EnableRemote)? {
-        RouterResult::RemoteEnabled {
+    notes.extend(save_open_address(
+        remote_listen_address,
+        router_config_file_path.as_deref(),
+        router_configured_address,
+        config_file_path,
+        configured_address,
+    ));
+    Ok(RemoteReady::On {
+        host_addresses: list_host_addresses_for_listen_address(
             remote_listen_address,
-            certificate_fingerprint,
-        } => Ok(RemoteReady::On {
-            host_addresses: list_host_addresses_for_listen_address(
-                remote_listen_address,
-                host_addresses::list_host_addresses,
-            ),
-            host_name,
-            remote_listen_address,
-            certificate_fingerprint,
-            config_mismatch: None,
-        }),
-        RouterResult::Error(refusal_payload) => Ok(RemoteReady::Blocked {
-            remote_listen_address,
-            is_remote_access_enabled,
-            open_refusal: Some(refusal_payload.message),
-        }),
-        unexpected_router_result => Err(build_router_refusal(&unexpected_router_result)),
-    }
+            host_addresses::list_host_addresses,
+        ),
+        host_name,
+        remote_listen_address,
+        certificate_fingerprint,
+        notes,
+    })
 }
 
-/// Why the listen address the running router read when it started is not the
-/// one `koshi.kdl` names, or `None` when they agree.
+/// Save `remote_listen_address`, the address the router listens on, in the
+/// `koshi.kdl` it reads, and say what the files name then.
+///
+/// `router_configured_address` is what the router's file named before. A file
+/// that names `remote_listen_address` is not written. The other parameters are
+/// those of [`find_config_mismatch`].
+fn save_open_address(
+    remote_listen_address: SocketAddr,
+    router_config_file_path: Option<&Path>,
+    router_configured_address: Option<SocketAddr>,
+    config_file_path: Option<&Path>,
+    configured_address: Option<SocketAddr>,
+) -> Vec<RemoteListenNote> {
+    let mut notes = Vec::new();
+    let mut router_configured_address = router_configured_address;
+    if router_configured_address != Some(remote_listen_address) {
+        let Some((router_config_file_path, router_config_directory)) = router_config_file_path
+            .and_then(|router_config_file_path| {
+                Some((router_config_file_path, router_config_file_path.parent()?))
+            })
+        else {
+            return match configured_address {
+                Some(configured_address) if configured_address == remote_listen_address => notes,
+                _ => vec![RemoteListenNote::NoConfigFile],
+            };
+        };
+        match save_remote_listen_to_config(router_config_directory, remote_listen_address) {
+            Ok(saved_listen_address) => {
+                if saved_listen_address == remote_listen_address {
+                    notes.push(RemoteListenNote::AddressSaved {
+                        config_file_path: router_config_file_path.to_path_buf(),
+                    });
+                }
+                router_configured_address = Some(saved_listen_address);
+            }
+            Err(save_error) => {
+                return vec![RemoteListenNote::AddressNotSaved {
+                    config_file_path: router_config_file_path.to_path_buf(),
+                    save_error: save_error.to_string(),
+                }]
+            }
+        }
+    }
+    notes.extend(
+        find_config_mismatch(
+            Some(remote_listen_address),
+            router_config_file_path,
+            router_configured_address,
+            config_file_path,
+            configured_address,
+        )
+        .map(RemoteListenNote::ConfigMismatched),
+    );
+    notes
+}
+
+/// The listen address that the `koshi.kdl` at `router_config_file_path` names
+/// now, or `None` when it names none.
+///
+/// When that path is `config_file_path`, the `koshi.kdl` this koshi read at
+/// start, the answer is `configured_address`, the address that read gave. A
+/// path of `None`, and a file that is absent, unreadable, or unparseable, name
+/// no address, as [`load_server_config_file`] reads it.
+pub(crate) fn read_router_configured_address(
+    router_config_file_path: Option<&Path>,
+    config_file_path: Option<&Path>,
+    configured_address: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let router_config_file_path = router_config_file_path?;
+    if config_file_path == Some(router_config_file_path) {
+        return configured_address;
+    }
+    load_server_config_file(router_config_file_path).remote_listen_address
+}
+
+/// Why the listen address of the running router is not the one `koshi.kdl`
+/// names, or `None` when they agree.
 ///
 /// `router_listen_address` and `router_config_file_path` are what the router
-/// answered: the address it read and the `koshi.kdl` it read it from.
+/// answered: its address and the `koshi.kdl` it reads.
+/// `router_configured_address` is the address that file names now.
 /// `config_file_path` is the `koshi.kdl` this koshi read at start, and
 /// `configured_address` the address that read gave.
 ///
-/// 1. The router's file is this koshi's file: a `configured_address` that
-///    differs is [`ConfigMismatch::FileChanged`].
-/// 2. The router names another file: that file is read now, and an address
-///    that differs from the router's is [`ConfigMismatch::FileChanged`]
-///    naming that file. Else a `configured_address` that differs is
-///    [`ConfigMismatch::OtherFile`].
-/// 3. The router names no file: a `configured_address` that differs is
+/// 1. The router names no file: a `configured_address` that differs is
 ///    [`ConfigMismatch::OtherFile`] with no router file.
-///
-/// A file that is absent, unreadable, or unparseable names no address, as
-/// [`load_server_config_file`] reads it.
+/// 2. A `router_configured_address` that differs is
+///    [`ConfigMismatch::FileChanged`].
+/// 3. The router's file is another one than this koshi's: a
+///    `configured_address` that differs is [`ConfigMismatch::OtherFile`].
 ///
 /// Example: a router that read no address from
 /// `/home/user/.config/koshi/koshi.kdl`, which now names `127.0.0.1:7654`,
@@ -599,35 +655,26 @@ fn resolve_remote_access_ready(
 pub(crate) fn find_config_mismatch(
     router_listen_address: Option<SocketAddr>,
     router_config_file_path: Option<&Path>,
+    router_configured_address: Option<SocketAddr>,
     config_file_path: Option<&Path>,
     configured_address: Option<SocketAddr>,
 ) -> Option<ConfigMismatch> {
-    let Some(router_config_file_path) = router_config_file_path else {
-        if configured_address == router_listen_address {
+    if let Some(router_config_file_path) = router_config_file_path {
+        if router_configured_address != router_listen_address {
+            return Some(ConfigMismatch::FileChanged {
+                config_file_path: router_config_file_path.to_path_buf(),
+                configured_address: router_configured_address,
+            });
+        }
+        if config_file_path == Some(router_config_file_path) {
             return None;
         }
-        return Some(ConfigMismatch::OtherFile {
-            router_config_file_path: None,
-            config_file_path: config_file_path.map(Path::to_path_buf),
-            configured_address,
-        });
-    };
-    let router_configured_address = if config_file_path == Some(router_config_file_path) {
-        configured_address
-    } else {
-        load_server_config_file(router_config_file_path).remote_listen_address
-    };
-    if router_configured_address != router_listen_address {
-        return Some(ConfigMismatch::FileChanged {
-            config_file_path: router_config_file_path.to_path_buf(),
-            configured_address: router_configured_address,
-        });
     }
     if configured_address == router_listen_address {
         return None;
     }
     Some(ConfigMismatch::OtherFile {
-        router_config_file_path: Some(router_config_file_path.to_path_buf()),
+        router_config_file_path: router_config_file_path.map(Path::to_path_buf),
         config_file_path: config_file_path.map(Path::to_path_buf),
         configured_address,
     })

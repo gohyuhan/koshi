@@ -1274,28 +1274,39 @@ Smith.` An identity that cleans to no shown character, such as three spaces or
 U+200B alone, prints `sees a generated name.`, and its clients get a
 generated label, such as `C-swift-otter`.
 
-A listen address in `koshi.kdl` sets the address; it does not open the port.
-With an address set and remote access still off, `koshi share grant` says so
-and offers to switch it on:
+After the token, `koshi share grant` opens the port that remote clients connect
+to. `koshi share open` does the same and mints no token. On a machine whose
+`koshi.kdl` names no `remote-listen` address, both ask one question first, with
+this machine's host name in it:
 
 ```text
-remote access is off.
-turn it on and open 0.0.0.0:7654? [y/N]
+Let other machines connect to desk on port 7654? [Y/n]
 ```
 
-A typed `y` opens the port, and it opens again on every start after that. Any
-other answer leaves it shut, still prints the token, and names `koshi share
-open`, which opens the port at any time without a new token. With no address in
-`koshi.kdl` there is nothing to offer, and the grant names the line to add.
-
-The router reads `remote-listen` when it starts. When the address it read is
-not the one `koshi.kdl` names now, the grant asks nothing. It prints the token,
-names both addresses, and names `koshi restart-servers`, as `remote-listen` in
-`koshi.md` states:
+Enter, `y` and `yes` open port 7654 on every IPv4 address of this machine. If
+that port cannot be opened, koshi takes a free one and says so. Koshi then saves
+the address as the `remote-listen` line of `koshi.kdl`, so the port opens again
+each time koshi starts:
 
 ```text
-/home/user/.config/koshi/koshi.kdl names the remote listen address 127.0.0.1:7654, and the running router read no remote listen address from it when it started. Run `koshi restart-servers` so the router reads it again, then run `koshi share open`. This token cannot be used to connect until the port opens.
+saved `remote-listen "0.0.0.0:7654"` in /home/user/.config/koshi/koshi.kdl, so the port opens each time koshi starts.
 ```
+
+Any other answer leaves the port closed. The grant still prints its token, and
+names the way back:
+
+```text
+the port stays closed. Run `koshi share open` to open it. This token cannot be used to connect until the port opens.
+```
+
+With no terminal to ask in, such as in a script, the port stays closed and the
+message names the line to add to `koshi.kdl`. If koshi cannot write that file,
+the port stays open until the router ends, and the message names the reason and
+the line to add.
+
+If `koshi.kdl` names an address, the port opens on it with no question. If the
+port is open on another address, it moves to the one the file names. No restart
+is needed, and connections that are open stay open.
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:
@@ -1330,10 +1341,10 @@ command depends on `remote-listen`:
 - A loopback address, such as `127.0.0.1:7654`, gives one command with that
   address, under `connect from this machine:`. A line then says that no other
   machine can connect to it, and names `0.0.0.0:7654` as a `remote-listen`
-  value that lets another machine connect after `koshi restart-servers`.
+  value that lets another machine connect after `koshi share open`.
 
-The address is the one the router listens on. When `koshi.kdl` names another
-address now, a last line names both, and `koshi restart-servers`.
+The address is the one the router listens on. When a `koshi.kdl` names another
+address, a last line names both, and the step that brings them together.
 
 An IPv4-mapped IPv6 address counts as its IPv4 form: `[::ffff:192.0.2.20]:7654`
 gives the same command as `192.0.2.20:7654`.
@@ -1351,14 +1362,13 @@ Use the command with an address the other machine can reach. For example, a
 laptop on the same Wi-Fi uses the `en0` address, and a laptop on a VPN uses the
 `utun3` address.
 
-`koshi share open` opens the port without a question and mints no token. It
-prints the same connect commands as a grant, with the same fingerprint and the
-same `--save-as`. Its secret line names the secret `koshi share grant` printed in
-place of the secret above. On a port that is already open it
-opens nothing and prints the commands again, so it is also how to read the
-fingerprint again. A port that does not open prints the reason on standard
-error, as the grant does, and the command exits 1. Example, after a grant whose
-`y` was not typed:
+`koshi share open` prints the same connect commands as a grant, with the same
+fingerprint and the same `--save-as`. Its secret line names the secret `koshi
+share grant` printed in place of the secret above. On a port that is already
+open on the named address it opens nothing and prints the commands again, so it
+is also how to read the fingerprint again. When the port stays closed, the
+command prints the reason on standard error and exits 1. `koshi share grant`
+exits 0 then, because its token stands. Example:
 
 ```text
 koshi share open
@@ -2117,21 +2127,23 @@ It never reads `fail`. Its reasons:
 |---|---|---|
 | `the router serves 0.0.0.0:7654 with the certificate fingerprint sha256:3f6a…` | `ok` | - |
 | ``remote access is off, so nothing is listening; `koshi share open` opens 0.0.0.0:7654`` | `ok` | - |
-| `the router read no remote listen address when it started, so nothing is listening` | `ok` | - |
+| ``the router read no remote listen address when it started, so nothing is listening; `koshi share open` opens a port`` | `ok` | - |
 | `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started` | `warn` | `run: koshi share open` |
 | `the router serves 0.0.0.0:7654 and names no certificate fingerprint`, from a koshi 0.5.0 router | `warn` | `run: koshi restart-servers` |
 | `the running router did not answer, so this is not known` | `warn` | `follow the router row's help, then run: koshi doctor` |
 
 The fingerprint is the one `koshi share grant` prints in its connect commands,
 so the row reads it again without a new grant. When `koshi.kdl` names another
-address than the one the router read when it started, the row is `warn`. Its
-reason names the file and both addresses, after the fingerprint while the
-router serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote
-listen address 127.0.0.1:7654, and the running router read no remote listen
-address from it when it started`, with the help `run: koshi restart-servers`.
-When the router reads another `koshi.kdl` than `koshi doctor`, the reason
-names both files, and the help reads `set remote-listen in <the router's
-file>, then run: koshi restart-servers`.
+address than the router's, the row is `warn`. The router's address is the one it
+listens on, or the one it read when it started while nothing listens. The reason
+names the file and both addresses, after the fingerprint while the router
+serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote listen
+address 127.0.0.1:7654, and the running router read no remote listen address
+from it when it started`, with the help `run: koshi share open`. When the file
+names no address any more, the help is `run: koshi restart-servers`, which
+closes the port. When the router reads another `koshi.kdl` than `koshi doctor`,
+the reason names both files, and the help reads `set remote-listen in <the
+router's file>, then run: koshi share open`.
 
 A row whose `reason` is shortened to fit the table carries the whole text in a
 `detail` field, which `--format json` prints and the table leaves out. Every
