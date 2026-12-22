@@ -193,9 +193,9 @@ fn deliver_local_connect_and_share_save_finished(
     uplink: &mut Uplink,
     incoming_receiver: &Receiver<Incoming>,
 ) -> Option<String> {
-    let mut did_connect = false;
+    let mut has_connected = false;
     let mut share_save_result: Option<Option<String>> = None;
-    while !did_connect || share_save_result.is_none() {
+    while !has_connected || share_save_result.is_none() {
         let incoming_event = incoming_receiver
             .recv_timeout(TEST_TIMEOUT)
             .expect("the local connect and share save finish");
@@ -211,7 +211,7 @@ fn deliver_local_connect_and_share_save_finished(
                     viewer_socket_request_id,
                     local_connection_result,
                 );
-                did_connect = true;
+                has_connected = true;
             }
             Incoming::ViewerSocketShareSaveFinished {
                 share_socket_save_failure_detail,
@@ -1096,8 +1096,8 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
         .push((221, ViewerSocketAnswer::AlwaysShareSocket));
     viewer_socket_requests.apply_viewer_socket_answers(&mut uplink, &mut client);
     let mut share_socket_save_failure_detail = None;
-    let mut did_connect_finish = false;
-    while share_socket_save_failure_detail.is_none() || !did_connect_finish {
+    let mut has_connect_finished = false;
+    while share_socket_save_failure_detail.is_none() || !has_connect_finished {
         let incoming_event = incoming_receiver
             .recv_timeout(TEST_TIMEOUT)
             .expect("the failed save and refused connect report");
@@ -1119,7 +1119,7 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
                     viewer_socket_request_id,
                     local_connection_result,
                 );
-                did_connect_finish = true;
+                has_connect_finished = true;
             }
             _ => panic!("an unexpected event arrived while waiting for the save"),
         }

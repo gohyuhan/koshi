@@ -253,7 +253,7 @@ impl IdTable {
             }
             return ReplayOutcome::Malformed { line_number };
         }
-        if !self.parent_chains_reach_root() {
+        if !self.has_rooted_parent_chains() {
             // The line number names no single line; the whole file is
             // the defect. Report the last line so the log points at
             // the table, not at an innocent record.
@@ -270,7 +270,7 @@ impl IdTable {
 
     /// Whether every record's parent chain reaches the root with no
     /// cycle and no unknown parent.
-    fn parent_chains_reach_root(&self) -> bool {
+    fn has_rooted_parent_chains(&self) -> bool {
         for entry_id in self.record_by_entry_id.keys() {
             let mut current_entry_id = *entry_id;
             let mut step_count = 0usize;

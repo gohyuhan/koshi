@@ -682,9 +682,9 @@ fn end_link_locked(table: &mut StreamTable, generation: u64, end_reason: Forward
 fn end_link(shared_table: &SharedStreamTable, generation: u64, end_reason: ForwardLinkEndReason) {
     {
         let mut table = lock_stream_table(shared_table);
-        let was_link_live = is_link_generation_live_locked(&table, generation);
+        let is_ending_live_link = is_link_generation_live_locked(&table, generation);
         end_link_locked(&mut table, generation, end_reason);
-        if was_link_live && table.stream_service.is_file_service() {
+        if is_ending_live_link && table.stream_service.is_file_service() {
             close_engine_locked(&mut table);
         }
     }

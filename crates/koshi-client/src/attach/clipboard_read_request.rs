@@ -7,7 +7,7 @@
 //!    send requests; a remote session needs `can_server_act_on_viewer`.
 //! 2. The terminal reads its clipboard once no worker writes it. When the text
 //!    matches the last copy the session sent this terminal, the terminal
-//!    answers with the text without asking.
+//!    answers with that copy without asking.
 //! 3. Otherwise the terminal asks `Allow once` or `Deny`. The whole request
 //!    has a 90 second deadline. The question waits 30 seconds. A denial,
 //!    timeout or lost connection answers a refusal.
@@ -111,24 +111,24 @@ impl ClipboardReadRequests {
         connection_index: u64,
         can_receive_clipboard_reads: bool,
     ) {
-        let did_connection_change = self
+        let has_connection_changed = self
             .connection_index
             .is_some_and(|old_connection_index| old_connection_index != connection_index);
-        let did_permission_revoke =
+        let is_permission_revoked =
             self.can_receive_clipboard_reads && !can_receive_clipboard_reads;
-        let did_access_change = did_connection_change
+        let has_access_changed = has_connection_changed
             || self.can_receive_clipboard_reads != can_receive_clipboard_reads;
-        if did_access_change {
+        if has_access_changed {
             self.connection_index = Some(connection_index);
             self.can_receive_clipboard_reads = can_receive_clipboard_reads;
         }
-        if did_connection_change {
+        if has_connection_changed {
             self.last_session_clipboard_hash = None;
         }
-        if !did_connection_change && !did_permission_revoke {
+        if !has_connection_changed && !is_permission_revoked {
             return;
         }
-        let should_answer_old_connection = !did_connection_change;
+        let should_answer_old_connection = !has_connection_changed;
         for (clipboard_read_request_id, _) in std::mem::take(&mut self.pending_by_request_id) {
             client.remove_clipboard_read_request_notification(clipboard_read_request_id);
             if should_answer_old_connection {
@@ -337,7 +337,7 @@ impl ClipboardReadRequests {
         let server_reference = server_reference.clone();
         match outcome {
             ClipboardReadOutcome::Text { clipboard_text } => {
-                if self.is_matching_session_copy(&clipboard_text) {
+                if let Some(clipboard_text) = self.find_matching_session_copy(clipboard_text) {
                     self.pending_by_request_id
                         .remove(&clipboard_read_request_id);
                     send_clipboard_read_outcome(
@@ -494,7 +494,7 @@ impl ClipboardReadRequests {
     ) -> bool {
         let incoming_sender = self.incoming_sender.clone();
         let host_clipboard_reader = self.host_clipboard_reader;
-        let did_start = thread::Builder::new()
+        let has_reader_started = thread::Builder::new()
             .name("koshi-clipboard-read".to_owned())
             .spawn(move || {
                 let _ = incoming_sender.send(Incoming::ClipboardReadFinished {
@@ -504,19 +504,28 @@ impl ClipboardReadRequests {
                 });
             })
             .is_ok();
-        if did_start {
+        if has_reader_started {
             self.active_reader_count += 1;
         }
-        did_start
+        has_reader_started
     }
 
-    /// Whether `clipboard_text` is the last clipboard text the session sent
-    /// this terminal.
-    fn is_matching_session_copy(&self, clipboard_text: &str) -> bool {
-        let Some(last_session_clipboard_hash) = self.last_session_clipboard_hash else {
-            return false;
-        };
-        hash_clipboard_text(clipboard_text) == last_session_clipboard_hash
+    /// The last clipboard text the session sent this terminal, when
+    /// `clipboard_text`, read from the clipboard, is that text or that text
+    /// without the U+FEFF it starts with, as `pbpaste` prints it.
+    ///
+    /// Example: after the copy `U+FEFF hello`, both `hello` and
+    /// `U+FEFF hello` give `U+FEFF hello`, and `other` gives `None`.
+    fn find_matching_session_copy(&self, clipboard_text: String) -> Option<String> {
+        let last_session_clipboard_hash = self.last_session_clipboard_hash?;
+        if hash_clipboard_text(&clipboard_text) == last_session_clipboard_hash {
+            return Some(clipboard_text);
+        }
+        let marked_text = format!("\u{feff}{clipboard_text}");
+        if hash_clipboard_text(&marked_text) == last_session_clipboard_hash {
+            return Some(marked_text);
+        }
+        None
     }
 }
 

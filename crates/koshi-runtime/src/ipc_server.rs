@@ -714,7 +714,7 @@ impl IpcServer {
         }
 
         let is_shutting_down = Arc::new(AtomicBool::new(false));
-        let accept_shutdown_flag = Arc::clone(&is_shutting_down);
+        let is_accept_loop_shut_down = Arc::clone(&is_shutting_down);
         let connection_intake = Arc::new(Intake::default());
         let accept_intake = Arc::clone(&connection_intake);
         let connection_token = Arc::new(RwLock::new(connection_token));
@@ -725,7 +725,7 @@ impl IpcServer {
                 &listener,
                 &accept_connection_token,
                 &inbox_sender,
-                &accept_shutdown_flag,
+                &is_accept_loop_shut_down,
                 allow_other_users_setting.as_ref(),
                 &accept_intake,
                 image_replacement.as_ref(),

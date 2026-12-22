@@ -220,11 +220,11 @@ impl QuestionKind {
             (
                 QuestionKind::ViewerSocket { server_reference },
                 QuestionAnswer::AlwaysShareSocket,
-            ) if !self.uses_compact_viewer_socket_answers(available_column_count) => {
+            ) if !self.has_compact_viewer_socket_answers(available_column_count) => {
                 std::borrow::Cow::Owned(format!(" Always for {server_reference}"))
             }
             (QuestionKind::ViewerSocket { .. }, QuestionAnswer::AllowOnce)
-                if self.uses_compact_viewer_socket_answers(available_column_count) =>
+                if self.has_compact_viewer_socket_answers(available_column_count) =>
             {
                 std::borrow::Cow::Borrowed(" Yes")
             }
@@ -232,7 +232,7 @@ impl QuestionKind {
         }
     }
 
-    fn uses_compact_viewer_socket_answers(&self, available_column_count: u16) -> bool {
+    fn has_compact_viewer_socket_answers(&self, available_column_count: u16) -> bool {
         let QuestionKind::ViewerSocket { server_reference } = self else {
             return false;
         };

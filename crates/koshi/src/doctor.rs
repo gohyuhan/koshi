@@ -769,7 +769,7 @@ fn check_viewer_socket_paths(doctor_context: &DoctorContext) -> Vec<DoctorOutcom
                     runtime_directory,
                     variable_name,
                 );
-            if koshi_ipc::endpoint::does_viewer_socket_path_fit(&socket_address) {
+            if koshi_ipc::endpoint::is_viewer_socket_path_within_limit(&socket_address) {
                 DoctorOutcome::build_success_outcome(format!(
                     "{variable_name} fixed socket path fits: {socket_address}"
                 ))

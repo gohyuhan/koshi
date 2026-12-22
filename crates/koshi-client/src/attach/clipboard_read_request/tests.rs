@@ -126,13 +126,52 @@ fn reset_keeps_the_last_session_clipboard_copy_and_drop_forgets_it() {
 }
 
 #[test]
+fn a_session_copy_is_found_with_or_without_the_feff_it_starts_with() {
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+
+    for (copied_text, clipboard_text, expected_session_copy) in [
+        ("hello", "hello", Some("hello")),
+        ("hello", "\u{feff}hello", None),
+        ("\u{feff}hello", "\u{feff}hello", Some("\u{feff}hello")),
+        ("\u{feff}hello", "hello", Some("\u{feff}hello")),
+        ("\u{feff}hello", "other", None),
+        (
+            "\u{feff}\u{feff}hello",
+            "\u{feff}hello",
+            Some("\u{feff}\u{feff}hello"),
+        ),
+        ("\u{feff}\u{feff}hello", "hello", None),
+        ("a\u{feff}b", "ab", None),
+    ] {
+        clipboard_read_requests.record_session_clipboard_copy("c", copied_text.as_bytes());
+        assert_eq!(
+            clipboard_read_requests
+                .find_matching_session_copy(clipboard_text.to_owned())
+                .as_deref(),
+            expected_session_copy,
+            "{clipboard_text:?} on the clipboard after the copy {copied_text:?}"
+        );
+    }
+}
+
+#[test]
+fn no_session_copy_is_found_before_the_session_copied() {
+    let (clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+
+    assert_eq!(
+        clipboard_read_requests.find_matching_session_copy(String::new()),
+        None
+    );
+}
+
+#[test]
 fn matching_session_copy_answers_without_a_question() {
     let now = Instant::now();
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
+    clipboard_read_requests.record_session_clipboard_copy("c", "\u{feff}hi".as_bytes());
     insert_pending_request(
         &mut clipboard_read_requests,
         1,
@@ -159,7 +198,7 @@ fn matching_session_copy_answers_without_a_question() {
         (
             7,
             ClipboardReadOutcome::Text {
-                clipboard_text: "hi".to_owned()
+                clipboard_text: "\u{feff}hi".to_owned()
             }
         )
     );

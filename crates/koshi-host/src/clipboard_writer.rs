@@ -8,11 +8,11 @@ use crate::clipboard_tool::{run_clipboard_tool, ClipboardToolError};
 /// pasteboard its first argument names, as plain UTF-8 text, byte for byte.
 const WRITE_PLAIN_TEXT_SCRIPT: &str = r#"
 ObjC.import("AppKit");
-function run(scriptArguments) {
-    const textData = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-    const pasteboard = $.NSPasteboard.pasteboardWithName("Apple CFPasteboard " + scriptArguments[0]);
+function run(script_arguments) {
+    const text_data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    const pasteboard = $.NSPasteboard.pasteboardWithName("Apple CFPasteboard " + script_arguments[0]);
     pasteboard.clearContents;
-    if (!pasteboard.setDataForType(textData, "public.utf8-plain-text")) {
+    if (!pasteboard.setDataForType(text_data, "public.utf8-plain-text")) {
         throw new Error("the clipboard refused the text");
     }
 }

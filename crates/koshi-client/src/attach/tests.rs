@@ -3687,7 +3687,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
-        sent_is_viewer_local_input_mode_on: false,
+        is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
@@ -3725,7 +3725,7 @@ fn build_test_control_socket() -> TestControlSocket {
             registry: ActionRegistry::new(),
             next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
             sent_placement_preview_target: None,
-            sent_is_viewer_local_input_mode_on: false,
+            is_sent_viewer_local_input_mode_on: false,
             sent_viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
@@ -10201,7 +10201,7 @@ fn a_frame_painted_on_retry_reports_the_local_modes_it_ended_in_the_same_pass() 
         source_pane_id,
         destination_tab_id: active_tab_id,
     });
-    uplink.sent_is_viewer_local_input_mode_on = true;
+    uplink.is_sent_viewer_local_input_mode_on = true;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let producer_sender = incoming_sender.clone();
     let producer_draw_count = Arc::clone(&draw_count);
@@ -13340,7 +13340,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
-        sent_is_viewer_local_input_mode_on: false,
+        is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,

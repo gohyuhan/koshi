@@ -66,13 +66,13 @@ struct FakeDeskServer {
     address: String,
     certificate_fingerprint: String,
     range_read_count: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
+    should_stop: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for FakeDeskServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.should_stop.store(true, Ordering::SeqCst);
         if let Some(accept_thread) = self.accept_thread.take() {
             let _ = accept_thread.join();
         }
@@ -322,14 +322,14 @@ fn spawn_fake_desk_with_path_attributes(
     listener
         .set_nonblocking(true)
         .expect("the fake desk listener turns nonblocking");
-    let stop = Arc::new(AtomicBool::new(false));
+    let should_stop = Arc::new(AtomicBool::new(false));
     let range_read_count = Arc::new(AtomicUsize::new(0));
     let range_version = Arc::new(Mutex::new(range_version.to_string()));
     let path_attributes = Arc::new(Mutex::new(path_attributes));
-    let thread_stop = Arc::clone(&stop);
+    let should_thread_stop = Arc::clone(&should_stop);
     let thread_range_read_count = Arc::clone(&range_read_count);
     let accept_thread = std::thread::spawn(move || {
-        while !thread_stop.load(Ordering::SeqCst) {
+        while !should_thread_stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((socket, _)) => {
                     let _ = socket.set_nonblocking(false);
@@ -358,7 +358,7 @@ fn spawn_fake_desk_with_path_attributes(
         address,
         certificate_fingerprint,
         range_read_count,
-        stop,
+        should_stop,
         accept_thread: Some(accept_thread),
     }
 }

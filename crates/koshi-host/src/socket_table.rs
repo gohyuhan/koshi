@@ -53,7 +53,7 @@ pub fn compute_listening_port_connect_host(listen_address: IpAddr) -> IpAddr {
 /// sockets of one port compare one way, whatever order a scan reads them in.
 /// Example: process 5000 on `127.0.0.2:5173` and `127.0.0.1:5173` gives
 /// `127.0.0.1`.
-pub(crate) fn does_listening_port_stand_over(
+pub(crate) fn should_replace_listening_port(
     candidate: &ListeningTcpPort,
     standing: &ListeningTcpPort,
 ) -> bool {
@@ -133,7 +133,7 @@ pub(crate) fn dedupe_listening_ports(
                 vacant_entry.insert(listening_port);
             }
             std::collections::btree_map::Entry::Occupied(mut occupied_entry) => {
-                if does_listening_port_stand_over(&listening_port, occupied_entry.get()) {
+                if should_replace_listening_port(&listening_port, occupied_entry.get()) {
                     occupied_entry.insert(listening_port);
                 }
             }

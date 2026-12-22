@@ -194,10 +194,10 @@ fn exclusive_verifier_round_trips_for_one_entry() {
         .join("nfs-create-verifiers")
         .join("7")
         .is_file());
-    assert!(shared.folder.exclusive_create_verifier_matches(7, 99));
-    assert!(!shared.folder.exclusive_create_verifier_matches(7, 98));
+    assert!(shared.folder.is_exclusive_create_verifier(7, 99));
+    assert!(!shared.folder.is_exclusive_create_verifier(7, 98));
     shared.folder.remove_exclusive_create_verifier(7);
-    assert!(!shared.folder.exclusive_create_verifier_matches(7, 99));
+    assert!(!shared.folder.is_exclusive_create_verifier(7, 99));
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 

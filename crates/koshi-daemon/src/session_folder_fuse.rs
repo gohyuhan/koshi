@@ -769,10 +769,10 @@ impl Filesystem for SessionFolderFileSystem {
         chgtime: Option<SystemTime>,
         bkuptime: Option<SystemTime>,
         flags: Option<BsdFileFlags>,
-        kill_suid_gid: bool,
+        should_kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let sets_unsupported_attribute = mode.is_some()
+        let has_unsupported_attribute = mode.is_some()
             || uid.is_some()
             || gid.is_some()
             || atime.is_some()
@@ -782,8 +782,8 @@ impl Filesystem for SessionFolderFileSystem {
             || chgtime.is_some()
             || bkuptime.is_some()
             || flags.is_some()
-            || kill_suid_gid;
-        if sets_unsupported_attribute {
+            || should_kill_suid_gid;
+        if has_unsupported_attribute {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }

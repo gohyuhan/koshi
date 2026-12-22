@@ -175,14 +175,27 @@ fn a_copy_for_other_targets_goes_out_as_osc_52_and_starts_no_host_write() {
 
 #[test]
 fn a_copy_that_is_not_utf8_goes_out_as_osc_52_and_starts_no_host_write() {
-    let (mut clipboard_copies, _incoming_receiver) =
-        build_clipboard_copies(Some(refuse_every_call));
-    let mut terminal_bytes = Vec::new();
+    for (clipboard_targets, expected_terminal_bytes) in [
+        ("", b"\x1b]52;;/wD+\x07".as_slice()),
+        ("c", b"\x1b]52;c;/wD+\x07"),
+        ("cp", b"\x1b]52;p;/wD+\x07\x1b]52;c;/wD+\x07"),
+    ] {
+        let (mut clipboard_copies, _incoming_receiver) =
+            build_clipboard_copies(Some(refuse_every_call));
+        let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", vec![0xff, 0x00, 0xfe]);
+        clipboard_copies.take_clipboard_copy(
+            &mut terminal_bytes,
+            clipboard_targets,
+            vec![0xff, 0x00, 0xfe],
+        );
 
-    assert_eq!(terminal_bytes, b"\x1b]52;c;/wD+\x07");
-    assert!(!clipboard_copies.is_writing());
+        assert_eq!(
+            terminal_bytes, expected_terminal_bytes,
+            "{clipboard_targets:?}"
+        );
+        assert!(!clipboard_copies.is_writing());
+    }
 }
 
 #[test]
@@ -241,35 +254,50 @@ fn a_copy_for_the_clipboard_and_other_targets_goes_to_both() {
 }
 
 #[test]
-fn a_write_that_fails_goes_out_as_osc_52_for_the_clipboard() {
-    let (mut clipboard_copies, incoming_receiver) = build_clipboard_copies(Some(fail_every_write));
-    let mut terminal_bytes = Vec::new();
+fn a_write_that_fails_goes_out_as_osc_52_with_the_targets_of_the_copy() {
+    for (clipboard_targets, expected_terminal_bytes) in [
+        ("", b"\x1b]52;;aGVsbG8=\x07".as_slice()),
+        ("c", b"\x1b]52;c;aGVsbG8=\x07"),
+        ("cp", b"\x1b]52;p;aGVsbG8=\x07\x1b]52;c;aGVsbG8=\x07"),
+    ] {
+        let (mut clipboard_copies, incoming_receiver) =
+            build_clipboard_copies(Some(fail_every_write));
+        let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "", b"hello".to_vec());
-    settle_next_write(
-        &mut clipboard_copies,
-        &incoming_receiver,
-        &mut terminal_bytes,
-    );
+        clipboard_copies.take_clipboard_copy(
+            &mut terminal_bytes,
+            clipboard_targets,
+            b"hello".to_vec(),
+        );
+        settle_next_write(
+            &mut clipboard_copies,
+            &incoming_receiver,
+            &mut terminal_bytes,
+        );
 
-    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
-    assert!(!clipboard_copies.is_writing());
+        assert_eq!(
+            terminal_bytes, expected_terminal_bytes,
+            "{clipboard_targets:?}"
+        );
+        assert!(!clipboard_copies.is_writing());
+    }
 }
 
 #[test]
 fn a_worker_that_ends_without_an_answer_counts_as_a_failed_write() {
     let (mut clipboard_copies, _incoming_receiver) = build_clipboard_copies(None);
-    let (did_write_sender, did_write_receiver) = mpsc::channel();
-    drop(did_write_sender);
+    let (write_outcome_sender, write_outcome_receiver) = mpsc::channel();
+    drop(write_outcome_sender);
     clipboard_copies.running_write = Some(RunningHostWrite {
+        fallback_targets: "",
         copied_text: Arc::new("hello".to_owned()),
-        did_write_receiver,
+        write_outcome_receiver,
     });
     let mut terminal_bytes = Vec::new();
 
     clipboard_copies.settle_host_write(&mut terminal_bytes);
 
-    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(terminal_bytes, b"\x1b]52;;aGVsbG8=\x07");
     assert!(!clipboard_copies.is_writing());
 }
 
@@ -320,8 +348,11 @@ fn only_the_newest_copy_waits_behind_a_running_write() {
         );
     }
     assert_eq!(
-        clipboard_copies.waiting_copied_bytes,
-        Some(b"three".to_vec())
+        clipboard_copies
+            .waiting_copy
+            .as_ref()
+            .map(|waiting_copy| waiting_copy.copied_bytes.as_slice()),
+        Some(b"three".as_slice())
     );
     WRITE_GATE.open();
     clipboard_copies.finish_host_writes(&mut terminal_bytes);
@@ -332,7 +363,7 @@ fn only_the_newest_copy_waits_behind_a_running_write() {
     );
     assert_eq!(terminal_bytes, b"");
     assert!(!clipboard_copies.is_writing());
-    assert_eq!(clipboard_copies.waiting_copied_bytes, None);
+    assert!(clipboard_copies.waiting_copy.is_none());
 }
 
 #[test]
@@ -347,11 +378,11 @@ fn a_failed_write_with_a_newer_copy_waiting_sends_only_the_newer_one() {
     let mut terminal_bytes = Vec::new();
 
     clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"old".to_vec());
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "", b"hello".to_vec());
     WRITE_GATE.open();
     clipboard_copies.finish_host_writes(&mut terminal_bytes);
 
-    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(terminal_bytes, b"\x1b]52;;aGVsbG8=\x07");
 }
 
 #[test]

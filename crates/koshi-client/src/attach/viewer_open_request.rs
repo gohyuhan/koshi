@@ -231,25 +231,26 @@ impl ViewerOpenRequests {
         connection_index: u64,
         can_server_act_on_viewer: bool,
     ) {
-        let (did_connection_change, did_permission_revoke) = {
+        let (has_connection_changed, is_permission_revoked) = {
             let mut access = match self.shared_access.lock() {
                 Ok(access) => access,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let did_connection_change = access.connection_index != connection_index;
-            let did_permission_revoke =
+            let has_connection_changed = access.connection_index != connection_index;
+            let is_permission_revoked =
                 access.can_server_act_on_viewer && !can_server_act_on_viewer;
-            let did_permission_change = access.can_server_act_on_viewer != can_server_act_on_viewer;
-            if did_connection_change || did_permission_change {
+            let has_permission_changed =
+                access.can_server_act_on_viewer != can_server_act_on_viewer;
+            if has_connection_changed || has_permission_changed {
                 access.revision = access.revision.wrapping_add(1);
             }
             access.connection_index = connection_index;
             access.can_server_act_on_viewer = can_server_act_on_viewer;
-            (did_connection_change, did_permission_revoke)
+            (has_connection_changed, is_permission_revoked)
         };
-        if did_connection_change {
+        if has_connection_changed {
             self.drop_waiting_opens(client);
-        } else if did_permission_revoke {
+        } else if is_permission_revoked {
             self.deny_waiting_opens(uplink, client);
         }
     }

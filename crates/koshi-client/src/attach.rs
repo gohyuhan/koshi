@@ -1750,10 +1750,10 @@ impl<B: Backend> Screen<B> {
         };
         for floating_pane_slot in &pending_snapshot.session_snapshot.floating_pane_slots {
             let floating_pane_id = floating_pane_slot.floating_pane_id;
-            let was_minimized = last_snapshot
+            let is_minimized_in_last_snapshot = last_snapshot
                 .session_snapshot
                 .is_floating_pane_minimized(floating_pane_id);
-            if !was_minimized || self.is_floating_pane_sliding(floating_pane_id) {
+            if !is_minimized_in_last_snapshot || self.is_floating_pane_sliding(floating_pane_id) {
                 continue;
             }
             let minimize_animation_index =
@@ -2483,7 +2483,7 @@ struct Uplink {
     sent_placement_preview_target: Option<PanePlacementPreviewTarget>,
     /// Whether this link last said that the client keeps its keys in a local
     /// input mode, in its Attach or in its last `SetViewerLocalInputMode`.
-    sent_is_viewer_local_input_mode_on: bool,
+    is_sent_viewer_local_input_mode_on: bool,
     /// Whether this link last said the session may act on this machine, in
     /// its Attach or in its last `SetViewerConsent`.
     sent_viewer_consent: ViewerConsent,
@@ -2764,20 +2764,20 @@ impl Uplink {
     /// [`FIRST_POST_ATTACH_REQUEST_ID`]. The placement
     /// target, the local input mode and the machine-action consent this link
     /// last named become `sent_placement_preview_target`,
-    /// `sent_is_viewer_local_input_mode_on` and `sent_viewer_consent`, the
+    /// `is_sent_viewer_local_input_mode_on` and `sent_viewer_consent`, the
     /// ones the new connection's Attach named, and the link has reported no
     /// terminal focus. The action table stays.
     fn start_connection(
         &mut self,
         uplink_writer: UplinkWriter,
         sent_placement_preview_target: Option<PanePlacementPreviewTarget>,
-        sent_is_viewer_local_input_mode_on: bool,
+        is_sent_viewer_local_input_mode_on: bool,
         sent_viewer_consent: ViewerConsent,
     ) {
         self.uplink_writer = Some(uplink_writer);
         self.next_request_id = FIRST_POST_ATTACH_REQUEST_ID;
         self.sent_placement_preview_target = sent_placement_preview_target;
-        self.sent_is_viewer_local_input_mode_on = sent_is_viewer_local_input_mode_on;
+        self.is_sent_viewer_local_input_mode_on = is_sent_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
     }
@@ -3055,13 +3055,13 @@ impl Uplink {
     /// differs from what this link said last. Sends nothing when they are
     /// equal.
     fn send_viewer_local_input_mode(&mut self, is_viewer_local_input_mode_on: bool) {
-        if self.sent_is_viewer_local_input_mode_on == is_viewer_local_input_mode_on {
+        if self.is_sent_viewer_local_input_mode_on == is_viewer_local_input_mode_on {
             return;
         }
         self.send_request(IpcRequestKind::SetViewerLocalInputMode {
             is_viewer_local_input_mode_on,
         });
-        self.sent_is_viewer_local_input_mode_on = is_viewer_local_input_mode_on;
+        self.is_sent_viewer_local_input_mode_on = is_viewer_local_input_mode_on;
     }
 
     /// Say what the session may do on this machine (`SetViewerConsent`)
@@ -4182,7 +4182,7 @@ fn attach_once(
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
-        sent_is_viewer_local_input_mode_on: false,
+        is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: attach_viewer_consent,
         sent_is_terminal_focused: None,
         session_name: session_id.to_string(),

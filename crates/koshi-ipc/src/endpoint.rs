@@ -136,7 +136,7 @@ pub fn compute_viewer_socket_address_for_placeholder_session(
 /// On Windows the full pipe path, including `\\.\pipe\`, holds at most 256
 /// UTF-16 code units.
 #[must_use]
-pub fn does_viewer_socket_path_fit(socket_address: &str) -> bool {
+pub fn is_viewer_socket_path_within_limit(socket_address: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         socket_address.len() < 104
@@ -164,7 +164,7 @@ pub fn compute_viewer_socket_environment_value(
 ) -> Option<String> {
     let socket_address =
         compute_viewer_socket_address(runtime_directory, session_id, variable_name);
-    if !does_viewer_socket_path_fit(&socket_address) {
+    if !is_viewer_socket_path_within_limit(&socket_address) {
         return None;
     }
     #[cfg(windows)]

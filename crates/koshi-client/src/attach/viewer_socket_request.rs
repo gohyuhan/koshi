@@ -165,18 +165,18 @@ impl ViewerSocketRequests {
         connection_index: u64,
         can_server_act_on_viewer: bool,
     ) {
-        let did_connection_change = self.connection_index != Some(connection_index);
-        let did_permission_revoke = self.can_server_act_on_viewer && !can_server_act_on_viewer;
-        let did_access_change =
-            did_connection_change || self.can_server_act_on_viewer != can_server_act_on_viewer;
-        if did_access_change {
+        let has_connection_changed = self.connection_index != Some(connection_index);
+        let is_permission_revoked = self.can_server_act_on_viewer && !can_server_act_on_viewer;
+        let has_access_changed =
+            has_connection_changed || self.can_server_act_on_viewer != can_server_act_on_viewer;
+        if has_access_changed {
             self.connection_index = Some(connection_index);
             self.can_server_act_on_viewer = can_server_act_on_viewer;
         }
-        if !did_connection_change && !did_permission_revoke {
+        if !has_connection_changed && !is_permission_revoked {
             return;
         }
-        let should_answer_old_connection = !did_connection_change;
+        let should_answer_old_connection = !has_connection_changed;
         for (viewer_socket_request_id, _) in std::mem::take(&mut self.waiting_by_request_id) {
             client.remove_viewer_socket_request_notification(viewer_socket_request_id);
             if should_answer_old_connection {

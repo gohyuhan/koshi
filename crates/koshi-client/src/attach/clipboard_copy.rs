@@ -9,7 +9,7 @@
 //! `OSC 52` is the terminal escape that sets the clipboard. It goes to the
 //! terminal koshi runs in. A copy for the clipboard goes through `OSC 52` on
 //! macOS too when its bytes are not UTF-8, and when the write fails or takes 5
-//! seconds.
+//! seconds. It then names `c`, or no target when the copy names none.
 //!
 //! One worker thread writes at a time. A copy for the clipboard that arrives
 //! while it writes waits, and a newer one takes its place. Example: the copies
@@ -45,16 +45,27 @@ pub(super) struct ClipboardCopies {
     /// The write of this machine's clipboard that a worker thread runs.
     running_write: Option<RunningHostWrite>,
     /// The newest copy for the clipboard that arrived while a worker writes.
-    waiting_copied_bytes: Option<Vec<u8>>,
+    waiting_copy: Option<WaitingCopy>,
+}
+
+/// One copy for this machine's clipboard that no worker writes yet.
+struct WaitingCopy {
+    /// The targets the copy names when it goes out as `OSC 52`: `c`, or empty
+    /// when the copy names no target.
+    fallback_targets: &'static str,
+    /// The bytes of the copy.
+    copied_bytes: Vec<u8>,
 }
 
 /// One write of this machine's clipboard that a worker thread runs.
 struct RunningHostWrite {
+    /// The [`WaitingCopy::fallback_targets`] of the copy.
+    fallback_targets: &'static str,
     /// The text the worker writes.
     copied_text: Arc<String>,
     /// Takes what the [`HostClipboardWriter`] gave, once, before the worker
     /// wakes the loop. It disconnects when the worker ends without an answer.
-    did_write_receiver: mpsc::Receiver<bool>,
+    write_outcome_receiver: mpsc::Receiver<bool>,
 }
 
 impl ClipboardCopies {
@@ -68,7 +79,7 @@ impl ClipboardCopies {
             incoming_sender,
             host_clipboard_writer,
             running_write: None,
-            waiting_copied_bytes: None,
+            waiting_copy: None,
         }
     }
 
@@ -96,7 +107,15 @@ impl ClipboardCopies {
         if !other_targets.is_empty() {
             write_osc52_copy(terminal_writer, &other_targets, &copied_bytes);
         }
-        self.waiting_copied_bytes = Some(copied_bytes);
+        let fallback_targets = if clipboard_targets.is_empty() {
+            ""
+        } else {
+            "c"
+        };
+        self.waiting_copy = Some(WaitingCopy {
+            fallback_targets,
+            copied_bytes,
+        });
         self.start_waiting_write(terminal_writer);
     }
 
@@ -116,11 +135,15 @@ impl ClipboardCopies {
         let Some(running_write) = self.running_write.take() else {
             return;
         };
-        let did_write = running_write.did_write_receiver.recv().unwrap_or(false);
-        if self.waiting_copied_bytes.is_some() {
+        let has_written_clipboard = running_write.write_outcome_receiver.recv().unwrap_or(false);
+        if self.waiting_copy.is_some() {
             self.start_waiting_write(terminal_writer);
-        } else if !did_write {
-            write_osc52_copy(terminal_writer, "c", running_write.copied_text.as_bytes());
+        } else if !has_written_clipboard {
+            write_osc52_copy(
+                terminal_writer,
+                running_write.fallback_targets,
+                running_write.copied_text.as_bytes(),
+            );
         }
     }
 
@@ -131,35 +154,38 @@ impl ClipboardCopies {
         if self.is_writing() {
             return;
         }
-        let (Some(host_clipboard_writer), Some(copied_bytes)) =
-            (self.host_clipboard_writer, self.waiting_copied_bytes.take())
+        let (Some(host_clipboard_writer), Some(waiting_copy)) =
+            (self.host_clipboard_writer, self.waiting_copy.take())
         else {
             return;
         };
-        let copied_text = match String::from_utf8(copied_bytes) {
+        let fallback_targets = waiting_copy.fallback_targets;
+        let copied_text = match String::from_utf8(waiting_copy.copied_bytes) {
             Ok(copied_text) => Arc::new(copied_text),
             Err(utf8_error) => {
-                write_osc52_copy(terminal_writer, "c", utf8_error.as_bytes());
+                write_osc52_copy(terminal_writer, fallback_targets, utf8_error.as_bytes());
                 return;
             }
         };
-        let (did_write_sender, did_write_receiver) = mpsc::channel();
+        let (write_outcome_sender, write_outcome_receiver) = mpsc::channel();
         let incoming_sender = self.incoming_sender.clone();
         let worker_text = Arc::clone(&copied_text);
         let spawn_result = thread::Builder::new()
             .name("koshi-clipboard-write".to_owned())
             .spawn(move || {
                 let write_deadline = Instant::now() + HOST_WRITE_TIMEOUT;
-                let _ = did_write_sender.send(host_clipboard_writer(&worker_text, write_deadline));
+                let _ =
+                    write_outcome_sender.send(host_clipboard_writer(&worker_text, write_deadline));
                 let _ = incoming_sender.send(Incoming::HostClipboardWriteEnded);
             });
         if spawn_result.is_err() {
-            write_osc52_copy(terminal_writer, "c", copied_text.as_bytes());
+            write_osc52_copy(terminal_writer, fallback_targets, copied_text.as_bytes());
             return;
         }
         self.running_write = Some(RunningHostWrite {
+            fallback_targets,
             copied_text,
-            did_write_receiver,
+            write_outcome_receiver,
         });
     }
 }

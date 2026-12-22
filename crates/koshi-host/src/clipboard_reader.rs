@@ -50,7 +50,8 @@ impl fmt::Display for ClipboardReadError {
 }
 
 /// The text this machine's clipboard holds. Bytes that are not UTF-8 become
-/// U+FFFD. An empty clipboard gives the empty text on macOS and Windows. On
+/// U+FFFD. On macOS a text that starts with U+FEFF comes without that first
+/// U+FEFF. An empty clipboard gives the empty text on macOS and Windows. On
 /// Linux and macOS a reader tool still running at `deadline` is stopped; on
 /// Windows the clipboard is read in place and `deadline` is not used.
 ///

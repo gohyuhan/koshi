@@ -1476,7 +1476,7 @@ impl RemoteState {
                     remote_connection.remote_connection_id == remote_connection_id
                 })
         else {
-            if !self.forward_engine_in_use(&forward_engine) {
+            if !self.is_forward_engine_in_use(&forward_engine) {
                 self.forward_records.end_records_of_engine(&forward_engine);
                 forward_engine.close_all();
             }
@@ -1508,7 +1508,7 @@ impl RemoteState {
                 });
             self.forward_records
                 .mark_engine_away(&forward_engine, Instant::now());
-        } else if !self.forward_engine_in_use(&forward_engine) {
+        } else if !self.is_forward_engine_in_use(&forward_engine) {
             self.forward_records.end_records_of_engine(&forward_engine);
             forward_engine.close_all();
         }
@@ -1539,7 +1539,7 @@ impl RemoteState {
     }
 
     /// Whether a live forward role or an away entry holds `forward_engine`.
-    fn forward_engine_in_use(&self, forward_engine: &ForwardStreamEngine) -> bool {
+    fn is_forward_engine_in_use(&self, forward_engine: &ForwardStreamEngine) -> bool {
         let is_live = self
             .admitted_remote_connections
             .iter()

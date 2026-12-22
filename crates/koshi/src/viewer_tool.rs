@@ -1344,7 +1344,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             ) {
                 Ok(ViewerOpenOutcome::Opened) => ExitCode::SUCCESS,
                 Ok(ViewerOpenOutcome::Refused { refusal, .. }) => {
-                    let should_run_real_tool = refusal_runs_real_tool(&refusal)
+                    let should_run_real_tool = should_run_real_tool_after(&refusal)
                         && find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
                             .is_some();
                     if should_run_real_tool {
@@ -1382,7 +1382,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
 
 /// Whether a refusal means no receiving terminal handled the request, so the
 /// stand-in may run the real tool.
-fn refusal_runs_real_tool(refusal: &ViewerOpenRefusal) -> bool {
+fn should_run_real_tool_after(refusal: &ViewerOpenRefusal) -> bool {
     matches!(
         refusal,
         ViewerOpenRefusal::HandledLocally
