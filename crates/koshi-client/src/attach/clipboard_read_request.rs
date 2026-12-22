@@ -7,7 +7,8 @@
 //!    send requests; a remote session needs `can_server_act_on_viewer`.
 //! 2. The terminal reads its clipboard once no worker writes it. When the text
 //!    matches the last copy the session sent this terminal, the terminal
-//!    answers with that copy without asking.
+//!    answers with the text without asking. After a copy that starts with
+//!    U+FEFF, every read keeps the U+FEFF the clipboard text starts with.
 //! 3. Otherwise the terminal asks `Allow once` or `Deny`. The whole request
 //!    has a 90 second deadline. The question waits 30 seconds. A denial,
 //!    timeout or lost connection answers a refusal.
@@ -30,8 +31,9 @@ const CLIPBOARD_READ_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest time a clipboard read request may run from arrival to answer.
 const CLIPBOARD_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Reads the text on this machine's clipboard by a deadline.
-pub(super) type HostClipboardReader = fn(Instant) -> ClipboardReadOutcome;
+/// Reads the text on this machine's clipboard by a deadline. When the second
+/// argument is `true`, the text keeps every U+FEFF it starts with.
+pub(super) type HostClipboardReader = fn(Instant, bool) -> ClipboardReadOutcome;
 
 /// The clipboard read requests of one attachment.
 pub(super) struct ClipboardReadRequests {
@@ -47,8 +49,27 @@ pub(super) struct ClipboardReadRequests {
     pending_by_request_id: BTreeMap<u64, PendingClipboardRead>,
     /// How many clipboard read worker threads are running.
     active_reader_count: usize,
-    /// Hash of the last clipboard text the session sent this terminal.
-    last_session_clipboard_hash: Option<[u8; 32]>,
+    /// The last clipboard text the session sent this terminal.
+    last_session_copy: Option<SessionCopy>,
+}
+
+/// What a clipboard read is compared with after the session copied a text.
+#[derive(Debug, PartialEq, Eq)]
+struct SessionCopy {
+    /// The SHA-256 digest of the text.
+    text_hash: [u8; 32],
+    /// Whether the text starts with U+FEFF.
+    has_leading_feff: bool,
+}
+
+impl SessionCopy {
+    /// What a read is compared with after the session copied `copied_text`.
+    fn from_copied_text(copied_text: &str) -> Self {
+        SessionCopy {
+            text_hash: hash_clipboard_text(copied_text),
+            has_leading_feff: copied_text.starts_with('\u{feff}'),
+        }
+    }
 }
 
 /// One clipboard read request still in progress.
@@ -96,7 +117,7 @@ impl ClipboardReadRequests {
             can_receive_clipboard_reads: false,
             pending_by_request_id: BTreeMap::new(),
             active_reader_count: 0,
-            last_session_clipboard_hash: None,
+            last_session_copy: None,
         }
     }
 
@@ -123,7 +144,7 @@ impl ClipboardReadRequests {
             self.can_receive_clipboard_reads = can_receive_clipboard_reads;
         }
         if has_connection_changed {
-            self.last_session_clipboard_hash = None;
+            self.last_session_copy = None;
         }
         if !has_connection_changed && !is_permission_revoked {
             return;
@@ -160,7 +181,7 @@ impl ClipboardReadRequests {
         for (clipboard_read_request_id, _) in std::mem::take(&mut self.pending_by_request_id) {
             client.remove_clipboard_read_request_notification(clipboard_read_request_id);
         }
-        self.last_session_clipboard_hash = None;
+        self.last_session_copy = None;
     }
 
     /// Record a copy of `copied_bytes` for `clipboard_targets` that the
@@ -174,9 +195,9 @@ impl ClipboardReadRequests {
         if !has_clipboard_target(clipboard_targets) {
             return;
         }
-        self.last_session_clipboard_hash = std::str::from_utf8(copied_bytes)
+        self.last_session_copy = std::str::from_utf8(copied_bytes)
             .ok()
-            .map(hash_clipboard_text);
+            .map(SessionCopy::from_copied_text);
     }
 
     /// Start one clipboard read request for `pane_id`. While
@@ -337,7 +358,7 @@ impl ClipboardReadRequests {
         let server_reference = server_reference.clone();
         match outcome {
             ClipboardReadOutcome::Text { clipboard_text } => {
-                if let Some(clipboard_text) = self.find_matching_session_copy(clipboard_text) {
+                if self.is_matching_session_copy(&clipboard_text) {
                     self.pending_by_request_id
                         .remove(&clipboard_read_request_id);
                     send_clipboard_read_outcome(
@@ -484,7 +505,8 @@ impl ClipboardReadRequests {
             .min()
     }
 
-    /// Start one host clipboard reader and deliver its result to the loop.
+    /// Start one host clipboard reader and deliver its result to the loop. The
+    /// read is exact when the session's last copy starts with U+FEFF.
     /// Returns `false` when the reader thread cannot start.
     fn spawn_clipboard_read(
         &mut self,
@@ -494,13 +516,17 @@ impl ClipboardReadRequests {
     ) -> bool {
         let incoming_sender = self.incoming_sender.clone();
         let host_clipboard_reader = self.host_clipboard_reader;
+        let needs_exact_text = self
+            .last_session_copy
+            .as_ref()
+            .is_some_and(|session_copy| session_copy.has_leading_feff);
         let has_reader_started = thread::Builder::new()
             .name("koshi-clipboard-read".to_owned())
             .spawn(move || {
                 let _ = incoming_sender.send(Incoming::ClipboardReadFinished {
                     connection_index,
                     clipboard_read_request_id,
-                    outcome: host_clipboard_reader(deadline),
+                    outcome: host_clipboard_reader(deadline, needs_exact_text),
                 });
             })
             .is_ok();
@@ -510,30 +536,30 @@ impl ClipboardReadRequests {
         has_reader_started
     }
 
-    /// The last clipboard text the session sent this terminal, when
-    /// `clipboard_text`, read from the clipboard, is that text or that text
-    /// without the U+FEFF it starts with, as `pbpaste` prints it.
-    ///
-    /// Example: after the copy `U+FEFF hello`, both `hello` and
-    /// `U+FEFF hello` give `U+FEFF hello`, and `other` gives `None`.
-    fn find_matching_session_copy(&self, clipboard_text: String) -> Option<String> {
-        let last_session_clipboard_hash = self.last_session_clipboard_hash?;
-        if hash_clipboard_text(&clipboard_text) == last_session_clipboard_hash {
-            return Some(clipboard_text);
-        }
-        let marked_text = format!("\u{feff}{clipboard_text}");
-        if hash_clipboard_text(&marked_text) == last_session_clipboard_hash {
-            return Some(marked_text);
-        }
-        None
+    /// Whether `clipboard_text` is the last clipboard text the session sent
+    /// this terminal.
+    fn is_matching_session_copy(&self, clipboard_text: &str) -> bool {
+        let Some(last_session_copy) = &self.last_session_copy else {
+            return false;
+        };
+        hash_clipboard_text(clipboard_text) == last_session_copy.text_hash
     }
 }
 
-/// Read the text on this machine's clipboard by `deadline`. A read that runs
+/// Read the text on this machine's clipboard by `deadline`, with every U+FEFF
+/// it starts with when `needs_exact_text`. A read that runs
 /// into the deadline is refused as timed out, and every other failure as not
 /// read.
-pub(super) fn read_host_clipboard(deadline: Instant) -> ClipboardReadOutcome {
-    let refusal = match koshi_host::clipboard_reader::read_clipboard_text(deadline) {
+pub(super) fn read_host_clipboard(
+    deadline: Instant,
+    needs_exact_text: bool,
+) -> ClipboardReadOutcome {
+    let read_result = if needs_exact_text {
+        koshi_host::clipboard_reader::read_exact_clipboard_text(deadline)
+    } else {
+        koshi_host::clipboard_reader::read_clipboard_text(deadline)
+    };
+    let refusal = match read_result {
         Ok(clipboard_text) => return ClipboardReadOutcome::Text { clipboard_text },
         #[cfg(unix)]
         Err(koshi_host::clipboard_reader::ClipboardReadError::TimedOut) => {

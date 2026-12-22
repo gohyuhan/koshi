@@ -4,7 +4,7 @@
 //!
 //! | Platform | Text | Image |
 //! |---|---|---|
-//! | macOS | `pbpaste` | `osascript` with `«class PNGf»` |
+//! | macOS | `pbpaste`; `osascript` for the exact text | `osascript` with `«class PNGf»` |
 //! | Wayland | `wl-paste --no-newline` | `wl-paste --type image/png` |
 //! | X11 | `xclip -selection clipboard -o` | `xclip -selection clipboard -t image/png -o` |
 //! | Windows | `CF_UNICODETEXT` | the registered `PNG` format, else `CF_DIB` encoded to PNG |
@@ -60,6 +60,67 @@ impl fmt::Display for ClipboardReadError {
 /// `deadline`, or it fails.
 pub fn read_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
     platform::read_clipboard_text(deadline)
+}
+
+/// The text this machine's clipboard holds, as [`read_clipboard_text`] gives it,
+/// with every U+FEFF it starts with.
+///
+/// On macOS `osascript` reads the plain UTF-8 text of the clipboard.
+/// `pbpaste` reads a clipboard that holds none. Example: the clipboard text
+/// `U+FEFF hello` gives `U+FEFF hello`, and [`read_clipboard_text`] gives
+/// `hello`.
+///
+/// # Errors
+/// As [`read_clipboard_text`].
+pub fn read_exact_clipboard_text(deadline: Instant) -> Result<String, ClipboardReadError> {
+    #[cfg(target_os = "macos")]
+    {
+        let text_bytes = read_pasteboard_text("general", deadline)?;
+        if !text_bytes.is_empty() {
+            return Ok(String::from_utf8_lossy(&text_bytes).into_owned());
+        }
+    }
+    platform::read_clipboard_text(deadline)
+}
+
+/// The JavaScript that `osascript` runs to print the plain UTF-8 text on the
+/// pasteboard its first argument names, byte for byte. A pasteboard with no
+/// such text prints nothing.
+#[cfg(target_os = "macos")]
+const READ_PLAIN_TEXT_SCRIPT: &str = r#"
+ObjC.import("AppKit");
+function run(script_arguments) {
+    const pasteboard = $.NSPasteboard.pasteboardWithName("Apple CFPasteboard " + script_arguments[0]);
+    const text_data = pasteboard.dataForType("public.utf8-plain-text");
+    if (!text_data.isNil()) {
+        $.NSFileHandle.fileHandleWithStandardOutput.writeData(text_data);
+    }
+}
+"#;
+
+/// The plain UTF-8 text on the pasteboard `pasteboard_name`, byte for byte, or
+/// no bytes when it holds none. The names are those of `pbpaste -pboard`.
+///
+/// # Errors
+/// [`ClipboardToolError`](crate::clipboard_tool::ClipboardToolError) when
+/// `osascript` is not found, does not finish by `deadline`, or fails.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_pasteboard_text(
+    pasteboard_name: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>, crate::clipboard_tool::ClipboardToolError> {
+    crate::clipboard_tool::run_clipboard_tool(
+        "osascript",
+        &[
+            "-l",
+            "JavaScript",
+            "-e",
+            READ_PLAIN_TEXT_SCRIPT,
+            pasteboard_name,
+        ],
+        None,
+        deadline,
+    )
 }
 
 /// The PNG image this machine's clipboard holds, or `None` when it holds no

@@ -2,19 +2,9 @@
 //! pasteboard, which leaves the clipboard of this machine as it is.
 
 use super::*;
+use crate::clipboard_reader::read_pasteboard_text;
 
 use std::time::Duration;
-
-/// The JavaScript that `osascript` runs to print the plain UTF-8 text on the
-/// pasteboard its first argument names, byte for byte.
-const READ_PLAIN_TEXT_SCRIPT: &str = r#"
-ObjC.import("AppKit");
-function run(script_arguments) {
-    const pasteboard = $.NSPasteboard.pasteboardWithName("Apple CFPasteboard " + script_arguments[0]);
-    const text_data = pasteboard.dataForType("public.utf8-plain-text");
-    $.NSFileHandle.fileHandleWithStandardOutput.writeData(text_data);
-}
-"#;
 
 #[test]
 fn text_that_pbcopy_changes_is_recognized_by_its_first_characters() {
@@ -58,13 +48,7 @@ fn a_written_text_is_on_the_pasteboard_byte_for_byte() {
             write_pasteboard_text("ruler", clipboard_text, deadline),
             Ok(())
         );
-        let pasteboard_bytes = run_clipboard_tool(
-            "osascript",
-            &["-l", "JavaScript", "-e", READ_PLAIN_TEXT_SCRIPT, "ruler"],
-            None,
-            deadline,
-        )
-        .expect("osascript");
+        let pasteboard_bytes = read_pasteboard_text("ruler", deadline).expect("osascript");
         let pbpaste_bytes =
             run_clipboard_tool("pbpaste", &["-pboard", "ruler"], None, deadline).expect("pbpaste");
         // `pbpaste` leaves out the U+FEFF a text starts with.

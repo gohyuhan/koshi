@@ -10736,7 +10736,7 @@ fn a_read_right_after_a_copy_waits_for_its_write_and_is_answered_with_no_questio
 
     let first_answer = run_clipboard_read_after_copy(
         write_slowly,
-        |_| ClipboardReadOutcome::Text {
+        |_, _| ClipboardReadOutcome::Text {
             clipboard_text: HOST_CLIPBOARD.lock().expect("host clipboard").clone(),
         },
         Duration::from_secs(10),
@@ -10757,7 +10757,7 @@ fn a_read_right_after_a_copy_waits_for_its_write_and_is_answered_with_no_questio
 fn a_read_of_a_text_the_session_did_not_copy_is_not_answered_before_the_person_answers() {
     let first_answer = run_clipboard_read_after_copy(
         |_, _| true,
-        |_| ClipboardReadOutcome::Text {
+        |_, _| ClipboardReadOutcome::Text {
             clipboard_text: "a password".to_string(),
         },
         Duration::from_secs(1),
