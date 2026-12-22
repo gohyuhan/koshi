@@ -574,7 +574,7 @@ pub(super) fn migrate_resume_body(
         saved_view_store,
         left_running_child_process_ids,
         download_offers: Vec::new(),
-        last_operator_client_id_by_pane_id: HashMap::new(),
+        last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells,
         saved_tab_size_by_tab_id,
@@ -981,8 +981,9 @@ fn migrate_previous_pane_json(
 }
 
 /// Reads a pane state written before resume format 7, adds the last printed
-/// character that format 6 carries and the hyperlink table that format 7
-/// carries, and writes the state back as JSON bytes.
+/// character that format 6 carries, the hyperlink table that format 7 carries,
+/// and the closed XTGETTCAP request that format 7 carries, and writes the
+/// state back as JSON bytes.
 fn add_missing_terminal_state_fields_to_pane_state(
     raw_pane_state: &str,
     pane_id_text: &str,
@@ -1006,7 +1007,8 @@ fn add_missing_terminal_state_fields_to_pane_state(
 
 /// Adds the fields a newer format carries to the terminal state of
 /// `pane_state`, when that state holds them not: the last printed character
-/// that format 6 carries, and the empty hyperlink table that format 7 carries.
+/// that format 6 carries, the empty hyperlink table that format 7 carries, and
+/// the closed XTGETTCAP request that format 7 carries.
 fn insert_missing_terminal_state_fields(
     pane_state: &mut Value,
     pane_id_text: &str,
@@ -1025,6 +1027,15 @@ fn insert_missing_terminal_state_fields(
     terminal_state_object
         .entry("hyperlink_table".to_string())
         .or_insert(serde_json::json!({"entries": [], "next_link_number": 1}));
+    terminal_state_object
+        .entry("is_xtgettcap_request_open".to_string())
+        .or_insert(Value::Bool(false));
+    terminal_state_object
+        .entry("xtgettcap_request_bytes".to_string())
+        .or_insert(serde_json::json!([]));
+    terminal_state_object
+        .entry("is_xtgettcap_request_overflowed".to_string())
+        .or_insert(Value::Bool(false));
     Ok(())
 }
 

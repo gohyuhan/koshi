@@ -621,7 +621,7 @@ fn a_copy_that_is_not_utf8_runs_the_real_tool_and_reaches_no_client() {
 #[cfg(unix)]
 #[test]
 fn a_copy_past_max_copy_bytes_runs_the_real_tool_with_every_byte_read_then_the_rest() {
-    // The first part holds 12582774 bytes, past the 8388608 of
+    // The first part holds 12582747 bytes, past the 8388608 of
     // `max-copy-bytes`, and 4096 bytes follow the one byte read behind it.
     let session = start_session_allowing_pane_clipboard_writes();
     let _remote_session_events = attach_client_from_another_machine(&session);
@@ -671,6 +671,53 @@ fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_runs_the_real_tool_wi
 
 #[cfg(unix)]
 #[test]
+fn a_copy_in_a_pane_only_a_client_on_this_machine_attached_without_a_real_tool_reaches_that_client_by_osc_52(
+) {
+    let session = start_session_allowing_pane_clipboard_writes();
+    let local_client = attach_test_client(&session);
+    let stand_in_fixture = build_stand_in_fixture("xclip", None);
+
+    let stand_in_output = run_stand_in(
+        &stand_in_fixture,
+        &["-selection", "clipboard", "-rmlastnl"],
+        b"hi\n",
+        &stand_in_fixture.build_path_entries(),
+        &build_root_pane_variables(&session),
+    );
+
+    assert_eq!(stand_in_output.status.code(), Some(0));
+    assert_eq!(stand_in_output.stderr, b"");
+    assert_eq!(
+        wait_for_next_host_write(&local_client.session_events),
+        b"\x1b]52;c;aGk=\x07"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_with_no_operator_and_two_attached_clients_and_no_real_tool_exits_one_with_the_reason() {
+    let session = start_session_allowing_pane_clipboard_writes();
+    let _local_client = attach_test_client(&session);
+    let _remote_session_events = attach_client_from_another_machine(&session);
+    let stand_in_fixture = build_stand_in_fixture("xclip", None);
+
+    let stand_in_output = run_stand_in(
+        &stand_in_fixture,
+        &["-selection", "clipboard"],
+        b"hi",
+        &stand_in_fixture.build_path_entries(),
+        &build_root_pane_variables(&session),
+    );
+
+    assert_eq!(stand_in_output.status.code(), Some(1));
+    assert_eq!(
+        stand_in_output.stderr,
+        b"koshi: xclip: several terminals are attached and no operator is recorded\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_copy_of_standard_input_whose_commit_gets_no_answer_exits_with_1_and_runs_no_real_tool() {
     let runtime_directory = build_test_runtime_directory();
     let session_id = SessionId::new();
@@ -696,6 +743,7 @@ fn a_copy_of_standard_input_whose_commit_gets_no_answer_exits_with_1_and_runs_no
                 pane_id,
                 clipboard_targets: "c".to_string(),
                 copied_bytes: b"hi".to_vec(),
+                has_local_clipboard_tool: true,
             })),
         }
     );
@@ -743,6 +791,7 @@ fn a_copy_of_argument_text_whose_commit_gets_no_answer_exits_with_1_and_runs_no_
                 pane_id,
                 clipboard_targets: "c".to_string(),
                 copied_bytes: b"hi".to_vec(),
+                has_local_clipboard_tool: true,
             })),
         }
     );
@@ -907,15 +956,21 @@ fn a_session_allowing_writes_puts_its_stand_ins_first_on_a_new_panes_path_until_
     let clipboard_tool_directory =
         resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
+    let mut expected_entry_names = vec![
+        "open".to_string(),
+        "www-browser".to_string(),
+        "x-www-browser".to_string(),
+        "xclip".to_string(),
+        "xdg-open".to_string(),
+    ];
+    if cfg!(target_os = "linux") {
+        expected_entry_names.push("wl-copy".to_string());
+        expected_entry_names.push("xsel".to_string());
+    }
+    expected_entry_names.sort();
     assert_eq!(
         list_entry_names(&clipboard_tool_directory),
-        vec![
-            "open".to_string(),
-            "www-browser".to_string(),
-            "x-www-browser".to_string(),
-            "xclip".to_string(),
-            "xdg-open".to_string(),
-        ]
+        expected_entry_names
     );
     assert_eq!(
         std::fs::canonicalize(clipboard_tool_directory.join("xclip"))

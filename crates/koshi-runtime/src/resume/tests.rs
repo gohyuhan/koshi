@@ -1755,7 +1755,7 @@ fn format_pane_state_parse_error(pane_state_json: &serde_json::Value) -> String 
 /// of one JSON object, as the map of pane states.
 fn build_raw_resume_body(pane_states_text: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string(format!(
-        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_client_id_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}}}}"#
+        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}}}}"#
     ))
     .expect("the body is json")
 }
@@ -2042,7 +2042,7 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
-        last_operator_client_id_by_pane_id: HashMap::new(),
+        last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
@@ -2121,12 +2121,20 @@ fn a_carried_last_typist_and_operator_read_back_and_entries_for_no_held_pane_are
         .last_typist_client_id_by_pane_id
         .insert(pane_ids[1], ClientId::new());
     let detached_operator_client_id = ClientId::new();
-    resume_body
-        .last_operator_client_id_by_pane_id
-        .insert(PaneId::new(), client_id);
-    resume_body
-        .last_operator_client_id_by_pane_id
-        .insert(pane_ids[1], detached_operator_client_id);
+    resume_body.last_operator_by_pane_id.insert(
+        PaneId::new(),
+        PaneOperator {
+            client_id,
+            client_label: "alice (desk)".to_owned(),
+        },
+    );
+    resume_body.last_operator_by_pane_id.insert(
+        pane_ids[1],
+        PaneOperator {
+            client_id: detached_operator_client_id,
+            client_label: "bob (laptop)".to_owned(),
+        },
+    );
 
     let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
 
@@ -2135,7 +2143,11 @@ fn a_carried_last_typist_and_operator_read_back_and_entries_for_no_held_pane_are
         HashMap::from([(pane_id, client_id)])
     );
     assert_eq!(
-        resumed_server.last_operator_client_id_by_pane_id,
+        resumed_server
+            .last_operator_by_pane_id
+            .iter()
+            .map(|(pane_id, operator)| (*pane_id, operator.client_id))
+            .collect::<HashMap<_, _>>(),
         HashMap::from([
             (pane_id, client_id),
             (pane_ids[1], detached_operator_client_id)
@@ -2154,7 +2166,7 @@ fn a_format_six_body_reads_back_with_empty_last_typist_and_operator_maps() {
     body_json
         .as_object_mut()
         .expect("the body object")
-        .remove("last_operator_client_id_by_pane_id");
+        .remove("last_operator_by_pane_id");
     let raw_body =
         serde_json::value::RawValue::from_string(body_json.to_string()).expect("raw body JSON");
 
@@ -2164,11 +2176,33 @@ fn a_format_six_body_reads_back_with_empty_last_typist_and_operator_maps() {
         migrated_body.last_typist_client_id_by_pane_id,
         HashMap::new()
     );
+    assert_eq!(migrated_body.last_operator_by_pane_id, HashMap::new());
+    assert_eq!(migrated_body.session_by_id.len(), 0);
+}
+
+#[test]
+fn a_carried_session_starts_with_empty_clipboard_text() {
+    let mut populated_server = build_populated_server();
+    let session_id = populated_server.session_id;
+    populated_server
+        .server
+        .kept_clipboard_text_by_session_id
+        .insert(session_id, "kept text".to_owned());
+    let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
+    let (resume_header, resume_body) = populated_server
+        .server
+        .carry_out(&carried_pty_panes)
+        .expect("the populated server carries out");
+
+    assert!(!serde_json::to_string(&resume_body)
+        .expect("the body encodes")
+        .contains("kept_clipboard_text_by_session_id"));
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
+
     assert_eq!(
-        migrated_body.last_operator_client_id_by_pane_id,
+        resumed_server.kept_clipboard_text_by_session_id,
         HashMap::new()
     );
-    assert_eq!(migrated_body.session_by_id.len(), 0);
 }
 
 #[test]
@@ -4084,7 +4118,7 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         saved_view_store: SavedViewStore::default(),
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
-        last_operator_client_id_by_pane_id: HashMap::new(),
+        last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
@@ -4400,7 +4434,7 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
     resume_file_json["raw_body"]
         .as_object_mut()
         .expect("the body is an object")
-        .remove("last_operator_client_id_by_pane_id");
+        .remove("last_operator_by_pane_id");
     std::fs::write(
         &resume_file_path,
         serde_json::to_vec(&resume_file_json).expect("the format 6 file encodes"),
@@ -4420,7 +4454,7 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
         expected_pane_screen_texts
     );
     assert_eq!(read_body.last_typist_client_id_by_pane_id, HashMap::new());
-    assert_eq!(read_body.last_operator_client_id_by_pane_id, HashMap::new());
+    assert_eq!(read_body.last_operator_by_pane_id, HashMap::new());
     for carried_pane_state in read_body.carried_pane_state_by_pane_id.values() {
         assert_eq!(
             list_visible_hyperlink_entries(&carried_pane_state.terminal_state),

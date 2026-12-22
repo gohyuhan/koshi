@@ -16,9 +16,10 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use koshi_core::client::ClientOrigin;
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResult, PaneLink,
-    ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResponse,
+    IpcResult, PaneLink, ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
+use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
@@ -46,6 +47,7 @@ struct WaitingClipboardRead {
     response_sender: Option<Sender<IpcResult>>,
     osc52_pane_id: Option<PaneId>,
     clipboard_targets: String,
+    kept_clipboard_text: Option<String>,
     deadline: Instant,
 }
 
@@ -189,9 +191,33 @@ impl Server {
             caller_origin,
             pane_id,
             receiving_client_id,
-            Some(response_sender),
-            None,
+            ClipboardReadReply {
+                response_sender: Some(response_sender),
+                osc52_pane_id: None,
+            },
             clipboard_targets,
+            false,
+        );
+    }
+
+    pub(crate) fn read_clipboard_on_receiving_client_for_stand_in(
+        &mut self,
+        caller_origin: ClientOrigin,
+        pane_id: PaneId,
+        receiving_client_id: Option<ClientId>,
+        clipboard_targets: String,
+        response_sender: Sender<IpcResult>,
+    ) {
+        let _ = self.request_clipboard_read(
+            caller_origin,
+            pane_id,
+            receiving_client_id,
+            ClipboardReadReply {
+                response_sender: Some(response_sender),
+                osc52_pane_id: None,
+            },
+            clipboard_targets,
+            true,
         );
     }
 
@@ -204,9 +230,12 @@ impl Server {
             ClientOrigin::Local { is_same_user: true },
             pane_id,
             None,
-            None,
-            Some(pane_id),
+            ClipboardReadReply {
+                response_sender: None,
+                osc52_pane_id: Some(pane_id),
+            },
             clipboard_targets,
+            false,
         )
     }
 
@@ -215,16 +244,35 @@ impl Server {
         caller_origin: ClientOrigin,
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,
-        response_sender: Option<Sender<IpcResult>>,
-        osc52_pane_id: Option<PaneId>,
+        reply: ClipboardReadReply,
         clipboard_targets: String,
+        is_read_stand_in: bool,
     ) -> Option<Vec<u8>> {
+        let ClipboardReadReply {
+            response_sender,
+            osc52_pane_id,
+        } = reply;
+        let kept_clipboard_text = if is_read_stand_in {
+            self.find_kept_clipboard_text(pane_id)
+        } else {
+            None
+        };
+        let refused_outcome = |refusal: ClipboardReadRefusal| -> ClipboardReadOutcome {
+            match &kept_clipboard_text {
+                Some(clipboard_text) if should_use_kept_clipboard_text(&refusal) => {
+                    ClipboardReadOutcome::Text {
+                        clipboard_text: clipboard_text.clone(),
+                    }
+                }
+                _ => ClipboardReadOutcome::Refused { refusal },
+            }
+        };
         let refuse = |refusal: ClipboardReadRefusal| -> Option<Vec<u8>> {
             refuse_immediate_clipboard_read(
                 response_sender.as_ref(),
                 osc52_pane_id,
                 &clipboard_targets,
-                refusal,
+                refused_outcome(refusal),
             )
         };
         if self.event_bus.get_ending_notice().get_session_ending()
@@ -295,6 +343,7 @@ impl Server {
                     response_sender,
                     osc52_pane_id,
                     clipboard_targets,
+                    kept_clipboard_text,
                     deadline: Instant::now() + REMOTE_CLIPBOARD_READ_TIMEOUT,
                 },
             );
@@ -306,10 +355,22 @@ impl Server {
         response_sender: Option<&Sender<IpcResult>>,
         osc52_pane_id: Option<PaneId>,
         clipboard_targets: &str,
+        kept_clipboard_text: Option<&str>,
         outcome: ClipboardReadOutcome,
     ) {
+        let outcome = match (outcome, kept_clipboard_text) {
+            (ClipboardReadOutcome::Refused { refusal }, Some(clipboard_text))
+                if should_use_kept_clipboard_text(&refusal) =>
+            {
+                ClipboardReadOutcome::Text {
+                    clipboard_text: clipboard_text.to_owned(),
+                }
+            }
+            (outcome, _) => outcome,
+        };
         if let Some(response_sender) = response_sender {
-            let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
+            let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
+            let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
         }
         if let Some(pane_id) = osc52_pane_id {
             self.write_osc52_read_reply(pane_id, clipboard_targets, &outcome);
@@ -369,6 +430,7 @@ impl Server {
                     waiting.response_sender.as_ref(),
                     waiting.osc52_pane_id,
                     &waiting.clipboard_targets,
+                    waiting.kept_clipboard_text.as_deref(),
                     ClipboardReadOutcome::Refused {
                         refusal: ClipboardReadRefusal::TimedOut,
                     },
@@ -504,6 +566,7 @@ impl Server {
             waiting.response_sender.as_ref(),
             waiting.osc52_pane_id,
             &waiting.clipboard_targets,
+            waiting.kept_clipboard_text.as_deref(),
             outcome,
         );
     }
@@ -534,6 +597,7 @@ impl Server {
                 waiting.response_sender.as_ref(),
                 waiting.osc52_pane_id,
                 &waiting.clipboard_targets,
+                waiting.kept_clipboard_text.as_deref(),
                 ClipboardReadOutcome::Refused {
                     refusal: ClipboardReadRefusal::ReceivingTerminalDisconnected,
                 },
@@ -570,6 +634,7 @@ impl Server {
                 waiting.response_sender.as_ref(),
                 waiting.osc52_pane_id,
                 &waiting.clipboard_targets,
+                waiting.kept_clipboard_text.as_deref(),
                 ClipboardReadOutcome::Refused {
                     refusal: ClipboardReadRefusal::ReceivingTerminalDisconnected,
                 },
@@ -620,19 +685,93 @@ impl Server {
 #[cfg(test)]
 mod tests;
 
+/// Where a clipboard read sends its answer: to the requesting connection,
+/// or as an `OSC 52` reply into the pane's output.
+struct ClipboardReadReply {
+    response_sender: Option<Sender<IpcResult>>,
+    osc52_pane_id: Option<PaneId>,
+}
+
+/// Whether a clipboard read refusal from the receiving terminal gets the
+/// session's kept clipboard text instead: no receiving terminal, a denied
+/// prompt, a prompt that timed out, a receiving terminal that disconnected,
+/// and a read the receiving terminal failed.
+fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
+    matches!(
+        refusal,
+        ClipboardReadRefusal::NoReceivingTerminal
+            | ClipboardReadRefusal::Denied
+            | ClipboardReadRefusal::TimedOut
+            | ClipboardReadRefusal::ReceivingTerminalDisconnected
+            | ClipboardReadRefusal::ReadFailed
+    )
+}
+
 /// The next OSC 52 read reply for `pane_id` when `request_clipboard_read`
 /// refuses the request before it reaches a receiving terminal.
 fn refuse_immediate_clipboard_read(
     response_sender: Option<&Sender<IpcResult>>,
     osc52_pane_id: Option<PaneId>,
     clipboard_targets: &str,
-    refusal: ClipboardReadRefusal,
+    outcome: ClipboardReadOutcome,
 ) -> Option<Vec<u8>> {
-    let outcome = ClipboardReadOutcome::Refused { refusal };
     if let Some(response_sender) = response_sender {
-        let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
+        let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
+        let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
     }
     osc52_pane_id.map(|_| encode_osc52_read_reply(clipboard_targets, &outcome))
+}
+
+/// The outcome for one clipboard read reply frame. Text that does not fit in
+/// one frame becomes a [`ClipboardReadRefusal::ReplyTooLarge`] refusal.
+fn fit_clipboard_read_outcome_in_reply_frame(
+    outcome: ClipboardReadOutcome,
+) -> ClipboardReadOutcome {
+    let ClipboardReadOutcome::Text { clipboard_text } = &outcome else {
+        return outcome;
+    };
+    if compute_clipboard_read_reply_byte_count(clipboard_text) > MAX_FRAME_BYTE_COUNT as usize {
+        return ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::ReplyTooLarge {
+                maximum_reply_byte_count: MAX_FRAME_BYTE_COUNT as usize,
+            },
+        };
+    }
+    outcome
+}
+
+/// The JSON byte count of a clipboard read reply frame that carries
+/// `clipboard_text`.
+fn compute_clipboard_read_reply_byte_count(clipboard_text: &str) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let empty_reply = IpcResponse {
+        request_id: Some(u64::MAX),
+        answer_result: IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
+            clipboard_text: String::new(),
+        }),
+    };
+    let mut empty_counter = ByteCounter(0);
+    if serde_json::to_writer(&mut empty_counter, &empty_reply).is_err() {
+        return usize::MAX;
+    }
+    let mut text_counter = ByteCounter(0);
+    if serde_json::to_writer(&mut text_counter, clipboard_text).is_err() {
+        return usize::MAX;
+    }
+    empty_counter
+        .0
+        .saturating_add(text_counter.0)
+        .saturating_sub(2)
 }
 
 /// The OSC 52 reply bytes for `outcome`.

@@ -260,6 +260,36 @@ fn a_viewer_request_waiting_when_the_session_tells_clients_it_restarts_keeps_wai
 }
 
 #[test]
+fn a_stand_in_clipboard_read_during_restart_reports_restarting_not_kept_text() {
+    let (mut runtime, _client_id, pane_id, _delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let session_id = *runtime
+        .session_by_id
+        .keys()
+        .next()
+        .expect("the runtime holds a session");
+    runtime
+        .kept_clipboard_text_by_session_id
+        .insert(session_id, "remembered".to_owned());
+    runtime.announce_restarting();
+    let (response_sender, response_receiver) = mpsc::channel();
+    runtime.read_clipboard_on_receiving_client_for_stand_in(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        "c".to_owned(),
+        response_sender,
+    );
+    assert_eq!(
+        expect_result(&response_receiver),
+        IpcResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::Restarting,
+            message: SESSION_RESTARTING_MESSAGE.to_owned(),
+        })
+    );
+}
+
+#[test]
 fn osc52_read_replies_name_the_refused_target_and_use_c_for_text() {
     let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let session_id = SessionId::new();
@@ -307,6 +337,52 @@ fn osc52_read_replies_name_the_refused_target_and_use_c_for_text() {
             b"\x1b]52;c;aGk=\x1b\\".to_vec(),
             b"\x1b]52;c;aGk=\x1b\\".to_vec(),
         ]
+    );
+}
+
+#[test]
+fn kept_clipboard_text_replaces_only_receiving_terminal_refusals() {
+    for refusal in [
+        ClipboardReadRefusal::NoReceivingTerminal,
+        ClipboardReadRefusal::Denied,
+        ClipboardReadRefusal::TimedOut,
+        ClipboardReadRefusal::ReceivingTerminalDisconnected,
+        ClipboardReadRefusal::ReadFailed,
+    ] {
+        assert!(should_use_kept_clipboard_text(&refusal), "{refusal:?}");
+    }
+    for refusal in [
+        ClipboardReadRefusal::MissingAccess,
+        ClipboardReadRefusal::SecretPane,
+        ClipboardReadRefusal::UnsupportedSelection,
+        ClipboardReadRefusal::ReadingInProgress,
+        ClipboardReadRefusal::ReplyTooLarge {
+            maximum_reply_byte_count: MAX_FRAME_BYTE_COUNT as usize,
+        },
+    ] {
+        assert!(!should_use_kept_clipboard_text(&refusal), "{refusal:?}");
+    }
+}
+
+#[test]
+fn clipboard_read_reply_refuses_text_longer_than_one_frame() {
+    let small_outcome = ClipboardReadOutcome::Text {
+        clipboard_text: "hi".to_owned(),
+    };
+    assert_eq!(
+        fit_clipboard_read_outcome_in_reply_frame(small_outcome.clone()),
+        small_outcome
+    );
+    let oversized_text = "\u{1}".repeat(MAX_FRAME_BYTE_COUNT as usize / 6 + 1);
+    assert_eq!(
+        fit_clipboard_read_outcome_in_reply_frame(ClipboardReadOutcome::Text {
+            clipboard_text: oversized_text,
+        }),
+        ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::ReplyTooLarge {
+                maximum_reply_byte_count: MAX_FRAME_BYTE_COUNT as usize,
+            },
+        }
     );
 }
 

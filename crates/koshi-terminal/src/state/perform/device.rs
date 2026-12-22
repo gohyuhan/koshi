@@ -82,14 +82,97 @@ impl TerminalState {
             .extend_from_slice(device_reply_bytes.as_bytes());
     }
 
+    /// Set whether pane clipboard copies are allowed. The primary device
+    /// attributes answer and XTGETTCAP `Ms` answer advertise `OSC 52` only while
+    /// this is true.
+    pub fn set_clipboard_copy_allowed(&mut self, is_allowed: bool) {
+        self.is_clipboard_copy_allowed = is_allowed;
+    }
+
     /// Reply to Primary Device Attributes (DA1, `CSI c` / `CSI 0 c`): queue
-    /// `CSI ? 62 ; 22 c`, identifying a VT220-class terminal with the ANSI
-    /// color extension (22). A nonzero parameter gets no reply.
+    /// `CSI ? 62 ; 22 ; 52 c` while clipboard copies are allowed, and
+    /// `CSI ? 62 ; 22 c` otherwise. A nonzero parameter gets no reply.
     pub(super) fn report_primary_device_attributes(&mut self, csi_parameters: &vte::Params) {
         if get_first_parameter_number(csi_parameters).unwrap_or(0) != 0 {
             return;
         }
-        self.device_query_replies.extend_from_slice(b"\x1b[?62;22c");
+        if self.is_clipboard_copy_allowed {
+            self.device_query_replies
+                .extend_from_slice(b"\x1b[?62;22;52c");
+        } else {
+            self.device_query_replies.extend_from_slice(b"\x1b[?62;22c");
+        }
+    }
+
+    /// Answer the finished XTGETTCAP request in `xtgettcap_request_bytes`.
+    ///
+    /// While clipboard copies are allowed, each `Ms` name (hex `4d73`) is
+    /// answered with a `4d73=<OSC 52 template hex>` pair. An invalid or
+    /// unknown name ends the list. When at least one pair is produced, queues
+    /// `DCS 1 + r`, the pairs separated by `;`, then `ST`. Otherwise queues
+    /// `DCS 0 + r ST`, including for a disabled request, an empty body, an
+    /// overflowing body, a malformed name, and an unknown first name.
+    pub(super) fn respond_to_xtgettcap_request(&mut self) {
+        const OSC52_CAPABILITY_VALUE_HEX: &[u8] = b"1b5d35323b25703125733b257032257307";
+
+        let mut matched_pairs: Vec<Vec<u8>> = Vec::new();
+        if self.is_clipboard_copy_allowed
+            && !self.is_xtgettcap_request_overflowed
+            && !self.xtgettcap_request_bytes.is_empty()
+        {
+            for name_segment in self.xtgettcap_request_bytes.split(|byte| *byte == b';') {
+                if Self::decode_xtgettcap_name_hex(name_segment).as_deref()
+                    != Some(b"Ms".as_slice())
+                {
+                    break;
+                }
+                let mut pair =
+                    Vec::with_capacity(name_segment.len() + 1 + OSC52_CAPABILITY_VALUE_HEX.len());
+                pair.extend_from_slice(name_segment);
+                pair.push(b'=');
+                pair.extend_from_slice(OSC52_CAPABILITY_VALUE_HEX);
+                matched_pairs.push(pair);
+            }
+        }
+        if matched_pairs.is_empty() {
+            self.device_query_replies
+                .extend_from_slice(b"\x1bP0+r\x1b\\");
+            return;
+        }
+        let mut reply_bytes = b"\x1bP1+r".to_vec();
+        for (pair_index, pair) in matched_pairs.iter().enumerate() {
+            if pair_index > 0 {
+                reply_bytes.push(b';');
+            }
+            reply_bytes.extend_from_slice(pair);
+        }
+        reply_bytes.extend_from_slice(b"\x1b\\");
+        self.device_query_replies.extend_from_slice(&reply_bytes);
+    }
+
+    /// Decode a hex-encoded XTGETTCAP capability name. Returns `None` when the
+    /// segment is empty, has an odd length, or holds a byte that is not an
+    /// ASCII hexadecimal digit.
+    fn decode_xtgettcap_name_hex(name_hex_bytes: &[u8]) -> Option<Vec<u8>> {
+        if name_hex_bytes.is_empty() || !name_hex_bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut decoded_name_bytes = Vec::with_capacity(name_hex_bytes.len() / 2);
+        for hex_pair in name_hex_bytes.chunks_exact(2) {
+            let high_digit = Self::decode_hex_digit(hex_pair[0])?;
+            let low_digit = Self::decode_hex_digit(hex_pair[1])?;
+            decoded_name_bytes.push((high_digit << 4) | low_digit);
+        }
+        Some(decoded_name_bytes)
+    }
+
+    fn decode_hex_digit(hex_byte: u8) -> Option<u8> {
+        match hex_byte {
+            b'0'..=b'9' => Some(hex_byte - b'0'),
+            b'a'..=b'f' => Some(hex_byte - b'a' + 10),
+            b'A'..=b'F' => Some(hex_byte - b'A' + 10),
+            _ => None,
+        }
     }
 
     /// Reply to Secondary Device Attributes (DA2, `CSI > c` / `CSI > 0 c`):

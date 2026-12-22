@@ -165,7 +165,7 @@ fn state_missing_any_field_the_writer_emits_is_refused() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(serialized_field_names.len(), 32);
+    assert_eq!(serialized_field_names.len(), 35);
 
     for serialized_field_name in serialized_field_names {
         let mut incomplete_state = serialized_state.clone();
@@ -336,6 +336,57 @@ fn state_deserialization_rejects_single_column_horizontal_margins() {
         deserialization_error.to_string(),
         "primary horizontal margins (2, 2) must satisfy 0 <= left < right <= 4"
     );
+}
+
+#[test]
+fn state_deserialization_rejects_inconsistent_xtgettcap_requests() {
+    let terminal_state = TerminalState::from_pty_size(PtySize {
+        column_count: 5,
+        row_count: 3,
+    });
+    let cases = [
+        (
+            serde_json::json!({
+                "is_xtgettcap_request_open": true,
+                "xtgettcap_request_bytes": vec![b'x'; MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT + 1],
+                "is_xtgettcap_request_overflowed": false,
+            }),
+            "the XTGETTCAP request body is longer than the request limit",
+        ),
+        (
+            serde_json::json!({
+                "is_xtgettcap_request_open": true,
+                "xtgettcap_request_bytes": [120],
+                "is_xtgettcap_request_overflowed": true,
+            }),
+            "an overflowed XTGETTCAP request holds body bytes",
+        ),
+        (
+            serde_json::json!({
+                "is_xtgettcap_request_open": false,
+                "xtgettcap_request_bytes": [120],
+                "is_xtgettcap_request_overflowed": false,
+            }),
+            "a closed XTGETTCAP request holds body bytes or an overflow",
+        ),
+        (
+            serde_json::json!({
+                "is_xtgettcap_request_open": false,
+                "xtgettcap_request_bytes": [],
+                "is_xtgettcap_request_overflowed": true,
+            }),
+            "a closed XTGETTCAP request holds body bytes or an overflow",
+        ),
+    ];
+    for (request_fields, expected_error) in cases {
+        let mut serialized_state = serde_json::to_value(&terminal_state).expect("state serializes");
+        for (field_name, field_value) in request_fields.as_object().expect("fields are an object") {
+            serialized_state[field_name] = field_value.clone();
+        }
+        let deserialization_error = serde_json::from_value::<TerminalState>(serialized_state)
+            .expect_err("an inconsistent XTGETTCAP request must be rejected");
+        assert_eq!(deserialization_error.to_string(), expected_error);
+    }
 }
 
 #[test]

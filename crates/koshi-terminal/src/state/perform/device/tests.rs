@@ -39,6 +39,17 @@ fn da1_with_an_explicit_zero_parameter_replies() {
 }
 
 #[test]
+fn da1_advertises_osc_52_while_clipboard_copies_are_allowed() {
+    let mut terminal_state = build_terminal_state(8, 4);
+    terminal_state.set_clipboard_copy_allowed(true);
+    process_terminal_bytes(&mut terminal_state, b"\x1b[c");
+    assert_eq!(
+        terminal_state.take_device_query_replies(),
+        b"\x1b[?62;22;52c"
+    );
+}
+
+#[test]
 fn da1_with_a_nonzero_parameter_gets_no_reply() {
     assert_eq!(collect_device_replies_for(b"\x1b[1c"), b"");
 }
@@ -585,4 +596,62 @@ fn replies_queue_across_a_screen_switch_in_order() {
 #[test]
 fn a_hard_reset_keeps_queued_replies() {
     assert_eq!(collect_device_replies_for(b"\x1b[5n\x1bc"), b"\x1b[0n");
+}
+
+/// Feed one XTGETTCAP request to a state where clipboard copies are allowed or
+/// disabled and return its drained replies.
+fn collect_xtgettcap_replies_for(request_bytes: &[u8], is_allowed: bool) -> Vec<u8> {
+    let mut terminal_state = build_terminal_state(8, 4);
+    terminal_state.set_clipboard_copy_allowed(is_allowed);
+    process_terminal_bytes(&mut terminal_state, request_bytes);
+    terminal_state.take_device_query_replies()
+}
+
+#[test]
+fn xtgettcap_ms_returns_the_osc_52_template_while_copies_are_allowed() {
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q4d73\x1b\\", true),
+        b"\x1bP1+r4d73=1b5d35323b25703125733b257032257307\x1b\\"
+    );
+}
+
+#[test]
+fn xtgettcap_answers_each_repeated_ms_name() {
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q4d73;4d73\x1b\\", true),
+        b"\x1bP1+r4d73=1b5d35323b25703125733b257032257307;4d73=1b5d35323b25703125733b257032257307\x1b\\"
+    );
+}
+
+#[test]
+fn xtgettcap_unknown_and_malformed_names_get_zero_replies() {
+    let zero_reply = b"\x1bP0+r\x1b\\".as_slice();
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q544e\x1b\\", true),
+        zero_reply
+    );
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q544e;4d73\x1b\\", true),
+        zero_reply
+    );
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q4d73;544e\x1b\\", true),
+        b"\x1bP1+r4d73=1b5d35323b25703125733b257032257307\x1b\\"
+    );
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q4d7\x1b\\", true),
+        zero_reply
+    );
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q\x1b\\", true),
+        zero_reply
+    );
+}
+
+#[test]
+fn xtgettcap_ms_gets_a_zero_reply_while_copies_are_disabled() {
+    assert_eq!(
+        collect_xtgettcap_replies_for(b"\x1bP+q4d73\x1b\\", false),
+        b"\x1bP0+r\x1b\\"
+    );
 }

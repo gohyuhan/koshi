@@ -1845,7 +1845,10 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
         )
         .expect("the session takes bob back");
     assert_eq!(
-        runtime.last_operator_client_id_by_pane_id.get(&zsh_pane_id),
+        runtime
+            .last_operator_by_pane_id
+            .get(&zsh_pane_id)
+            .map(|operator| &operator.client_id),
         Some(&taken_over_attachment.client_id),
         "the new client takes bob's operator entry with his view"
     );
@@ -10073,12 +10076,20 @@ fn close_pane_clears_only_the_gone_panes_view_state() {
         );
     }
 
-    runtime
-        .last_operator_client_id_by_pane_id
-        .insert(split_pane_id, client_id);
-    runtime
-        .last_operator_client_id_by_pane_id
-        .insert(root_pane_id, client_id);
+    runtime.last_operator_by_pane_id.insert(
+        split_pane_id,
+        crate::resume::PaneOperator {
+            client_id,
+            client_label: String::new(),
+        },
+    );
+    runtime.last_operator_by_pane_id.insert(
+        root_pane_id,
+        crate::resume::PaneOperator {
+            client_id,
+            client_label: String::new(),
+        },
+    );
 
     // Close the focused (split) pane.
     let command_envelope = build_command_envelope(
@@ -10108,14 +10119,16 @@ fn close_pane_clears_only_the_gone_panes_view_state() {
     assert!(client_after_close.is_view_held(root_pane_id));
     assert_eq!(
         runtime
-            .last_operator_client_id_by_pane_id
-            .get(&split_pane_id),
+            .last_operator_by_pane_id
+            .get(&split_pane_id)
+            .map(|operator| &operator.client_id),
         None
     );
     assert_eq!(
         runtime
-            .last_operator_client_id_by_pane_id
-            .get(&root_pane_id),
+            .last_operator_by_pane_id
+            .get(&root_pane_id)
+            .map(|operator| &operator.client_id),
         Some(&client_id)
     );
 }

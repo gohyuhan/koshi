@@ -1697,3 +1697,63 @@ fn a_format_six_pane_state_gains_an_empty_hyperlink_table_and_keeps_its_text() {
         "notes.md"
     );
 }
+
+/// Remove the three XTGETTCAP request fields from a terminal state. A build
+/// without the carried request writes none.
+fn remove_xtgettcap_request_fields(json_value: &mut Value) {
+    match json_value {
+        Value::Object(fields) => {
+            fields.remove("is_xtgettcap_request_open");
+            fields.remove("xtgettcap_request_bytes");
+            fields.remove("is_xtgettcap_request_overflowed");
+            for field_value in fields.values_mut() {
+                remove_xtgettcap_request_fields(field_value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remove_xtgettcap_request_fields(item);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[test]
+fn a_format_six_pane_state_gains_a_closed_xtgettcap_request() {
+    let mut terminal_engine = koshi_terminal::engine::TerminalEngine::from_pty_size(PtySize {
+        column_count: 80,
+        row_count: 2,
+    });
+    let _ = terminal_engine.process_pty_output(b"notes.md");
+    let carried_pane_state = CarriedPaneState {
+        terminal_state: terminal_engine.into_terminal_state(),
+        undecoded_bytes: Vec::new(),
+        graphics_events: Vec::new(),
+        graphics_transport: None,
+        synchronized_output: None,
+    };
+    let mut pane_state_json =
+        serde_json::to_value(&carried_pane_state).expect("the pane state encodes");
+    remove_xtgettcap_request_fields(&mut pane_state_json);
+    let pane_state_text = pane_state_json.to_string();
+    assert!(!pane_state_text.contains("xtgettcap"));
+
+    let migrated_pane_state_bytes =
+        add_missing_terminal_state_fields_to_pane_state(&pane_state_text, "P1")
+            .expect("a format 6 pane state migrates");
+    let restored_carried_pane_state: CarriedPaneState =
+        serde_json::from_slice(&migrated_pane_state_bytes).expect("the migrated pane state reads");
+    let restored_state_json = serde_json::to_value(&restored_carried_pane_state.terminal_state)
+        .expect("the restored terminal state encodes");
+
+    assert_eq!(restored_state_json["is_xtgettcap_request_open"], false);
+    assert_eq!(
+        restored_state_json["xtgettcap_request_bytes"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        restored_state_json["is_xtgettcap_request_overflowed"],
+        false
+    );
+}

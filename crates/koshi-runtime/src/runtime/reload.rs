@@ -51,6 +51,12 @@ impl Server {
         self.client_config = merge_app_layer_into_client_config(&self.app_layer);
         self.update_viewer_socket_variables();
         if self.config.pane_clipboard_writes != previous_pane_clipboard_writes {
+            let pane_clipboard_writes = self.config.pane_clipboard_writes;
+            self.kept_clipboard_text_by_session_id
+                .retain(|_, clipboard_text| {
+                    pane_clipboard_writes.should_allow_writes
+                        && clipboard_text.len() <= pane_clipboard_writes.maximum_copy_byte_count
+                });
             let maximum_pane_copy_byte_count = self.find_maximum_pane_copy_byte_count();
             for terminal_engine in self.terminal_engine_by_pane_id.values_mut() {
                 terminal_engine.update_clipboard_copy_limit(maximum_pane_copy_byte_count);

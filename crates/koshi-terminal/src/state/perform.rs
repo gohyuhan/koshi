@@ -34,10 +34,11 @@
 //!   The notifications and the OSC 133 `A`, `C` and `D` markers add program
 //!   facts. OSC 7501 is ignored here: the engine applies each program status
 //!   sequence that its OSC reader finishes.
-//! - `hook`/`unhook` — start/end of a DCS (device control string,
+//! - `hook`/`put`/`unhook` — start/body/end of a DCS (device control string,
 //!   `ESC P … ST`). They clear the in-progress grapheme cluster and the last
-//!   printed character (a DCS ends a text run like any non-printing event);
-//!   the payload and `put` change nothing.
+//!   printed character (a DCS ends a text run like any non-printing event).
+//!   `ESC P + q … ST` is an XTGETTCAP request: `put` collects its body, and
+//!   `unhook` queues the capability reply.
 //!
 //! The performer's helpers are split across submodules by concern — charset
 //! translation ([`charset`]), device-query replies ([`device`]), grapheme
@@ -52,6 +53,8 @@
 
 use koshi_core::display_width::compute_character_display_width;
 use koshi_core::text::sanitize_reported_text;
+
+pub(super) const MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT: usize = 4096;
 
 use crate::grid::state::{Cell, ImagePlaceholder, RowEnd};
 use crate::state::{
@@ -1010,27 +1013,51 @@ impl vte::Perform for TerminalState {
     /// Begin a device control string (DCS, `ESC P … ST`): clear any
     /// in-progress grapheme cluster and the last printed character. A
     /// combining mark or variation selector after the DCS does not fold onto
-    /// the glyph before it, and a following REP repeats nothing. The body
-    /// bytes arrive through `put` and print nothing; the DCS payload changes
-    /// nothing.
+    /// the glyph before it, and a following REP repeats nothing. A DCS with
+    /// intermediate `+` and final byte `q` opens an XTGETTCAP request whose
+    /// body bytes arrive through `put`.
     fn hook(
         &mut self,
         _dcs_parameters: &vte::Params,
-        _intermediates: &[u8],
-        _should_ignore: bool,
-        _action: char,
+        intermediates: &[u8],
+        should_ignore: bool,
+        action: char,
     ) {
         self.reset_cluster();
         self.last_printed_character = None;
+        self.is_xtgettcap_request_open = !should_ignore && intermediates == b"+" && action == 'q';
+        self.xtgettcap_request_bytes.clear();
+        self.is_xtgettcap_request_overflowed = false;
+    }
+
+    /// Collect the body bytes of an open XTGETTCAP request, up to
+    /// `MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT`. A longer body marks the request
+    /// overflowed and releases its bytes.
+    fn put(&mut self, dcs_byte: u8) {
+        if !self.is_xtgettcap_request_open || self.is_xtgettcap_request_overflowed {
+            return;
+        }
+        if self.xtgettcap_request_bytes.len() >= MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT {
+            self.xtgettcap_request_bytes.clear();
+            self.is_xtgettcap_request_overflowed = true;
+            return;
+        }
+        self.xtgettcap_request_bytes.push(dcs_byte);
     }
 
     /// End a device control string (DCS): clear any in-progress grapheme
-    /// cluster and the last printed character. A DCS closed by the 8-bit C1
-    /// ST (`0x9C`) reaches no other callback — neither `esc_dispatch` nor
-    /// `execute`.
+    /// cluster and the last printed character, and answer an open XTGETTCAP
+    /// request. A DCS closed by the 8-bit C1 ST (`0x9C`) reaches no other
+    /// callback — neither `esc_dispatch` nor `execute`.
     fn unhook(&mut self) {
         self.reset_cluster();
         self.last_printed_character = None;
+        if self.is_xtgettcap_request_open {
+            self.is_xtgettcap_request_open = false;
+            self.respond_to_xtgettcap_request();
+        }
+        self.xtgettcap_request_bytes.clear();
+        self.is_xtgettcap_request_overflowed = false;
     }
 }
 

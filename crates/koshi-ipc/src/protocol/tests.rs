@@ -379,6 +379,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"lo".to_vec(),
+            has_local_clipboard_tool: true,
         },
         build_run_client_action_request_kind(),
         IpcRequestKind::ClientActionAnswer {
@@ -452,6 +453,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "c".to_owned(),
+            is_read_stand_in: true,
         },
         IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 7,
@@ -632,6 +634,9 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         IpcResult::ClipboardCopyPartTaken,
         IpcResult::ClipboardCopyRouted {
             is_copy_taken_by_terminal: false,
+        },
+        IpcResult::ClipboardCopyRefused {
+            refusal: crate::protocol::ClipboardCopyRefusal::PaneNotFound,
         },
         IpcResult::Prepared,
         IpcResult::UploadOpened {
@@ -3593,21 +3598,79 @@ fn only_the_empty_secret_is_an_empty_token() {
 /// A `Prepare` carrying a `ClipboardCopy` with the longest request id and
 /// target field this build sends, carrying `copied_byte_count` bytes of
 /// `0xff`.
-fn build_largest_prepared_clipboard_copy_request(copied_byte_count: usize) -> IpcRequest {
+fn build_largest_prepared_clipboard_copy_request(
+    copied_byte_count: usize,
+    has_local_clipboard_tool: bool,
+) -> IpcRequest {
     IpcRequest {
         request_id: u64::MAX,
         request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "cpqs01234567".to_string(),
             copied_bytes: vec![0xff; copied_byte_count],
+            has_local_clipboard_tool,
         })),
     }
 }
 
 #[test]
-fn a_prepared_clipboard_copy_of_the_largest_part_fills_one_frame_exactly() {
+fn a_prepared_clipboard_copy_of_the_largest_part_fits_one_frame_for_both_tool_flags() {
+    for (has_local_clipboard_tool, expected_frame_byte_count) in [
+        (true, crate::transport::MAX_FRAME_BYTE_COUNT as usize - 4),
+        (false, crate::transport::MAX_FRAME_BYTE_COUNT as usize - 3),
+    ] {
+        let clipboard_copy_request = build_largest_prepared_clipboard_copy_request(
+            MAX_CLIPBOARD_COPY_PART_BYTE_COUNT,
+            has_local_clipboard_tool,
+        );
+
+        assert_eq!(
+            serde_json::to_vec(&clipboard_copy_request)
+                .expect("request encodes")
+                .len(),
+            expected_frame_byte_count
+        );
+        let mut written_frame_bytes = Vec::new();
+        crate::transport::write_message(&mut written_frame_bytes, &clipboard_copy_request)
+            .expect("the largest part fits one frame");
+        assert_eq!(written_frame_bytes.len(), 4 + expected_frame_byte_count);
+    }
+}
+
+#[test]
+fn a_prepared_clipboard_copy_three_bytes_past_the_largest_part_is_refused_without_a_local_tool() {
+    let clipboard_copy_request = build_largest_prepared_clipboard_copy_request(
+        MAX_CLIPBOARD_COPY_PART_BYTE_COUNT + 3,
+        false,
+    );
+
+    assert_eq!(
+        serde_json::to_vec(&clipboard_copy_request)
+            .expect("request encodes")
+            .len(),
+        crate::transport::MAX_FRAME_BYTE_COUNT as usize + 1
+    );
+    let mut written_frame_bytes = Vec::new();
+    let Err(crate::error::IpcError::FrameTooLarge {
+        maximum_frame_byte_count,
+        ..
+    }) = crate::transport::write_message(&mut written_frame_bytes, &clipboard_copy_request)
+    else {
+        panic!(
+            "a part three bytes past the largest one must not fit one frame without a local tool"
+        );
+    };
+    assert_eq!(
+        maximum_frame_byte_count,
+        crate::transport::MAX_FRAME_BYTE_COUNT
+    );
+    assert_eq!(written_frame_bytes, Vec::<u8>::new());
+}
+
+#[test]
+fn a_prepared_clipboard_copy_three_bytes_past_the_largest_part_fills_one_frame_with_a_local_tool() {
     let clipboard_copy_request =
-        build_largest_prepared_clipboard_copy_request(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT);
+        build_largest_prepared_clipboard_copy_request(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT + 3, true);
 
     assert_eq!(
         serde_json::to_vec(&clipboard_copy_request)
@@ -3617,37 +3680,11 @@ fn a_prepared_clipboard_copy_of_the_largest_part_fills_one_frame_exactly() {
     );
     let mut written_frame_bytes = Vec::new();
     crate::transport::write_message(&mut written_frame_bytes, &clipboard_copy_request)
-        .expect("the largest part fits one frame");
+        .expect("the three bytes fit one frame with a local tool");
     assert_eq!(
         written_frame_bytes.len(),
         4 + crate::transport::MAX_FRAME_BYTE_COUNT as usize
     );
-}
-
-#[test]
-fn a_prepared_clipboard_copy_three_bytes_past_the_largest_part_is_refused_by_the_frame_limit() {
-    let clipboard_copy_request =
-        build_largest_prepared_clipboard_copy_request(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT + 3);
-
-    assert_eq!(
-        serde_json::to_vec(&clipboard_copy_request)
-            .expect("request encodes")
-            .len(),
-        crate::transport::MAX_FRAME_BYTE_COUNT as usize + 4
-    );
-    let mut written_frame_bytes = Vec::new();
-    let Err(crate::error::IpcError::FrameTooLarge {
-        maximum_frame_byte_count,
-        ..
-    }) = crate::transport::write_message(&mut written_frame_bytes, &clipboard_copy_request)
-    else {
-        panic!("a part three bytes past the largest one must not fit one frame");
-    };
-    assert_eq!(
-        maximum_frame_byte_count,
-        crate::transport::MAX_FRAME_BYTE_COUNT
-    );
-    assert_eq!(written_frame_bytes, Vec::<u8>::new());
 }
 
 #[test]
@@ -3972,6 +4009,9 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
         ClipboardReadRefusal::ReadFailed,
         ClipboardReadRefusal::UnsupportedSelection,
         ClipboardReadRefusal::ReadingInProgress,
+        ClipboardReadRefusal::ReplyTooLarge {
+            maximum_reply_byte_count: 16_777_216,
+        },
     ];
 
     for refusal in refusal_reasons {

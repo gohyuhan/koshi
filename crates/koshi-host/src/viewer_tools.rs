@@ -2,14 +2,18 @@
 //! of stand-ins that one session puts first on the `PATH` of its panes.
 //!
 //! On Linux and macOS, `refresh_viewer_tool_directory` fills that folder with
-//! one symbolic link to the koshi program per tool in `VIEWER_TOOL_NAMES`,
-//! and per clipboard tool in `CLIPBOARD_TOOL_NAMES` that
-//! `find_real_viewer_tool` finds on `PATH` when clipboard copies are allowed.
-//! A pane that runs `xdg-open` then runs koshi under the name `xdg-open`.
+//! symbolic links to the koshi program. `xdg-open`, `x-www-browser` and
+//! `www-browser` always hold a link. `open` holds a link on macOS, and on
+//! Linux when `find_real_viewer_tool` finds no real `open` on `PATH`. When
+//! clipboard copies are allowed, Linux links `xclip`, `xsel` and `wl-copy`;
+//! macOS and the Linux read-only clipboard tools link each name that
+//! `find_real_viewer_tool` finds on `PATH`. A pane that runs `xdg-open` then
+//! runs koshi under the name `xdg-open`.
 //!
-//! Example: with `PATH` `/usr/bin:/bin` and `/usr/bin/xclip` the only tool
-//! installed, the folder holds `xdg-open`, `x-www-browser`, `www-browser`,
-//! `open` and `xclip`, each a link to the koshi program.
+//! Example: on Linux with clipboard copies allowed, `PATH` `/usr/bin:/bin`
+//! and `/usr/bin/xclip` the only tool installed, the folder holds `open`,
+//! `www-browser`, `x-www-browser`, `xclip`, `xdg-open`, `wl-copy` and `xsel`,
+//! each a link to the koshi program.
 
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -107,9 +111,10 @@ pub fn find_real_viewer_tool(tool_name: &str, path_entries: Option<&OsStr>) -> O
 ///
 /// `xdg-open`, `x-www-browser` and `www-browser` always hold a link. `open`
 /// holds a link on macOS, and on other systems when [`find_real_viewer_tool`]
-/// finds no real `open` in `path_entries`. Each name in [`CLIPBOARD_TOOL_NAMES`]
-/// holds a link when `should_include_clipboard_tools` is true and
-/// [`find_real_viewer_tool`] finds the real tool in `path_entries`.
+/// finds no real `open` in `path_entries`. When `should_include_clipboard_tools`
+/// is true, Linux links `xclip`, `xsel` and `wl-copy`; macOS and the Linux
+/// read-only clipboard tools link each name that [`find_real_viewer_tool`]
+/// finds in `path_entries`.
 ///
 /// 1. The folder is created with mode `0700` when it is not there. A folder
 ///    already there keeps its mode.
@@ -154,8 +159,12 @@ pub fn refresh_viewer_tool_directory(
                 || find_real_viewer_tool("open", path_entries).is_none()
         })
         .chain(CLIPBOARD_TOOL_NAMES.iter().copied().filter(|tool_name| {
-            should_include_clipboard_tools
-                && find_real_viewer_tool(tool_name, path_entries).is_some()
+            if !should_include_clipboard_tools {
+                return false;
+            }
+            let is_always_linked_copy_tool =
+                cfg!(target_os = "linux") && matches!(*tool_name, "xclip" | "xsel" | "wl-copy");
+            is_always_linked_copy_tool || find_real_viewer_tool(tool_name, path_entries).is_some()
         }))
         .collect();
     for directory_entry in std::fs::read_dir(viewer_tool_directory)? {

@@ -64,6 +64,7 @@ pub(crate) use modes::TerminalModes;
 pub use modes::{CursorShape, MouseEncoding, MouseTracking};
 use perform::notification::Osc99Notification;
 pub(crate) use perform::osc::{OscText, OscTextCommand};
+use perform::MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT;
 pub(crate) use render::{Charset, RenderState};
 pub use screen::Screen;
 pub use working_directory::ReportedWorkingDirectory;
@@ -370,6 +371,16 @@ pub struct TerminalState {
     /// Device-global: one queue regardless of the active screen. The resume
     /// file does not carry it: a state read back holds no reply.
     device_query_replies: Vec<u8>,
+    /// Whether `pane-clipboard-writes` allows the pane to copy. A state read
+    /// back holds `false`. The engine sets this when it starts or updates
+    /// clipboard copy reads.
+    is_clipboard_copy_allowed: bool,
+    /// Whether the current device control string is an XTGETTCAP request.
+    is_xtgettcap_request_open: bool,
+    /// Bytes received in the body of the current XTGETTCAP request.
+    xtgettcap_request_bytes: Vec<u8>,
+    /// Whether the current XTGETTCAP request exceeded the byte limit.
+    is_xtgettcap_request_overflowed: bool,
 }
 
 #[derive(Serialize)]
@@ -406,6 +417,9 @@ struct TerminalStateSerializeFields<'a> {
     cluster: &'a String,
     cluster_base: &'a Option<(u16, u16)>,
     last_printed_character: Option<char>,
+    is_xtgettcap_request_open: bool,
+    xtgettcap_request_bytes: &'a Vec<u8>,
+    is_xtgettcap_request_overflowed: bool,
 }
 
 impl Serialize for TerminalState {
@@ -484,6 +498,9 @@ impl Serialize for TerminalState {
             cluster: &self.cluster,
             cluster_base: &self.cluster_base,
             last_printed_character: self.last_printed_character,
+            is_xtgettcap_request_open: self.is_xtgettcap_request_open,
+            xtgettcap_request_bytes: &self.xtgettcap_request_bytes,
+            is_xtgettcap_request_overflowed: self.is_xtgettcap_request_overflowed,
         }
         .serialize(serializer)
     }
@@ -521,6 +538,9 @@ struct TerminalStateFields {
     cluster: String,
     cluster_base: Option<(u16, u16)>,
     last_printed_character: Option<char>,
+    is_xtgettcap_request_open: bool,
+    xtgettcap_request_bytes: Vec<u8>,
+    is_xtgettcap_request_overflowed: bool,
 }
 
 struct RawTerminalStateFields {
@@ -556,6 +576,9 @@ struct RawTerminalStateFields {
     cluster: String,
     cluster_base: Option<(u16, u16)>,
     last_printed_character: Option<char>,
+    is_xtgettcap_request_open: bool,
+    xtgettcap_request_bytes: Vec<u8>,
+    is_xtgettcap_request_overflowed: bool,
 }
 
 #[derive(Debug)]
@@ -652,6 +675,9 @@ enum RawTerminalStateField {
     Cluster,
     ClusterBase,
     LastPrintedCharacter,
+    IsXtgettcapRequestOpen,
+    XtgettcapRequestBytes,
+    IsXtgettcapRequestOverflowed,
     Other,
 }
 
@@ -708,6 +734,11 @@ impl<'de> Deserialize<'de> for RawTerminalStateField {
                     "cluster" => RawTerminalStateField::Cluster,
                     "cluster_base" => RawTerminalStateField::ClusterBase,
                     "last_printed_character" => RawTerminalStateField::LastPrintedCharacter,
+                    "is_xtgettcap_request_open" => RawTerminalStateField::IsXtgettcapRequestOpen,
+                    "xtgettcap_request_bytes" => RawTerminalStateField::XtgettcapRequestBytes,
+                    "is_xtgettcap_request_overflowed" => {
+                        RawTerminalStateField::IsXtgettcapRequestOverflowed
+                    }
                     _ => RawTerminalStateField::Other,
                 })
             }
@@ -779,6 +810,9 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
         let mut cluster = None;
         let mut cluster_base = None;
         let mut last_printed_character = None;
+        let mut is_xtgettcap_request_open = None;
+        let mut xtgettcap_request_bytes = None;
+        let mut is_xtgettcap_request_overflowed = None;
 
         while let Some(terminal_state_field) = map_access.next_key::<RawTerminalStateField>()? {
             match terminal_state_field {
@@ -1014,6 +1048,28 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                     }
                     last_printed_character = Some(map_access.next_value()?);
                 }
+                RawTerminalStateField::IsXtgettcapRequestOpen => {
+                    if is_xtgettcap_request_open.is_some() {
+                        return Err(serde::de::Error::duplicate_field(
+                            "is_xtgettcap_request_open",
+                        ));
+                    }
+                    is_xtgettcap_request_open = Some(map_access.next_value()?);
+                }
+                RawTerminalStateField::XtgettcapRequestBytes => {
+                    if xtgettcap_request_bytes.is_some() {
+                        return Err(serde::de::Error::duplicate_field("xtgettcap_request_bytes"));
+                    }
+                    xtgettcap_request_bytes = Some(map_access.next_value()?);
+                }
+                RawTerminalStateField::IsXtgettcapRequestOverflowed => {
+                    if is_xtgettcap_request_overflowed.is_some() {
+                        return Err(serde::de::Error::duplicate_field(
+                            "is_xtgettcap_request_overflowed",
+                        ));
+                    }
+                    is_xtgettcap_request_overflowed = Some(map_access.next_value()?);
+                }
                 RawTerminalStateField::Other => {
                     let _: serde::de::IgnoredAny = map_access.next_value()?;
                 }
@@ -1078,6 +1134,13 @@ impl<'de> Visitor<'de> for RawTerminalStateVisitor<'_> {
                 .ok_or_else(|| serde::de::Error::missing_field("cluster_base"))?,
             last_printed_character: last_printed_character
                 .ok_or_else(|| serde::de::Error::missing_field("last_printed_character"))?,
+            is_xtgettcap_request_open: is_xtgettcap_request_open
+                .ok_or_else(|| serde::de::Error::missing_field("is_xtgettcap_request_open"))?,
+            xtgettcap_request_bytes: xtgettcap_request_bytes
+                .ok_or_else(|| serde::de::Error::missing_field("xtgettcap_request_bytes"))?,
+            is_xtgettcap_request_overflowed: is_xtgettcap_request_overflowed.ok_or_else(|| {
+                serde::de::Error::missing_field("is_xtgettcap_request_overflowed")
+            })?,
         })
     }
 }
@@ -1132,6 +1195,28 @@ impl TerminalStateFields {
             "alternate",
         )
         .map_err(serde::de::Error::custom)?;
+        if serialized_terminal_state.xtgettcap_request_bytes.len()
+            > MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT
+        {
+            return Err(serde::de::Error::custom(
+                "the XTGETTCAP request body is longer than the request limit",
+            ));
+        }
+        if serialized_terminal_state.is_xtgettcap_request_overflowed
+            && !serialized_terminal_state.xtgettcap_request_bytes.is_empty()
+        {
+            return Err(serde::de::Error::custom(
+                "an overflowed XTGETTCAP request holds body bytes",
+            ));
+        }
+        if !serialized_terminal_state.is_xtgettcap_request_open
+            && (!serialized_terminal_state.xtgettcap_request_bytes.is_empty()
+                || serialized_terminal_state.is_xtgettcap_request_overflowed)
+        {
+            return Err(serde::de::Error::custom(
+                "a closed XTGETTCAP request holds body bytes or an overflow",
+            ));
+        }
         let images = images::restore_serialized_image_state(
             serialized_terminal_state.primary_image_placements,
             serialized_terminal_state.primary_image_history,
@@ -1173,6 +1258,10 @@ impl TerminalStateFields {
             cluster: serialized_terminal_state.cluster,
             cluster_base: serialized_terminal_state.cluster_base,
             last_printed_character: serialized_terminal_state.last_printed_character,
+            is_xtgettcap_request_open: serialized_terminal_state.is_xtgettcap_request_open,
+            xtgettcap_request_bytes: serialized_terminal_state.xtgettcap_request_bytes,
+            is_xtgettcap_request_overflowed: serialized_terminal_state
+                .is_xtgettcap_request_overflowed,
         })
     }
 }
@@ -1296,6 +1385,10 @@ impl TerminalState {
             cluster_base: fields.cluster_base,
             last_printed_character: fields.last_printed_character,
             device_query_replies: Vec::new(),
+            is_clipboard_copy_allowed: false,
+            is_xtgettcap_request_open: fields.is_xtgettcap_request_open,
+            xtgettcap_request_bytes: fields.xtgettcap_request_bytes,
+            is_xtgettcap_request_overflowed: fields.is_xtgettcap_request_overflowed,
         };
         terminal_state
             .restore_native_image_coverage()
@@ -1557,6 +1650,10 @@ impl TerminalState {
             cluster_base: None,
             last_printed_character: None,
             device_query_replies: Vec::new(),
+            is_clipboard_copy_allowed: false,
+            is_xtgettcap_request_open: false,
+            xtgettcap_request_bytes: Vec::new(),
+            is_xtgettcap_request_overflowed: false,
         }
     }
 

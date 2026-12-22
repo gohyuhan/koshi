@@ -506,7 +506,10 @@ fn a_typist_and_operator_whose_records_left_with_their_pane_are_dropped() {
 
     assert_eq!(runtime.last_typist_client_id_by_pane_id.get(&pane_id), None);
     assert_eq!(
-        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
+        runtime
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         None
     );
 }
@@ -1699,7 +1702,10 @@ fn a_write_to_pane_from_a_key_binding_sets_the_last_typist_and_operator() {
         Some(&laptop_client_id)
     );
     assert_eq!(
-        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
+        runtime
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&laptop_client_id)
     );
 }
@@ -1725,7 +1731,10 @@ fn a_view_takeover_by_resume_token_moves_the_last_typist_and_operator_to_the_new
         Some(&new_client_id)
     );
     assert_eq!(
-        runtime.last_operator_client_id_by_pane_id.get(&pane_id),
+        runtime
+            .last_operator_by_pane_id
+            .get(&pane_id)
+            .map(|operator| &operator.client_id),
         Some(&new_client_id)
     );
 }

@@ -396,6 +396,9 @@ pub enum RuntimeEvent {
         receiving_client_id: Option<ClientId>,
         /// The OSC 52 clipboard targets the pane requests.
         clipboard_targets: String,
+        /// Whether the caller is a clipboard read stand-in that prints the
+        /// kept text when the receiving terminal refuses or cannot receive.
+        is_read_stand_in: bool,
         /// Where the dispatcher sends the answer.
         response_sender: Sender<IpcResult>,
     },
@@ -595,7 +598,7 @@ pub enum RuntimeEvent {
         /// The bytes of the copy the connection would hold with the part.
         held_copy_byte_count: usize,
         /// Where the dispatcher sends its answer.
-        response_sender: Sender<bool>,
+        response_sender: Sender<Result<(), koshi_ipc::protocol::ClipboardCopyRefusal>>,
     },
     /// The router revoked the grants whose secrets hash to
     /// `grant_token_hashes`
@@ -625,31 +628,25 @@ pub enum RuntimeEvent {
         /// Where the dispatcher sends its answer.
         response_sender: Sender<()>,
     },
-    /// A stand-in clipboard tool in `pane_id` hands the session a copy of
+    /// A stand-in clipboard tool hands the session a copy of
     /// `copied_byte_count` bytes to hold until its `Commit`. The dispatcher
-    /// answers whether a client would take the copy: `true` when
-    /// `pane-clipboard-writes` allows writes, `copied_byte_count` is at most
-    /// `max-copy-bytes`, and the client that takes the pane's copies is on
-    /// another machine.
+    /// answers `Ok` when `pane-clipboard-writes` allows writes and
+    /// `copied_byte_count` is at most `max-copy-bytes`.
     IpcClipboardCopyPrepare {
-        /// The pane the tool runs in.
-        pane_id: PaneId,
         /// Every byte of the copy, counted.
         copied_byte_count: usize,
         /// Where the dispatcher sends its answer.
-        response_sender: Sender<bool>,
+        response_sender: Sender<Result<(), koshi_ipc::protocol::ClipboardCopyRefusal>>,
     },
     /// A stand-in clipboard tool in `pane_id` hands the session a whole copy.
     /// When `pane-clipboard-writes` allows it and the copy is within
     /// `max-copy-bytes`, the client that takes the pane's copies gets it: the
     /// operator, or, with no operator, the one client attached to the pane's
-    /// session. A recipient on another machine takes the copy as an `OSC 52`
-    /// host write. A recipient on this machine takes the copy through the
-    /// real clipboard tool. The dispatcher answers whether a recipient on
-    /// another machine took the host write: `true` when the host write was
-    /// accepted, and `false` in every other case, including a recipient on
-    /// this machine, a gone pane, no client that takes its copies, and writes
-    /// the session does not allow.
+    /// session. A recipient on another machine, or on this machine when the
+    /// stand-in found no real clipboard tool, takes the copy as an `OSC 52`
+    /// host write. A recipient on this machine when the stand-in found a real
+    /// tool takes the copy through that tool. The dispatcher answers the
+    /// routing result or the typed refusal.
     IpcClipboardCopy {
         /// The pane the tool runs in.
         pane_id: PaneId,
@@ -657,8 +654,10 @@ pub enum RuntimeEvent {
         clipboard_targets: String,
         /// Every byte of the copy.
         copied_bytes: Vec<u8>,
-        /// Where the dispatcher sends `is_copy_taken_by_terminal`.
-        response_sender: Sender<bool>,
+        /// Whether the stand-in found a real clipboard tool on this machine.
+        has_local_clipboard_tool: bool,
+        /// Where the dispatcher sends the routing result.
+        response_sender: Sender<Result<bool, koshi_ipc::protocol::ClipboardCopyRefusal>>,
     },
     /// The grace window for the clients whose records came across an image
     /// swap has closed. The dispatcher detaches every one of those clients

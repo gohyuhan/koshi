@@ -5245,6 +5245,7 @@ fn a_copy_in_one_part_is_prepared_then_committed_and_returns_the_routing() {
         "c",
         b"echo hi",
         true,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the session routes the copy");
@@ -5266,6 +5267,7 @@ fn a_copy_in_one_part_is_prepared_then_committed_and_returns_the_routing() {
                     pane_id: in_session_context.pane_id,
                     clipboard_targets: "c".to_string(),
                     copied_bytes: b"echo hi".to_vec(),
+                    has_local_clipboard_tool: true,
                 })),
             },
             IpcRequest {
@@ -5298,6 +5300,7 @@ fn an_empty_copy_goes_as_one_prepared_clipboard_copy_with_no_bytes() {
         "p",
         b"",
         true,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the session routes the copy");
@@ -5319,6 +5322,7 @@ fn an_empty_copy_goes_as_one_prepared_clipboard_copy_with_no_bytes() {
                     pane_id: in_session_context.pane_id,
                     clipboard_targets: "p".to_string(),
                     copied_bytes: Vec::new(),
+                    has_local_clipboard_tool: true,
                 })),
             },
             IpcRequest {
@@ -5352,6 +5356,7 @@ fn a_part_the_session_takes_is_followed_by_the_last_part_under_the_next_request_
         "cp",
         b"echo ",
         false,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the session takes the first part");
@@ -5383,6 +5388,7 @@ fn a_part_the_session_takes_is_followed_by_the_last_part_under_the_next_request_
                     pane_id: in_session_context.pane_id,
                     clipboard_targets: "cp".to_string(),
                     copied_bytes: b"hi".to_vec(),
+                    has_local_clipboard_tool: true,
                 })),
             },
             IpcRequest {
@@ -5415,6 +5421,7 @@ fn a_part_the_session_does_not_take_is_answered_as_routed_and_the_caller_hangs_u
         "c",
         b"echo ",
         false,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the session answers the part");
@@ -5461,6 +5468,7 @@ fn a_later_part_has_its_own_answer_timeout_counted_from_its_send() {
         "c",
         b"echo ",
         false,
+        true,
         answer_timeout,
     )
     .expect("the session takes the first part");
@@ -5524,6 +5532,7 @@ fn a_later_part_the_session_never_answers_ends_at_its_answer_timeout() {
         "c",
         b"echo ",
         false,
+        true,
         Duration::from_millis(300),
     )
     .expect("the session takes the first part");
@@ -5569,6 +5578,7 @@ fn a_copy_the_session_refuses_or_does_not_know_carries_the_sessions_sentence() {
             "c",
             b"echo hi",
             true,
+            true,
             TEST_COPY_ANSWER_TIMEOUT_DURATION,
         ) else {
             panic!("the session refuses the copy");
@@ -5600,6 +5610,7 @@ fn a_last_part_whose_commit_is_answered_as_taken_leaves_the_copy_unanswered() {
         &build_in_session_context(session_id),
         "c",
         b"echo hi",
+        true,
         true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     ) else {
@@ -5633,6 +5644,7 @@ fn a_last_part_answered_as_taken_names_that_reply() {
         &build_in_session_context(session_id),
         "c",
         b"echo hi",
+        true,
         true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     ) else {
@@ -5683,6 +5695,7 @@ fn a_copy_refused_for_its_token_goes_again_once_the_session_advertises_another()
         "c",
         b"echo hi",
         true,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the second Hello presents the session's new token");
@@ -5701,6 +5714,7 @@ fn a_copy_refused_for_its_token_goes_again_once_the_session_advertises_another()
             pane_id: in_session_context.pane_id,
             clipboard_targets: "c".to_string(),
             copied_bytes: b"echo hi".to_vec(),
+            has_local_clipboard_tool: true,
         })),
     };
     assert_eq!(
@@ -5744,6 +5758,7 @@ fn a_copy_to_a_session_that_never_answers_ends_at_the_answer_deadline() {
         "c",
         b"echo hi",
         true,
+        true,
         Duration::from_millis(300),
     ) else {
         panic!("the session never answers");
@@ -5765,6 +5780,7 @@ fn a_copy_to_a_session_with_no_endpoint_file_reports_the_session_not_running() {
         &build_in_session_context(session_id),
         "c",
         b"echo hi",
+        true,
         true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     ) else {
@@ -5925,6 +5941,7 @@ fn a_copy_whose_commit_gets_no_answer_reports_it_may_still_be_routed() {
         "c",
         b"echo hi",
         true,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     ) else {
         panic!("the Commit gets no answer");
@@ -5953,6 +5970,7 @@ fn a_prepared_answer_to_a_part_that_is_not_the_last_is_an_unexpected_reply_and_c
         "c",
         b"echo ",
         false,
+        true,
         TEST_COPY_ANSWER_TIMEOUT_DURATION,
     ) else {
         panic!("a Prepared answer to a part is not an answer the stand-in reads");

@@ -1244,6 +1244,7 @@ fn serve_connection(
                     pane_id,
                     clipboard_targets,
                     copied_bytes,
+                    has_local_clipboard_tool,
                 } => {
                     let copied_byte_count = held_copy_bytes.len() + copied_bytes.len();
                     let dispatch_response = request_dispatcher_response(
@@ -1252,27 +1253,28 @@ fn serve_connection(
                         &mut connection,
                         request_id,
                         |response_sender| RuntimeEvent::IpcClipboardCopyPrepare {
-                            pane_id,
                             copied_byte_count,
                             response_sender,
                         },
                     );
                     // No dispatcher left, or a refusal while the session
                     // restarts: the connection ends.
-                    let Some(can_route_clipboard_tool_copy) = dispatch_response else {
+                    let Some(prepare_result) = dispatch_response else {
                         return;
                     };
-                    let answer_result = if can_route_clipboard_tool_copy {
-                        prepared_request_kind = Some(IpcRequestKind::ClipboardCopy {
-                            pane_id,
-                            clipboard_targets,
-                            copied_bytes,
-                        });
-                        IpcResult::Prepared
-                    } else {
-                        held_copy_bytes = Vec::new();
-                        IpcResult::ClipboardCopyRouted {
-                            is_copy_taken_by_terminal: false,
+                    let answer_result = match prepare_result {
+                        Ok(()) => {
+                            prepared_request_kind = Some(IpcRequestKind::ClipboardCopy {
+                                pane_id,
+                                clipboard_targets,
+                                copied_bytes,
+                                has_local_clipboard_tool,
+                            });
+                            IpcResult::Prepared
+                        }
+                        Err(refusal) => {
+                            held_copy_bytes = Vec::new();
+                            IpcResult::ClipboardCopyRefused { refusal }
                         }
                     };
                     IpcResponse {
@@ -1985,16 +1987,17 @@ fn serve_connection(
                 );
                 // No dispatcher left, or a refusal while the session restarts:
                 // the connection ends.
-                let Some(can_take_clipboard_tool_copy) = dispatch_response else {
+                let Some(part_prepare_result) = dispatch_response else {
                     return;
                 };
-                let answer_result = if can_take_clipboard_tool_copy {
-                    held_copy_bytes.extend_from_slice(&copied_bytes);
-                    IpcResult::ClipboardCopyPartTaken
-                } else {
-                    held_copy_bytes = Vec::new();
-                    IpcResult::ClipboardCopyRouted {
-                        is_copy_taken_by_terminal: false,
+                let answer_result = match part_prepare_result {
+                    Ok(()) => {
+                        held_copy_bytes.extend_from_slice(&copied_bytes);
+                        IpcResult::ClipboardCopyPartTaken
+                    }
+                    Err(refusal) => {
+                        held_copy_bytes = Vec::new();
+                        IpcResult::ClipboardCopyRefused { refusal }
                     }
                 };
                 IpcResponse {
@@ -2033,6 +2036,7 @@ fn serve_connection(
             IpcRequestKind::ClipboardRead {
                 pane_id,
                 clipboard_targets,
+                is_read_stand_in,
             } => {
                 let dispatch_response = request_dispatcher_response(
                     &served_connection.intake,
@@ -2044,6 +2048,7 @@ fn serve_connection(
                         pane_id,
                         receiving_client_id: None,
                         clipboard_targets,
+                        is_read_stand_in,
                         response_sender,
                     },
                 );
@@ -2085,6 +2090,7 @@ fn serve_connection(
                 pane_id,
                 clipboard_targets,
                 copied_bytes,
+                has_local_clipboard_tool,
             } => {
                 // A copy that came in one part moves to the dispatcher as it is.
                 let whole_copy_bytes = if held_copy_bytes.is_empty() {
@@ -2102,19 +2108,24 @@ fn serve_connection(
                         pane_id,
                         clipboard_targets,
                         copied_bytes: whole_copy_bytes,
+                        has_local_clipboard_tool,
                         response_sender,
                     },
                 );
                 // No dispatcher left, or a refusal while the session restarts:
                 // the connection ends.
-                let Some(is_copy_taken_by_terminal) = dispatch_response else {
+                let Some(copy_routing) = dispatch_response else {
                     return;
+                };
+                let answer_result = match copy_routing {
+                    Ok(is_copy_taken_by_terminal) => IpcResult::ClipboardCopyRouted {
+                        is_copy_taken_by_terminal,
+                    },
+                    Err(refusal) => IpcResult::ClipboardCopyRefused { refusal },
                 };
                 IpcResponse {
                     request_id,
-                    answer_result: IpcResult::ClipboardCopyRouted {
-                        is_copy_taken_by_terminal,
-                    },
+                    answer_result,
                 }
             }
         };

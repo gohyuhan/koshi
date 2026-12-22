@@ -315,11 +315,20 @@ impl Server {
     /// program in pane 3: Bob becomes the pane's operator. Bob clicking the
     /// pane border leaves Alice as operator.
     pub(crate) fn record_pane_operator(&mut self, client_id: ClientId, pane_id: PaneId) {
-        if self.get_session_for_client(client_id).is_none() {
+        let Some(client) = self
+            .get_session_for_client(client_id)
+            .and_then(|session| session.clients.get_client_by_id(client_id))
+        else {
             return;
-        }
-        self.last_operator_client_id_by_pane_id
-            .insert(pane_id, client_id);
+        };
+        let client_label = client.get_label().to_owned();
+        self.last_operator_by_pane_id.insert(
+            pane_id,
+            crate::resume::PaneOperator {
+                client_id,
+                client_label,
+            },
+        );
     }
 
     /// Bring each subscriber's marks of other clients' input up to date at
