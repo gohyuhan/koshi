@@ -1167,6 +1167,7 @@ dependencies = [
  "ratatui",
  "rustix",
  "serde_json",
+ "sha2",
  "signal-hook 0.4.6",
  "tempfile",
  "tracing",
@@ -1233,6 +1234,8 @@ dependencies = [
 name = "koshi-host"
 version = "0.7.0"
 dependencies = [
+ "image",
+ "koshi-core",
  "libc",
  "nix 0.32.0",
  "tempfile",

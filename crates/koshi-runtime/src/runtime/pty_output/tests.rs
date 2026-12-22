@@ -854,6 +854,25 @@ fn replies_from_one_chunk_are_written_as_one_batch_in_query_order() {
 }
 
 #[test]
+fn refused_clipboard_reads_from_one_chunk_are_written_as_one_batch() {
+    let (mut runtime, fake_pty_backend) = build_test_server();
+    let pane_id = insert_test_terminal_engine(&mut runtime);
+    spawn_test_pane(&fake_pty_backend, pane_id);
+
+    runtime.handle_pty_output(
+        pane_id,
+        b"\x1b]52;c;?\x1b\\\x1b]52;c;?\x1b\\\x1b]52;c;?\x1b\\",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        fake_pty_backend.list_pane_write_bytes(pane_id).unwrap(),
+        vec![b"\x1b]52;c;\x1b\\\x1b]52;c;\x1b\\\x1b]52;c;\x1b\\".to_vec()]
+    );
+}
+
+#[test]
 fn output_without_a_query_writes_nothing_back() {
     let (mut runtime, fake_pty_backend) = build_test_server();
     let pane_id = insert_test_terminal_engine(&mut runtime);

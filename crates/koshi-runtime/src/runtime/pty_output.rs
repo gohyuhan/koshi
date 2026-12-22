@@ -206,6 +206,7 @@ impl Server {
             return;
         };
         let clipboard_copies = terminal_engine.take_clipboard_copies();
+        let clipboard_reads = terminal_engine.take_clipboard_reads();
         for graphics_error in terminal_engine
             .list_graphics_events()
             .skip(terminal_advance_state_before.graphics_event_count)
@@ -280,6 +281,17 @@ impl Server {
         }
         if !clipboard_copies.is_empty() {
             self.copy_pane_clipboard_to_clients(pane_id, &clipboard_copies);
+        }
+        let mut clipboard_reply_bytes = Vec::new();
+        for clipboard_read in clipboard_reads {
+            if let Some(reply_bytes) =
+                self.read_clipboard_from_pane_output(pane_id, clipboard_read.clipboard_targets)
+            {
+                clipboard_reply_bytes.extend_from_slice(&reply_bytes);
+            }
+        }
+        if !clipboard_reply_bytes.is_empty() {
+            self.write_osc52_read_reply_bytes(pane_id, &clipboard_reply_bytes);
         }
         if is_title_input_changed {
             self.mark_views_listing_floating_pane(pane_id);

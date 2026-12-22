@@ -162,6 +162,8 @@ pub enum QuestionAnswer {
     AlwaysShareSocket,
     /// ` Deny`: refuse the viewer socket request.
     DenyShareSocket,
+    /// ` Deny`: refuse the clipboard read request.
+    DenyClipboardRead,
 }
 
 impl QuestionAnswer {
@@ -178,6 +180,7 @@ impl QuestionAnswer {
             QuestionAnswer::AllowOnce => " Allow once",
             QuestionAnswer::AlwaysShareSocket => " Always",
             QuestionAnswer::DenyShareSocket => " Deny",
+            QuestionAnswer::DenyClipboardRead => " Deny",
         }
     }
 }
@@ -197,6 +200,8 @@ pub enum QuestionKind {
         /// The server name the question shows.
         server_reference: String,
     },
+    /// A clipboard read request.
+    ClipboardRead,
 }
 
 impl QuestionKind {
@@ -244,6 +249,7 @@ impl QuestionKind {
     /// `Download`, `Open` and `DenyOpen` for `Open`, and `Open`,
     /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`. A viewer socket
     /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
+    /// A clipboard read request offers `AllowOnce` and `DenyClipboardRead`.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
@@ -262,6 +268,9 @@ impl QuestionKind {
                 QuestionAnswer::AlwaysShareSocket,
                 QuestionAnswer::DenyShareSocket,
             ],
+            QuestionKind::ClipboardRead => {
+                &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyClipboardRead]
+            }
         }
     }
 
@@ -1006,7 +1015,8 @@ impl NotificationCenterEntry {
             NotificationSubject::Pane { pane_id, .. } => Some(CardControl::FocusPane(*pane_id)),
             NotificationSubject::DownloadOffer { .. }
             | NotificationSubject::OpenRequest { .. }
-            | NotificationSubject::ViewerSocketRequest { .. } => {
+            | NotificationSubject::ViewerSocketRequest { .. }
+            | NotificationSubject::ClipboardReadRequest { .. } => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -1879,6 +1889,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
         } => Some(QuestionKind::ViewerSocket {
             server_reference: server_reference.clone(),
         }),
+        NotificationSubject::ClipboardReadRequest { .. } => Some(QuestionKind::ClipboardRead),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }

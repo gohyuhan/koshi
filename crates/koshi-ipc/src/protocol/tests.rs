@@ -451,6 +451,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         },
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            clipboard_targets: "c".to_owned(),
         },
         IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 7,
@@ -3969,6 +3970,8 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
         ClipboardReadRefusal::Denied,
         ClipboardReadRefusal::TimedOut,
         ClipboardReadRefusal::ReadFailed,
+        ClipboardReadRefusal::UnsupportedSelection,
+        ClipboardReadRefusal::ReadingInProgress,
     ];
 
     for refusal in refusal_reasons {

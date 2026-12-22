@@ -394,6 +394,8 @@ pub enum RuntimeEvent {
         pane_id: PaneId,
         /// The receiving terminal the caller named, when it named one.
         receiving_client_id: Option<ClientId>,
+        /// The OSC 52 clipboard targets the pane requests.
+        clipboard_targets: String,
         /// Where the dispatcher sends the answer.
         response_sender: Sender<IpcResult>,
     },

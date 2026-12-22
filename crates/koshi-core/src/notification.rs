@@ -108,6 +108,12 @@ pub enum NotificationSubject {
         /// The server name shown in the question.
         server_reference: String,
     },
+    /// A clipboard read request sent to this viewer that it has not answered.
+    /// Only a viewer's own queue holds it.
+    ClipboardReadRequest {
+        /// The number the session gave the request.
+        clipboard_read_request_id: u64,
+    },
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -184,7 +190,8 @@ impl NotificationEntry {
                 NotificationSubject::Client(_)
                 | NotificationSubject::DownloadOffer { .. }
                 | NotificationSubject::OpenRequest { .. }
-                | NotificationSubject::ViewerSocketRequest { .. },
+                | NotificationSubject::ViewerSocketRequest { .. }
+                | NotificationSubject::ClipboardReadRequest { .. },
             )
             | None => None,
         }

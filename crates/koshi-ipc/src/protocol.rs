@@ -911,6 +911,9 @@ pub enum IpcRequestKind {
     ClipboardRead {
         /// The pane whose receiving terminal reads the clipboard.
         pane_id: PaneId,
+        /// The OSC 52 clipboard targets the pane requests. Empty names the
+        /// clipboard.
+        clipboard_targets: String,
     },
     /// The receiving terminal's answer to one numbered clipboard request.
     ClipboardReadAnswer {
@@ -1728,6 +1731,10 @@ pub enum ClipboardReadRefusal {
     TimedOut,
     /// The viewer could not read its clipboard.
     ReadFailed,
+    /// The requested OSC 52 selection is not the clipboard.
+    UnsupportedSelection,
+    /// The receiving terminal is already answering another clipboard read.
+    ReadingInProgress,
 }
 
 /// What a `FindPaneLink` found at the requested cell.

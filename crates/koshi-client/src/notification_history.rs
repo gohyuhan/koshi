@@ -1156,6 +1156,61 @@ impl NotificationHistory {
         self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
     }
 
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the clipboard read
+    /// request `clipboard_read_request_id`. With `should_show_toasts`, the
+    /// arrival queues a toast preview while the center is closed.
+    pub(crate) fn post_clipboard_read_request_entry(
+        &mut self,
+        text: &str,
+        clipboard_read_request_id: u64,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(NotificationSubject::ClipboardReadRequest {
+                    clipboard_read_request_id,
+                }),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+    }
+
+    /// Remove the entry that asks about the clipboard read request
+    /// `clipboard_read_request_id`. Does nothing when no entry asks about it.
+    pub(crate) fn remove_clipboard_read_request_entry(&mut self, clipboard_read_request_id: u64) {
+        let request_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| {
+                find_subject_clipboard_read_request_id(merged_entry)
+                    == Some(clipboard_read_request_id)
+            })
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(request_notification_id) = request_notification_id {
+            self.dismiss_merged_entry(request_notification_id);
+        }
+    }
+
+    /// The clipboard read request the entry `notification_id` asks about, or
+    /// `None` for an entry the history does not hold and an entry about
+    /// anything else.
+    #[must_use]
+    pub(crate) fn find_entry_clipboard_read_request_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<u64> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_clipboard_read_request_id)
+    }
+
     /// Remove the entry that asks about the viewer socket request
     /// `viewer_socket_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_viewer_socket_request_entry(&mut self, viewer_socket_request_id: u64) {
@@ -1505,7 +1560,8 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         NotificationSubject::Client(_)
         | NotificationSubject::Pane { .. }
         | NotificationSubject::OpenRequest { .. }
-        | NotificationSubject::ViewerSocketRequest { .. } => None,
+        | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::ClipboardReadRequest { .. } => None,
     }
 }
 
@@ -1520,7 +1576,8 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         NotificationSubject::Client(_)
         | NotificationSubject::Pane { .. }
         | NotificationSubject::DownloadOffer { .. }
-        | NotificationSubject::ViewerSocketRequest { .. } => None,
+        | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::ClipboardReadRequest { .. } => None,
     }
 }
 
@@ -1535,7 +1592,23 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         NotificationSubject::Client(_)
         | NotificationSubject::Pane { .. }
         | NotificationSubject::DownloadOffer { .. }
-        | NotificationSubject::OpenRequest { .. } => None,
+        | NotificationSubject::OpenRequest { .. }
+        | NotificationSubject::ClipboardReadRequest { .. } => None,
+    }
+}
+
+/// The clipboard read request `notification_entry` asks about, or `None`
+/// for an entry about anything else.
+fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry) -> Option<u64> {
+    match notification_entry.subject.as_ref()? {
+        NotificationSubject::ClipboardReadRequest {
+            clipboard_read_request_id,
+        } => Some(*clipboard_read_request_id),
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::DownloadOffer { .. }
+        | NotificationSubject::OpenRequest { .. }
+        | NotificationSubject::ViewerSocketRequest { .. } => None,
     }
 }
 

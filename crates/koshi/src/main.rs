@@ -270,6 +270,10 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         return koshi::viewer_open::run_open_command(targets, *client_id);
     }
 
+    if let Some(CliCommand::Paste) = &cli.command {
+        return koshi::paste::run_paste_command();
+    }
+
     if let Some(CliCommand::Download {
         paths,
         client_id,

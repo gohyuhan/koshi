@@ -29,7 +29,6 @@ mod keybinding_hint_popup;
 
 pub mod mouse;
 
-mod clipboard_reader;
 mod file_upload_card;
 mod notification_center;
 mod notification_history;
@@ -395,6 +394,15 @@ pub(crate) enum ViewerOpenAnswer {
     Deny,
 }
 
+/// How this viewer answers a clipboard read request's question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardReadAnswer {
+    /// Read the clipboard for this request.
+    AllowOnce,
+    /// Refuse the request.
+    Deny,
+}
+
 /// How this viewer answers a viewer socket request's question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewerSocketAnswer {
@@ -584,6 +592,7 @@ pub struct Client {
     /// The answers to viewer socket questions queued since the attach loop
     /// last took them, oldest first: the request number and the answer.
     queued_viewer_socket_answers: Vec<(u64, ViewerSocketAnswer)>,
+    queued_clipboard_read_answers: Vec<(u64, ClipboardReadAnswer)>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -658,6 +667,7 @@ impl Client {
             queued_download_answers: Vec::new(),
             queued_viewer_open_answers: Vec::new(),
             queued_viewer_socket_answers: Vec::new(),
+            queued_clipboard_read_answers: Vec::new(),
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,

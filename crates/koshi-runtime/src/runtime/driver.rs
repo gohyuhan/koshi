@@ -310,11 +310,13 @@ impl Server {
                 caller_origin,
                 pane_id,
                 receiving_client_id,
+                clipboard_targets,
                 response_sender,
             } => self.read_clipboard_on_receiving_client(
                 caller_origin,
                 pane_id,
                 receiving_client_id,
+                clipboard_targets,
                 response_sender,
             ),
             RuntimeEvent::ClipboardReadAnswer {

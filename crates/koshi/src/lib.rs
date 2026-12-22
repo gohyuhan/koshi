@@ -28,6 +28,10 @@ pub mod viewer_tool;
 /// the pane's receiving terminal.
 pub mod viewer_open;
 
+/// `koshi paste`: ask the pane's receiving terminal to read its clipboard, then
+/// print the text.
+pub mod paste;
+
 /// Local config path, explanation, validation, and migration commands.
 pub mod config_command;
 

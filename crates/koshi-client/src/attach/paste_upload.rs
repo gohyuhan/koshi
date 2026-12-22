@@ -58,13 +58,13 @@ use koshi_runtime::transfer_inventory::{
 };
 use koshi_runtime::transfer_sender::TransferSendError;
 
-use crate::clipboard_reader::{read_clipboard_png, read_clipboard_text};
 use crate::paste_classifier::{
     find_pasted_paths, find_path_os_family, format_quoted_path,
     has_windows_shell_expanded_character, is_paste_the_clipboard_text,
     rewrite_paste_with_remote_paths, PastedPath, WordQuoting,
 };
 use crate::{Client, FileUploadAction};
+use koshi_host::clipboard_reader::{read_clipboard_png, read_clipboard_text};
 
 use super::{hold_input_in, roll_back_held_lock_commands, HeldInput, Incoming, InputHold, Uplink};
 

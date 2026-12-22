@@ -60,7 +60,7 @@ use std::mem;
 
 use koshi_core::clipboard::push_clipboard_target;
 
-use super::clipboard_copy::{ClipboardCopy, ClipboardCopyLimit};
+use super::clipboard_copy::{ClipboardCopy, ClipboardCopyLimit, ClipboardRead};
 use super::{CANCEL_BYTE, ESCAPE_BYTE, OSC_BUFFER_BYTE_CAPACITY, SUBSTITUTE_BYTE};
 use crate::state::{OscText, OscTextCommand};
 
@@ -171,6 +171,10 @@ pub(crate) struct OscReader {
     /// [`take_clipboard_copies`](Self::take_clipboard_copies) did not take
     /// yet, in the order their sequences ended.
     clipboard_copies: Vec<ClipboardCopy>,
+    /// The finished clipboard reads that
+    /// [`take_clipboard_reads`](Self::take_clipboard_reads) did not take yet,
+    /// in the order their sequences ended.
+    clipboard_reads: Vec<ClipboardRead>,
     /// The finished texts that [`take_osc_texts`](Self::take_osc_texts) did
     /// not take yet, in the order their sequences ended.
     osc_texts: Vec<OscText>,
@@ -205,18 +209,14 @@ impl OscReader {
         clipboard_copy_limit: Option<ClipboardCopyLimit>,
     ) {
         self.clipboard_copy_limit = clipboard_copy_limit;
-        let maximum_payload_byte_count = clipboard_copy_limit
-            .map(|clipboard_copy_limit| clipboard_copy_limit.maximum_payload_byte_count);
+        let maximum_payload_byte_count = clipboard_copy_limit.map_or(1, |clipboard_copy_limit| {
+            clipboard_copy_limit.maximum_payload_byte_count.max(1)
+        });
         let is_open_copy_refused = match &self.reader_state {
-            OscReaderState::ClipboardTargets { .. } => maximum_payload_byte_count.is_none(),
+            OscReaderState::ClipboardTargets { .. } => false,
             OscReaderState::ClipboardPayload { payload_bytes, .. }
             | OscReaderState::ClipboardPayloadEscape { payload_bytes, .. } => {
-                match maximum_payload_byte_count {
-                    Some(maximum_payload_byte_count) => {
-                        payload_bytes.len() > maximum_payload_byte_count
-                    }
-                    None => true,
-                }
+                payload_bytes.len() > maximum_payload_byte_count
             }
             _ => false,
         };
@@ -244,6 +244,12 @@ impl OscReader {
     /// keep none of them.
     pub(crate) fn take_clipboard_copies(&mut self) -> Vec<ClipboardCopy> {
         mem::take(&mut self.clipboard_copies)
+    }
+
+    /// Hand back the finished clipboard reads in the order their sequences
+    /// ended, and keep none of them.
+    pub(crate) fn take_clipboard_reads(&mut self) -> Vec<ClipboardRead> {
+        mem::take(&mut self.clipboard_reads)
     }
 
     /// Hand back the finished texts in the order their sequences ended, and
@@ -314,8 +320,8 @@ impl OscReader {
             {
                 let content_byte_count = count_command_content_bytes(terminal_bytes);
                 let maximum_payload_byte_count =
-                    self.clipboard_copy_limit.map_or(0, |clipboard_copy_limit| {
-                        clipboard_copy_limit.maximum_payload_byte_count
+                    self.clipboard_copy_limit.map_or(1, |clipboard_copy_limit| {
+                        clipboard_copy_limit.maximum_payload_byte_count.max(1)
                     });
                 if content_byte_count > maximum_payload_byte_count - payload_bytes.len() {
                     self.reader_state = OscReaderState::SkippedCommand;
@@ -513,9 +519,7 @@ impl OscReader {
                 if terminal_byte == FIELD_SEPARATOR_BYTE {
                     let read_command_number_bytes =
                         &command_number_bytes[..command_number_byte_count];
-                    if read_command_number_bytes == CLIPBOARD_COMMAND_NUMBER_BYTES
-                        && self.clipboard_copy_limit.is_some()
-                    {
+                    if read_command_number_bytes == CLIPBOARD_COMMAND_NUMBER_BYTES {
                         return OscReaderState::ClipboardTargets {
                             clipboard_targets: String::new(),
                         };
@@ -596,9 +600,15 @@ impl OscReader {
         });
     }
 
-    /// Keep the copy that a payload of `payload_bytes` for `clipboard_targets`
-    /// gives, when the reader keeps copies and the payload gives one.
+    /// Keep the read that a payload of `?` asks for, and the copy that any
+    /// other payload gives when the reader keeps copies and the payload gives
+    /// one.
     fn finish_clipboard_copy(&mut self, clipboard_targets: String, payload_bytes: &[u8]) {
+        if payload_bytes == b"?" {
+            self.clipboard_reads
+                .push(ClipboardRead { clipboard_targets });
+            return;
+        }
         let Some(clipboard_copy_limit) = self.clipboard_copy_limit else {
             return;
         };

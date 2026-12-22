@@ -62,7 +62,7 @@ small KDL files, and shell commands can control a running session.
 - ▶️ **Actions from the shell** — `koshi actions run <ACTION>` runs any action a key can be bound to.
 - 🔒 **Lock mode** — send keys directly to the active program.
 - 🖱️ **Mouse support** — focus panes, resize borders, scroll, and select text; `Shift`+drag selects even while a program owns the mouse.
-- 📋 **Clipboard copy** — copy mouse selections through OSC 52, including remote sessions. With `pane-clipboard-writes` on, a copy that a program in a pane makes, through OSC 52 or `pbcopy`, `xclip`, `xsel` or `wl-copy`, reaches your clipboard too.
+- 📋 **Clipboard copy and read** — copy mouse selections through OSC 52, including remote sessions. With `pane-clipboard-writes` on, a copy that a program in a pane makes, through OSC 52 or `pbcopy`, `xclip`, `xsel` or `wl-copy`, reaches your clipboard too. A read through OSC 52 or `pbpaste`, `wl-paste`, `xclip -o` or `xsel -o` reaches your clipboard only after you choose `Allow once`.
 - 🎯 **Mouse selection mode** — select text while a program owns mouse input.
 - 👥 **Multi-client sessions** — attach several terminals to one session; each keeps its own focus, active tab, and zoom, and lays out each tab at its own size.
 - 👀 **Who else is here** — each attached terminal gets its own number, color, and label; chips on pane borders show where the others type, and the session announces who joins and leaves.

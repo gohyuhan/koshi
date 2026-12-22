@@ -70,8 +70,9 @@ use koshi_ipc::frame::{
     FrameSlot, FrameTab, PaintedFrame,
 };
 use koshi_ipc::protocol::{
-    ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult,
-    PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadRefusal, ConnectionToken, FiredAction, IpcErrorCode, IpcErrorPayload, IpcResponse,
+    IpcResult, PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal,
+    ViewerOpenTarget,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
@@ -10471,7 +10472,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
                 pane_id: PaneId::new(),
             }),
         ],
-        true,
+        false,
         |_, _, _| ViewerOpenOutcome::Opened,
         is_clipboard_read_answer,
     );
@@ -10482,7 +10483,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
         Ok(IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 19,
             outcome: ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::ReadFailed,
+                refusal: ClipboardReadRefusal::Denied,
             },
         })
     );
@@ -10490,13 +10491,19 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
 
 #[test]
 fn a_clipboard_read_request_is_refused_as_not_read() {
-    let (attachment_ending, first_request_kind) = run_attachment_until_first_request(
+    let (attachment_ending, first_request_kind) = run_attachment_until_first_request_with_opener(
+        &build_remote_home(),
         &mut build_test_client(),
         &mut build_test_screen(),
-        build_session_event_incoming(SessionEvent::ClipboardReadRequested {
-            clipboard_read_request_id: 19,
-            pane_id: PaneId::new(),
-        }),
+        vec![build_session_event_incoming(
+            SessionEvent::ClipboardReadRequested {
+                clipboard_read_request_id: 19,
+                pane_id: PaneId::new(),
+            },
+        )],
+        false,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        is_clipboard_read_answer,
     );
 
     assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -10505,7 +10512,7 @@ fn a_clipboard_read_request_is_refused_as_not_read() {
         Ok(IpcRequestKind::ClipboardReadAnswer {
             clipboard_read_request_id: 19,
             outcome: ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::ReadFailed,
+                refusal: ClipboardReadRefusal::Denied,
             },
         })
     );
@@ -10820,6 +10827,27 @@ impl TestViewerWithoutLink {
         attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
         uplink: &mut Uplink,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
+        let mut clipboard_read_requests =
+            clipboard_read_request::ClipboardReadRequests::new(self.incoming_sender.clone());
+        self.run_without_link_on_uplink_with_clipboard_reads(
+            link_recovery,
+            leftover_events,
+            attempt_rejoin,
+            uplink,
+            &mut clipboard_read_requests,
+        )
+    }
+
+    /// [`Self::run_without_link_on_uplink`] with the caller's clipboard-read
+    /// request manager.
+    pub(super) fn run_without_link_on_uplink_with_clipboard_reads(
+        &mut self,
+        link_recovery: LinkRecovery,
+        leftover_events: Vec<Incoming>,
+        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        uplink: &mut Uplink,
+        clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
+    ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         run_without_link(
             link_recovery,
             leftover_events,
@@ -10830,6 +10858,7 @@ impl TestViewerWithoutLink {
             uplink,
             &mut std::io::sink(),
             &mut self.cell_size_query,
+            clipboard_read_requests,
             &self.incoming_sender,
             &self.incoming_receiver,
         )
