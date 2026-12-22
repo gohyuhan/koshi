@@ -784,17 +784,18 @@ pub enum IpcRequestKind {
     /// [`IpcResult::ClipboardCopyRefused`] with the reason when it was not.
     /// The copy goes to the pane's operator, or, with no operator, to the one
     /// client attached to the pane's session when the session holds exactly
-    /// one. A recipient on another machine takes the copy as an `OSC 52` host
-    /// write. A recipient on this machine takes the copy as an `OSC 52` host
-    /// write when the stand-in found no real clipboard tool, and through the
-    /// real clipboard tool that the stand-in runs when it found one. That
-    /// real-tool copy is answered with `is_copy_taken_by_terminal` `false`.
+    /// one. A recipient on another machine takes the copy as a
+    /// [`SessionEvent::ClipboardCopyRequested`](crate::event::SessionEvent::ClipboardCopyRequested).
+    /// A recipient on this machine takes the copy the same way when the
+    /// stand-in found no real clipboard tool, and through the real clipboard
+    /// tool that the stand-in runs when it found one. That real-tool copy is
+    /// answered with `is_copy_taken_by_terminal` `false`.
     /// The operator is the client whose key, pasted text, mouse button press,
     /// or key-binding write last reached the pane.
     ///
-    /// `is_copy_taken_by_terminal` is `true` when the recipient took the host
-    /// write. [`ClipboardCopyRefusal`] names every case where the session
-    /// sends no host write and no copy is routed.
+    /// `is_copy_taken_by_terminal` is `true` when the copy waits for the
+    /// recipient's connection. [`ClipboardCopyRefusal`] names every case where
+    /// no copy is routed.
     ///
     /// The session refuses it with [`IpcErrorCode::RequestFailed`] on a
     /// connection from another machine or from another user of this machine.
@@ -971,8 +972,8 @@ pub enum IpcRequestKind {
     /// [`IpcResult::ClipboardCopyRefused`], and nothing is held: copies are
     /// not allowed, or the copy passes `max-copy-bytes`. The session routes an
     /// accepted `ClipboardCopy` on `Commit`: it answers
-    /// [`IpcResult::ClipboardCopyRouted`] when the recipient takes the copy as
-    /// an OSC 52 host write, with `is_copy_taken_by_terminal` `false` when a
+    /// [`IpcResult::ClipboardCopyRouted`] when the copy waits for the
+    /// recipient's connection, with `is_copy_taken_by_terminal` `false` when a
     /// local stand-in with a real clipboard tool takes the copy, or
     /// [`IpcResult::ClipboardCopyRefused`] when no recipient takes it. A
     /// `ClipboardCopy` from another machine or from another user of this
@@ -1204,8 +1205,12 @@ pub struct ClientActionRefusal {
     pub help: String,
 }
 
-/// The most `copied_bytes` one [`IpcRequestKind::ClipboardCopy`] or
-/// [`IpcRequestKind::ClipboardCopyPart`] carries: 12582747.
+/// The most `copied_bytes` one clipboard copy frame carries: 12582747. It
+/// holds for [`IpcRequestKind::ClipboardCopy`] and
+/// [`IpcRequestKind::ClipboardCopyPart`], and for
+/// [`SessionEvent::ClipboardCopyRequested`](crate::event::SessionEvent::ClipboardCopyRequested)
+/// and [`SessionEvent::ClipboardCopyPart`](crate::event::SessionEvent::ClipboardCopyPart),
+/// whose frames hold fewer bytes beside the copy.
 ///
 /// A [`Prepare`](IpcRequestKind::Prepare) carrying a `ClipboardCopy` with an
 /// empty copy, the request id 18446744073709551615, 12 target bytes and
@@ -1467,9 +1472,9 @@ pub enum IpcResult {
     /// [`IpcRequestKind::ClipboardCopyPart`] the session does not take: the
     /// copy is over, and the session holds none of its bytes.
     ClipboardCopyRouted {
-        /// `true` when the recipient took the copy as an `OSC 52` host write,
-        /// whether on another machine or on this machine without a real
-        /// clipboard tool. `false` when the recipient is on this machine and
+        /// `true` when the copy waits for the recipient's connection, whether
+        /// the recipient is on another machine or on this machine without a
+        /// real clipboard tool. `false` when the recipient is on this machine and
         /// the stand-in runs a real clipboard tool with the copy.
         is_copy_taken_by_terminal: bool,
     },
@@ -1780,7 +1785,7 @@ pub enum ClipboardCopyRefusal {
     /// More than one terminal is attached to the pane's session and no
     /// operator is recorded.
     SeveralReceivingTerminals,
-    /// The receiving terminal did not take the host write.
+    /// The receiving terminal did not take the copy.
     ReceivingTerminalRefused {
         /// The label of the receiving terminal: `bob (laptop)`.
         client_label: String,

@@ -451,12 +451,12 @@ impl Server {
                 self.publish_events(&client_detach_events);
             }
             RuntimeEvent::ClientAttachAnswerReceived { client_id } => {
-                let was_port_detection_eligible =
+                let is_port_detection_eligible_before_change =
                     self.is_client_eligible_for_port_detection(client_id);
                 self.handle_attach_answer_received(client_id);
                 self.note_client_port_detection_eligibility_change(
                     client_id,
-                    was_port_detection_eligible,
+                    is_port_detection_eligible_before_change,
                 );
             }
             RuntimeEvent::AppConfigFileRead {
@@ -701,7 +701,7 @@ impl Server {
                 let copy_routing = self.route_clipboard_tool_copy(
                     pane_id,
                     &clipboard_targets,
-                    &copied_bytes,
+                    copied_bytes,
                     has_local_clipboard_tool,
                 );
                 let _ = response_sender.send(copy_routing);

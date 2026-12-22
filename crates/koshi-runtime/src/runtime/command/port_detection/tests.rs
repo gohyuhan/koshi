@@ -567,9 +567,13 @@ fn awaiting_states_are_not_eligible_and_the_attach_answer_release_makes_eligible
         !runtime.is_client_eligible_for_port_detection(held_client_id),
         "a client awaiting its attach answer is not eligible"
     );
-    let was_eligible = runtime.is_client_eligible_for_port_detection(held_client_id);
+    let is_port_detection_eligible_before_change =
+        runtime.is_client_eligible_for_port_detection(held_client_id);
     runtime.handle_attach_answer_received(held_client_id);
-    runtime.note_client_port_detection_eligibility_change(held_client_id, was_eligible);
+    runtime.note_client_port_detection_eligibility_change(
+        held_client_id,
+        is_port_detection_eligible_before_change,
+    );
     assert!(
         runtime.is_client_eligible_for_port_detection(held_client_id),
         "the released client is eligible"

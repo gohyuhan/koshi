@@ -1164,7 +1164,7 @@ fn only_refusals_with_no_receiving_terminal_run_the_real_tool() {
             candidate_client_ids: Vec::new(),
         },
     ] {
-        assert!(refusal_runs_real_tool(&refusal), "{refusal:?}");
+        assert!(should_run_real_tool_after(&refusal), "{refusal:?}");
     }
     for refusal in [
         ViewerOpenRefusal::Denied,
@@ -1177,7 +1177,7 @@ fn only_refusals_with_no_receiving_terminal_run_the_real_tool() {
             option_name: "application_name".to_string(),
         },
     ] {
-        assert!(!refusal_runs_real_tool(&refusal), "{refusal:?}");
+        assert!(!should_run_real_tool_after(&refusal), "{refusal:?}");
     }
 }
 

@@ -636,14 +636,36 @@ copy.
 With `allow #false`, an `OSC 52` copy reaches no clipboard, and a clipboard tool
 runs as it does outside koshi.
 
-With `allow #true`, the default, an `OSC 52` copy goes to the pane's operator
-terminal. That terminal sets its own clipboard when it reads `OSC 52`. The copy
-keeps the clipboards it names: `c` for the clipboard, `p` for the primary
-selection, `q` for the secondary selection, `s` for the selection, and `0` to
-`7` for the cut buffers. A copy that names none, such as
-`ESC ] 52 ; ; aGk= BEL`, lets that terminal choose. The copy keeps the decoded
-bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies the one
-byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
+With `allow #true`, the default, an `OSC 52` copy goes to the koshi that runs
+in the pane's operator terminal. The copy keeps the clipboards it names: `c` for
+the clipboard, `p` for the primary selection, `q` for the secondary selection,
+`s` for the selection, and `0` to `7` for the cut buffers. The copy keeps the
+decoded bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies the
+one byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
+
+The koshi in the operator terminal puts the copy on the clipboard in one of two
+ways:
+
+- On a Mac, koshi writes the text to the Mac's clipboard itself, with `pbcopy` or
+  `osascript`. It needs no `OSC 52` support and no setting in the terminal app.
+  This covers a copy for `c`, and a copy that names no clipboard, such as
+  `ESC ] 52 ; ; aGk= BEL`.
+- In every other case, koshi writes `OSC 52` to the terminal it runs in, and that
+  terminal sets its own clipboard, or refuses to. These are the cases: a machine
+  that is not a Mac, a koshi started in an `ssh` login or in a koshi pane, a copy
+  that is not UTF-8 text, the clipboards other than `c`, and a write on a Mac that
+  fails or takes 5 seconds. A copy that names no clipboard lets the terminal
+  choose.
+
+A Mac terminal app that blocks `OSC 52` does not block the first way. With
+`allow #true` on the session's machine, a program in a pane, also in a pane on
+another machine, replaces the clipboard of the Mac with no question. The program
+cannot read the clipboard this way. The Mac has no setting of its own for this:
+with `allow #false` in the `koshi.kdl` of the session's machine, koshi passes no
+copy of a program in a pane on.
+
+Text that you select with the mouse in koshi and copy reaches the clipboard in
+the same two ways, with `allow #true` and with `allow #false`.
 
 With `allow #true`, an `OSC 52` request to read the clipboard, such as
 `ESC ] 52 ; c ; ? BEL`, reads the clipboard of the pane's receiving terminal.
@@ -654,7 +676,8 @@ request that names a selection other than the clipboard alone, such as `p` or
 `pc`, is refused.
 
 The receiving terminal answers without a question when its clipboard holds the
-text that the session last copied to it. Otherwise it shows an `Allow once` or
+text that the session last copied to it. A read that arrives while koshi writes
+a copy to a Mac's clipboard waits for the end of that write. Otherwise it shows an `Allow once` or
 `Deny` question for the pane. `Allow once` reads the clipboard again and
 answers with its text. `Deny`, no answer within 30 seconds, or a closed
 terminal answers a refusal. A read request has 90 seconds in total. The

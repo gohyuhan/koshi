@@ -608,11 +608,10 @@ impl Server {
         let Some(client) = self.get_client_mut(client_id) else {
             return;
         };
-        let was_terminal_focus_unreported =
-            client.get_terminal_focus() == TerminalFocus::Unreported;
+        let is_first_focus_report = client.get_terminal_focus() == TerminalFocus::Unreported;
         client.set_terminal_focus(terminal_focus);
         let focused_pane_id = client.get_active_focused_pane_id();
-        if was_terminal_focus_unreported {
+        if is_first_focus_report {
             self.mark_client_view_changed(client_id);
         }
         if !is_terminal_focused {

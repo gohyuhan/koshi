@@ -240,7 +240,7 @@ pub(crate) enum ForwardRecordVisibility {
 
 impl ForwardRecordVisibility {
     /// Whether `record` stands in this visibility.
-    fn includes(&self, record: &ForwardRecord) -> bool {
+    fn is_record_visible(&self, record: &ForwardRecord) -> bool {
         match self {
             ForwardRecordVisibility::All => true,
             ForwardRecordVisibility::Grant(grant_token_hash) => {
@@ -510,7 +510,7 @@ impl ForwardRecordRegistry {
     ) -> Vec<ForwardRecordRow> {
         self.records
             .iter()
-            .filter(|record| visibility.includes(record))
+            .filter(|record| visibility.is_record_visible(record))
             .map(|record| ForwardRecordRow {
                 forward_id: record.forward_id,
                 direction: record.direction,
@@ -543,7 +543,7 @@ impl ForwardRecordRegistry {
             .iter()
             .enumerate()
             .filter(|(_, record)| {
-                visibility.includes(record)
+                visibility.is_record_visible(record)
                     && forward_id.is_none_or(|forward_id| record.forward_id == forward_id)
             })
             .map(|(record_index, _)| record_index)
@@ -817,15 +817,15 @@ impl ForwardRecordRegistry {
     }
 
     /// End the record at `record_index` and return its id. With
-    /// `notify_carrier` the carrier engine gets the record-ended frame.
-    fn end_record_at(&mut self, record_index: usize, notify_carrier: bool) -> u64 {
+    /// `should_notify_carrier` the carrier engine gets the record-ended frame.
+    fn end_record_at(&mut self, record_index: usize, should_notify_carrier: bool) -> u64 {
         let record = self.records.remove(record_index);
         if let Some(shared_listener) = &record.router_listener {
             let signal = lock_router_listener(shared_listener).signal.clone();
             signal.request_stop();
         }
         record.carrier_engine.end_held_forward(record.forward_id);
-        if notify_carrier {
+        if should_notify_carrier {
             record
                 .carrier_engine
                 .enqueue_control_frame(ForwardControlFrame::ForwardRecordEnded {

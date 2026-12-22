@@ -643,8 +643,8 @@ pub enum RuntimeEvent {
     /// `max-copy-bytes`, the client that takes the pane's copies gets it: the
     /// operator, or, with no operator, the one client attached to the pane's
     /// session. A recipient on another machine, or on this machine when the
-    /// stand-in found no real clipboard tool, takes the copy as an `OSC 52`
-    /// host write. A recipient on this machine when the stand-in found a real
+    /// stand-in found no real clipboard tool, takes the copy as a host write.
+    /// A recipient on this machine when the stand-in found a real
     /// tool takes the copy through that tool. The dispatcher answers the
     /// routing result or the typed refusal.
     IpcClipboardCopy {

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "linux", windows))]
 use std::net::IpAddr;
 
-use super::{does_listening_port_stand_over, ListeningTcpPort};
+use super::{should_replace_listening_port, ListeningTcpPort};
 
 #[cfg(test)]
 mod tests;
@@ -154,7 +154,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     /// Whether the pane roots changed since the last owner load, or no
     /// load ran yet.
     #[cfg(any(target_os = "linux", windows))]
-    fn have_pane_roots_changed(&self, pane_root_process_ids: &HashSet<u32>) -> bool {
+    fn has_pane_root_change(&self, pane_root_process_ids: &HashSet<u32>) -> bool {
         self.last_loaded_root_process_ids.as_ref() != Some(pane_root_process_ids)
     }
 
@@ -191,7 +191,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
         let has_unresolved_socket = socket_by_inode
             .keys()
             .any(|socket_inode| !self.owner_by_socket_inode.contains_key(socket_inode));
-        if has_unresolved_socket || self.have_pane_roots_changed(pane_root_process_ids) {
+        if has_unresolved_socket || self.has_pane_root_change(pane_root_process_ids) {
             let Some(owners_by_process_id) = load_owners() else {
                 return Err(ListeningPortScanError::ProcessTableReadFailed);
             };
@@ -295,7 +295,7 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
         let has_unresolved_row = current_identities
             .iter()
             .any(|identity| !self.owner_by_listening_row.contains_key(identity));
-        if has_unresolved_row || self.have_pane_roots_changed(pane_root_process_ids) {
+        if has_unresolved_row || self.has_pane_root_change(pane_root_process_ids) {
             let Some(owners_by_process_id) = load_owners() else {
                 return Err(ListeningPortScanError::ProcessTableReadFailed);
             };
@@ -405,8 +405,7 @@ fn dedupe_listening_port_owners<Owner: Clone>(
                 vacant_entry.insert(listening_port_owner);
             }
             std::collections::btree_map::Entry::Occupied(mut occupied_entry) => {
-                if does_listening_port_stand_over(&listening_port_owner.0, &occupied_entry.get().0)
-                {
+                if should_replace_listening_port(&listening_port_owner.0, &occupied_entry.get().0) {
                     occupied_entry.insert(listening_port_owner);
                 }
             }

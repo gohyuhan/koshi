@@ -1622,7 +1622,7 @@ struct PaneListenerScenarioOutcome {
     is_viewer_port_closed_after_exit: bool,
     /// Whether the viewer port refused every connection of the whole
     /// observation window.
-    did_viewer_port_refuse_throughout: bool,
+    has_viewer_port_refused_throughout: bool,
     /// The connect ends of the viewer-side records on the listener's
     /// port, as the router listed them when the viewer port first took a
     /// connection. Empty when it never took one.
@@ -1731,7 +1731,7 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
 
     let mut first_connect_elapsed_after_ready: Option<Duration> = None;
     let mut first_read_elapsed_after_ready: Option<Duration> = None;
-    let mut did_viewer_port_refuse_throughout = true;
+    let mut has_viewer_port_refused_throughout = true;
     let mut forwarded_connect_ends: Vec<ForwardConnectEnd> = Vec::new();
     let observation_deadline = if should_auto_forward_ports {
         listener_ready_at + Duration::from_secs(10)
@@ -1741,7 +1741,7 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
     let ready_bytes: &[u8] = b"pane-listener-ready";
     while Instant::now() < observation_deadline {
         if let Ok(mut client_stream) = TcpStream::connect(("127.0.0.1", listen_port)) {
-            did_viewer_port_refuse_throughout = false;
+            has_viewer_port_refused_throughout = false;
             if first_connect_elapsed_after_ready.is_none() {
                 first_connect_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
@@ -1782,7 +1782,7 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
         first_connect_elapsed_after_ready,
         first_read_elapsed_after_ready,
         is_viewer_port_closed_after_exit,
-        did_viewer_port_refuse_throughout,
+        has_viewer_port_refused_throughout,
         forwarded_connect_ends,
         terminal_output_tail,
         listen_address,
@@ -1884,7 +1884,7 @@ fn a_pane_program_listening_port_is_not_forwarded_when_auto_forward_ports_is_off
         Vec::<ForwardConnectEnd>::new()
     );
     assert!(
-        outcome.did_viewer_port_refuse_throughout,
+        outcome.has_viewer_port_refused_throughout,
         "the viewer port listened while auto-forward-ports was off"
     );
 }

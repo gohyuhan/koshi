@@ -269,7 +269,7 @@ impl LocalStore {
 
     /// Whether moving `from_path_names` to `to_path_names` would replace
     /// a local file that is not part of the move.
-    pub(crate) fn rename_would_collide(
+    pub(crate) fn has_rename_collision(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],

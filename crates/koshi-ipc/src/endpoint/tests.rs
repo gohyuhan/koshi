@@ -1192,18 +1192,18 @@ fn viewer_socket_address_names_the_session_and_variable() {
 fn viewer_socket_path_limit_matches_the_platform_socket_address() {
     #[cfg(target_os = "macos")]
     {
-        assert!(does_viewer_socket_path_fit(&"a".repeat(103)));
-        assert!(!does_viewer_socket_path_fit(&"a".repeat(104)));
+        assert!(is_viewer_socket_path_within_limit(&"a".repeat(103)));
+        assert!(!is_viewer_socket_path_within_limit(&"a".repeat(104)));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        assert!(does_viewer_socket_path_fit(&"a".repeat(107)));
-        assert!(!does_viewer_socket_path_fit(&"a".repeat(108)));
+        assert!(is_viewer_socket_path_within_limit(&"a".repeat(107)));
+        assert!(!is_viewer_socket_path_within_limit(&"a".repeat(108)));
     }
     #[cfg(windows)]
     {
-        assert!(does_viewer_socket_path_fit(&"a".repeat(247)));
-        assert!(!does_viewer_socket_path_fit(&"a".repeat(248)));
+        assert!(is_viewer_socket_path_within_limit(&"a".repeat(247)));
+        assert!(!is_viewer_socket_path_within_limit(&"a".repeat(248)));
     }
 }
 

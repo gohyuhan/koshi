@@ -7,6 +7,7 @@ use super::*;
 use std::sync::Arc;
 
 use koshi_core::geometry::Size;
+use koshi_ipc::event::SessionEvent;
 use koshi_session::client::Client;
 use koshi_terminal::engine::TimedProgramFact;
 use koshi_terminal::state::ProgramFact;
@@ -141,6 +142,21 @@ fn relay_osc9(fixture: &mut RelayFixture, body: &str, read_instant: Instant) {
     );
 }
 
+/// The bytes of every host write that waits in `writer_handoff`, oldest first.
+///
+/// # Panics
+/// When a clipboard copy waits.
+fn take_notification_bytes(writer_handoff: &WriterHandoff) -> Vec<u8> {
+    writer_handoff
+        .take_host_write_events()
+        .into_iter()
+        .flat_map(|host_write_event| match host_write_event {
+            SessionEvent::HostWrite { host_write_bytes } => host_write_bytes,
+            other_event => panic!("not a notification: {other_event:?}"),
+        })
+        .collect()
+}
+
 #[test]
 fn an_osc9_notification_relays_its_body_as_osc9_bytes() {
     let mut fixture = build_fixture();
@@ -151,7 +167,7 @@ fn an_osc9_notification_relays_its_body_as_osc9_bytes() {
     relay_osc9(&mut fixture, "done", Instant::now());
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]9;done\x1b\\".to_vec()
     );
 }
@@ -174,7 +190,7 @@ fn an_osc777_notification_relays_title_and_body_as_osc777_bytes() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]777;notify;Build;done\x1b\\".to_vec()
     );
 }
@@ -202,7 +218,7 @@ fn an_osc99_notification_with_title_and_body_relays_two_packets_with_the_program
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!(
             "\x1b]99;i={relay_id}:d=0;Hello\x1b\\\x1b]99;i={relay_id}:p=body;This is cool\x1b\\"
         )
@@ -233,7 +249,7 @@ fn an_osc99_title_only_notification_relays_one_packet() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!("\x1b]99;i={relay_id};Hello\x1b\\").into_bytes()
     );
 }
@@ -261,7 +277,7 @@ fn an_osc99_body_only_notification_relays_one_body_packet() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!("\x1b]99;i={relay_id}:p=body;This is cool\x1b\\").into_bytes()
     );
 }
@@ -290,7 +306,7 @@ fn an_osc99_notification_without_an_id_relays_with_the_read_time_id() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!("\x1b]99;i={relay_id};Hello\x1b\\").into_bytes()
     );
 }
@@ -324,7 +340,7 @@ fn a_withdrawal_relays_a_close_packet_for_the_program_id() {
         .relay_notification_withdrawal(fixture.pane_id, "1", Instant::now());
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!(
             "\x1b]99;i=koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close;\x1b\\",
             fixture.session_id.get_uuid(),
@@ -381,19 +397,19 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         .relay_notification_withdrawal(fixture.pane_id, "1", Instant::now());
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         close_bytes
     );
     assert_eq!(
-        whole_machine_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&whole_machine_writer_handoff),
         close_bytes
     );
     assert_eq!(
-        one_session_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&one_session_writer_handoff),
         Vec::<u8>::new()
     );
     assert_eq!(
-        other_account_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&other_account_writer_handoff),
         Vec::<u8>::new()
     );
 }
@@ -430,7 +446,7 @@ fn a_withdrawal_reaches_the_terminal_that_got_the_notification_after_another_typ
         SystemTime::UNIX_EPOCH,
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!("\x1b]99;i={relay_id};Build\x1b\\").into_bytes()
     );
 
@@ -443,10 +459,10 @@ fn a_withdrawal_reaches_the_terminal_that_got_the_notification_after_another_typ
 
     let close_bytes = format!("\x1b]99;i={relay_id}:p=close;\x1b\\").into_bytes();
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         close_bytes
     );
-    assert_eq!(second_writer_handoff.take_host_write_bytes(), close_bytes);
+    assert_eq!(take_notification_bytes(&second_writer_handoff), close_bytes);
 }
 
 #[test]
@@ -459,7 +475,7 @@ fn a_second_notification_inside_one_second_is_dropped_and_the_next_after_it_rela
 
     relay_osc9(&mut fixture, "one", first_read_instant);
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]9;one\x1b\\".to_vec()
     );
 
@@ -469,7 +485,7 @@ fn a_second_notification_inside_one_second_is_dropped_and_the_next_after_it_rela
         first_read_instant + Duration::from_millis(999),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 
@@ -479,7 +495,7 @@ fn a_second_notification_inside_one_second_is_dropped_and_the_next_after_it_rela
         first_read_instant + Duration::from_millis(1000),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]9;three\x1b\\".to_vec()
     );
 
@@ -490,7 +506,7 @@ fn a_second_notification_inside_one_second_is_dropped_and_the_next_after_it_rela
         first_read_instant + Duration::from_millis(1001),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         format!(
             "\x1b]99;i=koshi-{}-{}-6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b:p=close;\x1b\\",
             fixture.session_id.get_uuid(),
@@ -531,7 +547,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         first_read_instant + Duration::from_millis(999),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 
@@ -541,7 +557,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         first_read_instant + Duration::from_millis(1000),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]9;after\x1b\\".to_vec()
     );
 }
@@ -565,9 +581,12 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
     let first_read_instant = Instant::now();
 
     relay_osc9(&mut fixture, "one", first_read_instant);
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 
@@ -585,7 +604,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         first_read_instant + Duration::from_secs(1),
     );
     assert_eq!(
-        bob_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
         b"\x1b]9;two\x1b\\".to_vec()
     );
 
@@ -604,9 +623,12 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         "three",
         first_read_instant + Duration::from_secs(2),
     );
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 }
@@ -629,7 +651,7 @@ fn a_local_terminal_with_system_notifications_off_gets_nothing() {
     relay_osc9(&mut fixture, "one", Instant::now());
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 }
@@ -653,9 +675,12 @@ fn a_remote_terminal_with_actions_allowed_and_system_notifications_off_gets_noth
 
     relay_osc9(&mut fixture, "one", Instant::now());
 
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 }
@@ -680,11 +705,11 @@ fn the_last_typist_is_the_only_terminal_that_gets_the_notification() {
         .record_pane_typist(bob_client_id, fixture.pane_id);
     relay_osc9(&mut fixture, "one", first_read_instant);
     assert_eq!(
-        bob_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
         b"\x1b]9;one\x1b\\".to_vec()
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 
@@ -697,10 +722,13 @@ fn the_last_typist_is_the_only_terminal_that_gets_the_notification() {
         first_read_instant + Duration::from_secs(1),
     );
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]9;two\x1b\\".to_vec()
     );
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
+    assert_eq!(
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
 }
 
 #[test]
@@ -722,9 +750,12 @@ fn a_one_session_token_last_typist_gets_nothing_to_anyone() {
 
     relay_osc9(&mut fixture, "one", Instant::now());
 
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 }
@@ -745,16 +776,19 @@ fn with_no_last_typist_the_only_capable_terminal_gets_it_and_two_capable_get_not
 
     // Host account and bob can both take it, and nobody typed last.
     relay_osc9(&mut fixture, "one", Instant::now());
-    assert_eq!(bob_writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&bob_writer_handoff),
+        Vec::<u8>::new()
+    );
+    assert_eq!(
+        take_notification_bytes(&fixture.host_writer_handoff),
         Vec::<u8>::new()
     );
 
     let mut solo_fixture = build_fixture();
     relay_osc9(&mut solo_fixture, "one", Instant::now());
     assert_eq!(
-        solo_fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&solo_fixture.host_writer_handoff),
         b"\x1b]9;one\x1b\\".to_vec()
     );
 }
@@ -783,7 +817,7 @@ fn a_program_fact_notification_relays_through_apply_program_facts() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]777;notify;Build;done\x1b\\".to_vec()
     );
 }
@@ -803,7 +837,7 @@ fn a_title_ended_by_a_bel_from_raw_output_never_reaches_the_relayed_bytes() {
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]777;notify;Build;\x1b\\".to_vec()
     );
 }
@@ -823,7 +857,7 @@ fn a_title_holding_a_control_character_from_raw_output_is_sanitized_before_relay
     );
 
     assert_eq!(
-        fixture.host_writer_handoff.take_host_write_bytes(),
+        take_notification_bytes(&fixture.host_writer_handoff),
         b"\x1b]777;notify;Build;done\x1b\\".to_vec()
     );
 }

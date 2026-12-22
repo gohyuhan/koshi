@@ -106,6 +106,7 @@ use koshi_terminal::style::Style;
 use koshi_test_support::fixtures::{build_floating_pane_id, build_test_uuid_with_suffix};
 
 use super::*;
+use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
 use crate::attach::paint::build_render_snapshot;
 use crate::floating_pane_tray::tests::{build_client_with_open_tray, build_tray_mouse_frame};
 use crate::input::tests::{build_client_viewing, build_keymap_for_modes};
@@ -689,8 +690,13 @@ fn every_other_frame_keeps_the_stream_reading() {
         SessionEvent::HostWrite {
             host_write_bytes: b"\x07".to_vec(),
         },
-        SessionEvent::HostWritePart {
-            host_write_bytes: b"\x07".to_vec(),
+        SessionEvent::ClipboardCopyPart {
+            copied_bytes: b"a".to_vec(),
+        },
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::new(),
+            clipboard_targets: "c".to_string(),
+            copied_bytes: b"b".to_vec(),
         },
         SessionEvent::CommandRejected {
             command_id: CommandId::new(),
@@ -3681,7 +3687,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
-        sent_is_viewer_local_input_mode_on: false,
+        is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
@@ -3719,7 +3725,7 @@ fn build_test_control_socket() -> TestControlSocket {
             registry: ActionRegistry::new(),
             next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
             sent_placement_preview_target: None,
-            sent_is_viewer_local_input_mode_on: false,
+            is_sent_viewer_local_input_mode_on: false,
             sent_viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
@@ -10195,7 +10201,7 @@ fn a_frame_painted_on_retry_reports_the_local_modes_it_ended_in_the_same_pass() 
         source_pane_id,
         destination_tab_id: active_tab_id,
     });
-    uplink.sent_is_viewer_local_input_mode_on = true;
+    uplink.is_sent_viewer_local_input_mode_on = true;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let producer_sender = incoming_sender.clone();
     let producer_draw_count = Arc::clone(&draw_count);
@@ -10325,7 +10331,7 @@ fn run_attachment_until_first_request_with_opener(
             .expect("the attachment loop accepts the terminal end");
         first_request
     });
-    let attachment_ending = run_attachment_with_opener(
+    let attachment_ending = run_attachment_with_host_tools(
         home,
         SessionId::new(),
         client_id,
@@ -10341,6 +10347,8 @@ fn run_attachment_until_first_request_with_opener(
         incoming_receiver,
         None,
         open_viewer_targets,
+        None,
+        refuse_every_host_read,
     );
     let first_request_kind = producer_thread.join().expect("the producer finished");
     (attachment_ending, first_request_kind)
@@ -10516,6 +10524,312 @@ fn a_clipboard_read_request_is_refused_as_not_read() {
             },
         })
     );
+}
+
+/// Run an attachment to a local session that reads `incoming_events`, then
+/// `SessionEvent::Detached`, with `host_clipboard_writer`. Returns the bytes the
+/// loop wrote to its terminal outside a painted frame.
+fn run_attachment_for_clipboard_copies(
+    incoming_events: Vec<Incoming>,
+    host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
+) -> Vec<u8> {
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    for incoming_event in incoming_events {
+        incoming_sender
+            .send(incoming_event)
+            .expect("the channel holds the event");
+    }
+    incoming_sender
+        .send(build_session_event_incoming(SessionEvent::Detached))
+        .expect("the channel holds the detach");
+    let mut terminal_bytes = Vec::new();
+
+    let attachment_ending = run_attachment_with_host_tools(
+        &build_local_home(),
+        SessionId::new(),
+        client_id,
+        ConnectionToken::generate(),
+        None,
+        &mut client,
+        &mut build_test_screen(),
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+        &mut terminal_bytes,
+        incoming_sender,
+        incoming_receiver,
+        None,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        host_clipboard_writer,
+        refuse_every_host_read,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::Detached);
+    terminal_bytes
+}
+
+/// The event of a copy of `copied_bytes` for `clipboard_targets`.
+fn build_clipboard_copy_incoming(clipboard_targets: &str, copied_bytes: &[u8]) -> Incoming {
+    build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
+        pane_id: PaneId::new(),
+        clipboard_targets: clipboard_targets.to_string(),
+        copied_bytes: copied_bytes.to_vec(),
+    })
+}
+
+/// The event of one part of a copy, `copied_bytes`.
+fn build_clipboard_copy_part_incoming(copied_bytes: &[u8]) -> Incoming {
+    build_session_event_incoming(SessionEvent::ClipboardCopyPart {
+        copied_bytes: copied_bytes.to_vec(),
+    })
+}
+
+#[test]
+fn copy_parts_and_the_copy_that_ends_them_go_out_as_one_osc_52() {
+    let terminal_bytes = run_attachment_for_clipboard_copies(
+        vec![
+            build_clipboard_copy_part_incoming(b"he"),
+            build_clipboard_copy_part_incoming(b"ll"),
+            build_clipboard_copy_incoming("c", b"o"),
+            build_clipboard_copy_incoming("p", b"hello"),
+        ],
+        None,
+    );
+
+    assert_eq!(
+        terminal_bytes,
+        b"\x1b]52;c;aGVsbG8=\x07\x1b]52;p;aGVsbG8=\x07"
+    );
+}
+
+#[test]
+fn a_host_write_reaches_the_terminal_unchanged_and_leaves_the_held_copy_parts() {
+    let terminal_bytes = run_attachment_for_clipboard_copies(
+        vec![
+            build_clipboard_copy_part_incoming(b"hel"),
+            build_session_event_incoming(SessionEvent::HostWrite {
+                host_write_bytes: b"\x1b]9;done\x07".to_vec(),
+            }),
+            build_clipboard_copy_incoming("c", b"lo"),
+        ],
+        None,
+    );
+
+    assert_eq!(terminal_bytes, b"\x1b]9;done\x07\x1b]52;c;aGVsbG8=\x07");
+}
+
+#[test]
+fn a_copy_right_before_the_detach_is_written_before_the_attachment_ends() {
+    static WRITTEN_TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record_slow_write(copied_text: &str, _write_deadline: Instant) -> bool {
+        thread::sleep(Duration::from_millis(100));
+        WRITTEN_TEXTS
+            .lock()
+            .expect("written texts")
+            .push(copied_text.to_owned());
+        true
+    }
+
+    let terminal_bytes = run_attachment_for_clipboard_copies(
+        vec![
+            build_clipboard_copy_part_incoming(b"hel"),
+            build_clipboard_copy_incoming("c", b"lo"),
+        ],
+        Some(record_slow_write),
+    );
+
+    assert_eq!(terminal_bytes, b"");
+    assert_eq!(*WRITTEN_TEXTS.lock().expect("written texts"), ["hello"]);
+}
+
+#[test]
+fn a_copy_whose_write_fails_right_before_the_detach_goes_out_as_osc_52() {
+    let terminal_bytes = run_attachment_for_clipboard_copies(
+        vec![build_clipboard_copy_incoming("c", b"hello")],
+        Some(|_, _| false),
+    );
+
+    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
+}
+
+/// Run an attachment to a local session while the loop reads a copy of
+/// `héllo`, then clipboard read request 23, on a machine whose clipboard
+/// `host_clipboard_writer` writes and `host_clipboard_reader` reads. Returns the
+/// first clipboard read answer, or the wait that ran out after
+/// `answer_wait_duration`.
+fn run_clipboard_read_after_copy(
+    host_clipboard_writer: clipboard_copy::HostClipboardWriter,
+    host_clipboard_reader: clipboard_read_request::HostClipboardReader,
+    answer_wait_duration: Duration,
+) -> Result<IpcRequestKind, mpsc::RecvTimeoutError> {
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    for incoming_event in [
+        build_clipboard_copy_incoming("c", "héllo".as_bytes()),
+        build_session_event_incoming(SessionEvent::ClipboardReadRequested {
+            clipboard_read_request_id: 23,
+            pane_id: PaneId::new(),
+        }),
+    ] {
+        incoming_sender
+            .send(incoming_event)
+            .expect("the channel holds the event");
+    }
+    let producer_sender = incoming_sender.clone();
+    let producer_thread = thread::spawn(move || {
+        let answer_deadline = Instant::now() + answer_wait_duration;
+        let first_answer = loop {
+            let remaining_duration = answer_deadline.saturating_duration_since(Instant::now());
+            match request_receiver.recv_timeout(remaining_duration) {
+                Ok(ipc_request) if is_clipboard_read_answer(&ipc_request.request_kind) => {
+                    break Ok(ipc_request.request_kind)
+                }
+                Ok(_) => {}
+                Err(wait_error) => break Err(wait_error),
+            }
+        };
+        producer_sender
+            .send(build_session_event_incoming(SessionEvent::Detached))
+            .expect("the attachment loop accepts the detach");
+        first_answer
+    });
+
+    let attachment_ending = run_attachment_with_host_tools(
+        &build_local_home(),
+        SessionId::new(),
+        client_id,
+        ConnectionToken::generate(),
+        None,
+        &mut client,
+        &mut build_test_screen(),
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+        &mut Vec::new(),
+        incoming_sender,
+        incoming_receiver,
+        None,
+        |_, _, _| ViewerOpenOutcome::Opened,
+        Some(host_clipboard_writer),
+        host_clipboard_reader,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::Detached);
+    producer_thread.join().expect("the producer finished")
+}
+
+#[test]
+fn a_read_right_after_a_copy_waits_for_its_write_and_is_answered_with_no_question() {
+    static HOST_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
+    fn write_slowly(copied_text: &str, _write_deadline: Instant) -> bool {
+        thread::sleep(Duration::from_millis(100));
+        *HOST_CLIPBOARD.lock().expect("host clipboard") = copied_text.to_owned();
+        true
+    }
+
+    let first_answer = run_clipboard_read_after_copy(
+        write_slowly,
+        |_, _| ClipboardReadOutcome::Text {
+            clipboard_text: HOST_CLIPBOARD.lock().expect("host clipboard").clone(),
+        },
+        Duration::from_secs(10),
+    );
+
+    assert_eq!(
+        first_answer,
+        Ok(IpcRequestKind::ClipboardReadAnswer {
+            clipboard_read_request_id: 23,
+            outcome: ClipboardReadOutcome::Text {
+                clipboard_text: "héllo".to_string(),
+            },
+        })
+    );
+}
+
+#[test]
+fn a_read_of_a_text_the_session_did_not_copy_is_not_answered_before_the_person_answers() {
+    let first_answer = run_clipboard_read_after_copy(
+        |_, _| true,
+        |_, _| ClipboardReadOutcome::Text {
+            clipboard_text: "a password".to_string(),
+        },
+        Duration::from_secs(1),
+    );
+
+    assert_eq!(first_answer, Err(mpsc::RecvTimeoutError::Timeout));
+}
+
+#[test]
+fn a_new_connection_drops_the_copy_parts_of_the_connection_before_it() {
+    let (joined_answer, mut session_connection) = build_joined_answer(ClientId::new());
+    for session_event in [
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::new(),
+            clipboard_targets: "c".to_string(),
+            copied_bytes: b"hello".to_vec(),
+        },
+        SessionEvent::Detached,
+    ] {
+        session_connection
+            .send(&session_event)
+            .expect("the new connection holds the event");
+    }
+
+    let terminal_bytes = run_attachment_for_clipboard_copies(
+        vec![
+            build_clipboard_copy_part_incoming(b"old"),
+            build_session_event_incoming(SessionEvent::Restarting),
+            joined_answer,
+        ],
+        None,
+    );
+
+    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
+}
+
+#[test]
+fn a_clipboard_write_that_ends_while_the_link_is_down_is_settled() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let mut clipboard_read_requests = clipboard_read_request::ClipboardReadRequests::new(
+        viewer.incoming_sender.clone(),
+        refuse_every_host_read,
+    );
+    let (copy_sender, copy_receiver) = build_incoming_channel();
+    let mut clipboard_copies =
+        clipboard_copy::ClipboardCopies::new(copy_sender, Some(|_, _| false));
+    let mut terminal_bytes = Vec::new();
+    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"hello".to_vec());
+    let write_ended_event = copy_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the worker wakes the loop");
+    let quit_event = viewer.build_key_press_event(build_quit_chord());
+    let (attempt_rejoin, _attempt_count) = build_counted_attempt();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    let reconnect_outcome = viewer.run_without_link_with_clipboard(
+        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
+        vec![write_ended_event, quit_event],
+        attempt_rejoin,
+        &mut uplink,
+        &mut terminal_bytes,
+        &mut clipboard_read_requests,
+        &mut clipboard_copies,
+    );
+
+    assert_eq!(
+        reconnect_outcome.err(),
+        Some(AttachmentEnding::LeftWhileReconnecting)
+    );
+    assert_eq!(terminal_bytes, b"\x1b]52;c;aGVsbG8=\x07");
+    assert!(!clipboard_copies.is_writing());
 }
 
 #[test]
@@ -10827,26 +11141,35 @@ impl TestViewerWithoutLink {
         attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
         uplink: &mut Uplink,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
-        let mut clipboard_read_requests =
-            clipboard_read_request::ClipboardReadRequests::new(self.incoming_sender.clone());
-        self.run_without_link_on_uplink_with_clipboard_reads(
+        let mut clipboard_read_requests = clipboard_read_request::ClipboardReadRequests::new(
+            self.incoming_sender.clone(),
+            refuse_every_host_read,
+        );
+        let mut clipboard_copies =
+            clipboard_copy::ClipboardCopies::new(self.incoming_sender.clone(), None);
+        self.run_without_link_with_clipboard(
             link_recovery,
             leftover_events,
             attempt_rejoin,
             uplink,
+            &mut Vec::new(),
             &mut clipboard_read_requests,
+            &mut clipboard_copies,
         )
     }
 
-    /// [`Self::run_without_link_on_uplink`] with the caller's clipboard-read
-    /// request manager.
-    pub(super) fn run_without_link_on_uplink_with_clipboard_reads(
+    /// [`Self::run_without_link_on_uplink`] with the caller's terminal,
+    /// clipboard read requests and clipboard copies.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_without_link_with_clipboard(
         &mut self,
         link_recovery: LinkRecovery,
         leftover_events: Vec<Incoming>,
         attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
         uplink: &mut Uplink,
+        terminal_writer: &mut Vec<u8>,
         clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
+        clipboard_copies: &mut clipboard_copy::ClipboardCopies,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         run_without_link(
             link_recovery,
@@ -10856,9 +11179,10 @@ impl TestViewerWithoutLink {
             &mut self.screen,
             Some(&self.mouse_frame),
             uplink,
-            &mut std::io::sink(),
+            terminal_writer,
             &mut self.cell_size_query,
             clipboard_read_requests,
+            clipboard_copies,
             &self.incoming_sender,
             &self.incoming_receiver,
         )
@@ -13016,7 +13340,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
         sent_placement_preview_target: None,
-        sent_is_viewer_local_input_mode_on: false,
+        is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,

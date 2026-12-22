@@ -11,10 +11,10 @@
 //! finds the queue full marks the subscriber's writer handoff owed a frame
 //! once, and nothing else marks it. Then a round's mouse answers, which
 //! ride the same queue and desync the subscriber when they do not fit. Then
-//! bytes for the terminal a subscriber's client runs in: they wait in the
+//! the writes for the machine a subscriber's client runs on: they wait in the
 //! subscriber's waiting host writes, with their limit, behind one wake on the
 //! queue, live or desynced. A full queue drops only the wake, and a resync
-//! leaves the waiting bytes where they are. Then the session a subscriber's
+//! leaves the waiting writes where they are. Then the session a subscriber's
 //! client moves to, which rides the queue the same way, and is refused for an
 //! unknown subscriber and for a desynced one. Then a command rejection: it
 //! rides the queue of a live subscriber, and a desynced subscriber holds it
@@ -22,7 +22,7 @@
 //! runs, until its resync snapshot carries them.
 //!
 //! Then the wire conversion: one queue item becomes the frame the client is
-//! sent, and one host write becomes the frames that carry its bytes. A pane
+//! sent, and one host write becomes the frames that carry it. A pane
 //! removal reaches every live subscriber and is sent as the pane alone, and a
 //! resync is sent with the held panes it carries. An event with no wire form
 //! reaches no subscriber and adds to no missed count.
@@ -240,10 +240,7 @@ fn a_subscriber_awaiting_its_attach_answer_takes_only_the_stream_end() {
 
     bus.publish(&build_test_placement_event(tab_id));
     let queued_frame_number = bus.try_send_frame(subscriber_id, build_test_render_snapshot());
-    let is_host_write_queued = bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"secret"),
-    );
+    let is_host_write_queued = bus.queue_host_write(subscriber_id, build_test_copy("c", b"secret"));
     let queued_resync_frame_number = bus.try_resync(
         subscriber_id,
         build_test_render_snapshot(),
@@ -261,7 +258,10 @@ fn a_subscriber_awaiting_its_attach_answer_takes_only_the_stream_end() {
         bus.list_desynced_subscriber_ids(),
         Vec::<SubscriberId>::new()
     );
-    assert_eq!(writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
+    assert_eq!(
+        writer_handoff.take_host_write_events(),
+        Vec::<SessionEvent>::new()
+    );
     assert!(
         delivery_receiver.try_recv().is_err(),
         "nothing reaches the queue"
@@ -1451,30 +1451,68 @@ fn a_subscriber_whose_receiver_is_gone_is_removed_by_its_mouse_answer() {
     assert_eq!(bus.count_subscribers(), 0);
 }
 
-/// The OSC 52 copy of `hello`: the sequence a clipboard write queues.
-const CLIPBOARD_WRITE_BYTES: &[u8] = b"\x1b]52;c;aGVsbG8=\x07";
-
-/// The host write a copy of `hello` to the target `c` makes, whose bytes are
-/// [`CLIPBOARD_WRITE_BYTES`].
-fn build_clipboard_host_write() -> HostWrite {
-    HostWrite::from_clipboard_copy("c", b"hello")
+/// The pane that every copy of [`build_test_copy`] is made in.
+fn build_test_copy_pane_id() -> PaneId {
+    PaneId::from_uuid(build_test_uuid_with_suffix(52))
 }
 
-/// How many bytes of `a` a copy to the target `c` holds when its sequence is
-/// 12582868 bytes: 8 bytes of `ESC ] 52 ; c ;` and `BEL` around 12582860
-/// base64 characters. With a 12-byte sequence beside it, the two are 1 byte
-/// past [`MAX_HOST_WRITE_BYTE_COUNT`].
-const NEAR_LIMIT_COPIED_BYTE_COUNT: usize = 9_437_145;
+/// The host write a copy of `copied_bytes` to `clipboard_targets` makes in one
+/// fixed pane.
+pub(crate) fn build_test_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> HostWrite {
+    HostWrite::from_clipboard_copy(
+        build_test_copy_pane_id(),
+        clipboard_targets,
+        copied_bytes.to_vec(),
+    )
+}
+
+/// The frame of a copy that fits one frame. `clipboard_targets` is in byte
+/// order.
+pub(crate) fn build_copy_event(
+    pane_id: PaneId,
+    clipboard_targets: &str,
+    copied_bytes: &[u8],
+) -> SessionEvent {
+    SessionEvent::ClipboardCopyRequested {
+        pane_id,
+        clipboard_targets: clipboard_targets.to_string(),
+        copied_bytes: copied_bytes.to_vec(),
+    }
+}
+
+/// The frame of the copy [`build_test_copy`] makes from the same arguments,
+/// when that copy fits one frame.
+pub(crate) fn build_test_copy_event(clipboard_targets: &str, copied_bytes: &[u8]) -> SessionEvent {
+    build_copy_event(build_test_copy_pane_id(), clipboard_targets, copied_bytes)
+}
+
+/// The two frames of the copy [`build_test_copy`] makes from the same
+/// arguments, when that copy is longer than one frame and not longer than two.
+pub(crate) fn build_test_copy_events_of_two_runs(
+    clipboard_targets: &str,
+    copied_bytes: &[u8],
+) -> Vec<SessionEvent> {
+    let (part_bytes, last_run_bytes) = copied_bytes.split_at(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT);
+    vec![
+        SessionEvent::ClipboardCopyPart {
+            copied_bytes: part_bytes.to_vec(),
+        },
+        build_test_copy_event(clipboard_targets, last_run_bytes),
+    ]
+}
+
+/// How many bytes a waiting copy holds that leaves room for 3 bytes more under
+/// the 12582912 bytes of [`MAX_WAITING_HOST_WRITE_BYTE_COUNT`].
+const NEAR_LIMIT_COPIED_BYTE_COUNT: usize = 12_582_909;
 
 #[test]
-fn a_host_write_is_its_osc52_sequence_and_the_targets_it_sets_in_byte_order() {
-    let host_write = HostWrite::from_clipboard_copy("pc", b"hello");
-
-    assert_eq!(host_write.host_write_bytes, b"\x1b]52;pc;aGVsbG8=\x07");
+fn a_clipboard_copy_keeps_its_pane_and_bytes_and_its_targets_in_byte_order() {
     assert_eq!(
-        host_write.kind,
-        HostWriteKind::ClipboardCopy {
-            sorted_clipboard_targets: b"cp".to_vec(),
+        build_test_copy("pc", b"hello"),
+        HostWrite::ClipboardCopy {
+            pane_id: build_test_copy_pane_id(),
+            clipboard_targets: "cp".to_string(),
+            copied_bytes: b"hello".to_vec(),
         }
     );
 }
@@ -1484,17 +1522,20 @@ fn a_host_write_waits_for_the_subscriber_and_queues_one_wake() {
     let mut bus = EventBus::new();
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
 
-    assert!(bus.queue_host_write(subscriber_id, &build_clipboard_host_write()));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"hello")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![Delivery::HostWrite]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        CLIPBOARD_WRITE_BYTES
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"hello")]
     );
-    assert_eq!(writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
+    assert_eq!(
+        writer_handoff.take_host_write_events(),
+        Vec::<SessionEvent>::new()
+    );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
 }
 
@@ -1503,31 +1544,21 @@ fn host_writes_behind_a_queued_wake_wait_in_order_with_no_second_wake() {
     let mut bus = EventBus::new();
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
 
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"first")
-    ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("p", b"second")
-    ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("q", b"third")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"first")));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("p", b"second")));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("q", b"third")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![Delivery::HostWrite]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        [
-            encode_osc52_copy("c", b"first"),
-            encode_osc52_copy("p", b"second"),
-            encode_osc52_copy("q", b"third"),
+        writer_handoff.take_host_write_events(),
+        vec![
+            build_test_copy_event("c", b"first"),
+            build_test_copy_event("p", b"second"),
+            build_test_copy_event("q", b"third"),
         ]
-        .concat()
     );
 }
 
@@ -1537,64 +1568,65 @@ fn a_program_notification_and_a_clipboard_copy_never_replace_each_other() {
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
     let notification_bytes = b"\x1b]9;done\x1b\\".to_vec();
 
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"first")));
     assert!(bus.queue_host_write(
         subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"first")
+        HostWrite::ProgramNotification {
+            host_write_bytes: notification_bytes.clone()
+        }
     ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_program_notification(notification_bytes.clone())
-    ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"second")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"second")));
 
-    let mut expected_bytes = notification_bytes.clone();
-    expected_bytes.extend_from_slice(&encode_osc52_copy("c", b"second"));
-    assert_eq!(writer_handoff.take_host_write_bytes(), expected_bytes);
+    assert_eq!(
+        writer_handoff.take_host_write_events(),
+        vec![
+            SessionEvent::HostWrite {
+                host_write_bytes: notification_bytes.clone(),
+            },
+            build_test_copy_event("c", b"second"),
+        ]
+    );
 
     assert!(bus.queue_host_write(
         subscriber_id,
-        &HostWrite::from_program_notification(notification_bytes.clone())
+        HostWrite::ProgramNotification {
+            host_write_bytes: notification_bytes.clone()
+        }
     ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("p", b"third")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("p", b"third")));
 
-    let mut expected_bytes = notification_bytes;
-    expected_bytes.extend_from_slice(&encode_osc52_copy("p", b"third"));
-    assert_eq!(writer_handoff.take_host_write_bytes(), expected_bytes);
+    assert_eq!(
+        writer_handoff.take_host_write_events(),
+        vec![
+            SessionEvent::HostWrite {
+                host_write_bytes: notification_bytes,
+            },
+            build_test_copy_event("p", b"third"),
+        ]
+    );
 }
 
 #[test]
 fn a_host_write_after_the_wake_is_read_queues_a_new_wake() {
     let mut bus = EventBus::new();
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"first")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"first")));
     assert_eq!(subscriber_receiver.try_recv(), Ok(Delivery::HostWrite));
     writer_handoff.clear_queued_wake();
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        encode_osc52_copy("c", b"first")
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"first")]
     );
 
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"second")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"second")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![Delivery::HostWrite]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        encode_osc52_copy("c", b"second")
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"second")]
     );
 }
 
@@ -1602,26 +1634,20 @@ fn a_host_write_after_the_wake_is_read_queues_a_new_wake() {
 fn a_host_write_past_the_limit_beside_other_targets_is_refused_and_queues_no_wake() {
     let mut bus = EventBus::new();
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    let waiting_host_write =
-        HostWrite::from_clipboard_copy("c", &vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT]);
-    let refused_host_write = HostWrite::from_clipboard_copy("p", b"bcd");
-    assert_eq!(
-        waiting_host_write.host_write_bytes.len() + refused_host_write.host_write_bytes.len(),
-        MAX_HOST_WRITE_BYTE_COUNT + 1
-    );
-    assert!(bus.queue_host_write(subscriber_id, &waiting_host_write));
+    let waiting_copied_bytes = vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT];
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", &waiting_copied_bytes)));
     assert_eq!(subscriber_receiver.try_recv(), Ok(Delivery::HostWrite));
     writer_handoff.clear_queued_wake();
 
-    assert!(!bus.queue_host_write(subscriber_id, &refused_host_write));
+    assert!(!bus.queue_host_write(subscriber_id, build_test_copy("p", b"bcde")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         Vec::new()
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        waiting_host_write.host_write_bytes
+        writer_handoff.take_host_write_events(),
+        build_test_copy_events_of_two_runs("c", &waiting_copied_bytes)
     );
 }
 
@@ -1629,24 +1655,33 @@ fn a_host_write_past_the_limit_beside_other_targets_is_refused_and_queues_no_wak
 fn waiting_host_writes_up_to_the_limit_keep_every_byte() {
     let mut bus = EventBus::new();
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    let waiting_host_write =
-        HostWrite::from_clipboard_copy("c", &vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT]);
-    let kept_host_write = HostWrite::from_clipboard_copy("", b"bcd");
-    assert_eq!(
-        waiting_host_write.host_write_bytes.len() + kept_host_write.host_write_bytes.len(),
-        MAX_HOST_WRITE_BYTE_COUNT
-    );
-    assert!(bus.queue_host_write(subscriber_id, &waiting_host_write));
+    let waiting_copied_bytes = vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT];
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", &waiting_copied_bytes)));
 
-    assert!(bus.queue_host_write(subscriber_id, &kept_host_write));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("p", b"bcd")));
+
+    let mut expected_events = build_test_copy_events_of_two_runs("c", &waiting_copied_bytes);
+    expected_events.push(build_test_copy_event("p", b"bcd"));
+    assert_eq!(writer_handoff.take_host_write_events(), expected_events);
+}
+
+#[test]
+fn a_program_notification_past_the_limit_beside_a_waiting_copy_is_refused() {
+    let mut bus = EventBus::new();
+    let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
+    let waiting_copied_bytes = vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT];
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", &waiting_copied_bytes)));
+
+    assert!(!bus.queue_host_write(
+        subscriber_id,
+        HostWrite::ProgramNotification {
+            host_write_bytes: b"\x1b]9;\x07".to_vec(),
+        }
+    ));
 
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        [
-            waiting_host_write.host_write_bytes,
-            kept_host_write.host_write_bytes
-        ]
-        .concat()
+        writer_handoff.take_host_write_events(),
+        build_test_copy_events_of_two_runs("c", &waiting_copied_bytes)
     );
 }
 
@@ -1654,20 +1689,16 @@ fn waiting_host_writes_up_to_the_limit_keep_every_byte() {
 fn a_host_write_for_the_same_targets_replaces_the_waiting_one_past_the_limit() {
     let mut bus = EventBus::new();
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    let waiting_host_write =
-        HostWrite::from_clipboard_copy("c", &vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT]);
-    let replacing_host_write = HostWrite::from_clipboard_copy("c", b"bcd");
-    assert_eq!(
-        waiting_host_write.host_write_bytes.len() + replacing_host_write.host_write_bytes.len(),
-        MAX_HOST_WRITE_BYTE_COUNT + 1
-    );
-    assert!(bus.queue_host_write(subscriber_id, &waiting_host_write));
+    assert!(bus.queue_host_write(
+        subscriber_id,
+        build_test_copy("c", &vec![b'a'; NEAR_LIMIT_COPIED_BYTE_COUNT])
+    ));
 
-    assert!(bus.queue_host_write(subscriber_id, &replacing_host_write));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"bcde")));
 
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        encode_osc52_copy("c", b"bcd")
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"bcde")]
     );
 }
 
@@ -1675,27 +1706,17 @@ fn a_host_write_for_the_same_targets_replaces_the_waiting_one_past_the_limit() {
 fn a_host_write_replaces_only_the_waiting_ones_for_the_same_targets_in_any_order() {
     let mut bus = EventBus::new();
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("pc", b"first")
-    ));
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"second")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("pc", b"first")));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"second")));
 
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("cp", b"third")
-    ));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("cp", b"third")));
 
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        [
-            encode_osc52_copy("c", b"second"),
-            encode_osc52_copy("cp", b"third")
+        writer_handoff.take_host_write_events(),
+        vec![
+            build_test_copy_event("c", b"second"),
+            build_test_copy_event("cp", b"third")
         ]
-        .concat()
     );
 }
 
@@ -1703,15 +1724,13 @@ fn a_host_write_replaces_only_the_waiting_ones_for_the_same_targets_in_any_order
 fn a_host_write_longer_than_the_limit_with_nothing_waiting_waits_whole() {
     let mut bus = EventBus::new();
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    let copied_bytes = build_counting_bytes(MAX_HOST_WRITE_BYTE_COUNT);
-    let host_write = HostWrite::from_clipboard_copy("c", &copied_bytes);
-    assert!(host_write.host_write_bytes.len() > MAX_HOST_WRITE_BYTE_COUNT);
+    let copied_bytes = build_counting_bytes(MAX_WAITING_HOST_WRITE_BYTE_COUNT + 1);
 
-    assert!(bus.queue_host_write(subscriber_id, &host_write));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", &copied_bytes)));
 
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        encode_osc52_copy("c", &copied_bytes)
+        writer_handoff.take_host_write_events(),
+        build_test_copy_events_of_two_runs("c", &copied_bytes)
     );
 }
 
@@ -1719,19 +1738,14 @@ fn a_host_write_longer_than_the_limit_with_nothing_waiting_waits_whole() {
 fn a_host_write_longer_than_the_limit_replaces_the_waiting_one_for_the_same_targets() {
     let mut bus = EventBus::new();
     let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
-    let copied_bytes = build_counting_bytes(MAX_HOST_WRITE_BYTE_COUNT);
-    let host_write = HostWrite::from_clipboard_copy("c", &copied_bytes);
-    assert!(host_write.host_write_bytes.len() > MAX_HOST_WRITE_BYTE_COUNT);
-    assert!(bus.queue_host_write(
-        subscriber_id,
-        &HostWrite::from_clipboard_copy("c", b"older")
-    ));
+    let copied_bytes = build_counting_bytes(MAX_WAITING_HOST_WRITE_BYTE_COUNT + 1);
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"older")));
 
-    assert!(bus.queue_host_write(subscriber_id, &host_write));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", &copied_bytes)));
 
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        encode_osc52_copy("c", &copied_bytes)
+        writer_handoff.take_host_write_events(),
+        build_test_copy_events_of_two_runs("c", &copied_bytes)
     );
 }
 
@@ -1740,13 +1754,16 @@ fn a_host_write_for_an_unknown_subscriber_is_refused() {
     let mut bus = EventBus::new();
     let (_subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
 
-    assert!(!bus.queue_host_write(SubscriberId::new(), &build_clipboard_host_write()));
+    assert!(!bus.queue_host_write(SubscriberId::new(), build_test_copy("c", b"hello")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<_>>(),
         Vec::<Delivery>::new()
     );
-    assert_eq!(writer_handoff.take_host_write_bytes(), Vec::<u8>::new());
+    assert_eq!(
+        writer_handoff.take_host_write_events(),
+        Vec::<SessionEvent>::new()
+    );
     assert_eq!(bus.count_subscribers(), 1);
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
 }
@@ -1758,21 +1775,24 @@ fn a_full_queue_drops_only_the_wake_and_the_next_host_write_queues_one() {
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
     fill_to_capacity(&mut bus, tab_id);
 
-    assert!(bus.queue_host_write(subscriber_id, &build_clipboard_host_write()));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"hello")));
 
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![build_test_placement_delivery(tab_id); SUBSCRIBER_QUEUE_CAPACITY]
     );
-    assert!(bus.queue_host_write(subscriber_id, &HostWrite::from_clipboard_copy("p", b"next")));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("p", b"next")));
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![Delivery::HostWrite]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        [CLIPBOARD_WRITE_BYTES, &encode_osc52_copy("p", b"next")].concat()
+        writer_handoff.take_host_write_events(),
+        vec![
+            build_test_copy_event("c", b"hello"),
+            build_test_copy_event("p", b"next"),
+        ]
     );
 }
 
@@ -1788,15 +1808,15 @@ fn a_desynced_subscriber_with_room_on_its_queue_takes_the_wake() {
         SUBSCRIBER_QUEUE_CAPACITY
     );
 
-    assert!(bus.queue_host_write(subscriber_id, &build_clipboard_host_write()));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"hello")));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![Delivery::HostWrite]
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        CLIPBOARD_WRITE_BYTES
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"hello")]
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), vec![subscriber_id]);
 }
@@ -1808,7 +1828,7 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
     let (subscriber_id, subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
     fill_to_capacity(&mut bus, tab_id);
     bus.publish(&build_second_test_placement_event(tab_id));
-    assert!(bus.queue_host_write(subscriber_id, &build_clipboard_host_write()));
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", b"hello")));
     assert_eq!(
         subscriber_receiver.try_recv(),
         Ok(build_test_placement_delivery(tab_id))
@@ -1846,8 +1866,8 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
         })
     );
     assert_eq!(
-        writer_handoff.take_host_write_bytes(),
-        CLIPBOARD_WRITE_BYTES
+        writer_handoff.take_host_write_events(),
+        vec![build_test_copy_event("c", b"hello")]
     );
 }
 
@@ -1857,7 +1877,7 @@ fn a_subscriber_whose_receiver_is_gone_is_removed_by_the_host_write() {
     let (subscriber_id, subscriber_receiver, _writer_handoff) = subscribe_live(&mut bus);
     drop(subscriber_receiver);
 
-    assert!(!bus.queue_host_write(subscriber_id, &build_clipboard_host_write()));
+    assert!(!bus.queue_host_write(subscriber_id, build_test_copy("c", b"hello")));
 
     assert!(!bus.has_subscriber(subscriber_id));
     assert_eq!(bus.count_subscribers(), 0);
@@ -1870,57 +1890,59 @@ fn a_host_write_wake_has_no_wire_frame() {
 }
 
 #[test]
-fn a_host_write_within_one_frame_becomes_one_host_write_frame() {
+fn an_empty_copy_becomes_one_empty_frame() {
     assert_eq!(
-        build_wire_host_write_events(CLIPBOARD_WRITE_BYTES).collect::<Vec<SessionEvent>>(),
-        vec![SessionEvent::HostWrite {
-            host_write_bytes: CLIPBOARD_WRITE_BYTES.to_vec(),
-        }]
+        take_events_of_one_copy(b""),
+        vec![build_test_copy_event("c", b"")]
     );
 }
 
 #[test]
-fn an_empty_host_write_becomes_one_empty_host_write_frame() {
+fn a_copy_of_exactly_one_frame_becomes_one_frame() {
+    let copied_bytes = build_counting_bytes(MAX_CLIPBOARD_COPY_PART_BYTE_COUNT);
+
     assert_eq!(
-        build_wire_host_write_events(b"").collect::<Vec<SessionEvent>>(),
-        vec![SessionEvent::HostWrite {
-            host_write_bytes: Vec::new(),
-        }]
+        take_events_of_one_copy(&copied_bytes),
+        vec![build_test_copy_event("c", &copied_bytes)]
     );
 }
 
 #[test]
-fn a_host_write_of_exactly_one_frame_becomes_one_host_write_frame() {
-    let host_write_bytes = build_counting_bytes(MAX_HOST_WRITE_BYTE_COUNT);
+fn a_copy_past_one_frame_becomes_full_parts_then_the_rest() {
+    let copied_bytes = build_counting_bytes(2 * MAX_CLIPBOARD_COPY_PART_BYTE_COUNT + 5);
 
     assert_eq!(
-        build_wire_host_write_events(&host_write_bytes).collect::<Vec<SessionEvent>>(),
-        vec![SessionEvent::HostWrite {
-            host_write_bytes: host_write_bytes.clone(),
-        }]
-    );
-}
-
-#[test]
-fn a_host_write_past_one_frame_becomes_full_parts_then_the_rest() {
-    let host_write_bytes = build_counting_bytes(2 * MAX_HOST_WRITE_BYTE_COUNT + 5);
-
-    assert_eq!(
-        build_wire_host_write_events(&host_write_bytes).collect::<Vec<SessionEvent>>(),
+        take_events_of_one_copy(&copied_bytes),
         vec![
-            SessionEvent::HostWritePart {
-                host_write_bytes: host_write_bytes[..MAX_HOST_WRITE_BYTE_COUNT].to_vec(),
+            SessionEvent::ClipboardCopyPart {
+                copied_bytes: copied_bytes[..MAX_CLIPBOARD_COPY_PART_BYTE_COUNT].to_vec(),
             },
-            SessionEvent::HostWritePart {
-                host_write_bytes: host_write_bytes
-                    [MAX_HOST_WRITE_BYTE_COUNT..2 * MAX_HOST_WRITE_BYTE_COUNT]
+            SessionEvent::ClipboardCopyPart {
+                copied_bytes: copied_bytes
+                    [MAX_CLIPBOARD_COPY_PART_BYTE_COUNT..2 * MAX_CLIPBOARD_COPY_PART_BYTE_COUNT]
                     .to_vec(),
             },
-            SessionEvent::HostWrite {
-                host_write_bytes: host_write_bytes[2 * MAX_HOST_WRITE_BYTE_COUNT..].to_vec(),
-            },
+            build_test_copy_event("c", &copied_bytes[2 * MAX_CLIPBOARD_COPY_PART_BYTE_COUNT..]),
         ]
     );
+}
+
+#[test]
+fn a_copy_of_exactly_two_frames_becomes_one_part_and_a_full_last_frame() {
+    let copied_bytes = build_counting_bytes(2 * MAX_CLIPBOARD_COPY_PART_BYTE_COUNT);
+
+    assert_eq!(
+        take_events_of_one_copy(&copied_bytes),
+        build_test_copy_events_of_two_runs("c", &copied_bytes)
+    );
+}
+
+/// The frames of one copy of `copied_bytes` to the target `c` that waits alone.
+fn take_events_of_one_copy(copied_bytes: &[u8]) -> Vec<SessionEvent> {
+    let mut bus = EventBus::new();
+    let (subscriber_id, _subscriber_receiver, writer_handoff) = subscribe_live(&mut bus);
+    assert!(bus.queue_host_write(subscriber_id, build_test_copy("c", copied_bytes)));
+    writer_handoff.take_host_write_events()
 }
 
 #[test]

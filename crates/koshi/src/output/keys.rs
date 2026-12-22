@@ -125,7 +125,7 @@ pub fn render_keys_list(
     let is_layer_listed = |layer_origin: koshi_config::conflict::LayerOrigin| {
         listed_layer_origin.is_none_or(|listed_layer_origin| listed_layer_origin == layer_origin)
     };
-    let are_defaults_listed = is_layer_listed(koshi_config::conflict::LayerOrigin::Defaults);
+    let has_listed_defaults = is_layer_listed(koshi_config::conflict::LayerOrigin::Defaults);
     let mut key_bindings: Vec<KeyBindingSummary> = Vec::new();
     for (mode_name, merged_mode_keymap) in &keymap_view.merged_keymap.mode_keymap_by_name {
         if requested_input_mode_name.is_some_and(|requested_input_mode_name| {
@@ -144,7 +144,7 @@ pub fn render_keys_list(
                 binding_source: merged_binding.layer_origin.to_string(),
             });
         }
-        if !are_defaults_listed {
+        if !has_listed_defaults {
             continue;
         }
         for (key_sequence, default_binding) in &merged_mode_keymap.default_bindings_by_key_sequence

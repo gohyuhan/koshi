@@ -31,7 +31,6 @@ use koshi_core::ids::{ClientId, CommandId};
 use koshi_core::process::ExitStatus;
 #[cfg(unix)]
 use koshi_ipc::endpoint::EndpointFile;
-#[cfg(unix)]
 use koshi_ipc::event::SessionEvent;
 #[cfg(unix)]
 use koshi_ipc::protocol::{
@@ -492,15 +491,18 @@ fn a_copy_applied_while_the_swap_runs_reaches_the_clients_own_terminal() {
 
     apply_queued_runtime_events(&mut server, DetachPolicy::Apply);
 
-    // base64("hello") = aGVsbG8=
     let host_write_wake_count = take_waiting_deliveries(&attached_client.deliveries)
         .iter()
         .filter(|delivery| matches!(delivery, Delivery::HostWrite))
         .count();
     assert_eq!(host_write_wake_count, 1);
     assert_eq!(
-        attached_client.writer_handoff.take_host_write_bytes(),
-        b"\x1b]52;c;aGVsbG8=\x07".to_vec()
+        attached_client.writer_handoff.take_host_write_events(),
+        vec![SessionEvent::ClipboardCopyRequested {
+            pane_id,
+            clipboard_targets: "c".to_string(),
+            copied_bytes: b"hello".to_vec(),
+        }]
     );
 }
 

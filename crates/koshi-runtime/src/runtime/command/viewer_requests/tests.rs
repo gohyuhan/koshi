@@ -499,7 +499,7 @@ fn local_pane_output_read_waits_for_its_copy_and_the_receiving_terminal() {
         .insert(pane_id, client_id);
     let (delivery_receiver, _writer_handoff) = runtime.subscribe(client_id, 60, None);
     runtime.handle_attach_answer_received(client_id);
-    runtime.copy_to_clipboard(client_id, "hi");
+    runtime.copy_to_clipboard(client_id, pane_id, "hi".to_owned());
     assert!(runtime
         .read_clipboard_from_pane_output(pane_id, "c".to_owned())
         .is_none());

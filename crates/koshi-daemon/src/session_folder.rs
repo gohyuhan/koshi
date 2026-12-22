@@ -1166,7 +1166,7 @@ impl SessionFolder {
     }
 
     /// Whether `verifier` is the stored EXCLUSIVE create verifier of `entry_id`.
-    pub fn exclusive_create_verifier_matches(&self, entry_id: u64, verifier: u64) -> bool {
+    pub fn is_exclusive_create_verifier(&self, entry_id: u64, verifier: u64) -> bool {
         match std::fs::read(self.exclusive_create_verifier_path(entry_id)) {
             Ok(bytes) => bytes.len() == 8 && bytes == verifier.to_be_bytes(),
             Err(_) => false,
@@ -1562,7 +1562,7 @@ impl SessionFolder {
         if self.shared.local_store.lookup(&path_names).is_some() {
             return Ok(());
         }
-        let did_finish = self
+        let has_finished_write = self
             .shared
             .spool
             .finish_path(&path_names, |finished_write| {
@@ -1583,7 +1583,7 @@ impl SessionFolder {
                 }
                 spool::SpoolFinishError::Finish(session_error) => session_error,
             })?;
-        if did_finish {
+        if has_finished_write {
             self.shared.wake_outbox_sender();
         }
         Ok(())
@@ -1977,7 +1977,7 @@ impl SessionFolder {
             if self
                 .shared
                 .local_store
-                .rename_would_collide(&from_path_names, &to_path_names)
+                .has_rename_collision(&from_path_names, &to_path_names)
             {
                 return Err(SessionFolderError::Refused(FileServiceRefusal::Exists));
             }
@@ -3147,7 +3147,7 @@ impl SessionFolder {
                         block_index: fetch_block_index,
                     };
                     if claims.contains(&key)
-                        || self.shared.range_cache.contains_block(
+                        || self.shared.range_cache.has_block(
                             &path_names,
                             version,
                             fetch_block_index,

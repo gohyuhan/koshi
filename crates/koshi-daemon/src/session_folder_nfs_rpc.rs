@@ -416,7 +416,7 @@ fn handle_nfs_call(
                     return Some(writer.into_bytes());
                 }
             }
-            if sattr.sets_unsupported_attribute() {
+            if sattr.has_unsupported_attribute() {
                 writer.write_u32(NFS3ERR_NOTSUPP);
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
@@ -722,7 +722,7 @@ fn handle_nfs_call(
                         let verifier = exclusive_verifier.unwrap_or(0);
                         let is_same_create = found.attributes.entry_kind
                             == FileEntryKind::RegularFile
-                            && folder.exclusive_create_verifier_matches(found.entry_id, verifier);
+                            && folder.is_exclusive_create_verifier(found.entry_id, verifier);
                         if !is_same_create {
                             write_create_failure(
                                 &mut writer,
@@ -1404,7 +1404,7 @@ struct Sattr3 {
 }
 
 impl Sattr3 {
-    fn sets_unsupported_attribute(&self) -> bool {
+    fn has_unsupported_attribute(&self) -> bool {
         self.uid.is_some() || self.gid.is_some()
     }
 }
@@ -1530,8 +1530,8 @@ impl XdrWriter {
         self.bytes.extend_from_slice(&encoded_number.to_be_bytes());
     }
 
-    fn write_bool(&mut self, encoded_flag: bool) {
-        self.write_u32(u32::from(encoded_flag));
+    fn write_bool(&mut self, is_set: bool) {
+        self.write_u32(u32::from(is_set));
     }
 
     fn write_opaque(&mut self, opaque_bytes: &[u8]) {

@@ -79,7 +79,7 @@ pub(crate) struct FileServiceWatchRegistry {
     next_connection_number: AtomicU64,
     locked_registry: Mutex<LockedWatchRegistry>,
     raw_event_sender: SyncSender<notify::Result<Event>>,
-    raw_event_queue_overflowed: Arc<AtomicBool>,
+    has_raw_event_queue_overflowed: Arc<AtomicBool>,
     /// How many `update_paths` batches the registry ran.
     #[cfg(test)]
     pub(crate) update_paths_call_count: std::sync::atomic::AtomicUsize,
@@ -199,17 +199,17 @@ fn lock_registry(
 }
 
 /// Enqueue one raw notify event for the drain thread. A full queue
-/// sets `raw_event_queue_overflowed`. This function takes no
+/// sets `has_raw_event_queue_overflowed`. This function takes no
 /// registry lock.
 fn enqueue_raw_event(
     raw_event_sender: &SyncSender<notify::Result<Event>>,
-    raw_event_queue_overflowed: &AtomicBool,
+    has_raw_event_queue_overflowed: &AtomicBool,
     event_result: notify::Result<Event>,
 ) {
     match raw_event_sender.try_send(event_result) {
         Ok(()) => {}
         Err(TrySendError::Full(_unused_event)) => {
-            raw_event_queue_overflowed.store(true, Ordering::SeqCst);
+            has_raw_event_queue_overflowed.store(true, Ordering::SeqCst);
         }
         Err(TrySendError::Disconnected(_unused_event)) => {}
     }
@@ -220,13 +220,13 @@ fn enqueue_raw_event(
 fn run_raw_event_drain(
     registry: Weak<FileServiceWatchRegistry>,
     raw_event_receiver: std::sync::mpsc::Receiver<notify::Result<Event>>,
-    raw_event_queue_overflowed: Arc<AtomicBool>,
+    has_raw_event_queue_overflowed: Arc<AtomicBool>,
 ) {
     while let Ok(event_result) = raw_event_receiver.recv() {
         let Some(registry) = registry.upgrade() else {
             break;
         };
-        if registry.handle_raw_event_queue_overflow(&raw_event_queue_overflowed) {
+        if registry.handle_raw_event_queue_overflow(&has_raw_event_queue_overflowed) {
             continue;
         }
         registry.handle_raw_event(event_result);
@@ -246,14 +246,18 @@ pub(crate) fn create_watch_registry_with_limit(
     watch_limit: usize,
 ) -> Arc<FileServiceWatchRegistry> {
     let (raw_event_sender, raw_event_receiver) = sync_channel(MAX_RAW_EVENT_COUNT);
-    let raw_event_queue_overflowed = Arc::new(AtomicBool::new(false));
+    let has_raw_event_queue_overflowed = Arc::new(AtomicBool::new(false));
     Arc::new_cyclic(|drain_registry: &Weak<FileServiceWatchRegistry>| {
         let drain_registry = Weak::clone(drain_registry);
-        let drain_queue_overflowed = Arc::clone(&raw_event_queue_overflowed);
+        let has_drain_queue_overflowed = Arc::clone(&has_raw_event_queue_overflowed);
         let drain_spawn_result = std::thread::Builder::new()
             .name("koshi-file-service-watch-drain".to_string())
             .spawn(move || {
-                run_raw_event_drain(drain_registry, raw_event_receiver, drain_queue_overflowed)
+                run_raw_event_drain(
+                    drain_registry,
+                    raw_event_receiver,
+                    has_drain_queue_overflowed,
+                )
             });
         let effective_watch_limit = match drain_spawn_result {
             Ok(_drain_thread) => watch_limit,
@@ -277,7 +281,7 @@ pub(crate) fn create_watch_registry_with_limit(
                 system_watcher: None,
             }),
             raw_event_sender,
-            raw_event_queue_overflowed,
+            has_raw_event_queue_overflowed,
             #[cfg(test)]
             update_paths_call_count: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -883,7 +887,7 @@ impl FileServiceWatchRegistry {
         if ensure_system_watcher(
             locked_registry,
             &self.raw_event_sender,
-            &self.raw_event_queue_overflowed,
+            &self.has_raw_event_queue_overflowed,
         ) {
             let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
                 return;
@@ -1043,8 +1047,8 @@ impl FileServiceWatchRegistry {
 
     /// Consume one raw queue overflow flag. Answers whether the
     /// flag stood. A standing flag marks every connection lost.
-    fn handle_raw_event_queue_overflow(&self, raw_event_queue_overflowed: &AtomicBool) -> bool {
-        if raw_event_queue_overflowed.swap(false, Ordering::SeqCst) {
+    fn handle_raw_event_queue_overflow(&self, has_raw_event_queue_overflowed: &AtomicBool) -> bool {
+        if has_raw_event_queue_overflowed.swap(false, Ordering::SeqCst) {
             self.mark_every_connection_lost();
             true
         } else {
@@ -1166,15 +1170,19 @@ fn unwatch_folder_path(locked_registry: &mut LockedWatchRegistry, watch_path: &P
 fn ensure_system_watcher(
     locked_registry: &mut LockedWatchRegistry,
     raw_event_sender: &SyncSender<notify::Result<Event>>,
-    raw_event_queue_overflowed: &Arc<AtomicBool>,
+    has_raw_event_queue_overflowed: &Arc<AtomicBool>,
 ) -> bool {
     if locked_registry.system_watcher.is_some() {
         return true;
     }
     let callback_sender = raw_event_sender.clone();
-    let callback_overflowed = Arc::clone(raw_event_queue_overflowed);
+    let has_callback_queue_overflowed = Arc::clone(has_raw_event_queue_overflowed);
     match notify::recommended_watcher(move |event_result: notify::Result<Event>| {
-        enqueue_raw_event(&callback_sender, &callback_overflowed, event_result);
+        enqueue_raw_event(
+            &callback_sender,
+            &has_callback_queue_overflowed,
+            event_result,
+        );
     }) {
         Ok(system_watcher) => {
             locked_registry.system_watcher = Some(system_watcher);

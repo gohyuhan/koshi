@@ -97,7 +97,7 @@ impl RecordedFileIdentity {
     /// Whether `entry_stat` is the recorded file. With a recorded birth
     /// time, the file number and the birth time decide. With none, the
     /// volume number and the file number decide.
-    pub(crate) fn matches_entry_stat(&self, entry_stat: &EntryStat) -> bool {
+    pub(crate) fn is_matching_entry_stat(&self, entry_stat: &EntryStat) -> bool {
         if entry_stat.file_number != self.file_number {
             return false;
         }
@@ -681,7 +681,7 @@ fn replay_renaming_by_link_record(
         [(&from_folder, from_entry_name), (&to_folder, to_entry_name)]
     {
         match find_entry_in_change_folder(change_folder, entry_name) {
-            Ok(entry_stat) if source_identity.matches_entry_stat(&entry_stat) => {}
+            Ok(entry_stat) if source_identity.is_matching_entry_stat(&entry_stat) => {}
             Ok(_) | Err(FileServiceRefusal::NotFound) => return ReplayOutcome::Discarded,
             Err(_) => return ReplayOutcome::Deferred,
         }
@@ -729,7 +729,7 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
     };
     if !in_place_record
         .target_identity
-        .matches_entry_stat(&entry_stat)
+        .is_matching_entry_stat(&entry_stat)
     {
         tracing::warn!("a write journal target identity differs at replay");
         return ReplayOutcome::Discarded;

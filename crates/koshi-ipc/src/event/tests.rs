@@ -1,8 +1,8 @@
 //! Tests for the client event stream's wire form: every frame survives an
 //! encode/decode round trip with every field intact, the encodings are the ones
 //! this protocol version pins, a field this build does not know is ignored,
-//! a frame this build has no name for reads as unknown, and a host write frame
-//! of [`MAX_HOST_WRITE_BYTE_COUNT`] bytes fits one frame.
+//! a frame this build has no name for reads as unknown, and a clipboard copy
+//! event of [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`] bytes fits one frame.
 
 use std::num::NonZeroU32;
 
@@ -22,6 +22,7 @@ use crate::protocol::tests::{
     build_fixed_notification_queue_json, build_fixed_session_notification_queue,
     build_fixed_test_uuid,
 };
+use crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
 
 use super::*;
 
@@ -335,10 +336,10 @@ fn a_mouse_answer_survives_a_round_trip_field_for_field() {
 
 #[test]
 fn a_host_write_survives_a_round_trip() {
-    // An OSC 52 copy of "hello": a byte over 127 and a control byte, so a
-    // spelling that mangled either shows up here.
+    // A byte over 127 and a control byte: a spelling that mangled either shows
+    // up here.
     let expected_event = SessionEvent::HostWrite {
-        host_write_bytes: b"\x1b]52;c;aGVsbG8=\x07\xc3\xa9".to_vec(),
+        host_write_bytes: b"\x1b]9;hi\x07\xc3\xa9".to_vec(),
     };
 
     let serialized_event_json = serde_json::to_string(&expected_event).expect("event encodes");
@@ -348,10 +349,7 @@ fn a_host_write_survives_a_round_trip() {
     assert_eq!(
         decoded_event,
         SessionEvent::HostWrite {
-            host_write_bytes: vec![
-                0x1b, b']', b'5', b'2', b';', b'c', b';', b'a', b'G', b'V', b's', b'b', b'G', b'8',
-                b'=', 0x07, 0xc3, 0xa9,
-            ],
+            host_write_bytes: vec![0x1b, b']', b'9', b';', b'h', b'i', 0x07, 0xc3, 0xa9],
         }
     );
     assert_eq!(decoded_event, expected_event);
@@ -608,11 +606,24 @@ fn the_payload_frames_wire_shape_belongs_to_this_protocol_version() {
         json!({ "HostWrite": { "host_write_bytes": "G13DqQ==" } })
     );
     assert_eq!(
-        serde_json::to_value(SessionEvent::HostWritePart {
-            host_write_bytes: vec![0x1b, b']', 0xc3, 0xa9],
+        serde_json::to_value(SessionEvent::ClipboardCopyPart {
+            copied_bytes: vec![0x1b, b']', 0xc3, 0xa9],
         })
         .expect("event encodes"),
-        json!({ "HostWritePart": { "host_write_bytes": "G13DqQ==" } })
+        json!({ "ClipboardCopyPart": { "copied_bytes": "G13DqQ==" } })
+    );
+    assert_eq!(
+        serde_json::to_value(SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            clipboard_targets: "cp".to_string(),
+            copied_bytes: b"hi".to_vec(),
+        })
+        .expect("event encodes"),
+        json!({ "ClipboardCopyRequested": {
+            "pane_id": build_fixed_test_uuid().to_string(),
+            "clipboard_targets": "cp",
+            "copied_bytes": "aGk="
+        } })
     );
 }
 
@@ -737,8 +748,13 @@ fn numeric_fields_round_trip_at_their_extremes() {
         SessionEvent::HostWrite {
             host_write_bytes: vec![0, 255],
         },
-        SessionEvent::HostWritePart {
-            host_write_bytes: vec![0, 255],
+        SessionEvent::ClipboardCopyPart {
+            copied_bytes: vec![0, 255],
+        },
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::new(),
+            clipboard_targets: String::new(),
+            copied_bytes: vec![0, 255],
         },
     ];
 
@@ -952,61 +968,26 @@ fn write_session_event_frame(session_event: &SessionEvent) -> Result<Vec<u8>, Ip
 }
 
 #[test]
-fn host_write_frames_of_the_largest_size_fit_one_frame() {
-    let host_write_part = SessionEvent::HostWritePart {
-        host_write_bytes: vec![0xff; MAX_HOST_WRITE_BYTE_COUNT],
+fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
+    let clipboard_copy_part = SessionEvent::ClipboardCopyPart {
+        copied_bytes: vec![0xff; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
     };
-    let host_write = SessionEvent::HostWrite {
-        host_write_bytes: vec![0xff; MAX_HOST_WRITE_BYTE_COUNT],
+    let clipboard_copy = SessionEvent::ClipboardCopyRequested {
+        pane_id: PaneId::new(),
+        clipboard_targets: "01234567cpqs".to_string(),
+        copied_bytes: vec![0xff; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
     };
 
     assert_eq!(
-        serde_json::to_vec(&host_write_part)
-            .expect("event encodes")
-            .len(),
-        16_777_213
-    );
-    assert_eq!(
-        serde_json::to_vec(&host_write)
-            .expect("event encodes")
-            .len(),
-        16_777_209
-    );
-    assert_eq!(
-        write_session_event_frame(&host_write_part)
+        write_session_event_frame(&clipboard_copy_part)
             .expect("the largest part fits one frame")
             .len(),
-        4 + 16_777_213
+        4 + 16_777_037
     );
     assert_eq!(
-        write_session_event_frame(&host_write)
-            .expect("the largest final write fits one frame")
+        write_session_event_frame(&clipboard_copy)
+            .expect("the largest copy with every target fits one frame")
             .len(),
-        4 + 16_777_209
-    );
-}
-
-#[test]
-fn a_host_write_part_three_bytes_past_the_largest_size_is_refused_by_the_frame_limit() {
-    let host_write_part = SessionEvent::HostWritePart {
-        host_write_bytes: vec![0xff; MAX_HOST_WRITE_BYTE_COUNT + 3],
-    };
-
-    assert_eq!(
-        serde_json::to_vec(&host_write_part)
-            .expect("event encodes")
-            .len(),
-        16_777_217
-    );
-    let Err(IpcError::FrameTooLarge {
-        maximum_frame_byte_count,
-        ..
-    }) = write_session_event_frame(&host_write_part)
-    else {
-        panic!("a part three bytes past the largest one must not fit one frame");
-    };
-    assert_eq!(
-        maximum_frame_byte_count,
-        crate::transport::MAX_FRAME_BYTE_COUNT
+        4 + 16_777_126
     );
 }

@@ -254,14 +254,14 @@ impl Server {
     /// may no longer: a newly eligible client takes the current set at
     /// once when one exists, and a client that stopped being eligible
     /// stops the scan when no eligible client is left.
-    /// `was_port_detection_eligible` names its state before the change.
+    /// `is_port_detection_eligible_before_change` names its state before the change.
     pub(crate) fn note_client_port_detection_eligibility_change(
         &mut self,
         client_id: ClientId,
-        was_port_detection_eligible: bool,
+        is_port_detection_eligible_before_change: bool,
     ) {
         let is_now_eligible = self.is_client_eligible_for_port_detection(client_id);
-        if is_now_eligible && !was_port_detection_eligible {
+        if is_now_eligible && !is_port_detection_eligible_before_change {
             if let Some(pane_listening_ports) = self.pane_listening_ports.clone() {
                 if let Some(subscriber_id) = self.find_subscriber_id_by_client_id(client_id) {
                     let client_pane_listening_ports = self
@@ -274,7 +274,7 @@ impl Server {
                 self.next_port_scan_deadline = Some(Instant::now());
             }
         }
-        if was_port_detection_eligible && !is_now_eligible {
+        if is_port_detection_eligible_before_change && !is_now_eligible {
             self.note_port_detection_eligible_client_lost();
         }
     }

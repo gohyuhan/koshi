@@ -59,7 +59,7 @@ pub(crate) struct FileServiceCallServer {
 
 impl FileServiceCallServer {
     /// Whether `folder_path_names` was listed within the subtree window.
-    fn was_listed_recently(&self, folder_path_names: &[String]) -> bool {
+    fn is_recently_listed(&self, folder_path_names: &[String]) -> bool {
         let last_listed_times = self
             .last_listed_folder_times
             .lock()
@@ -2238,7 +2238,7 @@ fn serve_list_folder_call(
     };
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
-        && server.was_listed_recently(&parent_path_names(&folder_path_names));
+        && server.is_recently_listed(&parent_path_names(&folder_path_names));
     let watch_registry = &server.watch_registry;
     let listing_start_sequence = watch_registry.take_listing_start_sequence();
     let requested_watch_number = watch_registry

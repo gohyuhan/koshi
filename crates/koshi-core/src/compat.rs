@@ -79,6 +79,10 @@ pub struct Surface {
 /// - The `ViewerSocketAnswer` request answers a `ViewerSocketRequested`
 ///   event, and the viewer socket binary frame kind carries agent bytes
 ///   and stream ends. 6 has no such request or frame kind.
+/// - The `ClipboardCopyRequested` and `ClipboardCopyPart` events carry a
+///   copy for the client's clipboard as its pane, targets and bytes. 6
+///   carries it as the `OSC 52` sequence in `HostWrite` and
+///   `HostWritePart`, and 7 has no `HostWritePart`.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A

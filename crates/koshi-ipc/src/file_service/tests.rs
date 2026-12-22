@@ -218,14 +218,14 @@ fn counting_call_handler(counter: Arc<AtomicUsize>) -> CallStreamHandler {
 }
 
 /// Two engines on one link: a file service viewer and a router engine.
-/// `router_is_file_service` stands when the router engine serves calls.
+/// `is_router_file_service` stands when the router engine serves calls.
 fn build_kind_pair(
-    router_is_file_service: bool,
+    is_router_file_service: bool,
 ) -> (ForwardStreamEngine, ForwardStreamEngine, Arc<AtomicUsize>) {
     let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
         .expect("the viewer engine is created");
     let served_call_count = Arc::new(AtomicUsize::new(0));
-    let router_engine = if router_is_file_service {
+    let router_engine = if is_router_file_service {
         ForwardStreamEngine::try_new_file_service(
             ForwardStreamRole::Router,
             Some(counting_call_handler(Arc::clone(&served_call_count))),

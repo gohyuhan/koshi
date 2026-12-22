@@ -14,7 +14,7 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::ids::{ClientId, PaneId, SessionId, SubscriberId};
 use koshi_host::process_tree::{list_process_records, ProcessTreeIndex};
 use koshi_ipc::endpoint::{
-    compute_viewer_socket_address, delete_socket_file, does_viewer_socket_path_fit,
+    compute_viewer_socket_address, delete_socket_file, is_viewer_socket_path_within_limit,
 };
 use koshi_ipc::transport::{Connection, ConnectionCloser, Listener};
 use koshi_ipc::viewer_socket_stream::{ViewerSocketFrame, MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT};
@@ -117,7 +117,7 @@ pub(crate) struct ViewerSockets {
     /// from an older listener is ignored.
     listener_generation: u64,
     /// Set when the listener threads stop accepting.
-    listener_shutdown_flag: Arc<AtomicBool>,
+    is_listener_shut_down: Arc<AtomicBool>,
     /// The accept threads of the listeners this server bound.
     listener_thread_handles: Vec<JoinHandle<()>>,
     /// Accepted connections waiting for the viewer's answer.
@@ -235,7 +235,7 @@ impl Server {
     ) {
         let socket_address =
             compute_viewer_socket_address(runtime_directory_path, session_id, &variable_name);
-        if !does_viewer_socket_path_fit(&socket_address) {
+        if !is_viewer_socket_path_within_limit(&socket_address) {
             return;
         }
         delete_socket_file(&socket_address);
@@ -267,8 +267,8 @@ impl Server {
         let accept_variable_name = variable_name.clone();
         let accept_inbox_sender = inbox_sender;
         let accept_listener_generation = self.viewer_sockets.listener_generation;
-        let listener_shutdown_flag = Arc::clone(&self.viewer_sockets.listener_shutdown_flag);
-        let accept_shutdown_flag = Arc::clone(&listener_shutdown_flag);
+        let is_listener_shut_down = Arc::clone(&self.viewer_sockets.is_listener_shut_down);
+        let is_accept_loop_shut_down = Arc::clone(&is_listener_shut_down);
         let accept_thread = thread::Builder::new()
             .name("koshi-viewer-socket-accept".to_string())
             .spawn(move || {
@@ -279,7 +279,7 @@ impl Server {
                     let connection = match listener.accept() {
                         Ok(connection) => connection,
                         Err(accept_error) => {
-                            if accept_shutdown_flag.load(Ordering::SeqCst) {
+                            if is_accept_loop_shut_down.load(Ordering::SeqCst) {
                                 break;
                             }
                             if accept_failure_warning.record_warning_if_due(Instant::now()) {
@@ -293,7 +293,7 @@ impl Server {
                             continue;
                         }
                     };
-                    if accept_shutdown_flag.load(Ordering::SeqCst) {
+                    if is_accept_loop_shut_down.load(Ordering::SeqCst) {
                         break;
                     }
                     if !matches!(connection.is_peer_same_user(), Ok(true)) {
@@ -315,7 +315,7 @@ impl Server {
                     }
                     if !wait_for_viewer_socket_acknowledgement(
                         &acknowledgement_receiver,
-                        &accept_shutdown_flag,
+                        &is_accept_loop_shut_down,
                     ) {
                         break;
                     }
@@ -354,7 +354,7 @@ impl Server {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stop();
         self.viewer_sockets
-            .listener_shutdown_flag
+            .is_listener_shut_down
             .store(true, Ordering::SeqCst);
         for socket_address in self.viewer_sockets.bound_socket_addresses.clone() {
             let _ = Connection::connect(&socket_address);
@@ -376,7 +376,7 @@ impl Server {
         self.viewer_sockets.runtime_directory_path = None;
         self.viewer_sockets.session_id = None;
         self.viewer_sockets.inbox_sender = None;
-        self.viewer_sockets.listener_shutdown_flag = Arc::new(AtomicBool::new(false));
+        self.viewer_sockets.is_listener_shut_down = Arc::new(AtomicBool::new(false));
         self.viewer_sockets.is_started = false;
     }
 
@@ -802,7 +802,7 @@ impl Server {
         }
 
         let reader_connection_closer = Arc::clone(&connection_closer);
-        let reader_shutdown_flag = Arc::clone(&self.viewer_sockets.listener_shutdown_flag);
+        let is_reader_shut_down = Arc::clone(&self.viewer_sockets.is_listener_shut_down);
         let reader_variable_name = waiting.variable_name.clone();
         let reader_writer_sender = writer_sender.clone();
         let reader_spawn_result = thread::Builder::new()
@@ -827,7 +827,7 @@ impl Server {
                             }
                             if !wait_for_viewer_socket_acknowledgement(
                                 &acknowledgement_receiver,
-                                &reader_shutdown_flag,
+                                &is_reader_shut_down,
                             ) {
                                 break;
                             }
@@ -1056,13 +1056,13 @@ fn write_viewer_socket_protocol_refusal(mut writer: impl Write, variable_name: &
 
 fn wait_for_viewer_socket_acknowledgement(
     acknowledgement_receiver: &mpsc::Receiver<()>,
-    listener_shutdown_flag: &AtomicBool,
+    is_listener_shut_down: &AtomicBool,
 ) -> bool {
     loop {
         match acknowledgement_receiver.recv_timeout(VIEWER_SOCKET_ACK_POLL_INTERVAL) {
             Ok(()) => return true,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if listener_shutdown_flag.load(Ordering::SeqCst) {
+                if is_listener_shut_down.load(Ordering::SeqCst) {
                     return false;
                 }
             }

@@ -1,20 +1,19 @@
 //! Clipboard writes: the copies koshi and the programs in its panes make.
 //!
-//! OSC 52 is the terminal escape that sets the clipboard. It travels to the
-//! **outer terminal** — the program koshi itself runs in — which owns the real
-//! clipboard. The payload is base64. Base64 carries every byte value.
-//!
-//! OSC 52 is the only clipboard koshi writes to. Three copies reach it:
+//! The session writes no clipboard. It sends each copy to one attached client
+//! as a `ClipboardCopyRequested` event with the pane, the targets and the
+//! bytes, and that client writes the clipboard of the machine it runs on.
+//! Three copies travel this way:
 //!
 //! - koshi's own copy of a highlight goes to the client that made it
 //!   (`Server::copy_to_clipboard`);
 //! - an `OSC 52` copy that a program in a pane writes goes to the client the
 //!   session records as the pane's operator (`Server::copy_pane_clipboard_to_clients`);
 //! - a copy that a stand-in clipboard tool, such as `pbcopy`, hands the session
-//!   goes to the pane's operator as an `OSC 52` host write when that client is
-//!   on another machine, or on this machine when the stand-in found no real
-//!   clipboard tool (`Server::route_clipboard_tool_copy`). A client on this
-//!   machine with a real clipboard tool takes the copy through that tool.
+//!   goes to the pane's operator when that client is on another machine, or on
+//!   this machine when the stand-in found no real clipboard tool
+//!   (`Server::route_clipboard_tool_copy`). A client on this machine with a
+//!   real clipboard tool takes the copy through that tool.
 //!
 //! The operator of a pane is the client whose keys, paste, mouse button press,
 //! or key-binding write last reached it, with the label it carried when it
@@ -29,13 +28,11 @@
 //! Example: a client on this machine without a real `pbcopy` types in pane 3,
 //! and a client on another machine presses a mouse button in a program that
 //! reports mouse clicks in pane 3. A `pbcopy` in pane 3 puts its text on the
-//! other machine's clipboard as `OSC 52`, and keeps the text in the session
+//! other machine's clipboard, and keeps the text in the session
 //! for its read stand-ins. With a real local `pbcopy`, the real tool also runs
 //! with the same input, and the local clipboard changes when that tool
 //! succeeds.
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use koshi_core::client::ClientOrigin;
 use koshi_core::clipboard::filter_clipboard_targets;
 use koshi_core::ids::{ClientId, PaneId};
@@ -45,36 +42,21 @@ use koshi_terminal::engine::ClipboardCopy;
 use crate::runtime::bus::HostWrite;
 use crate::server::Server;
 
-/// The OSC 52 sequence that puts `copied_bytes` on the clipboard targets
-/// `clipboard_targets`: `ESC ] 52 ; <clipboard_targets> ; <base64 of
-/// copied_bytes> BEL`.
-///
-/// `"c"` and `hello` → `\x1b]52;c;aGVsbG8=\x07`. `""` and no bytes →
-/// `\x1b]52;;\x07`.
-#[must_use]
-pub(crate) fn encode_osc52_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> Vec<u8> {
-    let base64_byte_count = copied_bytes.len().div_ceil(3) * 4;
-    let mut osc52_sequence = String::with_capacity(
-        "\x1b]52;".len() + clipboard_targets.len() + ";".len() + base64_byte_count + "\x07".len(),
-    );
-    osc52_sequence.push_str("\x1b]52;");
-    osc52_sequence.push_str(clipboard_targets);
-    osc52_sequence.push(';');
-    STANDARD.encode_string(copied_bytes, &mut osc52_sequence);
-    osc52_sequence.push('\x07');
-    osc52_sequence.into_bytes()
-}
-
 impl Server {
-    /// Queue the OSC 52 escape carrying `copied_text` for the target `c`, the
-    /// clipboard, for `client_id`'s outer terminal, as
+    /// Queue `copied_text`, copied in `pane_id`, for the target `c`, the
+    /// clipboard, for `client_id`, as
     /// [`queue_host_write`](Self::queue_host_write) states. An empty
-    /// `copied_text` still queues the sequence. A copy that the client's
-    /// waiting host writes refuse is skipped.
-    pub(crate) fn copy_to_clipboard(&mut self, client_id: ClientId, copied_text: &str) {
+    /// `copied_text` still queues the copy. A copy that the client's waiting
+    /// host writes refuse is skipped.
+    pub(crate) fn copy_to_clipboard(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        copied_text: String,
+    ) {
         self.queue_host_write(
             client_id,
-            &HostWrite::from_clipboard_copy("c", copied_text.as_bytes()),
+            HostWrite::from_clipboard_copy(pane_id, "c", copied_text.into_bytes()),
         );
     }
 
@@ -94,7 +76,7 @@ impl Server {
     pub(crate) fn copy_pane_clipboard_to_clients(
         &mut self,
         pane_id: PaneId,
-        clipboard_copies: &[ClipboardCopy],
+        clipboard_copies: Vec<ClipboardCopy>,
     ) {
         let recipient = match self.find_clipboard_copy_recipient(pane_id) {
             Ok(ClipboardCopyRecipient::Client { client_id, .. }) => Some(client_id),
@@ -113,23 +95,24 @@ impl Server {
                 continue;
             };
             let host_write = HostWrite::from_clipboard_copy(
+                pane_id,
                 &clipboard_copy.clipboard_targets,
-                &clipboard_copy.copied_bytes,
+                clipboard_copy.copied_bytes,
             );
-            self.queue_host_write(client_id, &host_write);
+            self.queue_host_write(client_id, host_write);
         }
     }
 
     /// Route `copied_bytes`, a copy for `clipboard_targets` that a stand-in
     /// clipboard tool in `pane_id` hands the session, to the client that takes
-    /// a copy for that pane. Returns `true` when the recipient took the copy
-    /// as an OSC 52 host write, and `false` when the recipient is on this
+    /// a copy for that pane. Returns `true` when the copy waits for the
+    /// recipient's connection, and `false` when the recipient is on this
     /// machine with a real clipboard tool and the stand-in runs that tool with
     /// the copy.
     ///
     /// `clipboard_targets` passes through [`filter_clipboard_targets`]. A
     /// recipient on another machine, or on this machine when `has_local_clipboard_tool`
-    /// is `false`, gets the copy as an OSC 52 host write
+    /// is `false`, gets the copy as a host write
     /// ([`queue_host_write`](Self::queue_host_write)). A copy that the
     /// session takes is kept as the session's clipboard text
     /// ([`record_pane_clipboard_text`](Self::record_pane_clipboard_text)).
@@ -140,11 +123,11 @@ impl Server {
         &mut self,
         pane_id: PaneId,
         clipboard_targets: &str,
-        copied_bytes: &[u8],
+        copied_bytes: Vec<u8>,
         has_local_clipboard_tool: bool,
     ) -> Result<bool, ClipboardCopyRefusal> {
         self.check_clipboard_copy_prepare(copied_bytes.len())?;
-        self.record_pane_clipboard_text(pane_id, clipboard_targets, copied_bytes);
+        self.record_pane_clipboard_text(pane_id, clipboard_targets, &copied_bytes);
         let (client_id, client_origin, client_label) =
             match self.find_clipboard_copy_recipient(pane_id)? {
                 ClipboardCopyRecipient::Client {
@@ -166,10 +149,11 @@ impl Server {
             return Ok(false);
         }
         let host_write = HostWrite::from_clipboard_copy(
+            pane_id,
             &filter_clipboard_targets(clipboard_targets.as_bytes()),
             copied_bytes,
         );
-        if self.queue_host_write(client_id, &host_write) {
+        if self.queue_host_write(client_id, host_write) {
             Ok(true)
         } else {
             Err(ClipboardCopyRefusal::ReceivingTerminalRefused { client_label })

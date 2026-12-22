@@ -363,7 +363,7 @@ impl RangeCache {
         Some(payload_bytes)
     }
 
-    pub(crate) fn contains_block(
+    pub(crate) fn has_block(
         &self,
         path_names: &[String],
         file_version: &str,

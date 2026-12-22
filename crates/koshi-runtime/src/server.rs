@@ -828,7 +828,7 @@ impl Server {
     /// The server→client door: register a subscriber and hand back the
     /// receiving end of its own bounded queue, with what waits beside that
     /// queue for the thread that writes the client's connection: the
-    /// host-write bytes for `client_id`'s own terminal, and the owed-frame mark
+    /// host writes for `client_id`'s own terminal, and the owed-frame mark
     /// ([`WriterHandoff`]). Dropping the receiver ends the subscription.
     ///
     /// `client_id` is the client the subscriber views as: the one whose frame
@@ -1490,7 +1490,7 @@ impl Server {
         });
     }
 
-    /// Queue `host_write` for `client_id`'s outer terminal on the first
+    /// Queue `host_write` for the machine `client_id` runs on, on the first
     /// subscriber that views `client_id`, as
     /// [`EventBus::queue_host_write`](crate::runtime::bus::EventBus::queue_host_write)
     /// states.
@@ -1502,7 +1502,7 @@ impl Server {
     /// `host_write`, or the wake finds the subscriber's receiver gone, as
     /// [`EventBus::queue_host_write`](crate::runtime::bus::EventBus::queue_host_write)
     /// states.
-    pub(crate) fn queue_host_write(&mut self, client_id: ClientId, host_write: &HostWrite) -> bool {
+    pub(crate) fn queue_host_write(&mut self, client_id: ClientId, host_write: HostWrite) -> bool {
         match self.find_subscriber_id_by_client_id(client_id) {
             Some(subscriber_id) => self.event_bus.queue_host_write(subscriber_id, host_write),
             None => false,

@@ -1063,7 +1063,8 @@ impl Server {
         client_id: ClientId,
         viewer_consent: ViewerConsent,
     ) {
-        let was_port_detection_eligible = self.is_client_eligible_for_port_detection(client_id);
+        let is_port_detection_eligible_before_change =
+            self.is_client_eligible_for_port_detection(client_id);
         let previous_can_act_on_viewer = self
             .viewer_consent_by_client_id
             .get(&client_id)
@@ -1074,7 +1075,10 @@ impl Server {
         if previous_can_act_on_viewer == Some(true) && !viewer_consent.can_server_act_on_viewer {
             self.close_viewer_socket_streams_for_client(client_id);
         }
-        self.note_client_port_detection_eligibility_change(client_id, was_port_detection_eligible);
+        self.note_client_port_detection_eligibility_change(
+            client_id,
+            is_port_detection_eligible_before_change,
+        );
     }
 
     /// Release every mouse button the client `client_id` holds
@@ -1121,7 +1125,8 @@ impl Server {
         departure: Option<PresenceChange>,
         emitted_events: &mut Vec<Event>,
     ) -> Option<SessionId> {
-        let was_port_detection_eligible = self.is_client_eligible_for_port_detection(client_id);
+        let is_port_detection_eligible_before_change =
+            self.is_client_eligible_for_port_detection(client_id);
         self.release_client_mouse_buttons(client_id);
         self.answer_departed_client_actions(client_id);
         self.note_forward_start_client_departed(client_id);
@@ -1148,7 +1153,7 @@ impl Server {
         }
         let active_tab_id = removed_client.get_active_tab_id();
         self.unsubscribe_client(client_id);
-        if was_port_detection_eligible {
+        if is_port_detection_eligible_before_change {
             self.note_port_detection_eligible_client_lost();
         }
 
