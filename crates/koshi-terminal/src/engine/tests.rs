@@ -1579,6 +1579,41 @@ fn overlong_open_string_keeps_its_scanner_state_across_process_swap() {
 }
 
 #[test]
+fn split_xtgettcap_request_survives_resume_file_round_trip() {
+    let request_prefix = b"\x1bP+q4d73";
+    let request_suffix = b"\x1b\\";
+    let expected_reply = b"\x1bP1+r4d73=1b5d35323b25703125733b257032257307\x1b\\";
+
+    let mut uninterrupted_engine = build_test_terminal_engine();
+    uninterrupted_engine.start_reading_clipboard_copies(1024);
+    let _ = uninterrupted_engine.process_pty_output(request_prefix);
+    let uninterrupted_replies = uninterrupted_engine.process_pty_output(request_suffix);
+    assert_eq!(uninterrupted_replies, expected_reply);
+
+    let mut carried_engine = build_test_terminal_engine();
+    carried_engine.start_reading_clipboard_copies(1024);
+    let _ = carried_engine.process_pty_output(request_prefix);
+    let terminal_undecoded_bytes = carried_engine.get_undecoded_terminal_bytes().to_vec();
+    let terminal_state = carried_engine.into_terminal_state();
+    let serialized_terminal_state =
+        serde_json::to_value(&terminal_state).expect("state serializes");
+    let mut restored_terminal_state: TerminalState =
+        serde_json::from_value(serialized_terminal_state).expect("state deserializes");
+    restored_terminal_state.set_clipboard_copy_allowed(true);
+    let mut restored_engine = TerminalEngine::from_carried_state(
+        restored_terminal_state,
+        &terminal_undecoded_bytes,
+        &[],
+        GraphicsTransportState::default(),
+        None,
+        Instant::now(),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(4_000),
+    );
+    let restored_replies = restored_engine.process_pty_output(request_suffix);
+    assert_eq!(restored_replies, expected_reply);
+}
+
+#[test]
 fn c1_string_end_and_split_utf8_stay_exact_across_two_process_swaps() {
     let test_timestamp = Instant::now();
     let wall_clock_timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000);

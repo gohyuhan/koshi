@@ -47,7 +47,7 @@ fn list_tool_links(clipboard_tool_directory: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// The clipboard links Linux adds without a real tool.
-fn linux_copy_tool_links() -> Vec<(String, PathBuf)> {
+fn list_linux_copy_tool_links() -> Vec<(String, PathBuf)> {
     if cfg!(target_os = "linux") {
         ["wl-copy", "xclip", "xsel"]
             .into_iter()
@@ -183,7 +183,7 @@ fn a_refresh_makes_a_private_folder_holding_one_link_per_tool_found() {
         ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
     ];
     expected_tool_links.extend(
-        linux_copy_tool_links()
+        list_linux_copy_tool_links()
             .into_iter()
             .filter(|(tool_name, _)| tool_name == "xsel"),
     );
@@ -262,7 +262,7 @@ fn a_refresh_removes_every_entry_but_the_links_of_the_tools_found() {
         ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
     ];
     expected_tool_links.extend(
-        linux_copy_tool_links()
+        list_linux_copy_tool_links()
             .into_iter()
             .filter(|(tool_name, _)| tool_name != "xclip"),
     );
@@ -298,7 +298,7 @@ fn a_refresh_with_no_path_leaves_only_the_viewer_links() {
         ),
         ("xdg-open".to_string(), PathBuf::from(TEST_PROGRAM_PATH)),
     ];
-    expected_tool_links.extend(linux_copy_tool_links());
+    expected_tool_links.extend(list_linux_copy_tool_links());
     expected_tool_links.sort();
     assert_eq!(
         list_tool_links(&clipboard_tool_directory),

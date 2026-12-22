@@ -1755,7 +1755,7 @@ fn format_pane_state_parse_error(pane_state_json: &serde_json::Value) -> String 
 /// of one JSON object, as the map of pane states.
 fn build_raw_resume_body(pane_states_text: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string(format!(
-        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}},"kept_clipboard_text_by_session_id":{{}}}}"#
+        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}}}}"#
     ))
     .expect("the body is json")
 }
@@ -2043,7 +2043,6 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
-        kept_clipboard_text_by_session_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
@@ -2168,10 +2167,6 @@ fn a_format_six_body_reads_back_with_empty_last_typist_and_operator_maps() {
         .as_object_mut()
         .expect("the body object")
         .remove("last_operator_by_pane_id");
-    body_json
-        .as_object_mut()
-        .expect("the body object")
-        .remove("kept_clipboard_text_by_session_id");
     let raw_body =
         serde_json::value::RawValue::from_string(body_json.to_string()).expect("raw body JSON");
 
@@ -2182,15 +2177,11 @@ fn a_format_six_body_reads_back_with_empty_last_typist_and_operator_maps() {
         HashMap::new()
     );
     assert_eq!(migrated_body.last_operator_by_pane_id, HashMap::new());
-    assert_eq!(
-        migrated_body.kept_clipboard_text_by_session_id,
-        HashMap::new()
-    );
     assert_eq!(migrated_body.session_by_id.len(), 0);
 }
 
 #[test]
-fn a_carried_session_keeps_its_clipboard_text_and_drops_text_for_an_unknown_session() {
+fn a_carried_session_starts_with_empty_clipboard_text() {
     let mut populated_server = build_populated_server();
     let session_id = populated_server.session_id;
     populated_server
@@ -2198,19 +2189,19 @@ fn a_carried_session_keeps_its_clipboard_text_and_drops_text_for_an_unknown_sess
         .kept_clipboard_text_by_session_id
         .insert(session_id, "kept text".to_owned());
     let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
-    let (resume_header, mut resume_body) = populated_server
+    let (resume_header, resume_body) = populated_server
         .server
         .carry_out(&carried_pty_panes)
         .expect("the populated server carries out");
-    resume_body
-        .kept_clipboard_text_by_session_id
-        .insert(SessionId::new(), "unknown".to_owned());
 
+    assert!(!serde_json::to_string(&resume_body)
+        .expect("the body encodes")
+        .contains("kept_clipboard_text_by_session_id"));
     let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, resume_body);
 
     assert_eq!(
         resumed_server.kept_clipboard_text_by_session_id,
-        HashMap::from([(session_id, "kept text".to_owned())])
+        HashMap::new()
     );
 }
 
@@ -4128,7 +4119,6 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
-        kept_clipboard_text_by_session_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),

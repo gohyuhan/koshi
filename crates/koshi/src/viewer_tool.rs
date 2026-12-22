@@ -431,7 +431,7 @@ impl<InputReader: Read> CopyInput<InputReader> {
     /// it is the last part.
     ///
     /// Example: the input `hi\n` with `should_trim_last_newline` gives the
-    /// last part `hi`. An input of 12582751 bytes gives a part of 12582750
+    /// last part `hi`. An input of 12582748 bytes gives a part of 12582747
     /// bytes, then a last part of 1 byte.
     ///
     /// `Ok(None)` when the bytes read are not UTF-8: a byte that starts or
@@ -475,8 +475,8 @@ impl<InputReader: Read> CopyInput<InputReader> {
     /// [`read_next_copy_part`](Self::read_next_copy_part) gives the first part
     /// again, from the bytes already read.
     ///
-    /// Example: an input of 12582751 bytes whose first part went out gives
-    /// the part of 12582750 bytes again, then the last part of 1 byte.
+    /// Example: an input of 12582748 bytes whose first part went out gives
+    /// the part of 12582747 bytes again, then the last part of 1 byte.
     fn rewind_copy_parts(&mut self) {
         self.sent_byte_count = 0;
     }

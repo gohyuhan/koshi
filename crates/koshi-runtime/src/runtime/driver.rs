@@ -688,7 +688,6 @@ impl Server {
             RuntimeEvent::IpcClipboardCopyPrepare {
                 copied_byte_count,
                 response_sender,
-                ..
             } => {
                 let _ = response_sender.send(self.check_clipboard_copy_prepare(copied_byte_count));
             }

@@ -1767,7 +1767,6 @@ fn build_empty_carried_state(session_start: &SessionStart) -> (ResumeHeader, Res
         left_running_child_process_ids: Vec::new(),
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
-        kept_clipboard_text_by_session_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),

@@ -1843,14 +1843,19 @@ the pane. The question waits 30 seconds, and the whole request has 90 seconds.
 
 A read through the `pbpaste`, `wl-paste`, `xclip -o` or `xsel -o` stand-in uses
 `koshi paste`. A read through a stand-in succeeds only for the clipboard
-selection. On a failure, `koshi paste` prints the refusal and exits with code 1.
-The stand-in prints the same refusal with the tool name and exits with code 1.
-It does not run the real tool.
+selection. When the receiving terminal refuses the read, is gone, does not
+answer in time, or cannot read its clipboard, the stand-in prints the text of
+the last copy in the pane's session instead, when that copy was UTF-8 text to
+the clipboard and fits in one reply. The session keeps that text only in
+memory and drops it on a restart. `koshi paste` itself prints the refusal and
+exits with code 1. For other refusals, the stand-in prints the refusal with
+the tool name and exits with code 1. It does not run the real tool.
 
 Example: `xclip -o` in a pane where you typed last prints your laptop's
-clipboard text after you choose `Allow once`. `xclip -o -selection primary`
-prints `the receiving terminal cannot read the requested selection` and exits
-with code 1.
+clipboard text after you choose `Allow once`. If the laptop is closed, `xclip
+-o` prints the text of the last copy in the session. `xclip -o -selection
+primary` prints `the receiving terminal cannot read the requested selection`
+and exits with code 1.
 
 ### Moving files
 
@@ -2137,9 +2142,12 @@ application data directory.
 
 On Linux and macOS, each session keeps its folder of stand-in viewer tools
 there: `session-<uuid>.viewer-tools`. The folder holds links for `xdg-open`,
-`x-www-browser` and `www-browser`, and for `open` on macOS. On Linux it holds
-an `open` link when `PATH` has no real `open`, and, when
-`pane-clipboard-writes` allows writes, links for the clipboard tools. The
+`x-www-browser` and `www-browser`. On macOS it holds a link for `open`; on
+Linux it holds an `open` link when `PATH` has no real `open`. When
+`pane-clipboard-writes` allows writes, Linux holds links for `xclip`, `xsel`
+and `wl-copy` whether or not their real tool is on `PATH`, and holds links for
+`pbcopy`, `pbpaste` and `wl-paste` when `PATH` has their real tool. macOS holds
+links for each clipboard tool that `PATH` has. The
 folder goes when the session ends. A session that starts on a runtime
 directory from an older release renames its old
 `session-<uuid>.clipboard-tools` folder to the new name. A link named

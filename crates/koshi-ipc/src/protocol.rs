@@ -1205,16 +1205,17 @@ pub struct ClientActionRefusal {
 }
 
 /// The most `copied_bytes` one [`IpcRequestKind::ClipboardCopy`] or
-/// [`IpcRequestKind::ClipboardCopyPart`] carries: 12582750.
+/// [`IpcRequestKind::ClipboardCopyPart`] carries: 12582747.
 ///
 /// A [`Prepare`](IpcRequestKind::Prepare) carrying a `ClipboardCopy` with an
 /// empty copy, the request id 18446744073709551615, 12 target bytes and
-/// `has_local_clipboard_tool` true encodes to a frame of 216 bytes. A pane id
-/// always encodes to 36 characters. Base64 writes each 3 bytes as 4
-/// characters, so (16777216 - 216) / 4 * 3 = 12582750 bytes fit in one
-/// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT) frame,
-/// and 3 bytes more do not.
-pub const MAX_CLIPBOARD_COPY_PART_BYTE_COUNT: usize = 12_582_750;
+/// `has_local_clipboard_tool` false encodes to a frame of 217 bytes; true
+/// encodes to 216 bytes. A pane id always encodes to 36 characters. Base64
+/// writes each 3 bytes as 4 characters, so (16777216 - 217) / 4 * 3 = 12582747
+/// bytes fit in one frame of
+/// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT), and 3
+/// bytes more do not.
+pub const MAX_CLIPBOARD_COPY_PART_BYTE_COUNT: usize = 12_582_747;
 
 /// A caller on another machine, as the router's remote listener admitted it.
 /// The router writes it into the session-plane Hello of every connection it
@@ -1750,6 +1751,11 @@ pub enum ClipboardReadRefusal {
     UnsupportedSelection,
     /// The receiving terminal is already answering another clipboard read.
     ReadingInProgress,
+    /// The clipboard text reply is longer than one IPC frame.
+    ReplyTooLarge {
+        /// The most bytes one IPC reply frame may carry.
+        maximum_reply_byte_count: usize,
+    },
 }
 
 /// Why a stand-in clipboard tool copy did not reach a terminal.

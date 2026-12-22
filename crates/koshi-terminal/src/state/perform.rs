@@ -54,7 +54,7 @@
 use koshi_core::display_width::compute_character_display_width;
 use koshi_core::text::sanitize_reported_text;
 
-const MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT: usize = 4096;
+pub(super) const MAXIMUM_XTGETTCAP_REQUEST_BYTE_COUNT: usize = 4096;
 
 use crate::grid::state::{Cell, ImagePlaceholder, RowEnd};
 use crate::state::{

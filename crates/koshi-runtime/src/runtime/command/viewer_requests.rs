@@ -16,9 +16,10 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use koshi_core::client::ClientOrigin;
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResult, PaneLink,
-    ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResponse,
+    IpcResult, PaneLink, ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
+use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
@@ -278,16 +279,10 @@ impl Server {
             == Some(SessionEnding::Restarting)
         {
             if let Some(response_sender) = response_sender {
-                if kept_clipboard_text.is_some() {
-                    let _ = response_sender.send(IpcResult::ClipboardRead(refused_outcome(
-                        ClipboardReadRefusal::TimedOut,
-                    )));
-                } else {
-                    let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
-                        code: IpcErrorCode::Restarting,
-                        message: SESSION_RESTARTING_MESSAGE.to_owned(),
-                    }));
-                }
+                let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::Restarting,
+                    message: SESSION_RESTARTING_MESSAGE.to_owned(),
+                }));
             }
             return osc52_pane_id.map(|_| {
                 encode_osc52_read_reply(
@@ -374,7 +369,8 @@ impl Server {
             (outcome, _) => outcome,
         };
         if let Some(response_sender) = response_sender {
-            let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
+            let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
+            let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
         }
         if let Some(pane_id) = osc52_pane_id {
             self.write_osc52_read_reply(pane_id, clipboard_targets, &outcome);
@@ -720,9 +716,62 @@ fn refuse_immediate_clipboard_read(
     outcome: ClipboardReadOutcome,
 ) -> Option<Vec<u8>> {
     if let Some(response_sender) = response_sender {
-        let _ = response_sender.send(IpcResult::ClipboardRead(outcome.clone()));
+        let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
+        let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
     }
     osc52_pane_id.map(|_| encode_osc52_read_reply(clipboard_targets, &outcome))
+}
+
+/// The outcome for one clipboard read reply frame. Text that does not fit in
+/// one frame becomes a [`ClipboardReadRefusal::ReplyTooLarge`] refusal.
+fn fit_clipboard_read_outcome_in_reply_frame(
+    outcome: ClipboardReadOutcome,
+) -> ClipboardReadOutcome {
+    let ClipboardReadOutcome::Text { clipboard_text } = &outcome else {
+        return outcome;
+    };
+    if clipboard_read_reply_byte_count(clipboard_text) > MAX_FRAME_BYTE_COUNT as usize {
+        return ClipboardReadOutcome::Refused {
+            refusal: ClipboardReadRefusal::ReplyTooLarge {
+                maximum_reply_byte_count: MAX_FRAME_BYTE_COUNT as usize,
+            },
+        };
+    }
+    outcome
+}
+
+/// The JSON byte count of a clipboard read reply frame that carries
+/// `clipboard_text`.
+fn clipboard_read_reply_byte_count(clipboard_text: &str) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let empty_reply = IpcResponse {
+        request_id: Some(u64::MAX),
+        answer_result: IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
+            clipboard_text: String::new(),
+        }),
+    };
+    let mut empty_counter = ByteCounter(0);
+    if serde_json::to_writer(&mut empty_counter, &empty_reply).is_err() {
+        return usize::MAX;
+    }
+    let mut text_counter = ByteCounter(0);
+    if serde_json::to_writer(&mut text_counter, clipboard_text).is_err() {
+        return usize::MAX;
+    }
+    empty_counter
+        .0
+        .saturating_add(text_counter.0)
+        .saturating_sub(2)
 }
 
 /// The OSC 52 reply bytes for `outcome`.

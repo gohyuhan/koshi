@@ -593,16 +593,6 @@ impl Server {
             .into_iter()
             .filter(|(pane_id, _)| server.get_session_for_pane(*pane_id).is_some())
             .collect();
-        let pane_clipboard_writes = server.config.pane_clipboard_writes;
-        server.kept_clipboard_text_by_session_id = body
-            .kept_clipboard_text_by_session_id
-            .into_iter()
-            .filter(|(session_id, clipboard_text)| {
-                server.session_by_id.contains_key(session_id)
-                    && pane_clipboard_writes.should_allow_writes
-                    && clipboard_text.len() <= pane_clipboard_writes.maximum_copy_byte_count
-            })
-            .collect();
         server.last_typist_client_id_by_pane_id = body
             .last_typist_client_id_by_pane_id
             .into_iter()
@@ -820,9 +810,6 @@ impl Server {
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
             last_operator_by_pane_id: std::mem::take(&mut self.last_operator_by_pane_id),
-            kept_clipboard_text_by_session_id: std::mem::take(
-                &mut self.kept_clipboard_text_by_session_id,
-            ),
             last_typist_client_id_by_pane_id: std::mem::take(
                 &mut self.last_typist_client_id_by_pane_id,
             ),

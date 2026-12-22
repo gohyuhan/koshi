@@ -668,7 +668,10 @@ On Linux and macOS, every pane has the session's viewer tools folder first on
 Linux it holds an `open` stand-in when the session's `PATH` has no real `open`
 ([cli.md](cli.md#opening-files-and-links)). With `allow #true`, the folder also
 holds a stand-in for each of `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy`
-and `wl-paste` that the session finds on its own `PATH` when it starts. A copy
+and `wl-paste`. On Linux it holds `xclip`, `xsel` and `wl-copy` whether or not
+their real tool is on `PATH`, and it holds `pbcopy`, `pbpaste` and `wl-paste`
+when the session finds them on its own `PATH` when it starts. On macOS it holds
+each of the six when the session finds it on its own `PATH` when it starts. A copy
 made through a stand-in goes to the pane's operator terminal, on this machine
 or on another one. A read made through a stand-in goes to the pane's receiving
 terminal as [`koshi paste`](cli.md#reads-made-in-a-pane) describes. The real
@@ -692,9 +695,13 @@ that begins with an RTF header, which the real `pbcopy` keeps as rich text,
 arrives there as its RTF source.
 
 A read made through a stand-in runs `koshi paste`. A read of a selection other
-than the clipboard, such as `xclip -o -selection primary`, is refused. When
-the session refuses a read or cannot answer it, the stand-in prints the refusal
-and exits with code 1. The real tool does not run.
+than the clipboard, such as `xclip -o -selection primary`, is refused. When the
+receiving terminal refuses the read, is gone, does not answer in time, or
+cannot read its clipboard, the stand-in prints the text of the last copy in the
+pane's session instead, when that copy was UTF-8 text to the clipboard and fits
+in one reply. The session keeps that text only in memory and drops it on a
+restart. For other refusals, the stand-in prints the refusal and exits with
+code 1. The real tool does not run.
 
 The real tool runs as it does outside koshi, with the same arguments and
 input, for these calls:
@@ -703,7 +710,7 @@ input, for these calls:
   `wl-copy --clear`, `xclip -target image/png` or `wl-paste --type image/png`;
 - a copy longer than `max-copy-bytes`, and a copy that is not UTF-8 text;
 - a copy that the session does not take within 5 seconds. A copy goes to
-  the session in parts of up to 12582774 bytes as the stand-in reads it, and
+  the session in parts of up to 12582747 bytes as the stand-in reads it, and
   the session has 5 seconds to take each part.
 
 When the session took the whole copy and gives no answer within 5 seconds
@@ -711,7 +718,7 @@ more, the stand-in prints that failure and exits with code 1. The real tool
 does not run, and the copy may still reach the terminal on the other machine.
 
 The stand-in keeps every byte of input it read until the copy ends, at most
-`max-copy-bytes` plus 12582775 bytes. When the real tool runs, it reads those
+`max-copy-bytes` plus 12582748 bytes. When the real tool runs, it reads those
 bytes, then the rest of the input.
 
 On a Linux or macOS session machine, no stand-in sees these copies:
@@ -728,9 +735,6 @@ Example: on macOS, a login shell, such as `zsh -l`, reads `/etc/zprofile`, and
 that file runs `path_helper`. `path_helper` puts the folders that `/etc/paths`
 lists, `/usr/bin` among them, in front of the stand-ins, and `pbcopy` then runs
 from `/usr/bin`. The shell that koshi starts in a new pane is not a login shell.
-
-On a Linux session machine with no display and no clipboard tool, Neovim with
-`clipboard=unnamedplus` finds no provider and copies nothing.
 
 On Windows, no stand-in replaces a clipboard tool: `clip.exe`, `Set-Clipboard`
 and a program that calls the Windows clipboard copy on the session's machine

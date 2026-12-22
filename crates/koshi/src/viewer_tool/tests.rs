@@ -832,7 +832,7 @@ fn a_rewound_input_that_has_ended_gives_its_parts_again_from_the_first() {
         .expect("the input is UTF-8");
     assert!(
         first_copy_part == &input_bytes[..MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
-        "the first part holds the first 12582750 bytes again"
+        "the first part holds the first 12582747 bytes again"
     );
     assert!(!is_first_part_last);
     assert_eq!(
@@ -868,7 +868,7 @@ fn an_input_one_byte_past_a_part_gives_a_part_then_a_last_part_of_one_byte() {
         .expect("the input is UTF-8");
     assert!(
         first_copy_part == &input_bytes[..MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
-        "the first part holds the first 12582750 bytes"
+        "the first part holds the first 12582747 bytes"
     );
     assert!(!is_first_part_last);
     assert_eq!(

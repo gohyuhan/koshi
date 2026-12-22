@@ -628,13 +628,11 @@ pub enum RuntimeEvent {
         /// Where the dispatcher sends its answer.
         response_sender: Sender<()>,
     },
-    /// A stand-in clipboard tool in `pane_id` hands the session a copy of
+    /// A stand-in clipboard tool hands the session a copy of
     /// `copied_byte_count` bytes to hold until its `Commit`. The dispatcher
     /// answers `Ok` when `pane-clipboard-writes` allows writes and
     /// `copied_byte_count` is at most `max-copy-bytes`.
     IpcClipboardCopyPrepare {
-        /// The pane the tool runs in.
-        pane_id: PaneId,
         /// Every byte of the copy, counted.
         copied_byte_count: usize,
         /// Where the dispatcher sends its answer.

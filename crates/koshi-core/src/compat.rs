@@ -367,7 +367,10 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// no link. Format 7 also holds each pane's last typist on the body, as
 /// `last_typist_client_id_by_pane_id`, and each pane's last operator, as
 /// `last_operator_by_pane_id`; a body of format 6 or older takes
-/// empty maps.
+/// empty maps. Format 7 also stores each pane state's
+/// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
+/// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
+/// back with a closed request, an empty body and no overflow.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

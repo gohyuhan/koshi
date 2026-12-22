@@ -87,6 +87,11 @@ fn format_paste_refusal(refusal: &ClipboardReadRefusal) -> String {
         ClipboardReadRefusal::ReadingInProgress => {
             "the receiving terminal is already answering another clipboard read".to_string()
         }
+        ClipboardReadRefusal::ReplyTooLarge {
+            maximum_reply_byte_count,
+        } => format!(
+            "the clipboard text is too large to send in one reply (limit {maximum_reply_byte_count} bytes)"
+        ),
     }
 }
 

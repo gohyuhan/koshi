@@ -1253,7 +1253,6 @@ fn serve_connection(
                         &mut connection,
                         request_id,
                         |response_sender| RuntimeEvent::IpcClipboardCopyPrepare {
-                            pane_id,
                             copied_byte_count,
                             response_sender,
                         },

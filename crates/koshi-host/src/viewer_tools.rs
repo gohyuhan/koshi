@@ -2,16 +2,18 @@
 //! of stand-ins that one session puts first on the `PATH` of its panes.
 //!
 //! On Linux and macOS, `refresh_viewer_tool_directory` fills that folder with
-//! one symbolic link to the koshi program per tool in `VIEWER_TOOL_NAMES`.
-//! When clipboard copies are allowed, Linux links every copy tool in
-//! `CLIPBOARD_TOOL_NAMES`; macOS links each clipboard tool that
-//! `find_real_viewer_tool` finds on `PATH`. Read-only clipboard tools on
-//! Linux link when `find_real_viewer_tool` finds their real tool on `PATH`.
-//! A pane that runs `xdg-open` then runs koshi under the name `xdg-open`.
+//! symbolic links to the koshi program. `xdg-open`, `x-www-browser` and
+//! `www-browser` always hold a link. `open` holds a link on macOS, and on
+//! Linux when `find_real_viewer_tool` finds no real `open` on `PATH`. When
+//! clipboard copies are allowed, Linux links `xclip`, `xsel` and `wl-copy`;
+//! macOS and the Linux read-only clipboard tools link each name that
+//! `find_real_viewer_tool` finds on `PATH`. A pane that runs `xdg-open` then
+//! runs koshi under the name `xdg-open`.
 //!
-//! Example: with `PATH` `/usr/bin:/bin` and `/usr/bin/xclip` the only tool
-//! installed, the folder holds `xdg-open`, `x-www-browser`, `www-browser`,
-//! `open` and `xclip`, each a link to the koshi program.
+//! Example: on Linux with clipboard copies allowed, `PATH` `/usr/bin:/bin`
+//! and `/usr/bin/xclip` the only tool installed, the folder holds `open`,
+//! `www-browser`, `x-www-browser`, `xclip`, `xdg-open`, `wl-copy` and `xsel`,
+//! each a link to the koshi program.
 
 #[cfg(unix)]
 use std::ffi::OsStr;

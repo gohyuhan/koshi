@@ -621,7 +621,7 @@ fn a_copy_that_is_not_utf8_runs_the_real_tool_and_reaches_no_client() {
 #[cfg(unix)]
 #[test]
 fn a_copy_past_max_copy_bytes_runs_the_real_tool_with_every_byte_read_then_the_rest() {
-    // The first part holds 12582750 bytes, past the 8388608 of
+    // The first part holds 12582747 bytes, past the 8388608 of
     // `max-copy-bytes`, and 4096 bytes follow the one byte read behind it.
     let session = start_session_allowing_pane_clipboard_writes();
     let _remote_session_events = attach_client_from_another_machine(&session);
@@ -956,15 +956,21 @@ fn a_session_allowing_writes_puts_its_stand_ins_first_on_a_new_panes_path_until_
     let clipboard_tool_directory =
         resolve_viewer_tool_directory_path(&session.runtime_directory, session.session_id);
 
+    let mut expected_entry_names = vec![
+        "open".to_string(),
+        "www-browser".to_string(),
+        "x-www-browser".to_string(),
+        "xclip".to_string(),
+        "xdg-open".to_string(),
+    ];
+    if cfg!(target_os = "linux") {
+        expected_entry_names.push("wl-copy".to_string());
+        expected_entry_names.push("xsel".to_string());
+    }
+    expected_entry_names.sort();
     assert_eq!(
         list_entry_names(&clipboard_tool_directory),
-        vec![
-            "open".to_string(),
-            "www-browser".to_string(),
-            "x-www-browser".to_string(),
-            "xclip".to_string(),
-            "xdg-open".to_string(),
-        ]
+        expected_entry_names
     );
     assert_eq!(
         std::fs::canonicalize(clipboard_tool_directory.join("xclip"))
