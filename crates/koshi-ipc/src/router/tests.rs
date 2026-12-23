@@ -1536,13 +1536,10 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
 
 #[test]
 fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
-    for (request_name, request_fields) in [
-        ("OpenRemotePort", r#"{"remote_listen_address":null}"#),
-        (
-            "OpenRemotePortFromConfig",
-            r#"{"caller_config_file":null,"is_default_port_approved":true}"#,
-        ),
-    ] {
+    // The fields are the ones `OpenRemotePortFromConfigFiles` has: a name this
+    // build took for it would decode.
+    let request_fields = r#"{"caller_config_file_path":null,"is_default_port_approved":true}"#;
+    for request_name in ["EnableRemote", "OpenRemotePort", "OpenRemotePortFromConfig"] {
         let request_text =
             format!(r#"{{"request_id":1,"request_kind":{{"{request_name}":{request_fields}}}}}"#);
 

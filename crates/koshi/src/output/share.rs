@@ -28,9 +28,6 @@ pub enum RemoteReady {
     },
     /// The operator answered no to letting other machines connect.
     Off,
-    /// This machine's remote access could not be read. The reason is written to
-    /// stderr as it happens.
-    Unknown,
     /// The router did not open the port on the address `koshi.kdl` names.
     Blocked {
         /// Whether remote access is switched on.
@@ -97,9 +94,6 @@ pub enum RemoteListenNote {
         /// Why it was not changed.
         save_error: String,
     },
-    /// The router names no `koshi.kdl` that it reads, so the port stays closed
-    /// after the router ends.
-    NoConfigFile,
     /// A `koshi.kdl` does not name the open address.
     ConfigMismatched(ConfigMismatch),
 }
@@ -177,6 +171,14 @@ pub fn render_share_grant(
 const TOKEN_WAITS_FOR_PORT_SENTENCE: &str =
     " This token cannot be used to connect until the port opens.";
 
+/// What a grant prints in place of the block of [`render_remote_ready`] when the
+/// router gave no answer that says whether the port is open. The reason is on
+/// standard error.
+pub const UNKNOWN_REMOTE_ACCESS_TEXT: &str =
+    "this machine's remote access could not be read, so whether this token can connect is \
+     unknown; check the reason printed above, then run `koshi share open`, which prints how to \
+     connect.\n";
+
 /// Render what a fresh grant, or a `share open`, can reach: the block that
 /// follows the secret, once this machine's remote access has answered for
 /// itself.
@@ -218,15 +220,6 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
         RemoteReady::Off => {
             format!("the port stays closed. Run `koshi share open` to open it.{token_sentence}\n")
         }
-        RemoteReady::Unknown => match token_identity {
-            Some(_) => "this machine's remote access could not be read, so whether this token \
-                        can connect is unknown; check the reason printed above, then run `koshi \
-                        share open`, which prints how to connect.\n"
-                .to_string(),
-            None => "this machine's remote access could not be read; check the reason printed \
-                     above, then run `koshi share open` again.\n"
-                .to_string(),
-        },
         RemoteReady::Blocked {
             is_remote_access_enabled,
             open_refusal,
@@ -292,14 +285,9 @@ fn render_remote_listen_note(
              file.\n",
             config_file_path.display()
         ),
-        RemoteListenNote::NoConfigFile => "the port is open until the router ends, because the \
-                                           router names no koshi.kdl that it reads.\n"
-            .to_string(),
-        RemoteListenNote::ConfigMismatched(config_mismatch) => format!(
-            "{}. {}.\n",
-            render_config_mismatch_fact(config_mismatch, Some(remote_listen_address), true),
-            render_config_mismatch_step(config_mismatch, remote_listen_address)
-        ),
+        RemoteListenNote::ConfigMismatched(config_mismatch) => {
+            render_config_mismatch_note(config_mismatch, remote_listen_address)
+        }
     }
 }
 
@@ -416,8 +404,10 @@ pub fn render_config_mismatch_fact(
     }
 }
 
-/// The step that brings the running router, which listens on
-/// `remote_listen_address`, and `koshi.kdl` together, with no closing period.
+/// The line that says why the router, which listens on
+/// `remote_listen_address`, and `koshi.kdl` do not agree, and the step that
+/// brings them together. It is the text of [`render_config_mismatch_fact`],
+/// then one of these steps:
 ///
 /// - [`ConfigMismatch::FileChanged`] with an address: `Run `koshi share open`
 ///   to listen on that address`.
@@ -428,13 +418,15 @@ pub fn render_config_mismatch_fact(
 ///   `koshi share open` once that is fixed`.
 /// - [`ConfigMismatch::OtherFile`] naming the router's file: `Set
 ///   remote-listen in <router path>, then run `koshi share open``.
-/// - [`ConfigMismatch::OtherFile`] naming no router file: `Run `koshi
-///   restart-servers`, then run `koshi share open``.
-fn render_config_mismatch_step(
+///
+/// [`ConfigMismatch::OtherFile`] naming no router file gives `the port is open
+/// until the router ends, because the router names no koshi.kdl that it reads.`
+/// alone.
+fn render_config_mismatch_note(
     config_mismatch: &ConfigMismatch,
     remote_listen_address: SocketAddr,
 ) -> String {
-    match config_mismatch {
+    let mismatch_step = match config_mismatch {
         ConfigMismatch::FileChanged {
             remote_listen_setting,
             ..
@@ -460,8 +452,16 @@ fn render_config_mismatch_step(
         ConfigMismatch::OtherFile {
             router_config_file_path: None,
             ..
-        } => "Run `koshi restart-servers`, then run `koshi share open`".to_string(),
-    }
+        } => {
+            return "the port is open until the router ends, because the router names no koshi.kdl \
+                    that it reads.\n"
+                .to_string()
+        }
+    };
+    format!(
+        "{}. {mismatch_step}.\n",
+        render_config_mismatch_fact(config_mismatch, Some(remote_listen_address), true)
+    )
 }
 
 /// The line naming where the secret goes after a grant, written after the

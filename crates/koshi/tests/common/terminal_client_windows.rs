@@ -6,8 +6,8 @@ use std::ffi::OsStr;
 use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use koshi_core::ids::PaneId;
 use koshi_core::process::{
@@ -16,7 +16,7 @@ use koshi_core::process::{
 use koshi_pty::backend::state::{PtyBackend, PtySink};
 use koshi_pty::portable::PortablePtyBackend;
 
-use super::{build_koshi_child_environment, POLL_INTERVAL_DURATION, WAIT_DURATION};
+use super::{build_koshi_child_environment, TerminalOutput, WAIT_DURATION};
 
 /// The size of the console: wide enough that no line a `koshi` command prints
 /// wraps.
@@ -25,26 +25,23 @@ const CONSOLE_SIZE: PtySize = PtySize {
     row_count: 24,
 };
 
-/// What the command printed and how it ended, as the console reports it.
-#[derive(Default)]
+/// Takes what the console reports: what the command printed, and how it ended.
 struct ConsoleRecorder {
-    /// Every byte the console sent so far, escape sequences included.
-    console_output_bytes: Mutex<Vec<u8>>,
-    /// How the command ended, once it has.
-    exit_status: Mutex<Option<PaneExitStatus>>,
+    /// What the console sent so far.
+    terminal_output: Arc<TerminalOutput>,
+    /// Sends how the command ended, once it has.
+    exit_status_sender: Sender<PaneExitStatus>,
 }
 
 impl PtySink for ConsoleRecorder {
     fn accept_output_bytes(&self, _pane_id: PaneId, output_bytes: Vec<u8>) -> bool {
-        self.console_output_bytes
-            .lock()
-            .expect("the console output lock")
-            .extend_from_slice(&output_bytes);
+        self.terminal_output.append(&output_bytes);
         true
     }
 
     fn accept_exit_status(&self, _pane_id: PaneId, exit_status: PaneExitStatus) {
-        *self.exit_status.lock().expect("the exit status lock") = Some(exit_status);
+        // A test that ended before its command took down the receiver.
+        let _ = self.exit_status_sender.send(exit_status);
     }
 }
 
@@ -52,7 +49,9 @@ impl PtySink for ConsoleRecorder {
 pub struct TerminalKoshiCommand {
     pty_backend: PortablePtyBackend,
     pane_id: PaneId,
-    console_recorder: Arc<ConsoleRecorder>,
+    terminal_output: Arc<TerminalOutput>,
+    /// Gives how the command ended, once it has.
+    exit_status_receiver: Receiver<PaneExitStatus>,
 }
 
 impl TerminalKoshiCommand {
@@ -69,13 +68,16 @@ impl TerminalKoshiCommand {
     /// Everything the command wrote to its console so far, as text without
     /// escape sequences ([`remove_escape_sequences`]).
     pub fn read_terminal_text(&self) -> String {
-        remove_escape_sequences(&String::from_utf8_lossy(
-            &self
-                .console_recorder
-                .console_output_bytes
-                .lock()
-                .expect("the console output lock"),
-        ))
+        decode_terminal_text(&self.terminal_output.read())
+    }
+
+    /// Wait until [`read_terminal_text`](Self::read_terminal_text) holds
+    /// `expected_text`, as [`TerminalOutput::wait_until`] waits.
+    pub fn wait_for_terminal_text(&self, expected_text: &str) {
+        self.terminal_output
+            .wait_until(&format!("showed {expected_text:?}"), |output_bytes| {
+                decode_terminal_text(output_bytes).contains(expected_text)
+            });
     }
 
     /// Wait for the command to exit, for [`WAIT_DURATION`] at most.
@@ -84,29 +86,17 @@ impl TerminalKoshiCommand {
     /// When [`WAIT_DURATION`] passes first, and when a signal ended the
     /// command.
     pub fn wait_for_exit(&mut self) -> ExitStatus {
-        let wait_deadline = Instant::now() + WAIT_DURATION;
-        loop {
-            let exit_status = self
-                .console_recorder
-                .exit_status
-                .lock()
-                .expect("the exit status lock")
-                .take();
-            match exit_status {
-                Some(PaneExitStatus::ExitCode(exit_code)) => {
-                    return ExitStatus::from_raw(exit_code.cast_unsigned())
-                }
-                Some(unexpected_exit_status) => {
-                    panic!("the command ended with {unexpected_exit_status:?}")
-                }
-                None => {}
+        match self.exit_status_receiver.recv_timeout(WAIT_DURATION) {
+            Ok(PaneExitStatus::ExitCode(exit_code)) => {
+                ExitStatus::from_raw(exit_code.cast_unsigned())
             }
-            assert!(
-                Instant::now() < wait_deadline,
-                "the command kept running; its console shows {:?}",
+            Ok(unexpected_exit_status) => {
+                panic!("the command ended with {unexpected_exit_status:?}")
+            }
+            Err(receive_error) => panic!(
+                "the command kept running ({receive_error}); its console shows {:?}",
                 self.read_terminal_text()
-            );
-            std::thread::sleep(POLL_INTERVAL_DURATION);
+            ),
         }
     }
 }
@@ -115,6 +105,11 @@ impl Drop for TerminalKoshiCommand {
     fn drop(&mut self) {
         let _ = self.pty_backend.kill_pane(self.pane_id, KillPolicy::Force);
     }
+}
+
+/// `output_bytes` as text without escape sequences.
+fn decode_terminal_text(output_bytes: &[u8]) -> String {
+    remove_escape_sequences(&String::from_utf8_lossy(output_bytes))
 }
 
 /// `console_text` without its CSI, OSC and two-character escape sequences. A
@@ -190,9 +185,12 @@ pub fn start_terminal_koshi_command(
                 }),
         )
         .collect();
-    let console_recorder = Arc::new(ConsoleRecorder::default());
-    let pty_backend =
-        PortablePtyBackend::with_pty_sink(Arc::clone(&console_recorder) as Arc<dyn PtySink>);
+    let terminal_output = Arc::new(TerminalOutput::default());
+    let (exit_status_sender, exit_status_receiver) = mpsc::channel();
+    let pty_backend = PortablePtyBackend::with_pty_sink(Arc::new(ConsoleRecorder {
+        terminal_output: Arc::clone(&terminal_output),
+        exit_status_sender,
+    }));
     let pane_id = PaneId::new();
     pty_backend
         .spawn_pane(
@@ -217,6 +215,7 @@ pub fn start_terminal_koshi_command(
     TerminalKoshiCommand {
         pty_backend,
         pane_id,
-        console_recorder,
+        terminal_output,
+        exit_status_receiver,
     }
 }

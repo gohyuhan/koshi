@@ -35,7 +35,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi::session_end::list_pane_holder_records;
@@ -955,6 +955,58 @@ impl Drop for RouterStartedByClient {
             return;
         };
         terminate_process(router_endpoint.process_id);
+    }
+}
+
+/// The bytes a command wrote to its terminal so far. Shared by the thread that
+/// reads the terminal and the test, which waits until the bytes hold something.
+#[derive(Default)]
+pub struct TerminalOutput {
+    /// Every byte in the order it arrived, escape sequences included.
+    output_bytes: Mutex<Vec<u8>>,
+    /// Signalled each time `output_bytes` grows.
+    output_arrived: Condvar,
+}
+
+impl TerminalOutput {
+    /// Add `arrived_bytes` at the end, and wake every wait.
+    pub fn append(&self, arrived_bytes: &[u8]) {
+        self.output_bytes
+            .lock()
+            .expect("the terminal output lock")
+            .extend_from_slice(arrived_bytes);
+        self.output_arrived.notify_all();
+    }
+
+    /// Every byte that arrived so far.
+    pub fn read(&self) -> Vec<u8> {
+        self.output_bytes
+            .lock()
+            .expect("the terminal output lock")
+            .clone()
+    }
+
+    /// Wait until the bytes satisfy `is_output_done`, for [`WAIT_DURATION`] at
+    /// most. The bytes are checked once at the start, and once each time more
+    /// arrive.
+    ///
+    /// # Panics
+    /// When [`WAIT_DURATION`] passes first. The message names `expectation` and
+    /// the last 200 bytes.
+    pub fn wait_until(&self, expectation: &str, is_output_done: impl Fn(&[u8]) -> bool) {
+        let output_bytes = self.output_bytes.lock().expect("the terminal output lock");
+        let (output_bytes, wait_result) = self
+            .output_arrived
+            .wait_timeout_while(output_bytes, WAIT_DURATION, |output_bytes| {
+                !is_output_done(output_bytes)
+            })
+            .expect("the terminal output lock");
+        let tail_start = output_bytes.len().saturating_sub(200);
+        assert!(
+            !wait_result.timed_out(),
+            "the terminal output never {expectation}; it ends with {:?}",
+            String::from_utf8_lossy(&output_bytes[tail_start..])
+        );
     }
 }
 

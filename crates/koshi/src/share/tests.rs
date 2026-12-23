@@ -641,46 +641,6 @@ fn a_host_name_shaped_like_a_secret_is_not_offered_as_a_saved_name() {
     );
 }
 
-#[test]
-fn a_router_that_could_not_answer_leaves_the_state_unread_rather_than_off() {
-    // `resolve_remote_ready_or_unknown` maps a failed request to `Unknown`, and passes every
-    // answer through unchanged.
-    let failed_remote_ready = resolve_remote_ready_or_unknown(Err(CliError::IpcUnavailable {
-        detail: "the router is not running".to_string(),
-    }));
-    assert_eq!(failed_remote_ready, RemoteReady::Unknown);
-
-    let answered_remote_ready = resolve_remote_ready_or_unknown(Ok(RemoteReady::On {
-        connect_target: ConnectTarget {
-            remote_listen_address: parse_listen_address("192.0.2.20:7654"),
-            host_addresses: Vec::new(),
-            host_name: Some("desk".to_string()),
-            certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-        },
-        remote_listen_notes: Vec::new(),
-    }));
-    assert_eq!(
-        answered_remote_ready,
-        RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("192.0.2.20:7654"),
-                host_addresses: Vec::new(),
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-        "an answer is passed through as it stands"
-    );
-
-    let off_remote_ready = resolve_remote_ready_or_unknown(Ok(RemoteReady::Off));
-    assert_eq!(
-        off_remote_ready,
-        RemoteReady::Off,
-        "including a machine that really is off"
-    );
-}
-
 /// Write a `koshi.kdl` in `config_directory` with a `remote-listen` line
 /// naming `remote_listen_text`, or none for `None`, and hand back its path.
 fn write_koshi_config(config_directory: &Path, remote_listen_text: Option<&str>) -> PathBuf {
@@ -1055,10 +1015,9 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
         None,
         vec![RouterResult::Error(IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
-            message:
-                "this build has no request kind named OpenRemotePortFromConfigFiles; run: koshi \
-                      restart-servers"
-                    .to_string(),
+            message: "this router has no request kind named OpenRemotePortFromConfigFiles; it \
+                      runs koshi 0.7.0 from /opt/koshi; use that koshi for it"
+                .to_string(),
         })],
     );
 
@@ -1068,7 +1027,8 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     };
     assert_eq!(
         detail,
-        "this build has no request kind named OpenRemotePortFromConfigFiles; run: koshi restart-servers"
+        "this router has no request kind named OpenRemotePortFromConfigFiles; it runs koshi 0.7.0 \
+         from /opt/koshi; use that koshi for it"
     );
 }
 
@@ -1173,7 +1133,13 @@ fn a_router_that_names_no_file_is_noted_unless_this_koshis_file_names_the_port()
         (&config_file_path, Vec::new()),
         (
             &missing_config_file_path,
-            vec![RemoteListenNote::NoConfigFile],
+            vec![RemoteListenNote::ConfigMismatched(
+                ConfigMismatch::OtherFile {
+                    router_config_file_path: None,
+                    config_file_path: Some(missing_config_file_path.clone()),
+                    remote_listen_setting: RemoteListenSetting::Unset,
+                },
+            )],
         ),
     ] {
         let exchange = exchange_remote_access(
@@ -1186,19 +1152,30 @@ fn a_router_that_names_no_file_is_noted_unless_this_koshis_file_names_the_port()
             )],
         );
 
+        let remote_ready = exchange.remote_ready.expect("the router answers");
+        let is_noted = !expected_notes.is_empty();
         assert_eq!(
-            exchange.remote_ready.expect("the router answers"),
+            remote_ready,
             build_remote_ready_on("192.0.2.20:7654", expected_notes)
         );
+        let expected_text = format!(
+            "{}{}",
+            output::render_remote_ready(
+                None,
+                &build_remote_ready_on("192.0.2.20:7654", Vec::new())
+            ),
+            if is_noted {
+                "the port is open until the router ends, because the router names no koshi.kdl \
+                 that it reads.\n"
+            } else {
+                ""
+            }
+        );
+        assert_eq!(
+            output::render_remote_ready(None, &remote_ready),
+            expected_text
+        );
     }
-    assert!(output::render_remote_ready(
-        None,
-        &build_remote_ready_on("192.0.2.20:7654", vec![RemoteListenNote::NoConfigFile])
-    )
-    .ends_with(
-        "the port is open until the router ends, because the router names no koshi.kdl that it \
-         reads.\n"
-    ));
 }
 
 #[test]
@@ -1400,23 +1377,6 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_read_when_it_started() {
     }
 }
 
-#[test]
-fn remote_access_that_could_not_be_read_says_so_rather_than_saying_it_is_off() {
-    // `Unknown` renders its own block, not the `Off` one.
-    let rendered_text = output::render_remote_ready(Some("alice"), &RemoteReady::Unknown);
-
-    assert_eq!(
-        rendered_text,
-        "this machine's remote access could not be read, so whether this token can connect is \
-         unknown; check the reason printed above, then run `koshi share open`, which prints how \
-         to connect.\n"
-    );
-    assert!(
-        !rendered_text.contains("stays off"),
-        "an unread state is not the same as switched off: {rendered_text}"
-    );
-}
-
 /// What one output sink has been told so far.
 #[derive(Default)]
 struct WrittenOutput {
@@ -1487,7 +1447,7 @@ fn the_secret_is_written_before_anything_that_could_prompt_or_fail() {
         false,
         || {
             *output_seen_before_prompt.borrow_mut() = recorder_snapshot.get_written_text();
-            RemoteReady::Off
+            Ok(RemoteReady::Off)
         },
     )
     .expect("writing to a buffer");
@@ -1524,7 +1484,7 @@ fn the_secret_is_flushed_before_anything_that_could_prompt_or_fail() {
         false,
         || {
             *flushed_output_before_prompt.borrow_mut() = recorder_snapshot.get_flushed_text();
-            RemoteReady::Off
+            Ok(RemoteReady::Off)
         },
     )
     .expect("writing to a buffer");
@@ -1535,6 +1495,35 @@ fn the_secret_is_flushed_before_anything_that_could_prompt_or_fail() {
          f00d\n\
          Everyone attached to a session this grant reaches sees the name alice.\n",
         "the whole secret block was flushed before the offer ran"
+    );
+}
+
+#[test]
+fn a_grant_whose_router_gave_no_answer_says_that_the_state_is_not_known() {
+    let mut output_recorder = OutputRecorder::new();
+
+    write_share_grant(
+        &mut output_recorder,
+        &ConnectionToken::from_secret("f00d"),
+        "alice",
+        &TokenScope::HostWide,
+        false,
+        || {
+            Err(CliError::IpcUnavailable {
+                detail: "the router closed the connection".to_string(),
+            })
+        },
+    )
+    .expect("writing to a buffer");
+
+    assert_eq!(
+        output_recorder.get_written_text(),
+        "anyone holding this token can run anything you can.\n\
+         f00d\n\
+         Everyone attached to a session this grant reaches sees the name alice.\n\
+         this machine's remote access could not be read, so whether this token can connect is \
+         unknown; check the reason printed above, then run `koshi share open`, which prints how \
+         to connect.\n"
     );
 }
 

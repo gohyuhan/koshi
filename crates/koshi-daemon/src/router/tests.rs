@@ -9528,7 +9528,7 @@ fn an_address_that_does_not_open_leaves_the_open_listener_where_it_was() {
 #[test]
 fn only_an_address_in_use_on_a_port_the_open_listener_covers_closes_it_first() {
     let in_use_error = || std::io::Error::from(std::io::ErrorKind::AddrInUse);
-    for (requested_text, open_text, is_held) in [
+    for (requested_text, open_text, can_block) in [
         ("192.0.2.20:7654", "0.0.0.0:7654", true),
         ("0.0.0.0:7654", "192.0.2.20:7654", true),
         ("[::]:7654", "0.0.0.0:7654", true),
@@ -9542,11 +9542,11 @@ fn only_an_address_in_use_on_a_port_the_open_listener_covers_closes_it_first() {
         let requested_address = requested_text.parse().expect("an address literal");
         let open_address = open_text.parse().expect("an address literal");
         assert_eq!(
-            is_port_held_by_listener(&in_use_error(), requested_address, open_address),
-            is_held,
+            can_listener_block_bind(&in_use_error(), requested_address, open_address),
+            can_block,
             "{requested_text} requested, {open_text} open"
         );
-        assert!(!is_port_held_by_listener(
+        assert!(!can_listener_block_bind(
             &std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
             requested_address,
             open_address

@@ -8,21 +8,23 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
-use super::{build_koshi_command_under_home, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION};
+use super::{
+    build_koshi_command_under_home, RunningClient, TerminalOutput, POLL_INTERVAL_DURATION,
+    WAIT_DURATION,
+};
 
 /// The bytes `koshi attach` writes to its terminal when it enters its modes.
 pub const APPLICATION_MODE_SETUP_BYTES: &[u8] =
     b"\x1b[?1049h\x1b[?7l\x1b[>31u\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
 
 /// A `koshi` command whose three standard streams are the follower side of a
-/// pseudo terminal, and the bytes a thread has read from the leader side so
-/// far.
+/// pseudo terminal, and what a thread has read from the leader side so far.
 pub struct TerminalKoshiCommand {
     pub running_client: RunningClient,
-    pub terminal_output_bytes: Arc<Mutex<Vec<u8>>>,
+    pub terminal_output: Arc<TerminalOutput>,
     /// The leader side: bytes written here are what the user types.
     leader_terminal: File,
     /// One follower descriptor this test holds open. Every byte the client
@@ -43,45 +45,16 @@ impl TerminalKoshiCommand {
 
     /// Everything the command wrote to its terminal so far, as text.
     pub fn read_terminal_text(&self) -> String {
-        String::from_utf8_lossy(
-            &self
-                .terminal_output_bytes
-                .lock()
-                .expect("the terminal output lock"),
-        )
-        .into_owned()
+        decode_terminal_text(&self.terminal_output.read())
     }
 
-    /// Wait until the bytes read from the terminal satisfy
-    /// `is_terminal_output_done`, for [`WAIT_DURATION`] at most.
-    ///
-    /// # Panics
-    /// When [`WAIT_DURATION`] passes first. The message names `expectation`
-    /// and the last 200 bytes read.
-    pub fn wait_for_terminal_output(
-        &self,
-        expectation: &str,
-        is_terminal_output_done: impl Fn(&[u8]) -> bool,
-    ) {
-        let wait_deadline = Instant::now() + WAIT_DURATION;
-        loop {
-            {
-                let terminal_output_bytes = self
-                    .terminal_output_bytes
-                    .lock()
-                    .expect("the terminal output lock");
-                if is_terminal_output_done(&terminal_output_bytes) {
-                    return;
-                }
-                let tail_start = terminal_output_bytes.len().saturating_sub(200);
-                assert!(
-                    Instant::now() < wait_deadline,
-                    "the terminal output never {expectation}; it ends with {:?}",
-                    String::from_utf8_lossy(&terminal_output_bytes[tail_start..])
-                );
-            }
-            std::thread::sleep(POLL_INTERVAL_DURATION);
-        }
+    /// Wait until [`read_terminal_text`](Self::read_terminal_text) holds
+    /// `expected_text`, as [`TerminalOutput::wait_until`] waits.
+    pub fn wait_for_terminal_text(&self, expected_text: &str) {
+        self.terminal_output
+            .wait_until(&format!("showed {expected_text:?}"), |output_bytes| {
+                decode_terminal_text(output_bytes).contains(expected_text)
+            });
     }
 
     /// Wait for the client to exit, for [`WAIT_DURATION`] at most.
@@ -103,6 +76,11 @@ impl TerminalKoshiCommand {
             std::thread::sleep(POLL_INTERVAL_DURATION);
         }
     }
+}
+
+/// `output_bytes` as text.
+fn decode_terminal_text(output_bytes: &[u8]) -> String {
+    String::from_utf8_lossy(output_bytes).into_owned()
 }
 
 /// Start `koshi <arguments>` on a pseudo terminal of 24 rows and 80 columns, the
@@ -166,8 +144,8 @@ pub fn start_terminal_koshi_command(
         .process_group(0)
         .spawn()
         .expect("the koshi binary starts");
-    let terminal_output_bytes = Arc::new(Mutex::new(Vec::new()));
-    let reader_output_bytes = Arc::clone(&terminal_output_bytes);
+    let terminal_output = Arc::new(TerminalOutput::default());
+    let reader_output = Arc::clone(&terminal_output);
     let leader_terminal = File::from(leader_terminal);
     let mut leader_reader = leader_terminal
         .try_clone()
@@ -178,15 +156,12 @@ pub fn start_terminal_koshi_command(
             if read_byte_count == 0 {
                 return;
             }
-            reader_output_bytes
-                .lock()
-                .expect("the terminal output lock")
-                .extend_from_slice(&read_bytes[..read_byte_count]);
+            reader_output.append(&read_bytes[..read_byte_count]);
         }
     });
     TerminalKoshiCommand {
         running_client: RunningClient { child_process },
-        terminal_output_bytes,
+        terminal_output,
         leader_terminal,
         _follower_terminal: follower_terminal,
     }

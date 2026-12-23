@@ -76,8 +76,6 @@ enum RouterScript {
     /// The endpoint file carries the router's own token, so the Hello opens
     /// the connection and the request behind it is answered with this result.
     AcceptAndAnswer(RouterResult),
-    /// The same, and the Hello reports the build named here.
-    AcceptAndAnswerAs(String, RouterResult),
     /// The endpoint file carries a token the router does not hold, so the
     /// Hello is refused and the request behind it is refused too.
     RefuseHello,
@@ -107,9 +105,9 @@ fn spawn_fake_router(
     let advertise_router = move |router_script: &RouterScript| {
         let router_connection_token = ConnectionToken::generate();
         let advertised_connection_token = match router_script {
-            RouterScript::AcceptAndAnswer(_)
-            | RouterScript::AcceptAndAnswerAs(..)
-            | RouterScript::RefuseVersion => router_connection_token.clone(),
+            RouterScript::AcceptAndAnswer(_) | RouterScript::RefuseVersion => {
+                router_connection_token.clone()
+            }
             RouterScript::RefuseHello => ConnectionToken::generate(),
         };
         EndpointFile {
@@ -152,12 +150,6 @@ fn answer_router_connection(
     router_connection_token: ConnectionToken,
     router_script: RouterScript,
 ) -> RouterRequestKind {
-    let reported_version = match &router_script {
-        RouterScript::AcceptAndAnswerAs(reported_version, _) => reported_version.clone(),
-        RouterScript::AcceptAndAnswer(_)
-        | RouterScript::RefuseHello
-        | RouterScript::RefuseVersion => "9.9.9".to_string(),
-    };
     let mut router_connection = router_listener.accept().expect("accept the caller");
     let mut router_handshake = RouterHandshake::from_connection_token(router_connection_token);
     let hello_request: RouterRequest = router_connection.recv().expect("read the hello");
@@ -167,11 +159,9 @@ fn answer_router_connection(
             code: IpcErrorCode::UnsupportedVersion,
             message: VERSION_REFUSAL_SENTENCE.to_string(),
         }),
-        RouterScript::AcceptAndAnswer(_)
-        | RouterScript::AcceptAndAnswerAs(..)
-        | RouterScript::RefuseHello => {
+        RouterScript::AcceptAndAnswer(_) | RouterScript::RefuseHello => {
             match router_handshake.validate_request_kind(&hello_request.request_kind) {
-                Ok(()) => build_hello_result(&reported_version),
+                Ok(()) => build_hello_result("9.9.9"),
                 Err(refusal) => RouterResult::Error(refusal),
             }
         }
@@ -188,11 +178,7 @@ fn answer_router_connection(
         router_handshake.validate_request_kind(&router_request.request_kind),
         router_script,
     ) {
-        (
-            Ok(()),
-            RouterScript::AcceptAndAnswer(router_result)
-            | RouterScript::AcceptAndAnswerAs(_, router_result),
-        ) => router_connection
+        (Ok(()), RouterScript::AcceptAndAnswer(router_result)) => router_connection
             .send(&RouterResponse {
                 request_id: Some(router_request.request_id),
                 answer_result: router_result,
@@ -494,79 +480,8 @@ fn a_refused_restart_reports_the_reason_the_router_gave() {
         runtime_directory.path(),
         vec![RouterScript::AcceptAndAnswer(RouterResult::Error(
             IpcErrorPayload {
-                code: IpcErrorCode::UnsupportedKind,
-                message: "this build has no request kind named Restart".to_string(),
-            },
-        ))],
-    );
-
-    let router_restart_error =
-        restart_running_router(runtime_directory.path(), build_test_answer_deadline())
-            .expect_err("the restart is refused");
-
-    let CliError::IpcUnavailable {
-        detail: error_detail,
-    } = router_restart_error
-    else {
-        panic!("expected IpcUnavailable, got {router_restart_error:?}");
-    };
-    // The stand-in router reports build 9.9.9. The reason it gave is followed
-    // by the two builds and what ends the mismatch.
-    assert_eq!(
-        error_detail,
-        format!(
-            "this build has no request kind named Restart — the running router is koshi 9.9.9 \
-             and this command is koshi {}; run: koshi restart-servers",
-            env!("CARGO_PKG_VERSION")
-        )
-    );
-    router_thread.join().expect("the stand-in router exits");
-}
-
-#[test]
-fn a_router_of_another_build_with_this_version_is_named_with_restart_servers() {
-    let runtime_directory = build_test_runtime_directory();
-    let router_thread = spawn_fake_router(
-        runtime_directory.path(),
-        vec![RouterScript::AcceptAndAnswerAs(
-            env!("CARGO_PKG_VERSION").to_string(),
-            RouterResult::Error(IpcErrorPayload {
-                code: IpcErrorCode::UnsupportedKind,
-                message: "this build has no request kind named Restart".to_string(),
-            }),
-        )],
-    );
-
-    let router_restart_error =
-        restart_running_router(runtime_directory.path(), build_test_answer_deadline())
-            .expect_err("the restart is refused");
-
-    let CliError::IpcUnavailable {
-        detail: error_detail,
-    } = router_restart_error
-    else {
-        panic!("expected IpcUnavailable, got {router_restart_error:?}");
-    };
-    assert_eq!(
-        error_detail,
-        format!(
-            "this build has no request kind named Restart — the running router is another build of \
-             koshi {}; run: koshi restart-servers",
-            env!("CARGO_PKG_VERSION")
-        )
-    );
-    router_thread.join().expect("the stand-in router exits");
-}
-
-#[test]
-fn a_refusal_that_is_not_an_unknown_kind_is_left_as_the_router_wrote_it() {
-    let runtime_directory = build_test_runtime_directory();
-    let router_thread = spawn_fake_router(
-        runtime_directory.path(),
-        vec![RouterScript::AcceptAndAnswer(RouterResult::Error(
-            IpcErrorPayload {
                 code: IpcErrorCode::RequestFailed,
-                message: "the session name is not one this router knows".to_string(),
+                message: "the program file at /opt/koshi/koshi does not run".to_string(),
             },
         ))],
     );
@@ -581,11 +496,9 @@ fn a_refusal_that_is_not_an_unknown_kind_is_left_as_the_router_wrote_it() {
     else {
         panic!("expected IpcUnavailable, got {router_restart_error:?}");
     };
-    // The stand-in router reports build 9.9.9, and this refusal still reads as
-    // the router wrote it: only an unknown request kind names the two builds.
     assert_eq!(
         error_detail,
-        "the session name is not one this router knows"
+        "the program file at /opt/koshi/koshi does not run"
     );
     router_thread.join().expect("the stand-in router exits");
 }
@@ -658,26 +571,6 @@ fn no_running_router_reports_nothing_running_rather_than_a_status() {
         RunningRouterRemoteStatus::NotRunning
     );
     assert!(!resolve_router_endpoint_path(runtime_directory.path()).exists());
-}
-
-#[test]
-fn a_router_with_no_such_request_kind_reads_as_an_older_build() {
-    let runtime_directory = build_test_runtime_directory();
-    let router_thread = spawn_fake_router(
-        runtime_directory.path(),
-        vec![RouterScript::AcceptAndAnswer(RouterResult::Error(
-            IpcErrorPayload {
-                code: IpcErrorCode::UnsupportedKind,
-                message: "this build has no request kind named RemoteStatus".to_string(),
-            },
-        ))],
-    );
-
-    assert_eq!(
-        query_running_router_remote_status(runtime_directory.path(), build_test_answer_deadline(),),
-        RunningRouterRemoteStatus::OlderBuild
-    );
-    router_thread.join().expect("the stand-in router exits");
 }
 
 #[test]
@@ -1462,6 +1355,203 @@ fn a_newer_router_refusing_this_builds_protocol_version_is_named_at_once() {
     refusing_router_thread
         .join()
         .expect("the refusing router exits");
+}
+
+/// The sentence a stand-in router refuses a request kind it does not have with.
+const UNKNOWN_KIND_REFUSAL_SENTENCE: &str = "this router has no request kind named ListForwards";
+
+/// A stand-in router's answer to a request kind it does not have.
+fn build_unknown_kind_refusal() -> RouterScript {
+    RouterScript::AcceptAndAnswer(RouterResult::Error(IpcErrorPayload {
+        code: IpcErrorCode::UnsupportedKind,
+        message: UNKNOWN_KIND_REFUSAL_SENTENCE.to_string(),
+    }))
+}
+
+/// Write the program file of the stand-in router: this process, on
+/// `build_version` from `program_path`.
+fn write_router_program_file(runtime_directory: &Path, build_version: &str, program_path: &Path) {
+    ServerProgramFile {
+        process_id: std::process::id(),
+        build_version: build_version.to_string(),
+        program_path: program_path.to_string_lossy().into_owned(),
+    }
+    .write_to_path(&resolve_router_program_file_path(runtime_directory))
+    .expect("the program file is written");
+}
+
+#[test]
+fn an_older_router_with_no_such_request_kind_is_asked_again_once_it_restarts() {
+    let runtime_directory = build_test_runtime_directory();
+    let listed_forwards = RouterResult::ForwardsListed {
+        forward_rows: Vec::new(),
+    };
+    write_router_program_file(
+        runtime_directory.path(),
+        "0.0.1",
+        &std::env::current_exe().expect("the test binary has a path"),
+    );
+    let router_thread = spawn_fake_router(
+        runtime_directory.path(),
+        vec![
+            build_unknown_kind_refusal(),
+            RouterScript::AcceptAndAnswer(listed_forwards.clone()),
+        ],
+    );
+
+    let router_result =
+        submit_router_request(runtime_directory.path(), RouterRequestKind::ListForwards)
+            .expect("the restarted router answers");
+
+    assert_eq!(router_result, listed_forwards);
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        RouterRequestKind::ListForwards
+    );
+}
+
+#[test]
+fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_step_that_works() {
+    let program_directory = tempfile::TempDir::new().expect("a test directory");
+    let other_program_path = program_directory.path().join("other-koshi");
+    std::fs::write(&other_program_path, b"").expect("the other program file is written");
+    let missing_program_path = program_directory.path().join("removed-koshi");
+    let current_program_path = std::env::current_exe().expect("the test binary has a path");
+    let this_version = env!("CARGO_PKG_VERSION");
+    let end_step = format_router_end_step(Some(std::process::id()));
+    for (build_version, program_path, expected_hint) in [
+        (
+            "0.0.1",
+            &other_program_path,
+            format!(
+                "it runs koshi 0.0.1 from {}, a program file this koshi does not replace; use \
+                 that koshi for it, or {end_step}",
+                other_program_path.display()
+            ),
+        ),
+        (
+            this_version,
+            &other_program_path,
+            format!(
+                "it runs koshi {this_version} from {}; use that koshi for it, or {end_step}",
+                other_program_path.display()
+            ),
+        ),
+        (
+            this_version,
+            &missing_program_path,
+            format!(
+                "it runs koshi {this_version} from {}, which no longer exists; {end_step}",
+                missing_program_path.display()
+            ),
+        ),
+        (
+            this_version,
+            &current_program_path,
+            format!(
+                "it runs another build of koshi {this_version} from {}, the program file of this \
+                 koshi; run: koshi restart-servers",
+                current_program_path.display()
+            ),
+        ),
+        (
+            "999.0.0",
+            &other_program_path,
+            format!(
+                "it runs koshi 999.0.0 from {path}, which is newer than this koshi \
+                 {this_version}; use {path} for it",
+                path = other_program_path.display()
+            ),
+        ),
+    ] {
+        let runtime_directory = build_test_runtime_directory();
+        write_router_program_file(runtime_directory.path(), build_version, program_path);
+        let router_thread =
+            spawn_fake_router(runtime_directory.path(), vec![build_unknown_kind_refusal()]);
+        let request_started_at = Instant::now();
+
+        let router_result =
+            submit_router_request(runtime_directory.path(), RouterRequestKind::ListForwards)
+                .expect("the refusal is the answer");
+
+        assert_eq!(
+            router_result,
+            RouterResult::Error(IpcErrorPayload {
+                code: IpcErrorCode::UnsupportedKind,
+                message: format!("{UNKNOWN_KIND_REFUSAL_SENTENCE}; {expected_hint}"),
+            })
+        );
+        assert!(request_started_at.elapsed() < REFUSED_SERVER_RESTART_START_WAIT_DURATION);
+        router_thread.join().expect("the stand-in router exits");
+    }
+}
+
+#[test]
+fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_the_command_that_ends_it() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_thread =
+        spawn_fake_router(runtime_directory.path(), vec![build_unknown_kind_refusal()]);
+
+    let router_result =
+        submit_router_request(runtime_directory.path(), RouterRequestKind::ListForwards)
+            .expect("the refusal is the answer");
+
+    assert_eq!(
+        router_result,
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::UnsupportedKind,
+            message: format!(
+                "{UNKNOWN_KIND_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot \
+                 restart into it; {}",
+                env!("CARGO_PKG_VERSION"),
+                format_router_end_step(Some(std::process::id()))
+            ),
+        })
+    );
+    router_thread.join().expect("the stand-in router exits");
+}
+
+#[test]
+fn a_request_refused_for_another_reason_keeps_the_sentence_of_the_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let request_refusal = RouterResult::Error(IpcErrorPayload {
+        code: IpcErrorCode::RequestFailed,
+        message: "the session name is not one this router knows".to_string(),
+    });
+    let router_thread = spawn_fake_router(
+        runtime_directory.path(),
+        vec![RouterScript::AcceptAndAnswer(request_refusal.clone())],
+    );
+
+    let router_result =
+        submit_router_request(runtime_directory.path(), RouterRequestKind::ListForwards)
+            .expect("the refusal is the answer");
+
+    assert_eq!(router_result, request_refusal);
+    router_thread.join().expect("the stand-in router exits");
+}
+
+#[test]
+fn the_step_that_ends_a_router_names_a_command_that_ends_no_session() {
+    let kill_command = if cfg!(windows) {
+        "taskkill /PID 5000 /F"
+    } else {
+        "kill 5000"
+    };
+
+    assert_eq!(format_router_kill_command(5000), kill_command);
+    assert_eq!(
+        format_router_end_step(Some(5000)),
+        format!(
+            "end the router with: {kill_command}; every session keeps running, and the next koshi \
+             command starts a router"
+        )
+    );
+    assert_eq!(
+        format_router_end_step(None),
+        "end the koshi router process; every session keeps running, and the next koshi command \
+         starts a router"
+    );
 }
 
 #[test]

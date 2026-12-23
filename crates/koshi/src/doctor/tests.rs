@@ -654,7 +654,6 @@ fn runtime_directory_says_nothing_about_the_router() {
     for router_remote_status in [
         RunningRouterRemoteStatus::Answered(build_remote_access_status(0)),
         RunningRouterRemoteStatus::NotRunning,
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -764,23 +763,6 @@ fn router_is_ok_when_none_runs() {
             verdict: Verdict::Ok,
             reason: "no koshi is running".to_string(),
             help: None,
-            detail: None,
-        }
-    );
-}
-
-#[test]
-fn router_warns_on_an_older_build_and_does_not_fail_the_run() {
-    let test_directory = TempDir::new().unwrap();
-    let mut doctor_context = build_doctor_context(test_directory.path());
-    doctor_context.router_remote_status = RunningRouterRemoteStatus::OlderBuild;
-
-    assert_eq!(
-        check_router(&doctor_context),
-        DoctorOutcome {
-            verdict: Verdict::Warn,
-            reason: "the running router is an older koshi build".to_string(),
-            help: Some("run: koshi restart-servers".to_string()),
             detail: None,
         }
     );
@@ -1559,7 +1541,6 @@ fn remote_listener_is_ok_with_no_router_and_warns_with_an_unanswered_router() {
         }
     );
     for router_remote_status in [
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -1639,7 +1620,6 @@ fn remote_connections_warns_that_the_count_is_not_known_when_the_router_did_not_
     };
 
     for router_remote_status in [
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -1699,7 +1679,6 @@ fn no_session_or_remote_access_check_ever_fails() {
             Verdict::Ok,
         ),
         (RunningRouterRemoteStatus::NotRunning, Verdict::Ok),
-        (RunningRouterRemoteStatus::OlderBuild, Verdict::Warn),
         (RunningRouterRemoteStatus::PreviousRelease, Verdict::Warn),
         (
             RunningRouterRemoteStatus::NoAnswer {

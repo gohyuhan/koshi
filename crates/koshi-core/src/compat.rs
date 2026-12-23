@@ -103,8 +103,8 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 ///
 /// Version 4 adds the `ListForwards` and `CloseForward` requests and
 /// their `ForwardsListed` and `ForwardsClosed` answers. A router
-/// speaking 3 answers them with the `UnsupportedKind` refusal, which
-/// the caller restates with both builds named.
+/// speaking 3 answers them with the `UnsupportedKind` refusal. The
+/// caller adds the koshi that router runs to its sentence.
 ///
 /// Version 4 has the `OpenRemotePortFromConfigFiles` request in place of
 /// `EnableRemote`, and the `RemotePortOpen`, `RemotePortQuestion` and

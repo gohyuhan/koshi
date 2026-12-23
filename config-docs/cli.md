@@ -329,9 +329,10 @@ for the session `session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`:
 | Newer koshi 0.7.0 | `it runs koshi 0.7.0 from /usr/local/bin/koshi, which is newer than this koshi 0.6.0; use /usr/local/bin/koshi for it` |
 | Older koshi 0.5.0, same program file | `it runs koshi 0.5.0 and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
 | Older koshi 0.5.0, a program file that exists but that koshi cannot compare with its own | `it runs koshi 0.5.0 from /opt/koshi/koshi and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
-| Older koshi 0.5.0, a program file that no longer exists | `it runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| Older koshi 0.5.0, the same version or a version that is not semver, a program file that no longer exists | `it runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | Older koshi 0.5.0, another program file | `it runs koshi 0.5.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| The same version 0.6.0, or a version that is not semver | `it runs koshi 0.6.0 from /opt/koshi/koshi; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, same program file | `it runs another build of koshi 0.6.0 from /usr/local/bin/koshi, the program file of this koshi; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, another program file | `it runs koshi 0.6.0 from /opt/koshi/koshi; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | No program file | `it runs a koshi older than 0.6.0 that cannot restart into it; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | A program file that cannot be read | `koshi cannot tell which koshi it runs (<reason>); end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 
@@ -339,9 +340,23 @@ If the router refuses the protocol version, the command reads `router.program`
 the same way. When the router may still restart, the command waits up to 3
 seconds for a new router, then asks again. The text after the refusal ends with
 `run: koshi restart-servers` where a session's ends with the `koshi
-kill-session` command. `koshi update` and `koshi restart-servers` wait for a
-session as stated above, for at most 20 seconds per session, and do not wait
-for the router. `koshi server-version` and `koshi doctor` do not wait.
+kill-session` command.
+
+If the router has no request of the kind a command sends, the command does the
+same: it reads `router.program`, waits up to 3 seconds when the router may still
+restart, and asks again. `koshi restart-servers` restarts such a router into the
+program file it runs from, so the text names that command only when the router
+runs from the program file of this koshi. Otherwise the text names the command
+that ends the router. Example, for `koshi share open` of koshi 0.8.0 and a router
+that another install started:
+
+```text
+koshi: this router has no request kind named OpenRemotePortFromConfigFiles; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end the router with: kill 5000; every session keeps running, and the next koshi command starts a router
+```
+
+`koshi update` and `koshi restart-servers` wait for a session as stated above,
+for at most 20 seconds per session, and do not wait for the router. `koshi
+server-version` and `koshi doctor` do not wait.
 
 `koshi update` and `koshi restart-servers` never end a session that refuses
 their protocol version. A session whose program file says it runs the installed
@@ -1337,6 +1352,13 @@ When a port that is open cannot move, it stays open where it was. The message
 says `the port did not move`, names the address that is still open, and prints
 the commands that connect to it. `koshi share open` then exits 1.
 
+In one case the router closes the old port before it opens the new one: the port
+number stays the same and the two addresses overlap, such as `0.0.0.0:7654` and
+`127.0.0.1:7654`. If the new address then cannot be opened, the router opens the
+old one again. If another program took the port in between, no port is open. The
+message then says `the port did not open` and names both failures. Run `koshi
+share open` again once the port is free.
+
 A token stands from the moment it is minted, whatever the port does. It
 connects as soon as the port opens. The router keeps running while the port is
 open, with no session running too.
@@ -2133,12 +2155,10 @@ creates no directory. The `log directory` row writes one empty file in the log
 directory, removes it again, and reports whether that directory can be
 written.
 
-The `router` row rates whether the running router answers. A router whose
-build has no such question is `warn`, and its help reads `run: koshi
-restart-servers`. A router that koshi 0.2.0 to 0.4.0 started is `fail`: `the
-running router runs koshi 0.4.0 or older, which this koshi cannot talk to`,
-and its help reads `run: koshi restart-servers`. Any other router that is
-listening and does not answer is `fail`. In each of these cases the `remote
+The `router` row rates whether the running router answers. A router that koshi
+0.2.0 to 0.4.0 started is `fail`: `the running router runs koshi 0.4.0 or
+older, which this koshi cannot talk to`, and its help reads `run: koshi
+restart-servers`. Any other router that is listening and does not answer is `fail`. In each of these cases the `remote
 listener` and `remote connections` rows are `warn`: `the running router did
 not answer, so this is not known`, and their help reads `follow the router
 row's help, then run: koshi doctor`.

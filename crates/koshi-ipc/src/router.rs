@@ -244,8 +244,14 @@ pub enum RouterRequestKind {
     /// caller's when its own has no such line and the caller's is another file.
     ///
     /// A port that is open on another address moves to the named one, and its
-    /// open connections stay. A port that is open stays where it is when no
-    /// file has the line. With no line and no port open, the answer is
+    /// open connections stay. When the named address cannot be opened, the port
+    /// stays open where it was, except in one case: both addresses name one
+    /// port number, the old port had to close first, and it could not open
+    /// again. The answer is then [`RouterResult::RemotePortRefused`] with no
+    /// open port, and its sentence names both failures.
+    ///
+    /// A port that is open stays where it is when no file has the line. With no
+    /// line and no port open, the answer is
     /// [`RouterResult::RemotePortQuestion`] until `is_default_port_approved`
     /// is `true`. A line or a file that is not valid is
     /// [`RouterResult::RemotePortRefused`], and a port that is open stays.

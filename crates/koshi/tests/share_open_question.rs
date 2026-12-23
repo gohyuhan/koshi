@@ -13,7 +13,6 @@ mod common;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 use koshi_ipc::router::{RemoteListenSetting, RouterRequestKind, RouterResult};
 use koshi_link::config::load_remote_listen_setting;
@@ -23,7 +22,7 @@ use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand
 use common::{
     build_short_test_directory, connect_to_router, resolve_config_directory_under_home,
     resolve_runtime_directory_under_home, run_koshi_under_home, send_router_request,
-    write_test_config, RouterStartedByClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
+    write_test_config, RouterStartedByClient,
 };
 
 /// Held by the one test whose router can take or give up port 7654.
@@ -73,7 +72,7 @@ impl QuestionScene {
     fn start_share_open_until_question(&self) -> TerminalKoshiCommand {
         let share_open_command =
             start_terminal_koshi_command(self.test_home_directory.path(), &["share", "open"], &[]);
-        wait_for_terminal_text(&share_open_command, " on port 7654? [Y/n]");
+        share_open_command.wait_for_terminal_text(" on port 7654? [Y/n]");
         assert!(share_open_command
             .read_terminal_text()
             .contains("Let other machines connect to "));
@@ -87,23 +86,6 @@ impl QuestionScene {
             panic!("the address is saved, got {remote_listen_setting:?}");
         };
         saved_address
-    }
-}
-
-/// Wait until the terminal of `share_open_command` shows `expected_text`, for
-/// [`WAIT_DURATION`] at most.
-fn wait_for_terminal_text(share_open_command: &TerminalKoshiCommand, expected_text: &str) {
-    let wait_deadline = Instant::now() + WAIT_DURATION;
-    loop {
-        let terminal_text = share_open_command.read_terminal_text();
-        if terminal_text.contains(expected_text) {
-            return;
-        }
-        assert!(
-            Instant::now() < wait_deadline,
-            "the terminal never showed {expected_text:?}; it shows {terminal_text:?}"
-        );
-        std::thread::sleep(POLL_INTERVAL_DURATION);
     }
 }
 
@@ -140,14 +122,11 @@ fn enter_opens_the_port_saves_the_line_and_the_port_answers_after_a_restart() {
     let exit_status = share_open_command.wait_for_exit();
 
     let saved_address = scene.read_saved_address();
-    wait_for_terminal_text(
-        &share_open_command,
-        &format!(
-            "saved `remote-listen \"{saved_address}\"` in {}, so the port opens each time koshi \
+    share_open_command.wait_for_terminal_text(&format!(
+        "saved `remote-listen \"{saved_address}\"` in {}, so the port opens each time koshi \
              starts.",
-            scene.config_file_path.display()
-        ),
-    );
+        scene.config_file_path.display()
+    ));
     assert_eq!(exit_status.code(), Some(0));
     assert_eq!(
         read_served_address(&scene.runtime_directory),
@@ -180,8 +159,7 @@ fn a_no_and_a_line_of_spaces_open_nothing_and_write_nothing() {
         share_open_command.type_text(typed_answer);
         let exit_status = share_open_command.wait_for_exit();
 
-        wait_for_terminal_text(
-            &share_open_command,
+        share_open_command.wait_for_terminal_text(
             "koshi: the port stays closed. Run `koshi share open` to open it.",
         );
         assert_eq!(exit_status.code(), Some(1), "after {typed_answer:?}");
@@ -201,7 +179,7 @@ fn a_line_added_while_the_question_waits_decides_the_address() {
     share_open_command.type_text("\r");
     let exit_status = share_open_command.wait_for_exit();
 
-    wait_for_terminal_text(&share_open_command, "connect from this machine:");
+    share_open_command.wait_for_terminal_text("connect from this machine:");
     assert_eq!(exit_status.code(), Some(0));
     let served_address =
         read_served_address(&scene.runtime_directory).expect("the named address is open");
@@ -335,17 +313,13 @@ fn a_koshi_kdl_that_cannot_be_written_leaves_the_port_open_until_the_router_ends
     let exit_status = share_open_command.wait_for_exit();
     let served_address = read_served_address(&scene.runtime_directory).expect("the port is open");
 
-    wait_for_terminal_text(
-        &share_open_command,
-        &format!(
-            "the port is open until the router ends, because {} was not changed: ",
-            scene.config_file_path.display()
-        ),
-    );
-    wait_for_terminal_text(
-        &share_open_command,
-        &format!("add `remote-listen \"{served_address}\"` to that file."),
-    );
+    share_open_command.wait_for_terminal_text(&format!(
+        "the port is open until the router ends, because {} was not changed: ",
+        scene.config_file_path.display()
+    ));
+    share_open_command.wait_for_terminal_text(&format!(
+        "add `remote-listen \"{served_address}\"` to that file."
+    ));
     assert_eq!(exit_status.code(), Some(0));
     assert_eq!(
         std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),

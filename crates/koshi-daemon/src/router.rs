@@ -4377,11 +4377,12 @@ struct RemoteListenerMoveFailure {
 /// presents, and no file is read. The connections accepted before go on.
 ///
 /// The previous listener serves until the new port is taken. It closes first in
-/// one case: `requested_address` is in use, and the previous listener is what
-/// holds it ([`is_port_held_by_listener`]). The bind then runs once more.
+/// one case: `requested_address` is in use, and the previous listener can be
+/// what holds it ([`can_listener_block_bind`]). The bind then runs once more.
 /// Example: `0.0.0.0:7654` closes before `192.0.2.20:7654` opens on Linux,
 /// which refuses two listeners whose addresses overlap on one port. When that
-/// second bind fails, the previous listener opens again.
+/// second bind fails, the previous listener opens again. No listener is open
+/// when that fails too, such as when another program took the port in between.
 ///
 /// `start_serving` starts serving on a port that was taken.
 fn move_remote_listener(
@@ -4400,7 +4401,7 @@ fn move_remote_listener(
             }
             Err(bind_error) => bind_error,
         };
-    if !is_port_held_by_listener(&first_bind_error, requested_address, previous_address) {
+    if !can_listener_block_bind(&first_bind_error, requested_address, previous_address) {
         return Err(RemoteListenerMoveFailure {
             open_refusal: format_listener_open_error(requested_address, &first_bind_error),
             open_listener: Some(previous_listener),
@@ -4432,11 +4433,12 @@ fn move_remote_listener(
 
 /// Whether the listener open on `open_address` can be what made a bind of
 /// `requested_address` fail with `bind_error`: the address is in use, both
-/// name one port, and one IP address covers the other.
+/// name one port, and one IP address covers the other. Another socket can hold
+/// `requested_address` too, and `bind_error` does not name the socket.
 ///
 /// `0.0.0.0` and `[::]` cover every address. An IPv4-mapped IPv6 address
 /// counts as its IPv4 form.
-fn is_port_held_by_listener(
+fn can_listener_block_bind(
     bind_error: &std::io::Error,
     requested_address: SocketAddr,
     open_address: SocketAddr,

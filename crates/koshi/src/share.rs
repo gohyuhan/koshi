@@ -180,7 +180,7 @@ pub fn run_share_command(
                         identity,
                         &token_scope,
                         has_replaced_active_grant,
-                        || resolve_remote_ready_or_unknown(open_remote_access()),
+                        open_remote_access,
                     )
                     .map_err(|write_error| CliError::Runtime {
                         detail: format!("the grant could not be printed: {write_error}"),
@@ -197,12 +197,11 @@ pub fn run_share_command(
                     print!("{rendered_remote_ready}");
                     Ok(())
                 }
-                RemoteReady::NoTerminal { .. }
-                | RemoteReady::Off
-                | RemoteReady::Unknown
-                | RemoteReady::Blocked { .. } => Err(CliError::Runtime {
-                    detail: rendered_remote_ready.trim_end().to_string(),
-                }),
+                RemoteReady::NoTerminal { .. } | RemoteReady::Off | RemoteReady::Blocked { .. } => {
+                    Err(CliError::Runtime {
+                        detail: rendered_remote_ready.trim_end().to_string(),
+                    })
+                }
             }
         }
         ShareCommand::Revoke {
@@ -367,9 +366,11 @@ fn has_active_host_wide_grant(
 
 /// Write a share grant to `output_writer`: the secret first, then what it can reach.
 ///
-/// Writes the secret block, flushes `output_writer`, calls `resolve_remote_ready`, then writes what
-/// `resolve_remote_ready` returned. It may prompt and may fail; nothing it does happens
-/// before the flush.
+/// Writes the secret block, flushes `output_writer`, calls
+/// `resolve_remote_ready`, then writes the block of its answer.
+/// `resolve_remote_ready` may prompt and may fail; nothing it does happens
+/// before the flush. When it fails, its error goes to standard error, and
+/// [`output::UNKNOWN_REMOTE_ACCESS_TEXT`] is written in place of the block.
 ///
 /// # Errors
 /// Whatever `output_writer` reports.
@@ -379,7 +380,7 @@ fn write_share_grant<Writer: Write>(
     identity: &str,
     token_scope: &TokenScope,
     has_replaced_active_grant: bool,
-    resolve_remote_ready: impl FnOnce() -> RemoteReady,
+    resolve_remote_ready: impl FnOnce() -> Result<RemoteReady, CliError>,
 ) -> io::Result<()> {
     write!(
         output_writer,
@@ -392,26 +393,15 @@ fn write_share_grant<Writer: Write>(
         )
     )?;
     output_writer.flush()?;
-    let remote_ready = resolve_remote_ready();
-    write!(
-        output_writer,
-        "{}",
-        output::render_remote_ready(Some(identity), &remote_ready)
-    )
-}
-
-/// What a grant closes with, given what asking the router produced.
-///
-/// `Ok` passes the answer through. `Err` writes the error to stderr and returns
-/// [`RemoteReady::Unknown`], never [`RemoteReady::Off`].
-fn resolve_remote_ready_or_unknown(
-    remote_ready_result: Result<RemoteReady, CliError>,
-) -> RemoteReady {
-    match remote_ready_result {
-        Ok(remote_ready) => remote_ready,
+    match resolve_remote_ready() {
+        Ok(remote_ready) => write!(
+            output_writer,
+            "{}",
+            output::render_remote_ready(Some(identity), &remote_ready)
+        ),
         Err(remote_ready_error) => {
-            eprintln!("remote access was left as it is: {remote_ready_error}");
-            RemoteReady::Unknown
+            eprintln!("koshi: {remote_ready_error}");
+            write!(output_writer, "{}", output::UNKNOWN_REMOTE_ACCESS_TEXT)
         }
     }
 }
@@ -529,9 +519,7 @@ fn resolve_remote_access_ready(
 ///
 /// A line that could not be written gives that one note. Else a saved line
 /// gives one note, and a file that does not name the open address gives one
-/// ([`find_config_mismatch`]). A router that names no file gives
-/// [`RemoteListenNote::NoConfigFile`], or nothing when this koshi's file names
-/// the open address.
+/// ([`find_config_mismatch`]).
 fn list_config_file_notes(
     remote_listen_address: SocketAddr,
     router_config_file: Option<&RouterConfigFile>,
@@ -575,12 +563,7 @@ fn list_config_file_notes(
         config_file_path,
         &configured_setting,
     );
-    remote_listen_notes.extend(config_mismatch.map(
-        |config_mismatch| match router_config_file_path {
-            Some(_) => RemoteListenNote::ConfigMismatched(config_mismatch),
-            None => RemoteListenNote::NoConfigFile,
-        },
-    ));
+    remote_listen_notes.extend(config_mismatch.map(RemoteListenNote::ConfigMismatched));
     remote_listen_notes
 }
 

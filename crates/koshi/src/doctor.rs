@@ -40,7 +40,9 @@ use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::progress_line::ProgressLine;
-use koshi_link::router_client::{query_running_router_remote_status, RunningRouterRemoteStatus};
+use koshi_link::router_client::{
+    format_router_end_step, query_running_router_remote_status, RunningRouterRemoteStatus,
+};
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
 use koshi_runtime::upload_receiver::{
@@ -375,7 +377,6 @@ impl DoctorContext {
                 )
             }
             RunningRouterRemoteStatus::NotRunning
-            | RunningRouterRemoteStatus::OlderBuild
             | RunningRouterRemoteStatus::PreviousRelease
             | RunningRouterRemoteStatus::NoAnswer { .. } => None,
         };
@@ -811,10 +812,6 @@ fn check_router(doctor_context: &DoctorContext) -> DoctorOutcome {
         RunningRouterRemoteStatus::NotRunning => {
             DoctorOutcome::build_success_outcome("no koshi is running".to_string())
         }
-        RunningRouterRemoteStatus::OlderBuild => DoctorOutcome::build_warning_outcome(
-            "the running router is an older koshi build".to_string(),
-            "run: koshi restart-servers",
-        ),
         RunningRouterRemoteStatus::PreviousRelease => DoctorOutcome::build_failure_outcome(
             "the running router runs koshi 0.4.0 or older, which this koshi cannot talk to"
                 .to_string(),
@@ -823,23 +820,11 @@ fn check_router(doctor_context: &DoctorContext) -> DoctorOutcome {
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: router_error_detail,
             router_process_id,
-        } => {
-            let router_ending_step = match router_process_id {
-                Some(router_process_id) if cfg!(windows) => {
-                    format!("end the router with: taskkill /PID {router_process_id} /F")
-                }
-                Some(router_process_id) => format!("end the router with: kill {router_process_id}"),
-                None => "end the koshi router process".to_string(),
-            };
-            DoctorOutcome::build_failure_outcome(
-                "a router is listening and did not answer".to_string(),
-                &format!(
-                    "{router_ending_step}; every session keeps running, and the next koshi \
-                     command starts a router"
-                ),
-            )
-            .with_detail(router_error_detail.clone())
-        }
+        } => DoctorOutcome::build_failure_outcome(
+            "a router is listening and did not answer".to_string(),
+            &format_router_end_step(*router_process_id),
+        )
+        .with_detail(router_error_detail.clone()),
     }
 }
 
@@ -966,9 +951,7 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
                 "no koshi is running, so nothing is listening".to_string(),
             )
         }
-        RunningRouterRemoteStatus::OlderBuild
-        | RunningRouterRemoteStatus::PreviousRelease
-        | RunningRouterRemoteStatus::NoAnswer { .. } => {
+        RunningRouterRemoteStatus::PreviousRelease | RunningRouterRemoteStatus::NoAnswer { .. } => {
             return build_unknown_remote_status_outcome()
         }
     };
@@ -1071,9 +1054,9 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
         RunningRouterRemoteStatus::NotRunning => DoctorOutcome::build_success_outcome(
             "no koshi is running, so nothing from another machine is connected".to_string(),
         ),
-        RunningRouterRemoteStatus::OlderBuild
-        | RunningRouterRemoteStatus::PreviousRelease
-        | RunningRouterRemoteStatus::NoAnswer { .. } => build_unknown_remote_status_outcome(),
+        RunningRouterRemoteStatus::PreviousRelease | RunningRouterRemoteStatus::NoAnswer { .. } => {
+            build_unknown_remote_status_outcome()
+        }
     }
 }
 

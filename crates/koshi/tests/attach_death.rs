@@ -416,7 +416,7 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
         &[],
     );
     // The client starts its signal watch before it writes its terminal modes.
-    terminal_attaching_client.wait_for_terminal_output(
+    terminal_attaching_client.terminal_output.wait_until(
         "entered the client's modes",
         |terminal_output_bytes| {
             terminal_output_bytes
@@ -439,7 +439,8 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     let exit_status = terminal_attaching_client.wait_for_exit();
     assert_eq!(exit_status.signal(), Some(libc::SIGTERM));
     terminal_attaching_client
-        .wait_for_terminal_output("ended with the mode cleanup", |terminal_output_bytes| {
+        .terminal_output
+        .wait_until("ended with the mode cleanup", |terminal_output_bytes| {
             terminal_output_bytes.ends_with(APPLICATION_MODE_CLEANUP_BYTES)
         });
 }
