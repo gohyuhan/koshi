@@ -32,7 +32,7 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
-use crate::share::{find_config_mismatch, load_own_setting};
+use crate::share::find_config_mismatch;
 use koshi_ipc::router::RemoteListenSetting;
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
@@ -353,14 +353,25 @@ impl DoctorContext {
         let remote_config_mismatch = match &router_remote_status {
             RunningRouterRemoteStatus::Answered(remote_access_status) => {
                 let router_config_file_path = remote_access_status.config_file_path.as_deref();
+                let configured_setting = loaded_app_config.get_remote_listen_setting();
+                let router_setting = match router_config_file_path {
+                    None => RemoteListenSetting::Unset,
+                    Some(router_config_file_path)
+                        if config_file_path.as_deref() == Some(router_config_file_path) =>
+                    {
+                        configured_setting.clone()
+                    }
+                    Some(router_config_file_path) => {
+                        load_remote_listen_setting(router_config_file_path)
+                    }
+                };
                 find_config_mismatch(
                     remote_access_status.remote_listen_address,
                     remote_access_status.is_listening,
                     router_config_file_path,
-                    &router_config_file_path
-                        .map_or(RemoteListenSetting::Unset, load_remote_listen_setting),
+                    &router_setting,
                     config_file_path.as_deref(),
-                    &load_own_setting(router_config_file_path, config_file_path.as_deref()),
+                    &configured_setting,
                 )
             }
             RunningRouterRemoteStatus::NotRunning
@@ -994,7 +1005,7 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
                 config_file_path,
                 remote_listen_setting: RemoteListenSetting::Invalid { .. },
             } => format!(
-                "fix remote-listen in {}, then run: koshi share open",
+                "fix the problem in {}, then run: koshi share open",
                 config_file_path.display()
             ),
             ConfigMismatch::FileChanged {

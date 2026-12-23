@@ -287,12 +287,15 @@ fn the_remote_access_requests_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
-            request_kind: RouterRequestKind::OpenRemotePort {
-                caller_config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
+            request_kind: RouterRequestKind::OpenRemotePortFromConfig {
+                caller_config_file: Some(CallerConfigFile {
+                    displayed_path: "/home/user/.config/koshi/koshi.kdl".to_string(),
+                    remote_listen_setting: RemoteListenSetting::Unset,
+                }),
                 is_default_port_approved: true,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenRemotePort":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfig":{"caller_config_file":{"displayed_path":"/home/user/.config/koshi/koshi.kdl","remote_listen_setting":"Unset"},"is_default_port_approved":true}}}"#
     );
 }
 
@@ -571,12 +574,12 @@ fn every_request_kind_names_itself_without_its_payload() {
         "RemoteStatus"
     );
     assert_eq!(
-        RouterRequestKind::OpenRemotePort {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenRemotePortFromConfig {
+            caller_config_file: None,
             is_default_port_approved: false,
         }
         .get_request_kind_name(),
-        "OpenRemotePort"
+        "OpenRemotePortFromConfig"
     );
 }
 
@@ -610,8 +613,8 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::OpenRemotePort {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenRemotePortFromConfig {
+            caller_config_file: None,
             is_default_port_approved: false,
         },
         RouterRequestKind::ListForwards,
@@ -1282,11 +1285,11 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
-            RouterRequestKind::OpenRemotePort {
-                caller_config_file_path: None,
+            RouterRequestKind::OpenRemotePortFromConfig {
+                caller_config_file: None,
                 is_default_port_approved: false,
             },
-            "OpenRemotePort",
+            "OpenRemotePortFromConfig",
         ),
     ];
     let mut router_handshake =
@@ -1531,5 +1534,19 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
     assert_eq!(
         resolve_router_lock_path(runtime_directory),
         PathBuf::from("/run/user/1000/koshi/router.lock")
+    );
+}
+
+#[test]
+fn an_open_request_named_open_remote_port_is_a_kind_this_build_does_not_have() {
+    let request_text =
+        r#"{"request_id":1,"request_kind":{"OpenRemotePort":{"remote_listen_address":null}}}"#;
+
+    let router_request: RouterRequest<MaybeKnown<RouterRequestKind>> =
+        serde_json::from_str(request_text).expect("the envelope reads");
+
+    assert!(
+        matches!(router_request.request_kind, MaybeKnown::Unknown { .. }),
+        "{router_request:?}"
     );
 }

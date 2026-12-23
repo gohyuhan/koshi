@@ -1469,8 +1469,8 @@ does nothing else: writing this line opens no port and makes this machine
 reachable by nobody. The port opens the first time you run `koshi share open` or
 `koshi share grant`, and on every start after that. When the file has no such
 line and no port is open, those commands ask before they open a port. The router
-then adds the line at the end of the file, as `koshi share grant` in `cli.md`
-shows. It never changes a line that is there.
+then adds the line at the end of the file, after a blank line, as `koshi share
+grant` in `cli.md` shows. It never changes a line that is there.
 The value is an IP address and a port: IPv4 such as `192.0.2.20:7654`, or
 IPv6 in brackets such as `[::1]:7654`. A host name, such as
 `laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi share

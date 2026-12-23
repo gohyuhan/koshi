@@ -353,12 +353,11 @@ fn describe_config_file(
 ///   router listens on <address>`, or `and the running router read
 ///   <router address> from it when it started` while nothing listens.
 /// - [`ConfigMismatch::OtherFile`] naming the router's file: `the running
-///   router reads <router path>, which names <router address>, and this koshi
-///   reads <path>, which <setting>`.
-/// - [`ConfigMismatch::OtherFile`] naming no router file: `the running router
-///   does not name the koshi.kdl it reads, and listens on <address>`, or `and
-///   read <router address> when it started` while nothing listens, then `;
-///   this koshi reads <path>, which <setting>`.
+///   router reads <router path>, and listens on <address>`, or `and read
+///   <router address> when it started` while nothing listens, then `; this
+///   koshi reads <path>, which <setting>`.
+/// - [`ConfigMismatch::OtherFile`] naming no router file: the same, with `does
+///   not name the koshi.kdl it reads` in place of `reads <router path>`.
 ///
 /// `<setting>` is `names the remote listen address <address>`, `names no remote
 /// listen address`, or `gives no remote listen address that can be used:
@@ -393,28 +392,24 @@ pub fn render_config_mismatch_fact(
             )
         }
         ConfigMismatch::OtherFile {
-            router_config_file_path: Some(router_config_file_path),
-            config_file_path,
-            remote_listen_setting,
-        } => format!(
-            "the running router reads {}, which names {router_address_description}, and this koshi \
-             reads {}",
-            router_config_file_path.display(),
-            describe_config_file(config_file_path.as_deref(), remote_listen_setting)
-        ),
-        ConfigMismatch::OtherFile {
-            router_config_file_path: None,
+            router_config_file_path,
             config_file_path,
             remote_listen_setting,
         } => {
-            let router_fact = if is_listening {
+            let router_file_fact = match router_config_file_path {
+                Some(router_config_file_path) => {
+                    format!("reads {}", router_config_file_path.display())
+                }
+                None => "does not name the koshi.kdl it reads".to_string(),
+            };
+            let router_address_fact = if is_listening {
                 format!("listens on {router_address_description}")
             } else {
                 format!("read {router_address_description} when it started")
             };
             format!(
-                "the running router does not name the koshi.kdl it reads, and {router_fact}; this \
-                 koshi reads {}",
+                "the running router {router_file_fact}, and {router_address_fact}; this koshi \
+                 reads {}",
                 describe_config_file(config_file_path.as_deref(), remote_listen_setting)
             )
         }

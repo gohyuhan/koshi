@@ -1317,8 +1317,9 @@ and the command that closes the port. The router adds a line only when it opens 
 moves a port, and never changes a line that is there.
 
 If the line gives no IP address and port, or `koshi.kdl` cannot be read or
-parsed, nothing opens and nothing moves. The message names the file, the line and
-what is wrong. A port that is open stays open.
+parsed, nothing opens and nothing moves. The message names the file and what is
+wrong. A port that is open stays open, the message prints the commands that
+connect to it, and `koshi share open` exits 1.
 
 A router can read another `koshi.kdl` than the `koshi` command you run, because
 it reads the file of the environment that started it. The router's file decides.
@@ -2163,9 +2164,11 @@ serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote listen
 address 127.0.0.1:7654, and the running router read no remote listen address
 from it when it started`, with the help `run: koshi share open`. When the file
 names no address any more, the help is `run: koshi restart-servers`, which
-closes the port. When the router reads another `koshi.kdl` than `koshi doctor`,
-the reason names both files, and the help reads `set remote-listen in <the
-router's file>, then run: koshi share open`.
+closes the port. When the line is not valid, or the file cannot be read or
+parsed, the reason says what is wrong, and the help reads `fix the problem in
+<the file>, then run: koshi share open`. When the router reads another
+`koshi.kdl` than `koshi doctor`, the reason names both files, and the help reads
+`set remote-listen in <the router's file>, then run: koshi share open`.
 
 A row whose `reason` is shortened to fit the table carries the whole text in a
 `detail` field, which `--format json` prints and the table leaves out. Every

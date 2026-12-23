@@ -852,8 +852,8 @@ pub fn start_router_with_remote_access(
         let mut router_connection = connect_to_router(runtime_directory);
         match send_router_request(
             &mut router_connection,
-            RouterRequestKind::OpenRemotePort {
-                caller_config_file_path: None,
+            RouterRequestKind::OpenRemotePortFromConfig {
+                caller_config_file: None,
                 is_default_port_approved: false,
             },
         ) {

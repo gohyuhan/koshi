@@ -894,7 +894,8 @@ fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
 
     let accept_thread = std::thread::spawn(move || {
         let waiting_accept = listener.accept().map(|accepted| accepted.is_none());
-        let _late_caller = std::net::TcpStream::connect(listen_address);
+        let _late_caller = std::net::TcpStream::connect(listen_address)
+            .expect("the late caller connects while the listener is bound");
         let next_accept = listener.accept().map(|accepted| accepted.is_none());
         (
             waiting_accept.expect("the wait ends"),

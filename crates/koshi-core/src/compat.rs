@@ -106,10 +106,10 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// speaking 3 answers them with the `UnsupportedKind` refusal, which
 /// the caller restates with both builds named.
 ///
-/// Version 4 has the `OpenRemotePort` request in place of `EnableRemote`, and
-/// the `RemotePortOpen`, `RemotePortQuestion` and `RemotePortRefused` answers in
-/// place of `RemoteEnabled`. A router speaking 3 answers `OpenRemotePort` with
-/// the `UnsupportedKind` refusal.
+/// Version 4 has the `OpenRemotePortFromConfig` request in place of
+/// `EnableRemote`, and the `RemotePortOpen`, `RemotePortQuestion` and
+/// `RemotePortRefused` answers in place of `RemoteEnabled`. A router speaking 3
+/// answers `OpenRemotePortFromConfig` with the `UnsupportedKind` refusal.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A

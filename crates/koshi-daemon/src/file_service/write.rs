@@ -51,7 +51,9 @@ struct CommitGateState {
     committing_identity_keys: HashSet<String>,
 }
 
-/// The router-wide gate that admits file service commits.
+/// The router-wide gate that admits file service commits, and each open of the
+/// remote port until its address is saved in `koshi.kdl`. A due restart waits
+/// for every permit the gate gave.
 pub(crate) struct FileServiceCommitGate {
     gate_state: Mutex<CommitGateState>,
     target_released: Condvar,
@@ -59,8 +61,8 @@ pub(crate) struct FileServiceCommitGate {
 }
 
 /// One running commit permit. Dropping it releases its identity keys.
-pub(crate) struct CommitPermit<'gate> {
-    gate: &'gate FileServiceCommitGate,
+pub(crate) struct CommitPermit {
+    gate: Arc<FileServiceCommitGate>,
     identity_keys: Vec<String>,
 }
 
@@ -76,7 +78,10 @@ impl FileServiceCommitGate {
     /// Take one commit permit over `target_identity_keys`. `None`
     /// when the gate is closed to new commits. The call waits while
     /// another permit holds a requested key.
-    pub(crate) fn start_commit(&self, target_identity_keys: &[String]) -> Option<CommitPermit<'_>> {
+    pub(crate) fn start_commit(
+        self: &Arc<Self>,
+        target_identity_keys: &[String],
+    ) -> Option<CommitPermit> {
         let mut gate_state = lock_commit_gate(&self.gate_state);
         loop {
             if gate_state.is_closed_to_new_commits {
@@ -93,7 +98,7 @@ impl FileServiceCommitGate {
                 }
                 gate_state.running_commit_count += 1;
                 return Some(CommitPermit {
-                    gate: self,
+                    gate: Arc::clone(self),
                     identity_keys: target_identity_keys.to_vec(),
                 });
             }
@@ -135,7 +140,7 @@ impl FileServiceCommitGate {
     }
 }
 
-impl Drop for CommitPermit<'_> {
+impl Drop for CommitPermit {
     fn drop(&mut self) {
         let should_send_commits_ended = {
             let mut gate_state = lock_commit_gate(&self.gate.gate_state);
@@ -158,7 +163,7 @@ impl Drop for CommitPermit<'_> {
 /// The write-side context one router holds for file service writes.
 pub(crate) struct FileServiceWriteContext {
     pub(crate) write_journal: Option<WriteJournal>,
-    pub(crate) commit_gate: FileServiceCommitGate,
+    pub(crate) commit_gate: Arc<FileServiceCommitGate>,
     /// The pending records for each file identity, including records
     /// from other journal folders.
     restore_holds: Mutex<HashMap<String, Vec<PathBuf>>>,
@@ -202,10 +207,7 @@ impl FileServiceWriteContext {
     /// # Errors
     /// A closed gate ends the stream. An unfinished restore refuses the
     /// change with `RestorePending`.
-    fn start_entry_commit(
-        &self,
-        entries: &[&EntryStat],
-    ) -> Result<CommitPermit<'_>, CallServeOutcome> {
+    fn start_entry_commit(&self, entries: &[&EntryStat]) -> Result<CommitPermit, CallServeOutcome> {
         let identity_keys: Vec<String> = entries
             .iter()
             .map(|entry_stat| entry_stat.identity_key.clone())
@@ -252,7 +254,7 @@ pub(crate) fn create_write_context(
     Arc::new(FileServiceWriteContext {
         write_journal,
         restore_holds: Mutex::new(restore_holds),
-        commit_gate: FileServiceCommitGate {
+        commit_gate: Arc::new(FileServiceCommitGate {
             gate_state: Mutex::new(CommitGateState {
                 is_closed_to_new_commits: false,
                 running_commit_count: 0,
@@ -260,7 +262,7 @@ pub(crate) fn create_write_context(
             }),
             target_released: Condvar::new(),
             commits_ended_sender,
-        },
+        }),
     })
 }
 

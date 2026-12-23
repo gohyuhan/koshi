@@ -894,8 +894,8 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::OpenRemotePort {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenRemotePortFromConfig {
+            caller_config_file: None,
             is_default_port_approved: false,
         },
         RouterRequestKind::ListForwards,

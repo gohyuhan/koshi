@@ -448,39 +448,47 @@ pub(crate) struct BoundRemoteListener {
     listen_address: SocketAddr,
     /// What the port presents.
     identity: RemoteListenerIdentity,
-    /// Ends the accept thread once it serves.
-    accept_stop: TcpAcceptStop,
-    /// The accept thread, which holds the port.
-    accept_thread: JoinHandle<()>,
     /// Sends the accept loop what it needs to start: the sender of the
     /// router's dispatcher and the router's watch of its program file.
-    /// Dropping this without sending ends the waiting thread, which gives the
-    /// port back.
+    /// Dropping this without sending ends the waiting thread. Fields drop in
+    /// the order they are declared, so this drops before `accept_thread` joins
+    /// that thread.
     dispatcher_sender: Sender<(Sender<RouterEvent>, Arc<ExecutableWatch>)>,
+    /// The accept thread, which holds the port.
+    accept_thread: RemoteAcceptThread,
+}
+
+/// The thread that holds one TLS port and accepts its connections.
+///
+/// Dropping this ends the thread and gives the port back. The port is free
+/// once the drop returns. Every connection accepted before goes on.
+struct RemoteAcceptThread {
+    /// Ends the thread's accepts.
+    accept_stop: TcpAcceptStop,
+    /// The thread. `None` once the drop joined it.
+    thread_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for RemoteAcceptThread {
+    fn drop(&mut self) {
+        self.accept_stop.stop_accepting();
+        if let Some(thread_handle) = self.thread_handle.take() {
+            let _ = thread_handle.join();
+        }
+    }
 }
 
 /// The TLS port this machine serves remote clients on.
 ///
-/// Dropping this leaves the port open. [`ServingRemoteListener::stop_serving`]
-/// closes it.
+/// Dropping this stops the accepts and gives the port back. The port is free
+/// once the drop returns. Every connection accepted before goes on.
 pub(crate) struct ServingRemoteListener {
     /// The address that was asked for, with the port the OS bound.
     pub(crate) listen_address: SocketAddr,
     /// What the port presents.
     pub(crate) identity: RemoteListenerIdentity,
-    /// Ends the accept thread.
-    accept_stop: TcpAcceptStop,
     /// The accept thread, which holds the port.
-    accept_thread: JoinHandle<()>,
-}
-
-impl ServingRemoteListener {
-    /// Stop accepting connections and give the port back. The port is free
-    /// when this returns. Every connection accepted before goes on.
-    pub(crate) fn stop_serving(self) {
-        self.accept_stop.stop_accepting();
-        let _ = self.accept_thread.join();
-    }
+    _accept_thread: RemoteAcceptThread,
 }
 
 /// Take the TLS port at `remote_listen_address`, presenting `identity`, without
@@ -507,7 +515,7 @@ pub(crate) fn bind_remote_listener(
     let (listener, accept_stop) = StoppableTcpListener::from_tcp_listener(tcp_listener)?;
     let (dispatcher_sender, dispatcher_receiver) =
         mpsc::channel::<(Sender<RouterEvent>, Arc<ExecutableWatch>)>();
-    let accept_thread = std::thread::Builder::new()
+    let thread_handle = std::thread::Builder::new()
         .name("koshi-remote-accept".to_string())
         .spawn(move || {
             let Ok((dispatcher_events_sender, executable_watch)) = dispatcher_receiver.recv()
@@ -524,9 +532,11 @@ pub(crate) fn bind_remote_listener(
     Ok(BoundRemoteListener {
         listen_address,
         identity,
-        accept_stop,
-        accept_thread,
         dispatcher_sender,
+        accept_thread: RemoteAcceptThread {
+            accept_stop,
+            thread_handle: Some(thread_handle),
+        },
     })
 }
 
@@ -549,8 +559,7 @@ impl BoundRemoteListener {
         ServingRemoteListener {
             listen_address: self.listen_address,
             identity: self.identity,
-            accept_stop: self.accept_stop,
-            accept_thread: self.accept_thread,
+            _accept_thread: self.accept_thread,
         }
     }
 }

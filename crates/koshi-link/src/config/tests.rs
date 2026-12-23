@@ -178,6 +178,7 @@ fn loading_a_clean_app_file_returns_a_layer_without_warnings() {
                     layer: PartialKoshiConfig::default(),
                     theme_name: None,
                     parse_warnings: Vec::new(),
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: Vec::new(),
@@ -374,6 +375,7 @@ fn an_unknown_app_field_is_kept_as_a_path_prefixed_skip_warning() {
                          `update`?"
                             .to_string()
                     ],
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: vec![format!(
@@ -1627,6 +1629,7 @@ fn parsing_koshi_kdl_text_gives_what_reading_the_file_gives() {
                          `update`?"
                             .to_string()
                     ],
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: vec![format!(
@@ -1716,6 +1719,7 @@ fn config_files_build_on_the_koshi_kdl_already_read_and_read_its_theme() {
                 },
                 theme_name: Some("passed".to_string()),
                 parse_warnings: Vec::new(),
+                remote_listen_error: None,
             }),
         },
         config_warnings: vec!["koshi.kdl: line 3, column 1: a warning of the read".to_string()],
@@ -1912,13 +1916,13 @@ fn a_file_with_no_scheme_line_gains_one_at_its_end() {
     assert_eq!(
         add_open_url_scheme_to_config_text("version 2\nreduced-motion #true\n", "zoommtg"),
         Ok(Some(
-            "version 2\nreduced-motion #true\nopen-url-schemes \"zoommtg\"\n".to_string()
+            "version 2\nreduced-motion #true\n\nopen-url-schemes \"zoommtg\"\n".to_string()
         ))
     );
     assert_eq!(
         add_open_url_scheme_to_config_text("version 2", "zoommtg"),
         Ok(Some(
-            "version 2\nopen-url-schemes \"zoommtg\"\n".to_string()
+            "version 2\n\nopen-url-schemes \"zoommtg\"\n".to_string()
         ))
     );
 }
@@ -1946,7 +1950,7 @@ fn adding_a_scheme_writes_a_missing_file_and_updates_an_existing_one() {
     assert_eq!(
         written_text,
         format!(
-            "version {}\nopen-url-schemes \"zoommtg\"\n",
+            "version {}\n\nopen-url-schemes \"zoommtg\"\n",
             koshi_config::types::SCHEMA_VERSION
         )
     );
@@ -1958,7 +1962,7 @@ fn adding_a_scheme_writes_a_missing_file_and_updates_an_existing_one() {
     assert_eq!(
         updated_text,
         format!(
-            "version {}\nopen-url-schemes \"zoommtg\" \"vscode\"\n",
+            "version {}\n\nopen-url-schemes \"zoommtg\" \"vscode\"\n",
             koshi_config::types::SCHEMA_VERSION
         )
     );
@@ -1993,7 +1997,7 @@ fn adding_a_scheme_writes_through_a_linked_config_file() {
     );
     assert_eq!(
         fs::read_to_string(&target_path).expect("the target reads"),
-        "version 2\nopen-url-schemes \"zoommtg\"\n"
+        "version 2\n\nopen-url-schemes \"zoommtg\"\n"
     );
 }
 
@@ -2057,7 +2061,7 @@ fn adding_a_share_socket_writes_missing_blocks_and_sockets() {
         .expect("the block is added");
     assert_eq!(
         fs::read_to_string(&missing_block_path).expect("the file reads"),
-        "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
+        "version 2\n\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
     );
 
     let inline_block_directory = tempfile::tempdir().expect("a test directory");
@@ -2165,11 +2169,11 @@ fn a_remote_listen_line_is_added_at_the_end_and_every_other_byte_stays() {
     for (config_text, expected_config_text) in [
         (
             "version 2\nreduced-motion #true",
-            "version 2\nreduced-motion #true\nremote-listen \"0.0.0.0:7654\"\n",
+            "version 2\nreduced-motion #true\n\nremote-listen \"0.0.0.0:7654\"\n",
         ),
         (
             "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n",
-            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n\
+            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n\n\
              remote-listen \"0.0.0.0:7654\"\n",
         ),
     ] {
@@ -2209,7 +2213,7 @@ fn adding_a_remote_listen_address_writes_a_missing_file_once() {
     let missing_directory = config_directory.path().join("koshi");
     let config_path = missing_directory.join(APP_CONFIG_FILE_NAME);
     let expected_config_text = format!(
-        "version {}\nremote-listen \"0.0.0.0:7654\"\n",
+        "version {}\n\nremote-listen \"0.0.0.0:7654\"\n",
         koshi_config::types::SCHEMA_VERSION
     );
 
@@ -2248,6 +2252,15 @@ fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() 
             "version 2\nfrobnicate \"remote-listen\"\n",
             RemoteListenSetting::Unset,
         ),
+        // The warnings of these two lines quote the words of a `remote-listen` warning.
+        (
+            "version 2\nopen-url-schemes \"ignored `remote-listen`: example\"\n",
+            RemoteListenSetting::Unset,
+        ),
+        (
+            "version 2\n\"ignored `remote-listen`: example\"\n",
+            RemoteListenSetting::Unset,
+        ),
         (
             "version 2\nremote-listen \" 127.0.0.1:7654 \"\n",
             RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654")),
@@ -2263,17 +2276,17 @@ fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() 
         (
             "version 2\nremote-listen \"desk:7654\"\nremote-listen \"127.0.0.1:7654\"\n",
             RemoteListenSetting::Invalid {
-                config_error: "line 2, column 1: ignored `remote-listen`: `desk:7654` is not an \
-                               IP address and port, such as `192.0.2.20:7654`; fix or delete that \
-                               line"
-                    .to_string(),
+                config_error:
+                    "its `remote-listen` line is not valid: `desk:7654` is not an IP \
+                               address and port, such as `192.0.2.20:7654`; fix or delete that line"
+                        .to_string(),
             },
         ),
         (
             "version 2\nremote-listen \"127.0.0.1:7654\" {}\n",
             RemoteListenSetting::Invalid {
-                config_error: "line 2, column 1: ignored `remote-listen`: takes no children; fix \
-                               or delete that line"
+                config_error: "its `remote-listen` line is not valid: takes no children; fix or \
+                               delete that line"
                     .to_string(),
             },
         ),
@@ -2338,7 +2351,7 @@ fn a_file_replaced_in_a_folder_that_cannot_be_synced_counts_as_changed() {
     assert!(add_result.expect("the line is in the file"));
     assert_eq!(
         fs::read_to_string(&config_path).expect("the file reads"),
-        "version 2\nremote-listen \"0.0.0.0:7654\"\n"
+        "version 2\n\nremote-listen \"0.0.0.0:7654\"\n"
     );
 }
 
@@ -2381,4 +2394,73 @@ fn saving_a_remote_listen_address_in_a_file_that_is_not_kdl_changes_nothing() {
         fs::read_to_string(&config_path).expect("the file reads"),
         "version 2\npane {\n"
     );
+}
+
+#[test]
+fn a_line_added_after_a_continued_last_line_is_a_node_of_its_own() {
+    for config_text in [
+        "version 2\nopen-url-schemes \"zoommtg\" \\",
+        "version 2\nopen-url-schemes \"zoommtg\" \\\n",
+        "version 2\nopen-url-schemes \"zoommtg\" \\ // apps\n",
+    ] {
+        let config_directory = tempfile::tempdir().expect("a test directory");
+        let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+        fs::write(&config_path, config_text).expect("the file is written");
+
+        let has_added_line = add_remote_listen_to_config(
+            config_directory.path(),
+            parse_listen_address("0.0.0.0:7654"),
+        )
+        .expect("the file is written");
+        add_share_socket_to_config(config_directory.path(), "desk", "SSH_AUTH_SOCK")
+            .expect("the block is added");
+
+        assert!(has_added_line, "from {config_text:?}");
+        let app_config_layer = load_app_config_file(Some(config_directory.path()))
+            .into_app_config_layer()
+            .expect("the file parses");
+        assert_eq!(
+            app_config_layer.open_url_schemes,
+            Some(vec!["zoommtg".to_string()]),
+            "from {config_text:?}"
+        );
+        assert_eq!(
+            app_config_layer.remote_listen_address,
+            Some(Some(parse_listen_address("0.0.0.0:7654"))),
+            "from {config_text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_error_of_a_setting_that_is_not_valid_is_cut_to_the_reported_text_limit() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    let long_value = "a".repeat(100_000);
+    for (config_text, expected_error_start) in [
+        (
+            format!("version 2\nremote-listen \"{long_value}\"\n"),
+            "its `remote-listen` line is not valid: `aaaa",
+        ),
+        (
+            format!(
+                "version 2\nupdate {{ auto-check #true }}\nupdate {{}}\ntheme 1\n{long_value} 1\n"
+            ),
+            "it is not valid: ",
+        ),
+    ] {
+        fs::write(&config_path, config_text).expect("the file is written");
+        let remote_listen_setting = load_remote_listen_setting(&config_path);
+        let RemoteListenSetting::Invalid { config_error } = &remote_listen_setting else {
+            panic!("the setting is not valid, got {remote_listen_setting:?}");
+        };
+        assert!(
+            config_error.starts_with(expected_error_start),
+            "{config_error}"
+        );
+        assert_eq!(
+            config_error.len(),
+            koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT
+        );
+    }
 }

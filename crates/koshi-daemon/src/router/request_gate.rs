@@ -20,6 +20,7 @@
 //! closes the intake, and a caller that connects next reads the end of the
 //! stream before any answer to its Hello.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -142,37 +143,57 @@ pub(super) struct AdmittedRouterConnection {
 
 impl AdmittedRouterConnection {
     /// Ask the dispatcher for `request_kind` over `router_events_sender`, and
-    /// wait for its answer.
+    /// wait for its answer, as [`send_to_dispatcher`](Self::send_to_dispatcher)
+    /// states. `shared_sessions_base_directory` goes with the request, as
+    /// [`RouterEvent::Request`] states.
     ///
-    /// - [`RouterIntake::Open`]: the request goes to the dispatcher under the
-    ///   gate's lock, and the answer is the one the dispatcher sends back.
-    /// - [`RouterIntake::Restarting`]: a `Restart` is answered
-    ///   [`RouterResult::Restarting`] and every other request is refused with
-    ///   [`ROUTER_RESTARTING_MESSAGE`], with no dispatcher asked.
-    /// - `None` means no answer: the intake is [`RouterIntake::Closed`], or
-    ///   the dispatcher is gone.
+    /// While the intake is [`RouterIntake::Restarting`], a `Restart` is
+    /// answered [`RouterResult::Restarting`] and every other request is refused
+    /// with [`ROUTER_RESTARTING_MESSAGE`].
     pub(super) fn ask_dispatcher(
         &self,
         router_events_sender: &Sender<RouterEvent>,
         request_kind: RouterRequestKind,
+        shared_sessions_base_directory: Option<PathBuf>,
     ) -> Option<RouterResult> {
+        let restarting_answer = if request_kind == RouterRequestKind::Restart {
+            RouterResult::Restarting
+        } else {
+            build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+        };
+        self.send_to_dispatcher(router_events_sender, restarting_answer, |response_sender| {
+            RouterEvent::Request {
+                request_kind,
+                shared_sessions_base_directory,
+                response_sender,
+            }
+        })
+    }
+
+    /// Send the dispatcher the event `build_request_event` builds around the
+    /// sender of its answer, and wait for that answer.
+    ///
+    /// - [`RouterIntake::Open`]: the event goes to the dispatcher under the
+    ///   gate's lock, and the answer is the one the dispatcher sends back.
+    /// - [`RouterIntake::Restarting`]: the answer is `restarting_answer`, with
+    ///   no dispatcher asked.
+    /// - `None` means no answer: the intake is [`RouterIntake::Closed`], or
+    ///   the dispatcher is gone.
+    pub(super) fn send_to_dispatcher<Answer>(
+        &self,
+        router_events_sender: &Sender<RouterEvent>,
+        restarting_answer: Answer,
+        build_request_event: impl FnOnce(Sender<Answer>) -> RouterEvent,
+    ) -> Option<Answer> {
         let (response_sender, response_receiver) = mpsc::channel();
         {
             let gate_state = self.router_request_gate.lock_gate_state();
             match gate_state.intake {
                 RouterIntake::Open => {}
-                RouterIntake::Restarting => {
-                    if request_kind == RouterRequestKind::Restart {
-                        return Some(RouterResult::Restarting);
-                    }
-                    return Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()));
-                }
+                RouterIntake::Restarting => return Some(restarting_answer),
                 RouterIntake::Closed => return None,
             }
-            let request_event = RouterEvent::Request {
-                request_kind,
-                response_sender,
-            };
+            let request_event = build_request_event(response_sender);
             if router_events_sender.send(request_event).is_err() {
                 return None;
             }

@@ -43,6 +43,8 @@ pub mod image_chunk;
 /// One session's layout: each tab's split tree and the rectangles it solves to,
 /// and each floating pane with what each attached client draws for it.
 pub mod layout;
+/// The JSON form of a path of this machine in a control-plane message.
+pub mod local_path;
 /// The binary frames that carry each attached client's screen changes.
 pub mod painted_update;
 /// Bounded read-only placement previews for attached clients.

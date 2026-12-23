@@ -297,7 +297,7 @@ fn share_open_with_a_line_that_is_not_valid_names_the_line_and_opens_nothing() {
     assert!(
         error_text.ends_with(&format!(
             "koshi: remote access stays off, and the port did not open: {} gives no remote listen \
-             address that can be used: line 2, column 1: ignored `remote-listen`: `desk:7654` is \
+             address that can be used: its `remote-listen` line is not valid: `desk:7654` is \
              not an IP address and port, such as `192.0.2.20:7654`; fix or delete that line. Run \
              `koshi share open` once that is fixed.\n",
             config_file_path.display()

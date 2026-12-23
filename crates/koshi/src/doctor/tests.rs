@@ -265,6 +265,7 @@ fn config_validates_koshi_kdl_from_what_the_start_read_found_and_parses_no_text_
             layer: PartialKoshiConfig::default(),
             theme_name: None,
             parse_warnings: Vec::new(),
+            remote_listen_error: None,
         }),
     };
 
@@ -1424,13 +1425,13 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
         remote_listen_setting: RemoteListenSetting::Invalid {
-            config_error: "line 2, column 1: ignored `remote-listen`".to_string(),
+            config_error: "it is not valid: line 3, column 1: a KDL error".to_string(),
         },
     });
     assert_eq!(
         check_remote_listener(&doctor_context).help,
         Some(format!(
-            "fix remote-listen in {}, then run: koshi share open",
+            "fix the problem in {}, then run: koshi share open",
             build_router_config_file_path().display()
         ))
     );
@@ -1457,8 +1458,8 @@ fn remote_listener_names_both_files_when_the_router_reads_another_one() {
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "the running router reads {}, which names the remote listen address \
-                 127.0.0.1:7654, and this koshi reads {}, which names the remote listen address \
+                "the running router reads {}, and read the remote listen address \
+                 127.0.0.1:7654 when it started; this koshi reads {}, which names the remote listen address \
                  0.0.0.0:7654",
                 build_router_config_file_path().display(),
                 config_file_path.display()

@@ -1966,6 +1966,7 @@ fn a_request_inside_the_idle_window_is_served_and_the_loop_goes_on() {
             request_kind: RouterRequestKind::AttachLookup {
                 session_selector: SessionSelector::SessionId(missing_session_id),
             },
+            shared_sessions_base_directory: None,
             response_sender,
         }],
         TEST_LIVENESS_CHECK_INTERVAL_DURATION,
@@ -2041,6 +2042,7 @@ fn a_due_restart_answers_each_request_already_queued_and_refuses_the_next_ones()
     router_events_sender
         .send(RouterEvent::Request {
             request_kind: RouterRequestKind::RemoteStatus,
+            shared_sessions_base_directory: None,
             response_sender: status_sender,
         })
         .expect("the status request is queued");
@@ -2073,7 +2075,11 @@ fn a_due_restart_answers_each_request_already_queued_and_refuses_the_next_ones()
         })
     );
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()))
     );
     assert_eq!(
@@ -2185,12 +2191,14 @@ fn a_lookup_waiting_on_a_silent_session_leaves_the_loop_serving_other_requests()
             request_kind: RouterRequestKind::AttachLookup {
                 session_selector: SessionSelector::SessionId(silent_session_id),
             },
+            shared_sessions_base_directory: None,
             response_sender: lookup_sender,
         })
         .expect("the lookup is queued");
     test_router_events_sender
         .send(RouterEvent::Request {
             request_kind: RouterRequestKind::RemoteStatus,
+            shared_sessions_base_directory: None,
             response_sender: status_sender,
         })
         .expect("the status request is queued");
@@ -5565,6 +5573,7 @@ fn a_request_that_would_wait_is_refused_while_a_restart_is_pending() {
             remote_state,
             &build_unread_router_events_sender(),
             request_kind,
+            None,
             response_sender,
         );
         response_receiver.try_recv()
@@ -6068,6 +6077,7 @@ fn answer_router_request(
         &mut build_no_remote_state(),
         &build_unread_router_events_sender(),
         request_kind,
+        None,
         response_sender,
     );
     response_receiver
@@ -6704,6 +6714,7 @@ fn a_connection_to_a_router_whose_program_file_holds_another_version_makes_the_r
             &accept_loop_shutdown_flag,
             &executable_watch,
             &Arc::new(RouterRequestGate::default()),
+            &Arc::new(RouterConfigAccess::from_config_directory(None)),
         );
     });
 
@@ -6748,6 +6759,7 @@ fn a_hello_refused_for_its_version_makes_the_restart_due_when_the_program_file_h
             &accept_loop_shutdown_flag,
             &executable_watch,
             &Arc::new(RouterRequestGate::default()),
+            &Arc::new(RouterConfigAccess::from_config_directory(None)),
         );
     });
     let mut caller_connection =
@@ -6812,6 +6824,7 @@ fn the_accept_loop_serves_a_connection_this_user_opened() {
             &accept_loop_shutdown_flag,
             &build_unread_executable_watch(),
             &Arc::new(RouterRequestGate::default()),
+            &Arc::new(RouterConfigAccess::from_config_directory(None)),
         );
     });
 
@@ -6846,6 +6859,7 @@ fn the_accept_loop_serves_a_connection_this_user_opened() {
         .expect("the request reaches the dispatcher");
     let RouterEvent::Request {
         request_kind,
+        shared_sessions_base_directory: _,
         response_sender: _,
     } = received_event
     else {
@@ -7983,6 +7997,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
                 identity: "alice".to_string(),
                 scope: None,
             },
+            shared_sessions_base_directory: None,
             response_sender,
         })
         .expect("the revoke is queued");
@@ -9564,7 +9579,9 @@ fn the_default_port_opens_or_a_free_port_does_while_another_socket_holds_it() {
         serving_listener.listen_address
     );
     TcpStream::connect(serving_listener.listen_address).expect("the free port answers");
-    serving_listener.stop_serving();
+    let free_address = serving_listener.listen_address;
+    drop(serving_listener);
+    TcpListener::bind(free_address).expect("the drop gave the port back");
 }
 
 /// Write `config_text` as the `koshi.kdl` in `config_directory`, and hand back
@@ -9583,6 +9600,8 @@ struct OpenRequestScene {
     _runtime_directory: tempfile::TempDir,
     /// The router's config directory. It exists once a file is written there.
     config_directory: PathBuf,
+    /// The access to that directory the connection threads share.
+    router_config_access: RouterConfigAccess,
     /// The router's `koshi.kdl`.
     config_file_path: PathBuf,
     /// The caller's `koshi.kdl`. It exists once it is written.
@@ -9598,6 +9617,9 @@ impl OpenRequestScene {
         let config_directory = runtime_directory.path().join("router-config");
         OpenRequestScene {
             config_file_path: config_directory.join(APP_CONFIG_FILE_NAME),
+            router_config_access: RouterConfigAccess::from_config_directory(Some(
+                &config_directory,
+            )),
             config_directory,
             caller_config_file_path: runtime_directory
                 .path()
@@ -9617,14 +9639,22 @@ impl OpenRequestScene {
     /// Serve one open request of a caller that reads
     /// `caller_config_file_path`.
     fn serve(&mut self, is_default_port_approved: bool) -> RouterResult {
-        serve_open_remote_port(
-            &mut self.remote_state,
-            Some(&self.config_directory),
-            Some(&self.caller_config_file_path),
-            is_default_port_approved,
-            &build_unread_executable_watch(),
-            &self.router_events_sender,
-        )
+        let caller_config_file = CallerConfigFile {
+            displayed_path: self.caller_config_file_path.display().to_string(),
+            remote_listen_setting: load_remote_listen_setting(&self.caller_config_file_path),
+        };
+        self.router_config_access
+            .serve_open_remote_port(Some(caller_config_file), |named_address| {
+                Some(open_remote_port_from_config(
+                    &mut self.remote_state,
+                    self.router_config_access.config_directory.as_deref(),
+                    named_address,
+                    is_default_port_approved,
+                    &build_unread_executable_watch(),
+                    &self.router_events_sender,
+                ))
+            })
+            .expect("the request is answered")
     }
 
     /// The answer for a kept or opened `remote_port`.
@@ -9707,26 +9737,6 @@ fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
         ),
         "a second command gets the port of the first"
     );
-
-    // The first router, or another program, holds port 7654.
-    let mut second_scene = OpenRequestScene::with_no_port_open();
-    let second_open_result = second_scene.serve(true);
-    let second_port = second_scene.get_open_port();
-    assert_ne!(
-        second_port.remote_listen_address.port(),
-        DEFAULT_REMOTE_LISTEN_PORT
-    );
-    assert_eq!(
-        second_open_result,
-        RouterResult::RemotePortOpen {
-            remote_port: second_port,
-            has_default_port_failed: true,
-            config_file: Some(Box::new(RouterConfigFile {
-                config_file_path: second_scene.config_file_path.clone(),
-                address_save: RemoteAddressSave::Saved,
-            })),
-        }
-    );
 }
 
 #[test]
@@ -9785,7 +9795,7 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         ("version 2\npane {\n", "it is not valid: "),
         (
             "version 2\nremote-listen \"desk:7654\"\n",
-            "line 2, column 1: ignored `remote-listen`: ",
+            "its `remote-listen` line is not valid: ",
         ),
     ] {
         let mut scene = OpenRequestScene::with_no_port_open();
@@ -9806,13 +9816,15 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
             "{config_error}"
         );
 
+        let open_refusal = format!(
+            "{} gives no remote listen address that can be used: {config_error}",
+            scene.config_file_path.display()
+        );
+
         assert_eq!(
             scene.serve(true),
             RouterResult::RemotePortRefused {
-                open_refusal: format!(
-                    "{} gives no remote listen address that can be used: {config_error}",
-                    scene.config_file_path.display()
-                ),
+                open_refusal: open_refusal.clone(),
                 is_remote_access_enabled: false,
                 remote_port: None,
             }
@@ -9822,10 +9834,11 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         let remote_port = scene.open_port();
         assert_eq!(
             scene.serve(true),
-            scene.build_open_result(
-                &remote_port,
-                RemoteAddressSave::Unneeded(remote_listen_setting)
-            )
+            RouterResult::RemotePortRefused {
+                open_refusal,
+                is_remote_access_enabled: true,
+                remote_port: Some(remote_port.clone()),
+            }
         );
         assert_serves(&scene.remote_state, Some(&remote_port));
         assert_eq!(
@@ -9877,19 +9890,34 @@ fn a_callers_setting_that_is_not_valid_is_refused_by_name() {
         "version 2\nremote-listen \"127.0.0.1:99999\"\n",
     );
 
-    let open_result = scene.serve(true);
+    let open_refusal = format!(
+        "{} gives no remote listen address that can be used: its `remote-listen` line is not \
+         valid: `127.0.0.1:99999` is not an IP address and port, such as `192.0.2.20:7654`; fix \
+         or delete that line",
+        scene.caller_config_file_path.display()
+    );
 
-    let RouterResult::RemotePortRefused { open_refusal, .. } = open_result else {
-        panic!("the request is refused, got {open_result:?}");
-    };
-    assert!(
-        open_refusal.starts_with(&format!(
-            "{} gives no remote listen address that can be used: ",
-            scene.caller_config_file_path.display()
-        )),
-        "{open_refusal}"
+    assert_eq!(
+        scene.serve(true),
+        RouterResult::RemotePortRefused {
+            open_refusal: open_refusal.clone(),
+            is_remote_access_enabled: false,
+            remote_port: None,
+        }
     );
     assert_serves(&scene.remote_state, None);
+
+    // The router's file lost its line, and the port it named is still open.
+    let remote_port = scene.open_port();
+    assert_eq!(
+        scene.serve(true),
+        RouterResult::RemotePortRefused {
+            open_refusal,
+            is_remote_access_enabled: true,
+            remote_port: Some(remote_port.clone()),
+        }
+    );
+    assert_serves(&scene.remote_state, Some(&remote_port));
 }
 
 #[test]
@@ -9995,14 +10023,9 @@ fn a_router_with_no_config_directory_opens_the_callers_address_and_saves_nothing
         "version 2\nremote-listen \"127.0.0.1:0\"\n",
     );
 
-    let open_result = serve_open_remote_port(
-        &mut scene.remote_state,
-        None,
-        Some(&scene.caller_config_file_path),
-        false,
-        &build_unread_executable_watch(),
-        &scene.router_events_sender,
-    );
+    scene.router_config_access = RouterConfigAccess::from_config_directory(None);
+
+    let open_result = scene.serve(false);
 
     assert_eq!(
         open_result,
@@ -10011,6 +10034,248 @@ fn a_router_with_no_config_directory_opens_the_callers_address_and_saves_nothing
             has_default_port_failed: false,
             config_file: None,
         }
+    );
+}
+
+#[test]
+fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    let remote_port = scene.open_port();
+    let router_config_access = &scene.router_config_access;
+    let build_answer = |port_change| {
+        let write_context =
+            crate::file_service::write::create_write_context(None, mpsc::channel().0);
+        Some(Ok(OpenedRemotePort {
+            remote_port: remote_port.clone(),
+            port_change,
+            _restart_hold: write_context
+                .commit_gate
+                .start_commit(&[])
+                .expect("an open gate gives a permit"),
+        }))
+    };
+    let build_answer = &build_answer;
+    let (second_address_sender, second_address_receiver) = mpsc::channel();
+
+    let (first_result, second_result) = std::thread::scope(|scope| {
+        let mut second_request = None;
+        let first_result = router_config_access.serve_open_remote_port(None, |named_address| {
+            assert_eq!(named_address, Ok(None));
+            second_request = Some(scope.spawn(move || {
+                router_config_access.serve_open_remote_port(None, |named_address| {
+                    second_address_sender
+                        .send(named_address)
+                        .expect("the test reads the address");
+                    build_answer(RemotePortChange::Kept)
+                })
+            }));
+            assert_eq!(
+                second_address_receiver.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout),
+                "the second request waits"
+            );
+            build_answer(RemotePortChange::Opened)
+        });
+        let second_request = second_request.expect("the second request started");
+        (
+            first_result,
+            second_request.join().expect("the second request ends"),
+        )
+    });
+
+    assert_eq!(
+        first_result,
+        Some(scene.build_open_result(&remote_port, RemoteAddressSave::Saved))
+    );
+    assert_eq!(
+        second_address_receiver.try_recv(),
+        Ok(Ok(Some(remote_port.remote_listen_address)))
+    );
+    assert_eq!(
+        second_result,
+        Some(scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
+                remote_port.remote_listen_address
+            ))
+        ))
+    );
+}
+
+#[test]
+fn an_open_request_while_a_restart_is_due_opens_nothing() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    scene
+        .remote_state
+        .file_service_write_context
+        .commit_gate
+        .close_to_new_commits();
+
+    assert_eq!(
+        scene.serve(true),
+        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+    );
+    assert_serves(&scene.remote_state, None);
+    assert!(!scene.config_file_path.exists());
+}
+
+#[test]
+fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request() {
+    let runtime_directory = build_test_runtime_directory();
+    let config_directory = runtime_directory.path().join("router-config");
+    let config_file_path = write_koshi_config(&config_directory, "version 2\n");
+    let config_lock_file =
+        File::create(config_directory.join(".migration.lock")).expect("the lock file is made");
+    FileExt::lock(&config_lock_file).expect("the lock is free");
+
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_closed_remote_state(None, &runtime_directory.path().join("data"));
+    // The end of the last commit wakes the loop.
+    remote_state.file_service_write_context =
+        crate::file_service::write::create_write_context(None, router_events_sender.clone());
+    let router_request_gate = Arc::new(RouterRequestGate::default());
+    let loop_request_gate = Arc::clone(&router_request_gate);
+    let loop_events_sender = router_events_sender.clone();
+    let loop_runtime_directory = runtime_directory.path().to_path_buf();
+    let loop_config_directory = config_directory.clone();
+    let loop_thread = std::thread::spawn(move || {
+        run_dispatch_loop(
+            &loop_runtime_directory,
+            Some(&loop_config_directory),
+            &build_unread_executable_watch(),
+            None,
+            &loop_events_sender,
+            &router_events_receiver,
+            &loop_request_gate,
+            TEST_IDLE_EXIT_DURATION,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut RouterSessions::from_session_registry(SessionRegistry::new()),
+            &mut remote_state,
+        )
+    });
+
+    let open_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let open_events_sender = router_events_sender.clone();
+    let open_thread = std::thread::spawn(move || {
+        answer_connection_request(
+            &open_events_sender,
+            &open_connection,
+            &RouterConfigAccess::from_config_directory(Some(&config_directory)),
+            RouterRequestKind::OpenRemotePortFromConfig {
+                caller_config_file: Some(CallerConfigFile {
+                    displayed_path: "caller-config/koshi.kdl".to_string(),
+                    remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from((
+                        Ipv4Addr::LOCALHOST,
+                        0,
+                    ))),
+                }),
+                is_default_port_approved: false,
+            },
+        )
+    });
+
+    // The status is answered while the save waits for the lock.
+    let status_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let status_deadline = Instant::now() + PROMPT_ANSWER_DURATION;
+    let open_address = loop {
+        let status_result = status_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None,
+        );
+        if let Some(RouterResult::RemoteStatus {
+            is_listening: true,
+            remote_listen_address: Some(open_address),
+            ..
+        }) = status_result
+        {
+            break open_address;
+        }
+        assert!(Instant::now() < status_deadline, "{status_result:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!open_thread.is_finished());
+
+    // A due restart waits for the save.
+    router_events_sender
+        .send(RouterEvent::RestartDue)
+        .expect("the loop runs");
+    std::thread::sleep(TEST_IDLE_EXIT_DURATION * 5);
+    assert!(!loop_thread.is_finished());
+
+    drop(config_lock_file);
+    let open_result = open_thread.join().expect("the open request ends");
+    let Some(RouterResult::RemotePortOpen {
+        remote_port,
+        has_default_port_failed: false,
+        config_file: Some(router_config_file),
+    }) = open_result
+    else {
+        panic!("the port opens, got {open_result:?}");
+    };
+    assert_eq!(remote_port.remote_listen_address, open_address);
+    assert_eq!(router_config_file.address_save, RemoteAddressSave::Saved);
+    assert_eq!(
+        load_remote_listen_setting(&config_file_path),
+        RemoteListenSetting::Address(open_address)
+    );
+    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
+}
+
+#[test]
+fn only_an_attach_lookup_carries_the_shared_directory_koshi_kdl_names() {
+    let runtime_directory = build_test_runtime_directory();
+    let config_directory = runtime_directory.path().join("router-config");
+    write_koshi_config(
+        &config_directory,
+        "version 2\nallow-other-users #true\nshared-sessions-dir \"/srv/koshi\"\n",
+    );
+    let router_config_access = RouterConfigAccess::from_config_directory(Some(&config_directory));
+    let admitted_connection = Arc::new(RouterRequestGate::default())
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let answering_thread = std::thread::spawn(move || {
+        let mut carried_directories = Vec::new();
+        for router_event in router_events_receiver {
+            let RouterEvent::Request {
+                shared_sessions_base_directory,
+                response_sender,
+                ..
+            } = router_event
+            else {
+                panic!("the connection sends requests only");
+            };
+            carried_directories.push(shared_sessions_base_directory);
+            let _ = response_sender.send(RouterResult::Restarting);
+        }
+        carried_directories
+    });
+
+    for request_kind in [
+        RouterRequestKind::AttachLookup {
+            session_selector: SessionSelector::SessionName("S-quiet-lake".to_string()),
+        },
+        RouterRequestKind::RemoteStatus,
+    ] {
+        answer_connection_request(
+            &router_events_sender,
+            &admitted_connection,
+            &router_config_access,
+            request_kind,
+        )
+        .expect("the request is answered");
+    }
+    drop(router_events_sender);
+
+    let expected_directory = cfg!(unix).then(|| PathBuf::from("/srv/koshi"));
+    assert_eq!(
+        answering_thread.join().expect("the answering thread ends"),
+        vec![expected_directory, None]
     );
 }
 
@@ -10044,6 +10309,7 @@ fn the_loop_does_not_end_idle_while_a_remote_port_is_open() {
     router_events_sender
         .send(RouterEvent::Request {
             request_kind: RouterRequestKind::RemoteStatus,
+            shared_sessions_base_directory: None,
             response_sender,
         })
         .expect("the loop runs");

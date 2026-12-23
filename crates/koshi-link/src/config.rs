@@ -29,6 +29,7 @@
 //! and return each skip reason as a string the caller replays once tracing is
 //! up.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -47,6 +48,7 @@ use koshi_config::parser::ParsedConfigFile;
 use koshi_config::profile::{parse_profile, ProfileError};
 use koshi_config::theme::parse_theme;
 use koshi_config::types::{ClientConfig, ServerConfig, DEFAULT_THEME_NAME};
+use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::router::RemoteListenSetting;
 use koshi_layout::template::ProfileTemplate;
 use koshi_observability::logging::{LogFileOwner, LoggingParameters};
@@ -160,6 +162,44 @@ impl LoadedAppConfig {
     ) -> (Option<PartialKoshiConfig>, Vec<String>) {
         let config_warnings = std::mem::take(&mut self.config_warnings);
         (self.into_app_config_layer(), config_warnings)
+    }
+
+    /// What the `remote-listen` line of this `koshi.kdl` says. The first
+    /// `remote-listen` line decides, as in every read of `koshi.kdl`.
+    ///
+    /// The `config_error` of [`RemoteListenSetting::Invalid`] is cut and
+    /// filtered as [`sanitize_reported_text`] states.
+    ///
+    /// Example: the line `remote-listen "desk:7654"` gives `Invalid` with
+    /// ``its `remote-listen` line is not valid: `desk:7654` is not an IP address
+    /// and port, such as `192.0.2.20:7654`; fix or delete that line``.
+    #[must_use]
+    pub fn get_remote_listen_setting(&self) -> RemoteListenSetting {
+        let config_error = match &self.app_config_outcome {
+            AppConfigOutcome::Absent => return RemoteListenSetting::Unset,
+            AppConfigOutcome::Unreadable { read_error_text } => {
+                format!("it cannot be read: {read_error_text}")
+            }
+            AppConfigOutcome::Refused { config_error } => {
+                format!("it is not valid: {config_error}")
+            }
+            AppConfigOutcome::Parsed { app_config_file } => {
+                if let Some(listen_address) = app_config_file.layer.remote_listen_address.flatten()
+                {
+                    return RemoteListenSetting::Address(listen_address);
+                }
+                let Some(remote_listen_error) = &app_config_file.remote_listen_error else {
+                    return RemoteListenSetting::Unset;
+                };
+                format!(
+                    "its `remote-listen` line is not valid: {remote_listen_error}; fix or delete \
+                     that line"
+                )
+            }
+        };
+        RemoteListenSetting::Invalid {
+            config_error: sanitize_reported_text(&config_error),
+        }
     }
 }
 
@@ -447,43 +487,13 @@ pub fn load_server_config_file(app_config_path: &Path) -> ServerConfig {
 }
 
 /// What the `remote-listen` line of the `koshi.kdl` at `app_config_path` says
-/// right now. Reads and parses the file on each call.
-///
-/// The first `remote-listen` line decides, as in every read of `koshi.kdl`.
-///
-/// Example: a second line `remote-listen "desk:7654"` gives `Invalid` with
-/// ``line 2, column 1: ignored `remote-listen`: `desk:7654` is not an IP address
-/// and port, such as `192.0.2.20:7654`; fix or delete that line``.
+/// right now, as [`LoadedAppConfig::get_remote_listen_setting`] states. Reads and
+/// parses the file on each call.
 #[must_use]
 pub fn load_remote_listen_setting(app_config_path: &Path) -> RemoteListenSetting {
-    let app_config_file = match load_app_config_at(app_config_path).0.app_config_outcome {
-        AppConfigOutcome::Absent => return RemoteListenSetting::Unset,
-        AppConfigOutcome::Unreadable { read_error_text } => {
-            return RemoteListenSetting::Invalid {
-                config_error: format!("it cannot be read: {read_error_text}"),
-            }
-        }
-        AppConfigOutcome::Refused { config_error } => {
-            return RemoteListenSetting::Invalid {
-                config_error: format!("it is not valid: {config_error}"),
-            }
-        }
-        AppConfigOutcome::Parsed { app_config_file } => app_config_file,
-    };
-    if let Some(listen_address) = app_config_file.layer.remote_listen_address.flatten() {
-        return RemoteListenSetting::Address(listen_address);
-    }
-    // The parser drops a `remote-listen` line it cannot use, with this warning.
-    match app_config_file
-        .parse_warnings
-        .iter()
-        .find(|parse_warning| parse_warning.contains("ignored `remote-listen`: "))
-    {
-        Some(parse_warning) => RemoteListenSetting::Invalid {
-            config_error: format!("{parse_warning}; fix or delete that line"),
-        },
-        None => RemoteListenSetting::Unset,
-    }
+    load_app_config_at(app_config_path)
+        .0
+        .get_remote_listen_setting()
 }
 
 /// The `allow-other-users` answer for one text of `koshi.kdl`.
@@ -1166,15 +1176,21 @@ fn update_app_config_file(
     })
 }
 
-/// `config_text` with `added_node_text` and a line break after it, on a line
-/// of its own.
+/// `config_text` with a blank line, `added_node_text` and a line break after it.
+/// An empty `config_text` gets no blank line. The blank line ends a last line
+/// that a `\` continues, so `added_node_text` is always a node of its own.
+///
+/// Example: `version 2\n` and `remote-listen "0.0.0.0:7654"` give
+/// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
 fn append_config_node(config_text: &str, added_node_text: &str) -> String {
-    let line_break = if config_text.is_empty() || config_text.ends_with('\n') {
+    let separator = if config_text.is_empty() {
         ""
-    } else {
+    } else if config_text.ends_with('\n') {
         "\n"
+    } else {
+        "\n\n"
     };
-    format!("{config_text}{line_break}{added_node_text}\n")
+    format!("{config_text}{separator}{added_node_text}\n")
 }
 
 /// Add `url_scheme`, a lower-case URL scheme other than `file`, to the
@@ -1220,20 +1236,22 @@ pub fn add_remote_listen_to_config(
     config_directory: &Path,
     listen_address: SocketAddr,
 ) -> Result<bool, CliError> {
-    let mut has_added_line = false;
+    let has_added_line = Cell::new(false);
     update_app_config_file(
         config_directory,
         "remote-listen",
         |config_text| {
             let changed_config_text =
                 add_remote_listen_to_config_text(config_text, listen_address)?;
-            has_added_line = changed_config_text.is_some();
+            has_added_line.set(changed_config_text.is_some());
             Ok(changed_config_text)
         },
-        // The file has a line of its own, or the one added here.
-        |_| true,
+        |app_config_layer| {
+            !has_added_line.get()
+                || app_config_layer.remote_listen_address == Some(Some(listen_address))
+        },
     )?;
-    Ok(has_added_line)
+    Ok(has_added_line.get())
 }
 
 /// `config_text` with `remote-listen "<listen_address>"` as a new last line.
@@ -1241,7 +1259,7 @@ pub fn add_remote_listen_to_config(
 /// stays.
 ///
 /// Example: `version 2\n` and `0.0.0.0:7654` give
-/// `version 2\nremote-listen "0.0.0.0:7654"\n`.
+/// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
 ///
 /// # Errors
 /// `Err(())` for a text that is not KDL.

@@ -485,7 +485,7 @@ fn always_adds_the_scheme_to_the_config_file_before_it_opens() {
         )
         .expect("the config file is written"),
         format!(
-            "version {}\nopen-url-schemes \"zoommtg\"\n",
+            "version {}\n\nopen-url-schemes \"zoommtg\"\n",
             koshi_config::types::SCHEMA_VERSION
         )
     );

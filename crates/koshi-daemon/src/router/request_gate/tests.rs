@@ -60,7 +60,11 @@ fn an_open_gate_admits_a_connection_and_hands_its_request_to_the_dispatcher() {
         .expect("an open gate admits the connection");
 
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         Some(DISPATCHER_ANSWER)
     );
 }
@@ -79,11 +83,15 @@ fn a_restarting_gate_admits_a_connection_and_refuses_its_request_without_the_dis
         .expect("a restarting gate admits the connection");
 
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         Some(build_restarting_refusal())
     );
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::Restart),
+        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::Restart, None),
         Some(RouterResult::Restarting)
     );
 }
@@ -100,7 +108,7 @@ fn a_closed_gate_admits_no_connection_and_gives_an_admitted_one_no_answer() {
 
     assert!(router_request_gate.admit_connection().is_none());
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::Restart),
+        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::Restart, None),
         None
     );
     assert_eq!(
@@ -119,7 +127,11 @@ fn a_request_to_a_dispatcher_that_is_gone_gets_no_answer() {
         .expect("an open gate admits the connection");
 
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         None
     );
 }
@@ -138,7 +150,11 @@ fn a_reopened_gate_admits_a_connection_and_hands_its_request_over_again() {
         .admit_connection()
         .expect("a reopened gate admits the connection");
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         Some(DISPATCHER_ANSWER)
     );
 }
@@ -154,7 +170,11 @@ fn the_idle_close_happens_only_once_no_connection_is_open() {
 
     assert!(!router_request_gate.close_if_no_connection_is_open());
     assert_eq!(
-        admitted_connection.ask_dispatcher(&router_events_sender, RouterRequestKind::RemoteStatus),
+        admitted_connection.ask_dispatcher(
+            &router_events_sender,
+            RouterRequestKind::RemoteStatus,
+            None
+        ),
         Some(DISPATCHER_ANSWER)
     );
 
