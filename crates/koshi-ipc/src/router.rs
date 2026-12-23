@@ -93,17 +93,6 @@ pub enum RemoteListenSetting {
     },
 }
 
-/// The `koshi.kdl` the caller of one
-/// [`RouterRequestKind::OpenRemotePortFromConfig`] reads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CallerConfigFile {
-    /// The path of the file as a message shows it. The router opens no file by
-    /// it.
-    pub displayed_path: String,
-    /// What the `remote-listen` line of the file says.
-    pub remote_listen_setting: RemoteListenSetting,
-}
-
 /// The `koshi.kdl` a router reads, once it served one
 /// [`RouterRequestKind::OpenRemotePortFromConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,9 +239,9 @@ pub enum RouterRequestKind {
     /// operator has switched remote access on.
     RemoteStatus,
     /// Open the remote port and switch remote access on, on the address the
-    /// `remote-listen` line of `koshi.kdl` names. The router reads its own
-    /// `koshi.kdl` when it serves this request. When that file has no such line,
-    /// `caller_config_file` names the address.
+    /// `remote-listen` line of `koshi.kdl` names. The router reads the line
+    /// when it serves this request: from its own `koshi.kdl`, and from the
+    /// caller's when its own has no such line and the caller's is another file.
     ///
     /// A port that is open on another address moves to the named one, and its
     /// open connections stay. A port that is open stays where it is when no
@@ -261,9 +250,10 @@ pub enum RouterRequestKind {
     /// is `true`. A line or a file that is not valid is
     /// [`RouterResult::RemotePortRefused`], and a port that is open stays.
     OpenRemotePortFromConfig {
-        /// The `koshi.kdl` the caller reads, or `None` when the caller has no
-        /// config directory.
-        caller_config_file: Option<CallerConfigFile>,
+        /// The `koshi.kdl` the caller reads, as an absolute path, or `None`
+        /// when the caller has no config directory.
+        #[serde(default, with = "crate::local_path::optional")]
+        caller_config_file_path: Option<PathBuf>,
         /// Whether the operator said yes to a port on every IPv4 address:
         /// `0.0.0.0` at [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when
         /// that one cannot be opened.

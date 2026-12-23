@@ -151,11 +151,10 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_open_where_named, resolve_router_endpoint_path,
-    resolve_router_lock_path, resolve_router_program_file_path, CallerConfigFile, ControlPlane,
-    RemoteAddressSave, RemoteListenSetting, RemotePort, RouterConfigFile, RouterHandshake,
-    RouterRequestKind, RouterResponse, RouterResult, SessionAddress, SessionSelector,
-    SessionServerReady, DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION,
-    ROUTER_RESTARTING_MESSAGE,
+    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
+    RemoteListenSetting, RemotePort, RouterConfigFile, RouterHandshake, RouterRequestKind,
+    RouterResponse, RouterResult, SessionAddress, SessionSelector, SessionServerReady,
+    DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{self, Connection, Listener};
@@ -2885,21 +2884,24 @@ fn answer_connection_request(
     request_kind: RouterRequestKind,
 ) -> Option<RouterResult> {
     if let RouterRequestKind::OpenRemotePortFromConfig {
-        caller_config_file,
+        caller_config_file_path,
         is_default_port_approved,
     } = request_kind
     {
-        return router_config_access.serve_open_remote_port(caller_config_file, |named_address| {
-            admitted_connection.send_to_dispatcher(
-                router_events_sender,
-                Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
-                |response_sender| RouterEvent::OpenRemotePort {
-                    named_address,
-                    is_default_port_approved,
-                    response_sender,
-                },
-            )
-        });
+        return router_config_access.serve_open_remote_port(
+            caller_config_file_path,
+            |named_address| {
+                admitted_connection.send_to_dispatcher(
+                    router_events_sender,
+                    Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
+                    |response_sender| RouterEvent::OpenRemotePort {
+                        named_address,
+                        is_default_port_approved,
+                        response_sender,
+                    },
+                )
+            },
+        );
     }
     let is_shared_directory_needed =
         cfg!(unix) && matches!(request_kind, RouterRequestKind::AttachLookup { .. });
@@ -4037,8 +4039,10 @@ impl RouterConfigAccess {
     /// port opened with no `remote-listen` line. One request is served at a
     /// time, and the next one reads the line this one saved.
     ///
-    /// 1. The router's `koshi.kdl` names the address, and is read here. When it
-    ///    has no `remote-listen` line, `caller_config_file` names it.
+    /// 1. The router's `koshi.kdl` names the address. When it has no
+    ///    `remote-listen` line, the file at `caller_config_file_path` names it,
+    ///    if that is another file. Each file is read here, once the request is
+    ///    the one served.
     /// 2. `ask_dispatcher_to_open` carries that address to the dispatcher, which
     ///    opens the port as [`open_remote_port_from_config`] states. A file that
     ///    names no address that can be used goes as the refusal `<path> gives no
@@ -4051,7 +4055,7 @@ impl RouterConfigAccess {
     ///    never changed.
     fn serve_open_remote_port(
         &self,
-        caller_config_file: Option<CallerConfigFile>,
+        caller_config_file_path: Option<PathBuf>,
         ask_dispatcher_to_open: impl FnOnce(
             Result<Option<SocketAddr>, String>,
         ) -> Option<Result<OpenedRemotePort, RouterResult>>,
@@ -4067,15 +4071,19 @@ impl RouterConfigAccess {
         let router_setting = config_file_path
             .as_deref()
             .map_or(RemoteListenSetting::Unset, load_remote_listen_setting);
-        let named_address = match (&router_setting, &config_file_path, caller_config_file) {
-            (RemoteListenSetting::Unset, _, Some(caller_config_file)) => resolve_named_address(
-                &caller_config_file.remote_listen_setting,
-                &caller_config_file.displayed_path,
+        let other_config_file_path = caller_config_file_path.filter(|caller_config_file_path| {
+            router_setting == RemoteListenSetting::Unset
+                && config_file_path.as_ref() != Some(caller_config_file_path)
+        });
+        let named_address = match (&other_config_file_path, &config_file_path) {
+            (Some(other_config_file_path), _) => resolve_named_address(
+                &load_remote_listen_setting(other_config_file_path),
+                other_config_file_path,
             ),
-            (_, Some(config_file_path), _) => {
-                resolve_named_address(&router_setting, &config_file_path.display())
+            (None, Some(config_file_path)) => {
+                resolve_named_address(&router_setting, config_file_path)
             }
-            (_, None, _) => Ok(None),
+            (None, None) => Ok(None),
         };
         let OpenedRemotePort {
             remote_port,
@@ -4121,20 +4129,21 @@ impl RouterConfigAccess {
 }
 
 /// The address `remote_listen_setting` names, or `None` for a file with no
-/// `remote-listen` line. `displayed_path` is the path of that file.
+/// `remote-listen` line. `config_file_path` is the path of that file.
 ///
 /// # Errors
-/// `<displayed_path> gives no remote listen address that can be used: <config
+/// `<config_file_path> gives no remote listen address that can be used: <config
 /// error>` for a setting that is not valid.
 fn resolve_named_address(
     remote_listen_setting: &RemoteListenSetting,
-    displayed_path: &dyn fmt::Display,
+    config_file_path: &Path,
 ) -> Result<Option<SocketAddr>, String> {
     match remote_listen_setting {
         RemoteListenSetting::Unset => Ok(None),
         RemoteListenSetting::Address(named_address) => Ok(Some(*named_address)),
         RemoteListenSetting::Invalid { config_error } => Err(format!(
-            "{displayed_path} gives no remote listen address that can be used: {config_error}"
+            "{} gives no remote listen address that can be used: {config_error}",
+            config_file_path.display()
         )),
     }
 }

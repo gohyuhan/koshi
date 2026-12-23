@@ -288,14 +288,11 @@ fn the_remote_access_requests_keep_their_wire_bytes() {
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
             request_kind: RouterRequestKind::OpenRemotePortFromConfig {
-                caller_config_file: Some(CallerConfigFile {
-                    displayed_path: "/home/user/.config/koshi/koshi.kdl".to_string(),
-                    remote_listen_setting: RemoteListenSetting::Unset,
-                }),
+                caller_config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
                 is_default_port_approved: true,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfig":{"caller_config_file":{"displayed_path":"/home/user/.config/koshi/koshi.kdl","remote_listen_setting":"Unset"},"is_default_port_approved":true}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfig":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
     );
 }
 
@@ -575,7 +572,7 @@ fn every_request_kind_names_itself_without_its_payload() {
     );
     assert_eq!(
         RouterRequestKind::OpenRemotePortFromConfig {
-            caller_config_file: None,
+            caller_config_file_path: None,
             is_default_port_approved: false,
         }
         .get_request_kind_name(),
@@ -614,7 +611,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenRemotePortFromConfig {
-            caller_config_file: None,
+            caller_config_file_path: None,
             is_default_port_approved: false,
         },
         RouterRequestKind::ListForwards,
@@ -1286,7 +1283,7 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
             RouterRequestKind::OpenRemotePortFromConfig {
-                caller_config_file: None,
+                caller_config_file_path: None,
                 is_default_port_approved: false,
             },
             "OpenRemotePortFromConfig",

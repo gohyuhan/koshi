@@ -853,7 +853,7 @@ pub fn start_router_with_remote_access(
         match send_router_request(
             &mut router_connection,
             RouterRequestKind::OpenRemotePortFromConfig {
-                caller_config_file: None,
+                caller_config_file_path: None,
                 is_default_port_approved: false,
             },
         ) {

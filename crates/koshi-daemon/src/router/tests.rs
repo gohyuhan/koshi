@@ -9639,12 +9639,9 @@ impl OpenRequestScene {
     /// Serve one open request of a caller that reads
     /// `caller_config_file_path`.
     fn serve(&mut self, is_default_port_approved: bool) -> RouterResult {
-        let caller_config_file = CallerConfigFile {
-            displayed_path: self.caller_config_file_path.display().to_string(),
-            remote_listen_setting: load_remote_listen_setting(&self.caller_config_file_path),
-        };
+        let caller_config_file_path = self.caller_config_file_path.clone();
         self.router_config_access
-            .serve_open_remote_port(Some(caller_config_file), |named_address| {
+            .serve_open_remote_port(Some(caller_config_file_path), |named_address| {
                 Some(open_remote_port_from_config(
                     &mut self.remote_state,
                     self.router_config_access.config_directory.as_deref(),
@@ -10103,6 +10100,54 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 }
 
 #[test]
+fn a_line_deleted_while_the_request_waits_names_no_address() {
+    for is_routers_file in [true, false] {
+        let scene = OpenRequestScene::with_no_port_open();
+        let naming_file_path = if is_routers_file {
+            &scene.config_file_path
+        } else {
+            &scene.caller_config_file_path
+        };
+        let naming_directory = naming_file_path.parent().expect("the folder of the file");
+        write_koshi_config(
+            naming_directory,
+            "version 2\nremote-listen \"127.0.0.1:7654\"\n",
+        );
+        let router_config_access = &scene.router_config_access;
+        let (named_address_sender, named_address_receiver) = mpsc::channel();
+
+        let open_result = std::thread::scope(|scope| {
+            let remote_port_open_turn = router_config_access
+                .remote_port_open_turn
+                .lock()
+                .expect("no request is served");
+            let open_request = scope.spawn(move || {
+                router_config_access.serve_open_remote_port(
+                    Some(naming_file_path.clone()),
+                    |named_address| {
+                        named_address_sender
+                            .send(named_address)
+                            .expect("the test reads the address");
+                        None
+                    },
+                )
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            write_koshi_config(naming_directory, "version 2\n");
+            drop(remote_port_open_turn);
+            open_request.join().expect("the request ends")
+        });
+
+        assert_eq!(open_result, None);
+        assert_eq!(
+            named_address_receiver.try_recv(),
+            Ok(Ok(None)),
+            "is_routers_file: {is_routers_file}"
+        );
+    }
+}
+
+#[test]
 fn an_open_request_while_a_restart_is_due_opens_nothing() {
     let mut scene = OpenRequestScene::with_no_port_open();
     scene
@@ -10124,6 +10169,10 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
     let runtime_directory = build_test_runtime_directory();
     let config_directory = runtime_directory.path().join("router-config");
     let config_file_path = write_koshi_config(&config_directory, "version 2\n");
+    let caller_config_file_path = write_koshi_config(
+        &runtime_directory.path().join("caller-config"),
+        "version 2\nremote-listen \"127.0.0.1:0\"\n",
+    );
     let config_lock_file =
         File::create(config_directory.join(".migration.lock")).expect("the lock file is made");
     FileExt::lock(&config_lock_file).expect("the lock is free");
@@ -10164,13 +10213,7 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
             &open_connection,
             &RouterConfigAccess::from_config_directory(Some(&config_directory)),
             RouterRequestKind::OpenRemotePortFromConfig {
-                caller_config_file: Some(CallerConfigFile {
-                    displayed_path: "caller-config/koshi.kdl".to_string(),
-                    remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from((
-                        Ipv4Addr::LOCALHOST,
-                        0,
-                    ))),
-                }),
+                caller_config_file_path: Some(caller_config_file_path),
                 is_default_port_approved: false,
             },
         )
