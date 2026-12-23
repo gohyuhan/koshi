@@ -127,12 +127,24 @@ pub enum ConfigMismatch {
         /// What the `remote-listen` line of that file says now.
         remote_listen_setting: RemoteListenSetting,
     },
-    /// The running router reads another `koshi.kdl` than this koshi, and that
-    /// file names the router's own address.
-    OtherFile {
-        /// The `koshi.kdl` the router reads, or `None` when the router names
-        /// none.
-        router_config_file_path: Option<PathBuf>,
+    /// The running router and this koshi read two `koshi.kdl` files that
+    /// disagree, as
+    /// [`CommandConfigFile::has_router_file_disagreement`](koshi_ipc::router::CommandConfigFile::has_router_file_disagreement)
+    /// states.
+    FilesDisagree {
+        /// The `koshi.kdl` the router reads.
+        router_config_file_path: PathBuf,
+        /// What the `remote-listen` line of that file says now.
+        router_setting: RemoteListenSetting,
+        /// The `koshi.kdl` this koshi reads.
+        config_file_path: PathBuf,
+        /// What the `remote-listen` line of `config_file_path` says.
+        configured_setting: RemoteListenSetting,
+    },
+    /// The running router names no `koshi.kdl` that it reads, and the
+    /// `remote-listen` line of this koshi's file does not name the router's
+    /// address.
+    UnnamedRouterFile {
         /// The `koshi.kdl` this koshi reads, or `None` when this koshi has no
         /// config directory.
         config_file_path: Option<PathBuf>,
@@ -246,23 +258,18 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
                 describe_config_file(router_config_file_path.as_deref(), router_setting),
                 describe_config_file(Some(config_file_path), configured_setting)
             );
-            let config_file_path = config_file_path.display();
-            let config_files_step = match (configured_setting, router_config_file_path) {
-                (RemoteListenSetting::Address(named_address), Some(router_config_file_path)) => {
-                    format!(
-                        "Write `remote-listen \"{named_address}\"` in {}, or delete the \
-                         `remote-listen` line from {config_file_path}, then run `koshi share open`.",
-                        router_config_file_path.display()
+            let config_files_step = match router_config_file_path {
+                Some(router_config_file_path) => format!(
+                    "To make the two files agree, {}, then run `koshi share open`.",
+                    describe_agreement_step(
+                        router_config_file_path,
+                        config_file_path,
+                        configured_setting
                     )
-                }
-                (RemoteListenSetting::Address(_), None) => {
-                    "End the koshi router process, then run `koshi share open`. Every session \
-                     keeps running, and the router that starts reads that file."
-                        .to_string()
-                }
-                (RemoteListenSetting::Unset | RemoteListenSetting::Invalid { .. }, _) => {
-                    format!("Fix {config_file_path}, then run `koshi share open`.")
-                }
+                ),
+                None => "End the koshi router process, then run `koshi share open`. Every session \
+                         keeps running, and the router that starts reads that file."
+                    .to_string(),
             };
             match connect_target {
                 Some(connect_target) => format!(
@@ -393,6 +400,32 @@ fn describe_config_file(
     }
 }
 
+/// The step that makes two `koshi.kdl` files agree, with no capital and no
+/// closing period. `router_config_file_path` is the file the router reads, and
+/// `configured_setting` is what the `remote-listen` line of
+/// `config_file_path`, the file this koshi reads, says.
+///
+/// - An address: `write `remote-listen "<address>"` in <router path>, or delete
+///   the `remote-listen` line from <path>`.
+/// - A setting that is not valid: `fix <path>`.
+pub(crate) fn describe_agreement_step(
+    router_config_file_path: &Path,
+    config_file_path: &Path,
+    configured_setting: &RemoteListenSetting,
+) -> String {
+    match configured_setting {
+        RemoteListenSetting::Address(named_address) => format!(
+            "write `remote-listen \"{named_address}\"` in {}, or delete the `remote-listen` line \
+             from {}",
+            router_config_file_path.display(),
+            config_file_path.display()
+        ),
+        RemoteListenSetting::Unset | RemoteListenSetting::Invalid { .. } => {
+            format!("fix {}", config_file_path.display())
+        }
+    }
+}
+
 /// The facts behind `config_mismatch`, with no step and no closing period.
 /// `router_listen_address` is the address the running router listens on while
 /// `is_listening` holds, and else the one it read when it started.
@@ -400,12 +433,12 @@ fn describe_config_file(
 /// - [`ConfigMismatch::FileChanged`]: `<path> <setting>, and the running
 ///   router listens on <address>`, or `and the running router read
 ///   <router address> from it when it started` while nothing listens.
-/// - [`ConfigMismatch::OtherFile`] naming the router's file: `the running
-///   router reads <router path>, and listens on <address>`, or `and read
-///   <router address> when it started` while nothing listens, then `; this
-///   koshi reads <path>, which <setting>`.
-/// - [`ConfigMismatch::OtherFile`] naming no router file: the same, with `does
-///   not name the koshi.kdl it reads` in place of `reads <router path>`.
+/// - [`ConfigMismatch::FilesDisagree`]: `the running router reads <router
+///   path>, which <setting>, and listens on <address>`, or `and read <router
+///   address> when it started` while nothing listens, then `; this koshi reads
+///   <path>, which <setting>`.
+/// - [`ConfigMismatch::UnnamedRouterFile`]: the same, with `does not name the
+///   koshi.kdl it reads` in place of `reads <router path>, which <setting>`.
 ///
 /// `<setting>` is `names the remote listen address <address>`, `names no remote
 /// listen address`, or `gives no remote listen address that can be used:
@@ -423,6 +456,11 @@ pub fn render_config_mismatch_fact(
     is_listening: bool,
 ) -> String {
     let router_address_description = describe_listen_address(router_listen_address);
+    let router_address_fact = if is_listening {
+        format!("listens on {router_address_description}")
+    } else {
+        format!("read {router_address_description} when it started")
+    };
     match config_mismatch {
         ConfigMismatch::FileChanged {
             config_file_path,
@@ -439,28 +477,24 @@ pub fn render_config_mismatch_fact(
                 describe_remote_listen_setting(remote_listen_setting)
             )
         }
-        ConfigMismatch::OtherFile {
+        ConfigMismatch::FilesDisagree {
             router_config_file_path,
+            router_setting,
+            config_file_path,
+            configured_setting,
+        } => format!(
+            "the running router reads {}, and {router_address_fact}; this koshi reads {}",
+            describe_config_file(Some(router_config_file_path), router_setting),
+            describe_config_file(Some(config_file_path), configured_setting)
+        ),
+        ConfigMismatch::UnnamedRouterFile {
             config_file_path,
             remote_listen_setting,
-        } => {
-            let router_file_fact = match router_config_file_path {
-                Some(router_config_file_path) => {
-                    format!("reads {}", router_config_file_path.display())
-                }
-                None => "does not name the koshi.kdl it reads".to_string(),
-            };
-            let router_address_fact = if is_listening {
-                format!("listens on {router_address_description}")
-            } else {
-                format!("read {router_address_description} when it started")
-            };
-            format!(
-                "the running router {router_file_fact}, and {router_address_fact}; this koshi \
-                 reads {}",
-                describe_config_file(config_file_path.as_deref(), remote_listen_setting)
-            )
-        }
+        } => format!(
+            "the running router does not name the koshi.kdl it reads, and {router_address_fact}; \
+             this koshi reads {}",
+            describe_config_file(config_file_path.as_deref(), remote_listen_setting)
+        ),
     }
 }
 
@@ -476,10 +510,11 @@ pub fn render_config_mismatch_fact(
 ///   each time koshi starts, or run `koshi restart-servers` to close it`.
 /// - [`ConfigMismatch::FileChanged`] with a setting that is not valid: `Run
 ///   `koshi share open` once that is fixed`.
-/// - [`ConfigMismatch::OtherFile`] naming the router's file: `Set
-///   remote-listen in <router path>, then run `koshi share open``.
+/// - [`ConfigMismatch::FilesDisagree`]: `To make the two files agree, <step>,
+///   then run `koshi share open``, with the step of
+///   [`describe_agreement_step`].
 ///
-/// [`ConfigMismatch::OtherFile`] naming no router file gives `the port is open
+/// [`ConfigMismatch::UnnamedRouterFile`] gives `the port is open
 /// until the router ends, because the router names no koshi.kdl that it reads.`
 /// alone.
 fn render_config_mismatch_note(
@@ -502,17 +537,20 @@ fn render_config_mismatch_note(
                 "Run `koshi share open` once that is fixed".to_string()
             }
         },
-        ConfigMismatch::OtherFile {
-            router_config_file_path: Some(router_config_file_path),
+        ConfigMismatch::FilesDisagree {
+            router_config_file_path,
+            config_file_path,
+            configured_setting,
             ..
         } => format!(
-            "Set remote-listen in {}, then run `koshi share open`",
-            router_config_file_path.display()
+            "To make the two files agree, {}, then run `koshi share open`",
+            describe_agreement_step(
+                router_config_file_path,
+                config_file_path,
+                configured_setting
+            )
         ),
-        ConfigMismatch::OtherFile {
-            router_config_file_path: None,
-            ..
-        } => {
+        ConfigMismatch::UnnamedRouterFile { .. } => {
             return "the port is open until the router ends, because the router names no koshi.kdl \
                     that it reads.\n"
                 .to_string()

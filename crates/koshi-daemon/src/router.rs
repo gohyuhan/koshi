@@ -4046,11 +4046,9 @@ impl RouterConfigAccess {
     /// address of a port opened with no `remote-listen` line. One request is
     /// served at a time, and the next one reads the line this one saved.
     ///
-    /// 1. The `koshi.kdl` is read here, once the request is the one served. It is
-    ///    compared with `command_config_file`, what the command read. The two
-    ///    disagree when they are different files and the `remote-listen` line of
-    ///    `command_config_file` does not say what the router's file says. A
-    ///    `command_config_file` with no line agrees.
+    /// 1. The `koshi.kdl` is read here, once the request is the one served, and
+    ///    compared with `command_config_file`, what the command read, as
+    ///    [`CommandConfigFile::has_router_file_disagreement`] states.
     /// 2. `ask_dispatcher_to_open` carries the address the router's file names,
     ///    and whether the files disagree, to the dispatcher, which opens the
     ///    port as [`open_remote_port_from_config`] states. A file that names no
@@ -4087,9 +4085,8 @@ impl RouterConfigAccess {
             None => (RemoteListenSetting::Unset, Ok(None)),
         };
         let has_config_disagreement = command_config_file.is_some_and(|command_config_file| {
-            config_file_path.as_ref() != Some(&command_config_file.config_file_path)
-                && command_config_file.remote_listen_setting != RemoteListenSetting::Unset
-                && command_config_file.remote_listen_setting != router_setting
+            command_config_file
+                .has_router_file_disagreement(config_file_path.as_deref(), &router_setting)
         });
         let OpenedRemotePort {
             remote_port,

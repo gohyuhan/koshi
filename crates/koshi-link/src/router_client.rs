@@ -131,9 +131,28 @@ pub fn submit_router_request(
     runtime_directory: &Path,
     request_kind: RouterRequestKind,
 ) -> Result<RouterResult, CliError> {
-    let run_request_exchange = || {
+    submit_built_router_request(runtime_directory, || request_kind.clone())
+}
+
+/// Ask the router as [`submit_router_request`] states, for the request
+/// `build_request_kind` gives. It is called once a router is connected, right
+/// before each time the request goes out: a request that goes out again after a
+/// wait is built again.
+///
+/// # Errors
+/// What [`submit_router_request`] gives.
+pub fn submit_built_router_request(
+    runtime_directory: &Path,
+    mut build_request_kind: impl FnMut() -> RouterRequestKind,
+) -> Result<RouterResult, CliError> {
+    let mut run_request_exchange = || {
         run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
-            exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
+            exchange_router_request_on_connection(
+                connection,
+                router_endpoint,
+                &build_request_kind(),
+                None,
+            )
         })
     };
     let mut request_exchange = run_request_exchange()?;

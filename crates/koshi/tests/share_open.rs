@@ -320,9 +320,9 @@ fn share_open_opens_nothing_until_the_routers_file_and_the_commands_file_name_on
                 format!(
                     "koshi: the port stays closed. The running router reads {}, which \
                      {router_file_fact}; this koshi reads {}, which names the remote listen \
-                     address {command_address}. Write `remote-listen \"{command_address}\"` in \
-                     {}, or delete the `remote-listen` line from {}, then run `koshi share \
-                     open`.\n",
+                     address {command_address}. To make the two files agree, write \
+                     `remote-listen \"{command_address}\"` in {}, or delete the `remote-listen` \
+                     line from {}, then run `koshi share open`.\n",
                     router_config_file_path.display(),
                     command_config_file_path.display(),
                     router_config_file_path.display(),
@@ -331,7 +331,20 @@ fn share_open_opens_nothing_until_the_routers_file_and_the_commands_file_name_on
             );
             assert_eq!(String::from_utf8_lossy(&refused_output.stdout), "");
             assert_eq!(refused_output.status.code(), Some(RUNTIME_ACTION_EXIT_CODE));
-            TcpStream::connect(command_address).expect_err("no port is open");
+            let router_status = send_router_request(
+                &mut connect_to_router(&runtime_directory),
+                RouterRequestKind::RemoteStatus,
+            );
+            assert!(
+                matches!(
+                    router_status,
+                    RouterResult::RemoteStatus {
+                        is_listening: false,
+                        ..
+                    }
+                ),
+                "{router_status:?}"
+            );
         }
 
         // The first step the message names.

@@ -33,7 +33,7 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::share::find_config_mismatch;
-use koshi_ipc::router::RemoteListenSetting;
+use koshi_ipc::router::{CommandConfigFile, RemoteListenSetting};
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -267,9 +267,9 @@ pub struct DoctorContext {
     pub standing_grant_count: Result<usize, String>,
     /// What asking the running router for its remote access status produced.
     pub router_remote_status: RunningRouterRemoteStatus,
-    /// Why the listen address the running router read when it started is not
-    /// the one the `koshi.kdl` read at start names, as `koshi share grant`
-    /// finds it. `None` when they agree, and when no router answered.
+    /// Why the listen address of the running router is not the one `koshi.kdl`
+    /// names, or why the `koshi.kdl` read at start and the router's disagree,
+    /// as `koshi share grant` finds it. `None` when they agree, and when no router answered.
     pub remote_config_mismatch: Option<ConfigMismatch>,
     /// The finished and unfinished upload folders in the uploads folder of
     /// this machine and the bytes of every file inside them, or the message
@@ -367,13 +367,17 @@ impl DoctorContext {
                         load_remote_listen_setting(router_config_file_path)
                     }
                 };
+                let command_config_file =
+                    config_file_path.map(|config_file_path| CommandConfigFile {
+                        config_file_path,
+                        remote_listen_setting: configured_setting,
+                    });
                 find_config_mismatch(
                     remote_access_status.remote_listen_address,
                     remote_access_status.is_listening,
                     router_config_file_path,
                     &router_setting,
-                    config_file_path.as_deref(),
-                    &configured_setting,
+                    command_config_file.as_ref(),
                 )
             }
             RunningRouterRemoteStatus::NotRunning
@@ -973,12 +977,18 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
             remote_access_status.is_listening,
         );
         let mismatch_help = match config_mismatch {
-            ConfigMismatch::OtherFile {
-                router_config_file_path: Some(router_config_file_path),
+            ConfigMismatch::FilesDisagree {
+                router_config_file_path,
+                config_file_path,
+                configured_setting,
                 ..
             } => format!(
-                "set remote-listen in {}, then run: koshi share open",
-                router_config_file_path.display()
+                "{}, then run: koshi share open",
+                output::describe_agreement_step(
+                    router_config_file_path,
+                    config_file_path,
+                    configured_setting
+                )
             ),
             ConfigMismatch::FileChanged {
                 remote_listen_setting: RemoteListenSetting::Address(_),
@@ -995,10 +1005,7 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
                 remote_listen_setting: RemoteListenSetting::Unset,
                 ..
             }
-            | ConfigMismatch::OtherFile {
-                router_config_file_path: None,
-                ..
-            } => "run: koshi restart-servers".to_string(),
+            | ConfigMismatch::UnnamedRouterFile { .. } => "run: koshi restart-servers".to_string(),
         };
         let mismatch_reason = match serving_description {
             Some(serving_description) => format!("{serving_description}; {mismatch_fact}"),

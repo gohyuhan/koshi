@@ -1429,10 +1429,11 @@ fn remote_listener_names_both_files_when_the_router_reads_another_one() {
     remote_access_status.certificate_fingerprint = None;
     doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
     let config_file_path = test_directory.path().join("config").join("koshi.kdl");
-    doctor_context.remote_config_mismatch = Some(ConfigMismatch::OtherFile {
-        router_config_file_path: Some(build_router_config_file_path()),
-        config_file_path: Some(config_file_path.clone()),
-        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FilesDisagree {
+        router_config_file_path: build_router_config_file_path(),
+        router_setting: RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 7655))),
+        config_file_path: config_file_path.clone(),
+        configured_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
     });
 
     assert_eq!(
@@ -1440,15 +1441,17 @@ fn remote_listener_names_both_files_when_the_router_reads_another_one() {
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "the running router reads {}, and read the remote listen address \
-                 127.0.0.1:7654 when it started; this koshi reads {}, which names the remote listen address \
-                 0.0.0.0:7654",
+                "the running router reads {}, which names the remote listen address \
+                 127.0.0.1:7655, and read the remote listen address 127.0.0.1:7654 when it started; \
+                 this koshi reads {}, which names the remote listen address 0.0.0.0:7654",
                 build_router_config_file_path().display(),
                 config_file_path.display()
             ),
             help: Some(format!(
-                "set remote-listen in {}, then run: koshi share open",
-                build_router_config_file_path().display()
+                "write `remote-listen \"0.0.0.0:7654\"` in {}, or delete the `remote-listen` line \
+                 from {}, then run: koshi share open",
+                build_router_config_file_path().display(),
+                config_file_path.display()
             )),
             detail: None,
         }

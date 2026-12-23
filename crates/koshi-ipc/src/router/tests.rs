@@ -1645,3 +1645,46 @@ fn an_open_request_that_leaves_a_field_out_does_not_decode() {
         );
     }
 }
+
+#[test]
+fn a_commands_file_disagrees_only_as_another_file_with_another_line() {
+    let named_setting = RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 7654)));
+    let other_setting = RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654)));
+    let invalid_setting = RemoteListenSetting::Invalid {
+        config_error: "it is not valid".to_string(),
+    };
+    let router_path = Path::new("/home/user/.config/koshi/koshi.kdl");
+    let command_path = Path::new("/home/user/work/koshi/koshi.kdl");
+    for (router_config_file_path, router_setting, command_setting, has_disagreement) in [
+        (Some(router_path), &other_setting, &named_setting, true),
+        (
+            Some(router_path),
+            &RemoteListenSetting::Unset,
+            &named_setting,
+            true,
+        ),
+        (None, &RemoteListenSetting::Unset, &named_setting, true),
+        (Some(router_path), &named_setting, &invalid_setting, true),
+        (Some(router_path), &named_setting, &named_setting, false),
+        (
+            Some(router_path),
+            &named_setting,
+            &RemoteListenSetting::Unset,
+            false,
+        ),
+        (Some(router_path), &invalid_setting, &named_setting, false),
+        (Some(command_path), &other_setting, &named_setting, false),
+    ] {
+        let command_config_file = CommandConfigFile {
+            config_file_path: command_path.to_path_buf(),
+            remote_listen_setting: command_setting.clone(),
+        };
+
+        assert_eq!(
+            command_config_file
+                .has_router_file_disagreement(router_config_file_path, router_setting),
+            has_disagreement,
+            "{router_config_file_path:?}, {router_setting:?}, {command_setting:?}"
+        );
+    }
+}

@@ -105,6 +105,34 @@ pub struct CommandConfigFile {
     pub remote_listen_setting: RemoteListenSetting,
 }
 
+impl CommandConfigFile {
+    /// Whether this file disagrees with the `koshi.kdl` of the router: the two
+    /// are different files, and the `remote-listen` line of this one does not
+    /// say what `router_setting` says. A router opens and moves no port for a
+    /// command whose file disagrees.
+    ///
+    /// `router_config_file_path` is the file the router reads, or `None` when
+    /// it reads none, and `router_setting` is what its line says. A file with
+    /// no line disagrees with nothing. Nothing disagrees with a
+    /// `router_setting` that is [`RemoteListenSetting::Invalid`], which the
+    /// router refuses on its own.
+    ///
+    /// Example: a command's file that names `127.0.0.1:7654` disagrees with
+    /// another file that names `0.0.0.0:7654`, and with another file that has no
+    /// line.
+    #[must_use]
+    pub fn has_router_file_disagreement(
+        &self,
+        router_config_file_path: Option<&Path>,
+        router_setting: &RemoteListenSetting,
+    ) -> bool {
+        router_config_file_path != Some(&self.config_file_path)
+            && self.remote_listen_setting != RemoteListenSetting::Unset
+            && self.remote_listen_setting != *router_setting
+            && !matches!(router_setting, RemoteListenSetting::Invalid { .. })
+    }
+}
+
 /// The `koshi.kdl` a router reads, once it served one
 /// [`RouterRequestKind::OpenConfiguredRemotePort`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
