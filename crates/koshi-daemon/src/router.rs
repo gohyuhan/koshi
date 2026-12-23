@@ -115,7 +115,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2890,6 +2890,7 @@ fn answer_connection_request(
     {
         return router_config_access.serve_open_remote_port(
             caller_config_file_path,
+            load_remote_listen_setting,
             |named_address| {
                 admitted_connection.send_to_dispatcher(
                     router_events_sender,
@@ -4021,7 +4022,8 @@ struct RouterConfigAccess {
     /// config directory.
     config_directory: Option<PathBuf>,
     /// Held by the one thread that serves an `OpenRemotePortFromConfigFiles`, from
-    /// its read of the file to its save of the address.
+    /// its read of the file to its save of the address. No thread that holds it
+    /// reads a caller's `koshi.kdl`.
     remote_port_open_turn: Mutex<()>,
 }
 
@@ -4034,15 +4036,27 @@ impl RouterConfigAccess {
         }
     }
 
+    /// Wait until no other request is served, and take the turn.
+    fn wait_for_remote_port_open_turn(&self) -> MutexGuard<'_, ()> {
+        self.remote_port_open_turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Answer one [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: read the
     /// address from `koshi.kdl`, open the port on it, and save the address of a
     /// port opened with no `remote-listen` line. One request is served at a
     /// time, and the next one reads the line this one saved.
     ///
+    /// `load_caller_setting` reads the `remote-listen` line of the caller's file.
+    /// It runs once at most, and never while this request holds the turn: a read
+    /// that does not end holds up no other request.
+    ///
     /// 1. The router's `koshi.kdl` names the address. When it has no
     ///    `remote-listen` line, the file at `caller_config_file_path` names it,
-    ///    if that is another file. Both files are read here, once the request is
-    ///    the one served. An open port's answer carries what the caller's said.
+    ///    if that is another file. The turn is given back for the read of that
+    ///    file, and the router's file is read again once the turn is back: a line
+    ///    it gained meanwhile names the address.
     /// 2. `ask_dispatcher_to_open` carries that address to the dispatcher, which
     ///    opens the port as [`open_remote_port_from_config`] states. A file that
     ///    names no address that can be used goes as the refusal `<path> gives no
@@ -4053,32 +4067,45 @@ impl RouterConfigAccess {
     ///    no `remote-listen` line, that file gains one
     ///    ([`add_remote_listen_to_config`]). A line that is already there is
     ///    never changed.
+    /// 4. The answer carries what the caller's file says. When step 1 did not
+    ///    read that file, it is read now, after the turn is given back and a due
+    ///    restart can start.
     fn serve_open_remote_port(
         &self,
         caller_config_file_path: Option<PathBuf>,
+        load_caller_setting: impl Fn(&Path) -> RemoteListenSetting,
         ask_dispatcher_to_open: impl FnOnce(
             Result<Option<SocketAddr>, String>,
         ) -> Option<Result<OpenedRemotePort, RouterResult>>,
     ) -> Option<RouterResult> {
-        let _remote_port_open_turn = self
-            .remote_port_open_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let config_file_path = self
             .config_directory
             .as_deref()
             .map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
-        let router_setting = config_file_path
-            .as_deref()
-            .map_or(RemoteListenSetting::Unset, load_remote_listen_setting);
         let other_config_file_path = caller_config_file_path.filter(|caller_config_file_path| {
             config_file_path.as_ref() != Some(caller_config_file_path)
         });
-        let caller_setting = other_config_file_path
-            .as_deref()
-            .map_or(RemoteListenSetting::Unset, load_remote_listen_setting);
-        let (deciding_setting, deciding_file_path) = match router_setting {
-            RemoteListenSetting::Unset => (&caller_setting, &other_config_file_path),
+        let load_router_setting = || {
+            config_file_path
+                .as_deref()
+                .map_or(RemoteListenSetting::Unset, load_remote_listen_setting)
+        };
+
+        let mut remote_port_open_turn = self.wait_for_remote_port_open_turn();
+        let mut router_setting = load_router_setting();
+        let mut caller_setting = None;
+        if router_setting == RemoteListenSetting::Unset {
+            if let Some(other_config_file_path) = &other_config_file_path {
+                drop(remote_port_open_turn);
+                caller_setting = Some(load_caller_setting(other_config_file_path));
+                remote_port_open_turn = self.wait_for_remote_port_open_turn();
+                router_setting = load_router_setting();
+            }
+        }
+        let (deciding_setting, deciding_file_path) = match (&router_setting, &caller_setting) {
+            (RemoteListenSetting::Unset, Some(caller_setting)) => {
+                (caller_setting, &other_config_file_path)
+            }
             _ => (&router_setting, &config_file_path),
         };
         let named_address = match deciding_file_path {
@@ -4088,8 +4115,7 @@ impl RouterConfigAccess {
         let OpenedRemotePort {
             remote_port,
             port_change,
-            // Dropped once the address is saved.
-            _restart_hold,
+            _restart_hold: restart_hold,
         } = match ask_dispatcher_to_open(named_address)? {
             Ok(opened_port) => opened_port,
             Err(router_result) => return Some(router_result),
@@ -4119,6 +4145,14 @@ impl RouterConfigAccess {
                 config_file_path,
                 address_save,
             })
+        });
+        drop(restart_hold);
+        drop(remote_port_open_turn);
+
+        let caller_setting = caller_setting.unwrap_or_else(|| {
+            other_config_file_path
+                .as_deref()
+                .map_or(RemoteListenSetting::Unset, load_caller_setting)
         });
         Some(RouterResult::RemotePortOpen {
             remote_port,

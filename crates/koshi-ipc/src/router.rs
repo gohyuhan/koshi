@@ -446,7 +446,9 @@ pub enum RouterResult {
         /// directory.
         config_file: Option<Box<RouterConfigFile>>,
         /// What the `koshi.kdl` at `caller_config_file_path` of the request
-        /// said about `remote-listen` when the router decided the address.
+        /// says about `remote-listen`, as the router read it once for this
+        /// request: before it opened the port when that file could name the
+        /// address, and after it otherwise.
         /// [`Unset`](RemoteListenSetting::Unset) when the request names no
         /// file, and when it names the file this router reads.
         caller_setting: RemoteListenSetting,

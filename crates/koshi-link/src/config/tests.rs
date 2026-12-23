@@ -110,14 +110,11 @@ fn reading_a_present_file_returns_its_exact_text() {
 }
 
 #[test]
-fn reading_a_directory_as_a_file_is_its_read_error() {
-    // Reading a directory as a string fails on every platform.
+fn reading_a_directory_as_a_file_is_refused() {
     let test_directory = tempfile::tempdir().expect("temp dir");
-    let read_error =
-        fs::read_to_string(test_directory.path()).expect_err("a directory reads as no string");
     assert_eq!(
         read_config_file_as_text(test_directory.path()),
-        Err(read_error.to_string())
+        Err("expected a regular file".to_string())
     );
 }
 
@@ -200,21 +197,18 @@ fn loading_an_absent_app_file_is_absent_without_a_warning() {
 
 #[test]
 fn loading_an_app_file_that_cannot_be_read_keeps_the_read_error_with_a_warning() {
-    // `koshi.kdl` is a directory: reading it as a string fails on every
-    // platform.
+    // `koshi.kdl` is a directory.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let config_file_path = test_directory.path().join("koshi.kdl");
     fs::create_dir(&config_file_path).expect("create dir");
-    let read_error =
-        fs::read_to_string(&config_file_path).expect_err("a directory reads as no string");
     assert_eq!(
         load_app_config_at(&config_file_path).0,
         LoadedAppConfig {
             app_config_outcome: AppConfigOutcome::Unreadable {
-                read_error_text: read_error.to_string(),
+                read_error_text: "expected a regular file".to_string(),
             },
             config_warnings: vec![format!(
-                "could not read config file {}: {read_error}",
+                "could not read config file {}: expected a regular file",
                 config_file_path.display()
             )],
         }
@@ -622,14 +616,11 @@ fn a_theme_file_that_is_not_kdl_names_its_path_once_and_falls_back_to_the_defaul
 
 #[test]
 fn an_unreadable_theme_file_reports_the_cause_and_the_fallback_in_one_line() {
-    // A directory named `midnight.kdl` fails to read with an error other than
-    // `NotFound` on every platform. One warning carries the path, the OS
-    // reason, and the fallback theme.
+    // A directory stands where `midnight.kdl` goes. One warning carries the
+    // path and the reason.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let theme_file_path = test_directory.path().join("themes").join("midnight.kdl");
     fs::create_dir_all(&theme_file_path).expect("create dir in place of the file");
-    let read_error =
-        fs::read_to_string(&theme_file_path).expect_err("a directory reads as no string");
     let mut config_warnings = Vec::new();
     assert_eq!(
         read_theme_file(
@@ -642,7 +633,7 @@ fn an_unreadable_theme_file_reports_the_cause_and_the_fallback_in_one_line() {
     assert_eq!(
         config_warnings,
         vec![format!(
-            "theme `midnight` could not be read ({}): {read_error}",
+            "theme `midnight` could not be read ({}): expected a regular file",
             theme_file_path.display()
         )]
     );
@@ -780,12 +771,10 @@ fn a_keybinding_file_that_is_not_kdl_warns_with_its_line_and_column() {
 
 #[test]
 fn an_unreadable_keybinding_file_gives_no_layer_with_a_warning() {
-    // A directory named `keybinding.kdl` exists and does not read as text.
+    // A directory stands where `keybinding.kdl` goes.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let config_file_path = test_directory.path().join("keybinding.kdl");
     fs::create_dir(&config_file_path).expect("create directory");
-    let read_error =
-        fs::read_to_string(&config_file_path).expect_err("a directory does not read as text");
     let mut config_warnings = Vec::new();
     assert_eq!(
         read_keybinding_file(&config_file_path, &mut config_warnings),
@@ -794,7 +783,7 @@ fn an_unreadable_keybinding_file_gives_no_layer_with_a_warning() {
     assert_eq!(
         config_warnings,
         vec![format!(
-            "could not read config file {}: {read_error}",
+            "could not read config file {}: expected a regular file",
             config_file_path.display()
         )]
     );
@@ -812,12 +801,10 @@ fn load_keybinding_file_names_why_a_file_gives_no_layer() {
 
     let directory_file_path = test_directory.path().join("directory.kdl");
     fs::create_dir(&directory_file_path).expect("create directory");
-    let expected_read_error =
-        fs::read_to_string(&directory_file_path).expect_err("a directory does not read as text");
     match load_keybinding_file(&directory_file_path) {
         Err(KeybindingFileError::Unreadable(read_error)) => {
-            assert_eq!(read_error.kind(), expected_read_error.kind());
-            assert_eq!(read_error.to_string(), expected_read_error.to_string());
+            assert_eq!(read_error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(read_error.to_string(), "expected a regular file");
         }
         other_outcome => panic!("expected an unreadable file, got {other_outcome:?}"),
     }
@@ -2316,6 +2303,109 @@ fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() 
         RemoteListenSetting::Invalid {
             config_error: format!("it cannot be read: {read_error}"),
         }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_file_that_is_a_fifo_is_refused_without_waiting_for_a_writer() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let list_config_path = |file_name: &str| config_directory.path().join(file_name);
+    for folder_name in ["themes", "profile"] {
+        fs::create_dir(list_config_path(folder_name)).expect("the folder is made");
+    }
+    for file_name in [
+        APP_CONFIG_FILE_NAME,
+        KEYBINDING_FILE_NAME,
+        "themes/midnight.kdl",
+        "profile/work.kdl",
+    ] {
+        let fifo_path_text =
+            std::ffi::CString::new(list_config_path(file_name).as_os_str().as_encoded_bytes())
+                .expect("the path holds no NUL byte");
+        // SAFETY: `fifo_path_text` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo_path_text.as_ptr(), 0o600) }, 0);
+    }
+
+    // A read that waits for a writer holds its own thread, and the test ends.
+    let (read_sender, read_receiver) = std::sync::mpsc::channel();
+    let read_directory = config_directory.path().to_path_buf();
+    std::thread::spawn(move || {
+        let remote_listen_setting =
+            load_remote_listen_setting(&read_directory.join(APP_CONFIG_FILE_NAME));
+        let viewer_config_reading = read_viewer_config_files(
+            Some(&read_directory),
+            load_app_config_file(Some(&read_directory)),
+            Some("midnight".to_string()),
+        );
+        let profile_outcome = load_profile_file(&read_directory, "work", &[]).profile_outcome;
+        let _ = read_sender.send((
+            remote_listen_setting,
+            viewer_config_reading.config_warnings,
+            profile_outcome,
+        ));
+    });
+    let (remote_listen_setting, config_warnings, profile_outcome) = read_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no read waits for a writer");
+
+    assert_eq!(
+        remote_listen_setting,
+        RemoteListenSetting::Invalid {
+            config_error: "it cannot be read: expected a regular file".to_string(),
+        }
+    );
+    assert_eq!(
+        config_warnings,
+        [
+            format!(
+                "could not read config file {}: expected a regular file",
+                list_config_path(APP_CONFIG_FILE_NAME).display()
+            ),
+            format!(
+                "theme `midnight` could not be read ({}): expected a regular file",
+                list_config_path("themes/midnight.kdl").display()
+            ),
+            format!(
+                "could not read config file {}: expected a regular file",
+                list_config_path(KEYBINDING_FILE_NAME).display()
+            ),
+        ]
+    );
+    let ProfileOutcome::Unreadable {
+        profile_path,
+        read_error,
+    } = profile_outcome
+    else {
+        panic!("the profile cannot be read, got {profile_outcome:?}");
+    };
+    assert_eq!(profile_path, list_config_path("profile/work.kdl"));
+    assert_eq!(read_error.to_string(), "expected a regular file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_config_file_reads_the_file_it_names() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let target_path = config_directory.path().join("dotfiles.kdl");
+    fs::write(
+        &target_path,
+        "version 2\nremote-listen \"127.0.0.1:7654\"\n",
+    )
+    .expect("the file is written");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    std::os::unix::fs::symlink(&target_path, &config_path).expect("the link is made");
+
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654"))
+    );
+
+    fs::remove_file(&target_path).expect("the file is removed");
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Unset,
+        "a link that names no file"
     );
 }
 

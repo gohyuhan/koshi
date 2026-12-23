@@ -9641,16 +9641,20 @@ impl OpenRequestScene {
     fn serve(&mut self, is_default_port_approved: bool) -> RouterResult {
         let caller_config_file_path = self.caller_config_file_path.clone();
         self.router_config_access
-            .serve_open_remote_port(Some(caller_config_file_path), |named_address| {
-                Some(open_remote_port_from_config(
-                    &mut self.remote_state,
-                    self.router_config_access.config_directory.as_deref(),
-                    named_address,
-                    is_default_port_approved,
-                    &build_unread_executable_watch(),
-                    &self.router_events_sender,
-                ))
-            })
+            .serve_open_remote_port(
+                Some(caller_config_file_path),
+                load_remote_listen_setting,
+                |named_address| {
+                    Some(open_remote_port_from_config(
+                        &mut self.remote_state,
+                        self.router_config_access.config_directory.as_deref(),
+                        named_address,
+                        is_default_port_approved,
+                        &build_unread_executable_watch(),
+                        &self.router_events_sender,
+                    ))
+                },
+            )
             .expect("the request is answered")
     }
 
@@ -10119,23 +10123,31 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 
     let (first_result, second_result) = std::thread::scope(|scope| {
         let mut second_request = None;
-        let first_result = router_config_access.serve_open_remote_port(None, |named_address| {
-            assert_eq!(named_address, Ok(None));
-            second_request = Some(scope.spawn(move || {
-                router_config_access.serve_open_remote_port(None, |named_address| {
-                    second_address_sender
-                        .send(named_address)
-                        .expect("the test reads the address");
-                    build_answer(RemotePortChange::Kept)
-                })
-            }));
-            assert_eq!(
-                second_address_receiver.recv_timeout(Duration::from_millis(200)),
-                Err(RecvTimeoutError::Timeout),
-                "the second request waits"
-            );
-            build_answer(RemotePortChange::Opened)
-        });
+        let first_result = router_config_access.serve_open_remote_port(
+            None,
+            load_remote_listen_setting,
+            |named_address| {
+                assert_eq!(named_address, Ok(None));
+                second_request = Some(scope.spawn(move || {
+                    router_config_access.serve_open_remote_port(
+                        None,
+                        load_remote_listen_setting,
+                        |named_address| {
+                            second_address_sender
+                                .send(named_address)
+                                .expect("the test reads the address");
+                            build_answer(RemotePortChange::Kept)
+                        },
+                    )
+                }));
+                assert_eq!(
+                    second_address_receiver.recv_timeout(Duration::from_millis(200)),
+                    Err(RecvTimeoutError::Timeout),
+                    "the second request waits"
+                );
+                build_answer(RemotePortChange::Opened)
+            },
+        );
         let second_request = second_request.expect("the second request started");
         (
             first_result,
@@ -10168,6 +10180,122 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 }
 
 #[test]
+fn a_callers_file_that_does_not_read_holds_up_no_other_request_and_no_restart() {
+    let any_loopback_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let caller_setting = RemoteListenSetting::Address(SocketAddr::from(([192, 0, 2, 20], 7654)));
+    // With no line in the router's file, the caller's file is read before the
+    // port opens. With a line there, it is read after.
+    for has_router_line in [false, true] {
+        let mut scene = OpenRequestScene::with_no_port_open();
+        let remote_port = scene.open_port();
+        if has_router_line {
+            write_koshi_config(
+                &scene.config_directory,
+                "version 2\nremote-listen \"127.0.0.1:0\"\n",
+            );
+        }
+        let router_config_access = &scene.router_config_access;
+        let caller_config_file_path = &scene.caller_config_file_path;
+        let write_context =
+            crate::file_service::write::create_write_context(None, mpsc::channel().0);
+        let commit_gate = &write_context.commit_gate;
+        let build_answer = |port_change| {
+            Some(Ok(OpenedRemotePort {
+                remote_port: remote_port.clone(),
+                port_change,
+                _restart_hold: commit_gate
+                    .start_commit(&[])
+                    .expect("an open gate gives a permit"),
+            }))
+        };
+        let build_answer = &build_answer;
+        let caller_setting = &caller_setting;
+
+        let (waiting_result, other_result) = std::thread::scope(|scope| {
+            let (read_start_sender, read_start_receiver) = mpsc::channel();
+            // Dropped when the test fails, which ends the read.
+            let (read_end_sender, read_end_receiver) = mpsc::channel::<()>();
+            let (waiting_address_sender, waiting_address_receiver) = mpsc::channel();
+            let waiting_request = scope.spawn(move || {
+                router_config_access.serve_open_remote_port(
+                    Some(caller_config_file_path.clone()),
+                    |read_file_path| {
+                        read_start_sender
+                            .send(read_file_path.to_path_buf())
+                            .expect("the test reads the start");
+                        let _ = read_end_receiver.recv();
+                        caller_setting.clone()
+                    },
+                    |named_address| {
+                        waiting_address_sender
+                            .send(named_address)
+                            .expect("the test reads the address");
+                        build_answer(RemotePortChange::Kept)
+                    },
+                )
+            });
+            assert_eq!(
+                read_start_receiver.recv_timeout(LOOP_END_TIMEOUT_DURATION),
+                Ok(caller_config_file_path.clone())
+            );
+            assert_eq!(
+                waiting_address_receiver.try_recv().ok(),
+                has_router_line.then_some(Ok(Some(any_loopback_port)))
+            );
+            assert!(!commit_gate.has_running_commit(), "a due restart starts");
+
+            let (other_result_sender, other_result_receiver) = mpsc::channel();
+            scope.spawn(move || {
+                let other_result = router_config_access.serve_open_remote_port(
+                    None,
+                    load_remote_listen_setting,
+                    |_| build_answer(RemotePortChange::Opened),
+                );
+                let _ = other_result_sender.send(other_result);
+            });
+            let other_result = other_result_receiver
+                .recv_timeout(LOOP_END_TIMEOUT_DURATION)
+                .expect("the other request is answered while the read waits");
+
+            drop(read_end_sender);
+            let waiting_result = waiting_request.join().expect("the request ends");
+            if !has_router_line {
+                assert_eq!(
+                    waiting_address_receiver.try_recv(),
+                    Ok(Ok(Some(remote_port.remote_listen_address))),
+                    "the line the other request saved names the address"
+                );
+            }
+            assert_eq!(read_start_receiver.try_iter().count(), 0, "one read");
+            (waiting_result, other_result)
+        });
+
+        let (other_save, waiting_save) = if has_router_line {
+            let router_setting = RemoteListenSetting::Address(any_loopback_port);
+            (
+                RemoteAddressSave::Unneeded(router_setting.clone()),
+                RemoteAddressSave::Unneeded(router_setting),
+            )
+        } else {
+            (
+                RemoteAddressSave::Saved,
+                RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
+                    remote_port.remote_listen_address,
+                )),
+            )
+        };
+        assert_eq!(
+            other_result,
+            Some(scene.build_open_result(&remote_port, other_save, RemoteListenSetting::Unset))
+        );
+        assert_eq!(
+            waiting_result,
+            Some(scene.build_open_result(&remote_port, waiting_save, caller_setting.clone()))
+        );
+    }
+}
+
+#[test]
 fn a_line_deleted_while_the_request_waits_names_no_address() {
     for is_routers_file in [true, false] {
         let scene = OpenRequestScene::with_no_port_open();
@@ -10192,6 +10320,7 @@ fn a_line_deleted_while_the_request_waits_names_no_address() {
             let open_request = scope.spawn(move || {
                 router_config_access.serve_open_remote_port(
                     Some(naming_file_path.clone()),
+                    load_remote_listen_setting,
                     |named_address| {
                         named_address_sender
                             .send(named_address)

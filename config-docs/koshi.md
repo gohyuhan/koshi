@@ -45,7 +45,8 @@ applies at once, except these:
    stay. A toast names the file, the line and the column, such as
    ``koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2,
    column 6: No closing '}' for child block``. A koshi that starts on such a
-   file runs on the built-in defaults.
+   file runs on the built-in defaults. A config file is a regular file or a
+   symbolic link to one. A folder or a named pipe in its place cannot be read.
 3. If a folder of the config directory does not exist yet, koshi watches the
    nearest folder above it, and reads the file once it is created.
 

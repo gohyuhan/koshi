@@ -646,13 +646,30 @@ pub fn resolve_client_config(app_config_layer: Option<PartialKoshiConfig>) -> Cl
     )
 }
 
+/// The text of the file at `config_path`, through a symbolic link to it. A FIFO
+/// is refused before it is opened: the call waits for no writer.
+///
+/// # Errors
+/// `expected a regular file` for a folder, a FIFO, a socket or a device, with
+/// [`io::ErrorKind::InvalidInput`]. [`io::ErrorKind::NotFound`] for a path or
+/// a link that names no file. Else the read error, such as for a permission
+/// error or for bytes that are not UTF-8.
+fn load_config_text(config_path: &Path) -> io::Result<String> {
+    if !fs::metadata(config_path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    fs::read_to_string(config_path)
+}
+
 /// The file's text, or `Ok(None)` when the file is absent.
 ///
 /// # Errors
-/// The read error of a file that exists and cannot be read, such as for a
-/// permission error or for bytes that are not UTF-8.
+/// The error [`load_config_text`] gives for a path that exists.
 fn read_config_file(config_path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(config_path) {
+    match load_config_text(config_path) {
         Ok(config_source_text) => Ok(Some(config_source_text)),
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(read_error) => Err(read_error),
@@ -705,7 +722,7 @@ fn read_theme_file(
     }
     let theme_path = resolve_theme_file_path(config_directory, theme_name);
     // One read: an absent file and an unreadable one give different warnings.
-    let theme_source_text = match fs::read_to_string(&theme_path) {
+    let theme_source_text = match load_config_text(&theme_path) {
         Ok(theme_source_text) => theme_source_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
             config_warnings.push(format!(
@@ -903,7 +920,7 @@ pub fn load_profile_file(
 /// Read and parse the profile at `profile_path`, as [`load_profile_file`]
 /// states for a profile it reads from disk.
 fn load_profile_outcome(profile_path: PathBuf) -> ProfileOutcome {
-    match fs::read_to_string(&profile_path) {
+    match load_config_text(&profile_path) {
         Ok(profile_source_text) => {
             let profile_parse_result = parse_profile(&profile_path, &profile_source_text);
             build_profile_outcome(profile_path, profile_parse_result)
