@@ -679,7 +679,7 @@ pub(crate) enum RouterEvent {
         response_sender: Sender<RouterResult>,
     },
     /// Open the remote port, or move it, for one
-    /// [`RouterRequestKind::OpenRemotePortFromConfig`], as
+    /// [`RouterRequestKind::OpenRemotePortFromConfigFiles`], as
     /// [`open_remote_port_from_config`] states.
     OpenRemotePort {
         /// The address `koshi.kdl` names, `None` when no file has a
@@ -2873,7 +2873,7 @@ fn serve_router_connection(
 ///
 /// Every read and write of `koshi.kdl` runs here, on the thread of the
 /// connection that asks, and the dispatcher serves other requests meanwhile. An
-/// `OpenRemotePortFromConfig` goes through
+/// `OpenRemotePortFromConfigFiles` goes through
 /// [`RouterConfigAccess::serve_open_remote_port`]. An `AttachLookup` reads the
 /// shared directory first, on Unix. Every other request goes to the dispatcher
 /// as it is.
@@ -2883,7 +2883,7 @@ fn answer_connection_request(
     router_config_access: &RouterConfigAccess,
     request_kind: RouterRequestKind,
 ) -> Option<RouterResult> {
-    if let RouterRequestKind::OpenRemotePortFromConfig {
+    if let RouterRequestKind::OpenRemotePortFromConfigFiles {
         caller_config_file_path,
         is_default_port_approved,
     } = request_kind
@@ -3389,7 +3389,7 @@ fn serve_router_request(
         RouterRequestKind::Hello { .. } => {
             unreachable!("Hello is answered by the connection thread before dispatch")
         }
-        RouterRequestKind::OpenRemotePortFromConfig { .. } => {
+        RouterRequestKind::OpenRemotePortFromConfigFiles { .. } => {
             unreachable!("an open is sent as RouterEvent::OpenRemotePort")
         }
         RouterRequestKind::CreateSession { .. } | RouterRequestKind::AttachLookup { .. }
@@ -4020,7 +4020,7 @@ struct RouterConfigAccess {
     /// The directory that holds the file, or `None` when this router has no
     /// config directory.
     config_directory: Option<PathBuf>,
-    /// Held by the one thread that serves an `OpenRemotePortFromConfig`, from
+    /// Held by the one thread that serves an `OpenRemotePortFromConfigFiles`, from
     /// its read of the file to its save of the address.
     remote_port_open_turn: Mutex<()>,
 }
@@ -4034,7 +4034,7 @@ impl RouterConfigAccess {
         }
     }
 
-    /// Answer one [`RouterRequestKind::OpenRemotePortFromConfig`]: read the
+    /// Answer one [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: read the
     /// address from `koshi.kdl`, open the port on it, and save the address of a
     /// port opened with no `remote-listen` line. One request is served at a
     /// time, and the next one reads the line this one saved.

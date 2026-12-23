@@ -2144,7 +2144,7 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
         let mut router_connection = connect_to_router(&runtime_directory);
         match send_router_request(
             &mut router_connection,
-            RouterRequestKind::OpenRemotePortFromConfig {
+            RouterRequestKind::OpenRemotePortFromConfigFiles {
                 caller_config_file_path: None,
                 is_default_port_approved: false,
             },

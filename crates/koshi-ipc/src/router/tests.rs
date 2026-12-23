@@ -287,12 +287,12 @@ fn the_remote_access_requests_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
-            request_kind: RouterRequestKind::OpenRemotePortFromConfig {
+            request_kind: RouterRequestKind::OpenRemotePortFromConfigFiles {
                 caller_config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
                 is_default_port_approved: true,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfig":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfigFiles":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
     );
 }
 
@@ -571,12 +571,12 @@ fn every_request_kind_names_itself_without_its_payload() {
         "RemoteStatus"
     );
     assert_eq!(
-        RouterRequestKind::OpenRemotePortFromConfig {
+        RouterRequestKind::OpenRemotePortFromConfigFiles {
             caller_config_file_path: None,
             is_default_port_approved: false,
         }
         .get_request_kind_name(),
-        "OpenRemotePortFromConfig"
+        "OpenRemotePortFromConfigFiles"
     );
 }
 
@@ -610,7 +610,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::OpenRemotePortFromConfig {
+        RouterRequestKind::OpenRemotePortFromConfigFiles {
             caller_config_file_path: None,
             is_default_port_approved: false,
         },
@@ -1282,11 +1282,11 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
-            RouterRequestKind::OpenRemotePortFromConfig {
+            RouterRequestKind::OpenRemotePortFromConfigFiles {
                 caller_config_file_path: None,
                 is_default_port_approved: false,
             },
-            "OpenRemotePortFromConfig",
+            "OpenRemotePortFromConfigFiles",
         ),
     ];
     let mut router_handshake =
@@ -1535,15 +1535,52 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
 }
 
 #[test]
-fn an_open_request_named_open_remote_port_is_a_kind_this_build_does_not_have() {
-    let request_text =
-        r#"{"request_id":1,"request_kind":{"OpenRemotePort":{"remote_listen_address":null}}}"#;
+fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
+    for (request_name, request_fields) in [
+        ("OpenRemotePort", r#"{"remote_listen_address":null}"#),
+        (
+            "OpenRemotePortFromConfig",
+            r#"{"caller_config_file":null,"is_default_port_approved":true}"#,
+        ),
+    ] {
+        let request_text =
+            format!(r#"{{"request_id":1,"request_kind":{{"{request_name}":{request_fields}}}}}"#);
 
-    let router_request: RouterRequest<MaybeKnown<RouterRequestKind>> =
-        serde_json::from_str(request_text).expect("the envelope reads");
+        let router_request: RouterRequest<MaybeKnown<RouterRequestKind>> =
+            serde_json::from_str(&request_text).expect("the envelope reads");
 
-    assert!(
-        matches!(router_request.request_kind, MaybeKnown::Unknown { .. }),
-        "{router_request:?}"
-    );
+        let MaybeKnown::Unknown { variant_name } = router_request.request_kind else {
+            panic!("{request_name} is unknown, got {router_request:?}");
+        };
+        assert_eq!(variant_name, request_name);
+    }
+}
+
+#[test]
+fn an_open_request_that_leaves_a_field_out_does_not_decode() {
+    for (request_fields, missing_field_name) in [
+        (
+            r#"{"is_default_port_approved":true}"#,
+            "caller_config_file_path",
+        ),
+        (
+            r#"{"caller_config_file_path":null}"#,
+            "is_default_port_approved",
+        ),
+    ] {
+        let request_text = format!(
+            r#"{{"request_id":1,"request_kind":{{"OpenRemotePortFromConfigFiles":{request_fields}}}}}"#
+        );
+
+        let decode_error =
+            serde_json::from_str::<RouterRequest<MaybeKnown<RouterRequestKind>>>(&request_text)
+                .expect_err("the request does not decode");
+
+        assert!(
+            decode_error
+                .to_string()
+                .starts_with(&format!("missing field `{missing_field_name}`")),
+            "{decode_error}"
+        );
+    }
 }

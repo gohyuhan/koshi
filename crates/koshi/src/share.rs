@@ -419,7 +419,7 @@ fn resolve_remote_ready_or_unknown(
 /// Make this machine reachable from another machine, and say what a fresh grant
 /// can reach.
 ///
-/// Sends [`RouterRequestKind::OpenRemotePortFromConfig`] with
+/// Sends [`RouterRequestKind::OpenRemotePortFromConfigFiles`] with
 /// `config_file_path`, the `koshi.kdl` this koshi reads. The router decides the
 /// address, opens the port and saves the address, as that request states.
 ///
@@ -449,7 +449,7 @@ fn resolve_remote_access_ready(
     mut request_router: impl FnMut(RouterRequestKind) -> Result<RouterResult, CliError>,
 ) -> Result<RemoteReady, CliError> {
     let build_open_request =
-        |is_default_port_approved| RouterRequestKind::OpenRemotePortFromConfig {
+        |is_default_port_approved| RouterRequestKind::OpenRemotePortFromConfigFiles {
             caller_config_file_path: config_file_path.map(Path::to_path_buf),
             is_default_port_approved,
         };

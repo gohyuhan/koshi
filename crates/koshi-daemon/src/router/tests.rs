@@ -10212,7 +10212,7 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
             &open_events_sender,
             &open_connection,
             &RouterConfigAccess::from_config_directory(Some(&config_directory)),
-            RouterRequestKind::OpenRemotePortFromConfig {
+            RouterRequestKind::OpenRemotePortFromConfigFiles {
                 caller_config_file_path: Some(caller_config_file_path),
                 is_default_port_approved: false,
             },

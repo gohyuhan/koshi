@@ -739,7 +739,7 @@ fn build_open_request(
     config_file_path: Option<&Path>,
     is_default_port_approved: bool,
 ) -> RouterRequestKind {
-    RouterRequestKind::OpenRemotePortFromConfig {
+    RouterRequestKind::OpenRemotePortFromConfigFiles {
         caller_config_file_path: config_file_path.map(Path::to_path_buf),
         is_default_port_approved,
     }
@@ -1055,9 +1055,10 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
         None,
         vec![RouterResult::Error(IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
-            message: "this build has no request kind named OpenRemotePortFromConfig; run: koshi \
+            message:
+                "this build has no request kind named OpenRemotePortFromConfigFiles; run: koshi \
                       restart-servers"
-                .to_string(),
+                    .to_string(),
         })],
     );
 
@@ -1067,7 +1068,7 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     };
     assert_eq!(
         detail,
-        "this build has no request kind named OpenRemotePortFromConfig; run: koshi restart-servers"
+        "this build has no request kind named OpenRemotePortFromConfigFiles; run: koshi restart-servers"
     );
 }
 

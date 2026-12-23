@@ -7,8 +7,9 @@
 //!
 //! A `PathBuf` field takes `#[serde(with = "crate::local_path")]`. An
 //! `Option<PathBuf>` field takes
-//! `#[serde(default, with = "crate::local_path::optional")]`, and an absent
-//! field reads as `None`.
+//! `#[serde(with = "crate::local_path::optional")]`, and a message without the
+//! field does not decode. With `default` added, an absent field reads as
+//! `None`.
 
 use std::ffi::OsString;
 #[cfg(unix)]

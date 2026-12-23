@@ -94,7 +94,7 @@ pub enum RemoteListenSetting {
 }
 
 /// The `koshi.kdl` a router reads, once it served one
-/// [`RouterRequestKind::OpenRemotePortFromConfig`].
+/// [`RouterRequestKind::OpenRemotePortFromConfigFiles`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouterConfigFile {
     /// The absolute path of the file. The file can be absent.
@@ -104,7 +104,7 @@ pub struct RouterConfigFile {
     pub address_save: RemoteAddressSave,
 }
 
-/// Whether one [`RouterRequestKind::OpenRemotePortFromConfig`] wrote the
+/// Whether one [`RouterRequestKind::OpenRemotePortFromConfigFiles`] wrote the
 /// `remote-listen` line of the router's `koshi.kdl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteAddressSave {
@@ -249,10 +249,11 @@ pub enum RouterRequestKind {
     /// [`RouterResult::RemotePortQuestion`] until `is_default_port_approved`
     /// is `true`. A line or a file that is not valid is
     /// [`RouterResult::RemotePortRefused`], and a port that is open stays.
-    OpenRemotePortFromConfig {
+    OpenRemotePortFromConfigFiles {
         /// The `koshi.kdl` the caller reads, as an absolute path, or `None`
-        /// when the caller has no config directory.
-        #[serde(default, with = "crate::local_path::optional")]
+        /// when the caller has no config directory. A request that leaves this
+        /// field out does not decode.
+        #[serde(with = "crate::local_path::optional")]
         caller_config_file_path: Option<PathBuf>,
         /// Whether the operator said yes to a port on every IPv4 address:
         /// `0.0.0.0` at [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when
@@ -305,7 +306,9 @@ impl RouterRequestKind {
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
             RouterRequestKind::ListTokens { .. } => "ListTokens",
             RouterRequestKind::RemoteStatus => "RemoteStatus",
-            RouterRequestKind::OpenRemotePortFromConfig { .. } => "OpenRemotePortFromConfig",
+            RouterRequestKind::OpenRemotePortFromConfigFiles { .. } => {
+                "OpenRemotePortFromConfigFiles"
+            }
             RouterRequestKind::ListForwards => "ListForwards",
             RouterRequestKind::CloseForward { .. } => "CloseForward",
             RouterRequestKind::OpenSessionFolder { .. } => "OpenSessionFolder",
@@ -420,7 +423,7 @@ pub enum RouterResult {
         /// not.
         remote_connection_count: usize,
     },
-    /// Answers [`RouterRequestKind::OpenRemotePortFromConfig`]: the remote port
+    /// Answers [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: the remote port
     /// is open.
     RemotePortOpen {
         /// Where the port is open.
@@ -432,7 +435,7 @@ pub enum RouterResult {
         /// directory.
         config_file: Option<Box<RouterConfigFile>>,
     },
-    /// Answers [`RouterRequestKind::OpenRemotePortFromConfig`]: no `koshi.kdl`
+    /// Answers [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: no `koshi.kdl`
     /// has a `remote-listen` line, no port is open, and the request carries no
     /// yes. Nothing changed.
     RemotePortQuestion {
@@ -441,7 +444,7 @@ pub enum RouterResult {
         #[serde(default, with = "crate::local_path::optional")]
         config_file_path: Option<PathBuf>,
     },
-    /// Answers [`RouterRequestKind::OpenRemotePortFromConfig`]: the port did not
+    /// Answers [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: the port did not
     /// open on the address, or `koshi.kdl` names none that can be used.
     /// `koshi.kdl` is unchanged.
     RemotePortRefused {
@@ -651,7 +654,7 @@ impl WireVariants for RouterRequestKind {
         "RevokeToken",
         "ListTokens",
         "RemoteStatus",
-        "OpenRemotePortFromConfig",
+        "OpenRemotePortFromConfigFiles",
         "ListForwards",
         "CloseForward",
         "OpenSessionFolder",
