@@ -24,8 +24,8 @@ use koshi_storage::{atomic::write_atomic, error::StorageError};
 use crate::cli::{CliCommand, ConfigCommand};
 use koshi_link::config::{
     build_loaded_app_config, load_app_config_file, load_app_config_file_for_migration,
-    load_profile_file, resolve_config_write_path, take_config_write_lock, AppConfigOutcome,
-    LoadedAppConfig, LoadedProfile,
+    load_config_text, load_profile_file, resolve_config_write_path, take_config_write_lock,
+    AppConfigOutcome, LoadedAppConfig, LoadedProfile,
 };
 use koshi_link::error::CliError;
 
@@ -1184,7 +1184,7 @@ fn load_config_file(
     let Some(config_write_path) = resolve_config_write_path(&config_path)? else {
         return Ok(None);
     };
-    let config_source_text = fs::read_to_string(&config_path)
+    let config_source_text = load_config_text(&config_path)
         .map_err(|io_error| format!("read {}: {io_error}", config_path.display()))?;
     Ok(Some(ConfigFile {
         config_file_kind,

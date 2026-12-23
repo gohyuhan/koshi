@@ -286,12 +286,25 @@ fn the_remote_access_requests_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
             request_id: 10,
-            request_kind: RouterRequestKind::OpenRemotePortFromConfigFiles {
-                caller_config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
+            request_kind: RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: true,
+                command_config_file: None,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenRemotePortFromConfigFiles":{"caller_config_file_path":"/home/user/.config/koshi/koshi.kdl","is_default_port_approved":true}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenConfiguredRemotePort":{"is_default_port_approved":true,"command_config_file":null}}}"#
+    );
+    assert_eq!(
+        serialize_test_wire_message(&RouterRequest {
+            request_id: 11,
+            request_kind: RouterRequestKind::OpenConfiguredRemotePort {
+                is_default_port_approved: false,
+                command_config_file: Some(CommandConfigFile {
+                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
+                    remote_listen_setting: RemoteListenSetting::Unset,
+                }),
+            },
+        }),
+        r#"{"request_id":11,"request_kind":{"OpenConfiguredRemotePort":{"is_default_port_approved":false,"command_config_file":{"config_file_path":"/home/user/.config/koshi/koshi.kdl","remote_listen_setting":"Unset"}}}}"#
     );
 }
 
@@ -345,10 +358,9 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                     config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
                     address_save: RemoteAddressSave::Saved,
                 })),
-                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":"Saved"}},"caller_setting":"Unset"}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":"Saved"}}}}}}"#
             ),
         ),
         (
@@ -361,10 +373,9 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         save_error: "disk full".to_string(),
                     },
                 })),
-                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":true,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Failed":{{"save_error":"disk full"}}}}}},"caller_setting":"Unset"}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":true,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Failed":{{"save_error":"disk full"}}}}}}}}}}"#
             ),
         ),
         (
@@ -377,10 +388,9 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         config_error: "it is not valid".to_string(),
                     }),
                 })),
-                caller_setting: RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 0))),
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Invalid":{{"config_error":"it is not valid"}}}}}}}},"caller_setting":{{"Address":"127.0.0.1:0"}}}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Invalid":{{"config_error":"it is not valid"}}}}}}}}}}}}"#
             ),
         ),
         (
@@ -393,10 +403,9 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         SocketAddr::from(([0, 0, 0, 0], 7654)),
                     )),
                 })),
-                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Address":"0.0.0.0:7654"}}}}}},"caller_setting":"Unset"}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Address":"0.0.0.0:7654"}}}}}}}}}}"#
             ),
         ),
         (
@@ -404,10 +413,9 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 remote_port: remote_port.clone(),
                 has_default_port_failed: false,
                 config_file: None,
-                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":null,"caller_setting":"Unset"}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":null}}}}"#
             ),
         ),
         (
@@ -415,6 +423,16 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 config_file_path: None,
             },
             r#"{"RemotePortQuestion":{"config_file_path":null}}"#.to_string(),
+        ),
+        (
+            RouterResult::RemotePortConfigFilesDisagree {
+                config_file_path: None,
+                remote_listen_setting: RemoteListenSetting::Unset,
+                remote_port: Some(remote_port.clone()),
+            },
+            format!(
+                r#"{{"RemotePortConfigFilesDisagree":{{"config_file_path":null,"remote_listen_setting":"Unset","remote_port":{remote_port_text}}}}}"#
+            ),
         ),
         (
             RouterResult::RemotePortRefused {
@@ -576,12 +594,12 @@ fn every_request_kind_names_itself_without_its_payload() {
         "RemoteStatus"
     );
     assert_eq!(
-        RouterRequestKind::OpenRemotePortFromConfigFiles {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
+            command_config_file: None,
         }
         .get_request_kind_name(),
-        "OpenRemotePortFromConfigFiles"
+        "OpenConfiguredRemotePort"
     );
 }
 
@@ -615,9 +633,9 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::OpenRemotePortFromConfigFiles {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
+            command_config_file: None,
         },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
@@ -674,7 +692,6 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 },
                 has_default_port_failed: false,
                 config_file: None,
-                caller_setting: RemoteListenSetting::Unset,
             },
             "RemotePortOpen",
         ),
@@ -683,6 +700,14 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 config_file_path: None,
             },
             "RemotePortQuestion",
+        ),
+        (
+            RouterResult::RemotePortConfigFilesDisagree {
+                config_file_path: None,
+                remote_listen_setting: RemoteListenSetting::Unset,
+                remote_port: None,
+            },
+            "RemotePortConfigFilesDisagree",
         ),
         (
             RouterResult::RemotePortRefused {
@@ -1316,11 +1341,11 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
-            RouterRequestKind::OpenRemotePortFromConfigFiles {
-                caller_config_file_path: None,
+            RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: false,
+                command_config_file: None,
             },
-            "OpenRemotePortFromConfigFiles",
+            "OpenConfiguredRemotePort",
         ),
     ];
     let mut router_handshake =
@@ -1570,10 +1595,15 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
 
 #[test]
 fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
-    // The fields are the ones `OpenRemotePortFromConfigFiles` has: a name this
+    // The fields are the ones `OpenConfiguredRemotePort` has: a name this
     // build took for it would decode.
-    let request_fields = r#"{"caller_config_file_path":null,"is_default_port_approved":true}"#;
-    for request_name in ["EnableRemote", "OpenRemotePort", "OpenRemotePortFromConfig"] {
+    let request_fields = r#"{"is_default_port_approved":true,"command_config_file":null}"#;
+    for request_name in [
+        "EnableRemote",
+        "OpenRemotePort",
+        "OpenRemotePortFromConfig",
+        "OpenRemotePortFromConfigFiles",
+    ] {
         let request_text =
             format!(r#"{{"request_id":1,"request_kind":{{"{request_name}":{request_fields}}}}}"#);
 
@@ -1591,16 +1621,16 @@ fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
 fn an_open_request_that_leaves_a_field_out_does_not_decode() {
     for (request_fields, missing_field_name) in [
         (
-            r#"{"is_default_port_approved":true}"#,
-            "caller_config_file_path",
+            r#"{"command_config_file":null}"#,
+            "is_default_port_approved",
         ),
         (
-            r#"{"caller_config_file_path":null}"#,
-            "is_default_port_approved",
+            r#"{"is_default_port_approved":true}"#,
+            "command_config_file",
         ),
     ] {
         let request_text = format!(
-            r#"{{"request_id":1,"request_kind":{{"OpenRemotePortFromConfigFiles":{request_fields}}}}}"#
+            r#"{{"request_id":1,"request_kind":{{"OpenConfiguredRemotePort":{request_fields}}}}}"#
         );
 
         let decode_error =

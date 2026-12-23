@@ -646,22 +646,54 @@ pub fn resolve_client_config(app_config_layer: Option<PartialKoshiConfig>) -> Cl
     )
 }
 
-/// The text of the file at `config_path`, through a symbolic link to it. A FIFO
-/// is refused before it is opened: the call waits for no writer.
+/// The text of the config file at `config_path`, through a symbolic link to
+/// it. The type is checked on the opened file, and a FIFO is refused with no
+/// wait for a writer.
 ///
 /// # Errors
-/// `expected a regular file` for a folder, a FIFO, a socket or a device, with
-/// [`io::ErrorKind::InvalidInput`]. [`io::ErrorKind::NotFound`] for a path or
-/// a link that names no file. Else the read error, such as for a permission
-/// error or for bytes that are not UTF-8.
-fn load_config_text(config_path: &Path) -> io::Result<String> {
-    if !fs::metadata(config_path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
+/// `expected a regular file`, with [`io::ErrorKind::InvalidInput`], for a
+/// folder, a FIFO and a device. [`io::ErrorKind::NotFound`] for a path or a
+/// link that names no file. Else the open or read error, such as for a
+/// permission error or for bytes that are not UTF-8.
+pub fn load_config_text(config_path: &Path) -> io::Result<String> {
+    let build_file_type_error =
+        || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file");
+    // Windows refuses to open a folder with a permission error.
+    if cfg!(windows) && !fs::metadata(config_path)?.is_file() {
+        return Err(build_file_type_error());
     }
-    fs::read_to_string(config_path)
+    let config_file = open_config_file(config_path)?;
+    if !config_file.metadata()?.is_file() {
+        return Err(build_file_type_error());
+    }
+    io::read_to_string(config_file)
+}
+
+/// Open `config_path` for reading, with no wait for the writer of a FIFO.
+///
+/// The open uses `O_NONBLOCK`. A regular file that another program holds a
+/// lease on answers that with [`io::ErrorKind::WouldBlock`], and is opened
+/// again with a wait for the lease.
+#[cfg(unix)]
+fn open_config_file(config_path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let open_result = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(config_path);
+    match open_result {
+        Err(open_error) if open_error.kind() == io::ErrorKind::WouldBlock => {
+            fs::File::open(config_path)
+        }
+        open_result => open_result,
+    }
+}
+
+/// Open `config_path` for reading.
+#[cfg(windows)]
+fn open_config_file(config_path: &Path) -> io::Result<fs::File> {
+    fs::File::open(config_path)
 }
 
 /// The file's text, or `Ok(None)` when the file is absent.
@@ -1142,7 +1174,7 @@ fn update_app_config_file(
         ),
         Some(config_write_path) => {
             let config_text =
-                fs::read_to_string(&config_write_path).map_err(|read_error| CliError::Config {
+                load_config_text(&config_write_path).map_err(|read_error| CliError::Config {
                     detail: format!("read {}: {read_error}", config_write_path.display()),
                 })?;
             (config_write_path, config_text)

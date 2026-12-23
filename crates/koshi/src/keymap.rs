@@ -14,7 +14,6 @@
 //! conflict verdict refuses it, leaves the view on the built-in defaults and
 //! carries the reasons for the caller to surface.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use koshi_config::conflict::{
@@ -25,7 +24,7 @@ use koshi_config::keymap_merge::{merge_keymaps, MergedKeymap};
 use koshi_config::layer::{ConfigLayers, PartialKeybindingsConfig};
 use koshi_config::types::KeybindingsConfig;
 use koshi_core::registry::ActionRegistry;
-use koshi_link::config::{load_keybinding_file, KeybindingFileError};
+use koshi_link::config::{load_config_text, load_keybinding_file, KeybindingFileError};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -180,12 +179,12 @@ pub enum KeymapValidationOutcome {
 /// applying nothing.
 ///
 /// # Errors
-/// An [`std::io::Error`] when the file cannot be read, an absent file
-/// included.
+/// The [`std::io::Error`] of [`load_config_text`] when the file cannot be read,
+/// an absent file included.
 pub fn validate_keybinding_file(
     keybinding_file_path: &Path,
 ) -> Result<KeymapValidationOutcome, std::io::Error> {
-    let keybinding_source_text = fs::read_to_string(keybinding_file_path)?;
+    let keybinding_source_text = load_config_text(keybinding_file_path)?;
     let partial_keybindings_config =
         match parse_keybindings(keybinding_file_path, &keybinding_source_text) {
             Ok(partial_keybindings_config) => partial_keybindings_config,

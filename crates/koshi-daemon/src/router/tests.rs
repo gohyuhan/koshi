@@ -9593,8 +9593,8 @@ fn write_koshi_config(config_directory: &Path, config_text: &str) -> PathBuf {
     config_file_path
 }
 
-/// A router's state, its config directory, and the caller's `koshi.kdl`, for
-/// the tests of one whole open request.
+/// A router's state and its config directory, for the tests of one whole open
+/// request.
 struct OpenRequestScene {
     /// Holds every folder of the scene.
     _runtime_directory: tempfile::TempDir,
@@ -9604,14 +9604,12 @@ struct OpenRequestScene {
     router_config_access: RouterConfigAccess,
     /// The router's `koshi.kdl`.
     config_file_path: PathBuf,
-    /// The caller's `koshi.kdl`. It exists once it is written.
-    caller_config_file_path: PathBuf,
     remote_state: RemoteState,
     router_events_sender: Sender<RouterEvent>,
 }
 
 impl OpenRequestScene {
-    /// A router with no port open and no `koshi.kdl` anywhere.
+    /// A router with no port open and no `koshi.kdl`.
     fn with_no_port_open() -> OpenRequestScene {
         let runtime_directory = build_test_runtime_directory();
         let config_directory = runtime_directory.path().join("router-config");
@@ -9621,10 +9619,6 @@ impl OpenRequestScene {
                 &config_directory,
             )),
             config_directory,
-            caller_config_file_path: runtime_directory
-                .path()
-                .join("caller-config")
-                .join(APP_CONFIG_FILE_NAME),
             remote_state: build_closed_remote_state(None, &runtime_directory.path().join("data")),
             router_events_sender: mpsc::channel().0,
             _runtime_directory: runtime_directory,
@@ -9636,19 +9630,26 @@ impl OpenRequestScene {
         open_remote_port_on_a_free_port(&mut self.remote_state, &self.router_events_sender)
     }
 
-    /// Serve one open request of a caller that reads
-    /// `caller_config_file_path`.
+    /// Serve one open request of a command with no config directory.
     fn serve(&mut self, is_default_port_approved: bool) -> RouterResult {
-        let caller_config_file_path = self.caller_config_file_path.clone();
+        self.serve_command(is_default_port_approved, None)
+    }
+
+    /// Serve one open request of a command that reads `command_config_file`.
+    fn serve_command(
+        &mut self,
+        is_default_port_approved: bool,
+        command_config_file: Option<&CommandConfigFile>,
+    ) -> RouterResult {
         self.router_config_access
             .serve_open_remote_port(
-                Some(caller_config_file_path),
-                load_remote_listen_setting,
-                |named_address| {
+                command_config_file,
+                |named_address, has_config_disagreement| {
                     Some(open_remote_port_from_config(
                         &mut self.remote_state,
                         self.router_config_access.config_directory.as_deref(),
                         named_address,
+                        has_config_disagreement,
                         is_default_port_approved,
                         &build_unread_executable_watch(),
                         &self.router_events_sender,
@@ -9658,13 +9659,11 @@ impl OpenRequestScene {
             .expect("the request is answered")
     }
 
-    /// The answer for a kept or opened `remote_port` to a caller whose file
-    /// says `caller_setting`.
+    /// The answer for a kept or opened `remote_port`.
     fn build_open_result(
         &self,
         remote_port: &RemotePort,
         address_save: RemoteAddressSave,
-        caller_setting: RemoteListenSetting,
     ) -> RouterResult {
         RouterResult::RemotePortOpen {
             remote_port: remote_port.clone(),
@@ -9673,7 +9672,6 @@ impl OpenRequestScene {
                 config_file_path: self.config_file_path.clone(),
                 address_save,
             })),
-            caller_setting,
         }
     }
 
@@ -9724,7 +9722,6 @@ fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
                 config_file_path: scene.config_file_path.clone(),
                 address_save: RemoteAddressSave::Saved,
             })),
-            caller_setting: RemoteListenSetting::Unset,
         }
     );
     assert_eq!(
@@ -9738,8 +9735,7 @@ fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
             &remote_port,
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
                 remote_port.remote_listen_address
-            )),
-            RemoteListenSetting::Unset
+            ))
         ),
         "a second command gets the port of the first"
     );
@@ -9764,8 +9760,7 @@ fn an_approval_opens_the_address_a_line_names_by_then() {
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
                 [127, 0, 0, 1],
                 0
-            )))),
-            RemoteListenSetting::Unset
+            ))))
         )
     );
     assert_eq!(
@@ -9785,8 +9780,7 @@ fn a_line_that_was_deleted_keeps_the_port_and_stays_deleted() {
             scene.serve(is_default_port_approved),
             scene.build_open_result(
                 &remote_port,
-                RemoteAddressSave::Unneeded(RemoteListenSetting::Unset),
-                RemoteListenSetting::Unset
+                RemoteAddressSave::Unneeded(RemoteListenSetting::Unset)
             )
         );
     }
@@ -9798,7 +9792,6 @@ fn a_line_that_was_deleted_keeps_the_port_and_stays_deleted() {
 
 #[test]
 fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
-    // The caller's own file names an address, and the router's file decides.
     for (config_text, expected_error_start) in [
         ("version 2\npane {\n", "it is not valid: "),
         (
@@ -9808,13 +9801,6 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
     ] {
         let mut scene = OpenRequestScene::with_no_port_open();
         write_koshi_config(&scene.config_directory, config_text);
-        write_koshi_config(
-            scene
-                .caller_config_file_path
-                .parent()
-                .expect("the caller's folder"),
-            "version 2\nremote-listen \"127.0.0.1:0\"\n",
-        );
         let remote_listen_setting = load_remote_listen_setting(&scene.config_file_path);
         let RemoteListenSetting::Invalid { config_error } = &remote_listen_setting else {
             panic!("the setting is not valid, got {remote_listen_setting:?}");
@@ -9857,96 +9843,13 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
 }
 
 #[test]
-fn the_callers_file_names_the_address_only_when_the_routers_has_no_line() {
-    let mut scene = OpenRequestScene::with_no_port_open();
-    write_koshi_config(&scene.config_directory, "version 2\n");
-    let caller_config_text = "version 2\nremote-listen \"127.0.0.1:0\"\n";
-    write_koshi_config(
-        scene
-            .caller_config_file_path
-            .parent()
-            .expect("the caller's folder"),
-        caller_config_text,
-    );
-
-    let open_result = scene.serve(false);
-
-    let remote_port = scene.get_open_port();
-    let saved_setting = RemoteListenSetting::Address(remote_port.remote_listen_address);
-    assert_eq!(
-        open_result,
-        scene.build_open_result(
-            &remote_port,
-            RemoteAddressSave::Saved,
-            RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        )
-    );
-    assert_eq!(
-        load_remote_listen_setting(&scene.config_file_path),
-        saved_setting
-    );
-    assert_eq!(
-        std::fs::read_to_string(&scene.caller_config_file_path).expect("the koshi.kdl reads"),
-        caller_config_text
-    );
-}
-
-#[test]
-fn a_callers_setting_that_is_not_valid_is_refused_by_name() {
-    let mut scene = OpenRequestScene::with_no_port_open();
-    write_koshi_config(
-        scene
-            .caller_config_file_path
-            .parent()
-            .expect("the caller's folder"),
-        "version 2\nremote-listen \"127.0.0.1:99999\"\n",
-    );
-
-    let open_refusal = format!(
-        "{} gives no remote listen address that can be used: its `remote-listen` line is not \
-         valid: `127.0.0.1:99999` is not an IP address and port, such as `192.0.2.20:7654`; fix \
-         or delete that line",
-        scene.caller_config_file_path.display()
-    );
-
-    assert_eq!(
-        scene.serve(true),
-        RouterResult::RemotePortRefused {
-            open_refusal: open_refusal.clone(),
-            is_remote_access_enabled: false,
-            remote_port: None,
-        }
-    );
-    assert_serves(&scene.remote_state, None);
-
-    // The router's file lost its line, and the port it named is still open.
-    let remote_port = scene.open_port();
-    assert_eq!(
-        scene.serve(true),
-        RouterResult::RemotePortRefused {
-            open_refusal,
-            is_remote_access_enabled: true,
-            remote_port: Some(remote_port.clone()),
-        }
-    );
-    assert_serves(&scene.remote_state, Some(&remote_port));
-}
-
-#[test]
 fn a_line_that_cannot_be_written_leaves_the_port_open_and_says_why() {
     // A folder stands where the config lock file goes.
     let mut scene = OpenRequestScene::with_no_port_open();
     std::fs::create_dir_all(scene.config_directory.join(".migration.lock"))
         .expect("the folder in the lock file's place is made");
-    write_koshi_config(
-        scene
-            .caller_config_file_path
-            .parent()
-            .expect("the caller's folder"),
-        "version 2\nremote-listen \"127.0.0.1:0\"\n",
-    );
 
-    let open_result = scene.serve(false);
+    let open_result = scene.serve(true);
 
     let remote_port = scene.get_open_port();
     let RouterResult::RemotePortOpen {
@@ -9959,16 +9862,12 @@ fn a_line_that_cannot_be_written_leaves_the_port_open_and_says_why() {
     let RemoteAddressSave::Failed { save_error } = &config_file.address_save else {
         panic!("the save fails, got {open_result:?}");
     };
-    assert_eq!(
-        open_result,
-        scene.build_open_result(
-            &remote_port,
-            RemoteAddressSave::Failed {
-                save_error: save_error.clone(),
-            },
-            RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        )
+    assert!(
+        save_error.contains(".migration.lock"),
+        "the reason names the lock file, got {save_error}"
     );
+    assert_eq!(config_file.config_file_path, scene.config_file_path);
+    assert!(!scene.config_file_path.exists());
     assert_serves(&scene.remote_state, Some(&remote_port));
 }
 
@@ -9993,56 +9892,9 @@ fn a_line_that_is_there_needs_no_write_in_a_folder_that_takes_none() {
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,
                 0
-            )))),
-            RemoteListenSetting::Unset
+            ))))
         )
     );
-}
-
-#[test]
-fn a_named_address_in_the_routers_file_opens_and_the_answer_carries_the_callers_setting() {
-    for (caller_config_text, expected_caller_setting) in [
-        (
-            "version 2\nremote-listen \"192.0.2.20:7654\"\n",
-            RemoteListenSetting::Address(SocketAddr::from(([192, 0, 2, 20], 7654))),
-        ),
-        (
-            "version 2\nremote-listen \"desk:7654\"\n",
-            RemoteListenSetting::Invalid {
-                config_error: "its `remote-listen` line is not valid: `desk:7654` is not an IP \
-                               address and port, such as `192.0.2.20:7654`; fix or delete that \
-                               line"
-                    .to_string(),
-            },
-        ),
-    ] {
-        let mut scene = OpenRequestScene::with_no_port_open();
-        write_koshi_config(
-            &scene.config_directory,
-            "version 2\nremote-listen \"127.0.0.1:0\"\n",
-        );
-        write_koshi_config(
-            scene
-                .caller_config_file_path
-                .parent()
-                .expect("the caller's folder"),
-            caller_config_text,
-        );
-
-        let open_result = scene.serve(false);
-
-        assert_eq!(
-            open_result,
-            scene.build_open_result(
-                &scene.get_open_port(),
-                RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
-                    Ipv4Addr::LOCALHOST,
-                    0
-                )))),
-                expected_caller_setting
-            )
-        );
-    }
 }
 
 #[test]
@@ -10073,32 +9925,233 @@ fn a_named_address_that_does_not_open_names_the_port_that_is_still_open() {
 }
 
 #[test]
-fn a_router_with_no_config_directory_opens_the_callers_address_and_saves_nothing() {
+fn a_router_with_no_config_directory_asks_first_and_saves_nothing() {
     let mut scene = OpenRequestScene::with_no_port_open();
-    write_koshi_config(
-        scene
-            .caller_config_file_path
-            .parent()
-            .expect("the caller's folder"),
-        "version 2\nremote-listen \"127.0.0.1:0\"\n",
-    );
-
     scene.router_config_access = RouterConfigAccess::from_config_directory(None);
 
-    let open_result = scene.serve(false);
+    assert_eq!(
+        scene.serve(false),
+        RouterResult::RemotePortQuestion {
+            config_file_path: None,
+        }
+    );
+    assert_serves(&scene.remote_state, None);
 
+    let open_result = scene.serve(true);
+
+    let remote_port = scene.get_open_port();
     assert_eq!(
         open_result,
         RouterResult::RemotePortOpen {
-            remote_port: scene.get_open_port(),
-            has_default_port_failed: false,
+            has_default_port_failed: remote_port.remote_listen_address.port()
+                != DEFAULT_REMOTE_LISTEN_PORT,
+            remote_port,
             config_file: None,
-            caller_setting: RemoteListenSetting::Address(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                0
-            ))),
         }
     );
+    assert!(!scene.config_file_path.exists());
+}
+
+/// The `koshi.kdl` of a command, another file than the router's, whose
+/// `remote-listen` line says `remote_listen_setting`.
+fn build_command_config_file(remote_listen_setting: RemoteListenSetting) -> CommandConfigFile {
+    CommandConfigFile {
+        config_file_path: PathBuf::from("command-config/koshi.kdl"),
+        remote_listen_setting,
+    }
+}
+
+/// A `remote-listen` line that names `listen_address_text`.
+fn build_address_setting(listen_address_text: &str) -> RemoteListenSetting {
+    RemoteListenSetting::Address(
+        listen_address_text
+            .parse()
+            .expect("the text is an IP address and a port"),
+    )
+}
+
+#[test]
+fn a_closed_port_stays_closed_while_the_two_config_files_disagree() {
+    let invalid_setting = RemoteListenSetting::Invalid {
+        config_error: "it is not valid".to_string(),
+    };
+    for (router_config_text, router_setting, command_setting) in [
+        (
+            "version 2\n",
+            RemoteListenSetting::Unset,
+            build_address_setting("127.0.0.1:0"),
+        ),
+        (
+            "version 2\n",
+            RemoteListenSetting::Unset,
+            invalid_setting.clone(),
+        ),
+        (
+            "version 2\nremote-listen \"0.0.0.0:0\"\n",
+            build_address_setting("0.0.0.0:0"),
+            build_address_setting("127.0.0.1:0"),
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+            build_address_setting("127.0.0.1:0"),
+            invalid_setting.clone(),
+        ),
+    ] {
+        for is_default_port_approved in [false, true] {
+            let mut scene = OpenRequestScene::with_no_port_open();
+            write_koshi_config(&scene.config_directory, router_config_text);
+
+            assert_eq!(
+                scene.serve_command(
+                    is_default_port_approved,
+                    Some(&build_command_config_file(command_setting.clone()))
+                ),
+                RouterResult::RemotePortConfigFilesDisagree {
+                    config_file_path: Some(scene.config_file_path.clone()),
+                    remote_listen_setting: router_setting.clone(),
+                    remote_port: None,
+                }
+            );
+            assert_serves(&scene.remote_state, None);
+            assert_eq!(
+                std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
+                router_config_text
+            );
+        }
+    }
+}
+
+#[test]
+fn a_router_with_no_config_directory_opens_nothing_for_a_command_whose_file_has_a_line() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    scene.router_config_access = RouterConfigAccess::from_config_directory(None);
+
+    assert_eq!(
+        scene.serve_command(
+            true,
+            Some(&build_command_config_file(build_address_setting(
+                "127.0.0.1:0"
+            )))
+        ),
+        RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path: None,
+            remote_listen_setting: RemoteListenSetting::Unset,
+            remote_port: None,
+        }
+    );
+    assert_serves(&scene.remote_state, None);
+}
+
+#[test]
+fn a_command_file_that_agrees_opens_the_port_the_routers_file_names() {
+    // Another file agrees when it has no line or the same line. The router's
+    // own file always agrees: the router read it last.
+    let router_setting = build_address_setting("127.0.0.1:0");
+    for (is_routers_own_file, command_setting) in [
+        (false, RemoteListenSetting::Unset),
+        (false, router_setting.clone()),
+        (true, build_address_setting("0.0.0.0:0")),
+    ] {
+        let mut scene = OpenRequestScene::with_no_port_open();
+        write_koshi_config(
+            &scene.config_directory,
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+        );
+        let mut command_config_file = build_command_config_file(command_setting);
+        if is_routers_own_file {
+            command_config_file.config_file_path = scene.config_file_path.clone();
+        }
+
+        let open_result = scene.serve_command(false, Some(&command_config_file));
+
+        let remote_port = scene.get_open_port();
+        assert_eq!(remote_port.remote_listen_address.ip(), Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            open_result,
+            scene.build_open_result(
+                &remote_port,
+                RemoteAddressSave::Unneeded(router_setting.clone())
+            )
+        );
+    }
+}
+
+#[test]
+fn a_command_file_that_agrees_with_a_router_file_with_no_line_is_asked_about() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    // The line of the router's own file was deleted after the command read it.
+    let routers_own_file = CommandConfigFile {
+        config_file_path: scene.config_file_path.clone(),
+        remote_listen_setting: build_address_setting("127.0.0.1:0"),
+    };
+    for command_config_file in [
+        routers_own_file,
+        build_command_config_file(RemoteListenSetting::Unset),
+    ] {
+        assert_eq!(
+            scene.serve_command(false, Some(&command_config_file)),
+            RouterResult::RemotePortQuestion {
+                config_file_path: Some(scene.config_file_path.clone()),
+            }
+        );
+        assert_serves(&scene.remote_state, None);
+    }
+}
+
+#[test]
+fn an_open_port_that_stays_is_reported_open_while_the_two_config_files_disagree() {
+    for has_router_line in [false, true] {
+        let mut scene = OpenRequestScene::with_no_port_open();
+        let remote_port = scene.open_port();
+        let (router_config_text, router_setting) = if has_router_line {
+            (
+                format!(
+                    "version 2\nremote-listen \"{}\"\n",
+                    remote_port.remote_listen_address
+                ),
+                RemoteListenSetting::Address(remote_port.remote_listen_address),
+            )
+        } else {
+            ("version 2\n".to_string(), RemoteListenSetting::Unset)
+        };
+        write_koshi_config(&scene.config_directory, &router_config_text);
+
+        assert_eq!(
+            scene.serve_command(
+                false,
+                Some(&build_command_config_file(build_address_setting(
+                    "192.0.2.20:7654"
+                )))
+            ),
+            scene.build_open_result(&remote_port, RemoteAddressSave::Unneeded(router_setting))
+        );
+        assert_serves(&scene.remote_state, Some(&remote_port));
+    }
+}
+
+#[test]
+fn an_open_port_does_not_move_while_the_two_config_files_disagree() {
+    let mut scene = OpenRequestScene::with_no_port_open();
+    let remote_port = scene.open_port();
+    write_koshi_config(
+        &scene.config_directory,
+        "version 2\nremote-listen \"0.0.0.0:0\"\n",
+    );
+
+    assert_eq!(
+        scene.serve_command(
+            false,
+            Some(&build_command_config_file(build_address_setting(
+                "127.0.0.1:0"
+            )))
+        ),
+        RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path: Some(scene.config_file_path.clone()),
+            remote_listen_setting: build_address_setting("0.0.0.0:0"),
+            remote_port: Some(remote_port.clone()),
+        }
+    );
+    assert_serves(&scene.remote_state, Some(&remote_port));
 }
 
 #[test]
@@ -10123,31 +10176,23 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 
     let (first_result, second_result) = std::thread::scope(|scope| {
         let mut second_request = None;
-        let first_result = router_config_access.serve_open_remote_port(
-            None,
-            load_remote_listen_setting,
-            |named_address| {
-                assert_eq!(named_address, Ok(None));
-                second_request = Some(scope.spawn(move || {
-                    router_config_access.serve_open_remote_port(
-                        None,
-                        load_remote_listen_setting,
-                        |named_address| {
-                            second_address_sender
-                                .send(named_address)
-                                .expect("the test reads the address");
-                            build_answer(RemotePortChange::Kept)
-                        },
-                    )
-                }));
-                assert_eq!(
-                    second_address_receiver.recv_timeout(Duration::from_millis(200)),
-                    Err(RecvTimeoutError::Timeout),
-                    "the second request waits"
-                );
-                build_answer(RemotePortChange::Opened)
-            },
-        );
+        let first_result = router_config_access.serve_open_remote_port(None, |named_address, _| {
+            assert_eq!(named_address, Ok(None));
+            second_request = Some(scope.spawn(move || {
+                router_config_access.serve_open_remote_port(None, |named_address, _| {
+                    second_address_sender
+                        .send(named_address)
+                        .expect("the test reads the address");
+                    build_answer(RemotePortChange::Kept)
+                })
+            }));
+            assert_eq!(
+                second_address_receiver.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout),
+                "the second request waits"
+            );
+            build_answer(RemotePortChange::Opened)
+        });
         let second_request = second_request.expect("the second request started");
         (
             first_result,
@@ -10157,11 +10202,7 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 
     assert_eq!(
         first_result,
-        Some(scene.build_open_result(
-            &remote_port,
-            RemoteAddressSave::Saved,
-            RemoteListenSetting::Unset
-        ))
+        Some(scene.build_open_result(&remote_port, RemoteAddressSave::Saved))
     );
     assert_eq!(
         second_address_receiver.try_recv(),
@@ -10173,175 +10214,42 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
             &remote_port,
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
                 remote_port.remote_listen_address
-            )),
-            RemoteListenSetting::Unset
+            ))
         ))
     );
 }
 
 #[test]
-fn a_callers_file_that_does_not_read_holds_up_no_other_request_and_no_restart() {
-    let any_loopback_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let caller_setting = RemoteListenSetting::Address(SocketAddr::from(([192, 0, 2, 20], 7654)));
-    // With no line in the router's file, the caller's file is read before the
-    // port opens. With a line there, it is read after.
-    for has_router_line in [false, true] {
-        let mut scene = OpenRequestScene::with_no_port_open();
-        let remote_port = scene.open_port();
-        if has_router_line {
-            write_koshi_config(
-                &scene.config_directory,
-                "version 2\nremote-listen \"127.0.0.1:0\"\n",
-            );
-        }
-        let router_config_access = &scene.router_config_access;
-        let caller_config_file_path = &scene.caller_config_file_path;
-        let write_context =
-            crate::file_service::write::create_write_context(None, mpsc::channel().0);
-        let commit_gate = &write_context.commit_gate;
-        let build_answer = |port_change| {
-            Some(Ok(OpenedRemotePort {
-                remote_port: remote_port.clone(),
-                port_change,
-                _restart_hold: commit_gate
-                    .start_commit(&[])
-                    .expect("an open gate gives a permit"),
-            }))
-        };
-        let build_answer = &build_answer;
-        let caller_setting = &caller_setting;
-
-        let (waiting_result, other_result) = std::thread::scope(|scope| {
-            let (read_start_sender, read_start_receiver) = mpsc::channel();
-            // Dropped when the test fails, which ends the read.
-            let (read_end_sender, read_end_receiver) = mpsc::channel::<()>();
-            let (waiting_address_sender, waiting_address_receiver) = mpsc::channel();
-            let waiting_request = scope.spawn(move || {
-                router_config_access.serve_open_remote_port(
-                    Some(caller_config_file_path.clone()),
-                    |read_file_path| {
-                        read_start_sender
-                            .send(read_file_path.to_path_buf())
-                            .expect("the test reads the start");
-                        let _ = read_end_receiver.recv();
-                        caller_setting.clone()
-                    },
-                    |named_address| {
-                        waiting_address_sender
-                            .send(named_address)
-                            .expect("the test reads the address");
-                        build_answer(RemotePortChange::Kept)
-                    },
-                )
-            });
-            assert_eq!(
-                read_start_receiver.recv_timeout(LOOP_END_TIMEOUT_DURATION),
-                Ok(caller_config_file_path.clone())
-            );
-            assert_eq!(
-                waiting_address_receiver.try_recv().ok(),
-                has_router_line.then_some(Ok(Some(any_loopback_port)))
-            );
-            assert!(!commit_gate.has_running_commit(), "a due restart starts");
-
-            let (other_result_sender, other_result_receiver) = mpsc::channel();
-            scope.spawn(move || {
-                let other_result = router_config_access.serve_open_remote_port(
-                    None,
-                    load_remote_listen_setting,
-                    |_| build_answer(RemotePortChange::Opened),
-                );
-                let _ = other_result_sender.send(other_result);
-            });
-            let other_result = other_result_receiver
-                .recv_timeout(LOOP_END_TIMEOUT_DURATION)
-                .expect("the other request is answered while the read waits");
-
-            drop(read_end_sender);
-            let waiting_result = waiting_request.join().expect("the request ends");
-            if !has_router_line {
-                assert_eq!(
-                    waiting_address_receiver.try_recv(),
-                    Ok(Ok(Some(remote_port.remote_listen_address))),
-                    "the line the other request saved names the address"
-                );
-            }
-            assert_eq!(read_start_receiver.try_iter().count(), 0, "one read");
-            (waiting_result, other_result)
-        });
-
-        let (other_save, waiting_save) = if has_router_line {
-            let router_setting = RemoteListenSetting::Address(any_loopback_port);
-            (
-                RemoteAddressSave::Unneeded(router_setting.clone()),
-                RemoteAddressSave::Unneeded(router_setting),
-            )
-        } else {
-            (
-                RemoteAddressSave::Saved,
-                RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
-                    remote_port.remote_listen_address,
-                )),
-            )
-        };
-        assert_eq!(
-            other_result,
-            Some(scene.build_open_result(&remote_port, other_save, RemoteListenSetting::Unset))
-        );
-        assert_eq!(
-            waiting_result,
-            Some(scene.build_open_result(&remote_port, waiting_save, caller_setting.clone()))
-        );
-    }
-}
-
-#[test]
 fn a_line_deleted_while_the_request_waits_names_no_address() {
-    for is_routers_file in [true, false] {
-        let scene = OpenRequestScene::with_no_port_open();
-        let naming_file_path = if is_routers_file {
-            &scene.config_file_path
-        } else {
-            &scene.caller_config_file_path
-        };
-        let naming_directory = naming_file_path.parent().expect("the folder of the file");
-        write_koshi_config(
-            naming_directory,
-            "version 2\nremote-listen \"127.0.0.1:7654\"\n",
-        );
-        let router_config_access = &scene.router_config_access;
-        let (named_address_sender, named_address_receiver) = mpsc::channel();
+    let scene = OpenRequestScene::with_no_port_open();
+    write_koshi_config(
+        &scene.config_directory,
+        "version 2\nremote-listen \"127.0.0.1:7654\"\n",
+    );
+    let router_config_access = &scene.router_config_access;
+    let (named_address_sender, named_address_receiver) = mpsc::channel();
 
-        let open_result = std::thread::scope(|scope| {
-            let remote_port_open_turn = router_config_access
-                .remote_port_open_turn
-                .lock()
-                .expect("no request is served");
-            let open_request = scope.spawn(move || {
-                router_config_access.serve_open_remote_port(
-                    Some(naming_file_path.clone()),
-                    load_remote_listen_setting,
-                    |named_address| {
-                        named_address_sender
-                            .send(named_address)
-                            .expect("the test reads the address");
-                        None
-                    },
-                )
-            });
-            std::thread::sleep(Duration::from_millis(100));
-            write_koshi_config(naming_directory, "version 2\n");
-            drop(remote_port_open_turn);
-            open_request.join().expect("the request ends")
+    let open_result = std::thread::scope(|scope| {
+        let remote_port_open_turn = router_config_access
+            .remote_port_open_turn
+            .lock()
+            .expect("no request is served");
+        let open_request = scope.spawn(move || {
+            router_config_access.serve_open_remote_port(None, |named_address, _| {
+                named_address_sender
+                    .send(named_address)
+                    .expect("the test reads the address");
+                None
+            })
         });
+        std::thread::sleep(Duration::from_millis(100));
+        write_koshi_config(&scene.config_directory, "version 2\n");
+        drop(remote_port_open_turn);
+        open_request.join().expect("the request ends")
+    });
 
-        assert_eq!(open_result, None);
-        assert_eq!(
-            named_address_receiver.try_recv(),
-            Ok(Ok(None)),
-            "is_routers_file: {is_routers_file}"
-        );
-    }
+    assert_eq!(open_result, None);
+    assert_eq!(named_address_receiver.try_recv(), Ok(Ok(None)));
 }
 
 #[test]
@@ -10366,10 +10274,6 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
     let runtime_directory = build_test_runtime_directory();
     let config_directory = runtime_directory.path().join("router-config");
     let config_file_path = write_koshi_config(&config_directory, "version 2\n");
-    let caller_config_file_path = write_koshi_config(
-        &runtime_directory.path().join("caller-config"),
-        "version 2\nremote-listen \"127.0.0.1:0\"\n",
-    );
     let config_lock_file =
         File::create(config_directory.join(".migration.lock")).expect("the lock file is made");
     FileExt::lock(&config_lock_file).expect("the lock is free");
@@ -10409,9 +10313,9 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
             &open_events_sender,
             &open_connection,
             &RouterConfigAccess::from_config_directory(Some(&config_directory)),
-            RouterRequestKind::OpenRemotePortFromConfigFiles {
-                caller_config_file_path: Some(caller_config_file_path),
-                is_default_port_approved: false,
+            RouterRequestKind::OpenConfiguredRemotePort {
+                is_default_port_approved: true,
+                command_config_file: None,
             },
         )
     });
@@ -10451,19 +10355,14 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
     let open_result = open_thread.join().expect("the open request ends");
     let Some(RouterResult::RemotePortOpen {
         remote_port,
-        has_default_port_failed: false,
         config_file: Some(router_config_file),
-        caller_setting,
+        ..
     }) = open_result
     else {
         panic!("the port opens, got {open_result:?}");
     };
     assert_eq!(remote_port.remote_listen_address, open_address);
     assert_eq!(router_config_file.address_save, RemoteAddressSave::Saved);
-    assert_eq!(
-        caller_setting,
-        RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-    );
     assert_eq!(
         load_remote_listen_setting(&config_file_path),
         RemoteListenSetting::Address(open_address)
@@ -10548,29 +10447,34 @@ fn the_loop_does_not_end_idle_while_a_remote_port_is_open() {
         )
     });
 
-    // Many idle windows pass before the request arrives, and the loop serves it.
+    let assert_answers_status = || {
+        let (response_sender, response_receiver) = mpsc::channel();
+        router_events_sender
+            .send(RouterEvent::Request {
+                request_kind: RouterRequestKind::RemoteStatus,
+                shared_sessions_base_directory: None,
+                response_sender,
+            })
+            .expect("the loop runs");
+        let status_result = response_receiver
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the loop answers");
+        assert!(
+            matches!(
+                status_result,
+                RouterResult::RemoteStatus {
+                    is_listening: true,
+                    ..
+                }
+            ),
+            "{status_result:?}"
+        );
+    };
+    // The first answer comes from the running loop. Many idle windows pass
+    // from then on, and the loop still answers.
+    assert_answers_status();
     std::thread::sleep(TEST_IDLE_EXIT_DURATION * 5);
-    let (response_sender, response_receiver) = mpsc::channel();
-    router_events_sender
-        .send(RouterEvent::Request {
-            request_kind: RouterRequestKind::RemoteStatus,
-            shared_sessions_base_directory: None,
-            response_sender,
-        })
-        .expect("the loop runs");
-    let status_result = response_receiver
-        .recv_timeout(Duration::from_secs(20))
-        .expect("the loop answers");
-    assert!(
-        matches!(
-            status_result,
-            RouterResult::RemoteStatus {
-                is_listening: true,
-                ..
-            }
-        ),
-        "{status_result:?}"
-    );
+    assert_answers_status();
     router_events_sender
         .send(RouterEvent::RestartDue)
         .expect("the loop runs");

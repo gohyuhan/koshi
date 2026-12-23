@@ -894,9 +894,9 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         },
         RouterRequestKind::ListTokens { scope: None },
         RouterRequestKind::RemoteStatus,
-        RouterRequestKind::OpenRemotePortFromConfigFiles {
-            caller_config_file_path: None,
+        RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
+            command_config_file: None,
         },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
@@ -947,10 +947,14 @@ fn sample_router_results() -> Vec<RouterResult> {
             },
             has_default_port_failed: false,
             config_file: None,
-            caller_setting: crate::router::RemoteListenSetting::Unset,
         },
         RouterResult::RemotePortQuestion {
             config_file_path: None,
+        },
+        RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path: None,
+            remote_listen_setting: crate::router::RemoteListenSetting::Unset,
+            remote_port: None,
         },
         RouterResult::RemotePortRefused {
             open_refusal: String::new(),

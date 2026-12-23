@@ -20,11 +20,28 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 /// decides the block a `share grant` and a `share open` close with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteReady {
-    /// No `koshi.kdl` names a listen address, no port is open, and there is no
-    /// terminal to ask in.
+    /// The `koshi.kdl` the router reads names no listen address, no port is
+    /// open, and there is no terminal to ask in.
     NoTerminal {
         /// The `koshi.kdl` the router reads, or `None` when it reads none.
         router_config_file_path: Option<PathBuf>,
+    },
+    /// The router and this koshi read two `koshi.kdl` files, and the
+    /// `remote-listen` line of this koshi's file does not say what the router's
+    /// file says. Nothing opened, and nothing moved.
+    ConfigFilesDisagree {
+        /// The `koshi.kdl` the router reads, or `None` when it reads none.
+        router_config_file_path: Option<PathBuf>,
+        /// What the `remote-listen` line of that file says.
+        router_setting: RemoteListenSetting,
+        /// The `koshi.kdl` this koshi reads.
+        config_file_path: PathBuf,
+        /// What the `remote-listen` line of `config_file_path` says. Never
+        /// [`RemoteListenSetting::Unset`].
+        configured_setting: RemoteListenSetting,
+        /// How to connect to the port that is still open, or `None` when none
+        /// is.
+        connect_target: Option<ConnectTarget>,
     },
     /// The operator answered no to letting other machines connect.
     Off,
@@ -188,8 +205,8 @@ pub const UNKNOWN_REMOTE_ACCESS_TEXT: &str =
 /// [`RemoteReady::On`] renders what `render_connect_commands` gives, then one
 /// line per note. The secret never appears in it.
 ///
-/// [`RemoteReady::Blocked`] with a port still open names that port and renders
-/// its connect commands below the refusal.
+/// [`RemoteReady::Blocked`] and [`RemoteReady::ConfigFilesDisagree`] with a port
+/// still open name that port and render its connect commands below the reason.
 ///
 /// Example: [`RemoteReady::Blocked`] with remote access off, no port open, and
 /// the refusal `the remote listener could not open 192.0.2.20:7654: Address
@@ -216,6 +233,49 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
                  `remote-listen \"0.0.0.0:{DEFAULT_REMOTE_LISTEN_PORT}\"` to \
                  {config_file_description}, then run `koshi share open`.{token_sentence}\n"
             )
+        }
+        RemoteReady::ConfigFilesDisagree {
+            router_config_file_path,
+            router_setting,
+            config_file_path,
+            configured_setting,
+            connect_target,
+        } => {
+            let config_files_fact = format!(
+                "The running router reads {}; this koshi reads {}",
+                describe_config_file(router_config_file_path.as_deref(), router_setting),
+                describe_config_file(Some(config_file_path), configured_setting)
+            );
+            let config_file_path = config_file_path.display();
+            let config_files_step = match (configured_setting, router_config_file_path) {
+                (RemoteListenSetting::Address(named_address), Some(router_config_file_path)) => {
+                    format!(
+                        "Write `remote-listen \"{named_address}\"` in {}, or delete the \
+                         `remote-listen` line from {config_file_path}, then run `koshi share open`.",
+                        router_config_file_path.display()
+                    )
+                }
+                (RemoteListenSetting::Address(_), None) => {
+                    "End the koshi router process, then run `koshi share open`. Every session \
+                     keeps running, and the router that starts reads that file."
+                        .to_string()
+                }
+                (RemoteListenSetting::Unset | RemoteListenSetting::Invalid { .. }, _) => {
+                    format!("Fix {config_file_path}, then run `koshi share open`.")
+                }
+            };
+            match connect_target {
+                Some(connect_target) => format!(
+                    "the port did not move. {config_files_fact}. {config_files_step}\nthe port is \
+                     still open on {}.\n{}",
+                    connect_target.remote_listen_address,
+                    render_connect_commands(token_identity, connect_target)
+                ),
+                None => format!(
+                    "the port stays closed. {config_files_fact}. \
+                     {config_files_step}{token_sentence}\n"
+                ),
+            }
         }
         RemoteReady::Off => {
             format!("the port stays closed. Run `koshi share open` to open it.{token_sentence}\n")

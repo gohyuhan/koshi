@@ -115,7 +115,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -151,10 +151,11 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
-    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
-    RemoteListenSetting, RemotePort, RouterConfigFile, RouterHandshake, RouterRequestKind,
-    RouterResponse, RouterResult, SessionAddress, SessionSelector, SessionServerReady,
-    DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
+    resolve_router_lock_path, resolve_router_program_file_path, CommandConfigFile, ControlPlane,
+    RemoteAddressSave, RemoteListenSetting, RemotePort, RouterConfigFile, RouterHandshake,
+    RouterRequestKind, RouterResponse, RouterResult, SessionAddress, SessionSelector,
+    SessionServerReady, DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION,
+    ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{self, Connection, Listener};
@@ -679,12 +680,15 @@ pub(crate) enum RouterEvent {
         response_sender: Sender<RouterResult>,
     },
     /// Open the remote port, or move it, for one
-    /// [`RouterRequestKind::OpenRemotePortFromConfigFiles`], as
+    /// [`RouterRequestKind::OpenConfiguredRemotePort`], as
     /// [`open_remote_port_from_config`] states.
     OpenRemotePort {
-        /// The address `koshi.kdl` names, `None` when no file has a
+        /// The address the router's `koshi.kdl` names, `None` when it has no
         /// `remote-listen` line, or why the file names none that can be used.
         named_address: Result<Option<SocketAddr>, String>,
+        /// Whether the `koshi.kdl` of the command is another file whose
+        /// `remote-listen` line does not say what the router's file says.
+        has_config_disagreement: bool,
         /// Whether the operator said yes to a port on every IPv4 address.
         is_default_port_approved: bool,
         /// Where the open port goes, or the answer of a request that left no
@@ -2873,7 +2877,7 @@ fn serve_router_connection(
 ///
 /// Every read and write of `koshi.kdl` runs here, on the thread of the
 /// connection that asks, and the dispatcher serves other requests meanwhile. An
-/// `OpenRemotePortFromConfigFiles` goes through
+/// `OpenConfiguredRemotePort` goes through
 /// [`RouterConfigAccess::serve_open_remote_port`]. An `AttachLookup` reads the
 /// shared directory first, on Unix. Every other request goes to the dispatcher
 /// as it is.
@@ -2883,20 +2887,20 @@ fn answer_connection_request(
     router_config_access: &RouterConfigAccess,
     request_kind: RouterRequestKind,
 ) -> Option<RouterResult> {
-    if let RouterRequestKind::OpenRemotePortFromConfigFiles {
-        caller_config_file_path,
+    if let RouterRequestKind::OpenConfiguredRemotePort {
         is_default_port_approved,
+        command_config_file,
     } = request_kind
     {
         return router_config_access.serve_open_remote_port(
-            caller_config_file_path,
-            load_remote_listen_setting,
-            |named_address| {
+            command_config_file.as_ref(),
+            |named_address, has_config_disagreement| {
                 admitted_connection.send_to_dispatcher(
                     router_events_sender,
                     Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
                     |response_sender| RouterEvent::OpenRemotePort {
                         named_address,
+                        has_config_disagreement,
                         is_default_port_approved,
                         response_sender,
                     },
@@ -3152,6 +3156,7 @@ fn serve_router_event(
         ),
         RouterEvent::OpenRemotePort {
             named_address,
+            has_config_disagreement,
             is_default_port_approved,
             response_sender,
         } => {
@@ -3159,6 +3164,7 @@ fn serve_router_event(
                 remote_state,
                 config_directory,
                 named_address,
+                has_config_disagreement,
                 is_default_port_approved,
                 executable_watch,
                 router_events_sender,
@@ -3390,7 +3396,7 @@ fn serve_router_request(
         RouterRequestKind::Hello { .. } => {
             unreachable!("Hello is answered by the connection thread before dispatch")
         }
-        RouterRequestKind::OpenRemotePortFromConfigFiles { .. } => {
+        RouterRequestKind::OpenConfiguredRemotePort { .. } => {
             unreachable!("an open is sent as RouterEvent::OpenRemotePort")
         }
         RouterRequestKind::CreateSession { .. } | RouterRequestKind::AttachLookup { .. }
@@ -4021,9 +4027,8 @@ struct RouterConfigAccess {
     /// The directory that holds the file, or `None` when this router has no
     /// config directory.
     config_directory: Option<PathBuf>,
-    /// Held by the one thread that serves an `OpenRemotePortFromConfigFiles`, from
-    /// its read of the file to its save of the address. No thread that holds it
-    /// reads a caller's `koshi.kdl`.
+    /// Held by the one thread that serves an `OpenConfiguredRemotePort`, from
+    /// its read of the file to its save of the address.
     remote_port_open_turn: Mutex<()>,
 }
 
@@ -4036,87 +4041,62 @@ impl RouterConfigAccess {
         }
     }
 
-    /// Wait until no other request is served, and take the turn.
-    fn wait_for_remote_port_open_turn(&self) -> MutexGuard<'_, ()> {
-        self.remote_port_open_turn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Answer one [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: read the
-    /// address from `koshi.kdl`, open the port on it, and save the address of a
-    /// port opened with no `remote-listen` line. One request is served at a
-    /// time, and the next one reads the line this one saved.
+    /// Answer one [`RouterRequestKind::OpenConfiguredRemotePort`]: read the
+    /// address from this router's `koshi.kdl`, open the port on it, and save the
+    /// address of a port opened with no `remote-listen` line. One request is
+    /// served at a time, and the next one reads the line this one saved.
     ///
-    /// `load_caller_setting` reads the `remote-listen` line of the caller's file.
-    /// It runs once at most, and never while this request holds the turn: a read
-    /// that does not end holds up no other request.
-    ///
-    /// 1. The router's `koshi.kdl` names the address. When it has no
-    ///    `remote-listen` line, the file at `caller_config_file_path` names it,
-    ///    if that is another file. The turn is given back for the read of that
-    ///    file, and the router's file is read again once the turn is back: a line
-    ///    it gained meanwhile names the address.
-    /// 2. `ask_dispatcher_to_open` carries that address to the dispatcher, which
-    ///    opens the port as [`open_remote_port_from_config`] states. A file that
-    ///    names no address that can be used goes as the refusal `<path> gives no
-    ///    remote listen address that can be used: <config error>`. An answer
-    ///    other than an open port is the answer of this call, and `None` is no
-    ///    answer.
-    /// 3. When the dispatcher opened or moved the port and the router's file has
-    ///    no `remote-listen` line, that file gains one
+    /// 1. The `koshi.kdl` is read here, once the request is the one served. It is
+    ///    compared with `command_config_file`, what the command read. The two
+    ///    disagree when they are different files and the `remote-listen` line of
+    ///    `command_config_file` does not say what the router's file says. A
+    ///    `command_config_file` with no line agrees.
+    /// 2. `ask_dispatcher_to_open` carries the address the router's file names,
+    ///    and whether the files disagree, to the dispatcher, which opens the
+    ///    port as [`open_remote_port_from_config`] states. A file that names no
+    ///    address that can be used goes as the
+    ///    refusal `<path> gives no remote listen address that can be used: <config
+    ///    error>`. An answer other than an open port is the answer of this call,
+    ///    and `None` is no answer.
+    /// 3. When the dispatcher opened or moved the port and the file has no
+    ///    `remote-listen` line, the file gains one
     ///    ([`add_remote_listen_to_config`]). A line that is already there is
     ///    never changed.
-    /// 4. The answer carries what the caller's file says. When step 1 did not
-    ///    read that file, it is read now, after the turn is given back and a due
-    ///    restart can start.
     fn serve_open_remote_port(
         &self,
-        caller_config_file_path: Option<PathBuf>,
-        load_caller_setting: impl Fn(&Path) -> RemoteListenSetting,
+        command_config_file: Option<&CommandConfigFile>,
         ask_dispatcher_to_open: impl FnOnce(
             Result<Option<SocketAddr>, String>,
+            bool,
         ) -> Option<Result<OpenedRemotePort, RouterResult>>,
     ) -> Option<RouterResult> {
+        let _remote_port_open_turn = self
+            .remote_port_open_turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let config_file_path = self
             .config_directory
             .as_deref()
             .map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
-        let other_config_file_path = caller_config_file_path.filter(|caller_config_file_path| {
-            config_file_path.as_ref() != Some(caller_config_file_path)
+        let (router_setting, named_address) = match &config_file_path {
+            Some(config_file_path) => {
+                let router_setting = load_remote_listen_setting(config_file_path);
+                let named_address = resolve_named_address(&router_setting, config_file_path);
+                (router_setting, named_address)
+            }
+            None => (RemoteListenSetting::Unset, Ok(None)),
+        };
+        let has_config_disagreement = command_config_file.is_some_and(|command_config_file| {
+            config_file_path.as_ref() != Some(&command_config_file.config_file_path)
+                && command_config_file.remote_listen_setting != RemoteListenSetting::Unset
+                && command_config_file.remote_listen_setting != router_setting
         });
-        let load_router_setting = || {
-            config_file_path
-                .as_deref()
-                .map_or(RemoteListenSetting::Unset, load_remote_listen_setting)
-        };
-
-        let mut remote_port_open_turn = self.wait_for_remote_port_open_turn();
-        let mut router_setting = load_router_setting();
-        let mut caller_setting = None;
-        if router_setting == RemoteListenSetting::Unset {
-            if let Some(other_config_file_path) = &other_config_file_path {
-                drop(remote_port_open_turn);
-                caller_setting = Some(load_caller_setting(other_config_file_path));
-                remote_port_open_turn = self.wait_for_remote_port_open_turn();
-                router_setting = load_router_setting();
-            }
-        }
-        let (deciding_setting, deciding_file_path) = match (&router_setting, &caller_setting) {
-            (RemoteListenSetting::Unset, Some(caller_setting)) => {
-                (caller_setting, &other_config_file_path)
-            }
-            _ => (&router_setting, &config_file_path),
-        };
-        let named_address = match deciding_file_path {
-            Some(deciding_file_path) => resolve_named_address(deciding_setting, deciding_file_path),
-            None => Ok(None),
-        };
         let OpenedRemotePort {
             remote_port,
             port_change,
-            _restart_hold: restart_hold,
-        } = match ask_dispatcher_to_open(named_address)? {
+            // Dropped once the address is saved.
+            _restart_hold,
+        } = match ask_dispatcher_to_open(named_address, has_config_disagreement)? {
             Ok(opened_port) => opened_port,
             Err(router_result) => return Some(router_result),
         };
@@ -4146,19 +4126,10 @@ impl RouterConfigAccess {
                 address_save,
             })
         });
-        drop(restart_hold);
-        drop(remote_port_open_turn);
-
-        let caller_setting = caller_setting.unwrap_or_else(|| {
-            other_config_file_path
-                .as_deref()
-                .map_or(RemoteListenSetting::Unset, load_caller_setting)
-        });
         Some(RouterResult::RemotePortOpen {
             remote_port,
             has_default_port_failed: port_change == RemotePortChange::OpenedOnFreePort,
             config_file,
-            caller_setting,
         })
     }
 }
@@ -4206,6 +4177,9 @@ pub(crate) struct OpenedRemotePort {
 /// - [`ROUTER_RESTARTING_MESSAGE`] when a restart is due.
 /// - [`RouterResult::RemotePortRefused`] with the error of `named_address`, or
 ///   with the error of [`open_remote_port`].
+/// - [`RouterResult::RemotePortConfigFilesDisagree`] naming the `koshi.kdl` in
+///   `config_directory`, when `has_config_disagreement` holds and the port would
+///   open or move.
 /// - [`RouterResult::RemotePortQuestion`] naming the `koshi.kdl` in
 ///   `config_directory`, when no address is named, no port is open, and
 ///   `is_default_port_approved` is `false`.
@@ -4213,6 +4187,7 @@ fn open_remote_port_from_config(
     remote_state: &mut RemoteState,
     config_directory: Option<&Path>,
     named_address: Result<Option<SocketAddr>, String>,
+    has_config_disagreement: bool,
     is_default_port_approved: bool,
     executable_watch: &Arc<ExecutableWatch>,
     router_events_sender: &Sender<RouterEvent>,
@@ -4226,14 +4201,33 @@ fn open_remote_port_from_config(
     };
     let requested_address = named_address
         .map_err(|config_refusal| build_remote_port_refused_result(remote_state, config_refusal))?;
+    let config_file_path =
+        config_directory.map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
+    let is_port_kept =
+        remote_state
+            .serving_remote_listener
+            .as_ref()
+            .is_some_and(|serving_listener| {
+                is_listener_kept(serving_listener.listen_address, requested_address)
+            });
+    if has_config_disagreement && !is_port_kept {
+        return Err(RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path,
+            remote_listen_setting: match requested_address {
+                Some(requested_address) => RemoteListenSetting::Address(requested_address),
+                None => RemoteListenSetting::Unset,
+            },
+            remote_port: remote_state
+                .serving_remote_listener
+                .as_ref()
+                .map(build_remote_port),
+        });
+    }
     if requested_address.is_none()
         && remote_state.serving_remote_listener.is_none()
         && !is_default_port_approved
     {
-        return Err(RouterResult::RemotePortQuestion {
-            config_file_path: config_directory
-                .map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME)),
-        });
+        return Err(RouterResult::RemotePortQuestion { config_file_path });
     }
     let (remote_port, port_change) = open_remote_port(
         remote_state,
@@ -4247,6 +4241,16 @@ fn open_remote_port_from_config(
         port_change,
         _restart_hold: restart_hold,
     })
+}
+
+/// Whether an open on `requested_address` leaves the listener on `open_address`
+/// where it is: `requested_address` is `None`, or puts the listener there
+/// ([`is_bound_to_configured_address`]).
+fn is_listener_kept(open_address: SocketAddr, requested_address: Option<SocketAddr>) -> bool {
+    match requested_address {
+        Some(requested_address) => is_bound_to_configured_address(open_address, requested_address),
+        None => true,
+    }
 }
 
 /// Where `serving_listener` serves, and the certificate it presents.
@@ -4290,9 +4294,8 @@ pub(crate) enum RemotePortChange {
 
 /// Open the remote port on `requested_address`, and switch remote access on.
 ///
-/// - With a port open where `requested_address` puts it
-///   ([`is_bound_to_configured_address`]), or with `requested_address` `None`,
-///   the port stays. The record that opens the port on every start is written
+/// - With a port open that stays where it is ([`is_listener_kept`]), nothing
+///   opens. The record that opens the port on every start is written
 ///   when this machine has none.
 /// - With a port open on another address, that record is written first, and the
 ///   port moves as [`move_remote_listener`] states.
@@ -4331,9 +4334,7 @@ fn open_remote_port(
     let moving_listener = remote_state
         .serving_remote_listener
         .take_if(|serving_listener| {
-            requested_address.is_some_and(|requested_address| {
-                !is_bound_to_configured_address(serving_listener.listen_address, requested_address)
-            })
+            !is_listener_kept(serving_listener.listen_address, requested_address)
         });
     if let Some(serving_listener) = &remote_state.serving_remote_listener {
         return Ok((build_remote_port(serving_listener), RemotePortChange::Kept));

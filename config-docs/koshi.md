@@ -1490,12 +1490,12 @@ open, and `koshi share open` does not write the line back. The router keeps
 running while the port is open, with no session running too. `koshi doctor` compares the
 address of the router with the line, and names the step when the two differ.
 
-The router reads the `koshi.kdl` of the environment that started it. When it
-reads another `koshi.kdl` than the `koshi` command you run, the port opens on the
-address in the router's file, and the message names both files when their
-addresses differ. The line to change is the one in the router's file. When that
-file has no line, the port opens on the address in the command's file, and the
-router adds the line to its own file.
+The router reads the `koshi.kdl` of the environment that started it, and only
+that file gives the address of the port. When the `koshi` command you run reads
+another `koshi.kdl`, and its `remote-listen` line does not say the same, `koshi
+share open` opens nothing and moves nothing. The message names both files and the
+line to write in the router's file. A command's file with no line changes
+nothing.
 
 `allow-other-users` is a separate switch, about other users logged in to this
 same machine. Neither key turns the other on.

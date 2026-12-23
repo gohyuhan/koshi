@@ -161,7 +161,8 @@ pub fn submit_router_request(
 ///   [`RESTART_WINDOW_DURATION`]. `true` whatever the wait saw.
 /// - Every other result: `false`, with no wait.
 ///
-/// Each wait is [`wait_for_router_restart`]. No router ran the request of an
+/// Each wait is [`wait_for_router_restart`], which goes on past its limit while
+/// a `koshi update` restarts the servers. No router ran the request of an
 /// exchange this gives `true` for.
 fn wait_for_refusing_router(
     runtime_directory: &Path,

@@ -338,12 +338,13 @@ for the session `session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`:
 
 If the router refuses the protocol version, the command reads `router.program`
 the same way. When the router may still restart, the command waits up to 3
-seconds for a new router, then asks again. The text after the refusal ends with
+seconds for a new router, then asks again. While a `koshi update` restarts the
+servers, the wait goes on until that update ends. The text after the refusal ends with
 `run: koshi restart-servers` where a session's ends with the `koshi
 kill-session` command.
 
 If the router has no request of the kind a command sends, the command does the
-same: it reads `router.program`, waits up to 3 seconds when the router may still
+same: it reads `router.program`, waits as above when the router may still
 restart, and asks again. `koshi restart-servers` restarts such a router into the
 program file it runs from, so the text names that command only when the router
 runs from the program file of this koshi. Otherwise the text names the command
@@ -351,7 +352,7 @@ that ends the router. Example, for `koshi share open` of koshi 0.8.0 and a route
 that another install started:
 
 ```text
-koshi: this router has no request kind named OpenRemotePortFromConfigFiles; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end the router with: kill 5000; every session keeps running, and the next koshi command starts a router
+koshi: this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end the router with: kill 5000; every session keeps running, and the next koshi command starts a router
 ```
 
 In the opposite case an older koshi sends a request that a newer router no longer
@@ -1345,9 +1346,17 @@ wrong. A port that is open stays open, the message prints the commands that
 connect to it, and `koshi share open` exits 1.
 
 A router can read another `koshi.kdl` than the `koshi` command you run, because
-it reads the file of the environment that started it. The router's file decides.
-When it has no `remote-listen` line, the line in the command's file decides, and
-the router saves the address it opened in its own file.
+it reads the file of the environment that started it. Only the router's file
+gives the address of the port. When the command's file has a `remote-listen` line
+that does not say the same, nothing opens and nothing moves. A port that is open
+where the router's file names it stays open. The message names both files, and
+`koshi share open` exits 1. Example, for a router that reads
+`/home/user/.config/koshi/koshi.kdl` and a command that runs with
+`XDG_CONFIG_HOME=/home/user/work`:
+
+```text
+koshi: the port stays closed. The running router reads /home/user/.config/koshi/koshi.kdl, which names the remote listen address 0.0.0.0:7654; this koshi reads /home/user/work/koshi/koshi.kdl, which names the remote listen address 127.0.0.1:7654. Write `remote-listen "127.0.0.1:7654"` in /home/user/.config/koshi/koshi.kdl, or delete the `remote-listen` line from /home/user/work/koshi/koshi.kdl, then run `koshi share open`.
+```
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:

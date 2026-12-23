@@ -652,10 +652,12 @@ struct RemoteAccessExchange {
 }
 
 /// Run `resolve_remote_access_ready` on a machine that goes by `desk`, for a
-/// koshi that reads `config_file_path`. The router gives `router_results` in
-/// order, and the operator answers the question with `confirm_answer`.
+/// koshi that reads `config_file_path`, whose `remote-listen` line said
+/// `startup_setting` at the start. The router gives `router_results` in order,
+/// and the operator answers the question with `confirm_answer`.
 fn exchange_remote_access(
     config_file_path: Option<&Path>,
+    startup_setting: RemoteListenSetting,
     confirm_answer: Option<bool>,
     router_results: Vec<RouterResult>,
 ) -> RemoteAccessExchange {
@@ -664,6 +666,7 @@ fn exchange_remote_access(
     let mut router_results = router_results.into_iter();
     let remote_ready = resolve_remote_access_ready(
         config_file_path,
+        startup_setting,
         Some("desk".to_string()),
         |prompt_text| {
             asked_prompt_texts.push(prompt_text.to_string());
@@ -682,14 +685,20 @@ fn exchange_remote_access(
     }
 }
 
-/// The open request of a koshi that reads `config_file_path`.
+/// The open request of a koshi that reads `config_file_path`, whose
+/// `remote-listen` line says `remote_listen_setting`, with the operator's yes
+/// or without it.
 fn build_open_request(
     config_file_path: Option<&Path>,
+    remote_listen_setting: RemoteListenSetting,
     is_default_port_approved: bool,
 ) -> RouterRequestKind {
-    RouterRequestKind::OpenRemotePortFromConfigFiles {
-        caller_config_file_path: config_file_path.map(Path::to_path_buf),
+    RouterRequestKind::OpenConfiguredRemotePort {
         is_default_port_approved,
+        command_config_file: config_file_path.map(|config_file_path| CommandConfigFile {
+            config_file_path: config_file_path.to_path_buf(),
+            remote_listen_setting,
+        }),
     }
 }
 
@@ -702,13 +711,11 @@ fn build_remote_port(listen_address_text: &str) -> RemotePort {
 }
 
 /// The answer of a router that reads `router_config_file_path`, whose port is
-/// open on `listen_address_text` and which opened no default port. It read
-/// `caller_setting` in this koshi's own file.
+/// open on `listen_address_text` and which opened no default port.
 fn build_open_result(
     listen_address_text: &str,
     router_config_file_path: Option<&Path>,
     address_save: RemoteAddressSave,
-    caller_setting: RemoteListenSetting,
 ) -> RouterResult {
     RouterResult::RemotePortOpen {
         remote_port: build_remote_port(listen_address_text),
@@ -719,7 +726,6 @@ fn build_open_result(
                 address_save,
             })
         }),
-        caller_setting,
     }
 }
 
@@ -768,12 +774,12 @@ fn an_open_port_is_neither_asked_about_nor_requested_twice() {
     ] {
         let exchange = exchange_remote_access(
             Some(config_file_path),
+            RemoteListenSetting::Unset,
             None,
             vec![build_open_result(
                 listen_address_text,
                 Some(config_file_path),
                 RemoteAddressSave::Unneeded(build_address_setting(named_text)),
-                RemoteListenSetting::Unset,
             )],
         );
 
@@ -784,7 +790,11 @@ fn an_open_port_is_neither_asked_about_nor_requested_twice() {
         assert_eq!(exchange.asked_prompt_texts, Vec::<String>::new());
         assert_eq!(
             exchange.sent_requests,
-            vec![build_open_request(Some(config_file_path), false)]
+            vec![build_open_request(
+                Some(config_file_path),
+                RemoteListenSetting::Unset,
+                false
+            )]
         );
     }
 }
@@ -795,6 +805,7 @@ fn a_yes_sends_the_request_again_with_the_approval() {
 
     let exchange = exchange_remote_access(
         Some(config_file_path),
+        RemoteListenSetting::Unset,
         Some(true),
         vec![
             RouterResult::RemotePortQuestion {
@@ -804,7 +815,6 @@ fn a_yes_sends_the_request_again_with_the_approval() {
                 "192.0.2.20:7654",
                 Some(config_file_path),
                 RemoteAddressSave::Saved,
-                RemoteListenSetting::Unset,
             ),
         ],
     );
@@ -826,8 +836,8 @@ fn a_yes_sends_the_request_again_with_the_approval() {
     assert_eq!(
         exchange.sent_requests,
         vec![
-            build_open_request(Some(config_file_path), false),
-            build_open_request(Some(config_file_path), true),
+            build_open_request(Some(config_file_path), RemoteListenSetting::Unset, false),
+            build_open_request(Some(config_file_path), RemoteListenSetting::Unset, true),
         ]
     );
     assert!(output::render_remote_ready(None, &remote_ready).ends_with(
@@ -850,6 +860,7 @@ fn a_no_and_a_missing_terminal_send_nothing_more() {
     ] {
         let exchange = exchange_remote_access(
             None,
+            RemoteListenSetting::Unset,
             confirm_answer,
             vec![RouterResult::RemotePortQuestion {
                 config_file_path: Some(router_config_file_path.clone()),
@@ -862,7 +873,7 @@ fn a_no_and_a_missing_terminal_send_nothing_more() {
         );
         assert_eq!(
             exchange.sent_requests,
-            vec![build_open_request(None, false)]
+            vec![build_open_request(None, RemoteListenSetting::Unset, false)]
         );
     }
 }
@@ -876,6 +887,7 @@ fn the_question_names_the_host_without_control_characters_or_says_this_machine()
         let mut asked_prompt_text = String::new();
         let remote_ready = resolve_remote_access_ready(
             None,
+            RemoteListenSetting::Unset,
             host_name,
             |prompt_text| {
                 asked_prompt_text = prompt_text.to_string();
@@ -904,6 +916,7 @@ fn the_free_port_note_follows_the_routers_answer_and_not_the_port_number() {
     for has_default_port_failed in [false, true] {
         let exchange = exchange_remote_access(
             Some(config_file_path),
+            RemoteListenSetting::Unset,
             Some(true),
             vec![
                 RouterResult::RemotePortQuestion {
@@ -918,7 +931,6 @@ fn the_free_port_note_follows_the_routers_answer_and_not_the_port_number() {
                             "192.0.2.20:9000",
                         )),
                     })),
-                    caller_setting: RemoteListenSetting::Unset,
                 },
             ],
         );
@@ -977,6 +989,7 @@ fn a_refusal_names_the_port_that_is_still_open_with_its_connect_command() {
     ] {
         let exchange = exchange_remote_access(
             None,
+            RemoteListenSetting::Unset,
             None,
             vec![RouterResult::RemotePortRefused {
                 open_refusal: open_refusal.to_string(),
@@ -1006,10 +1019,11 @@ fn a_refusal_names_the_port_that_is_still_open_with_its_connect_command() {
 fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     let exchange = exchange_remote_access(
         None,
+        RemoteListenSetting::Unset,
         None,
         vec![RouterResult::Error(IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
-            message: "this router has no request kind named OpenRemotePortFromConfigFiles; it \
+            message: "this router has no request kind named OpenConfiguredRemotePort; it \
                       runs koshi 0.7.0 from /opt/koshi; use that koshi for it"
                 .to_string(),
         })],
@@ -1021,7 +1035,7 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     };
     assert_eq!(
         detail,
-        "this router has no request kind named OpenRemotePortFromConfigFiles; it runs koshi 0.7.0 \
+        "this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 \
          from /opt/koshi; use that koshi for it"
     );
 }
@@ -1058,12 +1072,12 @@ fn a_file_that_does_not_name_the_open_port_gives_one_note_with_its_step() {
     ] {
         let exchange = exchange_remote_access(
             Some(&config_file_path),
+            RemoteListenSetting::Unset,
             None,
             vec![build_open_result(
                 "192.0.2.20:7654",
                 Some(&config_file_path),
                 RemoteAddressSave::Unneeded(remote_listen_setting.clone()),
-                RemoteListenSetting::Unset,
             )],
         );
 
@@ -1091,6 +1105,7 @@ fn a_line_that_was_not_saved_gives_the_reason_and_the_line_alone() {
 
     let exchange = exchange_remote_access(
         Some(&config_file_path),
+        RemoteListenSetting::Unset,
         None,
         vec![build_open_result(
             "192.0.2.20:7654",
@@ -1098,7 +1113,6 @@ fn a_line_that_was_not_saved_gives_the_reason_and_the_line_alone() {
             RemoteAddressSave::Failed {
                 save_error: "disk full".to_string(),
             },
-            RemoteListenSetting::Unset,
         )],
     );
 
@@ -1123,7 +1137,7 @@ fn a_line_that_was_not_saved_gives_the_reason_and_the_line_alone() {
 #[test]
 fn a_router_that_names_no_file_is_noted_unless_this_koshis_file_names_the_port() {
     let config_file_path = PathBuf::from("koshi-config/koshi.kdl");
-    for (caller_setting, expected_notes) in [
+    for (startup_setting, expected_notes) in [
         (build_address_setting("192.0.2.20:7654"), Vec::new()),
         (
             RemoteListenSetting::Unset,
@@ -1138,12 +1152,12 @@ fn a_router_that_names_no_file_is_noted_unless_this_koshis_file_names_the_port()
     ] {
         let exchange = exchange_remote_access(
             Some(&config_file_path),
+            startup_setting,
             None,
             vec![build_open_result(
                 "192.0.2.20:7654",
                 None,
                 RemoteAddressSave::Unneeded(RemoteListenSetting::Unset),
-                caller_setting,
             )],
         );
 
@@ -1180,12 +1194,12 @@ fn a_router_reading_another_file_names_both_files() {
 
     let exchange = exchange_remote_access(
         Some(&config_file_path),
+        build_address_setting("127.0.0.1:7654"),
         None,
         vec![build_open_result(
             "192.0.2.20:7654",
             Some(&router_config_file_path),
             RemoteAddressSave::Unneeded(build_address_setting("192.0.2.20:7654")),
-            build_address_setting("127.0.0.1:7654"),
         )],
     );
 
@@ -1308,6 +1322,24 @@ fn a_mismatch_check_names_the_routers_file_before_this_koshis() {
             remote_listen_setting: build_address_setting("192.0.2.20:7654"),
         })
     );
+}
+
+#[test]
+fn a_mismatch_check_accepts_another_file_with_no_line() {
+    for (router_listen_text, is_listening) in [("127.0.0.1:7654", true), ("127.0.0.1:7654", false)]
+    {
+        assert_eq!(
+            find_config_mismatch(
+                Some(parse_listen_address(router_listen_text)),
+                is_listening,
+                Some(Path::new("router-config/koshi.kdl")),
+                &build_address_setting(router_listen_text),
+                Some(Path::new("koshi-config/koshi.kdl")),
+                &RemoteListenSetting::Unset,
+            ),
+            None
+        );
+    }
 }
 
 #[test]
@@ -2456,8 +2488,8 @@ fn a_session_scope_reads_no_session_of_another_user() {
 }
 
 #[test]
-fn the_notes_compare_this_koshis_file_as_the_router_read_it() {
-    // The file on disk names another address than the one the router read.
+fn a_note_on_an_open_port_uses_the_setting_read_at_the_start() {
+    // The file on disk names another address than the one read at the start.
     let config_directory = TempDir::new().expect("this koshi's config directory");
     let config_file_path = config_directory.path().join("koshi.kdl");
     std::fs::write(
@@ -2468,22 +2500,212 @@ fn the_notes_compare_this_koshis_file_as_the_router_read_it() {
 
     let exchange = exchange_remote_access(
         Some(&config_file_path),
+        build_address_setting("192.0.2.20:7654"),
         None,
         vec![build_open_result(
             "192.0.2.20:7654",
             Some(Path::new("router-config/koshi.kdl")),
-            RemoteAddressSave::Saved,
-            build_address_setting("192.0.2.20:7654"),
+            RemoteAddressSave::Unneeded(build_address_setting("192.0.2.20:7654")),
         )],
     );
 
     assert_eq!(
         exchange.remote_ready.expect("the router answers"),
-        build_remote_ready_on(
-            "192.0.2.20:7654",
-            vec![RemoteListenNote::AddressSaved {
-                config_file_path: PathBuf::from("router-config/koshi.kdl"),
-            }]
+        build_remote_ready_on("192.0.2.20:7654", Vec::new())
+    );
+}
+
+#[test]
+fn two_config_files_that_disagree_ask_nothing_and_name_both_files_and_the_step() {
+    let config_file_path = PathBuf::from("koshi-config/koshi.kdl");
+    let router_config_file_path = PathBuf::from("router-config/koshi.kdl");
+    for (router_config_file_path, router_setting, startup_setting, expected_text) in [
+        (
+            Some(router_config_file_path.clone()),
+            RemoteListenSetting::Unset,
+            build_address_setting("127.0.0.1:7654"),
+            "the port stays closed. The running router reads router-config/koshi.kdl, which names \
+             no remote listen address; this koshi reads koshi-config/koshi.kdl, which names the \
+             remote listen address 127.0.0.1:7654. Write `remote-listen \"127.0.0.1:7654\"` in \
+             router-config/koshi.kdl, or delete the `remote-listen` line from \
+             koshi-config/koshi.kdl, then run `koshi share open`.",
+        ),
+        (
+            Some(router_config_file_path.clone()),
+            build_address_setting("0.0.0.0:7654"),
+            build_address_setting("127.0.0.1:7654"),
+            "the port stays closed. The running router reads router-config/koshi.kdl, which names \
+             the remote listen address 0.0.0.0:7654; this koshi reads koshi-config/koshi.kdl, \
+             which names the remote listen address 127.0.0.1:7654. Write `remote-listen \
+             \"127.0.0.1:7654\"` in router-config/koshi.kdl, or delete the `remote-listen` line \
+             from koshi-config/koshi.kdl, then run `koshi share open`.",
+        ),
+        (
+            Some(router_config_file_path),
+            RemoteListenSetting::Unset,
+            build_invalid_setting(),
+            "the port stays closed. The running router reads router-config/koshi.kdl, which names \
+             no remote listen address; this koshi reads koshi-config/koshi.kdl, which gives no \
+             remote listen address that can be used: line 2, column 1: ignored `remote-listen`; \
+             fix or delete that line. Fix koshi-config/koshi.kdl, then run `koshi share open`.",
+        ),
+        (
+            None,
+            RemoteListenSetting::Unset,
+            build_address_setting("127.0.0.1:7654"),
+            "the port stays closed. The running router reads no koshi.kdl; this koshi reads \
+             koshi-config/koshi.kdl, which names the remote listen address 127.0.0.1:7654. End \
+             the koshi router process, then run `koshi share open`. Every session keeps running, \
+             and the router that starts reads that file.",
+        ),
+    ] {
+        let exchange = exchange_remote_access(
+            Some(&config_file_path),
+            startup_setting.clone(),
+            Some(true),
+            vec![RouterResult::RemotePortConfigFilesDisagree {
+                config_file_path: router_config_file_path.clone(),
+                remote_listen_setting: router_setting.clone(),
+                remote_port: None,
+            }],
+        );
+
+        let remote_ready = exchange.remote_ready.expect("the router answers");
+        assert_eq!(
+            remote_ready,
+            RemoteReady::ConfigFilesDisagree {
+                router_config_file_path,
+                router_setting,
+                config_file_path: config_file_path.clone(),
+                configured_setting: startup_setting.clone(),
+                connect_target: None,
+            }
+        );
+        assert_eq!(exchange.asked_prompt_texts, Vec::<String>::new());
+        assert_eq!(
+            exchange.sent_requests,
+            vec![build_open_request(
+                Some(&config_file_path),
+                startup_setting,
+                false
+            )]
+        );
+        assert_eq!(
+            output::render_remote_ready(None, &remote_ready),
+            format!("{expected_text}\n")
+        );
+        assert_eq!(
+            output::render_remote_ready(Some("alice"), &remote_ready),
+            format!("{expected_text} This token cannot be used to connect until the port opens.\n")
+        );
+    }
+}
+
+#[test]
+fn a_port_that_does_not_move_for_two_config_files_is_named_with_its_connect_command() {
+    let remote_ready = exchange_remote_access(
+        Some(Path::new("koshi-config/koshi.kdl")),
+        build_address_setting("127.0.0.1:7654"),
+        None,
+        vec![RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path: Some(PathBuf::from("router-config/koshi.kdl")),
+            remote_listen_setting: build_address_setting("0.0.0.0:7654"),
+            remote_port: Some(build_remote_port("192.0.2.20:7654")),
+        }],
+    )
+    .remote_ready
+    .expect("the router answers");
+
+    assert_eq!(
+        output::render_remote_ready(Some("alice"), &remote_ready),
+        format!(
+            "the port did not move. The running router reads router-config/koshi.kdl, which names \
+             the remote listen address 0.0.0.0:7654; this koshi reads koshi-config/koshi.kdl, \
+             which names the remote listen address 127.0.0.1:7654. Write `remote-listen \
+             \"127.0.0.1:7654\"` in router-config/koshi.kdl, or delete the `remote-listen` line \
+             from koshi-config/koshi.kdl, then run `koshi share open`.\n\
+             the port is still open on 192.0.2.20:7654.\n{}",
+            build_one_address_remote_ready_text(" --save-as desk")
         )
+    );
+}
+
+#[test]
+fn a_disagreement_answer_to_a_koshi_with_no_config_file_is_an_error() {
+    let exchange = exchange_remote_access(
+        None,
+        RemoteListenSetting::Unset,
+        None,
+        vec![RouterResult::RemotePortConfigFilesDisagree {
+            config_file_path: None,
+            remote_listen_setting: RemoteListenSetting::Unset,
+            remote_port: None,
+        }],
+    );
+
+    let Err(CliError::IpcUnavailable { detail }) = exchange.remote_ready else {
+        panic!("expected IpcUnavailable, got {:?}", exchange.remote_ready);
+    };
+    assert_eq!(
+        detail,
+        "the router answered with an unexpected RemotePortConfigFilesDisagree reply"
+    );
+}
+
+#[test]
+fn a_line_added_while_the_question_waits_goes_out_with_the_approval() {
+    let config_directory = TempDir::new().expect("this koshi's config directory");
+    let config_file_path = config_directory.path().join("koshi.kdl");
+    let mut sent_requests = Vec::new();
+
+    let remote_ready = resolve_remote_access_ready(
+        Some(&config_file_path),
+        RemoteListenSetting::Unset,
+        Some("desk".to_string()),
+        |_| {
+            std::fs::write(
+                &config_file_path,
+                "version 2\nremote-listen \"127.0.0.1:7654\"\n",
+            )
+            .expect("the koshi.kdl is written");
+            Some(true)
+        },
+        |router_request_kind| {
+            sent_requests.push(router_request_kind);
+            Ok(if sent_requests.len() == 1 {
+                RouterResult::RemotePortQuestion {
+                    config_file_path: None,
+                }
+            } else {
+                RouterResult::RemotePortConfigFilesDisagree {
+                    config_file_path: None,
+                    remote_listen_setting: RemoteListenSetting::Unset,
+                    remote_port: None,
+                }
+            })
+        },
+    )
+    .expect("the router answers");
+
+    assert_eq!(
+        remote_ready,
+        RemoteReady::ConfigFilesDisagree {
+            router_config_file_path: None,
+            router_setting: RemoteListenSetting::Unset,
+            config_file_path: config_file_path.clone(),
+            configured_setting: build_address_setting("127.0.0.1:7654"),
+            connect_target: None,
+        }
+    );
+    assert_eq!(
+        sent_requests,
+        vec![
+            build_open_request(Some(&config_file_path), RemoteListenSetting::Unset, false),
+            build_open_request(
+                Some(&config_file_path),
+                build_address_setting("127.0.0.1:7654"),
+                true
+            ),
+        ]
     );
 }
