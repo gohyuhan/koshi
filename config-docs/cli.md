@@ -354,6 +354,14 @@ that another install started:
 koshi: this router has no request kind named OpenRemotePortFromConfigFiles; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end the router with: kill 5000; every session keeps running, and the next koshi command starts a router
 ```
 
+In the opposite case an older koshi sends a request that a newer router no longer
+has. The router then names the koshi to use. Example, for `koshi share open` of
+koshi 0.7.0 and a router of koshi 0.8.0:
+
+```text
+this router has no request kind named EnableRemote; it runs koshi 0.8.0 from /usr/local/bin/koshi, which is newer than the koshi that asked; use that koshi for it
+```
+
 `koshi update` and `koshi restart-servers` wait for a session as stated above,
 for at most 20 seconds per session, and do not wait for the router. `koshi
 server-version` and `koshi doctor` do not wait.

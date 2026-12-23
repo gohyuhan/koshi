@@ -43,15 +43,15 @@ use koshi_host::host_addresses::{self, HostAddress};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{
-    is_open_where_named, RemoteAddressSave, RemoteListenSetting, RemotePort, RouterConfigFile,
-    RouterRequestKind, RouterResult, DEFAULT_REMOTE_LISTEN_PORT,
+    is_bound_to_configured_address, RemoteAddressSave, RemoteListenSetting, RemotePort,
+    RouterConfigFile, RouterRequestKind, RouterResult, DEFAULT_REMOTE_LISTEN_PORT,
 };
 use koshi_ipc::wire::WireName;
 
 use crate::cli::{Expiry, SessionReference, ShareCommand};
 use crate::output::{ConfigMismatch, ConnectTarget, RemoteListenNote, RemoteReady};
 use crate::{output, prompt, targeting};
-use koshi_link::config::{load_remote_listen_setting, APP_CONFIG_FILE_NAME};
+use koshi_link::config::APP_CONFIG_FILE_NAME;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::{ipc_client, router_client};
@@ -481,6 +481,7 @@ fn resolve_remote_access_ready(
             remote_port,
             has_default_port_failed,
             config_file: router_config_file,
+            caller_setting,
         } => {
             let mut remote_listen_notes = Vec::new();
             if has_default_port_failed {
@@ -490,6 +491,7 @@ fn resolve_remote_access_ready(
                 remote_port.remote_listen_address,
                 router_config_file.as_deref(),
                 config_file_path,
+                &caller_setting,
             ));
             Ok(RemoteReady::On {
                 connect_target: build_connect_target(remote_port),
@@ -514,8 +516,8 @@ fn resolve_remote_access_ready(
 ///
 /// `router_config_file` is what the router answered: the file it reads, and
 /// whether it wrote the `remote-listen` line of that file. `config_file_path`
-/// is the `koshi.kdl` this koshi reads, which is read here when it is another
-/// file.
+/// is the `koshi.kdl` this koshi reads, and `caller_setting` is what the router
+/// read in it. No file is read here.
 ///
 /// A line that could not be written gives that one note. Else a saved line
 /// gives one note, and a file that does not name the open address gives one
@@ -524,6 +526,7 @@ fn list_config_file_notes(
     remote_listen_address: SocketAddr,
     router_config_file: Option<&RouterConfigFile>,
     config_file_path: Option<&Path>,
+    caller_setting: &RemoteListenSetting,
 ) -> Vec<RemoteListenNote> {
     let mut remote_listen_notes = Vec::new();
     let router_config_file_path =
@@ -549,19 +552,13 @@ fn list_config_file_notes(
             }
         },
     };
-    let configured_setting = match config_file_path {
-        Some(config_file_path) if router_config_file_path != Some(config_file_path) => {
-            load_remote_listen_setting(config_file_path)
-        }
-        _ => RemoteListenSetting::Unset,
-    };
     let config_mismatch = find_config_mismatch(
         Some(remote_listen_address),
         true,
         router_config_file_path,
         &router_setting,
         config_file_path,
-        &configured_setting,
+        caller_setting,
     );
     remote_listen_notes.extend(config_mismatch.map(RemoteListenNote::ConfigMismatched));
     remote_listen_notes
@@ -577,10 +574,10 @@ fn list_config_file_notes(
 /// and `configured_setting` is what its line says. It is not looked at when
 /// both read one file.
 ///
-/// A line agrees with an open port as [`is_open_where_named`] states, and with
-/// the address a router read at its start when both are equal. A file with no
-/// line agrees with a router that has no address. A line that is not valid
-/// never agrees.
+/// A line agrees with an open port as [`is_bound_to_configured_address`]
+/// states, and with the address a router read at its start when both are equal.
+/// A file with no line agrees with a router that has no address. A line that is
+/// not valid never agrees.
 ///
 /// 1. The router names no file: a `configured_setting` that does not agree is
 ///    [`ConfigMismatch::OtherFile`] with no router file.
@@ -608,7 +605,7 @@ pub(crate) fn find_config_mismatch(
         (RemoteListenSetting::Unset, None) => true,
         (RemoteListenSetting::Address(named_address), Some(router_listen_address)) => {
             if is_listening {
-                is_open_where_named(*named_address, router_listen_address)
+                is_bound_to_configured_address(router_listen_address, *named_address)
             } else {
                 *named_address == router_listen_address
             }

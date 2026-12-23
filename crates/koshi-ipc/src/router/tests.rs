@@ -11,7 +11,6 @@ use koshi_core::ids::SessionId;
 use super::*;
 use crate::plane::Plane;
 use crate::protocol::tests::{build_fixed_test_process_image_id, build_fixed_test_uuid};
-use crate::protocol::IpcErrorCode;
 
 /// A token holding a fixed secret.
 fn build_test_connection_token() -> ConnectionToken {
@@ -346,9 +345,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                     config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
                     address_save: RemoteAddressSave::Saved,
                 })),
+                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":"Saved"}}}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":"Saved"}},"caller_setting":"Unset"}}}}"#
             ),
         ),
         (
@@ -361,9 +361,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         save_error: "disk full".to_string(),
                     },
                 })),
+                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":true,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Failed":{{"save_error":"disk full"}}}}}}}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":true,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Failed":{{"save_error":"disk full"}}}}}},"caller_setting":"Unset"}}}}"#
             ),
         ),
         (
@@ -376,9 +377,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         config_error: "it is not valid".to_string(),
                     }),
                 })),
+                caller_setting: RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 0))),
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Invalid":{{"config_error":"it is not valid"}}}}}}}}}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Invalid":{{"config_error":"it is not valid"}}}}}}}},"caller_setting":{{"Address":"127.0.0.1:0"}}}}}}"#
             ),
         ),
         (
@@ -391,9 +393,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                         SocketAddr::from(([0, 0, 0, 0], 7654)),
                     )),
                 })),
+                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Address":"0.0.0.0:7654"}}}}}}}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":{{"config_file_path":"/home/user/.config/koshi/koshi.kdl","address_save":{{"Unneeded":{{"Address":"0.0.0.0:7654"}}}}}},"caller_setting":"Unset"}}}}"#
             ),
         ),
         (
@@ -401,9 +404,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 remote_port: remote_port.clone(),
                 has_default_port_failed: false,
                 config_file: None,
+                caller_setting: RemoteListenSetting::Unset,
             },
             format!(
-                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":null}}}}"#
+                r#"{{"RemotePortOpen":{{"remote_port":{remote_port_text},"has_default_port_failed":false,"config_file":null,"caller_setting":"Unset"}}}}"#
             ),
         ),
         (
@@ -434,8 +438,8 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
 }
 
 #[test]
-fn a_named_address_matches_an_open_port_by_address_scope_and_port_or_any_port_for_port_zero() {
-    for (named_text, open_text, is_match) in [
+fn a_bound_address_matches_a_configured_one_by_address_scope_and_port_or_any_port_for_port_zero() {
+    for (configured_text, bound_text, is_match) in [
         ("127.0.0.1:7654", "127.0.0.1:7654", true),
         ("127.0.0.1:0", "127.0.0.1:49152", true),
         ("[fe80::1%2]:7654", "[fe80::1%2]:7654", true),
@@ -445,14 +449,15 @@ fn a_named_address_matches_an_open_port_by_address_scope_and_port_or_any_port_fo
         ("127.0.0.1:0", "0.0.0.0:49152", false),
         ("[fe80::1%3]:7654", "[fe80::1%2]:7654", false),
         ("[fe80::1%3]:0", "[fe80::1%2]:7654", false),
+        ("127.0.0.1:49152", "127.0.0.1:0", false),
     ] {
         assert_eq!(
-            is_open_where_named(
-                named_text.parse().expect("an address literal"),
-                open_text.parse().expect("an address literal"),
+            is_bound_to_configured_address(
+                bound_text.parse().expect("an address literal"),
+                configured_text.parse().expect("an address literal"),
             ),
             is_match,
-            "{named_text} named, {open_text} open"
+            "{configured_text} configured, {bound_text} bound"
         );
     }
 }
@@ -669,6 +674,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 },
                 has_default_port_failed: false,
                 config_file: None,
+                caller_setting: RemoteListenSetting::Unset,
             },
             "RemotePortOpen",
         ),
@@ -1114,6 +1120,34 @@ fn an_unknown_kind_is_refused_by_name_once_the_gate_is_open() {
         IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
             message: "this router has no request kind named Rehome".to_string(),
+        }
+    );
+}
+
+#[test]
+fn an_older_caller_with_an_unknown_kind_is_told_which_koshi_to_use() {
+    let mut router_handshake =
+        RouterHandshake::from_connection_token(build_test_connection_token());
+    // koshi 0.5.0 to 0.7.0 speak version 3 alone.
+    router_handshake
+        .validate_request_kind(&RouterRequestKind::Hello {
+            minimum_protocol_version: 3,
+            maximum_protocol_version: 3,
+            connection_token: build_test_connection_token(),
+        })
+        .expect("the Hello is accepted");
+
+    let program_path = std::env::current_exe().expect("the path of this test program");
+    assert_eq!(
+        router_handshake.build_unknown_request_kind_error("EnableRemote"),
+        IpcErrorPayload {
+            code: IpcErrorCode::RequestFailed,
+            message: format!(
+                "this router has no request kind named EnableRemote; it runs koshi {} from {}, \
+                 which is newer than the koshi that asked; use that koshi for it",
+                env!("CARGO_PKG_VERSION"),
+                program_path.display()
+            ),
         }
     );
 }

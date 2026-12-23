@@ -28,10 +28,11 @@ use std::time::Duration;
 
 use koshi_core::compat::CONTROL_PROTOCOL;
 use koshi_core::ids::SessionId;
+use koshi_host::program_path::resolve_program_path;
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::{GateWords, VersionGate};
-use crate::protocol::{ConnectionToken, IpcErrorPayload, ProcessImageId};
+use crate::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use crate::remote_tokens::{TokenEntry, TokenScope};
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
@@ -120,19 +121,23 @@ pub enum RemoteAddressSave {
     },
 }
 
-/// Whether a port open on `open_address` is where `named_address` puts it:
-/// the same IP address, IPv6 scope and port, or any port when `named_address`
-/// names port `0`.
+/// Whether a listener bound to `bound_address` is where `configured_address`
+/// puts it: the same IP address, IPv6 scope and port, or any port when
+/// `configured_address` names port `0`.
 ///
-/// Example: `127.0.0.1:0` matches a port open on `127.0.0.1:49152`, and
-/// `[fe80::1%2]:7654` does not match one open on `[fe80::1%3]:7654`.
+/// Example: a listener bound to `127.0.0.1:49152` matches the configured
+/// `127.0.0.1:0`, and one bound to `[fe80::1%3]:7654` does not match the
+/// configured `[fe80::1%2]:7654`.
 #[must_use]
-pub fn is_open_where_named(named_address: SocketAddr, open_address: SocketAddr) -> bool {
-    let mut expected_address = named_address;
-    if named_address.port() == 0 {
-        expected_address.set_port(open_address.port());
+pub fn is_bound_to_configured_address(
+    bound_address: SocketAddr,
+    configured_address: SocketAddr,
+) -> bool {
+    let mut expected_address = configured_address;
+    if configured_address.port() == 0 {
+        expected_address.set_port(bound_address.port());
     }
-    expected_address == open_address
+    expected_address == bound_address
 }
 
 /// Which session a request means: the id, or the generated display name.
@@ -440,6 +445,11 @@ pub enum RouterResult {
         /// The `koshi.kdl` this router reads, or `None` when it has no config
         /// directory.
         config_file: Option<Box<RouterConfigFile>>,
+        /// What the `koshi.kdl` at `caller_config_file_path` of the request
+        /// said about `remote-listen` when the router decided the address.
+        /// [`Unset`](RemoteListenSetting::Unset) when the request names no
+        /// file, and when it names the file this router reads.
+        caller_setting: RemoteListenSetting,
     },
     /// Answers [`RouterRequestKind::OpenRemotePortFromConfigFiles`]: no `koshi.kdl`
     /// has a `remote-listen` line, no port is open, and the request carries no
@@ -544,9 +554,36 @@ impl RouterHandshake {
     /// same as any other kind arriving before a Hello. An open gate answers
     /// [`UnsupportedKind`](crate::protocol::IpcErrorCode::UnsupportedKind)
     /// naming it, and the connection keeps serving.
+    ///
+    /// A caller whose highest version is below [`ROUTER_PROTOCOL_VERSION`] runs
+    /// an older koshi. An open gate answers it
+    /// [`RequestFailed`](crate::protocol::IpcErrorCode::RequestFailed), and the
+    /// sentence also names the koshi this router runs. Example: `this router has
+    /// no request kind named EnableRemote; it runs koshi 0.8.0 from
+    /// /usr/local/bin/koshi, which is newer than the koshi that asked; use that
+    /// koshi for it`.
     #[must_use]
     pub fn build_unknown_request_kind_error(&self, request_kind_name: &str) -> IpcErrorPayload {
-        self.0.build_unknown_request_kind_error(request_kind_name)
+        let unknown_kind_refusal = self.0.build_unknown_request_kind_error(request_kind_name);
+        let is_caller_older = self
+            .get_agreed_protocol_version()
+            .is_some_and(|agreed_version| agreed_version < ROUTER_PROTOCOL_VERSION);
+        if !is_caller_older {
+            return unknown_kind_refusal;
+        }
+        let program_location = match resolve_program_path() {
+            Ok(program_path) => format!(" from {}", program_path.display()),
+            Err(_) => String::new(),
+        };
+        IpcErrorPayload {
+            code: IpcErrorCode::RequestFailed,
+            message: format!(
+                "{}; it runs koshi {}{program_location}, which is newer than the koshi that \
+                 asked; use that koshi for it",
+                unknown_kind_refusal.message,
+                env!("CARGO_PKG_VERSION")
+            ),
+        }
     }
 
     /// Check one incoming request kind against the connection's state.

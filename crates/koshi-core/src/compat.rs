@@ -110,6 +110,8 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `EnableRemote`, and the `RemotePortOpen`, `RemotePortQuestion` and
 /// `RemotePortRefused` answers in place of `RemoteEnabled`. A router speaking 3
 /// answers `OpenRemotePortFromConfigFiles` with the `UnsupportedKind` refusal.
+/// A router speaking 4 answers the `EnableRemote` of a caller that speaks 3 with
+/// the `RequestFailed` code, and its sentence names the koshi that router runs.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A

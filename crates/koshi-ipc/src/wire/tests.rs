@@ -947,6 +947,7 @@ fn sample_router_results() -> Vec<RouterResult> {
             },
             has_default_port_failed: false,
             config_file: None,
+            caller_setting: crate::router::RemoteListenSetting::Unset,
         },
         RouterResult::RemotePortQuestion {
             config_file_path: None,

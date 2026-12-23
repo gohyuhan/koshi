@@ -150,7 +150,7 @@ use koshi_ipc::remote_wire::{
     ForwardCredential, ForwardReturn, RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
 };
 use koshi_ipc::router::{
-    compute_router_socket_address, is_open_where_named, resolve_router_endpoint_path,
+    compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
     resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
     RemoteListenSetting, RemotePort, RouterConfigFile, RouterHandshake, RouterRequestKind,
     RouterResponse, RouterResult, SessionAddress, SessionSelector, SessionServerReady,
@@ -4041,8 +4041,8 @@ impl RouterConfigAccess {
     ///
     /// 1. The router's `koshi.kdl` names the address. When it has no
     ///    `remote-listen` line, the file at `caller_config_file_path` names it,
-    ///    if that is another file. Each file is read here, once the request is
-    ///    the one served.
+    ///    if that is another file. Both files are read here, once the request is
+    ///    the one served. An open port's answer carries what the caller's said.
     /// 2. `ask_dispatcher_to_open` carries that address to the dispatcher, which
     ///    opens the port as [`open_remote_port_from_config`] states. A file that
     ///    names no address that can be used goes as the refusal `<path> gives no
@@ -4072,18 +4072,18 @@ impl RouterConfigAccess {
             .as_deref()
             .map_or(RemoteListenSetting::Unset, load_remote_listen_setting);
         let other_config_file_path = caller_config_file_path.filter(|caller_config_file_path| {
-            router_setting == RemoteListenSetting::Unset
-                && config_file_path.as_ref() != Some(caller_config_file_path)
+            config_file_path.as_ref() != Some(caller_config_file_path)
         });
-        let named_address = match (&other_config_file_path, &config_file_path) {
-            (Some(other_config_file_path), _) => resolve_named_address(
-                &load_remote_listen_setting(other_config_file_path),
-                other_config_file_path,
-            ),
-            (None, Some(config_file_path)) => {
-                resolve_named_address(&router_setting, config_file_path)
-            }
-            (None, None) => Ok(None),
+        let caller_setting = other_config_file_path
+            .as_deref()
+            .map_or(RemoteListenSetting::Unset, load_remote_listen_setting);
+        let (deciding_setting, deciding_file_path) = match router_setting {
+            RemoteListenSetting::Unset => (&caller_setting, &other_config_file_path),
+            _ => (&router_setting, &config_file_path),
+        };
+        let named_address = match deciding_file_path {
+            Some(deciding_file_path) => resolve_named_address(deciding_setting, deciding_file_path),
+            None => Ok(None),
         };
         let OpenedRemotePort {
             remote_port,
@@ -4124,6 +4124,7 @@ impl RouterConfigAccess {
             remote_port,
             has_default_port_failed: port_change == RemotePortChange::OpenedOnFreePort,
             config_file,
+            caller_setting,
         })
     }
 }
@@ -4256,9 +4257,9 @@ pub(crate) enum RemotePortChange {
 /// Open the remote port on `requested_address`, and switch remote access on.
 ///
 /// - With a port open where `requested_address` puts it
-///   ([`is_open_where_named`]), or with `requested_address` `None`, the port
-///   stays. The record that opens the port on every start is written when this
-///   machine has none.
+///   ([`is_bound_to_configured_address`]), or with `requested_address` `None`,
+///   the port stays. The record that opens the port on every start is written
+///   when this machine has none.
 /// - With a port open on another address, that record is written first, and the
 ///   port moves as [`move_remote_listener`] states.
 /// - With no port open, the port is taken on `requested_address`, or as
@@ -4297,7 +4298,7 @@ fn open_remote_port(
         .serving_remote_listener
         .take_if(|serving_listener| {
             requested_address.is_some_and(|requested_address| {
-                !is_open_where_named(requested_address, serving_listener.listen_address)
+                !is_bound_to_configured_address(serving_listener.listen_address, requested_address)
             })
         });
     if let Some(serving_listener) = &remote_state.serving_remote_listener {

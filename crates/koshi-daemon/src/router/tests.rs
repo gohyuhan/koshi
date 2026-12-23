@@ -9654,11 +9654,13 @@ impl OpenRequestScene {
             .expect("the request is answered")
     }
 
-    /// The answer for a kept or opened `remote_port`.
+    /// The answer for a kept or opened `remote_port` to a caller whose file
+    /// says `caller_setting`.
     fn build_open_result(
         &self,
         remote_port: &RemotePort,
         address_save: RemoteAddressSave,
+        caller_setting: RemoteListenSetting,
     ) -> RouterResult {
         RouterResult::RemotePortOpen {
             remote_port: remote_port.clone(),
@@ -9667,6 +9669,7 @@ impl OpenRequestScene {
                 config_file_path: self.config_file_path.clone(),
                 address_save,
             })),
+            caller_setting,
         }
     }
 
@@ -9717,6 +9720,7 @@ fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
                 config_file_path: scene.config_file_path.clone(),
                 address_save: RemoteAddressSave::Saved,
             })),
+            caller_setting: RemoteListenSetting::Unset,
         }
     );
     assert_eq!(
@@ -9730,7 +9734,8 @@ fn an_approved_open_request_opens_every_ipv4_address_and_saves_the_line() {
             &remote_port,
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
                 remote_port.remote_listen_address
-            ))
+            )),
+            RemoteListenSetting::Unset
         ),
         "a second command gets the port of the first"
     );
@@ -9755,7 +9760,8 @@ fn an_approval_opens_the_address_a_line_names_by_then() {
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
                 [127, 0, 0, 1],
                 0
-            ))))
+            )))),
+            RemoteListenSetting::Unset
         )
     );
     assert_eq!(
@@ -9775,7 +9781,8 @@ fn a_line_that_was_deleted_keeps_the_port_and_stays_deleted() {
             scene.serve(is_default_port_approved),
             scene.build_open_result(
                 &remote_port,
-                RemoteAddressSave::Unneeded(RemoteListenSetting::Unset)
+                RemoteAddressSave::Unneeded(RemoteListenSetting::Unset),
+                RemoteListenSetting::Unset
             )
         );
     }
@@ -9864,7 +9871,11 @@ fn the_callers_file_names_the_address_only_when_the_routers_has_no_line() {
     let saved_setting = RemoteListenSetting::Address(remote_port.remote_listen_address);
     assert_eq!(
         open_result,
-        scene.build_open_result(&remote_port, RemoteAddressSave::Saved)
+        scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Saved,
+            RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        )
     );
     assert_eq!(
         load_remote_listen_setting(&scene.config_file_path),
@@ -9950,7 +9961,8 @@ fn a_line_that_cannot_be_written_leaves_the_port_open_and_says_why() {
             &remote_port,
             RemoteAddressSave::Failed {
                 save_error: save_error.clone(),
-            }
+            },
+            RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         )
     );
     assert_serves(&scene.remote_state, Some(&remote_port));
@@ -9977,9 +9989,56 @@ fn a_line_that_is_there_needs_no_write_in_a_folder_that_takes_none() {
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,
                 0
-            ))))
+            )))),
+            RemoteListenSetting::Unset
         )
     );
+}
+
+#[test]
+fn a_named_address_in_the_routers_file_opens_and_the_answer_carries_the_callers_setting() {
+    for (caller_config_text, expected_caller_setting) in [
+        (
+            "version 2\nremote-listen \"192.0.2.20:7654\"\n",
+            RemoteListenSetting::Address(SocketAddr::from(([192, 0, 2, 20], 7654))),
+        ),
+        (
+            "version 2\nremote-listen \"desk:7654\"\n",
+            RemoteListenSetting::Invalid {
+                config_error: "its `remote-listen` line is not valid: `desk:7654` is not an IP \
+                               address and port, such as `192.0.2.20:7654`; fix or delete that \
+                               line"
+                    .to_string(),
+            },
+        ),
+    ] {
+        let mut scene = OpenRequestScene::with_no_port_open();
+        write_koshi_config(
+            &scene.config_directory,
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+        );
+        write_koshi_config(
+            scene
+                .caller_config_file_path
+                .parent()
+                .expect("the caller's folder"),
+            caller_config_text,
+        );
+
+        let open_result = scene.serve(false);
+
+        assert_eq!(
+            open_result,
+            scene.build_open_result(
+                &scene.get_open_port(),
+                RemoteAddressSave::Unneeded(RemoteListenSetting::Address(SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    0
+                )))),
+                expected_caller_setting
+            )
+        );
+    }
 }
 
 #[test]
@@ -10030,6 +10089,10 @@ fn a_router_with_no_config_directory_opens_the_callers_address_and_saves_nothing
             remote_port: scene.get_open_port(),
             has_default_port_failed: false,
             config_file: None,
+            caller_setting: RemoteListenSetting::Address(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                0
+            ))),
         }
     );
 }
@@ -10082,7 +10145,11 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
 
     assert_eq!(
         first_result,
-        Some(scene.build_open_result(&remote_port, RemoteAddressSave::Saved))
+        Some(scene.build_open_result(
+            &remote_port,
+            RemoteAddressSave::Saved,
+            RemoteListenSetting::Unset
+        ))
     );
     assert_eq!(
         second_address_receiver.try_recv(),
@@ -10094,7 +10161,8 @@ fn a_second_open_request_waits_for_the_first_and_reads_the_line_it_saved() {
             &remote_port,
             RemoteAddressSave::Unneeded(RemoteListenSetting::Address(
                 remote_port.remote_listen_address
-            ))
+            )),
+            RemoteListenSetting::Unset
         ))
     );
 }
@@ -10256,12 +10324,17 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
         remote_port,
         has_default_port_failed: false,
         config_file: Some(router_config_file),
+        caller_setting,
     }) = open_result
     else {
         panic!("the port opens, got {open_result:?}");
     };
     assert_eq!(remote_port.remote_listen_address, open_address);
     assert_eq!(router_config_file.address_save, RemoteAddressSave::Saved);
+    assert_eq!(
+        caller_setting,
+        RemoteListenSetting::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    );
     assert_eq!(
         load_remote_listen_setting(&config_file_path),
         RemoteListenSetting::Address(open_address)

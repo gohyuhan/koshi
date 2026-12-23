@@ -96,10 +96,13 @@ fn read_served_address(runtime_directory: &Path) -> Option<SocketAddr> {
     match send_router_request(&mut router_connection, RouterRequestKind::RemoteStatus) {
         RouterResult::RemoteStatus {
             is_listening: true,
-            remote_listen_address,
+            remote_listen_address: Some(remote_listen_address),
             ..
-        } => remote_listen_address,
-        RouterResult::RemoteStatus { .. } => None,
+        } => Some(remote_listen_address),
+        RouterResult::RemoteStatus {
+            is_listening: false,
+            ..
+        } => None,
         unexpected_router_result => panic!("a status answer, got {unexpected_router_result:?}"),
     }
 }
