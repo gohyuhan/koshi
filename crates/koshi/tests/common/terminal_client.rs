@@ -45,14 +45,14 @@ impl TerminalKoshiCommand {
 
     /// Everything the command wrote to its terminal so far, as text.
     pub fn read_terminal_text(&self) -> String {
-        decode_terminal_text(&self.terminal_output.read())
+        decode_terminal_text(&self.terminal_output.read_output_bytes())
     }
 
     /// Wait until [`read_terminal_text`](Self::read_terminal_text) holds
-    /// `expected_text`, as [`TerminalOutput::wait_until`] waits.
+    /// `expected_text`, as [`TerminalOutput::wait_for_output_bytes`] waits.
     pub fn wait_for_terminal_text(&self, expected_text: &str) {
         self.terminal_output
-            .wait_until(&format!("showed {expected_text:?}"), |output_bytes| {
+            .wait_for_output_bytes(&format!("showed {expected_text:?}"), |output_bytes| {
                 decode_terminal_text(output_bytes).contains(expected_text)
             });
     }
@@ -156,7 +156,7 @@ pub fn start_terminal_koshi_command(
             if read_byte_count == 0 {
                 return;
             }
-            reader_output.append(&read_bytes[..read_byte_count]);
+            reader_output.append_output_bytes(&read_bytes[..read_byte_count]);
         }
     });
     TerminalKoshiCommand {

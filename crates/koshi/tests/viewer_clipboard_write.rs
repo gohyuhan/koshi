@@ -151,7 +151,10 @@ fn a_mac_client_at_its_own_screen_writes_a_pane_copy_with_pbcopy_and_no_osc_52()
         "en_US.UTF-8 -pboard general"
     );
     assert!(!has_osc52_sequence(
-        &copying_session.terminal_client.terminal_output.read()
+        &copying_session
+            .terminal_client
+            .terminal_output
+            .read_output_bytes()
     ));
 }
 
@@ -164,13 +167,13 @@ fn a_client_in_an_ssh_login_writes_a_pane_copy_as_osc_52_and_runs_no_pbcopy() {
         &[("SSH_CONNECTION", OsStr::new("192.0.2.1 50000 192.0.2.2 22"))],
     );
 
-    copying_session.terminal_client.terminal_output.wait_until(
-        "held the OSC 52 copy",
-        |terminal_output_bytes| {
+    copying_session
+        .terminal_client
+        .terminal_output
+        .wait_for_output_bytes("held the OSC 52 copy", |terminal_output_bytes| {
             terminal_output_bytes
                 .windows(HELLO_COPY_BYTES.len())
                 .any(|window| window == HELLO_COPY_BYTES)
-        },
-    );
+        });
     assert!(!home_directory.path().join("arguments.txt").exists());
 }

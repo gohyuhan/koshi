@@ -416,14 +416,13 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
         &[],
     );
     // The client starts its signal watch before it writes its terminal modes.
-    terminal_attaching_client.terminal_output.wait_until(
-        "entered the client's modes",
-        |terminal_output_bytes| {
+    terminal_attaching_client
+        .terminal_output
+        .wait_for_output_bytes("entered the client's modes", |terminal_output_bytes| {
             terminal_output_bytes
                 .windows(APPLICATION_MODE_SETUP_BYTES.len())
                 .any(|window| window == APPLICATION_MODE_SETUP_BYTES)
-        },
-    );
+        });
 
     let client_process_id =
         libc::pid_t::try_from(terminal_attaching_client.running_client.child_process.id())
@@ -440,7 +439,7 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     assert_eq!(exit_status.signal(), Some(libc::SIGTERM));
     terminal_attaching_client
         .terminal_output
-        .wait_until("ended with the mode cleanup", |terminal_output_bytes| {
+        .wait_for_output_bytes("ended with the mode cleanup", |terminal_output_bytes| {
             terminal_output_bytes.ends_with(APPLICATION_MODE_CLEANUP_BYTES)
         });
 }

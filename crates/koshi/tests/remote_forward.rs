@@ -2146,7 +2146,6 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
             &mut router_connection,
             RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: false,
-                command_config_file: None,
             },
         ) {
             RouterResult::RemotePortOpen {

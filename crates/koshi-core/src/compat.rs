@@ -107,10 +107,9 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// caller adds the koshi that router runs to its sentence.
 ///
 /// Version 4 has the `OpenConfiguredRemotePort` request in place of
-/// `EnableRemote`, and the `RemotePortOpen`, `RemotePortQuestion`,
-/// `RemotePortConfigFilesDisagree` and `RemotePortRefused` answers in place of
-/// `RemoteEnabled`. A router speaking 3 answers `OpenConfiguredRemotePort` with
-/// the `UnsupportedKind` refusal.
+/// `EnableRemote`, and the `RemotePortOpen`, `RemotePortQuestion` and
+/// `RemotePortRefused` answers in place of `RemoteEnabled`. A router speaking 3
+/// answers `OpenConfiguredRemotePort` with the `UnsupportedKind` refusal.
 /// A router speaking 4 answers the `EnableRemote` of a caller that speaks 3 with
 /// the `RequestFailed` code, and its sentence names the koshi that router runs.
 ///

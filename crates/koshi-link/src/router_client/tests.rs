@@ -1298,32 +1298,6 @@ fn a_lookup_refused_while_the_router_restarts_is_asked_again_of_the_restarted_ro
 }
 
 #[test]
-fn a_request_that_goes_out_again_after_a_restart_is_built_again() {
-    let runtime_directory = build_test_runtime_directory();
-    let router_thread = spawn_fake_router(
-        runtime_directory.path(),
-        vec![
-            RouterScript::AcceptAndAnswer(RouterResult::Error(IpcErrorPayload {
-                code: IpcErrorCode::RequestFailed,
-                message: ROUTER_RESTARTING_MESSAGE.to_string(),
-            })),
-            RouterScript::AcceptAndAnswer(RouterResult::Revoked(Vec::new())),
-        ],
-    );
-    let mut build_count = 0;
-
-    let router_result = submit_built_router_request(runtime_directory.path(), || {
-        build_count += 1;
-        RouterRequestKind::RemoteStatus
-    })
-    .expect("the restarted router answers");
-
-    assert_eq!(router_result, RouterResult::Revoked(Vec::new()));
-    assert_eq!(build_count, 2);
-    router_thread.join().expect("the stand-in router exits");
-}
-
-#[test]
 fn a_router_refusing_this_builds_protocol_version_that_wrote_no_program_file_names_restart_servers()
 {
     let runtime_directory = build_test_runtime_directory();

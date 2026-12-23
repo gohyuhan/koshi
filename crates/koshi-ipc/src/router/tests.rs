@@ -288,23 +288,9 @@ fn the_remote_access_requests_keep_their_wire_bytes() {
             request_id: 10,
             request_kind: RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: true,
-                command_config_file: None,
             },
         }),
-        r#"{"request_id":10,"request_kind":{"OpenConfiguredRemotePort":{"is_default_port_approved":true,"command_config_file":null}}}"#
-    );
-    assert_eq!(
-        serialize_test_wire_message(&RouterRequest {
-            request_id: 11,
-            request_kind: RouterRequestKind::OpenConfiguredRemotePort {
-                is_default_port_approved: false,
-                command_config_file: Some(CommandConfigFile {
-                    config_file_path: PathBuf::from("/home/user/.config/koshi/koshi.kdl"),
-                    remote_listen_setting: RemoteListenSetting::Unset,
-                }),
-            },
-        }),
-        r#"{"request_id":11,"request_kind":{"OpenConfiguredRemotePort":{"is_default_port_approved":false,"command_config_file":{"config_file_path":"/home/user/.config/koshi/koshi.kdl","remote_listen_setting":"Unset"}}}}"#
+        r#"{"request_id":10,"request_kind":{"OpenConfiguredRemotePort":{"is_default_port_approved":true}}}"#
     );
 }
 
@@ -425,23 +411,14 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
             r#"{"RemotePortQuestion":{"config_file_path":null}}"#.to_string(),
         ),
         (
-            RouterResult::RemotePortConfigFilesDisagree {
-                config_file_path: None,
-                remote_listen_setting: RemoteListenSetting::Unset,
-                remote_port: Some(remote_port.clone()),
-            },
-            format!(
-                r#"{{"RemotePortConfigFilesDisagree":{{"config_file_path":null,"remote_listen_setting":"Unset","remote_port":{remote_port_text}}}}}"#
-            ),
-        ),
-        (
             RouterResult::RemotePortRefused {
                 open_refusal: "in use".to_string(),
                 is_remote_access_enabled: true,
                 remote_port: Some(remote_port),
+                config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
             },
             format!(
-                r#"{{"RemotePortRefused":{{"open_refusal":"in use","is_remote_access_enabled":true,"remote_port":{remote_port_text}}}}}"#
+                r#"{{"RemotePortRefused":{{"open_refusal":"in use","is_remote_access_enabled":true,"remote_port":{remote_port_text},"config_file_path":"/home/user/.config/koshi/koshi.kdl"}}}}"#
             ),
         ),
     ] {
@@ -596,7 +573,6 @@ fn every_request_kind_names_itself_without_its_payload() {
     assert_eq!(
         RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
-            command_config_file: None,
         }
         .get_request_kind_name(),
         "OpenConfiguredRemotePort"
@@ -635,7 +611,6 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
-            command_config_file: None,
         },
         RouterRequestKind::ListForwards,
         RouterRequestKind::CloseForward { forward_id: None },
@@ -702,18 +677,11 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             "RemotePortQuestion",
         ),
         (
-            RouterResult::RemotePortConfigFilesDisagree {
-                config_file_path: None,
-                remote_listen_setting: RemoteListenSetting::Unset,
-                remote_port: None,
-            },
-            "RemotePortConfigFilesDisagree",
-        ),
-        (
             RouterResult::RemotePortRefused {
                 open_refusal: "in use".to_string(),
                 is_remote_access_enabled: false,
                 remote_port: None,
+                config_file_path: None,
             },
             "RemotePortRefused",
         ),
@@ -1343,7 +1311,6 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         (
             RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: false,
-                command_config_file: None,
             },
             "OpenConfiguredRemotePort",
         ),
@@ -1597,7 +1564,7 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
 fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
     // The fields are the ones `OpenConfiguredRemotePort` has: a name this
     // build took for it would decode.
-    let request_fields = r#"{"is_default_port_approved":true,"command_config_file":null}"#;
+    let request_fields = r#"{"is_default_port_approved":true}"#;
     for request_name in [
         "EnableRemote",
         "OpenRemotePort",
@@ -1618,73 +1585,16 @@ fn an_open_request_with_another_name_is_a_kind_this_build_does_not_have() {
 }
 
 #[test]
-fn an_open_request_that_leaves_a_field_out_does_not_decode() {
-    for (request_fields, missing_field_name) in [
-        (
-            r#"{"command_config_file":null}"#,
-            "is_default_port_approved",
-        ),
-        (
-            r#"{"is_default_port_approved":true}"#,
-            "command_config_file",
-        ),
-    ] {
-        let request_text = format!(
-            r#"{{"request_id":1,"request_kind":{{"OpenConfiguredRemotePort":{request_fields}}}}}"#
-        );
+fn an_open_request_that_leaves_the_approval_out_does_not_decode() {
+    let decode_error = serde_json::from_str::<RouterRequest<MaybeKnown<RouterRequestKind>>>(
+        r#"{"request_id":1,"request_kind":{"OpenConfiguredRemotePort":{}}}"#,
+    )
+    .expect_err("the request does not decode");
 
-        let decode_error =
-            serde_json::from_str::<RouterRequest<MaybeKnown<RouterRequestKind>>>(&request_text)
-                .expect_err("the request does not decode");
-
-        assert!(
-            decode_error
-                .to_string()
-                .starts_with(&format!("missing field `{missing_field_name}`")),
-            "{decode_error}"
-        );
-    }
-}
-
-#[test]
-fn a_commands_file_disagrees_only_as_another_file_with_another_line() {
-    let named_setting = RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 7654)));
-    let other_setting = RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654)));
-    let invalid_setting = RemoteListenSetting::Invalid {
-        config_error: "it is not valid".to_string(),
-    };
-    let router_path = Path::new("/home/user/.config/koshi/koshi.kdl");
-    let command_path = Path::new("/home/user/work/koshi/koshi.kdl");
-    for (router_config_file_path, router_setting, command_setting, has_disagreement) in [
-        (Some(router_path), &other_setting, &named_setting, true),
-        (
-            Some(router_path),
-            &RemoteListenSetting::Unset,
-            &named_setting,
-            true,
-        ),
-        (None, &RemoteListenSetting::Unset, &named_setting, true),
-        (Some(router_path), &named_setting, &invalid_setting, true),
-        (Some(router_path), &named_setting, &named_setting, false),
-        (
-            Some(router_path),
-            &named_setting,
-            &RemoteListenSetting::Unset,
-            false,
-        ),
-        (Some(router_path), &invalid_setting, &named_setting, false),
-        (Some(command_path), &other_setting, &named_setting, false),
-    ] {
-        let command_config_file = CommandConfigFile {
-            config_file_path: command_path.to_path_buf(),
-            remote_listen_setting: command_setting.clone(),
-        };
-
-        assert_eq!(
-            command_config_file
-                .has_router_file_disagreement(router_config_file_path, router_setting),
-            has_disagreement,
-            "{router_config_file_path:?}, {router_setting:?}, {command_setting:?}"
-        );
-    }
+    assert!(
+        decode_error
+            .to_string()
+            .starts_with("missing field `is_default_port_approved`"),
+        "{decode_error}"
+    );
 }

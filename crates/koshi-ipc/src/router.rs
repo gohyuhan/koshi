@@ -94,45 +94,6 @@ pub enum RemoteListenSetting {
     },
 }
 
-/// The `koshi.kdl` that the command which sends one
-/// [`RouterRequestKind::OpenConfiguredRemotePort`] reads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandConfigFile {
-    /// The absolute path of the file. The file can be absent.
-    #[serde(with = "crate::local_path")]
-    pub config_file_path: PathBuf,
-    /// What its `remote-listen` line says.
-    pub remote_listen_setting: RemoteListenSetting,
-}
-
-impl CommandConfigFile {
-    /// Whether this file disagrees with the `koshi.kdl` of the router: the two
-    /// are different files, and the `remote-listen` line of this one does not
-    /// say what `router_setting` says. A router opens and moves no port for a
-    /// command whose file disagrees.
-    ///
-    /// `router_config_file_path` is the file the router reads, or `None` when
-    /// it reads none, and `router_setting` is what its line says. A file with
-    /// no line disagrees with nothing. Nothing disagrees with a
-    /// `router_setting` that is [`RemoteListenSetting::Invalid`], which the
-    /// router refuses on its own.
-    ///
-    /// Example: a command's file that names `127.0.0.1:7654` disagrees with
-    /// another file that names `0.0.0.0:7654`, and with another file that has no
-    /// line.
-    #[must_use]
-    pub fn has_router_file_disagreement(
-        &self,
-        router_config_file_path: Option<&Path>,
-        router_setting: &RemoteListenSetting,
-    ) -> bool {
-        router_config_file_path != Some(&self.config_file_path)
-            && self.remote_listen_setting != RemoteListenSetting::Unset
-            && self.remote_listen_setting != *router_setting
-            && !matches!(router_setting, RemoteListenSetting::Invalid { .. })
-    }
-}
-
 /// The `koshi.kdl` a router reads, once it served one
 /// [`RouterRequestKind::OpenConfiguredRemotePort`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,11 +247,6 @@ pub enum RouterRequestKind {
     /// `remote-listen` line of the router's `koshi.kdl` names. The router reads
     /// the line when it serves this request. It reads no other `koshi.kdl`.
     ///
-    /// When `command_config_file` is another file, and its `remote-listen` line
-    /// does not say what the router's file says, no port opens or moves. The
-    /// answer is then [`RouterResult::RemotePortConfigFilesDisagree`]. A file
-    /// with no line disagrees with nothing.
-    ///
     /// A port that is open on another address moves to the named one, and its
     /// open connections stay. When the named address cannot be opened, the port
     /// stays open where it was, except in one case: both addresses name one
@@ -308,10 +264,6 @@ pub enum RouterRequestKind {
         /// `0.0.0.0` at [`DEFAULT_REMOTE_LISTEN_PORT`], or at a free port when
         /// that one cannot be opened.
         is_default_port_approved: bool,
-        /// The `koshi.kdl` the command reads, or `None` when it has no config
-        /// directory. A request without the field does not decode.
-        #[serde(deserialize_with = "Option::deserialize")]
-        command_config_file: Option<CommandConfigFile>,
     },
     /// List the forward records this router holds.
     ListForwards,
@@ -495,22 +447,6 @@ pub enum RouterResult {
         #[serde(default, with = "crate::local_path::optional")]
         config_file_path: Option<PathBuf>,
     },
-    /// Answers [`RouterRequestKind::OpenConfiguredRemotePort`]: the port would
-    /// open or move, and the `koshi.kdl` the command reads is another file whose
-    /// `remote-listen` line does not say what this router's file says. Nothing
-    /// changed.
-    RemotePortConfigFilesDisagree {
-        /// The `koshi.kdl` this router reads, or `None` when it has no config
-        /// directory.
-        #[serde(with = "crate::local_path::optional")]
-        config_file_path: Option<PathBuf>,
-        /// What the `remote-listen` line of that file says. Never
-        /// [`RemoteListenSetting::Invalid`], which is
-        /// [`RouterResult::RemotePortRefused`].
-        remote_listen_setting: RemoteListenSetting,
-        /// The port that is still open, or `None` when none is.
-        remote_port: Option<RemotePort>,
-    },
     /// Answers [`RouterRequestKind::OpenConfiguredRemotePort`]: the port did not
     /// open on the address, or `koshi.kdl` names none that can be used.
     /// `koshi.kdl` is unchanged.
@@ -521,6 +457,10 @@ pub enum RouterResult {
         is_remote_access_enabled: bool,
         /// The port that is still open, or `None` when none is.
         remote_port: Option<RemotePort>,
+        /// The `koshi.kdl` this router reads, or `None` when it has no config
+        /// directory.
+        #[serde(with = "crate::local_path::optional")]
+        config_file_path: Option<PathBuf>,
     },
     /// Answers [`RouterRequestKind::ListForwards`]: every forward record
     /// this router holds.
@@ -776,7 +716,6 @@ impl WireVariants for RouterResult {
         "RemoteStatus",
         "RemotePortOpen",
         "RemotePortQuestion",
-        "RemotePortConfigFilesDisagree",
         "RemotePortRefused",
         "ForwardsListed",
         "ForwardsClosed",
@@ -799,7 +738,6 @@ impl WireName for RouterResult {
             RouterResult::RemoteStatus { .. } => "RemoteStatus",
             RouterResult::RemotePortOpen { .. } => "RemotePortOpen",
             RouterResult::RemotePortQuestion { .. } => "RemotePortQuestion",
-            RouterResult::RemotePortConfigFilesDisagree { .. } => "RemotePortConfigFilesDisagree",
             RouterResult::RemotePortRefused { .. } => "RemotePortRefused",
             RouterResult::ForwardsListed { .. } => "ForwardsListed",
             RouterResult::ForwardsClosed { .. } => "ForwardsClosed",

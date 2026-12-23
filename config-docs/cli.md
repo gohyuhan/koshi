@@ -1347,18 +1347,19 @@ connect to it, and `koshi share open` exits 1.
 
 A router can read another `koshi.kdl` than the `koshi` command you run, because
 it reads the file of the environment that started it. Only the router's file
-gives the address of the port. When the command's file has a `remote-listen` line
-that does not say the same, no port opens and no port moves. `koshi share open`
-then names both files and the step that makes them agree, and exits 1. A port
-that is already open where the router's file names it stays open: `koshi share
-open` prints the commands that connect to it, names both files, and exits 0.
-Example of a port that did not open, for a router that reads
-`/home/user/.config/koshi/koshi.kdl` and a command that runs with
-`XDG_CONFIG_HOME=/home/user/work`:
+gives the address of the port. A `remote-listen` line in the command's file does
+nothing. When the two files differ, `koshi share open` and `koshi share grant`
+name both on standard error, before the question and before the port's address.
+Two paths that lead to one file, such as a symbolic link, count as one file.
+Example, for a router that reads `/home/user/.config/koshi/koshi.kdl` and a
+command that runs with `XDG_CONFIG_HOME=/home/user/work`:
 
 ```text
-koshi: the port stays closed. The running router reads /home/user/.config/koshi/koshi.kdl, which names the remote listen address 0.0.0.0:7654; this koshi reads /home/user/work/koshi/koshi.kdl, which names the remote listen address 127.0.0.1:7654. To make the two files agree, write `remote-listen "127.0.0.1:7654"` in /home/user/.config/koshi/koshi.kdl, or delete the `remote-listen` line from /home/user/work/koshi/koshi.kdl, then run `koshi share open`.
+koshi: the running router reads /home/user/.config/koshi/koshi.kdl, not /home/user/work/koshi/koshi.kdl, and only the router's file sets the remote port
 ```
+
+To change the port, edit `remote-listen` in the router's file, then run `koshi
+share open`.
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:
@@ -2206,12 +2207,11 @@ names no address any more, the help is `run: koshi restart-servers`, which
 closes the port. When the line is not valid, or the file cannot be read or
 parsed, the reason says what is wrong, and the help reads `fix the problem in
 <the file>, then run: koshi share open`. When the router reads another
-`koshi.kdl` than `koshi doctor`, and the `remote-listen` line of the file that
-`koshi doctor` reads does not say the same, the reason names both files. The help
-reads ``write `remote-listen "127.0.0.1:7654"` in <the router's file>, or delete
-the `remote-listen` line from <the other file>, then run: koshi share open``. When
-the line of that other file is not valid, the help reads `fix <the other file>,
-then run: koshi share open`.
+`koshi.kdl` than `koshi doctor`, the row is `warn`, and the reason ends with both
+files: `the running router reads <the router's file>, not <the other file>, and
+only the router's file sets the remote port`. A row with no other help then reads
+``to change the remote port, edit `remote-listen` in <the router's file>, then
+run: koshi share open``.
 
 A row whose `reason` is shortened to fit the table carries the whole text in a
 `detail` field, which `--format json` prints and the table leaves out. Every

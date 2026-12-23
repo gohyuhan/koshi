@@ -283,13 +283,17 @@ fn share_open_after_the_line_was_deleted_keeps_the_port_and_does_not_write_the_l
 }
 
 #[test]
-fn share_open_opens_nothing_until_the_routers_file_and_the_commands_file_name_one_address() {
+fn share_open_opens_the_port_of_the_routers_file_whatever_the_commands_file_says() {
     let router_home_directory = build_short_test_directory();
     let command_home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(router_home_directory.path());
     let router_config_file_path = resolve_config_file_path(router_home_directory.path());
     let command_config_file_path = resolve_config_file_path(command_home_directory.path());
     write_remote_listen_config(router_home_directory.path(), None);
+    write_remote_listen_config(
+        command_home_directory.path(),
+        Some(find_free_loopback_address()),
+    );
     let _router = start_router_process(router_home_directory.path(), &runtime_directory);
     let run_share_open = || {
         build_koshi_command_under_home(command_home_directory.path())
@@ -298,70 +302,77 @@ fn share_open_opens_nothing_until_the_routers_file_and_the_commands_file_name_on
             .output()
             .expect("the koshi binary runs")
     };
+    let other_file_line = format!(
+        "koshi: the running router reads {}, not {}, and only the router's file sets the remote \
+         port\n",
+        router_config_file_path.display(),
+        command_config_file_path.display()
+    );
+
+    // The router's file has no line, and there is no terminal to ask in.
+    let unasked_output = run_share_open();
+    assert_eq!(
+        String::from_utf8_lossy(&unasked_output.stderr),
+        format!(
+            "{other_file_line}koshi: koshi.kdl names no remote listen address, and there is no \
+             terminal to ask in. Add `remote-listen \"0.0.0.0:7654\"` to {}, then run `koshi \
+             share open`.\n",
+            router_config_file_path.display()
+        )
+    );
+    assert_eq!(unasked_output.status.code(), Some(RUNTIME_ACTION_EXIT_CODE));
+    let router_status = send_router_request(
+        &mut connect_to_router(&runtime_directory),
+        RouterRequestKind::RemoteStatus,
+    );
+    assert!(
+        matches!(
+            router_status,
+            RouterResult::RemoteStatus {
+                is_listening: false,
+                ..
+            }
+        ),
+        "{router_status:?}"
+    );
 
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        let command_address = find_free_loopback_address();
-        let router_address = SocketAddr::from(([0, 0, 0, 0], command_address.port()));
-        write_remote_listen_config(command_home_directory.path(), Some(command_address));
-
-        for (router_line_address, router_file_fact) in [
-            (None, "names no remote listen address".to_string()),
-            (
-                Some(router_address),
-                format!("names the remote listen address {router_address}"),
-            ),
-        ] {
-            write_remote_listen_config(router_home_directory.path(), router_line_address);
-
-            let refused_output = run_share_open();
-
-            assert_eq!(
-                String::from_utf8_lossy(&refused_output.stderr),
-                format!(
-                    "koshi: the port stays closed. The running router reads {}, which \
-                     {router_file_fact}; this koshi reads {}, which names the remote listen \
-                     address {command_address}. To make the two files agree, write \
-                     `remote-listen \"{command_address}\"` in {}, or delete the `remote-listen` \
-                     line from {}, then run `koshi share open`.\n",
-                    router_config_file_path.display(),
-                    command_config_file_path.display(),
-                    router_config_file_path.display(),
-                    command_config_file_path.display()
-                )
-            );
-            assert_eq!(String::from_utf8_lossy(&refused_output.stdout), "");
-            assert_eq!(refused_output.status.code(), Some(RUNTIME_ACTION_EXIT_CODE));
-            let router_status = send_router_request(
-                &mut connect_to_router(&runtime_directory),
-                RouterRequestKind::RemoteStatus,
-            );
-            assert!(
-                matches!(
-                    router_status,
-                    RouterResult::RemoteStatus {
-                        is_listening: false,
-                        ..
-                    }
-                ),
-                "{router_status:?}"
-            );
-        }
-
-        // The first step the message names.
-        write_remote_listen_config(router_home_directory.path(), Some(command_address));
+        let router_address = find_free_loopback_address();
+        write_remote_listen_config(router_home_directory.path(), Some(router_address));
         let open_output = run_share_open();
-        if is_port_taken_refusal(&open_output, command_address) {
+        if is_port_taken_refusal(&open_output, router_address) {
             continue;
         }
-        assert_eq!(String::from_utf8_lossy(&open_output.stderr), "");
+        let connect_block = build_expected_loopback_block(
+            router_address,
+            &read_served_certificate_fingerprint(&runtime_directory),
+        );
         assert_eq!(
-            String::from_utf8_lossy(&open_output.stdout),
-            build_expected_loopback_block(
-                command_address,
-                &read_served_certificate_fingerprint(&runtime_directory)
+            String::from_utf8_lossy(&open_output.stderr),
+            other_file_line
+        );
+        assert_eq!(String::from_utf8_lossy(&open_output.stdout), connect_block);
+        assert_eq!(open_output.status.code(), Some(0));
+
+        // The line of the router's file is deleted: the port stays open, and
+        // the message names the command that closes it.
+        write_remote_listen_config(router_home_directory.path(), None);
+        let kept_output = run_share_open();
+        assert_eq!(
+            String::from_utf8_lossy(&kept_output.stderr),
+            other_file_line
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&kept_output.stdout),
+            format!(
+                "{connect_block}{} names no remote listen address, and the running router \
+                 listens on the remote listen address {router_address}. Add `remote-listen \
+                 \"{router_address}\"` to that file to open the port each time koshi starts, or \
+                 run `koshi restart-servers` to close it.\n",
+                router_config_file_path.display()
             )
         );
-        assert_eq!(open_output.status.code(), Some(0));
+        assert_eq!(kept_output.status.code(), Some(0));
         return;
     }
     panic!("no free port opened in {MAX_ADDRESS_ATTEMPT_COUNT} tries");

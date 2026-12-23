@@ -32,8 +32,8 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
-use crate::share::find_config_mismatch;
-use koshi_ipc::router::{CommandConfigFile, RemoteListenSetting};
+use crate::share::is_router_on_named_address;
+use koshi_ipc::router::RemoteListenSetting;
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -41,7 +41,8 @@ use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::router_client::{
-    format_router_end_step, query_running_router_remote_status, RunningRouterRemoteStatus,
+    format_router_end_step, query_running_router_remote_status, RemoteAccessStatus,
+    RunningRouterRemoteStatus,
 };
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
@@ -267,10 +268,14 @@ pub struct DoctorContext {
     pub standing_grant_count: Result<usize, String>,
     /// What asking the running router for its remote access status produced.
     pub router_remote_status: RunningRouterRemoteStatus,
-    /// Why the listen address of the running router is not the one `koshi.kdl`
-    /// names, or why the `koshi.kdl` read at start and the router's disagree,
-    /// as `koshi share grant` finds it. `None` when they agree, and when no router answered.
+    /// Why the listen address of the running router is not the one its
+    /// `koshi.kdl` names, or the `koshi.kdl` read at start when the router names
+    /// none. `None` when they agree, and when no router answered.
     pub remote_config_mismatch: Option<ConfigMismatch>,
+    /// The sentence that names the `koshi.kdl` the running router reads and the
+    /// one read at start. `None` when both are one file, and when no router
+    /// answered or it names no file.
+    pub other_router_file_fact: Option<String>,
     /// The finished and unfinished upload folders in the uploads folder of
     /// this machine and the bytes of every file inside them, or the message
     /// naming why a folder or a file could not be read. `None` when this
@@ -352,37 +357,41 @@ impl DoctorContext {
         let config_file_path = config_directory
             .as_deref()
             .map(|config_directory| config_directory.join("koshi.kdl"));
-        let remote_config_mismatch = match &router_remote_status {
+        let (other_router_file_fact, remote_config_mismatch) = match &router_remote_status {
             RunningRouterRemoteStatus::Answered(remote_access_status) => {
                 let router_config_file_path = remote_access_status.config_file_path.as_deref();
-                let configured_setting = loaded_app_config.get_remote_listen_setting();
-                let router_setting = match router_config_file_path {
-                    None => RemoteListenSetting::Unset,
+                let other_router_file_fact = output::describe_other_router_file(
+                    router_config_file_path,
+                    config_file_path.as_deref(),
+                );
+                let remote_listen_setting = match router_config_file_path {
                     Some(router_config_file_path)
-                        if config_file_path.as_deref() == Some(router_config_file_path) =>
+                        if config_file_path.is_none() || other_router_file_fact.is_some() =>
                     {
-                        configured_setting.clone()
-                    }
-                    Some(router_config_file_path) => {
                         load_remote_listen_setting(router_config_file_path)
                     }
+                    _ => loaded_app_config.get_remote_listen_setting(),
                 };
-                let command_config_file =
-                    config_file_path.map(|config_file_path| CommandConfigFile {
-                        config_file_path,
-                        remote_listen_setting: configured_setting,
-                    });
-                find_config_mismatch(
+                let is_mismatch = !is_router_on_named_address(
+                    &remote_listen_setting,
                     remote_access_status.remote_listen_address,
                     remote_access_status.is_listening,
-                    router_config_file_path,
-                    &router_setting,
-                    command_config_file.as_ref(),
-                )
+                );
+                let remote_config_mismatch = is_mismatch.then(|| match router_config_file_path {
+                    Some(router_config_file_path) => ConfigMismatch::FileChanged {
+                        config_file_path: router_config_file_path.to_path_buf(),
+                        remote_listen_setting,
+                    },
+                    None => ConfigMismatch::UnnamedRouterFile {
+                        config_file_path,
+                        remote_listen_setting,
+                    },
+                });
+                (other_router_file_fact, remote_config_mismatch)
             }
             RunningRouterRemoteStatus::NotRunning
             | RunningRouterRemoteStatus::PreviousRelease
-            | RunningRouterRemoteStatus::NoAnswer { .. } => None,
+            | RunningRouterRemoteStatus::NoAnswer { .. } => (None, None),
         };
         let attached_clients = match (runtime_directory.as_deref(), &router_remote_status) {
             (None, _) | (Some(_), RunningRouterRemoteStatus::NotRunning) => None,
@@ -453,6 +462,7 @@ impl DoctorContext {
             standing_grant_count,
             router_remote_status,
             remote_config_mismatch,
+            other_router_file_fact,
             upload_folders: koshi_paths::resolve_uploads_directory().map(|uploads_directory| {
                 measure_upload_folders(&uploads_directory)
                     .map_err(|measure_error| measure_error.to_string())
@@ -944,10 +954,44 @@ fn check_remote_access(doctor_context: &DoctorContext) -> DoctorOutcome {
 /// reason `"the router serves 0.0.0.0:7654 with the certificate fingerprint
 /// sha256:3f6a…"`. A [`DoctorContext::remote_config_mismatch`] makes the row `warn`:
 /// its facts follow the fingerprint, or stand alone while nothing listens, and
-/// the help names the step that makes the router listen on the named address. A
+/// the help names the step that brings the router and the file together. A
 /// running router that gave no remote access status makes the row `warn` with
 /// [`build_unknown_remote_status_outcome`].
+///
+/// A [`DoctorContext::other_router_file_fact`] is the end of the reason. A row
+/// that has no help of its own is then `warn`, with the help `to change the
+/// remote port, edit `remote-listen` in <the router's file>, then run: koshi
+/// share open`.
 fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
+    let listener_outcome = check_remote_listen_address(doctor_context);
+    let (
+        Some(other_router_file_fact),
+        RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
+            config_file_path: Some(router_config_file_path),
+            ..
+        }),
+    ) = (
+        &doctor_context.other_router_file_fact,
+        &doctor_context.router_remote_status,
+    )
+    else {
+        return listener_outcome;
+    };
+    let listener_help = listener_outcome.help.unwrap_or_else(|| {
+        format!(
+            "to change the remote port, edit `remote-listen` in {}, then run: koshi share open",
+            router_config_file_path.display()
+        )
+    });
+    DoctorOutcome::build_warning_outcome(
+        format!("{}; {other_router_file_fact}", listener_outcome.reason),
+        &listener_help,
+    )
+}
+
+/// The outcome of [`check_remote_listener`] for a router that reads the
+/// `koshi.kdl` this koshi reads.
+fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome {
     let remote_access_status = match &doctor_context.router_remote_status {
         RunningRouterRemoteStatus::Answered(remote_access_status) => remote_access_status,
         RunningRouterRemoteStatus::NotRunning => {
@@ -977,19 +1021,6 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
             remote_access_status.is_listening,
         );
         let mismatch_help = match config_mismatch {
-            ConfigMismatch::FilesDisagree {
-                router_config_file_path,
-                config_file_path,
-                configured_setting,
-                ..
-            } => format!(
-                "{}, then run: koshi share open",
-                output::describe_agreement_step(
-                    router_config_file_path,
-                    config_file_path,
-                    configured_setting
-                )
-            ),
             ConfigMismatch::FileChanged {
                 remote_listen_setting: RemoteListenSetting::Address(_),
                 ..

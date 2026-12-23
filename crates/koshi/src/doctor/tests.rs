@@ -45,6 +45,7 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
         remote_config_mismatch: None,
+        other_router_file_fact: None,
         upload_folders: Some(Ok(UploadFolderUse {
             finished_folder_count: 0,
             finished_byte_count: 0,
@@ -1420,39 +1421,48 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
 }
 
 #[test]
-fn remote_listener_names_both_files_when_the_router_reads_another_one() {
+fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_another_one() {
     let test_directory = TempDir::new().unwrap();
+    let other_router_file_fact = "the running router reads one file, not the other";
+    let serving_reason = format!(
+        "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}",
+        "a".repeat(64)
+    );
+    let edit_help = format!(
+        "to change the remote port, edit `remote-listen` in {}, then run: koshi share open",
+        build_router_config_file_path().display()
+    );
     let mut doctor_context = build_doctor_context(test_directory.path());
-    let mut remote_access_status = build_remote_access_status(0);
-    remote_access_status.is_listening = false;
-    remote_access_status.is_remote_access_enabled = false;
-    remote_access_status.certificate_fingerprint = None;
-    doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
-    let config_file_path = test_directory.path().join("config").join("koshi.kdl");
-    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FilesDisagree {
-        router_config_file_path: build_router_config_file_path(),
-        router_setting: RemoteListenSetting::Address(SocketAddr::from(([127, 0, 0, 1], 7655))),
-        config_file_path: config_file_path.clone(),
-        configured_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
-    });
+    doctor_context.router_remote_status =
+        RunningRouterRemoteStatus::Answered(build_remote_access_status(1));
+    doctor_context.other_router_file_fact = Some(other_router_file_fact.to_string());
 
     assert_eq!(
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Warn,
+            reason: format!("{serving_reason}; {other_router_file_fact}"),
+            help: Some(edit_help),
+            detail: None,
+        }
+    );
+
+    // A row with a step of its own keeps that step: the port that no file
+    // names closes with a restart.
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        remote_listen_setting: RemoteListenSetting::Unset,
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context),
+        DoctorOutcome {
+            verdict: Verdict::Warn,
             reason: format!(
-                "the running router reads {}, which names the remote listen address \
-                 127.0.0.1:7655, and read the remote listen address 127.0.0.1:7654 when it started; \
-                 this koshi reads {}, which names the remote listen address 0.0.0.0:7654",
-                build_router_config_file_path().display(),
-                config_file_path.display()
+                "{serving_reason}; {} names no remote listen address, and the running router \
+                 listens on the remote listen address 127.0.0.1:7654; {other_router_file_fact}",
+                build_router_config_file_path().display()
             ),
-            help: Some(format!(
-                "write `remote-listen \"0.0.0.0:7654\"` in {}, or delete the `remote-listen` line \
-                 from {}, then run: koshi share open",
-                build_router_config_file_path().display(),
-                config_file_path.display()
-            )),
+            help: Some("run: koshi restart-servers".to_string()),
             detail: None,
         }
     );

@@ -854,7 +854,6 @@ pub fn start_router_with_remote_access(
             &mut router_connection,
             RouterRequestKind::OpenConfiguredRemotePort {
                 is_default_port_approved: false,
-                command_config_file: None,
             },
         ) {
             RouterResult::RemotePortOpen {
@@ -970,7 +969,7 @@ pub struct TerminalOutput {
 
 impl TerminalOutput {
     /// Add `arrived_bytes` at the end, and wake every wait.
-    pub fn append(&self, arrived_bytes: &[u8]) {
+    pub fn append_output_bytes(&self, arrived_bytes: &[u8]) {
         self.output_bytes
             .lock()
             .expect("the terminal output lock")
@@ -979,26 +978,30 @@ impl TerminalOutput {
     }
 
     /// Every byte that arrived so far.
-    pub fn read(&self) -> Vec<u8> {
+    pub fn read_output_bytes(&self) -> Vec<u8> {
         self.output_bytes
             .lock()
             .expect("the terminal output lock")
             .clone()
     }
 
-    /// Wait until the bytes satisfy `is_output_done`, for [`WAIT_DURATION`] at
+    /// Wait until the bytes satisfy `is_expected_output`, for [`WAIT_DURATION`] at
     /// most. The bytes are checked once at the start, and once each time more
     /// arrive.
     ///
     /// # Panics
     /// When [`WAIT_DURATION`] passes first. The message names `expectation` and
     /// the last 200 bytes.
-    pub fn wait_until(&self, expectation: &str, is_output_done: impl Fn(&[u8]) -> bool) {
+    pub fn wait_for_output_bytes(
+        &self,
+        expectation: &str,
+        is_expected_output: impl Fn(&[u8]) -> bool,
+    ) {
         let output_bytes = self.output_bytes.lock().expect("the terminal output lock");
         let (output_bytes, wait_result) = self
             .output_arrived
             .wait_timeout_while(output_bytes, WAIT_DURATION, |output_bytes| {
-                !is_output_done(output_bytes)
+                !is_expected_output(output_bytes)
             })
             .expect("the terminal output lock");
         let tail_start = output_bytes.len().saturating_sub(200);
