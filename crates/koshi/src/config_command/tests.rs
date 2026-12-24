@@ -374,6 +374,7 @@ update {
             },
             theme_name: Some("midnight".to_string()),
             parse_warnings: Vec::new(),
+            remote_listen_error: None,
             schema_version: 2,
         }
     );
@@ -1388,6 +1389,7 @@ fn check_validates_koshi_kdl_from_what_the_start_read_found_and_parses_no_text_a
             layer: PartialKoshiConfig::default(),
             theme_name: None,
             parse_warnings: Vec::new(),
+            remote_listen_error: None,
         }),
     };
 

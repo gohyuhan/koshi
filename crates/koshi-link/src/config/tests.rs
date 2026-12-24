@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use koshi_beta::beta_feature;
 use koshi_config::layer::PartialLoggingConfig;
@@ -109,14 +110,11 @@ fn reading_a_present_file_returns_its_exact_text() {
 }
 
 #[test]
-fn reading_a_directory_as_a_file_is_its_read_error() {
-    // Reading a directory as a string fails on every platform.
+fn reading_a_directory_as_a_file_is_refused() {
     let test_directory = tempfile::tempdir().expect("temp dir");
-    let read_error =
-        fs::read_to_string(test_directory.path()).expect_err("a directory reads as no string");
     assert_eq!(
         read_config_file_as_text(test_directory.path()),
-        Err(read_error.to_string())
+        Err("expected a regular file".to_string())
     );
 }
 
@@ -177,6 +175,7 @@ fn loading_a_clean_app_file_returns_a_layer_without_warnings() {
                     layer: PartialKoshiConfig::default(),
                     theme_name: None,
                     parse_warnings: Vec::new(),
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: Vec::new(),
@@ -198,21 +197,18 @@ fn loading_an_absent_app_file_is_absent_without_a_warning() {
 
 #[test]
 fn loading_an_app_file_that_cannot_be_read_keeps_the_read_error_with_a_warning() {
-    // `koshi.kdl` is a directory: reading it as a string fails on every
-    // platform.
+    // `koshi.kdl` is a directory.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let config_file_path = test_directory.path().join("koshi.kdl");
     fs::create_dir(&config_file_path).expect("create dir");
-    let read_error =
-        fs::read_to_string(&config_file_path).expect_err("a directory reads as no string");
     assert_eq!(
         load_app_config_at(&config_file_path).0,
         LoadedAppConfig {
             app_config_outcome: AppConfigOutcome::Unreadable {
-                read_error_text: read_error.to_string(),
+                read_error_text: "expected a regular file".to_string(),
             },
             config_warnings: vec![format!(
-                "could not read config file {}: {read_error}",
+                "could not read config file {}: expected a regular file",
                 config_file_path.display()
             )],
         }
@@ -373,6 +369,7 @@ fn an_unknown_app_field_is_kept_as_a_path_prefixed_skip_warning() {
                          `update`?"
                             .to_string()
                     ],
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: vec![format!(
@@ -619,14 +616,11 @@ fn a_theme_file_that_is_not_kdl_names_its_path_once_and_falls_back_to_the_defaul
 
 #[test]
 fn an_unreadable_theme_file_reports_the_cause_and_the_fallback_in_one_line() {
-    // A directory named `midnight.kdl` fails to read with an error other than
-    // `NotFound` on every platform. One warning carries the path, the OS
-    // reason, and the fallback theme.
+    // A directory stands where `midnight.kdl` goes. One warning carries the
+    // path and the reason.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let theme_file_path = test_directory.path().join("themes").join("midnight.kdl");
     fs::create_dir_all(&theme_file_path).expect("create dir in place of the file");
-    let read_error =
-        fs::read_to_string(&theme_file_path).expect_err("a directory reads as no string");
     let mut config_warnings = Vec::new();
     assert_eq!(
         read_theme_file(
@@ -639,7 +633,7 @@ fn an_unreadable_theme_file_reports_the_cause_and_the_fallback_in_one_line() {
     assert_eq!(
         config_warnings,
         vec![format!(
-            "theme `midnight` could not be read ({}): {read_error}",
+            "theme `midnight` could not be read ({}): expected a regular file",
             theme_file_path.display()
         )]
     );
@@ -777,12 +771,10 @@ fn a_keybinding_file_that_is_not_kdl_warns_with_its_line_and_column() {
 
 #[test]
 fn an_unreadable_keybinding_file_gives_no_layer_with_a_warning() {
-    // A directory named `keybinding.kdl` exists and does not read as text.
+    // A directory stands where `keybinding.kdl` goes.
     let test_directory = tempfile::tempdir().expect("temp dir");
     let config_file_path = test_directory.path().join("keybinding.kdl");
     fs::create_dir(&config_file_path).expect("create directory");
-    let read_error =
-        fs::read_to_string(&config_file_path).expect_err("a directory does not read as text");
     let mut config_warnings = Vec::new();
     assert_eq!(
         read_keybinding_file(&config_file_path, &mut config_warnings),
@@ -791,7 +783,7 @@ fn an_unreadable_keybinding_file_gives_no_layer_with_a_warning() {
     assert_eq!(
         config_warnings,
         vec![format!(
-            "could not read config file {}: {read_error}",
+            "could not read config file {}: expected a regular file",
             config_file_path.display()
         )]
     );
@@ -809,12 +801,10 @@ fn load_keybinding_file_names_why_a_file_gives_no_layer() {
 
     let directory_file_path = test_directory.path().join("directory.kdl");
     fs::create_dir(&directory_file_path).expect("create directory");
-    let expected_read_error =
-        fs::read_to_string(&directory_file_path).expect_err("a directory does not read as text");
     match load_keybinding_file(&directory_file_path) {
         Err(KeybindingFileError::Unreadable(read_error)) => {
-            assert_eq!(read_error.kind(), expected_read_error.kind());
-            assert_eq!(read_error.to_string(), expected_read_error.to_string());
+            assert_eq!(read_error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(read_error.to_string(), "expected a regular file");
         }
         other_outcome => panic!("expected an unreadable file, got {other_outcome:?}"),
     }
@@ -1626,6 +1616,7 @@ fn parsing_koshi_kdl_text_gives_what_reading_the_file_gives() {
                          `update`?"
                             .to_string()
                     ],
+                    remote_listen_error: None,
                 }),
             },
             config_warnings: vec![format!(
@@ -1715,6 +1706,7 @@ fn config_files_build_on_the_koshi_kdl_already_read_and_read_its_theme() {
                 },
                 theme_name: Some("passed".to_string()),
                 parse_warnings: Vec::new(),
+                remote_listen_error: None,
             }),
         },
         config_warnings: vec!["koshi.kdl: line 3, column 1: a warning of the read".to_string()],
@@ -1911,13 +1903,13 @@ fn a_file_with_no_scheme_line_gains_one_at_its_end() {
     assert_eq!(
         add_open_url_scheme_to_config_text("version 2\nreduced-motion #true\n", "zoommtg"),
         Ok(Some(
-            "version 2\nreduced-motion #true\nopen-url-schemes \"zoommtg\"\n".to_string()
+            "version 2\nreduced-motion #true\n\nopen-url-schemes \"zoommtg\"\n".to_string()
         ))
     );
     assert_eq!(
         add_open_url_scheme_to_config_text("version 2", "zoommtg"),
         Ok(Some(
-            "version 2\nopen-url-schemes \"zoommtg\"\n".to_string()
+            "version 2\n\nopen-url-schemes \"zoommtg\"\n".to_string()
         ))
     );
 }
@@ -1945,7 +1937,7 @@ fn adding_a_scheme_writes_a_missing_file_and_updates_an_existing_one() {
     assert_eq!(
         written_text,
         format!(
-            "version {}\nopen-url-schemes \"zoommtg\"\n",
+            "version {}\n\nopen-url-schemes \"zoommtg\"\n",
             koshi_config::types::SCHEMA_VERSION
         )
     );
@@ -1957,7 +1949,7 @@ fn adding_a_scheme_writes_a_missing_file_and_updates_an_existing_one() {
     assert_eq!(
         updated_text,
         format!(
-            "version {}\nopen-url-schemes \"zoommtg\" \"vscode\"\n",
+            "version {}\n\nopen-url-schemes \"zoommtg\" \"vscode\"\n",
             koshi_config::types::SCHEMA_VERSION
         )
     );
@@ -1992,7 +1984,7 @@ fn adding_a_scheme_writes_through_a_linked_config_file() {
     );
     assert_eq!(
         fs::read_to_string(&target_path).expect("the target reads"),
-        "version 2\nopen-url-schemes \"zoommtg\"\n"
+        "version 2\n\nopen-url-schemes \"zoommtg\"\n"
     );
 }
 
@@ -2056,7 +2048,7 @@ fn adding_a_share_socket_writes_missing_blocks_and_sockets() {
         .expect("the block is added");
     assert_eq!(
         fs::read_to_string(&missing_block_path).expect("the file reads"),
-        "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
+        "version 2\n\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n"
     );
 
     let inline_block_directory = tempfile::tempdir().expect("a test directory");
@@ -2152,4 +2144,413 @@ fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
         fs::read_to_string(&config_path).expect("the file reads"),
         invalid_text
     );
+}
+
+/// `address_text`, such as `192.0.2.20:7654`, as an address.
+fn parse_listen_address(address_text: &str) -> SocketAddr {
+    address_text.parse().expect("an address literal")
+}
+
+#[test]
+fn a_remote_listen_line_is_added_at_the_end_and_every_other_byte_stays() {
+    for (config_text, expected_config_text) in [
+        (
+            "version 2\nreduced-motion #true",
+            "version 2\nreduced-motion #true\n\nremote-listen \"0.0.0.0:7654\"\n",
+        ),
+        (
+            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n",
+            "// remote-listen \"192.0.2.20:7654\"\n/-remote-listen \"192.0.2.20:7654\"\n\n\
+             remote-listen \"0.0.0.0:7654\"\n",
+        ),
+    ] {
+        assert_eq!(
+            add_remote_listen_to_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            Ok(Some(expected_config_text.to_string())),
+            "from {config_text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_remote_listen_line_that_is_there_stays_whatever_it_names_and_bad_kdl_is_refused() {
+    for config_text in [
+        "remote-listen \"192.0.2.20:7654\"\n",
+        "remote-listen \" 127.0.0.1:7654 \"\n",
+        "remote-listen \"127.0.0.1:7654\" {}\n",
+        "remote-listen /* local tunnel */ \"127.0.0.1:0\"\n",
+        "remote-listen \"desk:7654\" // home\n",
+        "remote-listen\n",
+    ] {
+        assert_eq!(
+            add_remote_listen_to_config_text(config_text, parse_listen_address("0.0.0.0:7654")),
+            Ok(None),
+            "from {config_text:?}"
+        );
+    }
+    assert_eq!(
+        add_remote_listen_to_config_text("pane {\n", parse_listen_address("0.0.0.0:7654")),
+        Err(())
+    );
+}
+
+#[test]
+fn adding_a_remote_listen_address_writes_a_missing_file_once() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let missing_directory = config_directory.path().join("koshi");
+    let config_path = missing_directory.join(APP_CONFIG_FILE_NAME);
+    let expected_config_text = format!(
+        "version {}\n\nremote-listen \"0.0.0.0:7654\"\n",
+        koshi_config::types::SCHEMA_VERSION
+    );
+
+    let has_added_first =
+        add_remote_listen_to_config(&missing_directory, parse_listen_address("0.0.0.0:7654"))
+            .expect("the file is written");
+    let has_added_second =
+        add_remote_listen_to_config(&missing_directory, parse_listen_address("192.0.2.20:9000"))
+            .expect("the file stays");
+
+    assert!(has_added_first);
+    assert!(!has_added_second);
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        expected_config_text
+    );
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Address(parse_listen_address("0.0.0.0:7654"))
+    );
+}
+
+#[test]
+fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Unset,
+        "no file"
+    );
+
+    for (config_text, expected_setting) in [
+        ("version 2\n", RemoteListenSetting::Unset),
+        (
+            "version 2\nfrobnicate \"remote-listen\"\n",
+            RemoteListenSetting::Unset,
+        ),
+        // The warnings of these two lines quote the words of a `remote-listen` warning.
+        (
+            "version 2\nopen-url-schemes \"ignored `remote-listen`: example\"\n",
+            RemoteListenSetting::Unset,
+        ),
+        (
+            "version 2\n\"ignored `remote-listen`: example\"\n",
+            RemoteListenSetting::Unset,
+        ),
+        (
+            "version 2\nremote-listen \" 127.0.0.1:7654 \"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654")),
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:0\"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:0")),
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:7654\"\nremote-listen \"desk:7654\"\n",
+            RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654")),
+        ),
+        (
+            "version 2\nremote-listen \"desk:7654\"\nremote-listen \"127.0.0.1:7654\"\n",
+            RemoteListenSetting::Invalid {
+                config_error:
+                    "its `remote-listen` line is not valid: `desk:7654` is not an IP \
+                               address and port, such as `192.0.2.20:7654`; fix or delete that line"
+                        .to_string(),
+            },
+        ),
+        (
+            "version 2\nremote-listen \"127.0.0.1:7654\" {}\n",
+            RemoteListenSetting::Invalid {
+                config_error: "its `remote-listen` line is not valid: takes no children; fix or \
+                               delete that line"
+                    .to_string(),
+            },
+        ),
+    ] {
+        fs::write(&config_path, config_text).expect("the file is written");
+        assert_eq!(
+            load_remote_listen_setting(&config_path),
+            expected_setting,
+            "from {config_text:?}"
+        );
+    }
+
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+    let RemoteListenSetting::Invalid { config_error } = load_remote_listen_setting(&config_path)
+    else {
+        panic!("a file that is not KDL names no address");
+    };
+    assert!(
+        config_error.starts_with("it is not valid: "),
+        "{config_error}"
+    );
+
+    fs::write(&config_path, b"\xff").expect("the file is written");
+    let read_error = fs::read_to_string(&config_path).expect_err("the bytes are not UTF-8");
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Invalid {
+            config_error: format!("it cannot be read: {read_error}"),
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_file_that_is_a_fifo_is_refused_without_waiting_for_a_writer() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let list_config_path = |file_name: &str| config_directory.path().join(file_name);
+    for folder_name in ["themes", "profile"] {
+        fs::create_dir(list_config_path(folder_name)).expect("the folder is made");
+    }
+    for file_name in [
+        APP_CONFIG_FILE_NAME,
+        KEYBINDING_FILE_NAME,
+        "themes/midnight.kdl",
+        "profile/work.kdl",
+    ] {
+        let fifo_path_text =
+            std::ffi::CString::new(list_config_path(file_name).as_os_str().as_encoded_bytes())
+                .expect("the path holds no NUL byte");
+        // SAFETY: `fifo_path_text` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo_path_text.as_ptr(), 0o600) }, 0);
+    }
+
+    // A read that waits for a writer holds its own thread, and the test ends.
+    let (read_sender, read_receiver) = std::sync::mpsc::channel();
+    let read_directory = config_directory.path().to_path_buf();
+    std::thread::spawn(move || {
+        let remote_listen_setting =
+            load_remote_listen_setting(&read_directory.join(APP_CONFIG_FILE_NAME));
+        let viewer_config_reading = read_viewer_config_files(
+            Some(&read_directory),
+            load_app_config_file(Some(&read_directory)),
+            Some("midnight".to_string()),
+        );
+        let profile_outcome = load_profile_file(&read_directory, "work", &[]).profile_outcome;
+        let _ = read_sender.send((
+            remote_listen_setting,
+            viewer_config_reading.config_warnings,
+            profile_outcome,
+        ));
+    });
+    let (remote_listen_setting, config_warnings, profile_outcome) = read_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no read waits for a writer");
+
+    assert_eq!(
+        remote_listen_setting,
+        RemoteListenSetting::Invalid {
+            config_error: "it cannot be read: expected a regular file".to_string(),
+        }
+    );
+    assert_eq!(
+        config_warnings,
+        [
+            format!(
+                "could not read config file {}: expected a regular file",
+                list_config_path(APP_CONFIG_FILE_NAME).display()
+            ),
+            format!(
+                "theme `midnight` could not be read ({}): expected a regular file",
+                list_config_path("themes/midnight.kdl").display()
+            ),
+            format!(
+                "could not read config file {}: expected a regular file",
+                list_config_path(KEYBINDING_FILE_NAME).display()
+            ),
+        ]
+    );
+    let ProfileOutcome::Unreadable {
+        profile_path,
+        read_error,
+    } = profile_outcome
+    else {
+        panic!("the profile cannot be read, got {profile_outcome:?}");
+    };
+    assert_eq!(profile_path, list_config_path("profile/work.kdl"));
+    assert_eq!(read_error.to_string(), "expected a regular file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_config_file_reads_the_file_it_names() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let target_path = config_directory.path().join("dotfiles.kdl");
+    fs::write(
+        &target_path,
+        "version 2\nremote-listen \"127.0.0.1:7654\"\n",
+    )
+    .expect("the file is written");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    std::os::unix::fs::symlink(&target_path, &config_path).expect("the link is made");
+
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Address(parse_listen_address("127.0.0.1:7654"))
+    );
+
+    fs::remove_file(&target_path).expect("the file is removed");
+    assert_eq!(
+        load_remote_listen_setting(&config_path),
+        RemoteListenSetting::Unset,
+        "a link that names no file"
+    );
+}
+
+/// A folder that takes a new file and cannot be opened for the sync that
+/// follows: the replacement lands, and `write_atomic` reports a failure.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_in_a_folder_that_cannot_be_synced_counts_as_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: `geteuid` reads the user id of this process and takes no argument.
+    if unsafe { libc::geteuid() } == 0 {
+        // The root user opens every folder.
+        return;
+    }
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\n").expect("the file is written");
+    let set_directory_mode = |mode| {
+        fs::set_permissions(config_directory.path(), fs::Permissions::from_mode(mode))
+            .expect("the folder's mode is set");
+    };
+    set_directory_mode(0o300);
+    koshi_storage::atomic::write_atomic(&config_path, b"version 2\n")
+        .expect_err("the folder cannot be opened for its sync");
+
+    let add_result = add_remote_listen_to_config(
+        config_directory.path(),
+        parse_listen_address("0.0.0.0:7654"),
+    );
+    set_directory_mode(0o700);
+
+    assert!(add_result.expect("the line is in the file"));
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\n\nremote-listen \"0.0.0.0:7654\"\n"
+    );
+}
+
+#[test]
+fn a_config_lock_that_another_koshi_holds_is_an_error_at_the_deadline() {
+    let lock_directory = tempfile::tempdir().expect("a test directory");
+    let lock_file_path = lock_directory.path().join(".migration.lock");
+    let held_lock_file = fs::File::create(&lock_file_path).expect("the lock file is made");
+    held_lock_file.lock().expect("the lock is free");
+    let waiting_lock_file = fs::File::open(&lock_file_path).expect("the lock file opens");
+
+    let lock_error = wait_for_file_lock(&waiting_lock_file, Duration::ZERO, "try again")
+        .expect_err("the lock is held");
+    assert_eq!(lock_error.to_string(), "try again");
+
+    drop(held_lock_file);
+    wait_for_file_lock(&waiting_lock_file, Duration::ZERO, "try again").expect("the lock is free");
+}
+
+#[test]
+fn saving_a_remote_listen_address_in_a_file_that_is_not_kdl_changes_nothing() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+
+    let save_error = add_remote_listen_to_config(
+        config_directory.path(),
+        parse_listen_address("0.0.0.0:7654"),
+    )
+    .expect_err("the file is not KDL");
+
+    assert_eq!(
+        save_error.to_string(),
+        format!(
+            "config failed: {} is not KDL; add remote-listen by hand",
+            config_path.display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\npane {\n"
+    );
+}
+
+#[test]
+fn a_line_added_after_a_continued_last_line_is_a_node_of_its_own() {
+    for config_text in [
+        "version 2\nopen-url-schemes \"zoommtg\" \\",
+        "version 2\nopen-url-schemes \"zoommtg\" \\\n",
+        "version 2\nopen-url-schemes \"zoommtg\" \\ // apps\n",
+    ] {
+        let config_directory = tempfile::tempdir().expect("a test directory");
+        let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+        fs::write(&config_path, config_text).expect("the file is written");
+
+        let has_added_line = add_remote_listen_to_config(
+            config_directory.path(),
+            parse_listen_address("0.0.0.0:7654"),
+        )
+        .expect("the file is written");
+        add_share_socket_to_config(config_directory.path(), "desk", "SSH_AUTH_SOCK")
+            .expect("the block is added");
+
+        assert!(has_added_line, "from {config_text:?}");
+        let app_config_layer = load_app_config_file(Some(config_directory.path()))
+            .into_app_config_layer()
+            .expect("the file parses");
+        assert_eq!(
+            app_config_layer.open_url_schemes,
+            Some(vec!["zoommtg".to_string()]),
+            "from {config_text:?}"
+        );
+        assert_eq!(
+            app_config_layer.remote_listen_address,
+            Some(Some(parse_listen_address("0.0.0.0:7654"))),
+            "from {config_text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_error_of_a_setting_that_is_not_valid_is_cut_to_the_reported_text_limit() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    let long_value = "a".repeat(100_000);
+    for (config_text, expected_error_start) in [
+        (
+            format!("version 2\nremote-listen \"{long_value}\"\n"),
+            "its `remote-listen` line is not valid: `aaaa",
+        ),
+        (
+            format!(
+                "version 2\nupdate {{ auto-check #true }}\nupdate {{}}\ntheme 1\n{long_value} 1\n"
+            ),
+            "it is not valid: ",
+        ),
+    ] {
+        fs::write(&config_path, config_text).expect("the file is written");
+        let remote_listen_setting = load_remote_listen_setting(&config_path);
+        let RemoteListenSetting::Invalid { config_error } = &remote_listen_setting else {
+            panic!("the setting is not valid, got {remote_listen_setting:?}");
+        };
+        assert!(
+            config_error.starts_with(expected_error_start),
+            "{config_error}"
+        );
+        assert_eq!(
+            config_error.len(),
+            koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT
+        );
+    }
 }

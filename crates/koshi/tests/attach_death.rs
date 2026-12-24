@@ -46,14 +46,12 @@ use common::session_connection::{
     attach_client_on_connection, read_session_ending, wait_for_session_connection,
 };
 #[cfg(unix)]
-use common::terminal_client::{
-    start_terminal_attaching_client, RouterStartedByClient, APPLICATION_MODE_SETUP_BYTES,
-};
+use common::terminal_client::{start_terminal_koshi_command, APPLICATION_MODE_SETUP_BYTES};
 #[cfg(unix)]
 use common::{
     build_koshi_command_under_home, format_client_exit, read_client_output_text,
     resolve_runtime_directory_under_home, wait_for_attached_client_count, wait_for_client_exit,
-    write_test_config, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
+    write_test_config, RouterStartedByClient, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 use common::{build_short_test_directory, start_session_server_under_home};
 
@@ -412,17 +410,19 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     };
 
     wait_for_session_server(&runtime_directory, session_id);
-    let mut terminal_attaching_client =
-        start_terminal_attaching_client(home_directory.path(), session_id, &[]);
+    let mut terminal_attaching_client = start_terminal_koshi_command(
+        home_directory.path(),
+        &["attach", &session_id.to_string()],
+        &[],
+    );
     // The client starts its signal watch before it writes its terminal modes.
-    terminal_attaching_client.wait_for_terminal_output(
-        "entered the client's modes",
-        |terminal_output_bytes| {
+    terminal_attaching_client
+        .terminal_output
+        .wait_for_output_bytes("entered the client's modes", |terminal_output_bytes| {
             terminal_output_bytes
                 .windows(APPLICATION_MODE_SETUP_BYTES.len())
                 .any(|window| window == APPLICATION_MODE_SETUP_BYTES)
-        },
-    );
+        });
 
     let client_process_id =
         libc::pid_t::try_from(terminal_attaching_client.running_client.child_process.id())
@@ -438,7 +438,8 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     let exit_status = terminal_attaching_client.wait_for_exit();
     assert_eq!(exit_status.signal(), Some(libc::SIGTERM));
     terminal_attaching_client
-        .wait_for_terminal_output("ended with the mode cleanup", |terminal_output_bytes| {
+        .terminal_output
+        .wait_for_output_bytes("ended with the mode cleanup", |terminal_output_bytes| {
             terminal_output_bytes.ends_with(APPLICATION_MODE_CLEANUP_BYTES)
         });
 }

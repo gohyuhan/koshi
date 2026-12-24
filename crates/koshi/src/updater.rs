@@ -67,7 +67,8 @@ use koshi_link::ipc_client::{
     restart_running_session, SessionRestart, UnreadPath,
 };
 use koshi_link::router_client::{
-    find_running_router_hello_answer, restart_running_router, start_router, RouterRestart,
+    find_running_router_hello_answer, format_router_kill_command, restart_running_router,
+    start_router, RouterRestart,
 };
 use koshi_link::server_build::{
     compare_program_files, find_advertised_server_program_file, find_server_program_file,
@@ -79,10 +80,7 @@ use install_source::{
     HOMEBREW_TAPPED_FORMULA_NAME,
 };
 
-use crate::session_end::{
-    end_session, find_server_process_record, format_process_kill_command,
-    PROCESS_STOP_GRACE_DURATION,
-};
+use crate::session_end::{end_session, find_server_process_record, PROCESS_STOP_GRACE_DURATION};
 
 /// This build's version, from the crate version bumped before each release.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -737,7 +735,7 @@ fn stop_incompatible_router(
             "koshi: the running router runs a koshi version this one cannot talk to \
              ({refusal_detail}); koshi cannot confirm that process {router_process_id} is the \
              router, and leaves it running. If it is, end it with: {}",
-            format_process_kill_command(router_process_id)
+            format_router_kill_command(router_process_id)
         );
         return IncompatibleRouterStop::NotStopped;
     };

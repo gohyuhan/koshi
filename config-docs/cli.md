@@ -329,19 +329,43 @@ for the session `session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`:
 | Newer koshi 0.7.0 | `it runs koshi 0.7.0 from /usr/local/bin/koshi, which is newer than this koshi 0.6.0; use /usr/local/bin/koshi for it` |
 | Older koshi 0.5.0, same program file | `it runs koshi 0.5.0 and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
 | Older koshi 0.5.0, a program file that exists but that koshi cannot compare with its own | `it runs koshi 0.5.0 from /opt/koshi/koshi and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
-| Older koshi 0.5.0, a program file that no longer exists | `it runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| Older koshi 0.5.0, the same version or a version that is not semver, a program file that no longer exists | `it runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | Older koshi 0.5.0, another program file | `it runs koshi 0.5.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| The same version 0.6.0, or a version that is not semver | `it runs koshi 0.6.0 from /opt/koshi/koshi; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, same program file | `it runs another build of koshi 0.6.0 from /usr/local/bin/koshi, the program file of this koshi; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, another program file | `it runs koshi 0.6.0 from /opt/koshi/koshi; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | No program file | `it runs a koshi older than 0.6.0 that cannot restart into it; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 | A program file that cannot be read | `koshi cannot tell which koshi it runs (<reason>); end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 
 If the router refuses the protocol version, the command reads `router.program`
 the same way. When the router may still restart, the command waits up to 3
-seconds for a new router, then asks again. The text after the refusal ends with
+seconds for a new router, then asks again. While a `koshi update` restarts the
+servers, the wait goes on until that update ends. The text after the refusal ends with
 `run: koshi restart-servers` where a session's ends with the `koshi
-kill-session` command. `koshi update` and `koshi restart-servers` wait for a
-session as stated above, for at most 20 seconds per session, and do not wait
-for the router. `koshi server-version` and `koshi doctor` do not wait.
+kill-session` command.
+
+If the router has no request of the kind a command sends, the command does the
+same: it reads `router.program`, waits as above when the router may still
+restart, and asks again. `koshi restart-servers` restarts such a router into the
+program file it runs from, so the text names that command only when the router
+runs from the program file of this koshi. Otherwise the text names the command
+that ends the router. Example, for `koshi share open` of koshi 0.8.0 and a router
+that another install started:
+
+```text
+koshi: this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end the router with: kill 5000; every session keeps running, and the next koshi command starts a router
+```
+
+In the opposite case an older koshi sends a request that a newer router no longer
+has. The router then names the koshi to use. Example, for `koshi share open` of
+koshi 0.7.0 and a router of koshi 0.8.0:
+
+```text
+this router has no request kind named EnableRemote; it runs koshi 0.8.0 from /usr/local/bin/koshi, which is newer than the koshi that asked; use that koshi for it
+```
+
+`koshi update` and `koshi restart-servers` wait for a session as stated above,
+for at most 20 seconds per session, and do not wait for the router. `koshi
+server-version` and `koshi doctor` do not wait.
 
 `koshi update` and `koshi restart-servers` never end a session that refuses
 their protocol version. A session whose program file says it runs the installed
@@ -1274,28 +1298,80 @@ Smith.` An identity that cleans to no shown character, such as three spaces or
 U+200B alone, prints `sees a generated name.`, and its clients get a
 generated label, such as `C-swift-otter`.
 
-A listen address in `koshi.kdl` sets the address; it does not open the port.
-With an address set and remote access still off, `koshi share grant` says so
-and offers to switch it on:
+After the token, `koshi share grant` opens the port that remote clients connect
+to. `koshi share open` does the same and mints no token. The router reads the
+`remote-listen` line of `koshi.kdl` at that moment. When there is no such line
+and no port is open, both ask one question first, with this machine's host name
+in it:
 
 ```text
-remote access is off.
-turn it on and open 0.0.0.0:7654? [y/N]
+Let other machines connect to desk on port 7654? [Y/n]
 ```
 
-A typed `y` opens the port, and it opens again on every start after that. Any
-other answer leaves it shut, still prints the token, and names `koshi share
-open`, which opens the port at any time without a new token. With no address in
-`koshi.kdl` there is nothing to offer, and the grant names the line to add.
-
-The router reads `remote-listen` when it starts. When the address it read is
-not the one `koshi.kdl` names now, the grant asks nothing. It prints the token,
-names both addresses, and names `koshi restart-servers`, as `remote-listen` in
-`koshi.md` states:
+Enter, `y` and `yes` open port 7654 on every IPv4 address of this machine. If
+that port cannot be opened, koshi takes a free one and says so. The router then
+adds the address as a `remote-listen` line at the end of `koshi.kdl`, so the port
+opens again each time koshi starts:
 
 ```text
-/home/user/.config/koshi/koshi.kdl names the remote listen address 127.0.0.1:7654, and the running router read no remote listen address from it when it started. Run `koshi restart-servers` so the router reads it again, then run `koshi share open`. This token cannot be used to connect until the port opens.
+saved `remote-listen "0.0.0.0:7654"` in /home/user/.config/koshi/koshi.kdl, so the port opens each time koshi starts.
 ```
+
+Any other answer, spaces included, leaves the port closed. The grant still prints
+its token, and names the way back:
+
+```text
+the port stays closed. Run `koshi share open` to open it. This token cannot be used to connect until the port opens.
+```
+
+With no terminal to ask in, such as in a script, the port stays closed and the
+message names the line to add to `koshi.kdl`. If the router cannot write that
+file, the port stays open until the router ends, and the message names the reason
+and the line to add.
+
+If `koshi.kdl` names an address, the port opens on it with no question. If the
+port is open on another address, it moves to the one the file names. No restart
+is needed, and connections that are open stay open. A line with port 0, such as
+`remote-listen "0.0.0.0:0"`, takes a free port, and an open port on that address
+stays where it is.
+
+If a port is open and the line is gone from `koshi.kdl`, the port stays open with
+no question. The line is not written back, and the message names the line to add
+and the command that closes the port. The router adds a line only when it opens or
+moves a port, and never changes a line that is there.
+
+If the line gives no IP address and port, or `koshi.kdl` cannot be read or
+parsed, nothing opens and nothing moves. The message names the file and what is
+wrong. A port that is open stays open, the message prints the commands that
+connect to it, and `koshi share open` exits 1.
+
+A router can read another `koshi.kdl` than the `koshi` command you run, because
+it reads the file of the environment that started it. Only the router's file
+gives the address of the port. A `remote-listen` line in the command's file does
+nothing. When the two files differ, `koshi share open` and `koshi share grant`
+name both on standard error, before the question and before the port's address.
+Two paths that lead to one file through a symbolic link count as one file. Two
+hard links to one file count as two files: when koshi saves `koshi.kdl`, it
+replaces the file under one name, and the other name keeps the old text. When
+the paths differ and the file system does not say within 1 second where they
+lead, they count as two files.
+Example, for a router that reads `/home/user/.config/koshi/koshi.kdl` and a
+command that runs with `XDG_CONFIG_HOME=/home/user/work`:
+
+```text
+koshi: the running router reads /home/user/.config/koshi/koshi.kdl, not /home/user/work/koshi/koshi.kdl, and only the router's file sets the remote port
+```
+
+A router with no session and no open port ends after 30 seconds, also while the
+question waits. Your yes then starts a new router, which reads the file of your
+command. If that is another file than the one koshi named, a second line says so:
+
+```text
+koshi: the running router now reads /home/user/work/koshi/koshi.kdl
+```
+
+To change the port, edit `remote-listen` in the router's file, then run `koshi
+share open`.
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:
@@ -1304,8 +1380,20 @@ remote access is on:
 remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi share open` once that is fixed. This token cannot be used to connect until the port opens.
 ```
 
+When a port that is open cannot move, it stays open where it was. The message
+says `the port did not move`, names the address that is still open, and prints
+the commands that connect to it. `koshi share open` then exits 1.
+
+In one case the router closes the old port before it opens the new one: the port
+number stays the same and the two addresses overlap, such as `0.0.0.0:7654` and
+`127.0.0.1:7654`. If the new address then cannot be opened, the router opens the
+old one again. If another program took the port in between, no port is open. The
+message then says `the port did not open` and names both failures. Run `koshi
+share open` again once the port is free.
+
 A token stands from the moment it is minted, whatever the port does. It
-connects as soon as the port opens.
+connects as soon as the port opens. The router keeps running while the port is
+open, with no session running too.
 
 With the port open, the grant prints the command that connects to this
 machine. Each command carries `--certificate-fingerprint` with the fingerprint
@@ -1330,10 +1418,10 @@ command depends on `remote-listen`:
 - A loopback address, such as `127.0.0.1:7654`, gives one command with that
   address, under `connect from this machine:`. A line then says that no other
   machine can connect to it, and names `0.0.0.0:7654` as a `remote-listen`
-  value that lets another machine connect after `koshi restart-servers`.
+  value that lets another machine connect after `koshi share open`.
 
-The address is the one the router listens on. When `koshi.kdl` names another
-address now, a last line names both, and `koshi restart-servers`.
+The address is the one the router listens on. When a `koshi.kdl` names another
+address, a last line names both, and the step that brings them together.
 
 An IPv4-mapped IPv6 address counts as its IPv4 form: `[::ffff:192.0.2.20]:7654`
 gives the same command as `192.0.2.20:7654`.
@@ -1351,14 +1439,13 @@ Use the command with an address the other machine can reach. For example, a
 laptop on the same Wi-Fi uses the `en0` address, and a laptop on a VPN uses the
 `utun3` address.
 
-`koshi share open` opens the port without a question and mints no token. It
-prints the same connect commands as a grant, with the same fingerprint and the
-same `--save-as`. Its secret line names the secret `koshi share grant` printed in
-place of the secret above. On a port that is already open it
-opens nothing and prints the commands again, so it is also how to read the
-fingerprint again. A port that does not open prints the reason on standard
-error, as the grant does, and the command exits 1. Example, after a grant whose
-`y` was not typed:
+`koshi share open` prints the same connect commands as a grant, with the same
+fingerprint and the same `--save-as`. Its secret line names the secret `koshi
+share grant` printed in place of the secret above. On a port that is already
+open on the named address it opens nothing and prints the commands again, so it
+is also how to read the fingerprint again. When the port stays closed, the
+command prints the reason on standard error and exits 1. `koshi share grant`
+exits 0 then, because its token stands. Example:
 
 ```text
 koshi share open
@@ -2100,12 +2187,10 @@ creates no directory. The `log directory` row writes one empty file in the log
 directory, removes it again, and reports whether that directory can be
 written.
 
-The `router` row rates whether the running router answers. A router whose
-build has no such question is `warn`, and its help reads `run: koshi
-restart-servers`. A router that koshi 0.2.0 to 0.4.0 started is `fail`: `the
-running router runs koshi 0.4.0 or older, which this koshi cannot talk to`,
-and its help reads `run: koshi restart-servers`. Any other router that is
-listening and does not answer is `fail`. In each of these cases the `remote
+The `router` row rates whether the running router answers. A router that koshi
+0.2.0 to 0.4.0 started is `fail`: `the running router runs koshi 0.4.0 or
+older, which this koshi cannot talk to`, and its help reads `run: koshi
+restart-servers`. Any other router that is listening and does not answer is `fail`. In each of these cases the `remote
 listener` and `remote connections` rows are `warn`: `the running router did
 not answer, so this is not known`, and their help reads `follow the router
 row's help, then run: koshi doctor`.
@@ -2117,21 +2202,28 @@ It never reads `fail`. Its reasons:
 |---|---|---|
 | `the router serves 0.0.0.0:7654 with the certificate fingerprint sha256:3f6a…` | `ok` | - |
 | ``remote access is off, so nothing is listening; `koshi share open` opens 0.0.0.0:7654`` | `ok` | - |
-| `the router read no remote listen address when it started, so nothing is listening` | `ok` | - |
+| ``the router read no remote listen address when it started, so nothing is listening; `koshi share open` opens a port`` | `ok` | - |
 | `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started` | `warn` | `run: koshi share open` |
 | `the router serves 0.0.0.0:7654 and names no certificate fingerprint`, from a koshi 0.5.0 router | `warn` | `run: koshi restart-servers` |
 | `the running router did not answer, so this is not known` | `warn` | `follow the router row's help, then run: koshi doctor` |
 
 The fingerprint is the one `koshi share grant` prints in its connect commands,
 so the row reads it again without a new grant. When `koshi.kdl` names another
-address than the one the router read when it started, the row is `warn`. Its
-reason names the file and both addresses, after the fingerprint while the
-router serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote
-listen address 127.0.0.1:7654, and the running router read no remote listen
-address from it when it started`, with the help `run: koshi restart-servers`.
-When the router reads another `koshi.kdl` than `koshi doctor`, the reason
-names both files, and the help reads `set remote-listen in <the router's
-file>, then run: koshi restart-servers`.
+address than the router's, the row is `warn`. The router's address is the one it
+listens on, or the one it read when it started while nothing listens. The reason
+names the file and both addresses, after the fingerprint while the router
+serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote listen
+address 127.0.0.1:7654, and the running router read no remote listen address
+from it when it started`, with the help `run: koshi share open`. When the file
+names no address any more, the help is `run: koshi restart-servers`, which
+closes the port. When the line is not valid, or the file cannot be read or
+parsed, the reason says what is wrong, and the help reads `fix the problem in
+<the file>, then run: koshi share open`. When the router reads another
+`koshi.kdl` than `koshi doctor`, the row is `warn`, and the reason ends with both
+files: `the running router reads <the router's file>, not <the other file>, and
+only the router's file sets the remote port`. A row with no other help then reads
+``to change the remote port, edit `remote-listen` in <the router's file>, then
+run: koshi share open``.
 
 A row whose `reason` is shortened to fit the table carries the whole text in a
 `detail` field, which `--format json` prints and the table leaves out. Every

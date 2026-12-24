@@ -17,12 +17,11 @@ use koshi_core::ids::SessionId;
 mod common;
 
 use common::session_connection::{create_pane, wait_for_session_connection};
-use common::terminal_client::{
-    start_terminal_attaching_client, RouterStartedByClient, TerminalAttachingClient,
-};
+use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand};
 use common::{
     build_shell_spawn_spec, build_short_test_directory, resolve_runtime_directory_under_home,
-    start_session_server_under_home, wait_for_attached_client_count, SessionProcess,
+    start_session_server_under_home, wait_for_attached_client_count, RouterStartedByClient,
+    SessionProcess,
 };
 #[cfg(target_os = "macos")]
 use common::{POLL_INTERVAL_DURATION, WAIT_DURATION};
@@ -58,7 +57,7 @@ fn write_fake_pbcopy(home_directory: &Path) {
 /// processes behind it.
 struct CopyingSession {
     /// The client.
-    terminal_client: TerminalAttachingClient,
+    terminal_client: TerminalKoshiCommand,
     /// The session server.
     _session_process: SessionProcess,
     /// The router that the client started.
@@ -84,8 +83,11 @@ fn start_copying_session(
     let program_directory = home_directory.join("bin");
     let mut client_variables = vec![("PATH", program_directory.as_os_str())];
     client_variables.extend_from_slice(ssh_variables);
-    let mut terminal_client =
-        start_terminal_attaching_client(home_directory, session_id, &client_variables);
+    let mut terminal_client = start_terminal_koshi_command(
+        home_directory,
+        &["attach", &session_id.to_string()],
+        &client_variables,
+    );
     wait_for_attached_client_count(
         &runtime_directory,
         session_id,
@@ -151,9 +153,8 @@ fn a_mac_client_at_its_own_screen_writes_a_pane_copy_with_pbcopy_and_no_osc_52()
     assert!(!has_osc52_sequence(
         &copying_session
             .terminal_client
-            .terminal_output_bytes
-            .lock()
-            .expect("the terminal output lock")
+            .terminal_output
+            .read_output_bytes()
     ));
 }
 
@@ -166,13 +167,13 @@ fn a_client_in_an_ssh_login_writes_a_pane_copy_as_osc_52_and_runs_no_pbcopy() {
         &[("SSH_CONNECTION", OsStr::new("192.0.2.1 50000 192.0.2.2 22"))],
     );
 
-    copying_session.terminal_client.wait_for_terminal_output(
-        "held the OSC 52 copy",
-        |terminal_output_bytes| {
+    copying_session
+        .terminal_client
+        .terminal_output
+        .wait_for_output_bytes("held the OSC 52 copy", |terminal_output_bytes| {
             terminal_output_bytes
                 .windows(HELLO_COPY_BYTES.len())
                 .any(|window| window == HELLO_COPY_BYTES)
-        },
-    );
+        });
     assert!(!home_directory.path().join("arguments.txt").exists());
 }

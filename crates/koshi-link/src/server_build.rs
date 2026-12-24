@@ -1,6 +1,7 @@
 //! Which koshi a server runs, read from the program file the server wrote
-//! beside its endpoint file, and the hint that follows a refusal of this
-//! build's protocol version.
+//! beside its endpoint file, and the hint that follows a refusal the server
+//! gives for its build: of this build's protocol version, or of a request
+//! kind it does not have.
 //!
 //! Example: a session that runs `0.5.0` from `/usr/local/bin/koshi`, the file
 //! this `0.6.0` koshi runs from, is [`RefusingServerBuild::Older`] with
@@ -33,8 +34,8 @@ pub enum ProgramFileMatch {
     Undetermined,
 }
 
-/// Which koshi a server that refused this build's protocol version runs, as
-/// the program file it wrote states.
+/// Which koshi a server that refused this build's protocol version, or a
+/// request kind, runs, as the program file it wrote states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusingServerBuild {
     /// A koshi version newer than this one.
@@ -45,8 +46,12 @@ pub enum RefusingServerBuild {
         server_program_file: ServerProgramFile,
         program_file_match: ProgramFileMatch,
     },
-    /// The same version as this one, or a version that is not semver.
-    Unordered(ServerProgramFile),
+    /// The same version as this one, or a version that is not semver, and how
+    /// the server's program file compares with the file this koshi runs from.
+    Unordered {
+        server_program_file: ServerProgramFile,
+        program_file_match: ProgramFileMatch,
+    },
     /// No program file from the process the endpoint file names: a koshi
     /// built before servers wrote program files, a server between two process
     /// images, or a process that no longer runs.
@@ -75,7 +80,7 @@ impl RefusingServerBuild {
                 ..
             }
             | RefusingServerBuild::Newer(_)
-            | RefusingServerBuild::Unordered(_) => false,
+            | RefusingServerBuild::Unordered { .. } => false,
         }
     }
 
@@ -111,6 +116,10 @@ impl RefusingServerBuild {
             RefusingServerBuild::Older {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Undetermined,
+            }
+            | RefusingServerBuild::Unordered {
+                server_program_file,
+                program_file_match: ProgramFileMatch::Undetermined,
             } if !Path::new(&server_program_file.program_path).exists() => format!(
                 "it runs koshi {} from {}, which no longer exists; {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
@@ -135,7 +144,19 @@ impl RefusingServerBuild {
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
-            RefusingServerBuild::Unordered(server_program_file) => format!(
+            RefusingServerBuild::Unordered {
+                server_program_file,
+                program_file_match: ProgramFileMatch::Same,
+            } => format!(
+                "it runs another build of koshi {} from {}, the program file of this koshi; \
+                 {end_instruction}",
+                sanitize_reported_text(&server_program_file.build_version),
+                sanitize_reported_text(&server_program_file.program_path)
+            ),
+            RefusingServerBuild::Unordered {
+                server_program_file,
+                program_file_match: ProgramFileMatch::Other | ProgramFileMatch::Undetermined,
+            } => format!(
                 "it runs koshi {} from {}; use that koshi for it, or {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
@@ -154,7 +175,7 @@ impl RefusingServerBuild {
 
 /// Which koshi the server that wrote the program file at `program_file_path`
 /// runs, compared with this koshi, when the process `refused_process_id`
-/// refused this build's protocol version.
+/// refused this build's protocol version or a request kind.
 ///
 /// This koshi runs from the path
 /// [`resolve_program_path`](koshi_host::program_path::resolve_program_path)
@@ -231,29 +252,30 @@ fn compare_server_build(
     current_build_version: &str,
     current_program_path: Option<&Path>,
 ) -> RefusingServerBuild {
+    let program_file_match = match current_program_path {
+        Some(current_program_path) => compare_program_files(
+            Path::new(&server_program_file.program_path),
+            current_program_path,
+        ),
+        None => ProgramFileMatch::Undetermined,
+    };
     let version_order = match (
         Version::parse(&server_program_file.build_version),
         Version::parse(current_build_version),
     ) {
         (Ok(server_version), Ok(current_version)) => server_version.cmp(&current_version),
-        _ => return RefusingServerBuild::Unordered(server_program_file),
+        _ => Ordering::Equal,
     };
     match version_order {
         Ordering::Greater => RefusingServerBuild::Newer(server_program_file),
-        Ordering::Equal => RefusingServerBuild::Unordered(server_program_file),
-        Ordering::Less => {
-            let program_file_match = match current_program_path {
-                Some(current_program_path) => compare_program_files(
-                    Path::new(&server_program_file.program_path),
-                    current_program_path,
-                ),
-                None => ProgramFileMatch::Undetermined,
-            };
-            RefusingServerBuild::Older {
-                server_program_file,
-                program_file_match,
-            }
-        }
+        Ordering::Equal => RefusingServerBuild::Unordered {
+            server_program_file,
+            program_file_match,
+        },
+        Ordering::Less => RefusingServerBuild::Older {
+            server_program_file,
+            program_file_match,
+        },
     }
 }
 

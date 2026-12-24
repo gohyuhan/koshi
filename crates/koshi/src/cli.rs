@@ -1175,7 +1175,8 @@ pub enum ConfigCommand {
 /// router, which owns the token store and the port.
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum ShareCommand {
-    /// Hand one identity a fresh token and print it once.
+    /// Hand one identity a fresh token, print it once, then open the port as
+    /// `share open` does.
     Grant {
         /// Who the token is handed to, in the words you type here.
         #[arg(value_name = "IDENTITY")]
@@ -1196,8 +1197,10 @@ pub enum ShareCommand {
         )]
         token_expiry: Expiry,
     },
-    /// Open the port remote clients connect to, on the address the router read
-    /// from koshi.kdl, and print the commands that connect. Mints no token.
+    /// Open the port remote clients connect to, on the address koshi.kdl names,
+    /// and print the commands that connect. With no address named and no port
+    /// open, asks once, then saves the address it opened in koshi.kdl. Mints no
+    /// token.
     Open,
     /// Stop the tokens one identity holds.
     Revoke {

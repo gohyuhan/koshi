@@ -70,6 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -79,6 +80,7 @@ use serde::Deserialize;
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
+use koshi_ipc::forward_listen::{StoppableTcpListener, TcpAcceptStop};
 use koshi_ipc::forward_stream::{
     ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason, ForwardRegisterRefusal,
     ForwardStreamEngine,
@@ -412,38 +414,108 @@ pub(crate) struct RemoteConnectionAdmission {
     pub remote_connection_id: u64,
 }
 
+/// What a TLS port presents to the clients that connect to it.
+#[derive(Clone)]
+pub(crate) struct RemoteListenerIdentity {
+    /// The TLS configuration, holding the certificate and its private key.
+    tls_config: Arc<ServerConfig>,
+    /// The fingerprint of that certificate, as 64 lowercase hex characters.
+    pub(crate) certificate_fingerprint: String,
+}
+
+impl RemoteListenerIdentity {
+    /// The identity of `certificate_file`, whose fingerprint is
+    /// `certificate_fingerprint`.
+    ///
+    /// # Errors
+    /// The certificate that could not be turned into a TLS configuration.
+    pub(crate) fn from_certificate_file(
+        certificate_file: &CertificateFile,
+        certificate_fingerprint: String,
+    ) -> io::Result<RemoteListenerIdentity> {
+        Ok(RemoteListenerIdentity {
+            tls_config: Arc::new(build_remote_server_tls_config(certificate_file)?),
+            certificate_fingerprint,
+        })
+    }
+}
+
 /// A TLS port this machine holds and is not yet serving on.
 ///
 /// Dropping this without calling [`BoundRemoteListener::start_serving`] gives the port back.
 pub(crate) struct BoundRemoteListener {
+    /// The address that was asked for, with the port the OS bound.
+    listen_address: SocketAddr,
+    /// What the port presents.
+    identity: RemoteListenerIdentity,
     /// Sends the accept loop what it needs to start: the sender of the
     /// router's dispatcher and the router's watch of its program file.
-    /// Dropping this without sending ends the waiting thread, which gives the
-    /// port back.
+    /// Dropping this without sending ends the waiting thread. Fields drop in
+    /// the order they are declared, so this drops before `accept_thread` joins
+    /// that thread.
     dispatcher_sender: Sender<(Sender<RouterEvent>, Arc<ExecutableWatch>)>,
+    /// The accept thread, which holds the port.
+    accept_thread: RemoteAcceptThread,
 }
 
-/// Take the TLS port at `remote_listen_address`, presenting
-/// `certificate_file`, without serving on it yet.
+/// The thread that holds one TLS port and accepts its connections.
 ///
-/// Builds the TLS configuration, binds `remote_listen_address`, and starts the
-/// accept thread. That thread holds the port and accepts nobody until
+/// Dropping this ends the thread and gives the port back. The port is free
+/// once the drop returns. Every connection accepted before goes on.
+struct RemoteAcceptThread {
+    /// Ends the thread's accepts.
+    accept_stop: TcpAcceptStop,
+    /// The thread. `None` once the drop joined it.
+    thread_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for RemoteAcceptThread {
+    fn drop(&mut self) {
+        self.accept_stop.stop_accepting();
+        if let Some(thread_handle) = self.thread_handle.take() {
+            let _ = thread_handle.join();
+        }
+    }
+}
+
+/// The TLS port this machine serves remote clients on.
+///
+/// Dropping this stops the accepts and gives the port back. The port is free
+/// once the drop returns. Every connection accepted before goes on.
+pub(crate) struct ServingRemoteListener {
+    /// The address that was asked for, with the port the OS bound.
+    pub(crate) listen_address: SocketAddr,
+    /// What the port presents.
+    pub(crate) identity: RemoteListenerIdentity,
+    /// The accept thread, which holds the port.
+    _accept_thread: RemoteAcceptThread,
+}
+
+/// Take the TLS port at `remote_listen_address`, presenting `identity`, without
+/// serving on it yet. Port `0` takes a free port.
+///
+/// Binds `remote_listen_address` and starts the accept thread. That thread
+/// holds the port and accepts nobody until
 /// [`BoundRemoteListener::start_serving`] sends it the dispatcher's events
 /// sender. Dropping the [`BoundRemoteListener`] first ends the thread and
 /// releases the port.
 ///
 /// # Errors
-/// The certificate that could not be turned into a TLS configuration, or the
-/// address that could not be bound.
+/// The address that could not be bound, or the accept thread that could not
+/// start. An address and port that another socket holds is
+/// [`io::ErrorKind::AddrInUse`].
 pub(crate) fn bind_remote_listener(
     remote_listen_address: SocketAddr,
-    certificate_file: &CertificateFile,
+    identity: RemoteListenerIdentity,
 ) -> io::Result<BoundRemoteListener> {
-    let tls_config = Arc::new(build_remote_server_tls_config(certificate_file)?);
-    let listener = TcpListener::bind(remote_listen_address)?;
+    let tls_config = Arc::clone(&identity.tls_config);
+    let tcp_listener = TcpListener::bind(remote_listen_address)?;
+    let mut listen_address = remote_listen_address;
+    listen_address.set_port(tcp_listener.local_addr()?.port());
+    let (listener, accept_stop) = StoppableTcpListener::from_tcp_listener(tcp_listener)?;
     let (dispatcher_sender, dispatcher_receiver) =
         mpsc::channel::<(Sender<RouterEvent>, Arc<ExecutableWatch>)>();
-    std::thread::Builder::new()
+    let thread_handle = std::thread::Builder::new()
         .name("koshi-remote-accept".to_string())
         .spawn(move || {
             let Ok((dispatcher_events_sender, executable_watch)) = dispatcher_receiver.recv()
@@ -457,7 +529,15 @@ pub(crate) fn bind_remote_listener(
                 &executable_watch,
             );
         })?;
-    Ok(BoundRemoteListener { dispatcher_sender })
+    Ok(BoundRemoteListener {
+        listen_address,
+        identity,
+        dispatcher_sender,
+        accept_thread: RemoteAcceptThread {
+            accept_stop,
+            thread_handle: Some(thread_handle),
+        },
+    })
 }
 
 impl BoundRemoteListener {
@@ -472,10 +552,15 @@ impl BoundRemoteListener {
         self,
         dispatcher_events_sender: Sender<RouterEvent>,
         executable_watch: Arc<ExecutableWatch>,
-    ) {
+    ) -> ServingRemoteListener {
         let _ = self
             .dispatcher_sender
             .send((dispatcher_events_sender, executable_watch));
+        ServingRemoteListener {
+            listen_address: self.listen_address,
+            identity: self.identity,
+            _accept_thread: self.accept_thread,
+        }
     }
 }
 
@@ -495,8 +580,8 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
         .map_err(|certificate_error| io::Error::other(certificate_error.to_string()))
 }
 
-/// Accept connections and give each its own thread, dropping the ones from an
-/// address that already counts [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections
+/// Accept connections until the listener's stop runs, and give each its own
+/// thread, dropping the ones from an address that already counts [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections
 /// not admitted inside [`RATE_WINDOW_DURATION`], and the ones that arrive
 /// while [`MAX_ADMISSION_COUNT`] connections are already waiting to present a
 /// secret. A connection dropped for a full admission window does not count
@@ -509,7 +594,7 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 /// warning interval ([`WarningRateLimiter`]).
 /// Each connection given a thread runs a check of `executable_watch` first.
 fn run_remote_accept_loop(
-    listener: &TcpListener,
+    listener: &StoppableTcpListener,
     tls_config: &Arc<ServerConfig>,
     dispatcher_events_sender: &Sender<RouterEvent>,
     executable_watch: &Arc<ExecutableWatch>,
@@ -521,7 +606,8 @@ fn run_remote_accept_loop(
     let mut nodelay_failure_warning = WarningRateLimiter::new();
     loop {
         let (tcp_stream, peer_address) = match listener.accept() {
-            Ok(accepted_connection) => accepted_connection,
+            Ok(Some(accepted_connection)) => accepted_connection,
+            Ok(None) => return,
             Err(accept_error) => {
                 if accept_failure_warning.record_warning_if_due(Instant::now()) {
                     tracing::warn!(

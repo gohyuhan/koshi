@@ -453,7 +453,7 @@ fn format_kill_session_failure(kill_session_error: &CliError) -> String {
 
 /// The command a user types to end the process `process_id`: `kill 5000` on
 /// Linux and macOS, `taskkill /PID 5000 /T /F` on Windows.
-pub(crate) fn format_process_kill_command(process_id: u32) -> String {
+fn format_process_kill_command(process_id: u32) -> String {
     if cfg!(windows) {
         format!("taskkill /PID {process_id} /T /F")
     } else {

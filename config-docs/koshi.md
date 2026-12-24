@@ -37,14 +37,16 @@ applies at once, except these:
 - A pane started while `pane-clipboard-writes` did not allow writes runs the
   real clipboard tools until it ends. Its `OSC 52` copies follow the change at
   once.
-- The router reads `remote-listen` when it starts.
+- The router reads `remote-listen` when it starts. `koshi share open` applies a
+  changed line to a running router.
 
 1. If a file is deleted, its built-in defaults apply.
 2. If a file cannot be read or does not parse, the settings already running
    stay. A toast names the file, the line and the column, such as
    ``koshi.kdl not applied (/home/user/.config/koshi/koshi.kdl): line 2,
    column 6: No closing '}' for child block``. A koshi that starts on such a
-   file runs on the built-in defaults.
+   file runs on the built-in defaults. A config file is a regular file or a
+   symbolic link to one. A folder or a named pipe in its place cannot be read.
 3. If a folder of the config directory does not exist yet, koshi watches the
    nearest folder above it, and reads the file once it is created.
 
@@ -1465,31 +1467,33 @@ This only says where the sockets go. Nobody else reaches them until
 
 `remote-listen "0.0.0.0:7654"` names the address the remote listener binds, and
 does nothing else: writing this line opens no port and makes this machine
-reachable by nobody. The port opens the first time you run `koshi share open`,
-or answer yes to the offer `koshi share grant` makes, and on every start after
-that.
+reachable by nobody. The port opens the first time you run `koshi share open` or
+`koshi share grant`, and on every start after that. When the file has no such
+line and no port is open, those commands ask before they open a port. The router
+then adds the line at the end of the file, after a blank line, as `koshi share
+grant` in `cli.md` shows. It never changes a line that is there.
 The value is an IP address and a port: IPv4 such as `192.0.2.20:7654`, or
 IPv6 in brackets such as `[::1]:7654`. A host name, such as
-`laptop.local:7654`, is ignored with a warning, and nothing binds. `0.0.0.0`
+`laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi share
+open` and `koshi share grant` then open and move nothing, and name that line
+until you fix or delete it. `0.0.0.0`
 and `[::]` accept connections on every IPv4 or IPv6 address of this machine.
 `koshi share grant` and `koshi share open` then name each of those addresses
 in their connect command, as `koshi share grant` in `cli.md` shows.
 
-The router reads this line when it starts, and reads it again only when it
-starts again. A line you add, change, or remove while the router runs applies
-after `koshi restart-servers`, which restarts every session and the router with
-their panes kept. Until then the router keeps the address it read, and a
-listener that is open keeps serving on it. `koshi share grant`, `koshi share
-open` and `koshi doctor` compare that address with the line in `koshi.kdl`, and
-name the restart when the two differ:
+The router reads this line when it starts. To apply a line you add or change
+while the router runs, run `koshi share open`: the port opens on the new address
+or moves to it, with no restart, and connections that are open stay open. If you
+remove the line, the port closes after `koshi restart-servers`, which restarts
+every session and the router with their panes kept. Until then the port stays
+open, and `koshi share open` does not write the line back. The router keeps
+running while the port is open, with no session running too. `koshi doctor` compares the
+address of the router with the line, and names the step when the two differ.
 
-```text
-koshi: /home/user/.config/koshi/koshi.kdl names the remote listen address 127.0.0.1:7654, and the running router read no remote listen address from it when it started. Run `koshi restart-servers` so the router reads it again, then run `koshi share open`.
-```
-
-The router reads the `koshi.kdl` of the environment that started it. When it
-reads another `koshi.kdl` than the `koshi` command you run, the message names
-both files, and the line to change is the one in the router's file.
+The router reads the `koshi.kdl` of the environment that started it, and only
+that file gives the address of the port. When the `koshi` command you run reads
+another `koshi.kdl`, the `remote-listen` line of that file does nothing, and
+`koshi share open` names both files.
 
 `allow-other-users` is a separate switch, about other users logged in to this
 same machine. Neither key turns the other on.

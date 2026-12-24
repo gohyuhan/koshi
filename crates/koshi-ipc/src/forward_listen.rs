@@ -128,6 +128,86 @@ impl ListenerWakePair {
     }
 }
 
+/// A TCP listener whose accept another thread can end.
+#[derive(Debug)]
+pub struct StoppableTcpListener {
+    /// The listener, non-blocking.
+    listener: TcpListener,
+    /// The wake pair [`accept`](Self::accept) polls beside the listener.
+    wake_pair: std::sync::Arc<ListenerWakePair>,
+}
+
+/// Ends the accepts of one [`StoppableTcpListener`].
+#[derive(Debug)]
+pub struct TcpAcceptStop {
+    /// The wake pair of that listener.
+    wake_pair: std::sync::Arc<ListenerWakePair>,
+}
+
+impl StoppableTcpListener {
+    /// `listener`, set non-blocking, with the stop that ends its accepts.
+    ///
+    /// # Errors
+    /// The OS failure of setting the listener non-blocking or of creating the
+    /// wake pair. The listener closes.
+    pub fn from_tcp_listener(
+        listener: TcpListener,
+    ) -> io::Result<(StoppableTcpListener, TcpAcceptStop)> {
+        listener.set_nonblocking(true)?;
+        let wake_pair = ListenerWakePair::create()?;
+        let accept_stop = TcpAcceptStop {
+            wake_pair: std::sync::Arc::clone(&wake_pair),
+        };
+        Ok((
+            StoppableTcpListener {
+                listener,
+                wake_pair,
+            },
+            accept_stop,
+        ))
+    }
+
+    /// Wait for the next connection and hand back its stream, set blocking,
+    /// and the address it came from. `Ok(None)` once
+    /// [`TcpAcceptStop::stop_accepting`] ran, also while a connection waits.
+    ///
+    /// # Errors
+    /// The OS failure of the wait, of the accept, or of setting the stream
+    /// blocking. The listener stays open.
+    pub fn accept(&self) -> io::Result<Option<(std::net::TcpStream, std::net::SocketAddr)>> {
+        #[cfg(unix)]
+        let socket_value = std::os::fd::AsRawFd::as_raw_fd(&self.listener);
+        #[cfg(windows)]
+        let socket_value = std::os::windows::io::AsRawSocket::as_raw_socket(&self.listener);
+        loop {
+            match wait_for_raw_socket_or_wake(
+                socket_value,
+                SOCKET_READ_EVENT,
+                &self.wake_pair.read_end,
+            ) {
+                SocketWaitOutcome::WakeReady => return Ok(None),
+                SocketWaitOutcome::Failed => return Err(io::Error::last_os_error()),
+                SocketWaitOutcome::SocketReady => {}
+            }
+            match self.listener.accept() {
+                Ok((tcp_stream, peer_address)) => {
+                    tcp_stream.set_nonblocking(false)?;
+                    return Ok(Some((tcp_stream, peer_address)));
+                }
+                Err(accept_error) if accept_error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(accept_error) => return Err(accept_error),
+            }
+        }
+    }
+}
+
+impl TcpAcceptStop {
+    /// End the accept that waits, and every accept after it.
+    pub fn stop_accepting(&self) {
+        write_wake_byte(&self.wake_pair.write_end);
+    }
+}
+
 /// A bound listen end, before its accept threads take it. Every TCP and
 /// Unix listen socket is non-blocking.
 #[derive(Debug)]

@@ -48,7 +48,10 @@ fn compare_server_build_orders_the_server_version_against_this_build() {
             "0.6.0",
             Some(&program_path)
         ),
-        RefusingServerBuild::Unordered(build_test_program_file("0.6.0", &program_path))
+        RefusingServerBuild::Unordered {
+            server_program_file: build_test_program_file("0.6.0", &program_path),
+            program_file_match: ProgramFileMatch::Same,
+        }
     );
     assert_eq!(
         compare_server_build(
@@ -56,7 +59,10 @@ fn compare_server_build_orders_the_server_version_against_this_build() {
             "0.6.0",
             Some(&program_path)
         ),
-        RefusingServerBuild::Unordered(build_test_program_file("dev", &program_path))
+        RefusingServerBuild::Unordered {
+            server_program_file: build_test_program_file("dev", &program_path),
+            program_file_match: ProgramFileMatch::Same,
+        }
     );
     assert_eq!(
         compare_server_build(
@@ -144,8 +150,11 @@ fn is_restart_expected_holds_only_while_a_restart_may_still_come() {
             older_with(ProgramFileMatch::Other).is_restart_expected(),
             RefusingServerBuild::Newer(build_test_program_file("9.9.9", program_path))
                 .is_restart_expected(),
-            RefusingServerBuild::Unordered(build_test_program_file("dev", program_path))
-                .is_restart_expected(),
+            RefusingServerBuild::Unordered {
+                server_program_file: build_test_program_file("dev", program_path),
+                program_file_match: ProgramFileMatch::Same,
+            }
+            .is_restart_expected(),
         ],
         [true, true, true, true, false, false, false]
     );
@@ -203,18 +212,25 @@ fn format_refusal_hint_offers_the_end_for_an_older_server_on_another_program_fil
 fn format_refusal_hint_offers_the_end_for_a_server_whose_program_file_is_gone() {
     let program_directory = TempDir::new().expect("a test directory");
     let missing_program_path = program_directory.path().join("removed-koshi");
-    let refusing_server_build = RefusingServerBuild::Older {
-        server_program_file: build_test_program_file("0.0.1", &missing_program_path),
-        program_file_match: ProgramFileMatch::Undetermined,
-    };
-
-    assert_eq!(
-        refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
-        format!(
-            "it runs koshi 0.0.1 from {}, which no longer exists; {TEST_END_INSTRUCTION}",
-            missing_program_path.display()
-        )
-    );
+    let server_program_file = build_test_program_file("0.0.1", &missing_program_path);
+    for refusing_server_build in [
+        RefusingServerBuild::Older {
+            server_program_file: server_program_file.clone(),
+            program_file_match: ProgramFileMatch::Undetermined,
+        },
+        RefusingServerBuild::Unordered {
+            server_program_file: server_program_file.clone(),
+            program_file_match: ProgramFileMatch::Undetermined,
+        },
+    ] {
+        assert_eq!(
+            refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
+            format!(
+                "it runs koshi 0.0.1 from {}, which no longer exists; {TEST_END_INSTRUCTION}",
+                missing_program_path.display()
+            )
+        );
+    }
 }
 
 #[test]
@@ -241,8 +257,16 @@ fn format_refusal_hint_says_a_server_on_a_program_file_it_cannot_compare_tries_a
 fn format_refusal_hint_offers_the_end_for_an_unordered_unrecorded_or_unreadable_server() {
     assert_eq!(
         [
-            RefusingServerBuild::Unordered(build_test_program_file("dev", Path::new("/opt/koshi")))
-                .format_refusal_hint(TEST_END_INSTRUCTION),
+            RefusingServerBuild::Unordered {
+                server_program_file: build_test_program_file("dev", Path::new("/opt/koshi")),
+                program_file_match: ProgramFileMatch::Other,
+            }
+            .format_refusal_hint(TEST_END_INSTRUCTION),
+            RefusingServerBuild::Unordered {
+                server_program_file: build_test_program_file("dev", Path::new("/opt/koshi")),
+                program_file_match: ProgramFileMatch::Same,
+            }
+            .format_refusal_hint(TEST_END_INSTRUCTION),
             RefusingServerBuild::NotRecorded.format_refusal_hint(TEST_END_INSTRUCTION),
             RefusingServerBuild::Unreadable("program file x is unreadable: junk".to_string())
                 .format_refusal_hint(TEST_END_INSTRUCTION),
@@ -250,6 +274,9 @@ fn format_refusal_hint_offers_the_end_for_an_unordered_unrecorded_or_unreadable_
         [
             "it runs koshi dev from /opt/koshi; use that koshi for it, or end it with: koshi \
              kill-session session-test"
+                .to_string(),
+            "it runs another build of koshi dev from /opt/koshi, the program file of this koshi; \
+             end it with: koshi kill-session session-test"
                 .to_string(),
             format!(
                 "it runs a koshi older than {CURRENT_BUILD_VERSION} that cannot restart into it; \

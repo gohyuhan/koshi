@@ -124,6 +124,12 @@ pub struct AppConfigFile {
     /// key, in file order. Each starts with the line and column of its node,
     /// such as ``line 2, column 8: ignored `pane.gap`: expected an integer``.
     pub parse_warnings: Vec<String>,
+    /// Why the first `remote-listen` line names no address, such as
+    /// `` `desk:7654` is not an IP address and port, such as
+    /// `192.0.2.20:7654` ``. `None` when that line names one, and when the file
+    /// has no such line. The same skip is one of
+    /// [`parse_warnings`](Self::parse_warnings).
+    pub remote_listen_error: Option<String>,
 }
 
 /// Parses the `koshi.kdl` text `config_source_text` into its schema version,
@@ -168,6 +174,7 @@ pub(crate) fn parse_app_config_from_document(
     let mut schema_version = None;
     let mut partial_koshi_config = PartialKoshiConfig::default();
     let mut theme_name = None;
+    let mut remote_listen_error = None;
     let mut parse_problems = ParseProblems::default();
     let mut seen_config_section_names: BTreeSet<&str> = BTreeSet::new();
     for config_node in config_document.nodes() {
@@ -297,22 +304,27 @@ pub(crate) fn parse_app_config_from_document(
             // `remote-listen` is `Option<Option<SocketAddr>>`: the outer
             // layer marks the field set, the inner carries the IP address and
             // port. No host name is looked up.
-            "remote-listen" => set_top_level_field(
-                &mut partial_koshi_config.remote_listen_address,
-                parse_nonempty_string_kdl_value(config_node).and_then(|remote_listen_text| {
-                    remote_listen_text
-                        .parse::<SocketAddr>()
-                        .map(Some)
-                        .map_err(|_| {
-                            format!(
-                                "`{remote_listen_text}` is not an IP address and port, such as \
-                                 `192.0.2.20:7654`"
-                            )
-                        })
-                }),
-                config_node,
-                &mut parse_problems,
-            ),
+            "remote-listen" => {
+                let remote_listen_address =
+                    parse_nonempty_string_kdl_value(config_node).and_then(|remote_listen_text| {
+                        remote_listen_text
+                            .parse::<SocketAddr>()
+                            .map(Some)
+                            .map_err(|_| {
+                                format!(
+                                    "`{remote_listen_text}` is not an IP address and port, such \
+                                     as `192.0.2.20:7654`"
+                                )
+                            })
+                    });
+                remote_listen_error = remote_listen_address.as_ref().err().cloned();
+                set_top_level_field(
+                    &mut partial_koshi_config.remote_listen_address,
+                    remote_listen_address,
+                    config_node,
+                    &mut parse_problems,
+                );
+            }
             // `shared-sessions-dir` is `Option<Option<PathBuf>>`: the outer
             // layer marks the field set, the inner carries the directory.
             "shared-sessions-dir" => set_top_level_field(
@@ -377,6 +389,7 @@ pub(crate) fn parse_app_config_from_document(
         layer: partial_koshi_config,
         theme_name,
         parse_warnings,
+        remote_listen_error,
     })
 }
 

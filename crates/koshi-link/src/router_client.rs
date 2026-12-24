@@ -53,7 +53,7 @@ use crate::ipc_client::{
     RESTART_POLL_INTERVAL_DURATION,
 };
 use crate::rejoin_claim::{REJOIN_CLIENT_ID_VARIABLE_NAME, REJOIN_TOKEN_VARIABLE_NAME};
-use crate::server_build::{find_refusing_server_build, RefusingServerBuild};
+use crate::server_build::{find_refusing_server_build, ProgramFileMatch, RefusingServerBuild};
 use crate::talk::{self, build_ipc_unavailable_error, RouterHelloAnswer};
 
 #[cfg(test)]
@@ -72,6 +72,11 @@ pub const RUNTIME_DIRECTORY_FLAG: &str = "--runtime-dir";
 /// The flag that tells a started router to wait for the router lock rather
 /// than yield to the router holding it.
 pub const WAIT_FOR_LOCK_FLAG: &str = "--wait-for-lock";
+
+/// The step that restarts the running router into the program file it runs
+/// from, or ends a router that refuses this build's protocol version and starts
+/// this koshi's.
+const RESTART_SERVERS_STEP: &str = "run: koshi restart-servers";
 
 /// How long a freshly started router has to bind its socket and advertise it
 /// before the request gives up.
@@ -95,99 +100,195 @@ type RouterExchangeOutcome<RouterAnswer> = (EndpointFile, Result<RouterAnswer, C
 /// the Hello in front of the request, or the router closed the connection
 /// before it answered the Hello. A retried request runs once at most.
 ///
-/// A router that refuses this build's protocol version is waited for when
-/// [`RefusingServerBuild::is_restart_expected`] holds for its program file.
-/// The wait is [`wait_for_router_restart`], for up to
-/// [`REFUSED_SERVER_RESTART_START_WAIT_DURATION`]. Once it advertises another
-/// token, the exchange runs once more, as on a first try. Example: a router
-/// on `0.5.0` whose program file now holds `0.6.0` refuses a `0.6.0` CLI,
-/// restarts into `0.6.0`, and answers the request.
+/// A router that refuses this build's protocol version, or refuses the request
+/// with [`IpcErrorCode::UnsupportedKind`], is waited for when
+/// [`RefusingServerBuild::is_restart_expected`] holds for its program file, for
+/// up to [`REFUSED_SERVER_RESTART_START_WAIT_DURATION`]. Once it restarted, the
+/// exchange runs once more, as on a first try. Example: a router on `0.5.0`
+/// whose program file now holds `0.6.0` refuses a `0.6.0` CLI, restarts into
+/// `0.6.0`, and answers the request.
 ///
 /// A router that refuses the request with [`ROUTER_RESTARTING_MESSAGE`] is
-/// waited for the same way, for up to [`RESTART_WINDOW_DURATION`], and the
-/// exchange then runs once more whatever the wait saw. Example: `koshi attach
-/// work` reaches a router that has just read `0.5.1` from its program file;
-/// the router refuses the lookup, restarts into `0.5.1`, and the new router
-/// answers it.
+/// waited for up to [`RESTART_WINDOW_DURATION`], and the exchange then runs
+/// once more whatever the wait saw.
 ///
 /// A router that refuses the connection token its endpoint file carries is
 /// asked once more when that file carries another token or cannot be read, or
 /// after [`REFUSED_TOKEN_ADVERTISE_WAIT_DURATION`].
 ///
 /// The answer is the router's own result for `request_kind`, including a
-/// [`RouterResult::Error`] refusing it. A Hello refused for its protocol
-/// version is [`CliError::ProtocolVersionRefused`] when the router is not
-/// waited for, or did not restart within the wait. Its sentence is the
-/// refusal, then `; `, then what
-/// [`RefusingServerBuild::format_refusal_hint`](crate::server_build::RefusingServerBuild::format_refusal_hint)
-/// gives for the router's program file read at that moment, with the clause
-/// `run: koshi restart-servers`. A Hello refused for its connection token on
-/// the second ask too is [`CliError::ConnectionTokenRefused`]. A reply in the
-/// envelope of koshi 0.4.0 or older is [`CliError::PreviousReleaseServer`].
-/// Every other refused Hello, a reply answering nothing that was asked, and
-/// every other failure to talk are [`CliError::IpcUnavailable`].
+/// [`RouterResult::Error`] refusing it. A router with no such request kind
+/// refuses it with [`IpcErrorCode::UnsupportedKind`], and a Hello refused for
+/// its protocol version is [`CliError::ProtocolVersionRefused`]. The sentence
+/// of both is the refusal, then `; `, then what
+/// [`RefusingServerBuild::format_refusal_hint`] gives for the router's program
+/// file. A Hello refused for its connection token on the second ask too is
+/// [`CliError::ConnectionTokenRefused`]. A reply in the envelope of koshi 0.4.0
+/// or older is [`CliError::PreviousReleaseServer`]. Every other refused Hello, a
+/// reply answering nothing that was asked, and every other failure to talk are
+/// [`CliError::IpcUnavailable`].
 pub fn submit_router_request(
     runtime_directory: &Path,
     request_kind: RouterRequestKind,
 ) -> Result<RouterResult, CliError> {
-    let first_router_exchange =
+    let run_request_exchange = || {
         run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
             exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
-        })?;
-    let first_router_result = match first_router_exchange {
-        None => None,
-        Some((router_endpoint, exchange_result)) => match exchange_result {
-            Err(CliError::ProtocolVersionRefused {
-                detail: refusal_detail,
-            }) => {
-                let router_program_file_path = resolve_router_program_file_path(runtime_directory);
-                let find_router_build = || {
-                    find_refusing_server_build(
-                        &router_program_file_path,
-                        router_endpoint.process_id,
-                    )
-                };
-                let build_refusal_error = |refusing_server_build: &RefusingServerBuild| {
-                    CliError::ProtocolVersionRefused {
-                        detail: format!(
-                            "{refusal_detail}; {}",
-                            refusing_server_build.format_refusal_hint("run: koshi restart-servers")
-                        ),
-                    }
-                };
-                let refusing_server_build = find_router_build();
-                if !refusing_server_build.is_restart_expected() {
-                    return Err(build_refusal_error(&refusing_server_build));
-                }
-                let restart_deadline = Instant::now() + REFUSED_SERVER_RESTART_START_WAIT_DURATION;
-                if !wait_for_router_restart(
-                    runtime_directory,
-                    &router_endpoint.connection_token,
-                    restart_deadline,
-                ) {
-                    return Err(build_refusal_error(&find_router_build()));
-                }
-                exchange_router_request(runtime_directory, &request_kind, None)?
-            }
-            Ok(RouterResult::Error(router_refusal))
-                if router_refusal.message == ROUTER_RESTARTING_MESSAGE =>
-            {
-                let _ = wait_for_router_restart(
-                    runtime_directory,
-                    &router_endpoint.connection_token,
-                    Instant::now() + RESTART_WINDOW_DURATION,
-                );
-                exchange_router_request(runtime_directory, &request_kind, None)?
-            }
-            exchange_result => Some(exchange_result?),
-        },
+        })
     };
-    if let Some(router_result) = first_router_result {
-        return Ok(router_result);
+    let mut request_exchange = run_request_exchange()?;
+    if let Some((router_endpoint, exchange_result)) = &request_exchange {
+        if wait_for_refusing_router(runtime_directory, router_endpoint, exchange_result) {
+            request_exchange = run_request_exchange()?;
+        }
     }
-    start_router_and_exchange(runtime_directory, || {
-        exchange_router_request(runtime_directory, &request_kind, None)
-    })
+    let (router_endpoint, exchange_result) = match request_exchange {
+        Some(request_exchange) => request_exchange,
+        None => start_router_and_exchange(runtime_directory, run_request_exchange)?,
+    };
+    name_refusing_router_build(runtime_directory, &router_endpoint, exchange_result)
+}
+
+/// Wait for the router `router_endpoint` names, which gave `exchange_result`,
+/// to restart, and say whether to run the exchange once more.
+///
+/// - A Hello refused for its protocol version, and a request refused with
+///   [`IpcErrorCode::UnsupportedKind`]: waits only when
+///   [`RefusingServerBuild::is_restart_expected`] holds for the router's
+///   program file, for up to [`REFUSED_SERVER_RESTART_START_WAIT_DURATION`].
+///   `true` once the router restarted.
+/// - A request refused with [`ROUTER_RESTARTING_MESSAGE`]: waits for up to
+///   [`RESTART_WINDOW_DURATION`]. `true` whatever the wait saw.
+/// - Every other result: `false`, with no wait.
+///
+/// Each wait is [`wait_for_router_restart`], which goes on past its limit while
+/// a `koshi update` restarts the servers. No router ran the request of an
+/// exchange this gives `true` for.
+fn wait_for_refusing_router(
+    runtime_directory: &Path,
+    router_endpoint: &EndpointFile,
+    exchange_result: &Result<RouterResult, CliError>,
+) -> bool {
+    let is_refused_for_build = match exchange_result {
+        Err(CliError::ProtocolVersionRefused { .. }) => true,
+        Ok(RouterResult::Error(refusal)) if refusal.message == ROUTER_RESTARTING_MESSAGE => {
+            let _ = wait_for_router_restart(
+                runtime_directory,
+                &router_endpoint.connection_token,
+                Instant::now() + RESTART_WINDOW_DURATION,
+            );
+            return true;
+        }
+        Ok(RouterResult::Error(refusal)) => refusal.code == IpcErrorCode::UnsupportedKind,
+        _ => false,
+    };
+    is_refused_for_build
+        && find_router_build(runtime_directory, router_endpoint).is_restart_expected()
+        && wait_for_router_restart(
+            runtime_directory,
+            &router_endpoint.connection_token,
+            Instant::now() + REFUSED_SERVER_RESTART_START_WAIT_DURATION,
+        )
+}
+
+/// `exchange_result` of the router `router_endpoint` names. A refusal the
+/// router gives for its build has `; ` and the hint
+/// [`RefusingServerBuild::format_refusal_hint`] gives for the router's program
+/// file after it. Every other result passes through unchanged.
+///
+/// - A Hello refused for its protocol version: the hint ends `run: koshi
+///   restart-servers` where it names a step. That command ends such a router.
+/// - A request refused with [`IpcErrorCode::UnsupportedKind`]: `koshi
+///   restart-servers` restarts such a router into the program file it runs
+///   from. The hint names that command only when this koshi runs from the same
+///   file. Every other hint that names a step ends with
+///   [`format_router_end_step`].
+///
+/// Example: a router on `0.7.0` from `/opt/koshi/koshi` that refuses a request
+/// of a `0.8.0` koshi in another place gives `this router has no request kind
+/// named ListForwards; it runs koshi 0.7.0 from /opt/koshi/koshi, a program
+/// file this koshi does not replace; use that koshi for it, or end the router
+/// with: kill 5000; every session keeps running, and the next koshi command
+/// starts a router`.
+fn name_refusing_router_build(
+    runtime_directory: &Path,
+    router_endpoint: &EndpointFile,
+    exchange_result: Result<RouterResult, CliError>,
+) -> Result<RouterResult, CliError> {
+    match exchange_result {
+        Err(CliError::ProtocolVersionRefused {
+            detail: refusal_detail,
+        }) => {
+            let router_build = find_router_build(runtime_directory, router_endpoint);
+            Err(CliError::ProtocolVersionRefused {
+                detail: format!(
+                    "{refusal_detail}; {}",
+                    router_build.format_refusal_hint(RESTART_SERVERS_STEP)
+                ),
+            })
+        }
+        Ok(RouterResult::Error(refusal)) if refusal.code == IpcErrorCode::UnsupportedKind => {
+            let router_build = find_router_build(runtime_directory, router_endpoint);
+            let router_step = match router_build {
+                RefusingServerBuild::Unordered {
+                    program_file_match: ProgramFileMatch::Same,
+                    ..
+                } => RESTART_SERVERS_STEP.to_string(),
+                _ => format_router_end_step(Some(router_endpoint.process_id)),
+            };
+            Ok(RouterResult::Error(IpcErrorPayload {
+                code: refusal.code,
+                message: format!(
+                    "{}; {}",
+                    refusal.message,
+                    router_build.format_refusal_hint(&router_step)
+                ),
+            }))
+        }
+        exchange_result => exchange_result,
+    }
+}
+
+/// Which koshi the router `router_endpoint` names runs, as
+/// [`find_refusing_server_build`] reads it from the router's program file.
+fn find_router_build(
+    runtime_directory: &Path,
+    router_endpoint: &EndpointFile,
+) -> RefusingServerBuild {
+    find_refusing_server_build(
+        &resolve_router_program_file_path(runtime_directory),
+        router_endpoint.process_id,
+    )
+}
+
+/// The step that ends the router process `router_process_id`: `end the router
+/// with: kill 5000; every session keeps running, and the next koshi command
+/// starts a router`. The command is the one [`format_router_kill_command`]
+/// gives. `None` reads `end the koshi router process` in its place.
+#[must_use]
+pub fn format_router_end_step(router_process_id: Option<u32>) -> String {
+    let router_ending = match router_process_id {
+        Some(router_process_id) => format!(
+            "end the router with: {}",
+            format_router_kill_command(router_process_id)
+        ),
+        None => "end the koshi router process".to_string(),
+    };
+    format!(
+        "{router_ending}; every session keeps running, and the next koshi command starts a router"
+    )
+}
+
+/// The command a user types to end the router process `router_process_id` and
+/// none of the sessions it started: `kill 5000` on Linux and macOS, and
+/// `taskkill /PID 5000 /F` on Windows.
+#[must_use]
+pub fn format_router_kill_command(router_process_id: u32) -> String {
+    if cfg!(windows) {
+        format!("taskkill /PID {router_process_id} /F")
+    } else {
+        format!("kill {router_process_id}")
+    }
 }
 
 /// The build version a router serving `runtime_directory` reports in its Hello
@@ -286,11 +387,10 @@ pub enum RouterRestart {
 /// # Errors
 /// A router that refuses the Restart is [`CliError::IpcUnavailable`] carrying
 /// the sentence the router sent, filtered by [`sanitize_reported_text`]. A
-/// router whose build has no Restart kind refuses it, and that sentence names
-/// both builds. A refused Hello is what [`talk::build_hello_refusal_error`]
-/// gives, and no Restart goes out behind it. An endpoint file that exists and
-/// cannot be read, and a connect that fails for a reason other than nothing
-/// listening, are their failures. A Hello write or read that fails because the
+/// refused Hello is what [`talk::build_hello_refusal_error`] gives, and no
+/// Restart goes out behind it. An endpoint file that exists and cannot be read,
+/// and a connect that fails for a reason other than nothing listening, are
+/// their failures. A Hello write or read that fails because the
 /// router closed the connection gives [`RouterRestart::NotRunning`]. Any other
 /// Hello write or read that fails is [`CliError::RouterAnswerTimedOut`] once
 /// `answer_deadline` is reached, and no Restart goes out. Every other write or
@@ -316,10 +416,11 @@ pub fn restart_running_router(
 /// [`RouterResult::RemoteStatus`] answer carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAccessStatus {
-    /// The IP address and port the router read from `koshi.kdl` when it
-    /// started, or `None` when that file named none.
+    /// The IP address and port the router listens on. With no port open, the
+    /// one it read from `koshi.kdl` when it started, or `None` when that file
+    /// named none.
     pub remote_listen_address: Option<SocketAddr>,
-    /// The `koshi.kdl` the router read `remote_listen_address` from, or `None`
+    /// The `koshi.kdl` the router read when it started, or `None`
     /// when the router names none: a router with no config directory, and a
     /// koshi 0.5.0 router.
     pub config_file_path: Option<PathBuf>,
@@ -335,35 +436,6 @@ pub struct RemoteAccessStatus {
     pub remote_connection_count: usize,
 }
 
-impl RemoteAccessStatus {
-    /// The status a [`RouterResult::RemoteStatus`] answer carries.
-    ///
-    /// # Errors
-    /// Every other answer, handed back unchanged.
-    pub fn from_router_result(
-        router_result: RouterResult,
-    ) -> Result<RemoteAccessStatus, RouterResult> {
-        match router_result {
-            RouterResult::RemoteStatus {
-                remote_listen_address,
-                config_file_path,
-                is_remote_access_enabled,
-                is_listening,
-                certificate_fingerprint,
-                remote_connection_count,
-            } => Ok(RemoteAccessStatus {
-                remote_listen_address,
-                config_file_path,
-                is_remote_access_enabled,
-                is_listening,
-                certificate_fingerprint,
-                remote_connection_count,
-            }),
-            other_router_result => Err(other_router_result),
-        }
-    }
-}
-
 /// What asking the running router for its remote access status produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunningRouterRemoteStatus {
@@ -372,8 +444,6 @@ pub enum RunningRouterRemoteStatus {
     /// No endpoint file, nothing listening behind it, or a router that closed
     /// the connection before its Hello answer.
     NotRunning,
-    /// A router is listening and has no request kind by this name.
-    OlderBuild,
     /// A router is listening and replies in the envelope of koshi 0.4.0 or
     /// older, which this koshi cannot talk to.
     PreviousRelease,
@@ -400,12 +470,9 @@ pub enum RunningRouterRemoteStatus {
 /// starts a router. The connects, the writes and the reads all end by
 /// `answer_deadline`.
 ///
-/// A router whose build has no such request kind refuses it with
-/// [`IpcErrorCode::UnsupportedKind`], which is
-/// [`RunningRouterRemoteStatus::OlderBuild`]. A router that replies in the
-/// envelope of koshi 0.4.0 or older is
-/// [`RunningRouterRemoteStatus::PreviousRelease`]. Every other refusal,
-/// unexpected reply and transport failure, and a router that has not answered
+/// A router that replies in the envelope of koshi 0.4.0 or older is
+/// [`RunningRouterRemoteStatus::PreviousRelease`]. Every refusal, unexpected
+/// reply and transport failure, and a router that has not answered
 /// by `answer_deadline`, is [`RunningRouterRemoteStatus::NoAnswer`], carrying
 /// the process id `router.json` names at that moment.
 ///
@@ -423,18 +490,27 @@ pub fn query_running_router_remote_status(
         Some(answer_deadline),
     ) {
         Ok(None) => return RunningRouterRemoteStatus::NotRunning,
-        Ok(Some(router_result)) => match RemoteAccessStatus::from_router_result(router_result) {
-            Ok(remote_access_status) => {
-                return RunningRouterRemoteStatus::Answered(remote_access_status)
-            }
-            Err(RouterResult::Error(refusal)) if refusal.code == IpcErrorCode::UnsupportedKind => {
-                return RunningRouterRemoteStatus::OlderBuild
-            }
-            Err(RouterResult::Error(refusal)) => refusal.message,
-            Err(unexpected_router_result) => talk::ROUTER_PEER_WORDS
-                .build_unexpected_reply_error(&unexpected_router_result)
-                .to_string(),
-        },
+        Ok(Some(RouterResult::RemoteStatus {
+            remote_listen_address,
+            config_file_path,
+            is_remote_access_enabled,
+            is_listening,
+            certificate_fingerprint,
+            remote_connection_count,
+        })) => {
+            return RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
+                remote_listen_address,
+                config_file_path,
+                is_remote_access_enabled,
+                is_listening,
+                certificate_fingerprint,
+                remote_connection_count,
+            })
+        }
+        Ok(Some(RouterResult::Error(refusal))) => refusal.message,
+        Ok(Some(unexpected_router_result)) => talk::ROUTER_PEER_WORDS
+            .build_unexpected_reply_error(&unexpected_router_result)
+            .to_string(),
         Err(CliError::PreviousReleaseServer { .. }) => {
             return RunningRouterRemoteStatus::PreviousRelease
         }
@@ -565,19 +641,17 @@ fn send_router_request(
     request_writer.send(&router_request)
 }
 
-/// Read the answer to the request [`send_router_request`] wrote, from a router
-/// that named `router_build_version` in its Hello answer.
-///
-/// A [`RouterResult::Error`] comes back through
-/// [`rewrite_router_result_for_build`], so its message is filtered before any
-/// caller reports it.
+/// Read the answer to the request [`send_router_request`] wrote. The message
+/// of a [`RouterResult::Error`] is filtered by [`sanitize_reported_text`]: it
+/// carries no control, bidi-control or tag character, and no more than
+/// [`MAX_REPORTED_TEXT_BYTE_COUNT`](koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT)
+/// bytes of what the router sent.
 ///
 /// # Errors
 /// A read that fails, as [`build_router_exchange_error`] states, and an answer
 /// that [`talk::ROUTER_PEER_WORDS`] does not take.
 fn receive_router_result(
     response_reader: &mut FrameReader,
-    router_build_version: &str,
     answer_deadline: Option<Instant>,
 ) -> Result<RouterResult, CliError> {
     let router_response: IncomingRouterResponse = response_reader
@@ -585,7 +659,13 @@ fn receive_router_result(
         .map_err(|ipc_error| build_router_exchange_error(ipc_error, answer_deadline))?;
     talk::ROUTER_PEER_WORDS
         .take_response_result(router_response)
-        .map(|router_result| rewrite_router_result_for_build(router_result, router_build_version))
+        .map(|router_result| match router_result {
+            RouterResult::Error(refusal) => RouterResult::Error(IpcErrorPayload {
+                code: refusal.code,
+                message: sanitize_reported_text(&refusal.message),
+            }),
+            router_result => router_result,
+        })
 }
 
 /// Write the Hello on `connection`, opened to the router `router_endpoint`
@@ -621,13 +701,7 @@ fn exchange_router_restart_on_connection(
     let asked_process_image_id = router_hello_answer.process_image_id;
     let restart_result = send_router_request(&mut request_writer, &RouterRequestKind::Restart)
         .map_err(|ipc_error| build_router_exchange_error(ipc_error, Some(answer_deadline)))
-        .and_then(|()| {
-            receive_router_result(
-                &mut response_reader,
-                &router_hello_answer.build_version,
-                Some(answer_deadline),
-            )
-        });
+        .and_then(|()| receive_router_result(&mut response_reader, Some(answer_deadline)));
     match restart_result {
         Ok(RouterResult::Restarting) => Ok(Some(RouterRestart::Restarting {
             asked_process_image_id,
@@ -902,55 +976,10 @@ fn exchange_router_request_on_connection(
     if let Err(ipc_error) = send_router_request(&mut request_writer, request_kind) {
         return find_failure_before_hello_answer(ipc_error, answer_deadline);
     }
-    let Some(router_hello_answer) =
-        receive_router_hello_answer(&mut response_reader, answer_deadline)?
-    else {
+    if receive_router_hello_answer(&mut response_reader, answer_deadline)?.is_none() {
         return Ok(None);
-    };
-    receive_router_result(
-        &mut response_reader,
-        &router_hello_answer.build_version,
-        answer_deadline,
-    )
-    .map(Some)
-}
-
-/// A refusal filtered by [`sanitize_reported_text`], and — for a request kind
-/// the router does not have — restated to name both builds.
-///
-/// Every refusal passes through this, so the sentence a caller reports carries
-/// no control, bidi-control or tag character, and no more than
-/// [`MAX_REPORTED_TEXT_BYTE_COUNT`](koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT) of
-/// what the router sent.
-///
-/// Only [`IpcErrorCode::UnsupportedKind`] is restated, and only when the
-/// router reports a build other than this one: the sentence then names both
-/// builds and ends `run: koshi restart-servers`. Every answer that is not a
-/// refusal passes through unchanged.
-///
-/// `router_version` is the build the router reported in its Hello.
-fn rewrite_router_result_for_build(
-    router_result: RouterResult,
-    router_version: &str,
-) -> RouterResult {
-    let current_build_version = env!("CARGO_PKG_VERSION");
-    let RouterResult::Error(refusal) = router_result else {
-        return router_result;
-    };
-    let sanitized_refusal_message = sanitize_reported_text(&refusal.message);
-    if refusal.code != IpcErrorCode::UnsupportedKind || router_version == current_build_version {
-        return RouterResult::Error(IpcErrorPayload {
-            code: refusal.code,
-            message: sanitized_refusal_message,
-        });
     }
-    RouterResult::Error(IpcErrorPayload {
-        code: refusal.code,
-        message: format!(
-            "{sanitized_refusal_message} — the running router is koshi {router_version} \
-             and this command is koshi {current_build_version}; run: koshi restart-servers"
-        ),
-    })
+    receive_router_result(&mut response_reader, answer_deadline).map(Some)
 }
 
 /// Start the router as a detached process serving `runtime_directory`, with

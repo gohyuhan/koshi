@@ -67,9 +67,8 @@ pub struct PreparedFolderMount {
     pub server_identity: String,
     /// The saved server whose folder opens.
     pub saved_server: koshi_ipc::remote_servers::SavedServer,
-    /// How many minutes the folder waits with no attached client before it
-    /// unmounts.
-    pub idle_minutes: u32,
+    /// The name or address the open request gave for the saved server.
+    pub server_reference: String,
 }
 
 impl SessionFolderService {
@@ -78,7 +77,6 @@ impl SessionFolderService {
     pub fn plan_open_folder(
         &self,
         data_directory: &Path,
-        config_directory: Option<&Path>,
         server_reference: &str,
     ) -> Result<FolderOpenPlan, String> {
         {
@@ -106,13 +104,11 @@ impl SessionFolderService {
             if !crate::session_folder_mount::has_mount_tool() {
                 return Err(missing_mount_tool_message(&mount_key));
             }
-            let idle_minutes =
-                saved_server_idle_minutes(config_directory, server_reference, &saved_server);
             Ok(FolderOpenPlan::Start(PreparedFolderMount {
                 mount_key,
                 server_identity,
                 saved_server,
-                idle_minutes,
+                server_reference: server_reference.to_string(),
             }))
         }
     }
@@ -608,17 +604,25 @@ fn server_identity_of_saved_server(
     }
 }
 
-/// Mount one prepared session folder on a worker thread.
+/// Mount one prepared session folder on a worker thread. The `koshi.kdl` in
+/// `config_directory` is read here for the minutes the folder waits with no
+/// attached client before it unmounts.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn open_prepared_folder(
     data_directory: &Path,
+    config_directory: Option<&Path>,
     prepared_folder_mount: PreparedFolderMount,
 ) -> Result<crate::session_folder_mount::MountedSessionFolder, String> {
+    let idle_minutes = saved_server_idle_minutes(
+        config_directory,
+        &prepared_folder_mount.server_reference,
+        &prepared_folder_mount.saved_server,
+    );
     let session_folder = std::sync::Arc::new(
         crate::session_folder::SessionFolder::open_with_idle_minutes(
             data_directory,
             &prepared_folder_mount.saved_server,
-            prepared_folder_mount.idle_minutes,
+            idle_minutes,
         )
         .map_err(|open_error| format!("the session folder could not open: {open_error:?}"))?,
     );

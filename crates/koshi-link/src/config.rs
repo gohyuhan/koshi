@@ -29,8 +29,10 @@
 //! and return each skip reason as a string the caller replays once tracing is
 //! up.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, PoisonError};
@@ -46,12 +48,15 @@ use koshi_config::parser::ParsedConfigFile;
 use koshi_config::profile::{parse_profile, ProfileError};
 use koshi_config::theme::parse_theme;
 use koshi_config::types::{ClientConfig, ServerConfig, DEFAULT_THEME_NAME};
+use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::router::RemoteListenSetting;
 use koshi_layout::template::ProfileTemplate;
 use koshi_observability::logging::{LogFileOwner, LoggingParameters};
 #[cfg(unix)]
 use koshi_runtime::ipc_server::{OtherUsers, OtherUsersSetting};
 
 use crate::error::CliError;
+use crate::remote_client::{wait_for_file_lock, STORE_LOCK_TIMEOUT_DURATION};
 
 #[cfg(test)]
 mod tests;
@@ -157,6 +162,44 @@ impl LoadedAppConfig {
     ) -> (Option<PartialKoshiConfig>, Vec<String>) {
         let config_warnings = std::mem::take(&mut self.config_warnings);
         (self.into_app_config_layer(), config_warnings)
+    }
+
+    /// What the `remote-listen` line of this `koshi.kdl` says. The first
+    /// `remote-listen` line decides, as in every read of `koshi.kdl`.
+    ///
+    /// The `config_error` of [`RemoteListenSetting::Invalid`] is cut and
+    /// filtered as [`sanitize_reported_text`] states.
+    ///
+    /// Example: the line `remote-listen "desk:7654"` gives `Invalid` with
+    /// ``its `remote-listen` line is not valid: `desk:7654` is not an IP address
+    /// and port, such as `192.0.2.20:7654`; fix or delete that line``.
+    #[must_use]
+    pub fn get_remote_listen_setting(&self) -> RemoteListenSetting {
+        let config_error = match &self.app_config_outcome {
+            AppConfigOutcome::Absent => return RemoteListenSetting::Unset,
+            AppConfigOutcome::Unreadable { read_error_text } => {
+                format!("it cannot be read: {read_error_text}")
+            }
+            AppConfigOutcome::Refused { config_error } => {
+                format!("it is not valid: {config_error}")
+            }
+            AppConfigOutcome::Parsed { app_config_file } => {
+                if let Some(listen_address) = app_config_file.layer.remote_listen_address.flatten()
+                {
+                    return RemoteListenSetting::Address(listen_address);
+                }
+                let Some(remote_listen_error) = &app_config_file.remote_listen_error else {
+                    return RemoteListenSetting::Unset;
+                };
+                format!(
+                    "its `remote-listen` line is not valid: {remote_listen_error}; fix or delete \
+                     that line"
+                )
+            }
+        };
+        RemoteListenSetting::Invalid {
+            config_error: sanitize_reported_text(&config_error),
+        }
     }
 }
 
@@ -443,6 +486,16 @@ pub fn load_server_config_file(app_config_path: &Path) -> ServerConfig {
     )
 }
 
+/// What the `remote-listen` line of the `koshi.kdl` at `app_config_path` says
+/// right now, as [`LoadedAppConfig::get_remote_listen_setting`] states. Reads and
+/// parses the file on each call.
+#[must_use]
+pub fn load_remote_listen_setting(app_config_path: &Path) -> RemoteListenSetting {
+    load_app_config_at(app_config_path)
+        .0
+        .get_remote_listen_setting()
+}
+
 /// The `allow-other-users` answer for one text of `koshi.kdl`.
 #[cfg(unix)]
 struct OtherUserAccessAnswer {
@@ -593,13 +646,62 @@ pub fn resolve_client_config(app_config_layer: Option<PartialKoshiConfig>) -> Cl
     )
 }
 
+/// The text of the config file at `config_path`, through a symbolic link to
+/// it. The type is checked on the opened file, and a FIFO is refused with no
+/// wait for a writer.
+///
+/// # Errors
+/// `expected a regular file`, with [`io::ErrorKind::InvalidInput`], for a
+/// folder, a FIFO and a device. [`io::ErrorKind::NotFound`] for a path or a
+/// link that names no file. Else the open or read error, such as for a
+/// permission error or for bytes that are not UTF-8.
+pub fn load_config_text(config_path: &Path) -> io::Result<String> {
+    let build_file_type_error =
+        || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file");
+    // Windows refuses to open a folder with a permission error.
+    if cfg!(windows) && !fs::metadata(config_path)?.is_file() {
+        return Err(build_file_type_error());
+    }
+    let config_file = open_config_file(config_path)?;
+    if !config_file.metadata()?.is_file() {
+        return Err(build_file_type_error());
+    }
+    io::read_to_string(config_file)
+}
+
+/// Open `config_path` for reading, with no wait for the writer of a FIFO.
+///
+/// The open uses `O_NONBLOCK`. A regular file that another program holds a
+/// lease on answers that with [`io::ErrorKind::WouldBlock`], and is opened
+/// again with a wait for the lease.
+#[cfg(unix)]
+fn open_config_file(config_path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let open_result = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(config_path);
+    match open_result {
+        Err(open_error) if open_error.kind() == io::ErrorKind::WouldBlock => {
+            fs::File::open(config_path)
+        }
+        open_result => open_result,
+    }
+}
+
+/// Open `config_path` for reading.
+#[cfg(windows)]
+fn open_config_file(config_path: &Path) -> io::Result<fs::File> {
+    fs::File::open(config_path)
+}
+
 /// The file's text, or `Ok(None)` when the file is absent.
 ///
 /// # Errors
-/// The read error of a file that exists and cannot be read, such as for a
-/// permission error or for bytes that are not UTF-8.
+/// The error [`load_config_text`] gives for a path that exists.
 fn read_config_file(config_path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(config_path) {
+    match load_config_text(config_path) {
         Ok(config_source_text) => Ok(Some(config_source_text)),
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(read_error) => Err(read_error),
@@ -652,7 +754,7 @@ fn read_theme_file(
     }
     let theme_path = resolve_theme_file_path(config_directory, theme_name);
     // One read: an absent file and an unreadable one give different warnings.
-    let theme_source_text = match fs::read_to_string(&theme_path) {
+    let theme_source_text = match load_config_text(&theme_path) {
         Ok(theme_source_text) => theme_source_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
             config_warnings.push(format!(
@@ -850,7 +952,7 @@ pub fn load_profile_file(
 /// Read and parse the profile at `profile_path`, as [`load_profile_file`]
 /// states for a profile it reads from disk.
 fn load_profile_outcome(profile_path: PathBuf) -> ProfileOutcome {
-    match fs::read_to_string(&profile_path) {
+    match load_config_text(&profile_path) {
         Ok(profile_source_text) => {
             let profile_parse_result = parse_profile(&profile_path, &profile_source_text);
             build_profile_outcome(profile_path, profile_parse_result)
@@ -975,9 +1077,10 @@ pub fn resolve_config_write_path(config_path: &Path) -> Result<Option<PathBuf>, 
 }
 
 /// Opens `<config_directory>/.migration.lock`, creating it with mode `0600` on
-/// Unix, and takes its exclusive lock. A config migration and
-/// [`add_open_url_scheme_to_config`] each hold it while they write. `Ok(None)` when `config_directory`
-/// does not exist.
+/// Unix, and takes its exclusive lock, waiting up to
+/// [`STORE_LOCK_TIMEOUT_DURATION`] for another koshi to finish its change. A
+/// config migration and every change of one setting each hold it while they
+/// write. `Ok(None)` when `config_directory` does not exist.
 ///
 /// # Errors
 /// Returns [`CliError::Config`] with `<directory> is not a directory`,
@@ -1018,36 +1121,40 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
             .map_err(|open_error| CliError::Config {
                 detail: format!("open {}: {open_error}", migration_lock_path.display()),
             })?;
-    migration_lock_file
-        .lock()
-        .map_err(|lock_error| CliError::Config {
-            detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
-        })?;
+    wait_for_file_lock(
+        &migration_lock_file,
+        STORE_LOCK_TIMEOUT_DURATION,
+        "another koshi is changing the config files; try again",
+    )
+    .map_err(|lock_error| CliError::Config {
+        detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
+    })?;
     Ok(Some(migration_lock_file))
 }
 
-/// Add `url_scheme`, a lower-case URL scheme other than `file`, to the
-/// `open-url-schemes` line of the `koshi.kdl` in `config_directory`, while
-/// it holds the config write lock ([`take_config_write_lock`]):
+/// Change the `koshi.kdl` in `config_directory` with `edit_config_text`, while
+/// it holds the config write lock ([`take_config_write_lock`]).
 ///
-/// 1. A missing folder is created, and a missing file is written as
-///    `version <schema>` and `open-url-schemes "<scheme>"`.
-/// 2. A file with no `open-url-schemes` line gains that line at its end.
-/// 3. A line that lacks the scheme gains ` "<scheme>"` after its last
-///    argument. Every other byte of the file stays.
-/// 4. A line that holds the scheme leaves the file as it is.
-///
-/// The file is replaced atomically, through a symbolic link's target
-/// ([`resolve_config_write_path`]).
+/// A missing folder is created, and a missing file is edited as the text
+/// `version <schema>`. `edit_config_text` gives the changed text, or `Ok(None)`
+/// to leave the file as it is. `is_setting_listed` says whether the settings
+/// read from the resulting text hold the change. The file is replaced
+/// atomically, through a symbolic link's target
+/// ([`resolve_config_write_path`]). A file that was replaced counts as changed
+/// when its folder cannot be synced to disk, which logs a warning. `setting_name` is the key that the errors
+/// name, such as `open-url-schemes`.
 ///
 /// # Errors
 /// [`CliError::Config`] with `create <folder>: <error>`,
-/// `read <path>: <error>`, `<path> is not KDL; add open-url-schemes by hand`,
-/// `<path> is invalid: <error>`, `<path> does not list <scheme>`,
-/// `write <path>: <error>`, or the lock's error.
-pub fn add_open_url_scheme_to_config(
+/// `read <path>: <error>`, `<path> is not KDL; add <setting> by hand` when
+/// `edit_config_text` gives `Err(())`, `<path> is invalid: <error>`,
+/// `<path> does not list <setting>`, `write <path>: <error>`, or the lock's
+/// error.
+fn update_app_config_file(
     config_directory: &Path,
-    url_scheme: &str,
+    setting_name: &str,
+    edit_config_text: impl FnOnce(&str) -> Result<Option<String>, ()>,
+    is_setting_listed: impl FnOnce(&PartialKoshiConfig) -> bool,
 ) -> Result<(), CliError> {
     fs::create_dir_all(config_directory).map_err(|create_error| CliError::Config {
         detail: format!("create {}: {create_error}", config_directory.display()),
@@ -1058,67 +1165,165 @@ pub fn add_open_url_scheme_to_config(
         });
     };
     let config_path = config_directory.join(APP_CONFIG_FILE_NAME);
-    let config_write_path =
-        resolve_config_write_path(&config_path).map_err(|detail| CliError::Config { detail })?;
-    let (config_write_path, updated_config_text, is_changed) = match config_write_path {
+    let (config_write_path, config_text) = match resolve_config_write_path(&config_path)
+        .map_err(|detail| CliError::Config { detail })?
+    {
         None => (
             config_path,
-            format!(
-                "version {}\nopen-url-schemes \"{url_scheme}\"\n",
-                koshi_config::types::SCHEMA_VERSION
-            ),
-            true,
+            format!("version {}\n", koshi_config::types::SCHEMA_VERSION),
         ),
         Some(config_write_path) => {
             let config_text =
-                fs::read_to_string(&config_write_path).map_err(|read_error| CliError::Config {
+                load_config_text(&config_write_path).map_err(|read_error| CliError::Config {
                     detail: format!("read {}: {read_error}", config_write_path.display()),
                 })?;
-            match add_open_url_scheme_to_config_text(&config_text, url_scheme) {
-                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text, true),
-                Ok(None) => (config_write_path, config_text, false),
-                Err(()) => {
-                    return Err(CliError::Config {
-                        detail: format!(
-                            "{} is not KDL; add open-url-schemes by hand",
-                            config_write_path.display()
-                        ),
-                    })
-                }
-            }
+            (config_write_path, config_text)
         }
     };
+    let changed_config_text = edit_config_text(&config_text).map_err(|()| CliError::Config {
+        detail: format!(
+            "{} is not KDL; add {setting_name} by hand",
+            config_write_path.display()
+        ),
+    })?;
+    let resulting_config_text = changed_config_text.as_deref().unwrap_or(&config_text);
     let app_config_file =
-        parse_app_config(&config_write_path, &updated_config_text).map_err(|parse_error| {
+        parse_app_config(&config_write_path, resulting_config_text).map_err(|parse_error| {
             CliError::Config {
                 detail: format!("{} is invalid: {parse_error}", config_write_path.display()),
             }
         })?;
-    if !app_config_file
-        .layer
-        .open_url_schemes
-        .as_deref()
-        .is_some_and(|schemes| {
-            schemes
-                .iter()
-                .any(|scheme| scheme.eq_ignore_ascii_case(url_scheme))
-        })
-    {
+    if !is_setting_listed(&app_config_file.layer) {
         return Err(CliError::Config {
             detail: format!(
-                "{} does not list open-url-schemes {url_scheme}",
+                "{} does not list {setting_name}",
                 config_write_path.display()
             ),
         });
     }
-    if !is_changed {
+    let Some(changed_config_text) = changed_config_text else {
+        return Ok(());
+    };
+    let Err(write_error) =
+        koshi_storage::atomic::write_atomic(&config_write_path, changed_config_text.as_bytes())
+    else {
+        return Ok(());
+    };
+    // `write_atomic` syncs the folder after it replaces the file.
+    let has_replaced_file = fs::read_to_string(&config_write_path)
+        .is_ok_and(|written_config_text| written_config_text == changed_config_text);
+    if has_replaced_file {
+        tracing::warn!(
+            config_path = %config_write_path.display(),
+            %write_error,
+            "the config file was replaced, and its folder could not be synced to disk"
+        );
         return Ok(());
     }
-    koshi_storage::atomic::write_atomic(&config_write_path, updated_config_text.as_bytes()).map_err(
-        |write_error| CliError::Config {
-            detail: format!("write {}: {write_error}", config_write_path.display()),
+    Err(CliError::Config {
+        detail: format!("write {}: {write_error}", config_write_path.display()),
+    })
+}
+
+/// `config_text` with a blank line, `added_node_text` and a line break after it.
+/// An empty `config_text` gets no blank line. The blank line ends a last line
+/// that a `\` continues, so `added_node_text` is always a node of its own.
+///
+/// Example: `version 2\n` and `remote-listen "0.0.0.0:7654"` give
+/// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
+fn append_config_node(config_text: &str, added_node_text: &str) -> String {
+    let separator = if config_text.is_empty() {
+        ""
+    } else if config_text.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{config_text}{separator}{added_node_text}\n")
+}
+
+/// Add `url_scheme`, a lower-case URL scheme other than `file`, to the
+/// `open-url-schemes` line of the `koshi.kdl` in `config_directory`, as
+/// `update_app_config_file` writes it:
+///
+/// 1. A file with no `open-url-schemes` line gains that line at its end.
+/// 2. A line that lacks the scheme gains ` "<scheme>"` after its last
+///    argument. Every other byte of the file stays.
+/// 3. A line that holds the scheme leaves the file as it is.
+///
+/// # Errors
+/// What `update_app_config_file` gives.
+pub fn add_open_url_scheme_to_config(
+    config_directory: &Path,
+    url_scheme: &str,
+) -> Result<(), CliError> {
+    update_app_config_file(
+        config_directory,
+        "open-url-schemes",
+        |config_text| add_open_url_scheme_to_config_text(config_text, url_scheme),
+        |app_config_layer| {
+            app_config_layer
+                .open_url_schemes
+                .as_deref()
+                .is_some_and(|schemes| {
+                    schemes
+                        .iter()
+                        .any(|scheme| scheme.eq_ignore_ascii_case(url_scheme))
+                })
         },
     )
+}
+
+/// Add the line `remote-listen "<listen_address>"` at the end of the
+/// `koshi.kdl` in `config_directory`, as `update_app_config_file` writes it, and
+/// say whether the line was added. A file that has a `remote-listen` line,
+/// whatever it names, stays as it is and gives `false`.
+///
+/// # Errors
+/// What `update_app_config_file` gives.
+pub fn add_remote_listen_to_config(
+    config_directory: &Path,
+    listen_address: SocketAddr,
+) -> Result<bool, CliError> {
+    let has_added_line = Cell::new(false);
+    update_app_config_file(
+        config_directory,
+        "remote-listen",
+        |config_text| {
+            let changed_config_text =
+                add_remote_listen_to_config_text(config_text, listen_address)?;
+            has_added_line.set(changed_config_text.is_some());
+            Ok(changed_config_text)
+        },
+        |app_config_layer| {
+            !has_added_line.get()
+                || app_config_layer.remote_listen_address == Some(Some(listen_address))
+        },
+    )?;
+    Ok(has_added_line.get())
+}
+
+/// `config_text` with `remote-listen "<listen_address>"` as a new last line.
+/// `Ok(None)` when it has a top-level `remote-listen` line. Every other byte
+/// stays.
+///
+/// Example: `version 2\n` and `0.0.0.0:7654` give
+/// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
+///
+/// # Errors
+/// `Err(())` for a text that is not KDL.
+fn add_remote_listen_to_config_text(
+    config_text: &str,
+    listen_address: SocketAddr,
+) -> Result<Option<String>, ()> {
+    let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
+    if config_document.get("remote-listen").is_some() {
+        return Ok(None);
+    }
+    Ok(Some(append_config_node(
+        config_text,
+        &format!("remote-listen \"{listen_address}\""),
+    )))
 }
 
 /// `config_text` with `url_scheme` added to its first top-level
@@ -1142,13 +1347,9 @@ fn add_open_url_scheme_to_config_text(
         .iter()
         .find(|config_node| config_node.name().value() == "open-url-schemes")
     else {
-        let line_break = if config_text.is_empty() || config_text.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        return Ok(Some(format!(
-            "{config_text}{line_break}open-url-schemes{added_argument_text}\n"
+        return Ok(Some(append_config_node(
+            config_text,
+            &format!("open-url-schemes{added_argument_text}"),
         )));
     };
     let has_url_scheme = schemes_node.entries().iter().any(|scheme_entry| {
@@ -1172,7 +1373,8 @@ fn add_open_url_scheme_to_config_text(
 }
 
 /// Add `variable_name` to the `share-sockets` line of the `remote-server`
-/// block for `server_reference` in the `koshi.kdl` in `config_directory`:
+/// block for `server_reference` in the `koshi.kdl` in `config_directory`, as
+/// `update_app_config_file` writes it:
 ///
 /// 1. A missing block gains one at the end of the file.
 /// 2. A block with no `share-sockets` line gains that line.
@@ -1180,10 +1382,9 @@ fn add_open_url_scheme_to_config_text(
 ///    ` "<variable_name>"` after its last entry.
 /// 4. A line that holds `variable_name` leaves the file as it is.
 ///
-/// The file is replaced atomically.
-///
 /// # Errors
-/// [`CliError::Config`] with a lock, read, parse, list, or write failure.
+/// [`CliError::InvalidArgs`] for a `variable_name` that is not an environment
+/// variable name, and what `update_app_config_file` gives.
 pub fn add_share_socket_to_config(
     config_directory: &Path,
     server_reference: &str,
@@ -1194,81 +1395,23 @@ pub fn add_share_socket_to_config(
             detail: format!("`{variable_name}` is not an environment variable name"),
         });
     }
-    fs::create_dir_all(config_directory).map_err(|create_error| CliError::Config {
-        detail: format!("create {}: {create_error}", config_directory.display()),
-    })?;
-    let Some(_config_write_lock) = take_config_write_lock(config_directory)? else {
-        return Err(CliError::Config {
-            detail: format!("create {}: the folder is gone", config_directory.display()),
-        });
-    };
-    let config_path = config_directory.join(APP_CONFIG_FILE_NAME);
-    let config_write_path =
-        resolve_config_write_path(&config_path).map_err(|detail| CliError::Config { detail })?;
-    let escaped_variable_name = escape_kdl_string(variable_name);
-    let escaped_server_reference = escape_kdl_string(server_reference);
-    let (config_write_path, updated_config_text, is_changed) = match config_write_path {
-        None => (
-            config_path,
-            format!(
-                "version {}\nremote-server \"{escaped_server_reference}\" {{\n    share-sockets \"{escaped_variable_name}\"\n}}\n",
-                koshi_config::types::SCHEMA_VERSION
-            ),
-            true,
-        ),
-        Some(config_write_path) => {
-            let config_text =
-                fs::read_to_string(&config_write_path).map_err(|read_error| CliError::Config {
-                    detail: format!("read {}: {read_error}", config_write_path.display()),
-                })?;
-            match add_share_socket_to_config_text(&config_text, server_reference, variable_name) {
-                Ok(Some(updated_config_text)) => (config_write_path, updated_config_text, true),
-                Ok(None) => (config_write_path, config_text, false),
-                Err(()) => {
-                    return Err(CliError::Config {
-                        detail: format!(
-                            "{} is not KDL; add share-sockets by hand",
-                            config_write_path.display()
-                        ),
+    update_app_config_file(
+        config_directory,
+        "share-sockets",
+        |config_text| add_share_socket_to_config_text(config_text, server_reference, variable_name),
+        |app_config_layer| {
+            app_config_layer
+                .remote_servers
+                .as_deref()
+                .is_some_and(|remote_servers| {
+                    remote_servers.iter().any(|remote_server_config| {
+                        remote_server_config.server_reference == server_reference
+                            && remote_server_config
+                                .share_sockets
+                                .iter()
+                                .any(|listed_name| listed_name == variable_name)
                     })
-                }
-            }
-        }
-    };
-    let app_config_file =
-        parse_app_config(&config_write_path, &updated_config_text).map_err(|parse_error| {
-            CliError::Config {
-                detail: format!("{} is invalid: {parse_error}", config_write_path.display()),
-            }
-        })?;
-    let listed_variable_name =
-        app_config_file
-            .layer
-            .remote_servers
-            .as_deref()
-            .is_some_and(|remote_servers| {
-                remote_servers.iter().any(|remote_server_config| {
-                    remote_server_config.server_reference == server_reference
-                        && remote_server_config
-                            .share_sockets
-                            .iter()
-                            .any(|listed_name| listed_name == variable_name)
                 })
-            });
-    if !listed_variable_name {
-        return Err(CliError::Config {
-            detail: format!(
-                "{} does not list remote-server {server_reference} share-sockets {variable_name}",
-                config_write_path.display()
-            ),
-        });
-    }
-    if !is_changed {
-        return Ok(());
-    }
-    koshi_storage::atomic::write_atomic(&config_write_path, updated_config_text.as_bytes()).map_err(
-        |write_error| CliError::Config {
-            detail: format!("write {}: {write_error}", config_write_path.display()),
         },
     )
 }
@@ -1292,15 +1435,13 @@ fn add_share_socket_to_config_text(
                 == Some(server_reference)
     });
     let Some(matching_block) = matching_block else {
-        let line_break = if config_text.is_empty() || config_text.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        return Ok(Some(format!(
-            "{config_text}{line_break}remote-server \"{}\" {{\n    share-sockets \"{}\"\n}}\n",
-            escape_kdl_string(server_reference),
-            escape_kdl_string(variable_name)
+        return Ok(Some(append_config_node(
+            config_text,
+            &format!(
+                "remote-server \"{}\" {{\n    share-sockets \"{}\"\n}}",
+                escape_kdl_string(server_reference),
+                escape_kdl_string(variable_name)
+            ),
         )));
     };
     let block_span = matching_block.span();

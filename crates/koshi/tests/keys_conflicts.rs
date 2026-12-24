@@ -53,15 +53,21 @@ fn keys_conflicts_rejects_a_keybinding_file_that_cannot_be_read() {
     let not_utf8_file_path = create_keybinding_file_path(not_utf8_home.path());
     fs::write(&not_utf8_file_path, [0x76, 0x65, 0x80, 0x72]).expect("write");
 
-    for (home_directory, keybinding_file_path) in [
-        (&directory_home, &directory_file_path),
-        (&not_utf8_home, &not_utf8_file_path),
+    for (home_directory, keybinding_file_path, expected_read_error) in [
+        (
+            &directory_home,
+            &directory_file_path,
+            "expected a regular file",
+        ),
+        (
+            &not_utf8_home,
+            &not_utf8_file_path,
+            "stream did not contain valid UTF-8",
+        ),
     ] {
-        let read_error =
-            fs::read_to_string(keybinding_file_path).expect_err("the file does not read as text");
         assert_eq!(
             run_koshi_under_home(home_directory.path(), &["keys", "conflicts"]),
-            build_ignored_file_answer(keybinding_file_path, &read_error.to_string())
+            build_ignored_file_answer(keybinding_file_path, expected_read_error)
         );
     }
 }

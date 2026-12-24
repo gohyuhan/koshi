@@ -72,6 +72,7 @@ fn version_only_source_sets_no_layer() {
             layer: PartialKoshiConfig::default(),
             theme_name: None,
             parse_warnings: Vec::new(),
+            remote_listen_error: None,
         }
     );
 }
@@ -2896,4 +2897,34 @@ fn a_remote_server_share_sockets_with_a_bad_name_warns() {
                 .to_string()
         ]
     );
+}
+
+#[test]
+fn only_the_first_remote_listen_line_gives_the_remote_listen_error() {
+    let quoted_words = "ignored `remote-listen`: example";
+    for (config_source_text, expected_error) in [
+        ("".to_string(), None),
+        ("remote-listen \"127.0.0.1:7654\"".to_string(), None),
+        // Warnings of other lines that quote the words of a `remote-listen` warning.
+        (format!("open-url-schemes \"{quoted_words}\""), None),
+        (format!("\"{quoted_words}\""), None),
+        (
+            "remote-listen 7654".to_string(),
+            Some("expected a string".to_string()),
+        ),
+        (
+            "remote-listen \"127.0.0.1:7654\"\nremote-listen \"desk\"".to_string(),
+            None,
+        ),
+        (
+            "remote-listen \"desk\"\nremote-listen \"127.0.0.1:7654\"".to_string(),
+            Some("`desk` is not an IP address and port, such as `192.0.2.20:7654`".to_string()),
+        ),
+    ] {
+        assert_eq!(
+            parse_file(&config_source_text).remote_listen_error,
+            expected_error,
+            "from {config_source_text:?}"
+        );
+    }
 }

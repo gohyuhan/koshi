@@ -45,6 +45,7 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
         remote_config_mismatch: None,
+        other_router_file_fact: None,
         upload_folders: Some(Ok(UploadFolderUse {
             finished_folder_count: 0,
             finished_byte_count: 0,
@@ -265,6 +266,7 @@ fn config_validates_koshi_kdl_from_what_the_start_read_found_and_parses_no_text_
             layer: PartialKoshiConfig::default(),
             theme_name: None,
             parse_warnings: Vec::new(),
+            remote_listen_error: None,
         }),
     };
 
@@ -653,7 +655,6 @@ fn runtime_directory_says_nothing_about_the_router() {
     for router_remote_status in [
         RunningRouterRemoteStatus::Answered(build_remote_access_status(0)),
         RunningRouterRemoteStatus::NotRunning,
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -763,23 +764,6 @@ fn router_is_ok_when_none_runs() {
             verdict: Verdict::Ok,
             reason: "no koshi is running".to_string(),
             help: None,
-            detail: None,
-        }
-    );
-}
-
-#[test]
-fn router_warns_on_an_older_build_and_does_not_fail_the_run() {
-    let test_directory = TempDir::new().unwrap();
-    let mut doctor_context = build_doctor_context(test_directory.path());
-    doctor_context.router_remote_status = RunningRouterRemoteStatus::OlderBuild;
-
-    assert_eq!(
-        check_router(&doctor_context),
-        DoctorOutcome {
-            verdict: Verdict::Warn,
-            reason: "the running router is an older koshi build".to_string(),
-            help: Some("run: koshi restart-servers".to_string()),
             detail: None,
         }
     );
@@ -1363,7 +1347,10 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
     doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
-        configured_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
+        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from((
+            [127, 0, 0, 1],
+            7654,
+        ))),
     });
 
     assert_eq!(
@@ -1375,7 +1362,7 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
                  no remote listen address from it when it started",
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run: koshi share open".to_string()),
             detail: None,
         }
     );
@@ -1389,7 +1376,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
         RunningRouterRemoteStatus::Answered(build_remote_access_status(1));
     doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
         config_file_path: build_router_config_file_path(),
-        configured_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
+        remote_listen_setting: RemoteListenSetting::Address(SocketAddr::from(([0, 0, 0, 0], 7654))),
     });
 
     assert_eq!(
@@ -1398,48 +1385,84 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
             verdict: Verdict::Warn,
             reason: format!(
                 "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; {} \
-                 names the remote listen address 0.0.0.0:7654, and the running router read the \
-                 remote listen address 127.0.0.1:7654 from it when it started",
+                 names the remote listen address 0.0.0.0:7654, and the running router listens on \
+                 the remote listen address 127.0.0.1:7654",
                 "a".repeat(64),
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run: koshi share open".to_string()),
             detail: None,
         }
+    );
+
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        remote_listen_setting: RemoteListenSetting::Unset,
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context).help,
+        Some("run: koshi restart-servers".to_string()),
+        "a restart closes a port no file names"
+    );
+
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        remote_listen_setting: RemoteListenSetting::Invalid {
+            config_error: "it is not valid: line 3, column 1: a KDL error".to_string(),
+        },
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context).help,
+        Some(format!(
+            "fix the problem in {}, then run: koshi share open",
+            build_router_config_file_path().display()
+        ))
     );
 }
 
 #[test]
-fn remote_listener_names_both_files_when_the_router_reads_another_one() {
+fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_another_one() {
     let test_directory = TempDir::new().unwrap();
+    let other_router_file_fact = "the running router reads one file, not the other";
+    let serving_reason = format!(
+        "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}",
+        "a".repeat(64)
+    );
+    let edit_help = format!(
+        "to change the remote port, edit `remote-listen` in {}, then run: koshi share open",
+        build_router_config_file_path().display()
+    );
     let mut doctor_context = build_doctor_context(test_directory.path());
-    let mut remote_access_status = build_remote_access_status(0);
-    remote_access_status.is_listening = false;
-    remote_access_status.is_remote_access_enabled = false;
-    remote_access_status.certificate_fingerprint = None;
-    doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
-    let config_file_path = test_directory.path().join("config").join("koshi.kdl");
-    doctor_context.remote_config_mismatch = Some(ConfigMismatch::OtherFile {
-        router_config_file_path: Some(build_router_config_file_path()),
-        config_file_path: Some(config_file_path.clone()),
-        configured_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
-    });
+    doctor_context.router_remote_status =
+        RunningRouterRemoteStatus::Answered(build_remote_access_status(1));
+    doctor_context.other_router_file_fact = Some(other_router_file_fact.to_string());
 
     assert_eq!(
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Warn,
+            reason: format!("{serving_reason}; {other_router_file_fact}"),
+            help: Some(edit_help),
+            detail: None,
+        }
+    );
+
+    // A row with a step of its own keeps that step: the port that no file
+    // names closes with a restart.
+    doctor_context.remote_config_mismatch = Some(ConfigMismatch::FileChanged {
+        config_file_path: build_router_config_file_path(),
+        remote_listen_setting: RemoteListenSetting::Unset,
+    });
+    assert_eq!(
+        check_remote_listener(&doctor_context),
+        DoctorOutcome {
+            verdict: Verdict::Warn,
             reason: format!(
-                "the running router reads {}, which names the remote listen address \
-                 127.0.0.1:7654, and this koshi reads {}, which names the remote listen address \
-                 0.0.0.0:7654",
-                build_router_config_file_path().display(),
-                config_file_path.display()
-            ),
-            help: Some(format!(
-                "set remote-listen in {}, then run: koshi restart-servers",
+                "{serving_reason}; {} names no remote listen address, and the running router \
+                 listens on the remote listen address 127.0.0.1:7654; {other_router_file_fact}",
                 build_router_config_file_path().display()
-            )),
+            ),
+            help: Some("run: koshi restart-servers".to_string()),
             detail: None,
         }
     );
@@ -1460,7 +1483,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: "the router read no remote listen address when it started, so nothing is \
-                     listening"
+                     listening; `koshi share open` opens a port"
                 .to_string(),
             help: None,
             detail: None,
@@ -1531,7 +1554,6 @@ fn remote_listener_is_ok_with_no_router_and_warns_with_an_unanswered_router() {
         }
     );
     for router_remote_status in [
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -1611,7 +1633,6 @@ fn remote_connections_warns_that_the_count_is_not_known_when_the_router_did_not_
     };
 
     for router_remote_status in [
-        RunningRouterRemoteStatus::OlderBuild,
         RunningRouterRemoteStatus::PreviousRelease,
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: "connection refused".to_string(),
@@ -1671,7 +1692,6 @@ fn no_session_or_remote_access_check_ever_fails() {
             Verdict::Ok,
         ),
         (RunningRouterRemoteStatus::NotRunning, Verdict::Ok),
-        (RunningRouterRemoteStatus::OlderBuild, Verdict::Warn),
         (RunningRouterRemoteStatus::PreviousRelease, Verdict::Warn),
         (
             RunningRouterRemoteStatus::NoAnswer {

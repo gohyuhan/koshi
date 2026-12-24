@@ -28,7 +28,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_PROTOCOL_VERSION,
 };
 use koshi_ipc::router::{
-    resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionSelector,
+    resolve_router_endpoint_path, RemotePort, RouterRequestKind, RouterResult, SessionSelector,
 };
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transport::{build_frame_halves, Connection};
@@ -2125,16 +2125,15 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
     let binary_path = copy_koshi_binary(server_home_directory.path());
     let mut last_router_result = None;
     for _attempt_index in 0..8 {
-        let remote_listen_port = TcpListener::bind("127.0.0.1:0")
+        let remote_listen_address = TcpListener::bind("127.0.0.1:0")
             .expect("a free loopback port")
             .local_addr()
-            .expect("the free port's address can be read")
-            .port();
+            .expect("the free port's address can be read");
         write_test_config(
             server_home_directory.path(),
             &format!(
                 "version 2\n\
-                 remote-listen \"127.0.0.1:{remote_listen_port}\"\n"
+                 remote-listen \"{remote_listen_address}\"\n"
             ),
         );
         let router = start_router_from_binary(
@@ -2143,10 +2142,19 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
             &runtime_directory,
         );
         let mut router_connection = connect_to_router(&runtime_directory);
-        match send_router_request(&mut router_connection, RouterRequestKind::EnableRemote) {
-            RouterResult::RemoteEnabled {
-                remote_listen_address,
-                certificate_fingerprint,
+        match send_router_request(
+            &mut router_connection,
+            RouterRequestKind::OpenConfiguredRemotePort {
+                is_default_port_approved: false,
+            },
+        ) {
+            RouterResult::RemotePortOpen {
+                remote_port:
+                    RemotePort {
+                        remote_listen_address,
+                        certificate_fingerprint,
+                    },
+                ..
             } => {
                 let created_session = create_session(&mut router_connection);
                 let session_id = created_session.session_id;
