@@ -79,6 +79,7 @@ fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnecti
         engine,
         expected_certificate_fingerprint: "00".repeat(32),
         forward_resume_token: Mutex::new(ConnectionToken::from_secret("resumeToken")),
+        reached_address: Mutex::new("127.0.0.1:1".to_string()),
         link_generation: Mutex::new(0),
         return_lock: Mutex::new(()),
     }

@@ -21,7 +21,9 @@ use common::{
 };
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
-use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer, ServerAddresses};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::remote_wire::{
     RemoteServerFrame, RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
@@ -180,7 +182,7 @@ fn list_sessions_lists_each_session_a_saved_server_answers_with_beside_its_name(
 }
 
 #[test]
-fn list_sessions_reaches_a_saved_server_at_its_second_address() {
+fn list_sessions_reaches_a_saved_server_at_its_second_address_and_starts_there_next() {
     let remote_session_row = RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
@@ -199,14 +201,23 @@ fn list_sessions_reaches_a_saved_server_at_its_second_address() {
         Some(certificate_fingerprint),
     );
 
-    let listing_output = run_list_sessions_with_saved_servers(vec![SavedServer {
-        server_addresses: ServerAddresses::try_from(vec![
-            "127.0.0.1:1".to_string(),
-            answering_server_address,
-        ])
-        .expect("two addresses"),
-        ..saved_server
-    }]);
+    let home_directory = build_short_test_directory();
+    write_saved_server_store(
+        home_directory.path(),
+        vec![SavedServer {
+            server_addresses: ServerAddresses::try_from(vec![
+                "127.0.0.1:1".to_string(),
+                answering_server_address.clone(),
+            ])
+            .expect("two addresses"),
+            ..saved_server
+        }],
+    );
+
+    let listing_output = build_koshi_command_under_home(home_directory.path())
+        .arg("list-sessions")
+        .output()
+        .expect("the koshi binary runs");
 
     assert_eq!(String::from_utf8_lossy(&listing_output.stderr), "");
     assert_eq!(
@@ -223,6 +234,16 @@ fn list_sessions_reaches_a_saved_server_at_its_second_address() {
     assert_eq!(
         listing_output.status.code(),
         Some(CliExitCode::Success.get_exit_code())
+    );
+    let stored_server = ServerStore::load_server_store_from_path(&resolve_server_store_path(
+        &resolve_data_directory_under_home(home_directory.path()),
+    ))
+    .expect("the saved-server store is read")
+    .saved_servers
+    .remove(0);
+    assert_eq!(
+        stored_server.list_addresses_in_dial_order(),
+        vec![answering_server_address, "127.0.0.1:1".to_string()]
     );
 }
 

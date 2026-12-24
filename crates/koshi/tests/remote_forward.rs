@@ -756,6 +756,39 @@ fn build_test_carrier(
     )
 }
 
+/// A carrier for a server that the store under `viewer_data_directory` holds at
+/// `first_address` and at the address `test_session` listens on, in that order,
+/// never reached before. Its port locks are in the test home.
+fn build_two_address_carrier(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    viewer_data_directory: &std::path::Path,
+    first_address: String,
+) -> AttachedForwardCarrier {
+    let server_addresses = ServerAddresses::try_from(vec![
+        first_address,
+        test_session.listener_address.to_string(),
+    ])
+    .expect("two addresses");
+    ServerStore {
+        saved_servers: vec![SavedServer {
+            server_addresses: server_addresses.clone(),
+            ..build_test_session_saved_server(test_session, granted_token)
+        }],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&resolve_server_store_path(viewer_data_directory))
+    .expect("the saved-server store is written");
+    AttachedForwardCarrier::new(
+        SavedServerHandle::new(viewer_data_directory.to_path_buf(), server_addresses),
+        test_session.certificate_fingerprint.clone(),
+        test_session
+            .server_home_directory
+            .path()
+            .join("forward-ports"),
+    )
+}
+
 /// A saved server named `desk` at the address `test_session` listens on,
 /// holding `granted_token` and the certificate it presents.
 fn build_test_session_saved_server(
@@ -953,23 +986,15 @@ fn a_carrier_returns_through_the_second_address_when_the_first_one_stops_answeri
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let proxy = start_link_proxy(test_session.listener_address);
-    let carrier = AttachedForwardCarrier::new(
-        SavedServerHandle::new(
-            test_session
-                .server_home_directory
-                .path()
-                .join("viewer-data"),
-            ServerAddresses::try_from(vec![
-                proxy.proxy_address.to_string(),
-                test_session.listener_address.to_string(),
-            ])
-            .expect("two addresses"),
-        ),
-        test_session.certificate_fingerprint.clone(),
-        test_session
-            .server_home_directory
-            .path()
-            .join("forward-ports"),
+    let viewer_data_directory = test_session
+        .server_home_directory
+        .path()
+        .join("viewer-data");
+    let carrier = build_two_address_carrier(
+        &test_session,
+        &granted_token,
+        &viewer_data_directory,
+        proxy.proxy_address.to_string(),
     );
     let registered_forward = carrier
         .start_forward(
@@ -994,6 +1019,11 @@ fn a_carrier_returns_through_the_second_address_when_the_first_one_stops_answeri
     let mut echoed_before = [0u8; 6];
     client_stream.read_exact(&mut echoed_before).expect("read");
     assert_eq!(&echoed_before, b"before");
+    assert_eq!(
+        load_last_reached_address(&viewer_data_directory),
+        None,
+        "the dial opened on the address it started with"
+    );
 
     proxy.set_blocked(true);
     proxy.cut();
@@ -1007,6 +1037,40 @@ fn a_carrier_returns_through_the_second_address_when_the_first_one_stops_answeri
         .read_exact(&mut echoed_after)
         .expect("read after");
     assert_eq!(&echoed_after, b"after");
+    // The return holds the carrier until the address is saved, and this call
+    // waits for it.
+    carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("the link is live again");
+    assert_eq!(
+        load_last_reached_address(&viewer_data_directory),
+        Some(test_session.listener_address.to_string())
+    );
+}
+
+#[test]
+fn a_carrier_that_dials_past_a_dead_address_saves_the_one_it_reached() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let viewer_data_directory = test_session
+        .server_home_directory
+        .path()
+        .join("viewer-data");
+    let carrier = build_two_address_carrier(
+        &test_session,
+        &granted_token,
+        &viewer_data_directory,
+        "127.0.0.1:1".to_string(),
+    );
+
+    carrier
+        .list_forwards(grant_credential(&granted_token))
+        .expect("the carrier dials the second address");
+
+    assert_eq!(
+        load_last_reached_address(&viewer_data_directory),
+        Some(test_session.listener_address.to_string())
+    );
 }
 
 #[test]
@@ -1543,7 +1607,9 @@ fn an_attach_and_its_forward_move_to_the_other_address_when_the_first_one_stops_
     start_forward_from_pane(&mut attach_client, listen_port, echo_port);
     let mut client_stream = connect_to_pane_forward(&attach_client, listen_port);
     assert_eq!(
-        load_last_reached_address(viewer_home_directory.path()),
+        load_last_reached_address(&resolve_data_directory_under_home(
+            viewer_home_directory.path()
+        )),
         Some(proxy.proxy_address.to_string())
     );
     let overview_before = fetch_test_session_overview(&test_session);
@@ -1570,7 +1636,9 @@ fn an_attach_and_its_forward_move_to_the_other_address_when_the_first_one_stops_
         });
     assert_eq!(&echoed_after_move, b"after the move");
     assert_eq!(
-        load_last_reached_address(viewer_home_directory.path()),
+        load_last_reached_address(&resolve_data_directory_under_home(
+            viewer_home_directory.path()
+        )),
         Some(listener_address)
     );
     let overview_after = fetch_test_session_overview(&test_session);
@@ -1586,16 +1654,14 @@ fn an_attach_and_its_forward_move_to_the_other_address_when_the_first_one_stops_
     (attach_client.terminate)();
 }
 
-/// The address that the first server the store under `home_directory` holds was
+/// The address that the first server the store under `data_directory` holds was
 /// last reached at.
-fn load_last_reached_address(home_directory: &std::path::Path) -> Option<String> {
-    ServerStore::load_server_store_from_path(&resolve_server_store_path(
-        &resolve_data_directory_under_home(home_directory),
-    ))
-    .expect("the saved-server store is read")
-    .saved_servers
-    .remove(0)
-    .last_reached_address
+fn load_last_reached_address(data_directory: &std::path::Path) -> Option<String> {
+    ServerStore::load_server_store_from_path(&resolve_server_store_path(data_directory))
+        .expect("the saved-server store is read")
+        .saved_servers
+        .remove(0)
+        .last_reached_address
 }
 
 /// What the session of `test_session` answers about itself.

@@ -249,7 +249,7 @@ impl ClipboardReadRequests {
         let server_reference = match home {
             Home::Remote {
                 saved_server_handle,
-            } => saved_server_handle.find_server_reference(),
+            } => saved_server_handle.refresh_server_reference(),
             Home::Local { .. } => "this machine".to_owned(),
         };
         self.pending_by_request_id.insert(

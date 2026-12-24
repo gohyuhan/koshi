@@ -271,7 +271,7 @@ impl ViewerSocketRequests {
             return;
         };
         let server_name = saved_server_handle
-            .find_saved_server()
+            .refresh_saved_server()
             .ok()
             .and_then(|saved_server| saved_server.server_name);
         let server_addresses = saved_server_handle.get_known_addresses();

@@ -132,7 +132,7 @@ fn a_remote_file_and_folder_open_under_the_session_folder_mount_root() {
         Some(&build_test_server_handle("host:7654")),
         Some(temporary_directory.path().as_os_str()),
         &|saved_server_handle| {
-            assert_eq!(saved_server_handle.find_server_reference(), "host:7654");
+            assert_eq!(saved_server_handle.refresh_server_reference(), "host:7654");
             resolution_count.set(resolution_count.get() + 1);
             Ok(PathBuf::from("/home/user/koshi/laptop"))
         },
@@ -195,7 +195,7 @@ fn a_remote_folder_without_a_mounted_session_folder_is_refused_as_session_folder
             Some(&build_test_server_handle("host:7654")),
             None,
             &|saved_server_handle| {
-                assert_eq!(saved_server_handle.find_server_reference(), "host:7654");
+                assert_eq!(saved_server_handle.refresh_server_reference(), "host:7654");
                 Err(ViewerOpenRefusal::SessionFolderUnavailable)
             },
         ),

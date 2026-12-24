@@ -352,6 +352,8 @@ impl Write for CallStreamSocket {
 /// watch stream over one TLS link.
 pub struct FileServiceConnection {
     engine: ForwardStreamEngine,
+    /// The address the dial opened on.
+    reached_address: String,
     running_call_slots: Arc<RunningCallSlots>,
 }
 
@@ -409,7 +411,7 @@ pub fn dial_file_service_connection_until(
         frame_reader,
         frame_writer,
         opening_answer,
-        ..
+        reached_address,
     } = open_remote_connection(
         server_addresses,
         expected_certificate_fingerprint,
@@ -439,6 +441,7 @@ pub fn dial_file_service_connection_until(
             };
             Ok(FileServiceConnection {
                 engine,
+                reached_address,
                 running_call_slots: Arc::new(RunningCallSlots::new()),
             })
         }
@@ -450,6 +453,13 @@ pub fn dial_file_service_connection_until(
 }
 
 impl FileServiceConnection {
+    /// The address the dial opened on: one of the `server_addresses` it was
+    /// given.
+    #[must_use]
+    pub fn get_reached_address(&self) -> &str {
+        &self.reached_address
+    }
+
     /// List the roots of the serving machine: one name list per root.
     ///
     /// # Errors

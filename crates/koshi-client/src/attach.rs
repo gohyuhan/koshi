@@ -2983,7 +2983,7 @@ impl Uplink {
             return Ok(());
         }
         let saved_server = saved_server_handle
-            .find_saved_server()
+            .refresh_saved_server()
             .map_err(|lookup_error| lookup_error.to_string())?;
         let server_label = saved_server.get_server_reference().to_string();
         let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
@@ -5781,7 +5781,7 @@ fn compute_viewer_consent(
     saved_server_handle: &SavedServerHandle,
 ) -> ViewerConsent {
     let (can_server_act_on_viewer, should_auto_forward_ports) =
-        match saved_server_handle.find_saved_server() {
+        match saved_server_handle.refresh_saved_server() {
             Ok(saved_server) => {
                 let remote_server_config = find_remote_server_config(
                     remote_servers,
@@ -5858,7 +5858,7 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// # Errors
 /// [`DialError::Refused`] carrying the [`CliError`] of the
 /// [`SavedServerAtAddressError`]
-/// that [`SavedServerHandle::find_saved_server`] gives when the store holds no
+/// that [`SavedServerHandle::refresh_saved_server`] gives when the store holds no
 /// such server or cannot be read, and nothing is dialled.
 /// [`DialError::Unreachable`] when the connection could not be opened.
 /// [`DialError::Refused`] when the saved record holds no certificate
@@ -5882,7 +5882,7 @@ fn dial_remote(
     mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<JoinedSession, DialError> {
     let stored_saved_server = saved_server_handle
-        .find_saved_server()
+        .refresh_saved_server()
         .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
     let (remote_link, saved_server) = remote_client::connect_saved_server(
         &ServerReference::Saved(stored_saved_server),
@@ -9641,7 +9641,7 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
         } => {
             let known_addresses = saved_server_handle.get_known_addresses();
             let first_address = known_addresses.get_first_address();
-            match saved_server_handle.find_saved_server() {
+            match saved_server_handle.refresh_saved_server() {
                 Ok(saved_server) => format_remote_reattach_commands(
                     &remote_client::format_saved_server_label(&saved_server),
                     session_id,

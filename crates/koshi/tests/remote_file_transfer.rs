@@ -28,7 +28,7 @@ use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
-use koshi_ipc::router::{RouterRequestKind, RouterResult};
+use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
 use koshi_ipc::tls::connect_tls_stream;
 use koshi_ipc::transfer::{DownloadOfferUpdate, TransferId};
 use koshi_ipc::transport::Connection;
@@ -37,6 +37,10 @@ use koshi_link::download_offer_client::{
 };
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::fetch_session_overview_from_endpoint;
+use koshi_link::remote_client::{
+    attach_remote_session, connect_remote_server, open_ticket_transfer_connection,
+    read_forwarded_hello_answer, SavedServerHandle,
+};
 
 use common::session_connection::{
     attach_client_on_connection, read_offer_update_within_wait, wait_for_session_connection,
@@ -345,6 +349,71 @@ fn a_saved_server_whose_first_address_is_dead_downloads_through_the_second_and_s
         stored_server.list_addresses_in_dial_order(),
         vec![listener_address, "127.0.0.1:1".to_string()]
     );
+}
+
+#[test]
+fn a_ticket_transfer_that_dials_past_a_dead_address_saves_the_one_it_reached() {
+    let mut shared_session = start_shared_session();
+    let connection_token = grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
+    let listener_address = shared_session.listener_address.to_string();
+    let session_selector = SessionSelector::SessionId(shared_session.session_id);
+    let link_timeout = Duration::from_secs(30);
+    let remote_link = connect_remote_server(
+        std::slice::from_ref(&listener_address),
+        &connection_token,
+        None,
+        &shared_session.certificate_fingerprint,
+        Duration::from_secs(10),
+        Some(Duration::from_secs(10)),
+        None,
+        || {},
+    )
+    .expect("the router admits the token");
+    let (mut attach_frame_reader, _attach_frame_writer) =
+        attach_remote_session(remote_link, session_selector.clone(), link_timeout)
+            .expect("the attach goes out");
+    let transfer_ticket = read_forwarded_hello_answer(
+        &mut attach_frame_reader,
+        &listener_address,
+        &session_selector,
+    )
+    .expect("the session answers the attach")
+    .transfer_ticket
+    .expect("the attach gets a transfer ticket");
+    let viewer_data_directory = build_short_test_directory();
+    let server_addresses =
+        ServerAddresses::try_from(vec!["127.0.0.1:1".to_string(), listener_address.clone()])
+            .expect("two addresses");
+    let saved_server_store_path = resolve_server_store_path(viewer_data_directory.path());
+    ServerStore {
+        saved_servers: vec![SavedServer {
+            server_addresses: server_addresses.clone(),
+            ..build_saved_server(
+                "desk",
+                listener_address.clone(),
+                Some(shared_session.certificate_fingerprint.clone()),
+            )
+        }],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&saved_server_store_path)
+    .expect("the saved-server store is written");
+
+    let _transfer_connection = open_ticket_transfer_connection(
+        &SavedServerHandle::new(viewer_data_directory.path().to_path_buf(), server_addresses),
+        &session_selector,
+        &transfer_ticket,
+        link_timeout,
+        None,
+        |_| {},
+    )
+    .expect("the ticket is admitted at the second address");
+
+    let stored_server = ServerStore::load_server_store_from_path(&saved_server_store_path)
+        .expect("the saved-server store is read")
+        .saved_servers
+        .remove(0);
+    assert_eq!(stored_server.last_reached_address, Some(listener_address));
 }
 
 #[test]

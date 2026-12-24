@@ -157,6 +157,8 @@ pub struct ForwardConnection {
     engine: ForwardStreamEngine,
     expected_certificate_fingerprint: String,
     forward_resume_token: Mutex<ConnectionToken>,
+    /// The address the last dial, or the last return that resumed, opened on.
+    reached_address: Mutex<String>,
     link_generation: Mutex<u64>,
     return_lock: Mutex<()>,
 }
@@ -189,7 +191,7 @@ pub fn dial_forward_connection(
         frame_reader,
         frame_writer,
         opening_answer,
-        ..
+        reached_address,
     } = open_remote_connection(
         server_addresses,
         expected_certificate_fingerprint,
@@ -228,6 +230,7 @@ pub fn dial_forward_connection(
                 engine,
                 expected_certificate_fingerprint: expected_certificate_fingerprint.to_string(),
                 forward_resume_token: Mutex::new(forward_resume_token),
+                reached_address: Mutex::new(reached_address),
                 link_generation: Mutex::new(link_generation),
                 return_lock: Mutex::new(()),
             })
@@ -245,6 +248,16 @@ impl ForwardConnection {
             .link_generation
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+
+    /// The address the last dial, or the last return that resumed, opened on:
+    /// one of the `server_addresses` it was given.
+    #[must_use]
+    pub fn get_reached_address(&self) -> String {
+        self.reached_address
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .clone()
     }
 
     /// Dial `server_addresses` again after the link dropped, as
@@ -302,7 +315,7 @@ impl ForwardConnection {
             frame_reader,
             frame_writer,
             opening_answer,
-            ..
+            reached_address,
         } = open_remote_connection(
             server_addresses,
             &self.expected_certificate_fingerprint,
@@ -346,6 +359,10 @@ impl ForwardConnection {
                         .lock()
                         .unwrap_or_else(|poison_error| poison_error.into_inner()) =
                         new_forward_resume_token;
+                    *self
+                        .reached_address
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner()) = reached_address;
                     Ok(ForwardReturnOutcome::Resumed)
                 }
                 None => {

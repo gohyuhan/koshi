@@ -7,7 +7,8 @@
 //! an open link makes of each frame a server can answer a listing with, what
 //! one sweep of the saved servers reports, how the lock that guards a
 //! change to the saved-server store behaves, which saved names a store
-//! load drops, and how a handle follows a saved server whose addresses change.
+//! load drops, how a handle follows a saved server whose addresses change, and
+//! which reached address it saves.
 
 use std::io::Write;
 use std::net::TcpListener;
@@ -1322,6 +1323,7 @@ fn read_hidden_terminal_line_reports_an_entry_that_ended_before_anything_was_typ
 fn a_server_not_heard_from_comes_back_unanswered() {
     let received_reaches = vec![Reach::Reached {
         server_label: "desk".to_string(),
+        newly_reached_address: None,
         session_rows: Vec::new(),
     }];
     let requested_server_labels = vec!["desk".to_string(), "work".to_string()];
@@ -1331,6 +1333,7 @@ fn a_server_not_heard_from_comes_back_unanswered() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
+                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Unanswered {
@@ -1349,6 +1352,7 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
+            newly_reached_address: None,
             session_rows: Vec::new(),
         },
     ];
@@ -1359,6 +1363,7 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
+                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Failed {
@@ -1736,6 +1741,7 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
+            newly_reached_address: None,
             session_rows: Vec::new(),
         },
     ];
@@ -1748,6 +1754,7 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
+                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Unchecked {
@@ -2816,10 +2823,10 @@ fn a_handle_follows_a_server_whose_every_address_changes_one_edit_at_a_time() {
             data_directory.path(),
             vec![build_second_saved_server(), saved_server.clone()],
         );
-        assert_eq!(saved_server_handle.find_saved_server(), Ok(saved_server));
+        assert_eq!(saved_server_handle.refresh_saved_server(), Ok(saved_server));
         assert_eq!(cloned_handle.get_known_addresses(), server_addresses);
     }
-    assert_eq!(cloned_handle.find_server_reference(), "work");
+    assert_eq!(cloned_handle.refresh_server_reference(), "work");
 }
 
 #[test]
@@ -2839,7 +2846,7 @@ fn a_handle_lists_the_addresses_the_store_holds_now_in_dial_order() {
     );
 
     assert_eq!(
-        saved_server_handle.list_dial_addresses(),
+        saved_server_handle.refresh_dial_addresses(),
         ["100.101.102.103:7654", "192.0.2.20:7654"]
     );
 }
@@ -2852,7 +2859,7 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
         SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone());
 
     let lookup_error = saved_server_handle
-        .find_saved_server()
+        .refresh_saved_server()
         .expect_err("the store holds no server");
 
     assert_eq!(
@@ -2862,11 +2869,11 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
     );
     assert_eq!(saved_server_handle.get_known_addresses(), known_addresses);
     assert_eq!(
-        saved_server_handle.list_dial_addresses(),
+        saved_server_handle.refresh_dial_addresses(),
         ["192.0.2.20:7654", "desk.local:7654"]
     );
     assert_eq!(
-        saved_server_handle.find_server_reference(),
+        saved_server_handle.refresh_server_reference(),
         "192.0.2.20:7654"
     );
 }
@@ -2882,11 +2889,130 @@ fn a_handle_whose_addresses_belong_to_two_servers_names_neither() {
 
     assert_eq!(
         SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone())
-            .find_saved_server(),
+            .refresh_saved_server(),
         Err(SavedServerAtAddressError::SavedMoreThanOnce {
             server_addresses: known_addresses
         })
     );
+}
+
+#[test]
+fn a_lookup_that_waited_for_another_one_reads_the_store_as_it_is_after_it() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let edited_addresses = build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]);
+    let saved_server = SavedServer {
+        server_addresses: build_single_address("192.0.2.20:7654"),
+        ..build_saved_server()
+    };
+    write_saved_servers(data_directory.path(), vec![saved_server.clone()]);
+    let saved_server_handle = SavedServerHandle::new(
+        data_directory.path().to_path_buf(),
+        saved_server.server_addresses.clone(),
+    );
+    let cloned_handle = saved_server_handle.clone();
+
+    // This thread is the lookup ahead: it holds the addresses while the user
+    // edits the server, then learns the new ones.
+    let mut known_addresses = saved_server_handle
+        .known_addresses
+        .lock()
+        .expect("the lock");
+    let waiting_lookup = std::thread::spawn(move || cloned_handle.refresh_saved_server());
+    std::thread::sleep(Duration::from_millis(200));
+    let edited_server = SavedServer {
+        server_addresses: edited_addresses.clone(),
+        ..saved_server
+    };
+    write_saved_servers(data_directory.path(), vec![edited_server.clone()]);
+    known_addresses.clone_from(&edited_addresses);
+    drop(known_addresses);
+
+    assert_eq!(
+        waiting_lookup.join().expect("the lookup ends"),
+        Ok(edited_server)
+    );
+    assert_eq!(saved_server_handle.get_known_addresses(), edited_addresses);
+}
+
+/// A handle of the server at `192.0.2.20:7654` and `100.101.102.103:7654`, and
+/// the store under `private_data_directory` that holds it.
+fn write_two_address_server(private_data_directory: &Path) -> SavedServerHandle {
+    let server_addresses = build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]);
+    write_saved_servers(
+        private_data_directory,
+        vec![SavedServer {
+            server_addresses: server_addresses.clone(),
+            ..build_saved_server()
+        }],
+    );
+    SavedServerHandle::new(private_data_directory.to_path_buf(), server_addresses)
+}
+
+#[test]
+fn a_saved_reached_address_is_where_the_next_dial_starts() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let saved_server_handle = write_two_address_server(data_directory.path());
+
+    saved_server_handle.save_reached_address(
+        &saved_server_handle.refresh_dial_addresses(),
+        "100.101.102.103:7654",
+    );
+
+    assert_eq!(
+        saved_server_handle.refresh_dial_addresses(),
+        ["100.101.102.103:7654", "192.0.2.20:7654"]
+    );
+}
+
+#[test]
+fn a_reached_address_that_the_dial_started_with_is_not_written() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let saved_server_handle = write_two_address_server(data_directory.path());
+
+    saved_server_handle.save_reached_address(
+        &saved_server_handle.refresh_dial_addresses(),
+        "192.0.2.20:7654",
+    );
+
+    assert_eq!(
+        saved_server_handle
+            .refresh_saved_server()
+            .expect("the server is saved")
+            .last_reached_address,
+        None
+    );
+}
+
+#[test]
+fn a_reached_address_is_not_saved_and_waits_for_nothing_while_another_koshi_holds_the_lock() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let saved_server_handle = write_two_address_server(data_directory.path());
+    let dial_addresses = saved_server_handle.refresh_dial_addresses();
+    let _held_lock =
+        acquire_saved_server_store_lock(data_directory.path(), STORE_LOCK_TIMEOUT_DURATION)
+            .expect("the lock");
+
+    let save_started_at = Instant::now();
+    saved_server_handle.save_reached_address(&dial_addresses, "100.101.102.103:7654");
+
+    assert!(save_started_at.elapsed() < STORE_LOCK_TIMEOUT_DURATION);
+    assert_eq!(saved_server_handle.refresh_dial_addresses(), dial_addresses);
+}
+
+#[test]
+fn a_reached_address_of_a_forgotten_server_writes_no_store() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let saved_server_handle = SavedServerHandle::new(
+        data_directory.path().to_path_buf(),
+        build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]),
+    );
+
+    saved_server_handle.save_reached_address(
+        &saved_server_handle.refresh_dial_addresses(),
+        "100.101.102.103:7654",
+    );
+
+    assert!(!resolve_server_store_path(data_directory.path()).exists());
 }
 
 /// The message for the saved-server store at `saved_server_store_path` when it is
@@ -2914,14 +3040,15 @@ fn a_store_from_a_newer_koshi_is_its_own_lookup_error_and_waits_for_no_lock() {
         ),
     )
     .expect("a newer koshi writes the store");
-    let _held_lock_file = acquire_saved_server_store_lock(data_directory.path())
-        .expect("another koshi holds the lock");
+    let _held_lock_file =
+        acquire_saved_server_store_lock(data_directory.path(), STORE_LOCK_TIMEOUT_DURATION)
+            .expect("another koshi holds the lock");
     let known_addresses = build_single_address("desk.local:7654");
     let saved_server_handle =
         SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone());
 
     let lookup_error = saved_server_handle
-        .find_saved_server()
+        .refresh_saved_server()
         .expect_err("a newer store is refused");
 
     let newer_store_message = format_newer_store_message(&saved_server_store_path);
@@ -3001,7 +3128,7 @@ fn a_store_that_cannot_be_read_is_not_a_forgotten_server() {
             data_directory.path().to_path_buf(),
             build_single_address("desk.local:7654"),
         )
-        .find_saved_server(),
+        .refresh_saved_server(),
         Err(SavedServerAtAddressError::StoreUnreadable {
             store_error_detail: format!(
                 "the saved servers file at {} is unreadable: expected ident at line 1 column 2",
@@ -3015,7 +3142,9 @@ fn a_store_that_cannot_be_read_is_not_a_forgotten_server() {
 fn a_current_store_is_read_while_another_koshi_holds_its_lock() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
     write_saved_servers(data_directory.path(), vec![build_second_saved_server()]);
-    let _held_lock = acquire_saved_server_store_lock(data_directory.path()).expect("the lock");
+    let _held_lock =
+        acquire_saved_server_store_lock(data_directory.path(), STORE_LOCK_TIMEOUT_DURATION)
+            .expect("the lock");
 
     let read_started_at = Instant::now();
     let server_store =

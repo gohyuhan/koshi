@@ -3814,7 +3814,7 @@ fn is_no_listener_error(io_error: &io::Error) -> bool {
 /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) or
 /// [`NotConnected`](io::ErrorKind::NotConnected) (`ENOTCONN`, `Socket is not
 /// connected`).
-pub(crate) fn is_peer_gone_error(io_error: &io::Error) -> bool {
+pub fn is_peer_gone_error(io_error: &io::Error) -> bool {
     matches!(
         io_error.kind(),
         io::ErrorKind::UnexpectedEof

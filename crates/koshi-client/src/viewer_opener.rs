@@ -358,7 +358,7 @@ fn resolve_viewer_session_folder_mount_path(
     let router_result = submit_router_request(
         &runtime_directory,
         RouterRequestKind::OpenSessionFolder {
-            server_reference: saved_server_handle.find_server_reference(),
+            server_reference: saved_server_handle.refresh_server_reference(),
         },
     )
     .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)?;

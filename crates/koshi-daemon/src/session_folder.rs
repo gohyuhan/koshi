@@ -676,8 +676,8 @@ impl SharedSessionFolder {
     }
 
     /// Dial one connection for the caller that holds `Dialing`:
-    /// dial, learn roots, open the watch, publish `Live`, with
-    /// backoff inside the call's wait window.
+    /// dial, save the reached address, learn roots, open the watch,
+    /// publish `Live`, with backoff inside the call's wait window.
     fn dial_as_dialer(
         self: &Arc<Self>,
         call_start: Instant,
@@ -685,14 +685,17 @@ impl SharedSessionFolder {
     ) -> Result<LiveConnection, SessionFolderError> {
         let mut backoff_seconds: u64 = 1;
         loop {
+            let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
             let dial_outcome = dial_file_service_connection_until(
-                &self.saved_server_handle.list_dial_addresses(),
+                &dial_addresses,
                 &self.expected_certificate_fingerprint,
                 &self.connection_token,
                 deadline,
             );
             let admitted_connection = match dial_outcome {
                 Ok(connection) => {
+                    self.saved_server_handle
+                        .save_reached_address(&dial_addresses, connection.get_reached_address());
                     let admitted_connection = Arc::new(connection);
                     match self.learn_root_kind(&admitted_connection, deadline) {
                         Ok(()) => Some(admitted_connection),

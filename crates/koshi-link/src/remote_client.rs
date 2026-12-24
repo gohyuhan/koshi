@@ -244,6 +244,9 @@ enum Reach {
     Reached {
         /// The server's name when it has one, else its first address.
         server_label: String,
+        /// The address the connection opened on, or `None` when it is the one
+        /// the dial started with.
+        newly_reached_address: Option<String>,
         /// The sessions, in the order the server sent them.
         session_rows: Vec<RemoteSessionRow>,
     },
@@ -333,7 +336,8 @@ pub fn load_saved_server_store_from_directory(
 fn load_saved_server_store_under_lock(
     private_data_directory: &Path,
 ) -> Result<ServerStore, CliError> {
-    let store_lock_file = acquire_saved_server_store_lock(private_data_directory)?;
+    let store_lock_file =
+        acquire_saved_server_store_lock(private_data_directory, STORE_LOCK_TIMEOUT_DURATION)?;
     let saved_server_store =
         load_locked_saved_server_store(&resolve_server_store_path(private_data_directory))?;
     drop(store_lock_file);
@@ -397,7 +401,7 @@ fn resolve_private_data_directory() -> Result<PathBuf, CliError> {
 ///
 /// Takes the store's lock file, reads the store as
 /// [`load_saved_server_store`] reads it, hands it to `update_store`, and writes
-/// it back. The lock is released when
+/// it back when `update_store` changed it. The lock is released when
 /// this returns, either way. An
 /// `update_store` that refuses stops its write, so the store on disk keeps
 /// what the read left in it.
@@ -415,16 +419,60 @@ fn resolve_private_data_directory() -> Result<PathBuf, CliError> {
 pub fn update_saved_server_store<UpdateOutcome>(
     update_store: impl FnOnce(&mut ServerStore) -> Result<UpdateOutcome, CliError>,
 ) -> Result<UpdateOutcome, CliError> {
-    let private_data_directory = resolve_private_data_directory()?;
-    let saved_server_store_path = resolve_server_store_path(&private_data_directory);
-    let store_lock_file = acquire_saved_server_store_lock(&private_data_directory)?;
-    let mut saved_server_store = load_locked_saved_server_store(&saved_server_store_path)?;
-    let store_update_outcome = update_store(&mut saved_server_store)?;
-    saved_server_store
-        .write_server_store_to_path(&saved_server_store_path)
-        .map_err(build_saved_server_store_error)?;
+    update_saved_server_store_in_directory(
+        &resolve_private_data_directory()?,
+        STORE_LOCK_TIMEOUT_DURATION,
+        update_store,
+    )
+}
+
+/// [`update_saved_server_store`] for the store under `private_data_directory`,
+/// trying to take its lock for up to `lock_wait_duration`. With
+/// [`Duration::ZERO`] it tries once.
+///
+/// # Errors
+/// What [`update_saved_server_store`] gives, a missing data directory aside.
+fn update_saved_server_store_in_directory<UpdateOutcome>(
+    private_data_directory: &Path,
+    lock_wait_duration: Duration,
+    update_store: impl FnOnce(&mut ServerStore) -> Result<UpdateOutcome, CliError>,
+) -> Result<UpdateOutcome, CliError> {
+    let saved_server_store_path = resolve_server_store_path(private_data_directory);
+    let store_lock_file =
+        acquire_saved_server_store_lock(private_data_directory, lock_wait_duration)?;
+    let stored_server_store = load_locked_saved_server_store(&saved_server_store_path)?;
+    let mut updated_server_store = stored_server_store.clone();
+    let store_update_outcome = update_store(&mut updated_server_store)?;
+    if updated_server_store != stored_server_store {
+        updated_server_store
+            .write_server_store_to_path(&saved_server_store_path)
+            .map_err(build_saved_server_store_error)?;
+    }
     drop(store_lock_file);
     Ok(store_update_outcome)
+}
+
+/// Save each of `reached_addresses` as the last reached address of the server
+/// that holds it, with the current time as its last-used time
+/// ([`ServerStore::mark_server_used`]), in the store under
+/// `private_data_directory`.
+///
+/// Waits for no other koshi: when one holds the store's lock, nothing is saved.
+/// A store that is not updated is one debug log line.
+fn save_reached_addresses(private_data_directory: &Path, reached_addresses: &[String]) {
+    let store_update_result = update_saved_server_store_in_directory(
+        private_data_directory,
+        Duration::ZERO,
+        |saved_server_store| {
+            for reached_address in reached_addresses {
+                saved_server_store.mark_server_used(reached_address, SystemTime::now());
+            }
+            Ok(())
+        },
+    );
+    if let Err(store_update_error) = store_update_result {
+        tracing::debug!(%store_update_error, "the reached address was not saved");
+    }
 }
 
 /// Take the advisory lock on the file at `lock_file_path`, creating the file and the
@@ -535,16 +583,19 @@ pub(crate) fn wait_for_file_lock(
 }
 
 /// The saved-server store lock under `private_data_directory`, taken through
-/// [`acquire_store_lock`] with [`STORE_LOCK_TIMEOUT_DURATION`].
+/// [`acquire_store_lock`] with `lock_wait_duration`.
 ///
 /// # Errors
 /// [`CliError::IpcUnavailable`] carrying the detail [`acquire_store_lock`]
 /// reports; a lock still held at the deadline reads
 /// `another koshi is changing the saved servers; try again`.
-fn acquire_saved_server_store_lock(private_data_directory: &Path) -> Result<File, CliError> {
+fn acquire_saved_server_store_lock(
+    private_data_directory: &Path,
+    lock_wait_duration: Duration,
+) -> Result<File, CliError> {
     acquire_store_lock(
         &resolve_server_store_lock_path(private_data_directory),
-        STORE_LOCK_TIMEOUT_DURATION,
+        lock_wait_duration,
         SAVED_SERVER_STORE_HELD_DETAIL,
     )
     .map_err(|error_detail| CliError::IpcUnavailable {
@@ -632,7 +683,7 @@ pub fn resolve_listed_server(server_label: &str) -> Result<ServerReference, CliE
     )
 }
 
-/// Why [`SavedServerHandle::find_saved_server`] found no single saved server.
+/// Why [`SavedServerHandle::refresh_saved_server`] found no single saved server.
 /// The text names what happened.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SavedServerAtAddressError {
@@ -734,6 +785,10 @@ impl SavedServerHandle {
     /// [`load_saved_server_store_from_directory`] reads it. Its addresses
     /// become the known ones. `KOSHI_REMOTE_SECRET` is not read.
     ///
+    /// One call at a time reads the store: a call on any clone waits for the one
+    /// ahead of it, then reads the store as it is after that. The known
+    /// addresses are the ones of the latest read.
+    ///
     /// Example — `desk` was at `192.0.2.20:7654`. The user adds
     /// `100.101.102.103:7654`, and one call later removes `192.0.2.20:7654`. The
     /// next call finds `desk` at `100.101.102.103:7654`. Once `desk` is
@@ -747,13 +802,13 @@ impl SavedServerHandle {
     /// [`SavedServerAtAddressError::StoreUnreadable`] carrying the reason when
     /// the store cannot be read otherwise. The known addresses
     /// stay as they were.
-    pub fn find_saved_server(&self) -> Result<SavedServer, SavedServerAtAddressError> {
-        let saved_server_store =
-            load_saved_server_store_from_directory(&self.private_data_directory)?;
+    pub fn refresh_saved_server(&self) -> Result<SavedServer, SavedServerAtAddressError> {
         let mut known_addresses = self
             .known_addresses
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner());
+        let saved_server_store =
+            load_saved_server_store_from_directory(&self.private_data_directory)?;
         let mut servers_at_known_addresses =
             saved_server_store
                 .saved_servers
@@ -780,27 +835,43 @@ impl SavedServerHandle {
 
     /// The word that names the server in a file name or a request
     /// ([`SavedServer::get_server_reference`]): its name, else its first
-    /// address, as the store holds it now. The first known address when
-    /// [`find_saved_server`](Self::find_saved_server) finds no server.
+    /// address, as [`refresh_saved_server`](Self::refresh_saved_server) finds it
+    /// in the store now. The first known address when that finds no server.
     #[must_use]
-    pub fn find_server_reference(&self) -> String {
-        match self.find_saved_server() {
+    pub fn refresh_server_reference(&self) -> String {
+        match self.refresh_saved_server() {
             Ok(saved_server) => saved_server.get_server_reference().to_string(),
             Err(_) => self.get_known_addresses().get_first_address().to_string(),
         }
     }
 
-    /// The addresses to dial, in dial order: the ones the store holds now
-    /// ([`SavedServer::list_addresses_in_dial_order`]), or the known ones when
-    /// [`find_saved_server`](Self::find_saved_server) finds no server.
+    /// The addresses to dial, in dial order: the ones
+    /// [`refresh_saved_server`](Self::refresh_saved_server) finds in the store
+    /// now ([`SavedServer::list_addresses_in_dial_order`]), or the known ones
+    /// when that finds no server.
     #[must_use]
-    pub fn list_dial_addresses(&self) -> Vec<String> {
-        match self.find_saved_server() {
+    pub fn refresh_dial_addresses(&self) -> Vec<String> {
+        match self.refresh_saved_server() {
             Ok(saved_server) => saved_server.list_addresses_in_dial_order(),
             Err(lookup_error) => {
                 tracing::debug!(%lookup_error, "dialling the addresses known before");
                 self.get_known_addresses().into()
             }
+        }
+    }
+
+    /// Save `reached_address`, where a dial of `dial_addresses` was admitted, as
+    /// the address the next dial of the server starts with. The store is left
+    /// alone when `reached_address` is the first of `dial_addresses`, when no
+    /// single saved server holds it, and when another koshi holds the store's
+    /// lock.
+    ///
+    /// Example — `desk` is at `192.0.2.20:7654` and `100.101.102.103:7654`, and
+    /// a forward opens on the second one. The next dial starts with
+    /// `100.101.102.103:7654`.
+    pub fn save_reached_address(&self, dial_addresses: &[String], reached_address: &str) {
+        if dial_addresses[0] != reached_address {
+            save_reached_addresses(&self.private_data_directory, &[reached_address.to_string()]);
         }
     }
 }
@@ -2079,6 +2150,9 @@ pub fn read_forwarded_hello_answer(
 ///    is checked as [`connect_remote_server`] checks it, and the session's
 ///    Hello answer after it is read under [`JOIN_TIMEOUT_DURATION`].
 ///
+/// An admitted connection saves the address it opened on
+/// ([`SavedServerHandle::save_reached_address`]).
+///
 /// The halves come back with no deadline, each socket read and write waiting
 /// at most `link_timeout` for a byte. `transfer_stop`, when given, keeps a
 /// handle on the connection's socket, so a stop ends the wait for a free
@@ -2088,7 +2162,7 @@ pub fn read_forwarded_hello_answer(
 /// [`DialError::Unreachable`] when the connection could not be opened.
 /// [`DialError::Restarting`] for a refusal carrying
 /// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] when
-/// [`SavedServerHandle::find_saved_server`] finds no server, when it holds no
+/// [`SavedServerHandle::refresh_saved_server`] finds no server, when it holds no
 /// fingerprint, for every other refusal, for a `Welcome` naming a version this
 /// build does not speak, for any other frame, and for a Hello answer that
 /// refuses the connection.
@@ -2101,7 +2175,7 @@ pub fn open_ticket_transfer_connection(
     report_transfer_wait: impl FnMut(u32),
 ) -> Result<(FrameReader, FrameWriter), DialError> {
     let saved_server = saved_server_handle
-        .find_saved_server()
+        .refresh_saved_server()
         .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
     let saved_server_label = format_saved_server_label(&saved_server);
     let Some(expected_certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref()
@@ -2117,13 +2191,14 @@ pub fn open_ticket_transfer_connection(
         maximum_protocol_version: PROTOCOL_VERSION,
         transfer_ticket: transfer_ticket.clone(),
     };
+    let dial_addresses = saved_server.list_addresses_in_dial_order();
     let OpenedRemoteConnection {
         mut frame_reader,
         mut frame_writer,
         opening_answer,
         reached_address,
     } = remote_wire::open_remote_connection(
-        &saved_server.list_addresses_in_dial_order(),
+        &dial_addresses,
         expected_certificate_fingerprint,
         &transfer_hello,
         JOIN_TIMEOUT_DURATION,
@@ -2139,6 +2214,7 @@ pub fn open_ticket_transfer_connection(
         session_selector,
         report_transfer_wait,
     )?;
+    saved_server_handle.save_reached_address(&dial_addresses, &reached_address);
     frame_reader.set_idle_timeout(Some(link_timeout));
     frame_writer.set_idle_timeout(Some(link_timeout));
     Ok((frame_reader, frame_writer))
@@ -2623,6 +2699,7 @@ pub fn list_saved_server_session_rows() -> Vec<(String, RemoteSessionRow)> {
             Reach::Reached {
                 server_label,
                 session_rows,
+                ..
             } => {
                 saved_server_session_rows.extend(
                     session_rows
@@ -2666,10 +2743,17 @@ pub fn list_saved_server_session_rows() -> Vec<(String, RemoteSessionRow)> {
 /// [`Reach::Unanswered`], as [`probe_saved_server`] states. Every
 /// record comes back as exactly one entry, sorted by server label. A store that
 /// cannot be read reads as no saved servers.
+///
+/// The address of each server that answered at another address than the one its
+/// dial started with is saved, all of them in one write
+/// ([`save_reached_addresses`]).
 #[must_use]
 fn reach_all_saved_servers(reach_timeout: Duration) -> Vec<Reach> {
     let reach_deadline = Instant::now() + reach_timeout;
-    let Ok((_, saved_server_store)) = load_saved_server_store() else {
+    let Ok(private_data_directory) = resolve_private_data_directory() else {
+        return Vec::new();
+    };
+    let Ok(saved_server_store) = load_saved_server_store_under_lock(&private_data_directory) else {
         return Vec::new();
     };
 
@@ -2717,6 +2801,19 @@ fn reach_all_saved_servers(reach_timeout: Duration) -> Vec<Reach> {
             Ok(received_reach) => received_reaches.push(received_reach),
             Err(_) => break,
         }
+    }
+    let newly_reached_addresses: Vec<String> = received_reaches
+        .iter()
+        .filter_map(|received_reach| match received_reach {
+            Reach::Reached {
+                newly_reached_address,
+                ..
+            } => newly_reached_address.clone(),
+            _ => None,
+        })
+        .collect();
+    if !newly_reached_addresses.is_empty() {
+        save_reached_addresses(&private_data_directory, &newly_reached_addresses);
     }
     complete_reach_results(received_reaches, requested_server_labels)
 }
@@ -2781,8 +2878,9 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
         return Reach::Unchecked { server_label };
     };
     let remaining_wait_duration = reach_deadline.saturating_duration_since(Instant::now());
+    let dial_addresses = saved_server_record.list_addresses_in_dial_order();
     let listing_result = connect_remote_server(
-        &saved_server_record.list_addresses_in_dial_order(),
+        &dial_addresses,
         &saved_server_record.connection_token,
         Some(&server_label),
         saved_certificate_fingerprint,
@@ -2791,11 +2889,16 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
         None,
         || {},
     )
-    .and_then(|mut remote_link| list_remote_sessions(&mut remote_link))
+    .and_then(|mut remote_link| {
+        let session_rows = list_remote_sessions(&mut remote_link)?;
+        Ok((session_rows, remote_link.server_address))
+    })
     .map_err(CliError::from);
     match listing_result {
-        Ok(session_rows) => Reach::Reached {
+        Ok((session_rows, reached_address)) => Reach::Reached {
             server_label,
+            newly_reached_address: (reached_address != dial_addresses[0])
+                .then_some(reached_address),
             session_rows,
         },
         Err(_) if Instant::now() >= reach_deadline => Reach::Unanswered { server_label },

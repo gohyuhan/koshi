@@ -1593,8 +1593,11 @@ there prints the new fingerprint, and `koshi remote edit` stores it.
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. A connection whose secret is
-admitted sets that count back to 0. The connecting side cannot tell these
+in 60 seconds that were not admitted. When a secret is admitted, its
+connection leaves that count, and so does every connection from that address
+that sent nothing, such as the ones a server with several addresses does not
+use. A connection that presented a wrong secret stays counted for the 60
+seconds. The connecting side cannot tell these
 cases apart, nor tell them from another program on that port that closes the
 connection. The refusal names all of them:
 

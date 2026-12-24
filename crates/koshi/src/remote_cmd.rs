@@ -15,13 +15,13 @@
 //!
 //! An answer with the shape of a secret, 64 lowercase hex characters once its
 //! surrounding whitespace is trimmed, is never printed back. Of the other
-//! refused answers, only two are printed back: a name with the `host:port`
-//! shape, and a name or an address that another saved server already answers
-//! to. The secret is read without being printed. A fingerprint is typed and
-//! offered as `sha256:` followed by 64 lowercase hex characters, and an answer
-//! with the shape of a secret is refused at the name and the fingerprint
-//! questions. A `SERVER` argument of that shape that matches no saved server,
-//! or more than one, is not printed back either.
+//! refused answers, only three are printed back: a name with the `host:port`
+//! shape, a name or an address that another saved server already answers to,
+//! and an address given twice. The secret is read without being printed. A
+//! fingerprint is typed and offered as `sha256:` followed by 64 lowercase hex
+//! characters, and an answer with the shape of a secret is refused at the name
+//! and the fingerprint questions. A `SERVER` argument of that shape that
+//! matches no saved server, or more than one, is not printed back either.
 //!
 //! `forget` and `set-secret` open no connection. A server that is switched
 //! off is still forgotten, and still takes a fresh secret.

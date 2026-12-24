@@ -16,7 +16,9 @@ use koshi_ipc::forward_stream::{
     CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
 };
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
 use koshi_ipc::tls::{
     build_remote_crypto_provider, compute_certificate_fingerprint, run_tls_handshake,
@@ -876,6 +878,44 @@ fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
         folder.shared.ensure_live_connection(expired),
         Err(SessionFolderError::Unreachable)
     ));
+}
+
+#[test]
+fn a_folder_that_dials_past_a_dead_address_saves_the_one_it_reached() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let saved_server = SavedServer {
+        server_addresses: ServerAddresses::try_from(vec![
+            "127.0.0.1:1".to_string(),
+            fake_desk.address.clone(),
+        ])
+        .expect("two addresses"),
+        ..make_fake_desk_saved_server(&fake_desk)
+    };
+    let saved_server_store_path = resolve_server_store_path(state_directory.path());
+    ServerStore {
+        saved_servers: vec![saved_server.clone()],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&saved_server_store_path)
+    .expect("the store is written");
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+
+    folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .map(drop)
+        .expect("the folder dials the second address");
+
+    assert_eq!(
+        ServerStore::load_server_store_from_path(&saved_server_store_path)
+            .expect("the store is read")
+            .saved_servers[0]
+            .last_reached_address,
+        Some(fake_desk.address.clone())
+    );
+    folder.close();
 }
 
 #[test]
