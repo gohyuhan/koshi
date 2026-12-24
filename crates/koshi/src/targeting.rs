@@ -204,9 +204,7 @@ fn resolve_command_route_in_runtime_directory(
 /// dispatcher's result.
 ///
 /// `server_reference` is the name this machine saved that server under, or the
-/// `host:port` it listens on. `certificate_fingerprint_text` is the
-/// `--certificate-fingerprint` value, which a server this machine has not saved
-/// needs, as [`remote_client::resolve_server`] states.
+/// `host:port` it listens on, as [`remote_client::resolve_server`] states.
 ///
 /// The sessions that server's secret reaches stand in for this machine's
 /// census, so the explicit `--session`/`--tab`/`--pane`/`--client` flags and
@@ -228,17 +226,14 @@ fn resolve_command_route_in_runtime_directory(
 /// [`build_actions_run_request`]: crate::cli::build_actions_run_request
 pub fn submit_remote(
     server_reference: &str,
-    certificate_fingerprint_text: Option<&str>,
     command: &CliCommand,
     new_pane_direction: Direction,
     actions_run_request: Option<SessionRequest>,
 ) -> Result<CommandResult, CliError> {
-    let saved_server =
-        remote_client::resolve_server(server_reference, certificate_fingerprint_text)?;
+    let saved_server = remote_client::resolve_server(server_reference)?;
     // This connection saves the record the dials below present.
     let (mut remote_link, saved_server_record) = remote_client::connect_saved_server(
         &saved_server,
-        None,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
         None,
         None,

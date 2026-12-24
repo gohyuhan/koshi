@@ -153,7 +153,7 @@ koshi 0.1.0 window serves its session from its own terminal. It keeps its
 build until that terminal closes.
 
 While the router restarts, it first finishes the lookups and session starts it
-already holds. A new `koshi attach` or a new session start that reaches it in
+already holds. A new `koshi join` or a new session start that reaches it in
 that time waits for the new router: up to 30 seconds, and longer while `koshi
 update` holds its lock file `update.lock`. Then the command asks again. If the
 router has not come back by then, the command fails with `the router is
@@ -164,7 +164,7 @@ the restarted session does not speak that client's protocol version, the client
 waits for the router to restart too: up to 30 seconds, and longer while
 `koshi update` holds the lock file `update.lock` in the runtime directory as it
 restarts servers. Then it runs
-`koshi attach <session id>` in the same terminal, with the koshi at the path the
+`koshi join <session id>` in the same terminal, with the koshi at the path the
 client was started from. That attach comes back as the same client, on the same
 tab with the same focus, zoom, scroll positions, selections, lock mode and
 floating panes, while the session still holds the client's record and its tab.
@@ -175,7 +175,7 @@ client from koshi 0.5.0-pr.2 or 0.5.0 comes back as a new client. The restarted
 session holds no record of a client from koshi 0.5.0 or older. A client from
 koshi 0.5.0-pr.1 or earlier prints the attach command instead.
 
-A client of a session on another machine does the same with `koshi attach
+A client of a session on another machine does the same with `koshi join
 --remote` once the koshi at the path it was started from is another program
 file: when the server or the session speaks only newer protocol versions, and
 when a newer koshi wrote the saved servers
@@ -193,7 +193,7 @@ If the restarted session refuses a client for another reason, the client prints
 that refusal, then the attach command, such as
 `the session restarted and refused this client: IPC unavailable: <reason>`.
 For a session named `workspace`, start the installed build and run
-`koshi attach workspace`.
+`koshi join workspace`.
 
 An update run by koshi 0.4.0 or 0.5.0-pr.1 cannot confirm the restarts.
 Koshi 0.4.0 cannot read the session and router files that the installed build
@@ -207,8 +207,8 @@ The router converts the remote listener's certificate, remote access record, and
 Koshi converts saved servers on their first read. For example, a saved server
 keeps its secret and certificate fingerprint, the one address it had becomes
 its list of addresses, and an existing grant keeps its scope and expiry. A saved server that holds no fingerprint, such as one an
-older koshi saved before it ever connected, is not dialled until `koshi remote
-edit` gives it one.
+older koshi saved before it ever connected, is not dialled until
+`koshi join --invite` takes a code of that machine.
 
 A session whose saved state is partly damaged still comes back. A pane whose
 screen could not be read comes back blank with a notice, and its program keeps
@@ -295,14 +295,14 @@ talk to it, and it ends when its terminal closes`.
 
 A running session or router also restarts by itself when the koshi program it
 started from now holds another koshi version. Each new connection, such as one
-from `koshi attach` or `koshi list-sessions`, makes the server compare its program file
+from `koshi join` or `koshi list-sessions`, makes the server compare its program file
 with the file it started from. If the file changed, the server runs `<program>
 --version`, which has 70 seconds to print `koshi <version>`. A file that prints
 the running version, or prints no version, is not run again at a connection
 until it changes again. If the server refuses a command for its protocol
 version, it runs `<program> --version` again, unless the last run of the same
 file printed the running version. Example: sessions run koshi 0.5.0, and a package manager installs 0.6.0
-at the same path. The next `koshi attach` makes the session restart into 0.6.0,
+at the same path. The next `koshi join` makes the session restart into 0.6.0,
 and its panes keep running. The program file is the path koshi was started as,
 with its symbolic links kept. A package manager that points a link such as
 `/usr/local/bin/koshi` at the new version's file changes that program file too,
@@ -362,7 +362,7 @@ same: it reads `router.program`, waits as above when the router may still
 restart, and asks again. `koshi restart-servers` restarts such a router into the
 program file it runs from, so the text names that command only when the router
 runs from the program file of this koshi. Otherwise the text names the command
-that ends the router. Example, for `koshi share open` of koshi 0.8.0 and a router
+that ends the router. Example, for `koshi invite` of koshi 0.8.0 and a router
 that another install started:
 
 ```text
@@ -370,7 +370,7 @@ koshi: this router has no request kind named OpenConfiguredRemotePort; it runs k
 ```
 
 In the opposite case an older koshi sends a request that a newer router no longer
-has. The router then names the koshi to use. Example, for `koshi share open` of
+has. The router then names the koshi to use. Example, for `koshi invite` of
 koshi 0.7.0 and a router of koshi 0.8.0:
 
 ```text
@@ -405,7 +405,7 @@ cannot confirm the process, it leaves that process running and prints the
 command that ends it, such as `kill 5000`.
 
 `--headless` prints `[SESSION ID]: session-<uuid>` and exits. Nothing is drawn.
-Attach to it later with `koshi attach session-<uuid>`.
+Attach to it later with `koshi join session-<uuid>`.
 
 `--allow-other-users` goes only with `--headless`. The session it starts serves
 the other users of this machine for its whole life, whatever `koshi.kdl` says.
@@ -478,7 +478,7 @@ is not in session `work` `` or ``client client-1a2b… is not attached to sessio
 
 A session that another user of this machine started also takes the form
 `<user id>/<session id>`, as `koshi list-sessions` prints it in its `owner`
-column. Example: `koshi attach 1001/session-3f2a…` looks for that session only
+column. Example: `koshi join 1001/session-3f2a…` looks for that session only
 in the folders of the shared directory that user `1001` owns, and reads no file
 of yours. Text with a `/` in any other form, such as `1001/quiet-lake`, is
 refused with exit code 2 and ``expected `<user id>/session-<uuid>`, such as
@@ -512,7 +512,7 @@ id line.
 | Command | Result |
 |---|---|
 | `koshi list-sessions` | List session ids and names, here and on every saved server that answers |
-| `koshi attach [NAME_OR_ID]` | Attach this terminal to that session |
+| `koshi join [NAME_OR_ID]` | Attach this terminal to that session |
 | `koshi detach [CLIENT_OR_SESSION]` | Detach one terminal; the session keeps running |
 | `koshi detach --all [NAME_OR_ID]` | Detach every terminal of that session |
 | `koshi kill-session [NAME_OR_ID]` | End that session, or the only running one |
@@ -559,7 +559,8 @@ number. The label is the name the session gave the client at attach:
 
 1. A client of the account that runs the session, on this machine, is `host`.
 2. A client on another machine is the identity of the grant whose token it
-   used, such as `bob`, cleaned as `koshi share grant` describes.
+   used, such as `bob`, cleaned as
+   [Letting one device in with a code](#letting-one-device-in-with-a-code) describes.
 3. Every other client gets a generated name, such as `C-swift-otter`. A
    client whose grant identity cleans to nothing gets one too.
 
@@ -716,7 +717,7 @@ ignores Ctrl+C and a terminal that closes.
 A session that another user started gets the request to end alone. If that
 session does not answer, the command exits 4.
 
-`attach` run outside koshi opens that session in this terminal. Run inside a
+`koshi join` run outside koshi opens that session in this terminal. Run inside a
 koshi pane, it moves this terminal to the named session instead. With no
 argument it lists the sessions running for this user and the sessions on every
 saved server that answered, numbers them, and reads your answer. A session that
@@ -724,7 +725,7 @@ another user of this machine started shows as `<user id>/<session id>`, and a
 session on a saved server carries `(remote: <server>)`:
 
 ```text
-koshi attach
+koshi join
 1) amber-fox session-3f2a…
 2) quiet-heron session-91c4… (remote: work)
 attach to which session? [1-2]
@@ -1189,34 +1190,127 @@ exits 0.
 
 | Command | Result |
 |---|---|
-| `koshi share grant <IDENTITY> [--session <SESSION>] [--expires <DURATION>]` | Grant an identity a remote access token |
-| `koshi share open` | Open the port remote clients connect to, and print the commands that connect |
-| `koshi share revoke <IDENTITY> [--session <SESSION>]` | Revoke the tokens an identity holds |
-| `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
 | `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
 | `koshi invite --cancel` | Cancel every code that no device has used |
-| `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
-| `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
-| `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
-| `koshi remote edit <SERVER>` | Change one saved server's name, addresses, certificate fingerprint or secret |
+| `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
+| `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
+| `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
+| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names |
+| `koshi list-sessions --remote <SERVER>` | List the sessions on that server |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
+| `koshi remote edit <SERVER>` | Change one saved server's name or addresses |
 | `koshi remote forget <SERVER>` | Drop one saved server |
-| `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
 | `koshi forward ssh-agent --remote <SERVER>` | Share this terminal's ssh agent with panes on the saved server while the command runs |
 
-The four `share` verbs and `koshi invite` run on the machine holding the
-sessions. The rest run on the machine connecting to it.
+`koshi invite` runs on the machine holding the sessions. The rest run on the
+machine connecting to it.
 
-The `--session` of a `share` verb and of `koshi invite` names one of your own sessions. A session
-that another user of this machine started is not found and exits 3, such as
-`koshi: session 1001/session-3f2a… is not running`.
+Example: `desk` holds the sessions, and `laptop` connects to it.
 
-An absent `--session` reads one way on `grant` and another way on `revoke`.
-`koshi share grant alice` gives alice one token that reaches every session on
-this machine. `koshi share revoke alice` stops every grant alice holds: the one
-that reaches every session, and each one that reaches a single session.
+1. On `desk`, run `koshi invite` and copy the code it prints.
+2. On `laptop`, run `koshi join --invite` and paste the code. The sessions of
+   `desk` open.
+3. After that, `koshi join --remote desk` on `laptop` opens them again.
 
-`koshi share revoke alice --session quiet-lake` stops the grant scoped to that
+### Letting one device in with a code
+
+```text
+koshi invite
+Anyone with this code can run anything you can on desk.
+koshi-invite/1:Pw3…
+On the other machine, run `koshi join --invite` and paste this code.
+It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
+The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
+```
+
+The code is one long word on standard output. Every other line is on standard
+error, so `koshi invite | pbcopy` copies the code alone.
+
+The code holds the addresses of this machine, the port, the certificate
+fingerprint, this machine's host name and a one-time secret. The one-time secret
+opens no session. It only lets one device make its grant. This machine stores the
+sha256 of the secret, and never the secret.
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The name `koshi invite --list` shows for the device. Without it, koshi uses the host name of the device |
+| `--session <SESSION>` | The one session the device reaches. Without it, the device reaches every session on this machine, the sessions started after it joined included |
+| `--expires <DURATION>` | How long the device keeps access, counted from the moment it joins. The default is `24h` |
+
+`--session` takes a session id or a display name of one of your own sessions. A
+name that matches two running sessions is refused, and the error lists every
+matching id. A session that another user of this machine started is not found and
+exits 3, such as `koshi: session 1001/session-3f2a… is not running`.
+
+`--expires` takes a count and one unit letter — `30s`, `15m`, `24h`, `7d` — or
+the word `never`. The count is read as written, so `+1h` and `007h` are both
+taken as the number they spell. Access lasts at most `36500d`, 100 years of 365
+days. A longer length, such as `36501d`, is refused with `access lasts at most
+36500d; use never for access that does not end`.
+
+If a grant that still works already shows the name, the device gets a number, such
+as `laptop-2`. A long name is cut first, so that the name and its number fit in 32
+terminal cells. A host name keeps its ASCII letters, digits, `.`, `-` and `_`, up
+to 32 characters, and each run of other characters becomes one `-`.
+
+A code works once. It ends after 10 minutes by the clock of this machine, and
+after 10 minutes of router run time at the latest when that clock moves back. A
+code still works after the router restarts. At most 16 codes wait at once. The
+next `koshi invite` is refused and names `koshi invite --cancel`.
+
+`koshi invite --cancel` cancels every code that no device has used, and prints how
+many there were, such as `2 invites were cancelled.` The number includes codes
+that ended unused. A device that joined keeps its access.
+
+A device that joined has full access to every session it reaches. Typing into a
+shell of one of those sessions acts as the user who runs the session, the same as
+sitting at that machine and typing there. Give a code to somebody only when you
+would give them that account.
+
+A client of the device gets the name of its grant as its label in every session,
+such as `laptop`. The label is the name with each run of spaces, tabs and line
+breaks folded into one space. Control characters, text direction marks,
+interlinear annotation marks, the noncharacters U+FFFE and U+FFFF, and tag
+characters are removed. Spaces before the first shown character and after the last
+shown character are removed. A shown character is a character with a glyph: the
+zero width space U+200B, the zero width joiner U+200D, the byte order mark
+U+FEFF, the Hangul filler U+3164 and the other Unicode default-ignorable
+characters are not shown characters. The result is cut to 32 cells and 512
+bytes. Example: the name `Bob<TAB>Smith` gives the label `Bob Smith`.
+
+### Seeing and stopping access
+
+`koshi invite --list` lists every grant this machine has made. `koshi invite
+--list --session quiet-lake` lists every grant that reaches the session
+`quiet-lake`: the grants scoped to that session, and the grants that reach every
+session on this machine.
+
+| Column | Meaning |
+|---|---|
+| `identity` | The name of the device |
+| `scope` | `host` when the grant reaches every session on this machine, else the id of the one session it reaches |
+| `issued` | When the device joined |
+| `expires` | When the grant stops working on its own |
+| `last_used` | When the device last reached a session through this grant. The time is written to the store right after the connection opens |
+| `revoked` | When `koshi invite --revoke` stopped the grant |
+
+A time prints as RFC 3339 UTC text, such as `2025-01-01T00:00:00Z`, in the
+table and in JSON. An absent value prints as `-` in a table and `null` in JSON.
+`--format json` writes `scope` as `"host"` or the session id.
+
+A grant that was revoked or ran out 30 days ago or longer no longer shows. The
+next `koshi invite`, `koshi invite --revoke`, or admitted remote connection removes
+it from the store. A grant revoked on 1 March shows until 31 March.
+
+`koshi invite --revoke alice` stops every grant alice holds: the one that reaches
+every session, and each one that reaches a single session. It ends the
+connections those grants opened, at once, attached to a session or not. It also
+ends every `koshi download` offer that waits for one of alice's terminals whose
+link dropped ([Moving files](#moving-files)). A grant that runs out on its own
+ends those offers too and stops a new connection from opening, but never
+interrupts a terminal that is attached.
+
+`koshi invite --revoke alice --session quiet-lake` stops the grant scoped to that
 session. A host-wide grant reaches `quiet-lake` too, and no revoke stops a
 host-wide grant for one session alone, so when alice holds one this asks before
 it stops anything:
@@ -1233,92 +1327,19 @@ stop both the grant on that session and alice's host-wide grant? [y/N]
 A yes stops both. A no stops neither and prints `nothing was revoked.`. Grants
 alice holds on other sessions are untouched either way.
 
-`koshi share list --session quiet-lake` lists every grant that reaches the
-session `quiet-lake` — the grants scoped to that session, and the grants that
-reach every session on this machine, whose `scope` column reads `host`. It
-answers "who can get into this session". `koshi share list` with no `--session`
-lists every grant this machine has made.
-
-A grant that was revoked or ran out 30 days ago or longer no longer shows in
-`koshi share list`. The next `koshi share grant`, `koshi share revoke`, `koshi
-invite`, or admitted remote connection removes it from the store. A grant revoked
-on 1 March shows until 31 March.
-
-Two koshi programs never change the tokens at the same time. `koshi share
-grant` and `koshi share revoke` wait up to 5 seconds while another koshi
-changes them, then stop with:
+Two koshi programs never change the grants at the same time. A command waits up to
+5 seconds while another koshi changes them, then stops with:
 
 ```text
 another koshi is changing the remote access tokens; try again
 ```
 
-An identity holds at most one grant per scope. Granting the same identity on
-the same scope again hands out a fresh token and takes the place of the old
-one, so a second `koshi share grant alice` leaves alice with exactly one
-host-wide token — the new one. When the grant it replaced was still standing,
-the output says so before printing the new token:
+### The remote port
 
-```text
-the token alice already held on host stopped working.
-```
-
-That line is absent when the grant it replaced had already been revoked or had
-already expired.
-
-`--session` takes a session id or a display name. A name that matches two
-running sessions is refused, and the error lists every matching id.
-
-`--expires` defaults to `24h`. It takes a count and one unit letter — `30s`,
-`15m`, `24h`, `7d` — or the word `never`. The count is read as written, so
-`+1h` and `007h` are both taken as the number they spell.
-
-A count of `0` is taken as written too: the grant runs out at the instant it is
-made, so `koshi share grant alice --expires 0s` prints a token that admits
-nothing. Revoke it or grant again to hand alice one that works.
-
-A token lasts at most `36500d`, 100 years of 365 days. A longer length is
-refused, and no token is granted:
-
-```text
-koshi share grant alice --expires 36501d
-```
-
-is refused with `a token lasts at most 36500d; use never for a token that does
-not expire`. The same refusal comes for every longer length, such as
-`99999999999999d`, on Linux, macOS and Windows. Use `--expires never` for a
-token that does not expire.
-
-A grant whose expiry falls past the latest time this machine's clock counts is
-refused by the router, and no token is granted.
-
-A grant prints its token once, so copy it from that one printing. Anyone
-holding the token can run anything the granting user can.
-
-A client that connects with the token gets the identity as its label in every
-session the grant reaches. `koshi share grant bob` prints that label:
-
-```text
-Everyone attached to a session this grant reaches sees the name bob.
-```
-
-The label is the identity with each run of spaces, tabs and line breaks
-folded into one space. Control characters, text direction marks, interlinear
-annotation marks, the noncharacters U+FFFE and U+FFFF, and tag characters are
-removed. Spaces before the first shown character and after the last shown
-character are removed. A shown character is a character with a glyph: the
-zero width space U+200B, the zero width joiner U+200D, the byte order mark
-U+FEFF, the Hangul filler U+3164 and the other Unicode default-ignorable
-characters are not shown characters. The result is cut to 32 cells and 512
-bytes. Example: the identity `Bob<TAB>Smith` prints `sees the name Bob
-Smith.` An identity that cleans to no shown character, such as three spaces or
-U+200B alone, prints `sees a generated name.`, and its clients get a
-generated label, such as `C-swift-otter`.
-
-After the token, `koshi share grant` opens the port that remote clients connect
-to. `koshi share open` does the same and mints no token. The router reads the
-`remote-listen` line of `koshi.kdl` at that moment. When there is no such line
-and no port is open, both ask one question first, with this machine's host name
-in it:
+`koshi invite` opens the port that remote clients connect to before it makes a
+code. The router reads the `remote-listen` line of `koshi.kdl` at that moment. When
+there is no such line and no port is open, koshi asks one question first, with this
+machine's host name in it:
 
 ```text
 Let other machines connect to desk on port 7654? [Y/n]
@@ -1333,11 +1354,10 @@ opens again each time koshi starts:
 saved `remote-listen "0.0.0.0:7654"` in /home/user/.config/koshi/koshi.kdl, so the port opens each time koshi starts.
 ```
 
-Any other answer, spaces included, leaves the port closed. The grant still prints
-its token, and names the way back:
+Any other answer, spaces included, leaves the port closed and makes no code:
 
 ```text
-the port stays closed. Run `koshi share open` to open it. This token cannot be used to connect until the port opens.
+koshi: the port stays closed. Run `koshi invite` to open it. No code was made.
 ```
 
 With no terminal to ask in, such as in a script, the port stays closed and the
@@ -1358,14 +1378,13 @@ moves a port, and never changes a line that is there.
 
 If the line gives no IP address and port, or `koshi.kdl` cannot be read or
 parsed, nothing opens and nothing moves. The message names the file and what is
-wrong. A port that is open stays open, the message prints the commands that
-connect to it, and `koshi share open` exits 1.
+wrong. A port that is open stays open, and the code is made for that port.
 
 A router can read another `koshi.kdl` than the `koshi` command you run, because
 it reads the file of the environment that started it. Only the router's file
 gives the address of the port. A `remote-listen` line in the command's file does
-nothing. When the two files differ, `koshi share open` and `koshi share grant`
-name both on standard error, before the question and before the port's address.
+nothing. When the two files differ, `koshi invite` names both on standard error,
+before the question.
 Two paths that lead to one file through a symbolic link count as one file. Two
 hard links to one file count as two files: when koshi saves `koshi.kdl`, it
 replaces the file under one name, and the other name keeps the old text. When
@@ -1387,268 +1406,141 @@ koshi: the running router now reads /home/user/work/koshi/koshi.kdl
 ```
 
 To change the port, edit `remote-listen` in the router's file, then run `koshi
-share open`.
+invite`. When you need no new code, run `koshi invite --cancel` after it, or
+let the code end after 10 minutes.
 
 A port the router cannot open prints the router's own reason, and whether
 remote access is on:
 
 ```text
-remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi share open` once that is fixed. This token cannot be used to connect until the port opens.
+koshi: remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi invite` once that is fixed. No code was made.
 ```
 
 When a port that is open cannot move, it stays open where it was. The message
-says `the port did not move`, names the address that is still open, and prints
-the commands that connect to it. `koshi share open` then exits 1.
+says `the port did not move` and names the address that is still open, and the
+code is made for that address.
 
 In one case the router closes the old port before it opens the new one: the port
 number stays the same and the two addresses overlap, such as `0.0.0.0:7654` and
 `127.0.0.1:7654`. If the new address then cannot be opened, the router opens the
 old one again. If another program took the port in between, no port is open. The
 message then says `the port did not open` and names both failures. Run `koshi
-share open` again once the port is free.
+invite` again once the port is free.
 
-A token stands from the moment it is minted, whatever the port does. It
-connects as soon as the port opens. The router keeps running while the port is
-open, with no session running too.
+The router keeps running while the port is open, with no session running too.
 
-With the port open, the grant prints the command that connects to this
-machine. Each command carries `--certificate-fingerprint` with the fingerprint
-of the certificate this machine's listener presents: the sha256 of it, as
-`sha256:` followed by 64 lowercase hex characters. It also carries `--save-as`
-with this machine's host name, the name the other machine saves this one
-under. A host name that does not start with a letter or digit, holds a
-character other than ASCII letters, digits, `.`, `-` and `_`, has a
-dot-separated part `localhost`, or is 64 hex characters gives no `--save-as`,
-and the other machine saves this one with no name. The address in that
-command depends on `remote-listen`:
+The `remote-listen` line decides the addresses in the code:
 
-- `0.0.0.0:7654` gives one command for each IPv4 address of this machine, and
-  `[::]:7654` gives one for each IPv6 address. Koshi lists the addresses of each
-  network interface that is up. It leaves out loopback and link-local
-  addresses, and puts first the address this machine sends to the internet
-  from. Each command ends with the name of its interface. If this machine has no
-  such address, the command shows `<this machine's address>` in place of one.
-- One address of this machine, such as `192.0.2.20:7654`, gives one command
-  with that address. A line then says that this machine accepts connections on
-  that address only.
-- A loopback address, such as `127.0.0.1:7654`, gives one command with that
-  address, under `connect from this machine:`. A line then says that no other
-  machine can connect to it, and names `0.0.0.0:7654` as a `remote-listen`
-  value that lets another machine connect after `koshi share open`.
-
-The address is the one the router listens on. When a `koshi.kdl` names another
-address, a last line names both, and the step that brings them together.
-
-An IPv4-mapped IPv6 address counts as its IPv4 form: `[::ffff:192.0.2.20]:7654`
-gives the same command as `192.0.2.20:7654`.
-
-Example, on a machine with the host name `desk` that listens on `0.0.0.0:7654`:
-
-```text
-connect from another machine, at the address of this one it can reach:
-  koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0 --save-as desk [SESSION]   # en0
-  koshi attach --remote 198.51.100.2:7654 --certificate-fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0 --save-as desk [SESSION]   # utun3
-set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.
-```
-
-Use the command with an address the other machine can reach. For example, a
-laptop on the same Wi-Fi uses the `en0` address, and a laptop on a VPN uses the
-`utun3` address.
-
-`koshi share open` prints the same connect commands as a grant, with the same
-fingerprint and the same `--save-as`. Its secret line names the secret `koshi
-share grant` printed in place of the secret above. On a port that is already
-open on the named address it opens nothing and prints the commands again, so it
-is also how to read the fingerprint again. When the port stays closed, the
-command prints the reason on standard error and exits 1. `koshi share grant`
-exits 0 then, because its token stands. Example:
-
-```text
-koshi share open
-connect from another machine:
-  koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0 --save-as desk [SESSION]
-set KOSHI_REMOTE_SECRET to the secret `koshi share grant` printed, or paste it when asked.
-this machine accepts connections on 192.0.2.20 only; the other machine must connect to that address.
-```
-
-`koshi share revoke alice` ends the connections alice's tokens opened, at once,
-attached to a session or not. Her connection stops and no further frame reaches
-her; her next command is not merely refused. Granting alice again on the same
-scope replaces her token and ends the connections the replaced token opened,
-the same way. A token that runs out on its own is different: it stops a new
-connection from opening and never interrupts one already attached.
-
-A revoke, and a token that runs out, also end every `koshi download` offer
-that waits for one of alice's terminals whose link dropped
-([Moving files](#moving-files)): that terminal cannot join again with the
-stopped token.
-
-The `koshi share list` columns read:
-
-| Column | Meaning |
-|---|---|
-| `identity` | Who the grant was handed to |
-| `scope` | `host` when the grant reaches every session on this machine, else the id of the one session it reaches |
-| `issued` | When the grant was made |
-| `expires` | When the grant stops working on its own |
-| `last_used` | When a presented token last reached a session through this grant. The time is written to the store right after the connection opens |
-| `revoked` | When an operator stopped the grant |
-
-A time prints as RFC 3339 UTC text, such as `2025-01-01T00:00:00Z`, in the
-table and in JSON. An absent value prints as `-` in a table and `null` in JSON.
-`--format json` writes `scope` as `"host"` or the session id.
-
-### Letting one device in with a code
-
-`koshi invite` prints one code. The person on the other machine runs `koshi join`
-and pastes it. That device then has its own grant, and nobody copies a token, an
-address or a fingerprint.
-
-```text
-koshi invite
-Anyone with this code can run anything you can on desk.
-koshi-invite/1:Pw3…
-On the other machine, run `koshi join` and paste this code.
-It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
-The device then keeps access for 1d, or until `koshi share revoke` stops it. `koshi share list` names it.
-```
-
-The code is one long word on standard output. Every other line is on standard
-error, so `koshi invite | pbcopy` copies the code alone.
-
-The code holds the addresses of this machine, the port, the certificate
-fingerprint, this machine's host name and a one-time secret. The one-time secret
-opens no session. It only lets one device make its grant. This machine stores the
-sha256 of the secret, and never the secret.
-
-| Argument | Meaning |
-|---|---|
-| `NAME` | The name `koshi share list` shows for the device. Without it, koshi uses the host name of the device |
-| `--session <SESSION>` | The one session the device reaches. Without it, the device reaches every session on this machine |
-| `--expires <DURATION>` | How long the device keeps access, counted from the moment it joins. The values and the default, `24h`, are those of `koshi share grant`. `never` keeps the access until `koshi share revoke` |
-
-If a grant that still works already shows the name, the device gets a number, such
-as `laptop-2`. A long name is cut first, so that the name and its number fit in 32
-terminal cells. A host name keeps its ASCII letters, digits, `.`, `-` and `_`, up
-to 32 characters, and each run of other characters becomes one `-`.
-
-A code works once. It ends after 10 minutes by the clock of this machine, and
-after 10 minutes of router run time at the latest when that clock moves back. A
-code still works after the router restarts. At most 16 codes wait at once. The
-next `koshi invite` is refused and names `koshi invite --cancel`.
-
-`koshi invite --cancel` cancels every code that no device has used, and prints how
-many there were, such as `2 invites were cancelled.` The number includes codes
-that ended unused. A device that joined keeps its
-access. `koshi share revoke <NAME>` stops it.
-
-`koshi invite` first opens the port remote clients connect to, as `koshi share
-open` does, and asks the same question when `koshi.kdl` names no address. The
-`remote-listen` line decides the addresses in the code:
-
-- `0.0.0.0:7654` and `[::]:7654` give each address of this machine that `koshi
-  share grant` lists, and `<host name>.local`, such as `desk.local`. A code holds
-  at most 16 addresses. If some do not fit, a line says how many.
+- `0.0.0.0:7654` gives each IPv4 address of this machine, and `[::]:7654` gives
+  each IPv6 address. Both also give `<host name>.local`, such as `desk.local`.
+  Koshi lists the addresses of each network interface that is up. It leaves out
+  loopback and link-local addresses. A code holds at most 16 addresses. If some do
+  not fit, a line says how many.
 - One address of this machine gives that address.
 - A loopback address or an IPv6 link-local address gives no code. The message says
   that no other machine can use one, and names a `remote-listen` value that works.
+  The port opens, and a device that joined before still connects to it.
 
-If the port stays closed, or this machine has no network address, koshi prints the
-reason, makes no code and exits 1.
+An IPv4-mapped IPv6 address counts as its IPv4 form: `[::ffff:192.0.2.20]:7654`
+gives the same code as `192.0.2.20:7654`. If this machine has no network address,
+koshi prints the reason, makes no code and exits 1.
+
+### Joining with a code
+
+`koshi join --invite` asks for the code and does not show it:
+
+```text
+koshi join --invite
+Paste the code from `koshi invite`:
+Saved desk. Opening its sessions.
+```
+
+Spaces and line breaks in a pasted code are dropped. A code never goes on the
+command line, where the other accounts of the machine can read it: `koshi join
+koshi-invite/1:Pw3…` is refused, and the refusal does not repeat the code. With
+standard input that is not a terminal, the command reads the code from it, saves
+the server, and names the command that opens its sessions:
+
+```text
+koshi join --invite < code.txt
+Saved desk. Run `koshi join --remote desk` to open its sessions.
+```
+
+The server is saved under the host name in the code. If another saved server has
+that name, the new one gets a number, and a line says so: `Another saved server is
+named desk, so this one is desk-2.` A machine that is already saved keeps its name
+and gets the addresses of the code too. If one machine was saved twice, the two
+become one: `desk-home is the same machine, so it is now part of desk.`
+
+`--remote <ADDRESS>` beside `--invite` gives one more address where that machine
+answers, as `host:port`. Use it when none of the addresses in the code reaches the
+machine, such as behind a router that forwards a port: `koshi join --invite
+--remote desk.example.com:7654`.
+
+The device makes its own lasting secret and gives that machine the sha256 of it.
+No person sees or copies the secret. A device that
+joins again with a new code gets a new secret, and its earlier grant ends.
+
+If that machine does not answer, this one keeps the code. The next connection to
+the server finishes the join, and so does `koshi join --invite` with the same code:
+
+```text
+koshi: IPC unavailable: desk could not be reached: 192.0.2.20:7654 timed out; desk.local:7654 timed out. check that the machine is up and that both machines share a network, a VPN or Tailscale, or that one address is public. if that machine runs a firewall, allow koshi in it
+  this machine keeps the code: `koshi join --remote desk` finishes the join once desk answers. A code works for 10 minutes
+```
+
+Every refusal names the next step:
+
+| Case | Message |
+|---|---|
+| The code was cancelled, or was never made there | ``desk does not know this code; run `koshi invite` on desk again`` |
+| 10 minutes passed | ``this code ended; run `koshi invite` on desk again`` |
+| Another device used it | ``phone used this code; run `koshi invite` on desk again`` |
+| The access it gave was revoked or ran out | ``the access that this code gave has ended; run `koshi invite` on desk again`` |
+| Your own machine made it | ``this code is from this machine; run `koshi join` to open its sessions`` |
+
+A refused code removes a server that this code saved. A server that was saved
+before keeps the secret it had.
 
 ### Connecting to another machine
 
-`--remote` names the machine an invocation talks to, by the `host:port` it
-listens on or the name it was saved under. Everything after that — how a
-session is named, how a missing name is resolved, what is refused — runs
-against that machine unchanged.
-
-The first connection to a server names its address and the fingerprint of its
-certificate, and `--save-as` gives it a short name:
+`--remote` names a saved server, by its name or by one of its addresses.
+Everything after that — how a session is named, how a missing name is resolved,
+what is refused — runs against that machine unchanged:
 
 ```text
-koshi attach --remote laptop.local:7654 --certificate-fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0 --save-as work web
+koshi join --remote work web
 ```
 
-After that the name stands in for the address and the fingerprint, and
-nothing is retyped:
-
-```text
-koshi attach --remote work web
-```
-
-`koshi attach --remote` draws one line on standard error while it connects,
+`koshi join --remote` draws one line on standard error while it connects,
 when standard error is a terminal. The line reads `connecting to work…` while
 the TCP connection and the TLS handshake run, `authenticating…` while the
 server checks the secret, and `attaching…` while the session joins this
 terminal. Each text replaces the one before it, and the line is erased when
 the attach ends.
 
-The secret never appears on a command line. koshi reads it from the
-environment variable `KOSHI_REMOTE_SECRET`, and with that unset asks for it at
-the terminal without printing what is typed. No flag takes a secret.
-
-The fingerprint is the sha256 of the server's certificate, written as `sha256:`
-followed by 64 lowercase hex characters. `koshi share grant` and `koshi share
-open` on the serving machine print it in each connect command, `koshi remote
-list` prints it in that form, and `--certificate-fingerprint` takes only that
-form. A secret is 64 lowercase hex characters with nothing in front, so a
-secret given where the fingerprint goes is refused, and the refusal does not
-repeat it:
+A server that is not saved is refused, and nothing is dialled:
 
 ```text
-koshi: invalid arguments: a certificate fingerprint is sha256: followed by 64 lowercase hex characters, as `koshi share grant` prints it on the machine that serves. 64 hex characters alone is the shape of a secret, and a secret is never given here
+koshi: invalid arguments: laptop.local:7654 is not saved; run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```
 
 Both machines speak TLS 1.3 only, and a peer that offers
 TLS 1.2 alone is refused during the handshake. The key exchange is
 `X25519MLKEM768` only: X25519 combined with ML-KEM-768, a post-quantum key
 exchange. A peer that offers only `X25519` is refused during the handshake:
-``desk.local:7654 refused koshi's TLS key exchange. koshi connects only with the X25519MLKEM768 key exchange, and every koshi server offers it. check that desk.local:7654 is the address and port that `koshi share open` prints on that machine``.
+``desk.local:7654 refused koshi's TLS key exchange. koshi connects only with the X25519MLKEM768 key exchange, and every koshi server offers it. check that desk.local:7654 is an address of that machine, with the port that `koshi doctor` prints there``.
 
-koshi 0.5.0 and older print no fingerprint, so a first connection from this
-koshi to a machine that runs one of them has no fingerprint to give. Update
-koshi on that machine first; its `koshi share grant` then prints the
-fingerprint. koshi 0.5.0 and older also refuse `--certificate-fingerprint` as
-an unknown argument. On a machine that runs one of them, leave the flag out
-of the connect command: that koshi saves the certificate the server presents
-on its first connection.
-
-koshi compares the fingerprint during the TLS handshake, before the secret is
-sent. If the server presents another certificate, the connection is refused,
-the secret is not sent, and the refusal names the address and both
-fingerprints. A first connection, and the check that `koshi remote new` and
-`koshi remote edit` run, end in both ways to give the new fingerprint:
+The fingerprint is the sha256 of the server's certificate, written as `sha256:`
+followed by 64 lowercase hex characters. A code carries it, `koshi remote list`
+prints it, and `koshi doctor` prints it on the machine that serves. koshi compares
+the fingerprint during the TLS handshake, before the secret is sent. If the server
+presents another certificate, the connection is refused, the secret is not sent,
+and the refusal names the address and both fingerprints:
 
 ```text
-koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the expected one: expected sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0, presented sha256:0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c. the secret was not sent. if that machine's certificate changed on purpose, `koshi share open` there prints the new fingerprint: give it with --certificate-fingerprint, or with `koshi remote edit` for a saved server
+koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the expected one: expected sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0, presented sha256:0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c. the secret was not sent. if that machine was installed again, run `koshi remote forget work` here and `koshi invite` there, then `koshi join --invite` here
 ```
-
-A connection to a saved server names that server, by its name or else its
-first address:
-
-```text
-koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the expected one: expected sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0, presented sha256:0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c. the secret was not sent. if that machine's certificate changed on purpose, `koshi share open` there prints the new fingerprint: give it with `koshi remote edit work`
-```
-
-An address that is not saved needs `--certificate-fingerprint`. Without it,
-the connection is refused and nothing is dialled:
-
-```text
-koshi: invalid arguments: laptop.local:7654 is not saved, so the fingerprint of its certificate is needed: add `--certificate-fingerprint <FINGERPRINT>` with the fingerprint `koshi share grant` printed on that machine
-```
-
-A saved server takes `--certificate-fingerprint` when it gives the
-fingerprint the server was saved with, and the connection checks that
-fingerprint. Any other fingerprint is refused before a connection opens:
-
-```text
-koshi: invalid arguments: work expects the certificate fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0, and --certificate-fingerprint gives sha256:0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c; run `koshi remote edit work` to change the fingerprint it expects
-```
-
-`koshi remote edit <SERVER>` changes the fingerprint a saved server expects.
-If the serving machine's certificate changes on purpose, `koshi share open`
-there prints the new fingerprint, and `koshi remote edit` stores it.
 
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
@@ -1665,76 +1557,15 @@ connection. The refusal names all of them:
 koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened 10 that were not admitted in 60 seconds. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
 ```
 
-A first connection from any command that takes `--remote`, with
-`koshi list-sessions` included, saves the address, the secret and the
-fingerprint. `koshi attach` also saves the name that `--save-as` gives. A
-first connection with no `--save-as` saves the server with no name, and
-`koshi remote list` prints `-` for that name. Then
-`koshi attach --remote <address> --save-as <NAME>` gives that server the name
-once the server admits the connection:
-
-```text
-koshi list-sessions --remote laptop.local:7654 --certificate-fingerprint sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0
-koshi attach --remote laptop.local:7654 --save-as work
-```
-
-A saved server takes `--save-as` with the name it has, and refuses another
-name; `koshi remote edit <SERVER>` changes its name. The connect command that
-`koshi share grant` prints runs again with the same result.
-
 The store lives on the connecting machine and is readable only by its owner.
 `koshi remote list` prints the name, addresses, fingerprint and last-used time of
-each saved server, and never a secret. With `--format json`, `server_addresses`
-is an array of strings. Once the serving machine grants a fresh
-secret, `koshi remote set-secret <SERVER>` replaces the saved one; it reads the
-new secret the same way a connection does.
+each saved server, and never a secret. A server whose join waits for its answer
+reads `join not finished` in the `last_used` column. With `--format json`, `server_addresses` is an array of
+strings, and `is_join_pending` is `true` for such a server. A saved server with no
+name prints `-`, and every message names it by its first address.
 
-A saved server presents the secret it saved. If `KOSHI_REMOTE_SECRET` gives a
-secret that no saved server holds, a `--remote` connection to a saved server
-is refused before it opens, and the saved secret stays:
-
-```text
-koshi: invalid arguments: work holds a saved secret, and KOSHI_REMOTE_SECRET gives one that no saved server holds; run `koshi remote set-secret work` to replace the saved secret with it, or unset KOSHI_REMOTE_SECRET to dial with the saved one
-```
-
-`koshi remote set-secret work` reads that secret from `KOSHI_REMOTE_SECRET`
-and saves it. A value that a saved server holds, an empty value, and an unset
-variable connect with the secret the named server saved. A bare
-`koshi list-sessions` and a bare `koshi attach` present each saved server's own
-secret, and do not read `KOSHI_REMOTE_SECRET`.
-
-`koshi remote new` saves a server without attaching to one of its sessions. It
-asks four questions in turn — the name, the addresses, the fingerprint of the
-server's certificate, and the secret — and every answer is needed. It then
-dials the server once to check that one address presents that certificate and
-admits the secret:
-
-```text
-$ koshi remote new
-every answer is needed. Ctrl-C stops without saving.
-name: work
-addresses, separated by commas: laptop.local:7654
-fingerprint: sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0
-secret:
-checking laptop.local:7654 …
-saved work at laptop.local:7654.
-```
-
-A server takes 1 to 16 addresses, such as one for the home network and one for a
-VPN. An address given twice, and a 17th address, are refused, and the question
-is asked again. With more than one address, the check names the one that
-answered:
-
-```text
-addresses, separated by commas: 192.0.2.20:7654, 100.101.102.103:7654
-fingerprint: sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0
-secret:
-checking 192.0.2.20:7654, 100.101.102.103:7654 …
-100.101.102.103:7654 answered.
-saved work at 192.0.2.20:7654, 100.101.102.103:7654.
-```
-
-Each connection to a saved server starts with the address that answered last
+A server holds 1 to 16 addresses, such as one for the home network and one for a
+VPN. Each connection to a saved server starts with the address that answered last
 time. The next address starts when an address fails, or when it has not
 answered within 250 milliseconds. With more than five addresses that wait is
 shorter, so every address starts within 1 second. The connection uses the first
@@ -1743,26 +1574,46 @@ address gets the secret. When no address answers, the error names each address
 with its reason:
 
 ```text
-koshi: IPC unavailable: work could not be reached: 192.0.2.20:7654 timed out; 100.101.102.103:7654 refused the connection. check that the machine is up and that both machines share a network, a VPN or Tailscale, or that one address is public. run `koshi share open` on that machine if remote access is not enabled there
+koshi: IPC unavailable: work could not be reached: 192.0.2.20:7654 timed out; 100.101.102.103:7654 refused the connection. check that the machine is up and that both machines share a network, a VPN or Tailscale, or that one address is public. if that machine runs a firewall, allow koshi in it. run `koshi invite` on that machine if remote access is not enabled there
 ```
 
-A fingerprint that is not `sha256:` followed by 64 lowercase hex characters is
-refused, and the question is asked again:
+`koshi remote edit <SERVER>` asks for the name and the addresses, with the saved
+values in brackets. An empty answer keeps the value in brackets. The addresses
+typed replace every address in brackets. It then dials the server once to check
+that one address presents the saved certificate and admits the saved secret:
 
 ```text
-fingerprint: 3F6A
-koshi: invalid arguments: a certificate fingerprint is sha256: followed by 64 lowercase hex characters, as `koshi share grant` prints it on the machine that serves
-fingerprint:
+$ koshi remote edit work
+press Enter to keep the value in brackets. Ctrl-C stops without saving.
+name [work]:
+addresses, separated by commas [laptop.local:7654]: 192.0.2.20:7654, 100.101.102.103:7654
+checking 192.0.2.20:7654, 100.101.102.103:7654 …
+100.101.102.103:7654 answered.
+updated work at 192.0.2.20:7654, 100.101.102.103:7654.
 ```
 
-An answer, or a `--save-as` name, with the shape of a secret is never printed
-back. The shape of a secret is 64 lowercase hex characters, with or without
-spaces around them. Of the other refused answers, only three are printed back: a
-name with the `host:port` shape, a name or an address that another saved
-server already answers to, and an address given twice. An address that is not `host:port` is not printed
-back, and reads `koshi: invalid arguments: an address is host:port, such as
-laptop.local:7654`. A name or a fingerprint with the shape of a secret is
-refused, at the questions and at `--save-as`:
+With one address, the `answered` line is left out. A server whose join waits for
+its answer is not dialled, and the join still waits. An address given twice, a 17th
+address, and an address that is not `host:port` are refused, and the question is
+asked again.
+
+If the server does not pass the check, the last question is whether to save the
+change anyway:
+
+```text
+checking laptop.local:7655 …
+koshi: IPC unavailable: laptop.local:7655 refused the connection: nothing is listening on that port. if remote access is not enabled on that machine, run `koshi invite` there to open the port
+save the change anyway? [y/N]: y
+updated work at laptop.local:7655.
+```
+
+Answering anything else prints `nothing was saved.` and writes nothing.
+
+An answer with the shape of a secret is never printed back. The shape of a secret
+is 64 lowercase hex characters, with or without spaces around them. Of the other
+refused answers, only three are printed back: a name with the `host:port` shape, a
+name or an address that another saved server already answers to, and an address
+given twice. A name with the shape of a secret is refused:
 
 ```text
 name: f00df00df00df00df00df00df00df00df00df00df00df00df00df00df00df00d
@@ -1771,9 +1622,8 @@ name:
 ```
 
 A secret given where a saved server is named, at `--remote` or as the `SERVER`
-of `koshi remote edit`, `forget` or `set-secret`, is refused when no saved
-server answers to it, and the refusal does not repeat it either. Spaces around
-the 64 hex characters do not change either refusal:
+of `koshi remote edit` or `forget`, is refused when no saved server answers to it,
+and the refusal does not repeat it either:
 
 ```text
 koshi: invalid arguments: no saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here; run `koshi remote list`
@@ -1784,43 +1634,6 @@ first command that opens the saved servers. The server stays saved: `koshi
 remote list` prints `-` for its name, and every message names it by its
 first address.
 
-A server that does not pass the check is named, and the last question is
-whether to save what was typed anyway. A server saved that way holds the
-fingerprint that was typed:
-
-```text
-checking laptop.local:7654 …
-koshi: IPC unavailable: laptop.local:7654 refused the connection: nothing is listening on that port. if remote access is not enabled on that machine, run `koshi share open` there to open the port
-save it anyway? [y/N]: y
-saved work at laptop.local:7654.
-```
-
-Answering anything else prints `nothing was saved.` and writes nothing.
-
-`koshi remote edit <SERVER>` asks the same four questions with the saved
-values in brackets. An empty answer keeps the value in brackets, and an empty
-secret keeps the saved secret, so only what changes is typed. The addresses
-typed replace every address in brackets:
-
-```text
-$ koshi remote edit work
-press Enter to keep the value in brackets. An empty secret keeps the saved one. Ctrl-C stops without saving.
-name [work]:
-addresses, separated by commas [laptop.local:7654]: laptop.local:7655
-fingerprint [sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0]:
-secret:
-checking laptop.local:7655 …
-updated work at laptop.local:7655.
-```
-
-A saved server that holds no fingerprint offers none in brackets, and the
-question is asked until a fingerprint is typed.
-
-The check requires the fingerprint the answers settled on. The saved server
-holds that fingerprint when the check passes, and also when the change is
-saved anyway. If the check does not pass, the last question is
-`save the change anyway? [y/N]`.
-
 Nothing is written until every answer has settled. Ctrl-C at any question, and
 input that ends before an answer arrives, leave the saved server unchanged.
 
@@ -1829,15 +1642,11 @@ the write are held against every other `koshi` by a lock on
 `remote/servers.lock` beside the store. A server another `koshi` saved while
 the questions were open is still saved, and a name or an address that another
 record took meanwhile is refused with nothing written. Every command that
-changes a saved server takes that lock, `koshi attach` included, which stamps
+changes a saved server takes that lock, `koshi join` included, which stamps
 the record it dialled. A lock another `koshi` still holds after five seconds
 reads as `koshi: IPC unavailable: another koshi is changing the saved servers;
 try again`. The operating system releases the lock if the `koshi` holding it
 dies. The lock is never held while a question waits for an answer.
-
-`koshi remote set-secret` reads the record again under that lock, after the
-secret is typed. A server another `koshi` forgot meanwhile is refused, and the
-record it forgot stays forgotten.
 
 An edit reads the record it changes again at that same moment. A record whose
 name, addresses, secret or fingerprint another `koshi` changed while the
@@ -1852,30 +1661,18 @@ compared. Another `koshi` that only dialled this server does not stop the edit.
 The edit carries the added time that the record on disk holds. When the check
 did not pass, it carries the other two as well.
 
-A saved server that holds no certificate fingerprint is never dialled. The
-sweep that a bare `koshi list-sessions` and a bare `koshi attach` make over
-every saved server leaves it out, and names it on one stderr line together
-with the command that gives it a fingerprint:
+A saved server that holds no certificate fingerprint is never dialled. The sweep that a bare `koshi list-sessions` and a bare
+`koshi join` make over every saved server leaves it out, and names it on one
+stderr line:
 
 ```text
-koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi remote edit desk` and give the fingerprint `koshi share grant` printed on that machine
+koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```
 
-`--remote desk` is refused with the same sentence. Once
-`koshi remote edit desk` stores the fingerprint, the sweep includes it.
+`--remote desk` is refused with the same sentence. A code of a machine at one of
+its addresses gives it the fingerprint, and it keeps its name.
 
-A token is full access to every session it reaches. `koshi share grant alice`
-reaches every session on the serving machine, including the sessions started
-after that grant. `koshi share grant alice --session quiet-lake` reaches that
-one session. Typing into a shell of one of those sessions acts as the user who
-runs the session — the same as sitting at that machine and typing there. Hand a
-token to somebody only when you would hand them that account.
-
-The token store on the serving machine holds the sha256 of each token it
-granted, never the token itself. A token nobody kept is replaced by a fresh
-`koshi share grant`, and is never read back out of the store.
-
-Bare `koshi attach` lists the sessions on every reachable saved server beside
+Bare `koshi join` lists the sessions on every reachable saved server beside
 this machine's own, each row naming the server it belongs to. The remote check
 waits two seconds in total, not two seconds per server. A server not heard from
 inside that wait is left out, and one line names it:
@@ -1885,13 +1682,13 @@ koshi: work did not answer; its sessions are not listed
 ```
 
 A server whose connection fails inside that wait is left out too. Its line
-carries the sentence that `koshi attach --remote work` prints for the same
+carries the sentence that `koshi join --remote work` prints for the same
 failure, which names what to do. The failure can be a refusal, a certificate
 that is not the expected one, a port where nothing listens, or a connection
 closed during the TLS handshake:
 
 ```text
-koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine already serves as many remote connections as it admits. `koshi share list` on that machine shows when each grant expires or was revoked. to replace the token, run `koshi share grant` there, then store the new secret with `koshi remote set-secret work`; its sessions are not listed
+koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine already serves as many remote connections as it admits. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
 ```
 
 The serving machine sends the same refusal for each of these causes, and the
@@ -1900,28 +1697,19 @@ sends a refusal that does not say whether it read the request. For that
 machine the sentence also names koshi 0.3.0 and 0.4.0, which cannot read it,
 and ends with `if that machine runs koshi 0.3.0 or 0.4.0, update koshi there`.
 
-A machine that runs koshi 0.3.0 or 0.4.0 prints its own sentence for a saved
-server that runs this koshi. Its `koshi list-sessions` prints ``koshi: work:
-the saved secret was refused; run `koshi remote set-secret work` ``, and its
-bare `koshi attach` prints the same sentence without `koshi: `, also when the
-cause is the version difference. There, `koshi attach --remote work` names
-both protocol ranges, such as `the caller speaks remote protocol versions 1 to
-1, this koshi speaks 2 to 2 (server 192.0.2.10:7654)`. A new secret does not
-help. Update koshi on that machine.
+A machine that runs koshi 0.3.0 or 0.4.0 cannot read what this koshi answers, and
+refuses the saved secret in its own words. A new secret does not help. Update koshi
+on that machine.
 
-`--remote` never creates a session. It takes `attach`, `list-sessions`, and the
-action verbs — the verbs that open, close, resize, focus, and type into panes
-and tabs, and the lock verbs. Bare `koshi --remote work` names nothing to run,
-and every other verb, `koshi share --remote work` and `koshi doctor --remote
-work` included, is refused:
+`--remote` never creates a session. It takes `join`, `list-sessions`,
+`download`, `upload`, `forward`, and the action verbs — the verbs that open,
+close, resize, focus, and type into panes and tabs, and the lock verbs. Bare
+`koshi --remote work` names nothing to run, and every other verb, `koshi invite
+--remote work` and `koshi doctor --remote work` included, is refused:
 
 ```text
---remote works with `attach`, `list-sessions`, and the action verbs, such as `koshi attach --remote <server>`
+koshi: invalid arguments: --remote works with `join`, `list-sessions`, `download`, `upload`, `forward`, and the action verbs, such as `koshi join --remote <server>`
 ```
-
-`--certificate-fingerprint` goes with `--remote` on each of those verbs, for a
-server this machine has not saved. Without `--remote`, koshi stops with a usage
-error that names `--remote <SERVER>`.
 
 `--remote` takes a session id or name. A session named `<user id>/<session id>`
 is a session in the shared directory of this machine, and `--remote` refuses it
@@ -1929,31 +1717,27 @@ with exit code 2 before it dials anything, such as `koshi: invalid arguments:
 --remote takes a session id or name, not `1001/session-3f2a…`, which names a
 folder of this machine's shared directory`.
 
-`koshi share grant` prints the new token's secret, and `koshi share list`
-prints every identity holding one. Inside a koshi pane, the session paints that
-pane to every client viewing its tab, a client on another machine included.
+### Inviting from a pane
 
-`koshi invite` prints a code that lets a device in. The `share` verbs and `koshi
-invite`, run inside a koshi pane, are refused while any client is attached to that
-pane's session from another machine:
+Inside a koshi pane, the session paints that pane to every client viewing its tab,
+a client on another machine included. `koshi invite` prints a code that lets a
+device in, so every form of it, run inside a koshi pane, is refused while any
+client is attached to that pane's session from another machine:
 
 ```text
 koshi: command not permitted
   someone is attached to this session from another machine, and they see this
-  pane. Run `koshi share` from a terminal outside koshi.
+  pane. Run `koshi invite` from a terminal outside koshi.
 ```
 
-For `koshi invite`, the last sentence names `koshi invite`.
-
-A verb run in a pane asks that one session who is attached to it. It asks
-before it resolves `--session` and before it asks the router anything. A
-session that cannot answer is refused the same way, and the refusal carries
-the failure it hit:
+The command asks that one session who is attached to it. It asks before it
+resolves `--session` and before it asks the router anything. A session that cannot
+answer is refused the same way, and the refusal carries the failure it hit:
 
 ```text
 koshi: command not permitted
   this session could not say who is attached to it, so whether anyone sees
-  this pane from another machine is unknown: <reason>. Run `koshi share` from
+  this pane from another machine is unknown: <reason>. Run `koshi invite` from
   a terminal outside koshi.
 ```
 
@@ -1961,17 +1745,14 @@ A session answer that does not decode, such as a client row with no
 `origin`, is a session that cannot answer, and the second refusal names the
 decode failure.
 
-Both refusals exit 1 and print nothing on standard output. No token is
-granted, revoked or listed, no code is made or cancelled, and the token store is
-neither read nor written.
+Both refusals exit 1 and print nothing on standard output. No grant is revoked or
+listed, no code is made or cancelled, and the token store is neither read nor
+written.
 
-`KOSHI` in the environment is what marks a koshi pane. One of these verbs run
-outside every koshi pane always reaches the router, whoever is attached to
-whatever session. To run one while somebody is attached to your pane's
-session from another machine, run it from a terminal outside koshi, or detach
-them first.
-
-Tokens and codes are made only on the machine holding the sessions.
+`KOSHI` in the environment is what marks a koshi pane. A run outside every koshi
+pane always reaches the router, whoever is attached to whatever session. To invite
+while somebody is attached to your pane's session from another machine, run the
+command from a terminal outside koshi, or detach them first.
 
 ### Sharing your ssh agent
 
@@ -1998,8 +1779,9 @@ describes the fixed path that panes see and the refusal a denied connection
 gets. No key bytes leave this terminal. Each new connection selects the agent
 of the pane's last typist; existing connections keep their selected agent.
 
-The command needs a saved server. It fails with `koshi forward needs a saved
-server; save desk with koshi remote new first` when the server is not saved.
+The command needs a saved server. With no server saved as `desk`, it is refused
+with ``koshi: invalid arguments: no saved server is named desk; run `koshi remote
+list` ``.
 
 ### Copies made in a pane
 
@@ -2094,7 +1876,7 @@ OS ([koshi.md](koshi.md#file-transfer)).
    verb prints `alice (laptop) joined again`, the terminal asks again, and a
    copy that had started continues from the bytes it holds. If the terminal
    leaves the session, does not join again within 24 hours, or its grant
-   expires or is revoked (`koshi share revoke`), the verb prints
+   expires or is revoked (`koshi invite --revoke`), the verb prints
    `alice (laptop) left the session before report.pdf was saved` and exits 1.
 
 `koshi download <path>...` outside every pane needs `--remote`.
@@ -2310,29 +2092,29 @@ It never reads `fail`. Its reasons:
 | Reason | Verdict | Help |
 |---|---|---|
 | `the router serves 0.0.0.0:7654 with the certificate fingerprint sha256:3f6a…` | `ok` | - |
-| ``remote access is off, so nothing is listening; `koshi share open` opens 0.0.0.0:7654`` | `ok` | - |
-| ``the router read no remote listen address when it started, so nothing is listening; `koshi share open` opens a port`` | `ok` | - |
-| `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started` | `warn` | `run: koshi share open` |
+| ``remote access is off, so nothing is listening; `koshi invite` opens 0.0.0.0:7654`` | `ok` | - |
+| ``the router read no remote listen address when it started, so nothing is listening; `koshi invite` opens a port`` | `ok` | - |
+| `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started` | `warn` | `run: koshi invite` |
 | `the router serves 0.0.0.0:7654 and names no certificate fingerprint`, from a koshi 0.5.0 router | `warn` | `run: koshi restart-servers` |
 | `the running router did not answer, so this is not known` | `warn` | `follow the router row's help, then run: koshi doctor` |
 
-The fingerprint is the one `koshi share grant` prints in its connect commands,
-so the row reads it again without a new grant. When `koshi.kdl` names another
+The fingerprint is the one a code of `koshi invite` carries and `koshi remote list`
+prints on the other machine. When `koshi.kdl` names another
 address than the router's, the row is `warn`. The router's address is the one it
 listens on, or the one it read when it started while nothing listens. The reason
 names the file and both addresses, after the fingerprint while the router
 serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote listen
 address 127.0.0.1:7654, and the running router read no remote listen address
-from it when it started`, with the help `run: koshi share open`. When the file
+from it when it started`, with the help `run: koshi invite`. When the file
 names no address any more, the help is `run: koshi restart-servers`, which
 closes the port. When the line is not valid, or the file cannot be read or
 parsed, the reason says what is wrong, and the help reads `fix the problem in
-<the file>, then run: koshi share open`. When the router reads another
+<the file>, then run: koshi invite`. When the router reads another
 `koshi.kdl` than `koshi doctor`, the row is `warn`, and the reason ends with both
 files: `the running router reads <the router's file>, not <the other file>, and
 only the router's file sets the remote port`. A row with no other help then reads
 ``to change the remote port, edit `remote-listen` in <the router's file>, then
-run: koshi share open``.
+run: koshi invite``.
 
 A row whose `reason` is shortened to fit the table carries the whole text in a
 `detail` field, which `--format json` prints and the table leaves out. Every

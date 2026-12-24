@@ -26,6 +26,7 @@ fn make_shared(state_directory: &Path, write_verifier: u64) -> SharedServer {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     };
     let folder = SessionFolder::open(state_directory, &saved_server).expect("open folder");
     SharedServer::new(Arc::new(folder), 2049, write_verifier)

@@ -14,13 +14,16 @@
 //! ends and lets finish.
 //!
 //! The loopback tests bind `127.0.0.1:0`, so the operating system picks a free
-//! port and two runs of the suite never meet on one address.
+//! port and two runs of the suite never meet on one address. A test that dials
+//! an address nothing listens on takes it from
+//! [`find_unassigned_loopback_address`].
 
 use std::io;
 use std::net::TcpListener;
 use std::sync::mpsc;
 
 use koshi_core::ids::SessionId;
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{NamedGroup, ServerConfig, ServerConnection};
@@ -156,16 +159,9 @@ fn the_expected_fingerprint_is_taken_and_every_other_one_is_refused() {
     );
 }
 
-/// A loopback address nothing listens on: the operating system picks a free
-/// port, and the listener that held it is closed before the dial.
-fn build_refusing_loopback_address() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    listener.local_addr().expect("read the bound address")
-}
-
 #[test]
 fn a_port_nothing_listens_on_refuses_the_dial_and_names_the_way_to_open_it() {
-    let server_address = build_refusing_loopback_address();
+    let server_address = find_unassigned_loopback_address();
 
     let ipc_error = connect_tls_stream(
         &server_address.to_string(),
@@ -186,7 +182,7 @@ fn a_port_nothing_listens_on_refuses_the_dial_and_names_the_way_to_open_it() {
         rendered_error,
         format!(
             "{server_address} refused the connection: nothing is listening on that port. \
-             if remote access is not enabled on that machine, run `koshi share open` \
+             if remote access is not enabled on that machine, run `koshi invite` \
              there to open the port"
         )
     );
@@ -196,7 +192,7 @@ fn a_port_nothing_listens_on_refuses_the_dial_and_names_the_way_to_open_it() {
 fn a_dial_whose_first_address_refuses_connects_to_the_next_one() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let listening_address = listener.local_addr().expect("read the bound address");
-    let refusing_address = build_refusing_loopback_address();
+    let refusing_address = find_unassigned_loopback_address();
 
     let (_socket, reached_address) = connect_first_reachable_address(
         "laptop.example:7654",
@@ -404,7 +400,7 @@ fn a_dial_tries_the_other_address_family_second() {
     // The lookup order is the refusing IPv4 address, the IPv4 listener, then
     // the IPv6 listener. The second dial goes to the IPv6 listener, which
     // connects before the IPv4 listener's dial is due.
-    let refusing_address = build_refusing_loopback_address();
+    let refusing_address = find_unassigned_loopback_address();
     let ipv4_listener = TcpListener::bind("127.0.0.1:0").expect("bind IPv4 loopback");
     let ipv4_listening_address = ipv4_listener.local_addr().expect("read the bound address");
     let ipv6_listener = match TcpListener::bind("[::1]:0") {
@@ -435,8 +431,8 @@ fn a_dial_tries_the_other_address_family_second() {
 
 #[test]
 fn a_dial_whose_every_address_refuses_reports_the_refusal() {
-    let first_refusing_address = build_refusing_loopback_address();
-    let second_refusing_address = build_refusing_loopback_address();
+    let first_refusing_address = find_unassigned_loopback_address();
+    let second_refusing_address = find_unassigned_loopback_address();
 
     let dial_result = connect_first_reachable_address(
         "laptop.example:7654",
@@ -455,7 +451,7 @@ fn a_dial_whose_every_address_fails_reports_the_failure_of_the_first_address_dia
     // A TCP connect to the broadcast address fails before any packet is sent,
     // with an error that is neither a refusal nor a timeout.
     let broadcast_address: SocketAddr = "255.255.255.255:9".parse().expect("an IPv4 address");
-    let refusing_address = build_refusing_loopback_address();
+    let refusing_address = find_unassigned_loopback_address();
 
     let refused_first_result = connect_first_reachable_address(
         "laptop.example:7654",
@@ -589,7 +585,8 @@ fn a_dial_with_no_time_left_times_out_before_it_connects() {
     assert_eq!(
         rendered_error,
         "connecting to 127.0.0.1:1 timed out: nothing answered. check that the machine is up, \
-         the address and port are right, and the network path allows it"
+         the address and port are right, and the network path allows it. if that machine \
+         runs a firewall, allow koshi in it"
     );
 }
 
@@ -1269,7 +1266,7 @@ fn a_server_whose_first_or_second_address_refuses_is_reached_at_the_other() {
         let (server_config, certificate_fingerprint) = build_fresh_server_config();
         let (serving_address, server_thread) =
             serve_opening_exchange(server_config, Duration::ZERO);
-        let mut server_addresses = vec![build_refusing_loopback_address().to_string()];
+        let mut server_addresses = vec![find_unassigned_loopback_address().to_string()];
         server_addresses.insert(serving_address_index, serving_address.clone());
 
         let opened_connection = open_test_connection(&server_addresses, &certificate_fingerprint)
@@ -1464,10 +1461,10 @@ fn a_server_no_address_of_which_answers_reports_the_failure_of_each_one() {
             "the server could not be reached: {other_address} presented another certificate, \
              sha256:{other_certificate_fingerprint}; {silent_address} timed out. check that the \
              machine is up and that both machines share a network, a VPN or Tailscale, or that \
-             one address is public. an address with another certificate got no secret. if that \
-             machine's certificate changed on purpose, `koshi share open` there prints the new \
-             fingerprint: give it with --certificate-fingerprint, or with `koshi remote edit` \
-             for a saved server"
+             one address is public. if that machine runs a firewall, allow koshi in it. an address \
+             with another certificate got no secret. if that \
+             machine was installed again, run `koshi invite` there, then `koshi join --invite` \
+             here"
         )
     );
     assert_eq!(
@@ -1509,7 +1506,7 @@ fn a_dial_of_two_addresses_with_no_time_left_times_out_at_both() {
 
 #[test]
 fn a_server_with_one_address_reports_the_failure_of_a_dial_of_that_address() {
-    let server_address = build_refusing_loopback_address().to_string();
+    let server_address = find_unassigned_loopback_address().to_string();
 
     let ipc_error = open_test_connection(
         std::slice::from_ref(&server_address),

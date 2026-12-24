@@ -8,6 +8,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
+use crate::invite_code::InviteAddress;
 
 /// Finds the one saved server a selector names, or returns `None` when it names
 /// none or names more than one.
@@ -33,6 +34,7 @@ fn build_saved_server(server_name: Option<&str>, server_address: &str) -> SavedS
         certificate_fingerprint: Some("ab".repeat(32)),
         added_at: build_timestamp(100),
         last_used_at: None,
+        pending_join: None,
     }
 }
 
@@ -244,17 +246,6 @@ fn forgetting_a_server_returns_its_record_and_drops_it() {
 }
 
 #[test]
-fn a_replaced_secret_lands_on_the_named_server() {
-    let mut store = build_single_server_store();
-    assert!(store.set_connection_token("work", ConnectionToken::from_secret("a rotated secret")));
-    assert_eq!(
-        store.saved_servers[0].connection_token,
-        ConnectionToken::from_secret("a rotated secret")
-    );
-    assert!(!store.set_connection_token("desk", ConnectionToken::from_secret("x")));
-}
-
-#[test]
 fn marking_a_server_used_stamps_the_time_and_the_address_it_was_reached_at() {
     let mut store = ServerStore::new();
     let saved_server = build_server_at(Some("work"), &["192.0.2.20:7654", "laptop.local:7654"]);
@@ -262,7 +253,7 @@ fn marking_a_server_used_stamps_the_time_and_the_address_it_was_reached_at() {
         .save_server(saved_server.clone())
         .expect("a store with nothing in it takes any name");
 
-    store.mark_server_used("laptop.local:7654", build_timestamp(500));
+    store.mark_server_used(&"ab".repeat(32), "laptop.local:7654", build_timestamp(500));
     let stamped_server = SavedServer {
         last_used_at: Some(build_timestamp(500)),
         last_reached_address: Some("laptop.local:7654".to_string()),
@@ -270,7 +261,8 @@ fn marking_a_server_used_stamps_the_time_and_the_address_it_was_reached_at() {
     };
     assert_eq!(store.saved_servers, vec![stamped_server.clone()]);
 
-    store.mark_server_used("desk.local:7654", build_timestamp(900));
+    store.mark_server_used(&"ab".repeat(32), "desk.local:7654", build_timestamp(900));
+    store.mark_server_used(&"cd".repeat(32), "laptop.local:7654", build_timestamp(900));
     assert_eq!(store.saved_servers, vec![stamped_server]);
 }
 
@@ -370,6 +362,7 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     });
     store.saved_servers.push(SavedServer {
         server_name: None,
@@ -379,6 +372,7 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
         certificate_fingerprint: Some("bb".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     });
 
     assert_eq!(
@@ -388,7 +382,6 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
     );
     assert_eq!(store.forget_saved_server("target.example:7654"), None);
     assert_eq!(store.saved_servers.len(), 2, "and it removed nothing");
-    assert!(!store.set_connection_token("target.example:7654", ConnectionToken::generate()));
 }
 
 #[test]
@@ -403,6 +396,7 @@ fn a_selector_matching_one_record_by_both_its_name_and_its_address_is_that_recor
         certificate_fingerprint: Some("cc".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     });
 
     let found_saved_server =
@@ -424,6 +418,7 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
         certificate_fingerprint: Some("dd".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     });
     store.saved_servers.push(SavedServer {
         server_name: None,
@@ -433,6 +428,7 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
         certificate_fingerprint: Some("ee".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     });
 
     assert_eq!(
@@ -452,7 +448,7 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
 }
 
 // `save_server` keeps three things true, and the tests from here down pin all three:
-//   1. one address appears once,
+//   1. one address appears once among the records of one fingerprint,
 //   2. one name appears once,
 //   3. no name is another record's address.
 // A selector that matches more than one record matches none, which is what
@@ -465,15 +461,15 @@ fn saving_an_address_again_replaces_that_machine_s_record() {
         .save_server(build_saved_server(Some("work"), "desk.local:7654"))
         .expect("the first save");
     let mut replacement_saved_server = build_saved_server(Some("work"), "desk.local:7654");
-    replacement_saved_server.certificate_fingerprint = Some("ff".repeat(32));
+    replacement_saved_server.connection_token = ConnectionToken::from_secret("a rotated secret");
     store
         .save_server(replacement_saved_server)
         .expect("the same machine saves again");
 
     assert_eq!(store.saved_servers.len(), 1, "one address is one record");
     assert_eq!(
-        store.saved_servers[0].certificate_fingerprint,
-        Some("ff".repeat(32))
+        store.saved_servers[0].connection_token,
+        ConnectionToken::from_secret("a rotated secret")
     );
 }
 
@@ -571,46 +567,15 @@ fn a_machine_keeps_its_own_name_when_it_saves_again() {
         .expect("the first save");
 
     let mut replacement_saved_server = build_saved_server(Some("work"), "desk.local:7654");
-    replacement_saved_server.certificate_fingerprint = Some("ff".repeat(32));
+    replacement_saved_server.connection_token = ConnectionToken::from_secret("a rotated secret");
     store
         .save_server(replacement_saved_server)
         .expect("the machine that holds the name may keep it");
 
     assert_eq!(store.saved_servers.len(), 1);
     assert_eq!(
-        store.saved_servers[0].certificate_fingerprint,
-        Some("ff".repeat(32))
-    );
-}
-
-#[test]
-fn a_free_name_reports_free_and_a_held_one_does_not() {
-    let mut store = ServerStore::new();
-    store
-        .save_server(build_saved_server(Some("work"), "desk.local:7654"))
-        .expect("the first save");
-
-    let laptop_addresses = build_server_addresses(&["laptop.local:7654"]);
-    assert_eq!(
-        store.find_other_server_holding_name("home", &laptop_addresses),
-        None
-    );
-    assert_eq!(
-        store.find_other_server_holding_name(
-            "work",
-            &build_server_addresses(&["192.0.2.20:7654", "desk.local:7654"])
-        ),
-        None,
-        "the machine that already holds the name may keep it"
-    );
-    assert_eq!(
-        store.find_other_server_holding_name("work", &laptop_addresses),
-        Some(&store.saved_servers[0])
-    );
-    assert_eq!(
-        store.find_other_server_holding_name("desk.local:7654", &laptop_addresses),
-        Some(&store.saved_servers[0]),
-        "a word another record answers to by address is not free either"
+        store.saved_servers[0].connection_token,
+        ConnectionToken::from_secret("a rotated secret")
     );
 }
 
@@ -633,13 +598,6 @@ fn a_selector_matching_two_records_matches_neither_however_they_match() {
     );
     assert_eq!(store.forget_saved_server("work"), None);
     assert_eq!(store.saved_servers.len(), 2, "and nothing was removed");
-    assert!(!store.set_connection_token("work", ConnectionToken::generate()));
-    store.mark_server_used("work", SystemTime::now());
-    assert_eq!(
-        store.saved_servers[0].last_used_at, None,
-        "and nothing was stamped"
-    );
-    assert_eq!(store.saved_servers[1].last_used_at, None);
 }
 
 #[test]
@@ -719,7 +677,6 @@ fn an_empty_store_answers_to_nothing_and_forgets_nothing() {
     assert_eq!(store.find_saved_server("work"), SavedServerLookup::NotSaved);
     assert_eq!(store.find_saved_server(""), SavedServerLookup::NotSaved);
     assert_eq!(store.forget_saved_server("work"), None);
-    assert!(!store.set_connection_token("work", ConnectionToken::from_secret("x")));
     assert_eq!(store.saved_servers, Vec::new());
 }
 
@@ -957,13 +914,6 @@ fn a_server_may_be_named_by_its_own_address() {
     assert_eq!(
         store.find_saved_server("desk.local:7654"),
         SavedServerLookup::Saved(&store.saved_servers[0])
-    );
-    assert_eq!(
-        store.find_other_server_holding_name(
-            "desk.local:7654",
-            &build_server_addresses(&["desk.local:7654"])
-        ),
-        None
     );
 }
 
@@ -1204,4 +1154,442 @@ fn saving_a_server_replaces_the_records_it_covers_and_refuses_one_it_shares_an_a
          `koshi remote forget desk.local:7654` first, or pick another name"
     );
     assert_eq!(store.saved_servers, vec![covering_server]);
+}
+
+/// The invite code of the machine with the fingerprint 32 `ab`, named
+/// `host_name`, at `invite_hosts` and port 7654, with the one-time secret
+/// `invite_secret`.
+fn build_invite_code(
+    host_name: Option<&str>,
+    invite_hosts: &[&str],
+    invite_secret: &str,
+) -> InviteCode {
+    InviteCode {
+        certificate_fingerprint: "ab".repeat(32),
+        invite_secret: ConnectionToken::from_secret(invite_secret),
+        port: 7654,
+        host_name: host_name.map(str::to_string),
+        invite_addresses: invite_hosts
+            .iter()
+            .map(|invite_host| match invite_host.parse() {
+                Ok(ip_address) => InviteAddress::IpAddress(ip_address),
+                Err(_) => InviteAddress::HostName((*invite_host).to_string()),
+            })
+            .collect(),
+    }
+}
+
+/// The join that is pending in `saved_server`.
+fn get_pending_join(saved_server: &SavedServer) -> PendingJoin {
+    saved_server
+        .pending_join
+        .clone()
+        .expect("a join is pending in the record")
+}
+
+#[test]
+fn a_join_of_an_unknown_machine_saves_a_new_server_that_waits_for_its_answer() {
+    let mut store = ServerStore::new();
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(
+            Some("desk"),
+            &["192.0.2.20", "2001:db8::20", "desk.local"],
+            "code",
+        ),
+        None,
+        build_timestamp(700),
+    );
+
+    let granted_token = get_pending_join(&saved_server).granted_token;
+    assert_eq!(granted_token.expose_secret().len(), 64);
+    assert_eq!(
+        saved_server,
+        SavedServer {
+            server_name: Some("desk".to_string()),
+            server_addresses: build_server_addresses(&[
+                "192.0.2.20:7654",
+                "[2001:db8::20]:7654",
+                "desk.local:7654",
+            ]),
+            last_reached_address: None,
+            connection_token: granted_token.clone(),
+            certificate_fingerprint: Some("ab".repeat(32)),
+            added_at: build_timestamp(700),
+            last_used_at: None,
+            pending_join: Some(PendingJoin {
+                invite_secret: ConnectionToken::from_secret("code"),
+                granted_token,
+            }),
+        }
+    );
+    assert!(saved_server.is_saved_by_pending_join());
+    assert_eq!(store.saved_servers, vec![saved_server]);
+}
+
+#[test]
+fn a_join_of_a_saved_machine_keeps_its_name_and_its_secret_and_adds_the_addresses_of_the_code() {
+    let mut store = ServerStore::new();
+    let known_server = SavedServer {
+        last_reached_address: Some("old.local:7654".to_string()),
+        last_used_at: Some(build_timestamp(300)),
+        ..build_server_at(Some("work"), &["192.0.2.99:7654", "old.local:7654"])
+    };
+    store
+        .save_server(known_server.clone())
+        .expect("a store with nothing in it takes any name");
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20", "192.0.2.99"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    assert_eq!(
+        saved_server,
+        SavedServer {
+            server_addresses: build_server_addresses(&[
+                "old.local:7654",
+                "192.0.2.20:7654",
+                "192.0.2.99:7654",
+            ]),
+            pending_join: saved_server.pending_join.clone(),
+            ..known_server
+        }
+    );
+    assert!(!saved_server.is_saved_by_pending_join());
+    assert_eq!(store.saved_servers, vec![saved_server]);
+}
+
+#[test]
+fn a_join_gives_its_fingerprint_to_a_record_that_holds_none_and_has_an_address_of_the_code() {
+    for (typed_address, record_address) in [
+        (None, "192.0.2.20:7654"),
+        (Some("desk.example.com:7654"), "desk.example.com:7654"),
+    ] {
+        let mut store = ServerStore::new();
+        let unchecked_server = SavedServer {
+            certificate_fingerprint: None,
+            ..build_saved_server(Some("work"), record_address)
+        };
+        let other_unchecked_server = SavedServer {
+            certificate_fingerprint: None,
+            ..build_saved_server(Some("other"), "192.0.2.40:7654")
+        };
+        store.saved_servers = vec![unchecked_server.clone(), other_unchecked_server.clone()];
+        let invite_code = build_invite_code(Some("desk"), &["192.0.2.20"], "code");
+
+        let saved_server =
+            store.save_pending_join(&invite_code, typed_address, build_timestamp(700));
+
+        assert_eq!(
+            saved_server,
+            SavedServer {
+                server_addresses: saved_server.server_addresses.clone(),
+                certificate_fingerprint: Some(invite_code.certificate_fingerprint),
+                pending_join: saved_server.pending_join.clone(),
+                ..unchecked_server
+            }
+        );
+        assert!(saved_server.server_addresses.has_address("192.0.2.20:7654"));
+        assert!(saved_server.server_addresses.has_address(record_address));
+        assert!(!saved_server.is_saved_by_pending_join());
+        assert_eq!(
+            store.saved_servers,
+            vec![other_unchecked_server, saved_server]
+        );
+    }
+}
+
+#[test]
+fn a_join_of_a_saved_machine_with_no_name_leaves_it_with_no_name() {
+    let mut store = ServerStore::new();
+    store
+        .save_server(build_saved_server(None, "192.0.2.20:7654"))
+        .expect("a store with nothing in it takes any name");
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    assert_eq!(saved_server.server_name, None);
+}
+
+#[test]
+fn a_join_keeps_the_last_used_record_of_the_machine_and_takes_its_addresses_from_the_others() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![
+        SavedServer {
+            last_used_at: Some(build_timestamp(900)),
+            ..build_saved_server(Some("desk-tailnet"), "100.101.102.103:7654")
+        },
+        build_saved_server(Some("desk-home"), "192.0.2.20:7654"),
+        SavedServer {
+            last_used_at: Some(build_timestamp(400)),
+            ..build_server_at(Some("desk-office"), &["192.0.2.20:7654", "192.0.2.40:7654"])
+        },
+        SavedServer {
+            certificate_fingerprint: Some("cd".repeat(32)),
+            ..build_saved_server(Some("other"), "192.0.2.20:7654")
+        },
+    ];
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20", "100.101.102.103"], "code"),
+        None,
+        build_timestamp(1_000),
+    );
+
+    assert_eq!(saved_server.server_name.as_deref(), Some("desk-tailnet"));
+    assert_eq!(
+        saved_server.server_addresses,
+        build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"])
+    );
+    let remaining_servers: Vec<(Option<&str>, String)> = store
+        .saved_servers
+        .iter()
+        .map(|saved_server| {
+            (
+                saved_server.server_name.as_deref(),
+                saved_server.server_addresses.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        remaining_servers,
+        [
+            (Some("desk-office"), "192.0.2.40:7654".to_string()),
+            (Some("other"), "192.0.2.20:7654".to_string()),
+            (
+                Some("desk-tailnet"),
+                "192.0.2.20:7654, 100.101.102.103:7654".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_join_cuts_the_address_list_to_sixteen_and_drops_the_oldest_ones() {
+    let mut store = ServerStore::new();
+    let old_addresses: Vec<String> = (0..16)
+        .map(|address_number| format!("192.0.2.{address_number}:7654"))
+        .collect();
+    store.saved_servers.push(SavedServer {
+        server_addresses: ServerAddresses::try_from(old_addresses.clone())
+            .expect("sixteen addresses are allowed"),
+        last_reached_address: Some("192.0.2.15:7654".to_string()),
+        ..build_saved_server(Some("desk"), "192.0.2.0:7654")
+    });
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(None, &["198.51.100.1", "198.51.100.2"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    let mut expected_addresses = vec![
+        "192.0.2.15:7654".to_string(),
+        "198.51.100.1:7654".to_string(),
+        "198.51.100.2:7654".to_string(),
+    ];
+    expected_addresses.extend_from_slice(&old_addresses[..13]);
+    assert_eq!(
+        saved_server.server_addresses.list_addresses(),
+        expected_addresses
+    );
+}
+
+#[test]
+fn a_new_code_for_a_waiting_join_keeps_the_lasting_secret_of_that_join() {
+    let mut store = ServerStore::new();
+    let first_join = get_pending_join(&store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20"], "first code"),
+        None,
+        build_timestamp(700),
+    ));
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20"], "second code"),
+        None,
+        build_timestamp(800),
+    );
+
+    assert_eq!(
+        get_pending_join(&saved_server),
+        PendingJoin {
+            invite_secret: ConnectionToken::from_secret("second code"),
+            granted_token: first_join.granted_token,
+        }
+    );
+    assert!(saved_server.is_saved_by_pending_join());
+    assert_eq!(saved_server.server_name.as_deref(), Some("desk"));
+    assert_eq!(store.saved_servers, vec![saved_server]);
+}
+
+#[test]
+fn a_joined_server_gets_the_first_name_no_other_record_answers_to() {
+    let other_fingerprint = Some("cd".repeat(32));
+    for (held_names, host_name, invite_hosts, expected_name) in [
+        (vec![], Some("desk"), vec!["192.0.2.20"], "desk"),
+        (vec!["desk"], Some("desk"), vec!["192.0.2.20"], "desk-2"),
+        (vec!["DESK"], Some("desk"), vec!["192.0.2.20"], "desk-2"),
+        (
+            vec!["desk", "desk-2"],
+            Some("desk"),
+            vec!["192.0.2.20"],
+            "desk-3",
+        ),
+        (vec![], None, vec!["192.0.2.20", "desk.local"], "192.0.2.20"),
+        (vec![], None, vec!["2001:db8::20"], "2001:db8::20"),
+        (vec![], None, vec!["desk.local"], "desk.local"),
+    ] {
+        let mut store = ServerStore::new();
+        for (name_index, held_name) in held_names.iter().enumerate() {
+            store
+                .save_server(SavedServer {
+                    certificate_fingerprint: other_fingerprint.clone(),
+                    ..build_saved_server(Some(held_name), &format!("192.0.2.{name_index}:7654"))
+                })
+                .expect("the names and the addresses are free");
+        }
+
+        let saved_server = store.save_pending_join(
+            &build_invite_code(host_name, &invite_hosts, "code"),
+            None,
+            build_timestamp(700),
+        );
+
+        assert_eq!(saved_server.server_name.as_deref(), Some(expected_name));
+    }
+}
+
+#[test]
+fn a_granted_join_puts_its_secret_and_the_address_that_answered_in_the_record() {
+    for known_servers in [
+        Vec::new(),
+        vec![build_saved_server(Some("work"), "192.0.2.20:7654")],
+    ] {
+        let mut store = ServerStore::new();
+        store.saved_servers = known_servers;
+        let waiting_server = store.save_pending_join(
+            &build_invite_code(Some("desk"), &["192.0.2.20", "desk.local"], "code"),
+            None,
+            build_timestamp(700),
+        );
+        let pending_join = get_pending_join(&waiting_server);
+
+        let settled_server = store.settle_pending_join(
+            &pending_join,
+            JoinSettlement::Granted {
+                reached_address: "desk.local:7654".to_string(),
+                granted_at: build_timestamp(701),
+            },
+        );
+
+        let expected_server = SavedServer {
+            connection_token: pending_join.granted_token.clone(),
+            last_reached_address: Some("desk.local:7654".to_string()),
+            last_used_at: Some(build_timestamp(701)),
+            pending_join: None,
+            ..waiting_server
+        };
+        assert_eq!(settled_server, Some(expected_server.clone()));
+        assert_eq!(store.saved_servers, vec![expected_server.clone()]);
+
+        assert_eq!(
+            store.settle_pending_join(&pending_join, JoinSettlement::Refused),
+            Some(expected_server.clone()),
+            "another koshi settled this join"
+        );
+        assert_eq!(store.saved_servers, vec![expected_server]);
+    }
+}
+
+#[test]
+fn a_join_whose_earlier_secret_stands_leaves_the_record_as_it_was_before_the_join() {
+    let mut store = build_single_server_store();
+    let waiting_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["laptop.local"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    let settled_server = store.settle_pending_join(
+        &get_pending_join(&waiting_server),
+        JoinSettlement::EarlierSecretStands,
+    );
+
+    let expected_server = build_saved_server(Some("work"), "laptop.local:7654");
+    assert_eq!(settled_server, Some(expected_server.clone()));
+    assert_eq!(store.saved_servers, vec![expected_server]);
+}
+
+#[test]
+fn a_refused_join_removes_the_server_it_saved_and_keeps_a_server_with_an_earlier_secret() {
+    let invite_code = build_invite_code(Some("desk"), &["laptop.local"], "code");
+    let mut empty_store = ServerStore::new();
+    let new_server = empty_store.save_pending_join(&invite_code, None, build_timestamp(700));
+    assert_eq!(
+        empty_store.settle_pending_join(&get_pending_join(&new_server), JoinSettlement::Refused),
+        None
+    );
+    assert_eq!(empty_store.saved_servers, Vec::new());
+
+    let mut known_store = build_single_server_store();
+    let known_server = known_store.save_pending_join(&invite_code, None, build_timestamp(700));
+    let expected_server = build_saved_server(Some("work"), "laptop.local:7654");
+    assert_eq!(
+        known_store.settle_pending_join(&get_pending_join(&known_server), JoinSettlement::Refused),
+        Some(expected_server.clone())
+    );
+    assert_eq!(known_store.saved_servers, vec![expected_server]);
+}
+
+#[test]
+fn the_answer_to_a_join_that_left_the_store_changes_nothing() {
+    let mut store = ServerStore::new();
+    let waiting_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20"], "code"),
+        None,
+        build_timestamp(700),
+    );
+    store.forget_saved_server("desk");
+
+    assert_eq!(
+        store.settle_pending_join(
+            &get_pending_join(&waiting_server),
+            JoinSettlement::Granted {
+                reached_address: "192.0.2.20:7654".to_string(),
+                granted_at: build_timestamp(701),
+            },
+        ),
+        None
+    );
+    assert_eq!(store.saved_servers, Vec::new());
+}
+
+#[test]
+fn a_waiting_join_reads_back_from_the_file_and_prints_no_secret() {
+    let test_directory = TempDir::new().expect("make a test directory");
+    let server_store_path = resolve_server_store_path(test_directory.path());
+    let mut store = ServerStore::new();
+    let waiting_server = store.save_pending_join(
+        &build_invite_code(Some("desk"), &["192.0.2.20"], "the one-time secret"),
+        None,
+        build_timestamp(700),
+    );
+    store
+        .write_server_store_to_path(&server_store_path)
+        .expect("write the store");
+
+    assert_eq!(
+        ServerStore::load_server_store_from_path(&server_store_path).expect("read the store"),
+        store
+    );
+    let described_server = format!("{waiting_server:?}");
+    let granted_token = get_pending_join(&waiting_server).granted_token;
+    assert!(!described_server.contains("the one-time secret"));
+    assert!(!described_server.contains(granted_token.expose_secret()));
 }

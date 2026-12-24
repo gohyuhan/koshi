@@ -23,9 +23,9 @@ pub fn render_invite_warning(host_name: Option<&str>) -> String {
 /// Example: `None` and [`Expiry::After`] 24 hours render:
 ///
 /// ```text
-/// On the other machine, run `koshi join` and paste this code.
+/// On the other machine, run `koshi join --invite` and paste this code.
 /// It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
-/// The device then keeps access for 1d, or until `koshi share revoke` stops it. `koshi share list` names it.
+/// The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
 /// ```
 #[must_use]
 pub fn render_invite_steps(
@@ -41,16 +41,16 @@ pub fn render_invite_steps(
     };
     let access_end = match grant_expiry {
         Expiry::After(expiration_duration) => format!(
-            "for {}, or until `koshi share revoke` stops it",
+            "for {}, or until `koshi invite --revoke` stops it",
             format_duration_argument(expiration_duration)
         ),
-        Expiry::Never => "until `koshi share revoke` stops it".to_string(),
+        Expiry::Never => "until `koshi invite --revoke` stops it".to_string(),
     };
     format!(
-        "On the other machine, run `koshi join` and paste this code.\n\
+        "On the other machine, run `koshi join --invite` and paste this code.\n\
          It works once, for {} minutes. Cancel it with `koshi invite --cancel`.\n\
          {session_line}\
-         The device then keeps access {access_end}. `koshi share list` names it.\n",
+         The device then keeps access {access_end}. `koshi invite --list` names it.\n",
         INVITE_LIFETIME_DURATION.as_secs() / 60
     )
 }

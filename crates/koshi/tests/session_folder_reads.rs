@@ -24,8 +24,8 @@ use koshi_ipc::transport::Connection;
 
 use common::{
     build_saved_server, build_short_test_directory, connect_to_router, create_session,
-    resolve_runtime_directory_under_home, send_router_request, start_router_with_remote_access,
-    RunningRouter, RunningSessions, WAIT_DURATION,
+    grant_device_access, resolve_runtime_directory_under_home, send_router_request,
+    start_router_with_remote_access, RunningRouter, RunningSessions, WAIT_DURATION,
 };
 
 /// One router with remote access on, one running session, and one
@@ -87,19 +87,7 @@ impl SessionFolderTestSession {
 }
 
 fn grant_token(router_connection: &mut Connection, scope: TokenScope) -> ConnectionToken {
-    match send_router_request(
-        router_connection,
-        RouterRequestKind::GrantToken {
-            identity: "viewer".to_string(),
-            scope,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    }
+    grant_device_access(router_connection, "viewer", scope, None)
 }
 
 /// The path names of `path` from its root.

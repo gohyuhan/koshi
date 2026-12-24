@@ -59,7 +59,7 @@ pub const MAX_TOKEN_LIFETIME_DURATION: Duration = Duration::from_secs(36_500 * 2
 /// The refusal a grant asked to work longer than
 /// [`MAX_TOKEN_LIFETIME_DURATION`] comes back with.
 pub const TOKEN_LIFETIME_TOO_LONG_MESSAGE: &str =
-    "a token lasts at most 36500d; use never for a token that does not expire";
+    "access lasts at most 36500d; use never for access that does not end";
 
 /// How far one grant reaches.
 ///
@@ -281,39 +281,6 @@ impl TokenStore {
     /// [`RemoteFile::TokenStore`].
     pub fn write_token_store_to_path(&self, token_store_path: &Path) -> Result<(), IpcError> {
         write_remote_file(RemoteFile::TokenStore, token_store_path, self)
-    }
-
-    /// Hand `identity` a fresh secret on `scope` and keep its hash.
-    ///
-    /// Returns the secret to show the operator once, and whether this call
-    /// stopped a grant that was still standing at `issued_at`. A record that
-    /// was already revoked or already expired is replaced with the rest, and
-    /// reports `false`: nothing that still worked stopped working.
-    ///
-    /// One record per identity and scope: every record `identity` held on
-    /// `scope` is dropped, and the new record goes at the end. The store is
-    /// not written; the caller does that.
-    pub fn grant_token(
-        &mut self,
-        identity: String,
-        scope: TokenScope,
-        issued_at: SystemTime,
-        expires_at: Option<SystemTime>,
-    ) -> (ConnectionToken, bool) {
-        let connection_token = ConnectionToken::generate();
-        let has_replaced_active_grant = self.token_records.iter().any(|token_record| {
-            token_record.identity == identity
-                && token_record.scope == scope
-                && token_record.is_active_at(issued_at)
-        });
-        self.replace_token_record(
-            identity,
-            scope,
-            hash_connection_token(&connection_token),
-            issued_at,
-            expires_at,
-        );
-        (connection_token, has_replaced_active_grant)
     }
 
     /// Drop every record `identity` holds on `scope`, and add one at the end

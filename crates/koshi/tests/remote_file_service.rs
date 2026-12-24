@@ -34,7 +34,7 @@ use koshi_link::file_service_client::{
 };
 
 use common::{
-    build_short_test_directory, connect_to_router, create_session,
+    build_short_test_directory, connect_to_router, create_session, grant_device_access,
     resolve_log_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
     start_router_with_remote_access, RunningRouter, RunningSessions, WAIT_DURATION,
 };
@@ -150,19 +150,7 @@ fn start_file_service_test_session() -> FileServiceTestSession {
 }
 
 fn grant_token(router_connection: &mut Connection, scope: TokenScope) -> ConnectionToken {
-    match send_router_request(
-        router_connection,
-        RouterRequestKind::GrantToken {
-            identity: "viewer".to_string(),
-            scope,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    }
+    grant_device_access(router_connection, "viewer", scope, None)
 }
 
 fn dial(

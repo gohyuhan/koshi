@@ -182,7 +182,7 @@ pub enum IpcError {
     /// Nothing accepted the TCP connection at `server_address`.
     #[error(
         "{server_address} refused the connection: nothing is listening on that port. \
-         if remote access is not enabled on that machine, run `koshi share open` \
+         if remote access is not enabled on that machine, run `koshi invite` \
          there to open the port"
     )]
     ConnectRefused { server_address: String },
@@ -191,7 +191,7 @@ pub enum IpcError {
     #[error(
         "connecting to {server_address} timed out: nothing answered. check that the \
          machine is up, the address and port are right, and the network path \
-         allows it"
+         allows it. if that machine runs a firewall, allow koshi in it"
     )]
     ConnectTimedOut { server_address: String },
     /// The TCP connection to `server_address` opened and closed before the TLS
@@ -233,8 +233,8 @@ pub enum IpcError {
     #[error(
         "{server_address} refused koshi's TLS key exchange. koshi connects only with the \
          X25519MLKEM768 key exchange, and every koshi server offers it. check that \
-         {server_address} is the address and port that `koshi share open` prints on that \
-         machine"
+         {server_address} is an address of that machine, with the port that `koshi doctor` \
+         prints there"
     )]
     TlsKeyExchangeRefused { server_address: String },
     /// The server at `server_address` presented a certificate whose
@@ -245,16 +245,14 @@ pub enum IpcError {
     /// `saved_server_label` is the name, else the address, of the saved
     /// server the dial presented the saved secret of, or `None` for a dial of
     /// a server that is not saved. With `Some("work")` the message ends in
-    /// ``give it with `koshi remote edit work` ``; with `None` it ends in
-    /// ``give it with --certificate-fingerprint, or with `koshi remote edit`
-    /// for a saved server``.
+    /// ``run `koshi remote forget work` here and `koshi invite` there, then
+    /// `koshi join --invite` here``. `None` leaves the `forget` step out.
     #[error(
         "the certificate {server_address} presented is not the expected one: expected {}, \
-         presented {}. the secret was not sent. if that machine's certificate changed on \
-         purpose, `koshi share open` there prints the new fingerprint: {}",
+         presented {}. the secret was not sent. if that machine was installed again, {}",
         format_certificate_fingerprint(expected_certificate_fingerprint),
         format_certificate_fingerprint(presented_certificate_fingerprint),
-        format_new_fingerprint_step(saved_server_label.as_deref())
+        format_new_certificate_step(saved_server_label.as_deref())
     )]
     CertificateMismatch {
         server_address: String,
@@ -272,8 +270,8 @@ pub enum IpcError {
     /// Example — ``desk could not be reached: 192.0.2.20:7654 timed out;
     /// 100.101.102.103:7654 refused the connection. check that the machine is up
     /// and that both machines share a network, a VPN or Tailscale, or that one
-    /// address is public. run `koshi share open` on that machine if remote
-    /// access is not enabled there``.
+    /// address is public. if that machine runs a firewall, allow koshi in it. run
+    /// `koshi invite` on that machine if remote access is not enabled there``.
     #[error("{}", format_no_address_answered(server_label.as_deref(), address_failures))]
     NoServerAddressAnswered {
         server_label: Option<String>,
@@ -359,16 +357,18 @@ fn format_no_address_answered(
              Tailscale, or that one address is public",
         );
     }
+    if has_failure(|address_error| matches!(address_error, IpcError::ConnectTimedOut { .. })) {
+        message.push_str(". if that machine runs a firewall, allow koshi in it");
+    }
     if has_failure(|address_error| matches!(address_error, IpcError::ConnectRefused { .. })) {
-        message.push_str(
-            ". run `koshi share open` on that machine if remote access is not enabled there",
-        );
+        message
+            .push_str(". run `koshi invite` on that machine if remote access is not enabled there");
     }
     if has_failure(|address_error| matches!(address_error, IpcError::CertificateMismatch { .. })) {
         message.push_str(&format!(
-            ". an address with another certificate got no secret. if that machine's certificate \
-             changed on purpose, `koshi share open` there prints the new fingerprint: {}",
-            format_new_fingerprint_step(server_label)
+            ". an address with another certificate got no secret. if that machine was installed \
+             again, {}",
+            format_new_certificate_step(server_label)
         ));
     }
     message
@@ -439,19 +439,15 @@ impl IpcError {
     }
 }
 
-/// The step that gives a dial the new fingerprint of a server's certificate.
-///
-/// Example — `Some("work")` gives ``give it with `koshi remote edit work` ``.
-/// `None` gives ``give it with --certificate-fingerprint, or with `koshi
-/// remote edit` for a saved server``.
-fn format_new_fingerprint_step(saved_server_label: Option<&str>) -> String {
+/// How this machine gets access again to a server with a new certificate.
+/// `saved_server_label` names the saved server with the old certificate.
+fn format_new_certificate_step(saved_server_label: Option<&str>) -> String {
     match saved_server_label {
-        Some(saved_server_label) => {
-            format!("give it with `koshi remote edit {saved_server_label}`")
-        }
-        None => "give it with --certificate-fingerprint, or with `koshi remote edit` for a saved \
-                 server"
-            .to_string(),
+        Some(saved_server_label) => format!(
+            "run `koshi remote forget {saved_server_label}` here and `koshi invite` there, then \
+             `koshi join --invite` here"
+        ),
+        None => "run `koshi invite` there, then `koshi join --invite` here".to_string(),
     }
 }
 

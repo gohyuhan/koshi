@@ -1,9 +1,8 @@
-//! Tests for the `share` verbs: how an expiry argument parses, how the three
-//! subcommands parse, what each answer renders to, the order the secret is
-//! written and flushed in, the refusal inside a pane someone watches from
-//! another machine, the revoke that narrows to one session, the connect
-//! commands for each listen address, the host addresses each listen
-//! address lists, and the sessions a `--session` flag can name.
+//! Tests for the remote access of this machine: how an expiry argument parses,
+//! what a listing and a revoke render to, how the port opens and what is said
+//! about it, the refusal inside a pane someone watches from another machine, the
+//! revoke that narrows to one session, the host addresses each listen address
+//! lists, and the sessions a `--session` flag can name.
 
 use super::*;
 
@@ -11,26 +10,25 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use clap::Parser;
 use koshi_core::client::{ClientOrigin, TerminalFocus};
 use koshi_core::discovery::{ClientDiscovery, SessionDiscovery, SessionOverview};
 use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, OwnedSessionId, PaneId, SessionId, TabId};
 use koshi_core::lock::LockMode;
-use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
+use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload};
 use koshi_ipc::remote_tokens::TokenEntry;
 use koshi_link::in_session::InSessionContext;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use crate::cli::{parse_expiry, Cli, CliCommand, OutputFormat};
+use crate::cli::{parse_expiry, Expiry, OutputFormat};
 use crate::output::ConfigMismatch;
 
-/// The help a `share` verb is refused with in a pane someone watches from
+/// The help `koshi invite` is refused with in a pane someone watches from
 /// another machine.
 const WATCHED_FROM_ANOTHER_MACHINE_HELP: &str =
     "someone is attached to this session from another machine, and they see this pane. Run \
-     `koshi share` from a terminal outside koshi.";
+     `koshi invite` from a terminal outside koshi.";
 
 /// The one message every expiry value that is not a count and a unit comes
 /// back with.
@@ -39,25 +37,11 @@ const EXPECTED_EXPIRY_ERROR: &str =
 
 /// The one message every expiry longer than 36500 days comes back with.
 const TOO_LONG_EXPIRY_ERROR: &str =
-    "a token lasts at most 36500d; use never for a token that does not expire";
+    "access lasts at most 36500d; use never for access that does not end";
 
 /// The certificate fingerprint every `RemoteReady::On` in these tests carries.
 const TEST_CERTIFICATE_FINGERPRINT: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-/// The parsed `share` subcommand of `argv`.
-fn parse_share_command(argv: &[&str]) -> ShareCommand {
-    match Cli::try_parse_from(argv)
-        .expect("argv must parse")
-        .command
-        .expect("argv must carry a subcommand")
-    {
-        CliCommand::Share { command } => command,
-        unexpected_cli_command => {
-            panic!("argv must parse as a share verb, got {unexpected_cli_command:?}")
-        }
-    }
-}
 
 /// The IP address and port `address_text` names, such as `192.0.2.20:7654`.
 fn parse_listen_address(address_text: &str) -> SocketAddr {
@@ -220,177 +204,9 @@ fn an_overflowing_count_with_a_stray_character_is_refused_as_not_a_length() {
 }
 
 #[test]
-fn a_bare_grant_covers_every_session_and_lasts_a_day() {
-    assert_eq!(
-        parse_share_command(&["koshi", "share", "grant", "alice"]),
-        ShareCommand::Grant {
-            identity: "alice".to_string(),
-            session_reference: None,
-            token_expiry: Expiry::After(Duration::from_secs(86_400)),
-        }
-    );
-}
-
-#[test]
-fn a_grant_takes_a_session_name_and_a_never_expiry() {
-    assert_eq!(
-        parse_share_command(&[
-            "koshi",
-            "share",
-            "grant",
-            "alice",
-            "--session",
-            "quiet-lake",
-            "--expires",
-            "never",
-        ]),
-        ShareCommand::Grant {
-            identity: "alice".to_string(),
-            session_reference: Some(SessionReference::SessionName("quiet-lake".to_string())),
-            token_expiry: Expiry::Never,
-        }
-    );
-}
-
-#[test]
-fn a_grant_with_an_expiry_over_36500_days_is_a_usage_error_naming_the_limit() {
-    let parse_error = Cli::try_parse_from([
-        "koshi",
-        "share",
-        "grant",
-        "alice",
-        "--expires",
-        "99999999999999d",
-    ])
-    .expect_err("an expiry over 36500 days must not parse");
-    assert_eq!(parse_error.kind(), clap::error::ErrorKind::ValueValidation);
-    assert_eq!(
-        std::error::Error::source(&parse_error).map(ToString::to_string),
-        Some(TOO_LONG_EXPIRY_ERROR.to_string())
-    );
-}
-
-#[test]
-fn a_listing_takes_the_json_format_flag() {
-    assert_eq!(
-        parse_share_command(&["koshi", "share", "list", "--format", "json"]),
-        ShareCommand::List {
-            session_reference: None,
-            output_format: OutputFormat::Json,
-        }
-    );
-}
-
-#[test]
-fn a_grant_block_with_no_terminal_to_ask_in_names_the_line_to_add_and_share_open() {
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let rendered_output =
-        output::render_share_grant(&connection_token, "alice", &TokenScope::HostWide, false)
-            + &output::render_remote_ready(
-                Some("alice"),
-                &RemoteReady::NoTerminal {
-                    router_config_file_path: Some(PathBuf::from("koshi-config/koshi.kdl")),
-                },
-            );
-
-    assert_eq!(
-        rendered_output,
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n\
-         koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
-         `remote-listen \"0.0.0.0:7654\"` to koshi-config/koshi.kdl, then run `koshi share \
-         open`. This token cannot be used to connect until the port opens.\n"
-    );
-    assert_eq!(
-        output::render_remote_ready(
-            None,
-            &RemoteReady::NoTerminal {
-                router_config_file_path: None,
-            }
-        ),
-        "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
-         `remote-listen \"0.0.0.0:7654\"` to koshi.kdl, then run `koshi share open`.\n"
-    );
-}
-
-#[test]
-fn a_grant_block_after_a_no_names_share_open() {
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let rendered_output =
-        output::render_share_grant(&connection_token, "alice", &TokenScope::HostWide, false)
-            + &output::render_remote_ready(Some("alice"), &RemoteReady::Off);
-
-    assert_eq!(
-        rendered_output,
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n\
-         the port stays closed. Run `koshi share open` to open it. This token cannot be used \
-         to connect until the port opens.\n"
-    );
-}
-
-#[test]
-fn a_grant_block_with_remote_access_on_ends_with_the_command_that_connects() {
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let rendered_output =
-        output::render_share_grant(&connection_token, "alice", &TokenScope::HostWide, false)
-            + &output::render_remote_ready(
-                Some("alice"),
-                &RemoteReady::On {
-                    connect_target: ConnectTarget {
-                        remote_listen_address: parse_listen_address("192.0.2.20:7654"),
-                        host_addresses: Vec::new(),
-                        host_name: Some("desk".to_string()),
-                        certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-                    },
-                    remote_listen_notes: Vec::new(),
-                },
-            );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "anyone holding this token can run anything you can.\n\
-             f00d\n\
-             Everyone attached to a session this grant reaches sees the name alice.\n\
-             connect from another machine:\n\
-             \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             this machine accepts connections on 192.0.2.20 only; the other machine must \
-             connect to that address.\n"
-        )
-    );
-}
-
-#[test]
-fn a_grant_block_that_replaced_one_opens_with_the_grant_that_stopped() {
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let rendered_output = output::render_share_grant(
-        &connection_token,
-        "alice",
-        &TokenScope::Session(build_fixed_session_id()),
-        true,
-    ) + &output::render_remote_ready(Some("alice"), &RemoteReady::Off);
-
-    assert_eq!(
-        rendered_output,
-        "the token alice already held on session-0192f0c1-2345-7000-8000-000000000001 stopped \
-         working.\n\
-         anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n\
-         the port stays closed. Run `koshi share open` to open it. This token cannot be used \
-         to connect until the port opens.\n"
-    );
-}
-
-#[test]
 fn a_revoke_names_every_grant_it_stopped() {
     assert_eq!(
-        output::render_share_revoke(&[
+        output::render_revoked_grants(&[
             TokenScope::HostWide,
             TokenScope::Session(build_fixed_session_id()),
         ]),
@@ -402,7 +218,7 @@ fn a_revoke_names_every_grant_it_stopped() {
 #[test]
 fn a_revoke_that_stopped_nothing_says_the_identity_holds_no_grant() {
     assert_eq!(
-        output::render_share_revoke(&[]),
+        output::render_revoked_grants(&[]),
         "this identity holds no grant.\n"
     );
 }
@@ -432,7 +248,7 @@ fn build_sample_token_entries() -> Vec<TokenEntry> {
 #[test]
 fn a_listing_renders_one_table_row_per_grant_with_absent_times_as_a_dash() {
     assert_eq!(
-        output::render_share_list(&build_sample_token_entries(), OutputFormat::Table),
+        output::render_grant_list(&build_sample_token_entries(), OutputFormat::Table),
         "identity  scope                                         issued                expires               last_used             revoked\n\
          alice     host                                          1970-01-01T00:16:40Z  1970-01-02T00:16:40Z  1970-01-01T00:33:20Z  -\n\
          bob       session-0192f0c1-2345-7000-8000-000000000001  1970-01-01T00:50:00Z  -                     -                     1970-01-01T01:06:40Z\n"
@@ -440,7 +256,7 @@ fn a_listing_renders_one_table_row_per_grant_with_absent_times_as_a_dash() {
 }
 
 #[test]
-fn share_list_table_shows_an_identity_with_a_tab_on_one_line() {
+fn the_listing_table_shows_an_identity_with_a_tab_on_one_line() {
     let token_entry = TokenEntry {
         identity: "bob\tsmith".to_string(),
         scope: TokenScope::HostWide,
@@ -451,7 +267,7 @@ fn share_list_table_shows_an_identity_with_a_tab_on_one_line() {
     };
 
     assert_eq!(
-        output::render_share_list(&[token_entry], OutputFormat::Table),
+        output::render_grant_list(&[token_entry], OutputFormat::Table),
         "identity  scope  issued                expires  last_used  revoked\n\
          bobsmith  host   1970-01-01T00:16:40Z  -        -          -\n"
     );
@@ -460,7 +276,7 @@ fn share_list_table_shows_an_identity_with_a_tab_on_one_line() {
 #[test]
 fn a_listing_renders_every_grant_as_json_with_the_words_ids_and_times_the_table_prints() {
     assert_eq!(
-        output::render_share_list(&build_sample_token_entries(), OutputFormat::Json),
+        output::render_grant_list(&build_sample_token_entries(), OutputFormat::Json),
         r#"[
   {
     "identity": "alice",
@@ -486,160 +302,10 @@ fn a_listing_renders_every_grant_as_json_with_the_words_ids_and_times_the_table_
 #[test]
 fn an_empty_listing_is_the_header_row_alone_and_an_empty_json_array() {
     assert_eq!(
-        output::render_share_list(&[], OutputFormat::Table),
+        output::render_grant_list(&[], OutputFormat::Table),
         "identity  scope  issued  expires  last_used  revoked\n"
     );
-    assert_eq!(output::render_share_list(&[], OutputFormat::Json), "[]\n");
-}
-
-#[test]
-fn a_grant_block_names_the_label_people_see_for_its_identity() {
-    let connection_token = ConnectionToken::from_secret("f00d");
-    for (token_identity, expected_name_line) in [
-        (
-            "bob",
-            "Everyone attached to a session this grant reaches sees the name bob.\n",
-        ),
-        (
-            "Bob\tSmith\u{1b}\n",
-            "Everyone attached to a session this grant reaches sees the name Bob Smith.\n",
-        ),
-        (
-            "   ",
-            "Everyone attached to a session this grant reaches sees a generated name.\n",
-        ),
-    ] {
-        let secret_block = output::render_share_grant(
-            &connection_token,
-            token_identity,
-            &TokenScope::HostWide,
-            false,
-        );
-
-        assert_eq!(
-            secret_block,
-            format!(
-                "anyone holding this token can run anything you can.\nf00d\n{expected_name_line}"
-            ),
-            "identity {token_identity:?}"
-        );
-    }
-}
-
-#[test]
-fn the_secret_block_stands_on_its_own_and_says_nothing_about_connecting() {
-    // The block renders whole on its own, and names nothing about connecting.
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let secret_block =
-        output::render_share_grant(&connection_token, "alice", &TokenScope::HostWide, false);
-
-    assert_eq!(
-        secret_block,
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n"
-    );
-    assert!(
-        !secret_block.contains("connect"),
-        "the secret block promises nothing about reaching anything"
-    );
-    assert_eq!(secret_block.matches("f00d").count(), 1);
-}
-
-/// What a grant to `alice` closes with when the remote listener serves on
-/// `192.0.2.20:7654` and this machine goes by `host_name`.
-fn render_one_address_remote_ready_for_host_name(host_name: Option<&str>) -> String {
-    output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("192.0.2.20:7654"),
-                host_addresses: Vec::new(),
-                host_name: host_name.map(str::to_string),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    )
-}
-
-/// The block [`render_one_address_remote_ready_for_host_name`] gives when its
-/// connect command carries `save_as_option`, such as ` --save-as desk` or the
-/// empty string.
-fn build_one_address_remote_ready_text(save_as_option: &str) -> String {
-    format!(
-        "connect from another machine:\n\
-         \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-         sha256:{TEST_CERTIFICATE_FINGERPRINT}{save_as_option} [SESSION]\n\
-         set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-         this machine accepts connections on 192.0.2.20 only; the other machine must \
-         connect to that address.\n"
-    )
-}
-
-#[test]
-fn a_machine_with_no_host_name_offers_no_saved_name_and_never_the_grant_identity() {
-    assert_eq!(
-        render_one_address_remote_ready_for_host_name(None),
-        build_one_address_remote_ready_text("")
-    );
-}
-
-#[test]
-fn a_host_name_with_capitals_digits_dots_hyphens_and_underscores_is_offered_as_it_reads() {
-    for offered_host_name in ["Desk-01.lan", "build_box", "mylocalhost.example", "7desk"] {
-        assert_eq!(
-            render_one_address_remote_ready_for_host_name(Some(offered_host_name)),
-            build_one_address_remote_ready_text(&format!(" --save-as {offered_host_name}")),
-            "{offered_host_name}"
-        );
-    }
-}
-
-#[test]
-fn a_host_name_a_shell_reads_as_more_than_one_plain_word_is_not_offered_as_a_saved_name() {
-    for refused_host_name in [
-        "",
-        "my desk",
-        "desk$(id)",
-        "desk;id",
-        "'desk'",
-        "-desk",
-        ".desk",
-        "d\u{e9}sk",
-        "desk:22",
-    ] {
-        assert_eq!(
-            render_one_address_remote_ready_for_host_name(Some(refused_host_name)),
-            build_one_address_remote_ready_text(""),
-            "{refused_host_name:?}"
-        );
-    }
-}
-
-#[test]
-fn a_host_name_that_names_the_loopback_host_is_not_offered_as_a_saved_name() {
-    for refused_host_name in [
-        "localhost",
-        "LocalHost",
-        "localhost.localdomain",
-        "box.localhost",
-    ] {
-        assert_eq!(
-            render_one_address_remote_ready_for_host_name(Some(refused_host_name)),
-            build_one_address_remote_ready_text(""),
-            "{refused_host_name}"
-        );
-    }
-}
-
-#[test]
-fn a_host_name_shaped_like_a_secret_is_not_offered_as_a_saved_name() {
-    let secret_shaped_host_name = "f00d".repeat(16);
-    assert_eq!(
-        render_one_address_remote_ready_for_host_name(Some(&secret_shaped_host_name)),
-        build_one_address_remote_ready_text("")
-    );
+    assert_eq!(output::render_grant_list(&[], OutputFormat::Json), "[]\n");
 }
 
 /// What one `resolve_remote_access_ready` call asked, sent, and gave.
@@ -745,6 +411,18 @@ fn build_remote_ready_on(
     }
 }
 
+/// The lines about the open port and `koshi.kdl` that `remote_ready` prints.
+fn render_listen_notes(remote_ready: &RemoteReady) -> String {
+    let RemoteReady::On {
+        connect_target,
+        remote_listen_notes,
+    } = remote_ready
+    else {
+        panic!("the port is open, got {remote_ready:?}")
+    };
+    output::render_remote_listen_notes(remote_listen_notes, connect_target.remote_listen_address)
+}
+
 /// A `remote-listen` line that names `listen_address_text`.
 fn build_address_setting(listen_address_text: &str) -> RemoteListenSetting {
     RemoteListenSetting::Address(parse_listen_address(listen_address_text))
@@ -821,10 +499,11 @@ fn a_yes_sends_the_request_again_with_the_approval() {
         exchange.sent_requests,
         vec![build_open_request(false), build_open_request(true),]
     );
-    assert!(output::render_remote_ready(None, &remote_ready).ends_with(
+    assert_eq!(
+        render_listen_notes(&remote_ready),
         "saved `remote-listen \"192.0.2.20:7654\"` in koshi-config/koshi.kdl, so the port opens \
          each time koshi starts.\n"
-    ));
+    );
 }
 
 #[test]
@@ -922,47 +601,23 @@ fn the_free_port_note_follows_the_routers_answer_and_not_the_port_number() {
             build_remote_ready_on("192.0.2.20:9000", expected_notes)
         );
         assert_eq!(
-            output::render_remote_ready(None, &remote_ready)
-                .ends_with("port 7654 could not be opened, so the router took port 9000.\n"),
-            has_default_port_failed
+            render_listen_notes(&remote_ready),
+            if has_default_port_failed {
+                "port 7654 could not be opened, so the router took port 9000.\n"
+            } else {
+                ""
+            }
         );
     }
 }
 
 #[test]
-fn a_refusal_names_the_port_that_is_still_open_with_its_connect_command() {
+fn a_refusal_keeps_the_port_that_is_still_open() {
     let open_refusal = "the remote listener could not open 192.0.2.21:7655: Address already in \
                         use (os error 48)";
-    for (is_remote_access_enabled, open_address_text, expected_grant_text) in [
-        (
-            false,
-            None,
-            format!(
-                "remote access stays off, and the port did not open: {open_refusal}. Run `koshi \
-                 share open` once that is fixed. This token cannot be used to connect until the \
-                 port opens.\n"
-            ),
-        ),
-        (
-            true,
-            None,
-            format!(
-                "remote access is on, and the port did not open: {open_refusal}. Run `koshi share \
-                 open` once that is fixed. This token cannot be used to connect until the port \
-                 opens.\n"
-            ),
-        ),
-        (
-            true,
-            Some("192.0.2.20:7654"),
-            format!(
-                "remote access is on, and the port did not move: {open_refusal}. Run `koshi share \
-                 open` once that is fixed.\n\
-                 the port is still open on 192.0.2.20:7654.\n{}",
-                build_one_address_remote_ready_text(" --save-as desk")
-            ),
-        ),
-    ] {
+    for (is_remote_access_enabled, open_address_text) in
+        [(false, None), (true, None), (true, Some("192.0.2.20:7654"))]
+    {
         let exchange = exchange_remote_access(
             None,
             None,
@@ -974,20 +629,14 @@ fn a_refusal_names_the_port_that_is_still_open_with_its_connect_command() {
             }],
         );
 
-        let remote_ready = exchange.remote_ready.expect("the router answers");
         assert_eq!(
-            remote_ready,
+            exchange.remote_ready.expect("the router answers"),
             RemoteReady::Blocked {
                 is_remote_access_enabled,
                 open_refusal: open_refusal.to_string(),
                 connect_target: open_address_text.map(build_connect_target),
             }
         );
-        assert_eq!(
-            output::render_remote_ready(Some("alice"), &remote_ready),
-            expected_grant_text
-        );
-        assert!(!output::render_remote_ready(None, &remote_ready).contains("This token"));
     }
 }
 
@@ -1025,7 +674,7 @@ fn a_file_that_does_not_name_the_open_port_gives_one_note_with_its_step() {
             build_address_setting("192.0.2.21:7654"),
             format!(
                 "koshi-config/koshi.kdl names the remote listen address 192.0.2.21:7654, \
-                 {listens_clause}. Run `koshi share open` to listen on that address.\n"
+                 {listens_clause}. Run `koshi invite` to listen on that address.\n"
             ),
         ),
         (
@@ -1041,7 +690,7 @@ fn a_file_that_does_not_name_the_open_port_gives_one_note_with_its_step() {
             format!(
                 "koshi-config/koshi.kdl gives no remote listen address that can be used: line 2, \
                  column 1: ignored `remote-listen`; fix or delete that line, {listens_clause}. \
-                 Run `koshi share open` once that is fixed.\n"
+                 Run `koshi invite` once that is fixed.\n"
             ),
         ),
     ] {
@@ -1066,8 +715,7 @@ fn a_file_that_does_not_name_the_open_port_gives_one_note_with_its_step() {
                 }]
             )
         );
-        let rendered_text = output::render_remote_ready(None, &remote_ready);
-        assert!(rendered_text.ends_with(&expected_line), "{rendered_text}");
+        assert_eq!(render_listen_notes(&remote_ready), expected_line);
     }
 }
 
@@ -1098,11 +746,12 @@ fn a_line_that_was_not_saved_gives_the_reason_and_the_line_alone() {
             }]
         )
     );
-    assert!(output::render_remote_ready(None, &remote_ready).ends_with(
+    assert_eq!(
+        render_listen_notes(&remote_ready),
         "the port is open until the router ends, because koshi-config/koshi.kdl was not changed: \
          disk full. To open it each time koshi starts, add `remote-listen \"192.0.2.20:7654\"` \
          to that file.\n"
-    ));
+    );
 }
 
 #[test]
@@ -1125,14 +774,8 @@ fn a_port_of_a_router_that_reads_no_file_is_open_until_the_router_ends() {
         build_remote_ready_on("192.0.2.20:7654", vec![RemoteListenNote::RouterReadsNoFile])
     );
     assert_eq!(
-        output::render_remote_ready(None, &remote_ready),
-        format!(
-            "{}the port is open until the router ends, because the router reads no koshi.kdl.\n",
-            output::render_remote_ready(
-                None,
-                &build_remote_ready_on("192.0.2.20:7654", Vec::new())
-            )
-        )
+        render_listen_notes(&remote_ready),
+        "the port is open until the router ends, because the router reads no koshi.kdl.\n"
     );
 }
 
@@ -1597,158 +1240,6 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_read_when_it_started() {
     }
 }
 
-/// What one output sink has been told so far.
-#[derive(Default)]
-struct WrittenOutput {
-    /// Every byte written, in order.
-    written_bytes: Vec<u8>,
-    /// How many of them had been written when `flush` was last called, or
-    /// `None` when it never was.
-    flushed_byte_count: Option<usize>,
-}
-
-/// A sink the test can read while `write_share_grant` is still writing to it, and
-/// which remembers where its flushes fell.
-#[derive(Clone)]
-struct OutputRecorder(std::rc::Rc<std::cell::RefCell<WrittenOutput>>);
-
-impl OutputRecorder {
-    fn new() -> OutputRecorder {
-        OutputRecorder(std::rc::Rc::new(std::cell::RefCell::new(
-            WrittenOutput::default(),
-        )))
-    }
-
-    /// Everything written so far, as text.
-    fn get_written_text(&self) -> String {
-        String::from_utf8(self.0.borrow().written_bytes.clone()).expect("the bytes written so far")
-    }
-
-    /// Everything that had been flushed by the last flush, as text. Empty when
-    /// nothing has been flushed.
-    fn get_flushed_text(&self) -> String {
-        let written_output = self.0.borrow();
-        let flushed_byte_count = written_output.flushed_byte_count.unwrap_or(0);
-        String::from_utf8(written_output.written_bytes[..flushed_byte_count].to_vec())
-            .expect("the bytes flushed so far")
-    }
-}
-
-impl std::io::Write for OutputRecorder {
-    fn write(&mut self, output_bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .borrow_mut()
-            .written_bytes
-            .extend_from_slice(output_bytes);
-        Ok(output_bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut written_output = self.0.borrow_mut();
-        written_output.flushed_byte_count = Some(written_output.written_bytes.len());
-        Ok(())
-    }
-}
-
-#[test]
-fn the_secret_is_written_before_anything_that_could_prompt_or_fail() {
-    // Read from inside the closure: the secret is in `output_writer` before
-    // `resolve_remote_ready` runs.
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let mut output_recorder = OutputRecorder::new();
-    let recorder_snapshot = output_recorder.clone();
-    let output_seen_before_prompt = std::cell::RefCell::new(String::new());
-
-    write_share_grant(
-        &mut output_recorder,
-        &connection_token,
-        "alice",
-        &TokenScope::HostWide,
-        false,
-        || {
-            *output_seen_before_prompt.borrow_mut() = recorder_snapshot.get_written_text();
-            Ok(RemoteReady::Off)
-        },
-    )
-    .expect("writing to a buffer");
-
-    assert!(
-        output_seen_before_prompt.borrow().contains("f00d"),
-        "the secret was already written when the offer ran, and got: {:?}",
-        output_seen_before_prompt.borrow()
-    );
-    assert_eq!(
-        output_recorder.get_written_text(),
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n\
-         the port stays closed. Run `koshi share open` to open it. This token cannot \
-         be used to connect until the port opens.\n"
-    );
-}
-
-#[test]
-fn the_secret_is_flushed_before_anything_that_could_prompt_or_fail() {
-    // Read from inside the closure: the whole secret block has been flushed,
-    // not only written.
-    let connection_token = ConnectionToken::from_secret("f00d");
-    let mut output_recorder = OutputRecorder::new();
-    let recorder_snapshot = output_recorder.clone();
-    let flushed_output_before_prompt = std::cell::RefCell::new(String::new());
-
-    write_share_grant(
-        &mut output_recorder,
-        &connection_token,
-        "alice",
-        &TokenScope::HostWide,
-        false,
-        || {
-            *flushed_output_before_prompt.borrow_mut() = recorder_snapshot.get_flushed_text();
-            Ok(RemoteReady::Off)
-        },
-    )
-    .expect("writing to a buffer");
-
-    assert_eq!(
-        *flushed_output_before_prompt.borrow(),
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n",
-        "the whole secret block was flushed before the offer ran"
-    );
-}
-
-#[test]
-fn a_grant_whose_router_gave_no_answer_says_that_the_state_is_not_known() {
-    let mut output_recorder = OutputRecorder::new();
-
-    write_share_grant(
-        &mut output_recorder,
-        &ConnectionToken::from_secret("f00d"),
-        "alice",
-        &TokenScope::HostWide,
-        false,
-        || {
-            Err(CliError::IpcUnavailable {
-                detail: "the router closed the connection".to_string(),
-            })
-        },
-    )
-    .expect("writing to a buffer");
-
-    assert_eq!(
-        output_recorder.get_written_text(),
-        "anyone holding this token can run anything you can.\n\
-         f00d\n\
-         Everyone attached to a session this grant reaches sees the name alice.\n\
-         this machine's remote access could not be read, so whether this token can connect is \
-         unknown; check the reason printed above, then run `koshi share open`, which prints how \
-         to connect.\n"
-    );
-}
-
-// --- Where a share verb may run ---
-
 /// One attached client record at `client_id`, connected from `client_origin`.
 fn build_client_discovery(client_id: ClientId, client_origin: ClientOrigin) -> ClientDiscovery {
     ClientDiscovery {
@@ -1803,7 +1294,7 @@ fn build_in_session_context(session_id: SessionId) -> InSessionContext {
 }
 
 #[test]
-fn a_pane_of_a_session_watched_only_from_this_machine_keeps_share() {
+fn a_pane_of_a_session_watched_only_from_this_machine_keeps_invite() {
     let session_id = SessionId::new();
     let session_overview = build_session_overview_with_clients(
         session_id,
@@ -1818,16 +1309,14 @@ fn a_pane_of_a_session_watched_only_from_this_machine_keeps_share() {
         ],
     );
 
-    refuse_while_watched_from_another_machine(
-        "share",
-        &build_in_session_context(session_id),
-        |_| Ok(session_overview.clone()),
-    )
-    .expect("a session nobody reaches over the network keeps `koshi share`");
+    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+        Ok(session_overview.clone())
+    })
+    .expect("a session nobody reaches over the network keeps `koshi invite`");
 }
 
 #[test]
-fn a_pane_of_a_remotely_watched_session_refuses_share() {
+fn a_pane_of_a_remotely_watched_session_refuses_invite() {
     let session_id = SessionId::new();
     let session_overview = build_session_overview_with_clients(
         session_id,
@@ -1842,8 +1331,7 @@ fn a_pane_of_a_remotely_watched_session_refuses_share() {
         ],
     );
 
-    let share_error = refuse_while_watched_from_another_machine(
-        "share",
+    let invite_error = refuse_while_watched_from_another_machine(
         &build_in_session_context(session_id),
         |asked_session_id| {
             assert_eq!(
@@ -1855,62 +1343,27 @@ fn a_pane_of_a_remotely_watched_session_refuses_share() {
     )
     .expect_err("a remotely watched session refuses the verb");
 
-    let CliError::CommandRejected { reason, help } = share_error else {
-        panic!("expected a rejection, got {share_error:?}");
+    let CliError::CommandRejected { reason, help } = invite_error else {
+        panic!("expected a rejection, got {invite_error:?}");
     };
     assert_eq!(reason, RejectReason::Unauthorized);
     assert_eq!(help, Some(WATCHED_FROM_ANOTHER_MACHINE_HELP.to_string()));
 }
 
 #[test]
-fn a_pane_of_a_remotely_watched_session_refuses_an_invite_naming_koshi_invite() {
-    let session_id = SessionId::new();
-    let session_overview = build_session_overview_with_clients(
-        session_id,
-        vec![build_client_discovery(
-            ClientId::new(),
-            ClientOrigin::Remote {
-                has_whole_machine_grant: true,
-            },
-        )],
-    );
-
-    let invite_error = refuse_while_watched_from_another_machine(
-        "invite",
-        &build_in_session_context(session_id),
-        |_| Ok(session_overview),
-    )
-    .expect_err("someone sees the pane");
-
-    let CliError::CommandRejected { help, .. } = invite_error else {
-        panic!("expected a rejected command, got {invite_error:?}");
-    };
-    assert_eq!(
-        help.as_deref(),
-        Some(
-            "someone is attached to this session from another machine, and they see this pane. \
-             Run `koshi invite` from a terminal outside koshi."
-        )
-    );
-}
-
-#[test]
-fn a_session_answer_that_does_not_decode_refuses_share() {
+fn a_session_answer_that_does_not_decode_refuses_invite() {
     let session_id = SessionId::new();
 
-    let share_error = refuse_while_watched_from_another_machine(
-        "share",
-        &build_in_session_context(session_id),
-        |_| {
+    let invite_error =
+        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
             Err(CliError::IpcUnavailable {
                 detail: "missing field `origin`".to_string(),
             })
-        },
-    )
-    .expect_err("an answer that does not decode refuses the verb");
+        })
+        .expect_err("an answer that does not decode refuses the verb");
 
-    let CliError::CommandRejected { reason, help } = share_error else {
-        panic!("expected a rejection, got {share_error:?}");
+    let CliError::CommandRejected { reason, help } = invite_error else {
+        panic!("expected a rejection, got {invite_error:?}");
     };
     assert_eq!(reason, RejectReason::Unauthorized);
     assert_eq!(
@@ -1918,41 +1371,36 @@ fn a_session_answer_that_does_not_decode_refuses_share() {
         Some(
             "this session could not say who is attached to it, so whether anyone sees this \
              pane from another machine is unknown: IPC unavailable: missing field `origin`. \
-             Run `koshi share` from a terminal outside koshi."
+             Run `koshi invite` from a terminal outside koshi."
                 .to_string()
         )
     );
 }
 
 #[test]
-fn a_pane_of_a_session_nobody_is_attached_to_keeps_share() {
+fn a_pane_of_a_session_nobody_is_attached_to_keeps_invite() {
     let session_id = SessionId::new();
 
-    refuse_while_watched_from_another_machine(
-        "share",
-        &build_in_session_context(session_id),
-        |_| Ok(build_session_overview_with_clients(session_id, Vec::new())),
-    )
-    .expect("a session with no attached client keeps `koshi share`");
+    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+        Ok(build_session_overview_with_clients(session_id, Vec::new()))
+    })
+    .expect("a session with no attached client keeps `koshi invite`");
 }
 
 #[test]
-fn a_session_that_cannot_be_asked_refuses_share() {
+fn a_session_that_cannot_be_asked_refuses_invite() {
     let session_id = SessionId::new();
 
-    let share_error = refuse_while_watched_from_another_machine(
-        "share",
-        &build_in_session_context(session_id),
-        |_| {
+    let invite_error =
+        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
             Err(CliError::SessionNotFound {
                 session_name: session_id.to_string(),
             })
-        },
-    )
-    .expect_err("a session that cannot be asked refuses the verb");
+        })
+        .expect_err("a session that cannot be asked refuses the verb");
 
-    let CliError::CommandRejected { reason, help } = share_error else {
-        panic!("expected a rejection, got {share_error:?}");
+    let CliError::CommandRejected { reason, help } = invite_error else {
+        panic!("expected a rejection, got {invite_error:?}");
     };
     assert_eq!(reason, RejectReason::Unauthorized);
     assert_eq!(
@@ -1960,7 +1408,7 @@ fn a_session_that_cannot_be_asked_refuses_share() {
         Some(format!(
             "this session could not say who is attached to it, so whether anyone sees this \
              pane from another machine is unknown: session {session_id} is not running. Run \
-             `koshi share` from a terminal outside koshi."
+             `koshi invite` from a terminal outside koshi."
         ))
     );
 }
@@ -2074,7 +1522,7 @@ fn the_host_wide_warning_names_the_grant_and_what_stopping_both_costs() {
     );
 }
 
-/// Run [`revoke_share_grants`] for `identity` narrowed to `session_scope`
+/// Run [`revoke_grants`] for `identity` narrowed to `session_scope`
 /// against `stand_in_router`, answering the confirm with `is_confirmed`, and
 /// hand back the scope each `RevokeToken` named.
 fn run_session_revoke(
@@ -2083,7 +1531,7 @@ fn run_session_revoke(
     mut stand_in_router: StandInRouter,
     is_confirmed: bool,
 ) -> Vec<Option<TokenScope>> {
-    revoke_share_grants(
+    revoke_grants(
         identity,
         Some(&session_scope),
         |_| is_confirmed,
@@ -2167,7 +1615,7 @@ fn a_session_revoke_asks_with_the_host_wide_warning_before_the_question() {
     )]);
     let mut asked_questions: Vec<String> = Vec::new();
 
-    revoke_share_grants(
+    revoke_grants(
         "alice",
         Some(&session_scope),
         |question_text| {
@@ -2257,7 +1705,7 @@ fn a_refused_second_revoke_reports_the_grant_left_standing() {
     )])
     .with_host_wide_refusal();
 
-    let revoke_error = revoke_share_grants(
+    let revoke_error = revoke_grants(
         "alice",
         Some(&session_scope),
         |_| true,
@@ -2268,7 +1716,7 @@ fn a_refused_second_revoke_reports_the_grant_left_standing() {
     assert_eq!(
         revoke_error.to_string(),
         "alice's host-wide grant is still standing, and still reaches that session: the token \
-         store could not be written\n  run `koshi share revoke alice` to stop it"
+         store could not be written\n  run `koshi invite --revoke alice` to stop it"
     );
     assert_eq!(
         stand_in_router.requested_revoke_scopes,
@@ -2285,7 +1733,7 @@ fn a_revoke_naming_no_session_stops_everything_without_asking() {
         None,
     )]);
 
-    revoke_share_grants(
+    revoke_grants(
         "alice",
         None,
         |_| panic!("a bare revoke asks nothing"),
@@ -2328,274 +1776,6 @@ fn build_host_address(ip_address_text: &str, interface_name: &str) -> HostAddres
         ip_address: ip_address_text.parse().expect("an address literal"),
         interface_name: interface_name.to_string(),
     }
-}
-
-#[test]
-fn a_listener_on_every_ipv4_address_names_each_address_of_this_machine_with_its_interface() {
-    let rendered_output = output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("0.0.0.0:7654"),
-                host_addresses: vec![
-                    build_host_address("192.0.2.20", "en0"),
-                    build_host_address("198.51.100.2", "utun3"),
-                ],
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "connect from another machine, at the address of this one it can reach:\n\
-             \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]   # en0\n\
-             \x20 koshi attach --remote 198.51.100.2:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]   # utun3\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_every_ipv6_address_names_each_address_in_brackets() {
-    let rendered_output = output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("[::]:7654"),
-                host_addresses: vec![build_host_address("2001:db8::20", "Wi-Fi")],
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "connect from another machine, at the address of this one it can reach:\n\
-             \x20 koshi attach --remote [2001:db8::20]:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]   # Wi-Fi\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n"
-        )
-    );
-}
-
-#[test]
-fn an_interface_name_is_printed_without_its_control_characters() {
-    let rendered_output = output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("0.0.0.0:7654"),
-                host_addresses: vec![build_host_address("192.0.2.20", "en0\u{1b}]0;x\u{7}")],
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "connect from another machine, at the address of this one it can reach:\n\
-             \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]   # en0]0;x\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_every_address_of_a_machine_with_none_names_a_placeholder() {
-    let rendered_output = output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("0.0.0.0:7654"),
-                host_addresses: Vec::new(),
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "this machine has no network address right now. Connect from another machine with:\n\
-             \x20 koshi attach --remote <this machine's address>:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_one_address_names_it_as_the_only_one_and_offers_the_host_name_as_the_saved_name() {
-    let rendered_output = output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address("192.0.2.20:7654"),
-                host_addresses: Vec::new(),
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    );
-
-    assert_eq!(
-        rendered_output,
-        format!(
-            "connect from another machine:\n\
-             \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             this machine accepts connections on 192.0.2.20 only; the other machine must \
-             connect to that address.\n"
-        )
-    );
-}
-
-/// What a grant to `alice` closes with when the remote listener serves on
-/// `remote_listen_address_text`, and this machine goes by `desk` and has
-/// `host_addresses`.
-fn render_serving_remote_ready_for_alice(
-    remote_listen_address_text: &str,
-    host_addresses: Vec<HostAddress>,
-) -> String {
-    output::render_remote_ready(
-        Some("alice"),
-        &RemoteReady::On {
-            connect_target: ConnectTarget {
-                remote_listen_address: parse_listen_address(remote_listen_address_text),
-                host_addresses,
-                host_name: Some("desk".to_string()),
-                certificate_fingerprint: TEST_CERTIFICATE_FINGERPRINT.to_string(),
-            },
-            remote_listen_notes: Vec::new(),
-        },
-    )
-}
-
-#[test]
-fn a_listener_on_ipv4_loopback_names_the_command_for_this_machine_with_its_fingerprint() {
-    assert_eq!(
-        render_serving_remote_ready_for_alice("127.0.0.1:7654", Vec::new()),
-        format!(
-            "connect from this machine:\n\
-             \x20 koshi attach --remote 127.0.0.1:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             the router listens on 127.0.0.1:7654, a loopback address, so no other machine can \
-             connect to it. To let another machine connect, set remote-listen in koshi.kdl to an \
-             address of this machine, such as 0.0.0.0:7654, then run `koshi share open`.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_another_ipv4_loopback_address_names_the_command_for_this_machine() {
-    assert_eq!(
-        render_serving_remote_ready_for_alice("127.0.0.2:7654", Vec::new()),
-        format!(
-            "connect from this machine:\n\
-             \x20 koshi attach --remote 127.0.0.2:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             the router listens on 127.0.0.2:7654, a loopback address, so no other machine can \
-             connect to it. To let another machine connect, set remote-listen in koshi.kdl to an \
-             address of this machine, such as 0.0.0.0:7654, then run `koshi share open`.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_ipv6_loopback_names_the_command_for_this_machine_in_brackets() {
-    assert_eq!(
-        render_serving_remote_ready_for_alice("[::1]:7654", Vec::new()),
-        format!(
-            "connect from this machine:\n\
-             \x20 koshi attach --remote [::1]:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             the router listens on [::1]:7654, a loopback address, so no other machine can \
-             connect to it. To let another machine connect, set remote-listen in koshi.kdl to an \
-             address of this machine, such as 0.0.0.0:7654, then run `koshi share open`.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_ipv4_mapped_loopback_names_the_ipv4_command_for_this_machine() {
-    assert_eq!(
-        render_serving_remote_ready_for_alice("[::ffff:127.0.0.1]:7654", Vec::new()),
-        format!(
-            "connect from this machine:\n\
-             \x20 koshi attach --remote 127.0.0.1:7654 --certificate-fingerprint \
-             sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-             set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-             the router listens on [::ffff:127.0.0.1]:7654, a loopback address, so no other machine can \
-             connect to it. To let another machine connect, set remote-listen in koshi.kdl to an \
-             address of this machine, such as 0.0.0.0:7654, then run `koshi share open`.\n"
-        )
-    );
-}
-
-#[test]
-fn a_listener_on_one_ipv4_mapped_address_renders_as_its_ipv4_form() {
-    let expected_output = format!(
-        "connect from another machine:\n\
-         \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-         sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]\n\
-         set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n\
-         this machine accepts connections on 192.0.2.20 only; the other machine must \
-         connect to that address.\n"
-    );
-
-    assert_eq!(
-        render_serving_remote_ready_for_alice("[::ffff:192.0.2.20]:7654", Vec::new()),
-        expected_output
-    );
-    assert_eq!(
-        render_serving_remote_ready_for_alice("192.0.2.20:7654", Vec::new()),
-        expected_output
-    );
-}
-
-#[test]
-fn a_listener_on_ipv4_mapped_every_address_names_each_ipv4_address_of_this_machine() {
-    let expected_output = format!(
-        "connect from another machine, at the address of this one it can reach:\n\
-         \x20 koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint \
-         sha256:{TEST_CERTIFICATE_FINGERPRINT} --save-as desk [SESSION]   # en0\n\
-         set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n"
-    );
-
-    assert_eq!(
-        render_serving_remote_ready_for_alice(
-            "[::ffff:0.0.0.0]:7654",
-            vec![build_host_address("192.0.2.20", "en0")]
-        ),
-        expected_output
-    );
-    assert_eq!(
-        render_serving_remote_ready_for_alice(
-            "0.0.0.0:7654",
-            vec![build_host_address("192.0.2.20", "en0")]
-        ),
-        expected_output
-    );
 }
 
 #[test]

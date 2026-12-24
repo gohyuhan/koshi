@@ -6,6 +6,14 @@
 //! none is not dialled — and an optional name the user chose. The user types
 //! the name or any one of the addresses.
 //!
+//! The certificate fingerprint tells two servers apart. Two machines on two
+//! networks can have the same address, such as `192.0.2.20:7654`, so an
+//! address can stand in the records of several servers.
+//!
+//! `koshi join --invite` saves a server before that server lets this machine in. The
+//! record holds a [`PendingJoin`](crate::remote_servers::PendingJoin) until
+//! the answer of the server arrives.
+//!
 //! The whole set lives in one JSON file —
 //! [`resolve_server_store_path`](crate::remote_servers::resolve_server_store_path)
 //! — inside the private koshi data directory. The file carries the format
@@ -22,6 +30,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IpcError, RemoteFile};
+use crate::invite_code::InviteCode;
 use crate::protocol::ConnectionToken;
 use crate::remote_state::{
     build_unreadable_remote_file_error, find_format_mismatch, write_remote_file,
@@ -164,8 +173,8 @@ pub struct SavedServer {
     /// The sha256 of the certificate this server must present, as 64
     /// lowercase hex characters. A connection to a server that presents
     /// another certificate ends before the secret is sent. A record holding
-    /// `None` is not dialled until `koshi remote edit` gives it a
-    /// fingerprint. `None` leaves the file without this field.
+    /// `None` is not dialled until `koshi join --invite` gives it the
+    /// fingerprint of a code. `None` leaves the file without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_fingerprint: Option<String>,
     /// When this server was first saved.
@@ -173,9 +182,54 @@ pub struct SavedServer {
     /// When a connection to this server last opened, or `None` when none has
     /// since it was saved.
     pub last_used_at: Option<SystemTime>,
+    /// The join whose answer has not arrived, or `None` when there is none.
+    /// `None` leaves the file without this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_join: Option<PendingJoin>,
+}
+
+/// A use of an invite code that the server has not answered yet.
+///
+/// Decoding rejects any field it does not know; a misspelled field name is an
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingJoin {
+    /// The one-time secret of the invite code.
+    pub invite_secret: ConnectionToken,
+    /// The lasting secret this machine made for the join. The server gets its
+    /// hash. Every send of this join names the same one.
+    pub granted_token: ConnectionToken,
+}
+
+/// What the server answered to a [`PendingJoin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinSettlement {
+    /// The server admits `granted_token`.
+    Granted {
+        /// The address that answered, one of the addresses of the server.
+        reached_address: String,
+        /// When it answered.
+        granted_at: SystemTime,
+    },
+    /// This machine used the code before, and the server still admits the
+    /// secret that came from that use.
+    EarlierSecretStands,
+    /// The code lets this machine in no more.
+    Refused,
 }
 
 impl SavedServer {
+    /// Whether the pending join is what saved this server: it held no secret
+    /// before, and `connection_token` is the `granted_token` of the join.
+    /// `false` when no join is pending.
+    #[must_use]
+    pub fn is_saved_by_pending_join(&self) -> bool {
+        self.pending_join
+            .as_ref()
+            .is_some_and(|pending_join| pending_join.granted_token == self.connection_token)
+    }
+
     /// The addresses in the order a dial tries them: `last_reached_address`
     /// first while `server_addresses` holds it, then the others as the user
     /// gave them.
@@ -190,6 +244,27 @@ impl SavedServer {
             self.last_reached_address.as_ref() != Some(server_address)
         });
         dial_addresses
+    }
+
+    /// Whether this server presents `certificate_fingerprint` and holds
+    /// `server_address`.
+    fn is_at_address(&self, certificate_fingerprint: &str, server_address: &str) -> bool {
+        self.certificate_fingerprint.as_deref() == Some(certificate_fingerprint)
+            && self.server_addresses.has_address(server_address)
+    }
+
+    /// Whether this server and `other_server` hold two different certificate
+    /// fingerprints. `false` when one of them holds none.
+    fn is_other_machine(&self, other_server: &SavedServer) -> bool {
+        match (
+            &self.certificate_fingerprint,
+            &other_server.certificate_fingerprint,
+        ) {
+            (Some(certificate_fingerprint), Some(other_certificate_fingerprint)) => {
+                certificate_fingerprint != other_certificate_fingerprint
+            }
+            _ => false,
+        }
     }
 
     /// Whether `server_reference` is this server's name or one of its
@@ -304,23 +379,25 @@ impl ServerStore {
     }
 
     /// Save `saved_server` at the end of `saved_servers`, dropping every record
-    /// whose addresses are all addresses of `saved_server`.
-    ///
-    /// Such a record is replaced: the secret and the certificate fingerprint
-    /// are the new ones.
+    /// with the same certificate fingerprint whose addresses are all addresses
+    /// of `saved_server`.
     ///
     /// Keeps three rules:
     ///
-    /// 1. one address appears in one record,
+    /// 1. one address appears once among the records of one certificate
+    ///    fingerprint,
     /// 2. one name appears once,
     /// 3. no name is another record's address.
     ///
-    /// A record that is not replaced and answers to the name or to an address of
-    /// `saved_server` refuses the save, and the store stays as it was.
+    /// A record that is not dropped and breaks a rule refuses the save, and the
+    /// store stays as it was. A record with no fingerprint shares its addresses
+    /// with no other record.
     ///
     /// Example — `desk` holds `192.0.2.20:7654` and `desk.local:7654`. Saving a
-    /// server with both addresses replaces `desk`. Saving one with
-    /// `desk.local:7654` alone is refused.
+    /// server with both addresses and the fingerprint of `desk` replaces
+    /// `desk`. Saving one with `desk.local:7654` alone and that fingerprint is
+    /// refused. Saving one with `desk.local:7654` and another fingerprint keeps
+    /// both.
     ///
     /// The store is not written; the caller does that.
     ///
@@ -329,20 +406,27 @@ impl ServerStore {
     /// that already answers to it.
     pub fn save_server(&mut self, saved_server: SavedServer) -> Result<(), ServerNameTakenError> {
         let is_replaced_server = |existing_saved_server: &SavedServer| {
-            existing_saved_server
-                .server_addresses
-                .list_addresses()
-                .iter()
-                .all(|server_address| saved_server.server_addresses.has_address(server_address))
+            existing_saved_server.certificate_fingerprint == saved_server.certificate_fingerprint
+                && existing_saved_server
+                    .server_addresses
+                    .list_addresses()
+                    .iter()
+                    .all(|server_address| saved_server.server_addresses.has_address(server_address))
         };
         let new_server_words = saved_server
             .server_name
             .iter()
             .chain(saved_server.server_addresses.list_addresses());
         for new_server_word in new_server_words {
+            let is_new_server_name = saved_server.server_name.as_ref() == Some(new_server_word);
             let word_holding_server = self.saved_servers.iter().find(|existing_saved_server| {
-                !is_replaced_server(existing_saved_server)
-                    && existing_saved_server.has_name_or_address(new_server_word)
+                if is_replaced_server(existing_saved_server) {
+                    return false;
+                }
+                let is_name_involved = is_new_server_name
+                    || existing_saved_server.server_name.as_ref() == Some(new_server_word);
+                existing_saved_server.has_name_or_address(new_server_word)
+                    && (is_name_involved || !existing_saved_server.is_other_machine(&saved_server))
             });
             if let Some(word_holding_server) = word_holding_server {
                 return Err(ServerNameTakenError {
@@ -357,22 +441,181 @@ impl ServerStore {
         Ok(())
     }
 
-    /// The record that answers to `server_name` by its name or by one of its
-    /// addresses, and holds none of `server_addresses`. `None` when the name is
-    /// free to give to the server at `server_addresses`, which may keep a name
-    /// it already holds.
-    #[must_use]
-    pub fn find_other_server_holding_name(
-        &self,
-        server_name: &str,
-        server_addresses: &ServerAddresses,
-    ) -> Option<&SavedServer> {
-        self.saved_servers.iter().find(|saved_server| {
-            !saved_server
-                .server_addresses
-                .has_address_in_common(server_addresses)
-                && saved_server.has_name_or_address(server_name)
-        })
+    /// Save the server that `invite_code` names at the end of `saved_servers`,
+    /// with a join of that code pending, and give its record.
+    ///
+    /// A record that holds no certificate fingerprint and has `typed_address` or an
+    /// address of the code first gets the fingerprint of the code.
+    ///
+    /// The server is the record with the certificate fingerprint of the code,
+    /// and the last used one of them when there are several. That record keeps
+    /// its name and its secret. Its addresses are its last reached address, then
+    /// `typed_address`, an address of the server as `host:port`, then the ones of
+    /// the code, then the others it holds, cut to [`MAX_SERVER_ADDRESS_COUNT`]. A
+    /// join that is pending in it already passes its `granted_token` on to the new
+    /// one. Every other record of that
+    /// fingerprint loses the addresses that this one holds then, and leaves the
+    /// store when it has none left.
+    ///
+    /// With no such record, a new one is added at `current_time`. Its name is the
+    /// host name of the code, else the host part of its first address. When
+    /// another record answers to that name in any letter case, the name gets the
+    /// first free number from 2.
+    ///
+    /// Example — with another machine saved as `desk`, the code of a second
+    /// `desk` saves `desk-2`.
+    ///
+    /// The store is not written; the caller does that.
+    pub fn save_pending_join(
+        &mut self,
+        invite_code: &InviteCode,
+        typed_address: Option<&str>,
+        current_time: SystemTime,
+    ) -> SavedServer {
+        let mut invite_addresses: Vec<String> =
+            typed_address.map(str::to_string).into_iter().collect();
+        invite_addresses.extend(invite_code.list_server_addresses());
+        for saved_server in &mut self.saved_servers {
+            if saved_server.certificate_fingerprint.is_none()
+                && invite_addresses
+                    .iter()
+                    .any(|invite_address| saved_server.server_addresses.has_address(invite_address))
+            {
+                saved_server.certificate_fingerprint =
+                    Some(invite_code.certificate_fingerprint.clone());
+            }
+        }
+        let invited_server_index = self
+            .saved_servers
+            .iter()
+            .enumerate()
+            .filter(|(_, saved_server)| {
+                saved_server.certificate_fingerprint.as_ref()
+                    == Some(&invite_code.certificate_fingerprint)
+            })
+            .max_by_key(|(_, saved_server)| saved_server.last_used_at)
+            .map(|(saved_server_index, _)| saved_server_index);
+        let joining_server = match invited_server_index {
+            Some(saved_server_index) => {
+                let mut saved_server = self.saved_servers.remove(saved_server_index);
+                saved_server.server_addresses = merge_server_addresses(
+                    saved_server
+                        .last_reached_address
+                        .iter()
+                        .chain(&invite_addresses)
+                        .chain(saved_server.server_addresses.list_addresses()),
+                );
+                let granted_token = match saved_server.pending_join {
+                    Some(pending_join) => pending_join.granted_token,
+                    None => ConnectionToken::generate(),
+                };
+                saved_server.pending_join = Some(PendingJoin {
+                    invite_secret: invite_code.invite_secret.clone(),
+                    granted_token,
+                });
+                saved_server
+            }
+            None => {
+                let granted_token = ConnectionToken::generate();
+                SavedServer {
+                    server_name: Some(self.find_free_server_name(&invite_code.get_server_name())),
+                    server_addresses: merge_server_addresses(invite_addresses.iter()),
+                    last_reached_address: None,
+                    connection_token: granted_token.clone(),
+                    certificate_fingerprint: Some(invite_code.certificate_fingerprint.clone()),
+                    added_at: current_time,
+                    last_used_at: None,
+                    pending_join: Some(PendingJoin {
+                        invite_secret: invite_code.invite_secret.clone(),
+                        granted_token,
+                    }),
+                }
+            }
+        };
+        self.saved_servers.retain_mut(|other_server| {
+            if other_server.certificate_fingerprint == joining_server.certificate_fingerprint {
+                other_server.server_addresses.0.retain(|server_address| {
+                    !joining_server.server_addresses.has_address(server_address)
+                });
+            }
+            !other_server.server_addresses.0.is_empty()
+        });
+        self.saved_servers.push(joining_server.clone());
+        joining_server
+    }
+
+    /// `wanted_name` when no record answers to it in any letter case, else
+    /// `wanted_name` with the first free number after it, from `-2`.
+    fn find_free_server_name(&self, wanted_name: &str) -> String {
+        let is_name_held = |candidate_name: &str| {
+            self.saved_servers.iter().any(|saved_server| {
+                saved_server
+                    .server_name
+                    .iter()
+                    .chain(saved_server.server_addresses.list_addresses())
+                    .any(|server_word| server_word.eq_ignore_ascii_case(candidate_name))
+            })
+        };
+        let mut candidate_name = wanted_name.to_string();
+        let mut name_number: u64 = 2;
+        while is_name_held(&candidate_name) {
+            candidate_name = format!("{wanted_name}-{name_number}");
+            name_number += 1;
+        }
+        candidate_name
+    }
+
+    /// Apply the answer to `pending_join` and give the record as it is after it.
+    ///
+    /// - [`JoinSettlement::Granted`]: `granted_token` becomes the secret of the
+    ///   record, and the address and the time of the answer are stamped.
+    /// - [`JoinSettlement::EarlierSecretStands`]: the record keeps its secret.
+    /// - [`JoinSettlement::Refused`]: a record that the join saved leaves the
+    ///   store. Every other record keeps its secret.
+    ///
+    /// The join is no longer pending after each of them. A record that already
+    /// holds `granted_token` with no join pending was settled by another koshi:
+    /// it is given as it is. `None` when the store holds neither, and for a
+    /// record that left the store.
+    ///
+    /// The store is not written; the caller does that.
+    pub fn settle_pending_join(
+        &mut self,
+        pending_join: &PendingJoin,
+        join_settlement: JoinSettlement,
+    ) -> Option<SavedServer> {
+        let Some(saved_server_index) = self
+            .saved_servers
+            .iter()
+            .position(|saved_server| saved_server.pending_join.as_ref() == Some(pending_join))
+        else {
+            return self
+                .saved_servers
+                .iter()
+                .find(|saved_server| {
+                    saved_server.pending_join.is_none()
+                        && saved_server.connection_token == pending_join.granted_token
+                })
+                .cloned();
+        };
+        if join_settlement == JoinSettlement::Refused
+            && self.saved_servers[saved_server_index].is_saved_by_pending_join()
+        {
+            self.saved_servers.remove(saved_server_index);
+            return None;
+        }
+        let saved_server = &mut self.saved_servers[saved_server_index];
+        saved_server.pending_join = None;
+        if let JoinSettlement::Granted {
+            reached_address,
+            granted_at,
+        } = join_settlement
+        {
+            saved_server.connection_token = pending_join.granted_token.clone();
+            saved_server.last_reached_address = Some(reached_address);
+            saved_server.last_used_at = Some(granted_at);
+        }
+        Some(saved_server.clone())
     }
 
     /// Drop the saved server `server_reference` names, returning its record.
@@ -391,37 +634,23 @@ impl ServerStore {
         Some(self.saved_servers.remove(saved_server_index))
     }
 
-    /// Put `connection_token` on the server `server_reference` names. Returns
-    /// whether it was put there: `false` when no record answers to
-    /// `server_reference`, and `false` when more than one does.
+    /// Stamp the server that presented `certificate_fingerprint` at
+    /// `last_reached_address` with that address and `last_used_at`: where its
+    /// last connection opened, and when.
+    ///
+    /// Nothing changes when no record holds both.
     ///
     /// The store is not written; the caller does that.
-    pub fn set_connection_token(
+    pub fn mark_server_used(
         &mut self,
-        server_reference: &str,
-        connection_token: ConnectionToken,
-    ) -> bool {
-        let SavedServerMatch::One { saved_server_index } =
-            self.find_saved_server_match(server_reference)
-        else {
-            return false;
-        };
-        self.saved_servers[saved_server_index].connection_token = connection_token;
-        true
-    }
-
-    /// Stamp the server that holds `last_reached_address` with that address and
-    /// `last_used_at`: where its last connection opened, and when.
-    ///
-    /// Nothing changes when no record answers to `last_reached_address`, and
-    /// nothing changes when more than one does.
-    ///
-    /// The store is not written; the caller does that.
-    pub fn mark_server_used(&mut self, last_reached_address: &str, last_used_at: SystemTime) {
-        if let SavedServerMatch::One { saved_server_index } =
-            self.find_saved_server_match(last_reached_address)
-        {
-            let saved_server = &mut self.saved_servers[saved_server_index];
+        certificate_fingerprint: &str,
+        last_reached_address: &str,
+        last_used_at: SystemTime,
+    ) {
+        let reached_server = self.saved_servers.iter_mut().find(|saved_server| {
+            saved_server.is_at_address(certificate_fingerprint, last_reached_address)
+        });
+        if let Some(saved_server) = reached_server {
             saved_server.last_used_at = Some(last_used_at);
             saved_server.last_reached_address = Some(last_reached_address.to_string());
         }
@@ -434,12 +663,11 @@ impl ServerStore {
     ///
     /// `server_reference` is matched against every saved server's name and
     /// addresses. Two matches are [`SavedServerMatch::Many`], never a pick.
-    /// [`ServerStore::save_server`] refuses every way a store this build wrote
-    /// could hold such a pair; a hand-written file can.
     ///
     /// Example — with a record named `work` at `desk.local:7654` and another
     /// at `laptop.local:7654`, `work` and both addresses each name one record.
-    /// With two records both named `work`, `work` names neither.
+    /// With `home` and `work` both at `192.0.2.20:7654`, that address names
+    /// neither.
     fn find_saved_server_match(&self, server_reference: &str) -> SavedServerMatch {
         let mut matched_saved_server_indices = self
             .saved_servers
@@ -530,6 +758,22 @@ impl std::fmt::Display for ServerNameTakenError {
             self.server_name, self.server_addresses, self.server_name
         )
     }
+}
+
+/// The first [`MAX_SERVER_ADDRESS_COUNT`] different addresses of
+/// `server_addresses`, which holds at least one.
+fn merge_server_addresses<'a>(
+    server_addresses: impl Iterator<Item = &'a String>,
+) -> ServerAddresses {
+    let mut merged_addresses: Vec<String> = Vec::new();
+    for server_address in server_addresses {
+        if merged_addresses.len() < MAX_SERVER_ADDRESS_COUNT
+            && !merged_addresses.contains(server_address)
+        {
+            merged_addresses.push(server_address.clone());
+        }
+    }
+    ServerAddresses(merged_addresses)
 }
 
 /// Where the saved-server store lives: `remote/servers` under `data_directory`.

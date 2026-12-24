@@ -63,6 +63,32 @@ fn a_code_is_written_as_this_exact_text_and_reads_back() {
 }
 
 #[test]
+fn a_code_lists_each_address_with_the_port_and_names_the_machine() {
+    let invite_code = build_test_invite_code();
+
+    assert_eq!(
+        invite_code.list_server_addresses(),
+        ["192.0.2.20:7654", "[2001:db8::1]:7654", "desk.local:7654"]
+    );
+    assert_eq!(invite_code.get_server_name(), "desk");
+    for (invite_address, expected_server_name) in [
+        (build_ip_address("192.0.2.20"), "192.0.2.20"),
+        (build_ip_address("2001:db8::1"), "2001:db8::1"),
+        (
+            InviteAddress::HostName("desk.local".to_string()),
+            "desk.local",
+        ),
+    ] {
+        let unnamed_invite_code = InviteCode {
+            host_name: None,
+            invite_addresses: vec![invite_address],
+            ..build_test_invite_code()
+        };
+        assert_eq!(unnamed_invite_code.get_server_name(), expected_server_name);
+    }
+}
+
+#[test]
 fn a_code_of_a_machine_with_no_name_reads_back_with_no_name() {
     let unnamed_invite_code = InviteCode {
         host_name: None,

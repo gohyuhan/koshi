@@ -1,0 +1,216 @@
+//! The `koshi join --invite` command: take the code that `koshi invite` printed on
+//! another machine, save that machine as a server, and open its sessions.
+//!
+//! The code is typed at a prompt that does not show it, or read from standard
+//! input when that is not a terminal. The server is saved before anything is
+//! sent to it ([`save_pending_join`]). When the link drops before the answer, the
+//! next `koshi join --invite` with the same code and the next connection to the saved
+//! server finish the join.
+//!
+//! [`save_pending_join`]: koshi_ipc::remote_servers::ServerStore::save_pending_join
+
+use std::io::{self, IsTerminal};
+use std::time::SystemTime;
+
+use koshi_client::attach;
+use koshi_core::ids::parse_prefixed_uuid;
+use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::invite_code::{InviteCode, INVITE_CODE_PREFIX};
+use koshi_ipc::remote_servers::{SavedServer, ServerStore};
+use koshi_ipc::remote_state::CertificateFile;
+use koshi_ipc::tls::compute_certificate_fingerprint;
+use koshi_link::config::LoadedAppConfig;
+use koshi_link::error::CliError;
+use koshi_link::progress_line::ProgressLine;
+use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
+use koshi_link::remote_client::{
+    complete_pending_join, format_saved_server_label, is_server_address, prompt_invite_code,
+    read_piped_invite_code, update_saved_server_store, DialError, PendingJoinError,
+};
+
+use crate::output::{self, JoinNameChanges, JoinNextStep};
+
+#[cfg(test)]
+mod tests;
+
+/// Refuse `session_argument`, the word after `koshi join`, when it is an invite
+/// code, and every word that stands beside `--invite`.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`], which does not repeat the word.
+pub fn refuse_code_on_command_line(
+    session_argument: &str,
+    should_use_invite: bool,
+) -> Result<(), CliError> {
+    if !should_use_invite
+        && !session_argument
+            .trim_start()
+            .starts_with(INVITE_CODE_PREFIX)
+    {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgs {
+        detail: "a code is not given on the command line, where the other accounts of this \
+                 machine can read it; run `koshi join --invite` alone and paste the code when it \
+                 asks"
+            .to_string(),
+    })
+}
+
+/// The session that `koshi attach session-<uuid>` names. A terminal of koshi 0.6
+/// or 0.7 runs that command to come back after its session restarted into this
+/// build. `server_reference` is the value of `--remote`.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] for every other use of `koshi attach`, which names
+/// `koshi join`.
+pub fn parse_previous_attach_arguments(
+    previous_arguments: &[String],
+    server_reference: Option<&str>,
+) -> Result<String, CliError> {
+    if let ([session_id_text], None) = (previous_arguments, server_reference) {
+        if session_id_text.starts_with("session-")
+            && parse_prefixed_uuid(session_id_text, "session").is_ok()
+        {
+            return Ok(session_id_text.clone());
+        }
+    }
+    Err(CliError::InvalidArgs {
+        detail: "`koshi attach` is now `koshi join`; it takes the same session and the same \
+                 `--remote`"
+            .to_string(),
+    })
+}
+
+/// Join the machine whose invite code the person gives, then open its sessions
+/// in this terminal.
+///
+/// `typed_address` is an address where that machine answers, as `host:port`,
+/// beside the ones the code holds. The sessions open when standard input and
+/// standard output are terminals. Without them the server is saved, and one line
+/// names the command that opens its sessions.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] for a `typed_address` that is no address and for
+/// input that ends before a whole code. [`CliError::Runtime`] for a text that is
+/// no code of the format this build reads, for a code that this user made on this
+/// machine, and for a refusal of the server. What [`complete_pending_join`] gives
+/// for a server that did not answer. Every error of
+/// [`attach::attach_joined_server`].
+pub fn run_join_with_invite(
+    typed_address: Option<&str>,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    if let Some(typed_address) = typed_address.filter(|address| !is_server_address(address)) {
+        return Err(CliError::InvalidArgs {
+            detail: format!(
+                "with --invite, --remote takes the address of the machine that made the code, \
+                 such as desk.example.com:7654, not `{}`",
+                sanitize_reported_text(typed_address)
+            ),
+        });
+    }
+    let is_input_terminal = io::stdin().is_terminal();
+    let invite_code = if is_input_terminal {
+        prompt_invite_code("Paste the code from `koshi invite`: ")?
+    } else {
+        read_piped_invite_code(io::stdin().lock())?
+    };
+    if is_code_of_this_machine(&invite_code) {
+        return Err(CliError::Runtime {
+            detail: "this code is from this machine; run `koshi join` to open its sessions"
+                .to_string(),
+        });
+    }
+    let (joined_server, name_changes) = join_server(&invite_code, typed_address)?;
+    let server_label = format_saved_server_label(&joined_server);
+    let is_terminal_present = is_input_terminal && io::stdout().is_terminal();
+    let join_next_step = if is_terminal_present {
+        JoinNextStep::Opening
+    } else {
+        JoinNextStep::Attach
+    };
+    print!(
+        "{}",
+        output::render_joined_server(&server_label, &name_changes, join_next_step)
+    );
+    if !is_terminal_present {
+        return Ok(());
+    }
+    if !attach::attach_joined_server(joined_server, loaded_app_config)? {
+        print!("{}", output::render_server_without_session(&server_label));
+    }
+    Ok(())
+}
+
+/// Whether `invite_code` names the certificate that the router of this user
+/// presents. `false` when this user has none, and when it cannot be read.
+fn is_code_of_this_machine(invite_code: &InviteCode) -> bool {
+    koshi_paths::resolve_data_directory()
+        .and_then(|data_directory| {
+            CertificateFile::load_from_path(&CertificateFile::resolve_certificate_file_path(
+                &data_directory,
+            ))
+            .ok()
+        })
+        .is_some_and(|certificate_file| {
+            compute_certificate_fingerprint(&certificate_file.cert_der)
+                == invite_code.certificate_fingerprint
+        })
+}
+
+/// Save the server of `invite_code` and use the code there. Gives the server as
+/// it is saved then, and what the join changed about the saved names.
+///
+/// # Errors
+/// As [`run_join_with_invite`] states.
+fn join_server(
+    invite_code: &InviteCode,
+    typed_address: Option<&str>,
+) -> Result<(SavedServer, JoinNameChanges), CliError> {
+    let (pending_server, merged_server_names) = update_saved_server_store(|server_store| {
+        let mut merged_server_names = list_server_names(server_store);
+        let pending_server =
+            server_store.save_pending_join(invite_code, typed_address, SystemTime::now());
+        let kept_server_names = list_server_names(server_store);
+        merged_server_names.retain(|server_name| !kept_server_names.contains(server_name));
+        Ok((pending_server, merged_server_names))
+    })?;
+    let wanted_server_name = invite_code.get_server_name();
+    let held_server_name = (pending_server.is_saved_by_pending_join()
+        && pending_server.server_name.as_ref() != Some(&wanted_server_name))
+    .then_some(wanted_server_name);
+    let mut dial_progress_line = ProgressLine::from_stderr();
+    dial_progress_line.show_text(&format_dial_stage_text(DialStage::Connecting {
+        server_label: &format_saved_server_label(&pending_server),
+    }));
+    let join_result = complete_pending_join(&pending_server);
+    drop(dial_progress_line);
+    match join_result {
+        Ok(joined_server) => Ok((
+            joined_server,
+            JoinNameChanges {
+                held_server_name,
+                merged_server_names,
+            },
+        )),
+        Err(PendingJoinError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
+            detail,
+        }))) => Err(CliError::IpcUnavailable {
+            detail: output::render_unanswered_join(
+                &detail,
+                &format_saved_server_label(&pending_server),
+            ),
+        }),
+        Err(pending_join_error) => Err(DialError::from(pending_join_error).into()),
+    }
+}
+
+/// The name of each server of `server_store` that has one, in store order.
+fn list_server_names(server_store: &ServerStore) -> Vec<String> {
+    server_store
+        .saved_servers
+        .iter()
+        .filter_map(|saved_server| saved_server.server_name.clone())
+        .collect()
+}

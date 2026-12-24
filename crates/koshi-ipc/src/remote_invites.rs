@@ -127,6 +127,10 @@ pub enum InviteRefusal {
     /// This device used the invite, and its grant was revoked, replaced or ran
     /// out since.
     GrantEnded,
+    /// This device used the invite before, and the grant of that use stands. It
+    /// holds the hash the device sent as
+    /// [`previous_token_hash`](InviteRedeemRequest::previous_token_hash).
+    EarlierGrantStands,
     /// The grant could not be saved. The invite still waits.
     JoinNotSaved,
 }
@@ -201,8 +205,10 @@ impl TokenStore {
     /// first, and its name is free.
     ///
     /// The device that used the invite can ask again with the same
-    /// `granted_token_hash`, also after the invite ended. The store is not
-    /// written; the caller does that.
+    /// `granted_token_hash`, also after the invite ended. A device that asks
+    /// again with a new one, and with the hash of that use as
+    /// `previous_token_hash`, gets [`InviteRefusal::EarlierGrantStands`]. The
+    /// store is not written; the caller does that.
     ///
     /// # Errors
     /// An [`InviteRefusal`], with the store unchanged.
@@ -269,7 +275,16 @@ impl TokenStore {
         redeem_request: &InviteRedeemRequest,
         current_time: SystemTime,
     ) -> Result<InviteRedeemOutcome, InviteRefusal> {
-        if !is_token_hash_matching(&redemption.token_hash, &redeem_request.granted_token_hash) {
+        let is_same_secret =
+            is_token_hash_matching(&redemption.token_hash, &redeem_request.granted_token_hash);
+        let is_earlier_secret =
+            redeem_request
+                .previous_token_hash
+                .as_deref()
+                .is_some_and(|previous_token_hash| {
+                    is_token_hash_matching(&redemption.token_hash, previous_token_hash)
+                });
+        if !is_same_secret && !is_earlier_secret {
             return Err(InviteRefusal::UsedByOtherDevice {
                 device_name: redemption.device_name.clone(),
             });
@@ -278,10 +293,12 @@ impl TokenStore {
             token_record.token_hash == redemption.token_hash
                 && token_record.is_active_at(current_time)
         });
-        if has_standing_grant {
+        if !has_standing_grant {
+            Err(InviteRefusal::GrantEnded)
+        } else if is_same_secret {
             Ok(InviteRedeemOutcome::AlreadyRedeemed)
         } else {
-            Err(InviteRefusal::GrantEnded)
+            Err(InviteRefusal::EarlierGrantStands)
         }
     }
 
@@ -337,7 +354,7 @@ impl TokenStore {
     }
 }
 
-/// `device_name` as a name a person can type after `koshi share revoke` with no
+/// `device_name` as a name a person can type after `koshi invite --revoke` with no
 /// quotes: ASCII letters, digits, `.`, `-` and `_`, with a letter or digit at
 /// both ends, and at most [`MAX_CLIENT_LABEL_CELL_COUNT`] characters. Each run
 /// of other characters becomes one `-`. A name with no letter and no digit

@@ -72,8 +72,7 @@ pub struct RemotePort {
     /// `192.0.2.20:7654`.
     pub remote_listen_address: SocketAddr,
     /// The fingerprint of the certificate the port presents, as 64 lowercase
-    /// hex characters. A dialling client gives it with
-    /// `--certificate-fingerprint`.
+    /// hex characters.
     pub certificate_fingerprint: String,
 }
 
@@ -208,22 +207,6 @@ pub enum RouterRequestKind {
     /// at the path it started from. The session list is rebuilt from the
     /// endpoint files; every running session stays registered.
     Restart,
-    /// Hand `identity` a fresh remote access secret on `scope`. A grant that
-    /// identity already holds on that same scope stops working.
-    ///
-    /// The router reads the clock once and stamps both the issue time and the
-    /// expiry time from that one reading. A span longer than
-    /// [`MAX_TOKEN_LIFETIME_DURATION`](crate::remote_tokens::MAX_TOKEN_LIFETIME_DURATION)
-    /// is refused, and so is an expiry the clock cannot represent.
-    GrantToken {
-        /// Who the grant is handed to, in the words the operator typed.
-        identity: String,
-        /// How far the grant reaches.
-        scope: TokenScope,
-        /// How long the token works, counted from the issue time, or `None`
-        /// when it never stops working.
-        expires_in: Option<Duration>,
-    },
     /// Stop the remote access grants `identity` holds.
     RevokeToken {
         /// Whose grants stop working.
@@ -247,8 +230,9 @@ pub enum RouterRequestKind {
     ///
     /// Refused while
     /// [`MAX_WAITING_INVITE_COUNT`](crate::remote_invites::MAX_WAITING_INVITE_COUNT)
-    /// invites wait, and for a span or an end [`GrantToken`](Self::GrantToken)
-    /// refuses.
+    /// invites wait, for an `expires_in` longer than
+    /// [`MAX_TOKEN_LIFETIME_DURATION`](crate::remote_tokens::MAX_TOKEN_LIFETIME_DURATION),
+    /// and for an end of the grant that the clock cannot represent.
     CreateInvite {
         /// The name of the grant, in the words the operator typed, or `None`
         /// to take the name of the device that uses the invite.
@@ -328,7 +312,6 @@ impl RouterRequestKind {
             RouterRequestKind::CreateSession { .. } => "CreateSession",
             RouterRequestKind::AttachLookup { .. } => "AttachLookup",
             RouterRequestKind::Restart => "Restart",
-            RouterRequestKind::GrantToken { .. } => "GrantToken",
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
             RouterRequestKind::ListTokens { .. } => "ListTokens",
             RouterRequestKind::CreateInvite { .. } => "CreateInvite",
@@ -404,15 +387,6 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::Restart`]: the reply is sent, then the
     /// router restarts into the binary now on disk.
     Restarting,
-    /// Answers [`RouterRequestKind::GrantToken`]: the grant is made.
-    Granted {
-        /// The secret the caller shows the operator once. `ConnectionToken`'s
-        /// `Debug` and `Display` write it redacted.
-        connection_token: ConnectionToken,
-        /// Whether a grant the identity already held on this scope stopped
-        /// working.
-        has_replaced_active_grant: bool,
-    },
     /// Answers [`RouterRequestKind::RevokeToken`]: the scope of every grant
     /// this call stopped, empty when the identity held none.
     Revoked(Vec<TokenScope>),
@@ -718,7 +692,6 @@ impl WireVariants for RouterRequestKind {
         "CreateSession",
         "AttachLookup",
         "Restart",
-        "GrantToken",
         "RevokeToken",
         "ListTokens",
         "CreateInvite",
@@ -746,7 +719,6 @@ impl WireVariants for RouterResult {
         "Created",
         "Found",
         "Restarting",
-        "Granted",
         "Revoked",
         "Tokens",
         "InviteCreated",
@@ -770,7 +742,6 @@ impl WireName for RouterResult {
             RouterResult::Created(_) => "Created",
             RouterResult::Found(_) => "Found",
             RouterResult::Restarting => "Restarting",
-            RouterResult::Granted { .. } => "Granted",
             RouterResult::Revoked(_) => "Revoked",
             RouterResult::Tokens(_) => "Tokens",
             RouterResult::InviteCreated { .. } => "InviteCreated",

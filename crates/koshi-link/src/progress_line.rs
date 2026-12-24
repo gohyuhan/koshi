@@ -1,6 +1,6 @@
 //! One line on stderr that tells a person what a command waits for.
 //!
-//! `koshi attach --remote desk` draws `connecting to desk…` on it, and
+//! `koshi join --remote desk` draws `connecting to desk…` on it, and
 //! `koshi doctor` draws `waiting for 3 sessions to answer…`. Each text
 //! replaces the one before it, and the line is erased when the
 //! [`ProgressLine`] drops.

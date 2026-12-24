@@ -527,6 +527,7 @@ fn always_sharing_goes_into_the_block_that_names_the_second_address() {
                 SECOND_REMOTE_ADDRESS.to_string(),
             ])
             .expect("two addresses"),
+            None,
         ),
     };
 

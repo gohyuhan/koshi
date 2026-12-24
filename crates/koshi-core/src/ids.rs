@@ -307,7 +307,7 @@ impl fmt::Display for OwnedSessionId {
     }
 }
 
-/// The text that names `session_id` to `koshi attach`: `<user id>/<session id>`
+/// The text that names `session_id` to `koshi join`: `<user id>/<session id>`
 /// when `owner_user_id` is set, and the session id alone otherwise.
 ///
 /// Example — `Some(1001)` gives `1001/session-01a0…`, and `None` gives

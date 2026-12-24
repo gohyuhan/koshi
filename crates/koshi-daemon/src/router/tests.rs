@@ -34,9 +34,7 @@ use koshi_ipc::protocol::{
     IncomingResponse, IpcRequest, IpcResponse, IpcResult, ProcessImageId, MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
 };
-use koshi_ipc::remote_tokens::{
-    hash_connection_token, TokenEntry, TokenRecord, TOKEN_STORE_FORMAT,
-};
+use koshi_ipc::remote_tokens::{hash_connection_token, TokenEntry, TokenRecord};
 use koshi_ipc::remote_wire::{
     self, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
@@ -52,6 +50,7 @@ use koshi_test_support::fixtures::{
     write_printing_program, write_viewer_tool_directory, NO_SUCH_PROCESS_ID,
 };
 use koshi_test_support::tcp_link::build_tcp_link_halves;
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 
 #[test]
 fn unreadable_existing_certificate_is_kept_for_recovery() {
@@ -6893,37 +6892,53 @@ fn answer_token_request(
     )
 }
 
-/// A grant request for `identity` on `scope` that expires after `expires_in`,
-/// or never expires when `expires_in` is `None`.
-fn build_grant_request(
+/// Add a grant for `identity` on `scope` to `token_store`, and hand back its
+/// secret. The store is not written.
+pub(super) fn add_test_grant(
+    token_store: &mut TokenStore,
     identity: &str,
     scope: TokenScope,
-    expires_in: Option<Duration>,
-) -> RouterRequestKind {
-    RouterRequestKind::GrantToken {
+    issued_at: SystemTime,
+    expires_at: Option<SystemTime>,
+) -> ConnectionToken {
+    let connection_token = ConnectionToken::generate();
+    token_store.token_records.push(TokenRecord {
         identity: identity.to_string(),
+        token_hash: hash_connection_token(&connection_token),
         scope,
-        expires_in,
+        issued_at,
+        expires_at,
+        last_used_at: None,
+        revoked_at: None,
+    });
+    connection_token
+}
+
+/// An invite request named `invited_identity` for the whole machine, whose
+/// grant never expires.
+fn build_invite_request(invited_identity: &str) -> RouterRequestKind {
+    RouterRequestKind::CreateInvite {
+        invited_identity: Some(invited_identity.to_string()),
+        scope: TokenScope::HostWide,
+        expires_in: None,
     }
 }
 
-/// Grant `identity` a token on `scope` with no expiry and hand back its
-/// secret. A refused grant panics.
+/// Write a grant for `identity` on `scope` with no expiry to the store at
+/// `token_store_path`, and hand back its secret.
 fn grant_token_for_test(
     token_store_path: &Path,
     identity: &str,
     scope: TokenScope,
 ) -> ConnectionToken {
-    let token_request_result = answer_token_request(
-        Some(token_store_path),
-        build_grant_request(identity, scope, None),
-    );
-    match token_request_result {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_router_result => panic!("the grant was refused: {unexpected_router_result:?}"),
-    }
+    let mut token_store =
+        TokenStore::load_token_store_from_path(token_store_path).expect("the store reads");
+    let connection_token =
+        add_test_grant(&mut token_store, identity, scope, SystemTime::now(), None);
+    token_store
+        .write_token_store_to_path(token_store_path)
+        .expect("the store is written");
+    connection_token
 }
 
 /// Rewrite the token store at `token_store_path` with line breaks and indents,
@@ -6942,10 +6957,10 @@ fn rewrite_token_store_with_spacing(token_store_path: &Path) -> Vec<u8> {
     spaced_token_store_bytes
 }
 
-/// One request of each token kind: a grant, a revoke and a listing.
+/// One request of each token kind: an invite, a revoke and a listing.
 fn list_token_request_kinds(session_id: SessionId) -> [RouterRequestKind; 3] {
     [
-        build_grant_request("ada", TokenScope::HostWide, None),
+        build_invite_request("ada"),
         RouterRequestKind::RevokeToken {
             identity: "ada".to_string(),
             scope: None,
@@ -6955,193 +6970,6 @@ fn list_token_request_kinds(session_id: SessionId) -> [RouterRequestKind; 3] {
         },
     ]
 }
-
-#[test]
-fn a_grant_writes_one_record_holding_the_hash_of_the_secret_it_hands_back() {
-    // The grant hands the secret back in its answer. The store file holds only
-    // the secret's hash.
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-
-    let grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request("ada", TokenScope::HostWide, None),
-    );
-
-    let RouterResult::Granted {
-        connection_token,
-        has_replaced_active_grant,
-    } = grant_result
-    else {
-        panic!("the grant was refused: {grant_result:?}")
-    };
-    assert!(
-        !has_replaced_active_grant,
-        "the store held no grant for ada to replace"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.store_format, TOKEN_STORE_FORMAT);
-    assert_eq!(written_token_store.token_records.len(), 1);
-    assert_eq!(written_token_store.token_records[0].identity, "ada");
-    assert_eq!(
-        written_token_store.token_records[0].token_hash,
-        hash_connection_token(&connection_token)
-    );
-    assert_eq!(
-        written_token_store.token_records[0].scope,
-        TokenScope::HostWide
-    );
-    assert_eq!(written_token_store.token_records[0].expires_at, None);
-    assert_eq!(written_token_store.token_records[0].last_used_at, None);
-    assert_eq!(written_token_store.token_records[0].revoked_at, None);
-    let token_store_file_bytes =
-        std::fs::read(&token_store_path).expect("the store file is on disk");
-    assert!(
-        !String::from_utf8_lossy(&token_store_file_bytes)
-            .contains(connection_token.expose_secret()),
-        "the secret itself never reaches the disk"
-    );
-}
-
-#[test]
-fn a_second_grant_replaces_the_one_on_the_same_scope_and_adds_one_on_another() {
-    // A second grant for the same identity and scope replaces the first record.
-    // A grant on another scope adds a second record.
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-    let granted_session_id = SessionId::new();
-    let original_host_wide_token =
-        grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
-
-    let repeated_grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request("ada", TokenScope::HostWide, None),
-    );
-
-    let RouterResult::Granted {
-        connection_token: replacement_connection_token,
-        has_replaced_active_grant,
-    } = repeated_grant_result
-    else {
-        panic!("the second grant was refused: {repeated_grant_result:?}")
-    };
-    assert!(
-        has_replaced_active_grant,
-        "ada already held a host-wide grant"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.token_records.len(), 1);
-    assert_eq!(
-        written_token_store.token_records[0].token_hash,
-        hash_connection_token(&replacement_connection_token)
-    );
-    assert_ne!(
-        hash_connection_token(&replacement_connection_token),
-        hash_connection_token(&original_host_wide_token),
-        "the replacement hands out a different secret"
-    );
-
-    let session_grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request("ada", TokenScope::Session(granted_session_id), None),
-    );
-
-    let RouterResult::Granted {
-        has_replaced_active_grant,
-        ..
-    } = session_grant_result
-    else {
-        panic!("the grant on the session scope was refused: {session_grant_result:?}")
-    };
-    assert!(
-        !has_replaced_active_grant,
-        "ada held no grant on that session"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.token_records.len(), 2);
-    assert_eq!(
-        written_token_store.token_records[0].scope,
-        TokenScope::HostWide
-    );
-    assert_eq!(
-        written_token_store.token_records[1].scope,
-        TokenScope::Session(granted_session_id)
-    );
-}
-
-#[test]
-fn a_grant_expires_the_given_span_after_the_clock_reading_it_was_issued_at() {
-    // The router stamps `issued_at` and `expires_at` from one clock reading:
-    // `expires_at` is exactly the requested span after `issued_at`.
-    const ONE_DAY_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-
-    let grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request("ada", TokenScope::HostWide, Some(ONE_DAY_DURATION)),
-    );
-
-    let RouterResult::Granted {
-        has_replaced_active_grant,
-        ..
-    } = grant_result
-    else {
-        panic!("the grant was refused: {grant_result:?}")
-    };
-    assert!(
-        !has_replaced_active_grant,
-        "the store held no grant for ada to replace"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.token_records.len(), 1);
-    let expires_at = written_token_store.token_records[0]
-        .expires_at
-        .expect("the grant carries an expiry");
-    assert_eq!(
-        expires_at
-            .duration_since(written_token_store.token_records[0].issued_at)
-            .expect("the expiry is after the issue time"),
-        ONE_DAY_DURATION
-    );
-
-    let no_expiry_grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request("grace", TokenScope::HostWide, None),
-    );
-
-    let RouterResult::Granted {
-        has_replaced_active_grant,
-        ..
-    } = no_expiry_grant_result
-    else {
-        panic!("the grant was refused: {no_expiry_grant_result:?}")
-    };
-    assert!(
-        !has_replaced_active_grant,
-        "the store held no grant for grace to replace"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.token_records.len(), 2);
-    assert_eq!(
-        written_token_store.token_records[1].expires_at, None,
-        "a grant with no span has no expiry"
-    );
-}
-
-/// The refusal a grant asked to work longer than 36500 days comes back with.
-const TOO_LONG_LIFETIME_REFUSAL_MESSAGE: &str =
-    "a token lasts at most 36500d; use never for a token that does not expire";
-
-/// The refusal a grant whose expiry falls past the latest time this
-/// machine's clock counts comes back with.
-const UNREPRESENTABLE_EXPIRY_REFUSAL_MESSAGE: &str =
-    "the expiry is further ahead than this machine's clock can represent";
 
 /// The latest whole second this platform's clock counts: `i64::MAX` seconds
 /// after 1970 on Unix, where the clock counts seconds in an `i64`, and
@@ -7153,146 +6981,6 @@ pub(super) fn build_latest_clock_second() -> SystemTime {
     #[cfg(windows)]
     let latest_second_count: u64 = 910_692_730_085;
     UNIX_EPOCH + Duration::from_secs(latest_second_count)
-}
-
-#[test]
-fn a_lifetime_over_36500_days_is_refused_and_leaves_the_store_alone() {
-    // A lifetime one second over 36500 days, and u64::MAX seconds, are both
-    // refused before the store is read: the store file stays absent, or
-    // keeps its bytes.
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-    let refusal_result = build_expected_refusal(TOO_LONG_LIFETIME_REFUSAL_MESSAGE);
-    let too_long_lifetimes = [
-        Duration::from_secs(3_153_600_001),
-        Duration::from_secs(u64::MAX),
-    ];
-
-    for too_long_lifetime in too_long_lifetimes {
-        assert_eq!(
-            answer_token_request(
-                Some(&token_store_path),
-                build_grant_request("ada", TokenScope::HostWide, Some(too_long_lifetime)),
-            ),
-            refusal_result,
-            "for {too_long_lifetime:?}"
-        );
-    }
-    assert!(
-        !token_store_path.exists(),
-        "the refusal came before the store was created"
-    );
-
-    let _ = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
-    let token_store_bytes_before_refused_request =
-        rewrite_token_store_with_spacing(&token_store_path);
-
-    for too_long_lifetime in too_long_lifetimes {
-        assert_eq!(
-            answer_token_request(
-                Some(&token_store_path),
-                build_grant_request("ada", TokenScope::HostWide, Some(too_long_lifetime)),
-            ),
-            refusal_result,
-            "for {too_long_lifetime:?}"
-        );
-    }
-    assert_eq!(
-        std::fs::read(&token_store_path).expect("the store file is still there"),
-        token_store_bytes_before_refused_request,
-        "the refused grant wrote nothing"
-    );
-}
-
-#[test]
-fn a_lifetime_of_exactly_36500_days_is_granted_and_expires_that_long_after_issue() {
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-
-    let grant_result = answer_token_request(
-        Some(&token_store_path),
-        build_grant_request(
-            "ada",
-            TokenScope::HostWide,
-            Some(Duration::from_secs(3_153_600_000)),
-        ),
-    );
-
-    let RouterResult::Granted { .. } = grant_result else {
-        panic!("the grant was refused: {grant_result:?}")
-    };
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(written_token_store.token_records.len(), 1);
-    let granted_token_record = &written_token_store.token_records[0];
-    assert_eq!(
-        granted_token_record
-            .expires_at
-            .expect("the grant carries an expiry")
-            .duration_since(granted_token_record.issued_at)
-            .expect("the expiry is after the issue time"),
-        Duration::from_secs(3_153_600_000)
-    );
-}
-
-#[test]
-fn an_expiry_past_the_latest_clock_second_is_refused_and_leaves_the_store_alone() {
-    // With the clock at the latest second it counts, a zero lifetime still
-    // fits and a one-second lifetime does not.
-    let runtime_directory = build_test_runtime_directory();
-    let token_store_path = resolve_token_store_path(runtime_directory.path());
-    let latest_clock_second = build_latest_clock_second();
-    assert_eq!(
-        latest_clock_second.checked_add(Duration::from_secs(1)),
-        None,
-        "the clock counts no second after the latest one"
-    );
-    let _ = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
-    let token_store_bytes_before_refused_request =
-        rewrite_token_store_with_spacing(&token_store_path);
-
-    let refused_grant_result = grant_token(
-        build_test_runtime_directory().path(),
-        Some(&token_store_path),
-        &mut build_no_remote_state(),
-        "ada".to_string(),
-        TokenScope::HostWide,
-        Some(Duration::from_secs(1)),
-        build_latest_clock_second,
-    );
-
-    assert_eq!(
-        refused_grant_result,
-        build_expected_refusal(UNREPRESENTABLE_EXPIRY_REFUSAL_MESSAGE)
-    );
-    assert_eq!(
-        std::fs::read(&token_store_path).expect("the store file is still there"),
-        token_store_bytes_before_refused_request,
-        "the refused grant wrote nothing"
-    );
-
-    let zero_lifetime_grant_result = grant_token(
-        build_test_runtime_directory().path(),
-        Some(&token_store_path),
-        &mut build_no_remote_state(),
-        "grace".to_string(),
-        TokenScope::HostWide,
-        Some(Duration::ZERO),
-        build_latest_clock_second,
-    );
-
-    let RouterResult::Granted { .. } = zero_lifetime_grant_result else {
-        panic!("the grant was refused: {zero_lifetime_grant_result:?}")
-    };
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    let grace_token_record = written_token_store
-        .token_records
-        .iter()
-        .find(|token_record| token_record.identity == "grace")
-        .expect("the grace grant is written");
-    assert_eq!(grace_token_record.issued_at, latest_clock_second);
-    assert_eq!(grace_token_record.expires_at, Some(latest_clock_second));
 }
 
 #[test]
@@ -7338,30 +7026,24 @@ fn a_bare_revoke_stops_every_grant_the_identity_holds_in_the_stores_order() {
     }
 }
 
-/// The clock 60 days behind.
-fn read_time_sixty_days_back() -> SystemTime {
-    SystemTime::now() - Duration::from_secs(60 * 86_400)
-}
-
 #[test]
 fn a_grant_revoked_while_the_clock_was_ahead_stays_revoked_when_the_clock_is_corrected() {
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let sixty_days_back = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    let mut token_store = TokenStore::new();
     for identity in ["ada", "grace"] {
-        let grant_result = grant_token(
-            runtime_directory.path(),
-            Some(&token_store_path),
-            &mut build_no_remote_state(),
-            identity.to_string(),
+        let _ = add_test_grant(
+            &mut token_store,
+            identity,
             TokenScope::HostWide,
-            Some(Duration::from_secs(86_400)),
-            read_time_sixty_days_back,
-        );
-        assert!(
-            matches!(grant_result, RouterResult::Granted { .. }),
-            "the grant was refused: {grant_result:?}"
+            sixty_days_back,
+            Some(sixty_days_back + Duration::from_secs(86_400)),
         );
     }
+    token_store
+        .write_token_store_to_path(&token_store_path)
+        .expect("the store is written");
 
     let revoke_result = answer_token_request(
         Some(&token_store_path),
@@ -7464,8 +7146,9 @@ fn a_listing_leaves_out_grants_that_stopped_working_thirty_or_more_days_ago() {
     let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
     let mut token_store = TokenStore::new();
     for identity in ["ada", "bob", "grace"] {
-        let _ = token_store.grant_token(
-            identity.to_string(),
+        let _ = add_test_grant(
+            &mut token_store,
+            identity,
             TokenScope::HostWide,
             UNIX_EPOCH + Duration::from_secs(500),
             None,
@@ -7582,7 +7265,7 @@ fn listing_answers_every_grant_without_its_hash_and_narrows_to_one_scope() {
 
 #[test]
 fn a_store_holding_junk_refuses_every_token_request_and_changes_nothing() {
-    // A store file that does not decode refuses the grant, the revoke and the
+    // A store file that does not decode refuses the invite, the revoke and the
     // listing, and no request writes the file.
     const INVALID_TOKEN_STORE_BYTES: &[u8] = b"not a token store";
     let runtime_directory = build_test_runtime_directory();
@@ -7744,19 +7427,6 @@ const CONNECTION_END_TIMEOUT_DURATION: Duration = Duration::from_secs(5);
 /// remote listener.
 const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 
-/// An address on the loopback interface nothing is listening on.
-///
-/// Binds port `0` on `127.0.0.1`, reads the port the OS picked, and releases
-/// it. Another program can take the port before the caller binds it:
-/// [`open_test_remote_listener`] and [`open_remote_port_on_a_free_port`] try
-/// again on a new port.
-fn find_free_loopback_address() -> SocketAddr {
-    let probe_listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    probe_listener
-        .local_addr()
-        .expect("the address that was bound")
-}
-
 /// Open the real remote listener on a loopback port, trying up to
 /// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports, and hand it back.
 fn open_test_remote_listener(
@@ -7768,7 +7438,7 @@ fn open_test_remote_listener(
         RemoteListenerIdentity::from_certificate_file(certificate_file, certificate_fingerprint)
             .expect("the certificate serves");
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        let loopback_address = find_free_loopback_address();
+        let loopback_address = find_unassigned_loopback_address();
         let bound_listener_result =
             remote_listener::bind_remote_listener(loopback_address, identity.clone());
         if let Ok(bound_listener) = bound_listener_result {
@@ -7790,7 +7460,7 @@ fn open_remote_port_on_a_free_port(
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
         let open_result = open_remote_port(
             remote_state,
-            Some(find_free_loopback_address()),
+            Some(find_unassigned_loopback_address()),
             &build_unread_executable_watch(),
             router_events_sender,
         );
@@ -7829,8 +7499,9 @@ fn spawn_bridged_session_server(
 /// alice with no expiry, and hand back the secret it made.
 fn build_token_store_with_alice_grant(token_store_path: &Path) -> ConnectionToken {
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
-        "alice".to_string(),
+    let connection_token = add_test_grant(
+        &mut token_store,
+        "alice",
         TokenScope::HostWide,
         SystemTime::now(),
         None,
@@ -7979,7 +7650,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     let attaching_connection = remote_client::connect_remote_server(
         &[remote_listen_address.to_string()],
         &connection_token,
-        None,
+        "desk",
         &certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
         None,
@@ -8009,7 +7680,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     let mut listing_connection = remote_client::connect_remote_server(
         &[remote_listen_address.to_string()],
         &connection_token,
-        None,
+        "desk",
         &certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
         None,
@@ -8083,145 +7754,6 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         .send(RouterEvent::RestartDue)
         .expect("the restart is queued");
     assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
-}
-
-#[test]
-fn a_grant_cuts_only_the_standing_connection_of_its_identity_and_scope() {
-    // The store holds five records. The grant for alice on `HostWide` replaces
-    // the one active record on that identity and scope, and ends its
-    // connection. A revoked record, an expired record, another scope and
-    // another identity keep their connections.
-    let runtime_directory = build_test_runtime_directory();
-    let data_directory = runtime_directory.path().join("data");
-    let token_store_path = resolve_token_store_path(&data_directory);
-    std::fs::create_dir_all(&data_directory).expect("create the data directory");
-
-    let current_time = SystemTime::now();
-    let one_hour_duration = Duration::from_secs(3600);
-    let build_token_record =
-        |identity: &str,
-         token_hash_character: char,
-         scope: TokenScope,
-         expires_at: Option<SystemTime>,
-         revoked_at: Option<SystemTime>| TokenRecord {
-            identity: identity.to_string(),
-            token_hash: token_hash_character.to_string().repeat(64),
-            scope,
-            issued_at: current_time - one_hour_duration,
-            expires_at,
-            last_used_at: None,
-            revoked_at,
-        };
-    let other_session_id = SessionId::new();
-    let mut token_store = TokenStore::new();
-    token_store.token_records.push(build_token_record(
-        "alice",
-        'a',
-        TokenScope::HostWide,
-        None,
-        None,
-    ));
-    token_store.token_records.push(build_token_record(
-        "alice",
-        'b',
-        TokenScope::HostWide,
-        None,
-        Some(current_time),
-    ));
-    token_store.token_records.push(build_token_record(
-        "alice",
-        'c',
-        TokenScope::HostWide,
-        Some(current_time - one_hour_duration),
-        None,
-    ));
-    token_store.token_records.push(build_token_record(
-        "alice",
-        'd',
-        TokenScope::Session(other_session_id),
-        None,
-        None,
-    ));
-    token_store.token_records.push(build_token_record(
-        "bob",
-        'e',
-        TokenScope::HostWide,
-        None,
-        None,
-    ));
-    token_store
-        .write_token_store_to_path(&token_store_path)
-        .expect("the store is written");
-
-    let mut remote_state = build_no_remote_state();
-    let mut held_connection_streams = Vec::new();
-    for (remote_connection_index, token_hash_character) in
-        ['a', 'b', 'c', 'd', 'e'].into_iter().enumerate()
-    {
-        let (caller_stream, served_stream) = build_loopback_connection_pair();
-        held_connection_streams.push(caller_stream);
-        remote_state
-            .admitted_remote_connections
-            .push(AdmittedRemoteConnection {
-                token_hash: token_hash_character.to_string().repeat(64),
-                tcp_stream: served_stream,
-                remote_connection_id: remote_connection_index as u64,
-                granted_identity: "ada".to_string(),
-                has_whole_machine_grant: true,
-                grant_expires_at: None,
-                connection_role: RemoteConnectionRole::Admitted,
-            });
-    }
-
-    let grant_result = grant_token(
-        build_test_runtime_directory().path(),
-        Some(&token_store_path),
-        &mut remote_state,
-        "alice".to_string(),
-        TokenScope::HostWide,
-        None,
-        SystemTime::now,
-    );
-
-    let RouterResult::Granted {
-        connection_token,
-        has_replaced_active_grant,
-    } = grant_result
-    else {
-        panic!("the grant was refused: {grant_result:?}")
-    };
-    assert!(
-        has_replaced_active_grant,
-        "the standing alice grant is reported replaced"
-    );
-    let written_token_store =
-        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    assert_eq!(
-        written_token_store
-            .token_records
-            .iter()
-            .filter(|token_record| token_record.identity == "alice"
-                && token_record.scope == TokenScope::HostWide)
-            .map(|token_record| token_record.token_hash.clone())
-            .collect::<Vec<String>>(),
-        vec![hash_connection_token(&connection_token)],
-        "one alice token record is left on the host-wide scope, holding the new secret"
-    );
-    let kept_token_hashes: Vec<String> = remote_state
-        .admitted_remote_connections
-        .iter()
-        .map(|admitted_connection| admitted_connection.token_hash.clone())
-        .collect();
-    assert_eq!(
-        kept_token_hashes,
-        vec![
-            "b".repeat(64),
-            "c".repeat(64),
-            "d".repeat(64),
-            "e".repeat(64),
-        ],
-        "only the replaced token's connection was cut"
-    );
 }
 
 #[test]
@@ -8829,8 +8361,9 @@ fn an_admission_carries_the_grant_identity_as_label_text() {
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
-        "Bob\tSmith\u{1b}[2J\n".to_string(),
+    let connection_token = add_test_grant(
+        &mut token_store,
+        "Bob\tSmith\u{1b}[2J\n",
         TokenScope::HostWide,
         SystemTime::now(),
         None,
@@ -8862,8 +8395,9 @@ fn an_admission_carries_the_grant_expiry_into_the_remote_caller_of_its_attach() 
     let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
     let mut token_store = TokenStore::new();
     let grant_expires_at = SystemTime::now() + Duration::from_secs(60 * 60);
-    let (connection_token, _) = token_store.grant_token(
-        "ada".to_string(),
+    let connection_token = add_test_grant(
+        &mut token_store,
+        "ada",
         TokenScope::HostWide,
         SystemTime::now(),
         Some(grant_expires_at),
@@ -8929,10 +8463,10 @@ fn an_admission_reads_the_store_and_does_not_write_it() {
 }
 
 #[test]
-fn grants_and_revokes_that_run_at_the_same_time_keep_every_change() {
-    // Eight revokes of grants made before and eight new grants run at the
-    // same time against one store. The store ends with every revoke and every
-    // grant.
+fn invites_and_revokes_that_run_at_the_same_time_keep_every_change() {
+    // Eight revokes of grants made before and eight invites run at the same
+    // time against one store. The store ends with every revoke and every
+    // invite.
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
     for identity_index in 0..8 {
@@ -8944,11 +8478,7 @@ fn grants_and_revokes_that_run_at_the_same_time_keep_every_change() {
     }
     let mut token_request_kinds = Vec::new();
     for identity_index in 0..8 {
-        token_request_kinds.push(build_grant_request(
-            &format!("granted-{identity_index}"),
-            TokenScope::HostWide,
-            None,
-        ));
+        token_request_kinds.push(build_invite_request(&format!("invited-{identity_index}")));
         token_request_kinds.push(RouterRequestKind::RevokeToken {
             identity: format!("revoked-{identity_index}"),
             scope: None,
@@ -8966,10 +8496,7 @@ fn grants_and_revokes_that_run_at_the_same_time_keep_every_change() {
         .collect();
     for request_thread in request_threads {
         match request_thread.join().expect("the request thread ends") {
-            RouterResult::Granted {
-                has_replaced_active_grant: false,
-                ..
-            } => {}
+            RouterResult::InviteCreated { .. } => {}
             RouterResult::Revoked(revoked_scopes) => {
                 assert_eq!(revoked_scopes, vec![TokenScope::HostWide]);
             }
@@ -8979,13 +8506,12 @@ fn grants_and_revokes_that_run_at_the_same_time_keep_every_change() {
 
     let token_store =
         TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back");
-    let mut standing_identities: Vec<&str> = token_store
-        .token_records
+    let mut invited_identities: Vec<&str> = token_store
+        .invite_records
         .iter()
-        .filter(|token_record| token_record.revoked_at.is_none())
-        .map(|token_record| token_record.identity.as_str())
+        .filter_map(|invite_record| invite_record.invited_identity.as_deref())
         .collect();
-    standing_identities.sort_unstable();
+    invited_identities.sort_unstable();
     let mut revoked_identities: Vec<&str> = token_store
         .token_records
         .iter()
@@ -8993,25 +8519,22 @@ fn grants_and_revokes_that_run_at_the_same_time_keep_every_change() {
         .map(|token_record| token_record.identity.as_str())
         .collect();
     revoked_identities.sort_unstable();
-    let expected_granted_identities: Vec<String> = (0..8)
-        .map(|identity_index| format!("granted-{identity_index}"))
+    let expected_invited_identities: Vec<String> = (0..8)
+        .map(|identity_index| format!("invited-{identity_index}"))
         .collect();
     let expected_revoked_identities: Vec<String> = (0..8)
         .map(|identity_index| format!("revoked-{identity_index}"))
         .collect();
-    assert_eq!(standing_identities, expected_granted_identities);
+    assert_eq!(invited_identities, expected_invited_identities);
     assert_eq!(revoked_identities, expected_revoked_identities);
 }
 
 #[test]
-fn a_grant_and_a_revoke_wait_while_another_koshi_holds_the_store_lock() {
+fn an_invite_and_a_revoke_wait_while_another_koshi_holds_the_store_lock() {
     // While the lock beside the store is held, neither request changes the
     // store. Once the lock is let go, each request takes it and is answered.
     for (token_request_kind, request_label) in [
-        (
-            build_grant_request("ada", TokenScope::HostWide, None),
-            "grant",
-        ),
+        (build_invite_request("ada"), "invite"),
         (
             RouterRequestKind::RevokeToken {
                 identity: "alice".to_string(),
@@ -9044,13 +8567,7 @@ fn a_grant_and_a_revoke_wait_while_another_koshi_holds_the_store_lock() {
         drop(held_store_lock_file);
         let token_request_result = request_thread.join().expect("the request thread ends");
         match (request_label, token_request_result) {
-            (
-                "grant",
-                RouterResult::Granted {
-                    has_replaced_active_grant: false,
-                    ..
-                },
-            ) => {}
+            ("invite", RouterResult::InviteCreated { .. }) => {}
             ("revoke", RouterResult::Revoked(revoked_scopes)) => {
                 assert_eq!(revoked_scopes, vec![TokenScope::HostWide]);
             }
@@ -9108,8 +8625,9 @@ fn an_expired_secret_admits_nothing_and_writes_nothing() {
     let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
     let current_time = SystemTime::now();
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
-        "alice".to_string(),
+    let connection_token = add_test_grant(
+        &mut token_store,
+        "alice",
         TokenScope::HostWide,
         current_time - Duration::from_secs(3600),
         Some(current_time - Duration::from_secs(1)),
@@ -10392,7 +9910,7 @@ fn the_start_up_open_takes_no_port_until_the_operator_has_said_yes() {
     let data_directory = runtime_directory.path().join("data");
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state =
-        build_closed_remote_state(Some(find_free_loopback_address()), &data_directory);
+        build_closed_remote_state(Some(find_unassigned_loopback_address()), &data_directory);
 
     open_remote_listener(
         &mut remote_state,
@@ -10418,7 +9936,7 @@ fn the_start_up_open_takes_the_port_again_once_the_answer_is_written_down() {
     let mut remote_state = build_closed_remote_state(None, &data_directory);
 
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        remote_state.startup_listen_address = Some(find_free_loopback_address());
+        remote_state.startup_listen_address = Some(find_unassigned_loopback_address());
         open_remote_listener(
             &mut remote_state,
             &build_unread_executable_watch(),
@@ -10539,7 +10057,7 @@ fn a_record_that_cannot_be_written_gives_the_port_back() {
         .expect("the folder in the record's place is made");
     let record_write_error = write_remote_access_record_if_absent(&data_directory)
         .expect_err("the record cannot be written");
-    let requested_address = find_free_loopback_address();
+    let requested_address = find_unassigned_loopback_address();
     let (router_events_sender, _router_events_receiver) = mpsc::channel();
     let mut remote_state = build_closed_remote_state(None, &data_directory);
 
@@ -10661,7 +10179,7 @@ fn a_bound_port_that_is_never_served_is_given_back() {
     let data_directory = runtime_directory.path().join("data");
     let identity =
         load_remote_listener_identity(&data_directory).expect("this machine's certificate");
-    let remote_listen_address = find_free_loopback_address();
+    let remote_listen_address = find_unassigned_loopback_address();
 
     let bound_listener = remote_listener::bind_remote_listener(remote_listen_address, identity)
         .expect("the port is taken");
@@ -13511,6 +13029,7 @@ fn session_folder_open_completion_answers_every_open_waiter() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     };
     let session_folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
@@ -13561,6 +13080,7 @@ fn session_folder_open_completion_answers_close_during_open() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     };
     let session_folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");

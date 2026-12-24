@@ -1,4 +1,4 @@
-//! Where a copy made in a pane ends when a real `koshi attach` client on a
+//! Where a copy made in a pane ends when a real `koshi join` client on a
 //! pseudo terminal shows the pane.
 //!
 //! The client's `PATH` names one folder. The folder holds a fake `pbcopy` that
@@ -85,7 +85,7 @@ fn start_copying_session(
     client_variables.extend_from_slice(ssh_variables);
     let mut terminal_client = start_terminal_koshi_command(
         home_directory,
-        &["attach", &session_id.to_string()],
+        &["join", &session_id.to_string()],
         &client_variables,
     );
     wait_for_attached_client_count(

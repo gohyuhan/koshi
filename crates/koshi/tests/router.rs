@@ -417,7 +417,7 @@ fn a_command_run_while_an_ending_router_holds_the_lock_reaches_the_router_starte
     });
 
     let process_output = build_koshi_command_under_home(test_home_directory.path())
-        .args(["share", "list", "--format", "json"])
+        .args(["invite", "--list", "--format", "json"])
         .output()
         .expect("the koshi binary runs");
     lock_holder_thread.join().expect("the lock holder ends");
@@ -1029,7 +1029,7 @@ fn a_restarted_router_takes_its_log_settings_from_koshi_kdl_again() {
             "level": "INFO",
             "fields": {
                 "message": "remote listen address 127.0.0.1:7654 is set, but remote access was \
-                            never switched on; run `koshi share open` to switch it on"
+                            never switched on; run `koshi invite` to switch it on"
             },
             "target": "koshi_daemon::router"
         })

@@ -13,31 +13,27 @@ use koshi_ipc::invite_code::parse_invite_code;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
 
 use super::*;
-use crate::cli::{Cli, CliCommand, ShareCommand};
+use crate::cli::{Cli, CliCommand, OutputFormat};
 use crate::output::RemoteListenNote;
 
-/// The parsed `invite` subcommand of `argv`: the name, the session, the
-/// expiry, and whether it cancels.
-fn parse_invite_command(argv: &[&str]) -> (Option<String>, Option<SessionReference>, Expiry, bool) {
-    match Cli::try_parse_from(argv)
+/// The command that `argv` parses to.
+fn parse_command(argv: &[&str]) -> CliCommand {
+    Cli::try_parse_from(argv)
         .expect("argv must parse")
         .command
         .expect("argv must carry a subcommand")
-    {
-        CliCommand::Invite {
-            invited_identity,
-            session_reference,
-            grant_expiry,
-            should_cancel,
-        } => (
-            invited_identity,
-            session_reference,
-            grant_expiry,
-            should_cancel,
-        ),
-        unexpected_cli_command => {
-            panic!("argv must parse as an invite, got {unexpected_cli_command:?}")
-        }
+}
+
+/// The invite that `koshi invite` with no argument asks for.
+fn build_bare_invite() -> CliCommand {
+    CliCommand::Invite {
+        invited_identity: None,
+        session_reference: None,
+        grant_expiry: Expiry::After(Duration::from_secs(86_400)),
+        should_cancel: false,
+        should_list: false,
+        revoked_identity: None,
+        output_format: OutputFormat::Table,
     }
 }
 
@@ -96,6 +92,7 @@ fn prepare_refused_invite(remote_ready: RemoteReady) -> String {
             TokenScope::HostWide,
             Expiry::Never,
             remote_ready,
+            |_| {},
             |router_request_kind| panic!("the router was asked for {router_request_kind:?}"),
         )
         .expect_err("no code can be made"),
@@ -104,70 +101,99 @@ fn prepare_refused_invite(remote_ready: RemoteReady) -> String {
 
 #[test]
 fn an_invite_with_no_argument_names_nothing_and_ends_the_access_after_24_hours() {
-    let one_day_expiry = Expiry::After(Duration::from_secs(86_400));
-    assert_eq!(
-        parse_invite_command(&["koshi", "invite"]),
-        (None, None, one_day_expiry, false)
-    );
-    assert_eq!(
-        parse_invite_command(&["koshi", "invite", "--cancel"]),
-        (None, None, one_day_expiry, true)
-    );
-    assert_eq!(
-        parse_invite_command(&["koshi", "invite", "--expires", "never"]),
-        (None, None, Expiry::Never, false)
-    );
-}
-
-#[test]
-fn an_invite_and_a_share_grant_give_the_same_access_for_the_same_flags() {
-    for flags in [
-        &[][..],
-        &["--session", "work"],
-        &["--expires", "7d"],
-        &["--expires", "never"],
-    ] {
-        let (invited_identity, invite_session, invite_expiry, _) =
-            parse_invite_command(&[&["koshi", "invite", "bob"], flags].concat());
-        let grant_cli = Cli::try_parse_from([&["koshi", "share", "grant", "bob"], flags].concat())
-            .expect("argv must parse");
-
-        assert_eq!(
-            grant_cli.command,
-            Some(CliCommand::Share {
-                command: ShareCommand::Grant {
-                    identity: invited_identity.expect("the invite has a name"),
-                    session_reference: invite_session,
-                    token_expiry: invite_expiry,
-                }
-            })
-        );
-    }
+    assert_eq!(parse_command(&["koshi", "invite"]), build_bare_invite());
 }
 
 #[test]
 fn an_invite_takes_a_name_a_session_and_an_expiry() {
+    let CliCommand::Invite {
+        invited_identity,
+        session_reference,
+        grant_expiry,
+        ..
+    } = parse_command(&[
+        "koshi",
+        "invite",
+        "Bob's laptop",
+        "--session",
+        "work",
+        "--expires",
+        "7d",
+    ])
+    else {
+        panic!("argv must parse as an invite")
+    };
+    assert_eq!(invited_identity, Some("Bob's laptop".to_string()));
     assert_eq!(
-        parse_invite_command(&[
+        session_reference,
+        Some(SessionReference::SessionName("work".to_string()))
+    );
+    assert_eq!(grant_expiry, Expiry::After(Duration::from_secs(7 * 86_400)));
+}
+
+#[test]
+fn an_invite_takes_an_expiry_of_never() {
+    let CliCommand::Invite { grant_expiry, .. } =
+        parse_command(&["koshi", "invite", "--expires", "never"])
+    else {
+        panic!("argv must parse as an invite")
+    };
+    assert_eq!(grant_expiry, Expiry::Never);
+}
+
+#[test]
+fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
+    let work_session = Some(SessionReference::SessionName("work".to_string()));
+    let default_expiry = Expiry::After(Duration::from_secs(86_400));
+
+    assert_eq!(
+        parse_command(&["koshi", "invite", "--cancel"]),
+        CliCommand::Invite {
+            invited_identity: None,
+            session_reference: None,
+            grant_expiry: default_expiry,
+            should_cancel: true,
+            should_list: false,
+            revoked_identity: None,
+            output_format: OutputFormat::Table,
+        }
+    );
+    assert_eq!(
+        parse_command(&[
             "koshi",
             "invite",
-            "Bob's laptop",
+            "--list",
             "--session",
             "work",
-            "--expires",
-            "7d",
+            "--format",
+            "json"
         ]),
-        (
-            Some("Bob's laptop".to_string()),
-            Some(SessionReference::SessionName("work".to_string())),
-            Expiry::After(Duration::from_secs(7 * 86_400)),
-            false,
-        )
+        CliCommand::Invite {
+            invited_identity: None,
+            session_reference: work_session.clone(),
+            grant_expiry: default_expiry,
+            should_cancel: false,
+            should_list: true,
+            revoked_identity: None,
+            output_format: OutputFormat::Json,
+        }
+    );
+    assert_eq!(
+        parse_command(&["koshi", "invite", "--revoke", "laptop", "--session", "work"]),
+        CliCommand::Invite {
+            invited_identity: None,
+            session_reference: work_session,
+            grant_expiry: default_expiry,
+            should_cancel: false,
+            should_list: false,
+            revoked_identity: Some("laptop".to_string()),
+            output_format: OutputFormat::Table,
+        }
     );
 }
 
 #[test]
-fn a_cancel_with_any_other_argument_and_a_blank_name_are_usage_errors() {
+fn arguments_that_do_not_go_together_and_a_blank_name_are_usage_errors() {
     for (argv, expected_error_kind) in [
         (
             vec!["koshi", "invite", "bob", "--cancel"],
@@ -180,6 +206,58 @@ fn a_cancel_with_any_other_argument_and_a_blank_name_are_usage_errors() {
         (
             vec!["koshi", "invite", "--cancel", "--expires", "never"],
             clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "bob", "--list"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--list", "--expires", "7d"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--list", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "bob", "--revoke", "alice"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--revoke", "alice", "--expires", "7d"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--revoke", "alice", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--revoke", "alice", "--list"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--format", "json"],
+            clap::error::ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["koshi", "invite", "--revoke", "alice", "--format", "json"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "bob", "--format", "json"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--cancel", "--format", "json"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--expires", "7d", "--format", "json"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--revoke"],
+            clap::error::ErrorKind::InvalidValue,
         ),
         (
             vec!["koshi", "invite", "  "],
@@ -349,12 +427,30 @@ fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
         "remote access stays off, and the port did not open: the port is in use. Run `koshi \
          invite` once that is fixed. No code was made."
     );
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::Blocked {
+            is_remote_access_enabled: true,
+            open_refusal: "the port is\u{1b}[2J in use".to_string(),
+            connect_target: None,
+        }),
+        "remote access is on, and the port did not open: the port is[2J in use. Run `koshi \
+         invite` once that is fixed. No code was made."
+    );
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::NoTerminal {
+            router_config_file_path: None,
+        }),
+        "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
+         `remote-listen \"0.0.0.0:7654\"` to koshi.kdl, then run `koshi invite`. No code was \
+         made."
+    );
 }
 
 #[test]
 fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serves() {
     let session_scope = TokenScope::Session(SessionId::new());
     let config_file_path = PathBuf::from("/home/user/koshi.kdl");
+    let mut port_notes = String::new();
 
     let prepared_invite = prepare_invite(
         Some("bob"),
@@ -367,6 +463,7 @@ fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serve
                 RemoteListenNote::AddressSaved { config_file_path },
             ],
         },
+        |notes| port_notes.push_str(notes),
         |router_request_kind| {
             assert_eq!(
                 router_request_kind,
@@ -383,7 +480,7 @@ fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serve
 
     assert_eq!(prepared_invite.host_name, Some("desk".to_string()));
     assert_eq!(
-        prepared_invite.port_notes,
+        port_notes,
         "port 7654 could not be opened, so the router took port 7655.\n\
          saved `remote-listen \"0.0.0.0:7655\"` in /home/user/koshi.kdl, so the port opens each \
          time koshi starts.\n"
@@ -405,6 +502,7 @@ fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serve
 
 #[test]
 fn a_port_that_did_not_move_gives_a_code_for_the_port_that_is_open() {
+    let mut port_notes = String::new();
     let prepared_invite = prepare_invite(
         None,
         TokenScope::HostWide,
@@ -418,6 +516,7 @@ fn a_port_that_did_not_move_gives_a_code_for_the_port_that_is_open() {
                 &[],
             )),
         },
+        |notes| port_notes.push_str(notes),
         |router_request_kind| {
             assert_eq!(
                 router_request_kind,
@@ -433,9 +532,8 @@ fn a_port_that_did_not_move_gives_a_code_for_the_port_that_is_open() {
     .expect("the code is made");
 
     assert_eq!(
-        prepared_invite.port_notes,
-        "the port did not move: the port is[31m in use. This code uses the port that is still open \
-         on 192.0.2.20:7654.\n"
+        port_notes,
+        "the port did not move: the port is[31m in use. It is still open on 192.0.2.20:7654.\n"
     );
     assert_eq!(
         prepared_invite.host_name, None,
@@ -455,8 +553,9 @@ fn a_code_with_no_room_for_an_address_says_how_to_choose_one() {
         .map(|last_octet| format!("192.0.2.{last_octet}"))
         .collect();
     let host_address_texts: Vec<&str> = host_address_texts.iter().map(String::as_str).collect();
+    let mut port_notes = String::new();
 
-    let prepared_invite = prepare_invite(
+    prepare_invite(
         None,
         TokenScope::HostWide,
         Expiry::Never,
@@ -464,15 +563,47 @@ fn a_code_with_no_room_for_an_address_says_how_to_choose_one() {
             connect_target: build_connect_target("0.0.0.0:7654", Some("desk"), &host_address_texts),
             remote_listen_notes: Vec::new(),
         },
+        |notes| port_notes.push_str(notes),
         |_| Ok(build_invite_created()),
     )
     .expect("the code is made");
 
     assert_eq!(
-        prepared_invite.port_notes,
+        port_notes,
         "the code has no room for 1 network address of this machine. If the other machine cannot \
          connect, set remote-listen in koshi.kdl to the address it can reach, then run `koshi \
          invite` again.\n"
+    );
+}
+
+#[test]
+fn an_open_port_that_makes_no_code_still_reports_what_changed() {
+    let mut port_notes = String::new();
+
+    let invite_error = prepare_invite(
+        None,
+        TokenScope::HostWide,
+        Expiry::Never,
+        RemoteReady::On {
+            connect_target: build_connect_target("0.0.0.0:7654", Some("desk"), &[]),
+            remote_listen_notes: vec![RemoteListenNote::AddressSaved {
+                config_file_path: PathBuf::from("/home/user/koshi.kdl"),
+            }],
+        },
+        |notes| port_notes.push_str(notes),
+        |router_request_kind| panic!("the router was asked for {router_request_kind:?}"),
+    )
+    .expect_err("the machine has no address");
+
+    assert_eq!(
+        port_notes,
+        "saved `remote-listen \"0.0.0.0:7654\"` in /home/user/koshi.kdl, so the port opens each \
+         time koshi starts.\n"
+    );
+    assert_eq!(
+        get_runtime_detail(invite_error),
+        "this machine has no network address right now, so no other machine can use a code. \
+         Connect it to a network, then run `koshi invite` again"
     );
 }
 
@@ -486,6 +617,7 @@ fn a_router_that_refuses_the_invite_is_quoted_and_no_code_is_made() {
             connect_target: build_connect_target("192.0.2.20:7654", Some("desk"), &[]),
             remote_listen_notes: Vec::new(),
         },
+        |_| {},
         |_| {
             Ok(RouterResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::RequestFailed,
@@ -513,9 +645,9 @@ fn the_lines_around_a_code_name_the_machine_the_session_and_the_end_of_the_acces
     );
     assert_eq!(
         output::render_invite_steps(None, Expiry::Never),
-        "On the other machine, run `koshi join` and paste this code.\n\
+        "On the other machine, run `koshi join --invite` and paste this code.\n\
          It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.\n\
-         The device then keeps access until `koshi share revoke` stops it. `koshi share list` \
+         The device then keeps access until `koshi invite --revoke` stops it. `koshi invite --list` \
          names it.\n"
     );
     assert_eq!(
@@ -523,11 +655,11 @@ fn the_lines_around_a_code_name_the_machine_the_session_and_the_end_of_the_acces
             Some(&SessionReference::SessionName("work".to_string())),
             Expiry::After(Duration::from_secs(7 * 86_400)),
         ),
-        "On the other machine, run `koshi join` and paste this code.\n\
+        "On the other machine, run `koshi join --invite` and paste this code.\n\
          It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.\n\
          It reaches session work only.\n\
-         The device then keeps access for 7d, or until `koshi share revoke` stops it. `koshi \
-         share list` names it.\n"
+         The device then keeps access for 7d, or until `koshi invite --revoke` stops it. `koshi \
+         invite --list` names it.\n"
     );
 }
 

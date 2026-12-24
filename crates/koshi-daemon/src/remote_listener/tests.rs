@@ -3443,7 +3443,7 @@ mod bridge_round_trip {
     }
 
     /// Dial `test_remote_listener` with the test secret, expecting the
-    /// certificate it presents, the way `koshi attach --remote` does, and hand
+    /// certificate it presents, the way `koshi join --remote` does, and hand
     /// back the admitted link.
     fn connect_test_remote_client(
         test_remote_listener: &TestRemoteListener,
@@ -3463,7 +3463,7 @@ mod bridge_round_trip {
         remote_client::connect_remote_server(
             &[server_address.to_string()],
             &ConnectionToken::from_secret("testSecret"),
-            None,
+            "desk",
             &test_remote_listener.certificate_fingerprint,
             Duration::from_secs(5),
             None,
@@ -3871,7 +3871,7 @@ mod bridge_round_trip {
             start_test_remote_listener(running_session.get_located_session());
 
         // Dial through the real TLS listener and attach, the way
-        // `koshi attach --remote` does.
+        // `koshi join --remote` does.
         let remote_link = connect_test_remote_client(&test_remote_listener);
         let (mut reader, mut writer) = remote_client::attach_remote_session(
             remote_link,

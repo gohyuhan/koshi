@@ -231,7 +231,7 @@ fn an_invite_that_cannot_be_made_is_refused_and_stores_nothing() {
             SystemTime::now,
         ),
         build_refused_result(
-            "a token lasts at most 36500d; use never for a token that does not expire".to_string()
+            "access lasts at most 36500d; use never for access that does not end".to_string()
         )
     );
     let clock_limit_refusal = build_refused_result(
@@ -264,6 +264,43 @@ fn an_invite_that_cannot_be_made_is_refused_and_stores_nothing() {
         )
     );
     assert!(!token_store_path.exists());
+}
+
+#[test]
+fn a_grant_can_last_36500_days_from_the_use_of_the_invite() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let create_result = create_invite(
+        Some(&resolve_token_store_path(
+            invite_router.test_directory.path(),
+        )),
+        &mut invite_router.remote_state.invite_run_clock,
+        None,
+        TokenScope::HostWide,
+        Some(MAX_TOKEN_LIFETIME_DURATION),
+        SystemTime::now,
+        started_at,
+    );
+    let RouterResult::InviteCreated { invite_secret } = create_result else {
+        panic!("the invite was refused: {create_result:?}")
+    };
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "granted-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Ok(())
+    );
+    let token_store = invite_router.load_token_store();
+    let [token_record] = token_store.token_records.as_slice() else {
+        panic!("the store holds one grant: {token_store:?}")
+    };
+    assert_eq!(
+        token_record.expires_at,
+        Some(token_record.issued_at + MAX_TOKEN_LIFETIME_DURATION)
+    );
 }
 
 #[test]

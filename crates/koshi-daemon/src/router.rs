@@ -143,8 +143,7 @@ use koshi_ipc::remote_state::{
 };
 use koshi_ipc::remote_tokens::{
     hash_connection_token, is_token_hash_matching, resolve_token_store_lock_path,
-    resolve_token_store_path, TokenScope, TokenStore, MAX_TOKEN_LIFETIME_DURATION,
-    TOKEN_LIFETIME_TOO_LONG_MESSAGE,
+    resolve_token_store_path, TokenScope, TokenStore,
 };
 use koshi_ipc::remote_wire::{
     ForwardCredential, ForwardReturn, RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
@@ -2197,8 +2196,7 @@ fn take_router_lock(lock_file: &File, should_wait_for_lock: bool) -> std::io::Re
 /// has switched remote access on.
 ///
 /// An address alone opens nothing. The port opens the first time the operator
-/// runs `koshi share open`, `koshi share grant` or `koshi invite`, and on every
-/// start after that, which is what the record beside the certificate remembers.
+/// runs `koshi invite`, and on every start after that, which is what the record beside the certificate remembers.
 ///
 /// A certificate that cannot be made and an address that cannot be bound are
 /// both reported and nothing else changes: local clients are served whatever
@@ -2218,7 +2216,7 @@ fn open_remote_listener(
     else {
         tracing::info!(
             "remote listen address {startup_listen_address} is set, but remote access was never switched on; \
-             run `koshi share open` to switch it on"
+             run `koshi invite` to switch it on"
         );
         return;
     };
@@ -3451,19 +3449,6 @@ fn serve_router_request(
             return;
         }
         RouterRequestKind::Restart => check_restart_binary(executable_watch.get_executable_path()),
-        RouterRequestKind::GrantToken {
-            identity,
-            scope,
-            expires_in,
-        } => grant_token(
-            runtime_directory,
-            token_store_path,
-            remote_state,
-            identity,
-            scope,
-            expires_in,
-            SystemTime::now,
-        ),
         RouterRequestKind::RevokeToken { identity, scope } => revoke_token(
             runtime_directory,
             token_store_path,
@@ -3549,7 +3534,7 @@ fn serve_router_request(
                                 let outcome = crate::session_folder_service::open_prepared_folder(
                                     &worker_data_directory,
                                     worker_config_directory.as_deref(),
-                                    prepared_folder_mount,
+                                    *prepared_folder_mount,
                                 );
                                 let event = RouterEvent::SessionFolderOpened {
                                     mount_key: worker_mount_key,
@@ -4565,77 +4550,6 @@ fn load_locked_token_store(
     Ok((token_store_path, store_lock_file, token_store))
 }
 
-/// Hand `identity` a fresh secret on `scope` and write the store back, holding
-/// the store lock from the read to the write ([`load_locked_token_store`]).
-///
-/// An `expires_in` longer than [`MAX_TOKEN_LIFETIME_DURATION`] is refused with
-/// [`TOKEN_LIFETIME_TOO_LONG_MESSAGE`] before the store is read.
-///
-/// `read_current_time` is called once, after the lock is taken, and both the
-/// issue time and the expiry are stamped from that one reading. The router
-/// passes [`SystemTime::now`]. `expires_in` is added to the issue time with a
-/// checked add. An expiry the clock cannot represent is refused before
-/// anything is written: the store file is left as it stood.
-///
-/// A grant takes the place of whatever `identity` held on `scope`. Every
-/// connection the replaced secret admitted ends once the new record is
-/// written. The replaced hashes are read before the replace. Every session of
-/// this user's in `runtime_directory` is then told the replaced hashes
-/// ([`start_remote_grant_end_notice`]).
-fn grant_token(
-    runtime_directory: &Path,
-    token_store_path: Option<&Path>,
-    remote_state: &mut RemoteState,
-    identity: String,
-    scope: TokenScope,
-    expires_in: Option<Duration>,
-    read_current_time: fn() -> SystemTime,
-) -> RouterResult {
-    if expires_in.is_some_and(|expiry_duration| expiry_duration > MAX_TOKEN_LIFETIME_DURATION) {
-        return build_refused_result(TOKEN_LIFETIME_TOO_LONG_MESSAGE.to_string());
-    }
-    let (token_store_path, _store_lock_file, mut token_store) =
-        match load_locked_token_store(token_store_path) {
-            Ok(locked_token_store) => locked_token_store,
-            Err(refusal_result) => return refusal_result,
-        };
-    let issued_at = read_current_time();
-    remove_ended_records(&mut token_store, issued_at);
-    let expires_at = match expires_in {
-        None => None,
-        Some(expiry_duration) => match issued_at.checked_add(expiry_duration) {
-            Some(expiry_time) => Some(expiry_time),
-            None => return build_refused_result(GRANT_END_NOT_REPRESENTABLE_MESSAGE.to_string()),
-        },
-    };
-    let replaced_token_hashes: Vec<String> = token_store
-        .token_records
-        .iter()
-        .filter(|token_record| {
-            token_record.identity == identity
-                && token_record.scope == scope
-                && token_record.revoked_at.is_none()
-                && token_record
-                    .expires_at
-                    .is_none_or(|expiry_time| expiry_time > issued_at)
-        })
-        .map(|token_record| token_record.token_hash.clone())
-        .collect();
-    let (connection_token, has_replaced_active_grant) =
-        token_store.grant_token(identity, scope, issued_at, expires_at);
-    if let Err(token_store_write_error) = token_store.write_token_store_to_path(token_store_path) {
-        return build_refused_result(token_store_write_error.to_string());
-    }
-    remote_state.close_connections_for_token_hashes(&replaced_token_hashes);
-    if !replaced_token_hashes.is_empty() {
-        start_remote_grant_end_notice(runtime_directory, replaced_token_hashes);
-    }
-    RouterResult::Granted {
-        connection_token,
-        has_replaced_active_grant,
-    }
-}
-
 /// Stop the grants `identity` holds, narrowed to one scope when `scope` is
 /// given, and write the store back when this call stopped anything. A grant
 /// that ran out is stopped too, however long ago that was. The written store
@@ -5630,8 +5544,8 @@ fn list_own_sessions_or_none(runtime_directory: &Path) -> Vec<SessionId> {
 /// - Any other [`SessionSelector::SessionName`] gives every session
 ///   [`list_foreign_sessions`](ipc_client::list_foreign_sessions) lists.
 ///
-/// Example: `koshi attach session-<uuid>` for a listed session reads no folder
-/// of the shared directory, and `koshi attach quiet-lake` with no listed
+/// Example: `koshi join session-<uuid>` for a listed session reads no folder
+/// of the shared directory, and `koshi join quiet-lake` with no listed
 /// session of that name reads every one, up to the limits
 /// [`list_foreign_sessions`](ipc_client::list_foreign_sessions) states.
 ///

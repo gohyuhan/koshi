@@ -64,7 +64,7 @@
 //!
 //! This listener carries the three remote frames and then one session server's
 //! own bytes. No path from it reaches the router's control plane, so
-//! `koshi share` is unreachable over a remote connection. A client counts as
+//! `koshi invite` is unreachable over a remote connection. A client counts as
 //! remote when this listener accepted it: the router marks the Hello it sends
 //! the session server on that client's behalf, and puts the identity of the
 //! caller's grant in it. The session reads both only from a Hello that

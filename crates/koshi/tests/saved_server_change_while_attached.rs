@@ -2,11 +2,10 @@
 //! joined through changes in the saved-server store.
 //!
 //! A router runs as its own process, serves remote clients on a loopback port,
-//! and starts one session. `koshi attach --remote <address> --save-as work`
-//! joins that session with a secret granted to `viewer`, and saves the server
-//! as `work`. The test then changes the saved server in the store, as `koshi
-//! remote edit`, `koshi remote set-secret` and `koshi remote forget` do, and
-//! revokes the grant to `viewer`, which ends the client's connection. Each
+//! and starts one session. The store holds that server as `work`, with a
+//! secret granted to `viewer`, and `koshi join --remote work` joins the session.
+//! The test then changes the saved server in the store, as `koshi remote edit`,
+//! `koshi join --invite` and `koshi remote forget` do, and revokes the grant to `viewer`, which ends the client's connection. Each
 //! dial the client makes after that, and the way back it prints when it stops,
 //! reads the saved server at the address it joined through from the store. One
 //! test overwrites the store with bytes that are not a store. The tests of a
@@ -34,7 +33,7 @@ use koshi_ipc::transport::Connection;
 
 use common::{
     build_koshi_command_at, build_koshi_command_under_home, build_saved_server,
-    build_short_test_directory, create_session, format_client_exit,
+    build_short_test_directory, create_session, format_client_exit, grant_device_access,
     resolve_data_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
     start_router_with_remote_access, wait_for_attached_client_count, wait_for_client_exit,
     write_saved_server_store, RunningClient, RunningRouter, RunningSessions,
@@ -68,15 +67,14 @@ struct AttachedViewer {
     session_id: SessionId,
     /// The client the session lists once the attach joined.
     first_client_id: ClientId,
-    /// The `koshi attach --remote` client.
+    /// The `koshi join --remote` client.
     remote_client: RunningClient,
 }
 
 /// Start a router whose `koshi.kdl` ends with `remote_config_text`, start one
-/// session, grant `viewer` a host-wide token, and attach a client to the
-/// session with `koshi attach --remote <listener> --certificate-fingerprint
-/// sha256:<fingerprint> --save-as work <session id>`, presenting that token
-/// in `KOSHI_REMOTE_SECRET`. Returns once the session lists the client.
+/// session, grant `viewer` a host-wide token, save the server as `work` with
+/// that token, and attach a client to the session with `koshi join --remote work
+/// <session id>`. Returns once the session lists the client.
 fn attach_viewer_saved_as_work(remote_config_text: &str) -> AttachedViewer {
     attach_viewer_from_program(remote_config_text, |_| {
         PathBuf::from(env!("CARGO_BIN_EXE_koshi"))
@@ -104,17 +102,21 @@ fn attach_viewer_from_program(
     };
     let session_id = created_session.session_id;
     let connection_token = grant_host_wide_token(&mut router_connection, "viewer");
+    write_saved_server_store(
+        home_directory.path(),
+        vec![SavedServer {
+            connection_token,
+            ..build_saved_server(
+                "work",
+                listener_address.to_string(),
+                Some(certificate_fingerprint),
+            )
+        }],
+    );
     let client_program_path = prepare_program(home_directory.path());
     let child_process = build_koshi_command_at(&client_program_path, home_directory.path())
-        .arg("attach")
-        .arg("--remote")
-        .arg(listener_address.to_string())
-        .arg("--certificate-fingerprint")
-        .arg(format!("sha256:{certificate_fingerprint}"))
-        .arg("--save-as")
-        .arg("work")
+        .args(["join", "--remote", "work"])
         .arg(session_id.to_string())
-        .env("KOSHI_REMOTE_SECRET", connection_token.expose_secret())
         .spawn()
         .expect("the koshi binary starts");
     let mut remote_client = RunningClient { child_process };
@@ -141,25 +143,9 @@ fn attach_viewer_from_program(
     }
 }
 
-/// Ask the router for a host-wide grant to `identity`, and hand back its
-/// secret.
-///
-/// # Panics
-/// When the router answers anything else than `Granted`.
+/// Let the device `identity` in on the whole machine, and hand back its secret.
 fn grant_host_wide_token(router_connection: &mut Connection, identity: &str) -> ConnectionToken {
-    match send_router_request(
-        router_connection,
-        RouterRequestKind::GrantToken {
-            identity: identity.to_string(),
-            scope: TokenScope::HostWide,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    }
+    grant_device_access(router_connection, identity, TokenScope::HostWide, None)
 }
 
 /// Ask the router to stop every grant `identity` holds. The router ends every
@@ -304,9 +290,9 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_when_its_link_ends
         client_error_text,
         format!(
             "koshi: the session ended unexpectedly\n  \
-             run `koshi attach --remote lab` to see that server's sessions; \
+             run `koshi join --remote lab` to see that server's sessions; \
              if session {session_id} is among them, reattach with \
-             `koshi attach --remote lab {session_id}`\n"
+             `koshi join --remote lab {session_id}`\n"
         )
     );
 }
@@ -340,13 +326,13 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_in_a_refused_dial(
         format!(
             "koshi: the server {listener_address} did not admit the connection: the token \
              expired, was revoked, or was never granted on that machine, or that machine already \
-             serves as many remote connections as it admits. `koshi share list` on that machine \
-             shows when each grant expires or was revoked. to replace the token, run `koshi share \
-             grant` there, then store the new secret with `koshi remote set-secret lab`\n  \
+             serves as many remote connections as it admits. `koshi invite --list` on that \
+             machine shows when each grant expires or was revoked. to get access again, run \
+             `koshi invite` there, then `koshi join --invite` on this machine\n  \
              the session continues without you\n  \
-             run `koshi attach --remote lab` to see that server's sessions; \
+             run `koshi join --remote lab` to see that server's sessions; \
              if session {session_id} is among them, reattach with \
-             `koshi attach --remote lab {session_id}`\n"
+             `koshi join --remote lab {session_id}`\n"
         )
     );
 }
@@ -364,7 +350,7 @@ fn a_viewer_dials_again_with_the_secret_its_saved_server_holds_now() {
     )[0]
     .1;
 
-    // `koshi remote set-secret work` stores the secret granted to `viewer-2`.
+    // `koshi join --invite` stores the secret granted to `viewer-2`.
     write_saved_server_store(
         &home_directory,
         vec![SavedServer {
@@ -398,9 +384,8 @@ fn build_not_saved_ending_text(listener_address: SocketAddr, session_id: Session
          under another address\n  \
          the session continues without you\n  \
          run `koshi remote list` to find the name that server is saved under now, then reattach \
-         with `koshi attach --remote <server> {session_id}`; if it is not saved, run `koshi share \
-         grant` on that machine, then reattach with the command it prints, giving {session_id} \
-         as the session\n"
+         with `koshi join --remote <server> {session_id}`; if it is not saved, run `koshi invite` \
+         on that machine, then `koshi join --invite` on this one\n"
     )
 }
 
@@ -481,7 +466,7 @@ fn a_viewer_whose_address_two_saved_servers_hold_stops_dialing_and_names_the_nex
             "koshi: more than one saved server is at {listener_address}\n  \
              the session continues without you\n  \
              run `koshi remote list` to see the saved servers at {listener_address}, keep one of \
-             them, then reattach with `koshi attach --remote {listener_address} {session_id}`\n"
+             them, then reattach with `koshi join --remote {listener_address} {session_id}`\n"
         )
     );
 }
@@ -514,9 +499,9 @@ fn a_viewer_whose_saved_servers_cannot_be_read_stops_dialing_and_names_the_next_
         format!(
             "koshi: the saved servers could not be read: {store_read_error}\n  \
              the session continues without you\n  \
-             once the saved servers can be read, run `koshi attach --remote {listener_address}` \
+             once the saved servers can be read, run `koshi join --remote {listener_address}` \
              to see that server's sessions; if session {session_id} is among them, reattach with \
-             `koshi attach --remote {listener_address} {session_id}`\n"
+             `koshi join --remote {listener_address} {session_id}`\n"
         )
     );
 }
@@ -589,9 +574,9 @@ fn a_viewer_whose_store_a_newer_koshi_wrote_stops_dialing_while_its_own_program_
         format!(
             "koshi: {}\n  \
              the session continues without you\n  \
-             with the newer koshi, run `koshi attach --remote {listener_address}` to see that \
+             with the newer koshi, run `koshi join --remote {listener_address}` to see that \
              server's sessions; if session {session_id} is among them, reattach with `koshi \
-             attach --remote {listener_address} {session_id}`\n",
+             join --remote {listener_address} {session_id}`\n",
             format_newer_store_message(&server_store_path)
         )
     );
@@ -702,7 +687,7 @@ fn a_viewer_whose_program_file_was_replaced_comes_back_as_the_same_client() {
 fn a_terminal_that_comes_back_finds_its_server_by_any_address_it_was_known_by() {
     let mut attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
     let child_process = build_koshi_command_under_home(attached_viewer.home_directory.path())
-        .arg("attach")
+        .arg("join")
         .arg("--remote")
         .arg(format!(
             "192.0.2.30:7654,{}",
@@ -711,9 +696,6 @@ fn a_terminal_that_comes_back_finds_its_server_by_any_address_it_was_known_by() 
         .arg(attached_viewer.session_id.to_string())
         .env("KOSHI_REJOIN_CLIENT_ID", ClientId::new().to_string())
         .env("KOSHI_REJOIN_TOKEN", "a token the session never minted")
-        // `koshi attach` on a saved server refuses a secret no saved server
-        // holds, and a terminal that comes back reads the saved one alone.
-        .env("KOSHI_REMOTE_SECRET", "a secret no saved server holds")
         .spawn()
         .expect("the koshi binary starts");
     let mut second_client = RunningClient { child_process };
@@ -733,6 +715,44 @@ fn a_terminal_that_comes_back_finds_its_server_by_any_address_it_was_known_by() 
 }
 
 #[test]
+fn a_terminal_that_comes_back_tells_two_servers_at_one_address_apart_by_the_certificate() {
+    let attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
+    let home_directory = attached_viewer.home_directory.path().to_path_buf();
+    let listener_address = attached_viewer.listener_address.to_string();
+    let saved_server = load_saved_servers(&home_directory).remove(0);
+    let certificate_fingerprint = saved_server
+        .certificate_fingerprint
+        .clone()
+        .expect("the saved server holds a fingerprint");
+    write_saved_server_store(
+        &home_directory,
+        vec![
+            build_saved_server("lab", listener_address.clone(), Some("0".repeat(64))),
+            saved_server,
+        ],
+    );
+    let child_process = build_koshi_command_under_home(&home_directory)
+        .args(["join", "--remote", &listener_address])
+        .arg(attached_viewer.session_id.to_string())
+        .env("KOSHI_REJOIN_CLIENT_ID", ClientId::new().to_string())
+        .env("KOSHI_REJOIN_TOKEN", "a token the session never minted")
+        .env(
+            "KOSHI_REJOIN_CERTIFICATE_FINGERPRINT",
+            certificate_fingerprint,
+        )
+        .spawn()
+        .expect("the koshi binary starts");
+    let mut returning_client = RunningClient { child_process };
+
+    wait_for_attached_client_count(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+        2,
+        &mut returning_client,
+    );
+}
+
+#[test]
 fn a_terminal_that_comes_back_dials_again_while_no_address_answers() {
     let attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
     let home_directory = attached_viewer.home_directory.path().to_path_buf();
@@ -746,7 +766,7 @@ fn a_terminal_that_comes_back_dials_again_while_no_address_answers() {
         }],
     );
     let child_process = build_koshi_command_under_home(&home_directory)
-        .arg("attach")
+        .arg("join")
         .arg("--remote")
         .arg("127.0.0.1:1")
         .arg(attached_viewer.session_id.to_string())

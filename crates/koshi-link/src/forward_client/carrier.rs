@@ -5,8 +5,9 @@
 //! Restores are driven by events, never by polling: a watcher thread
 //! blocks on the forward link's own drop event, then waits on a
 //! credential slot for a usable credential — a fresh ticket from a
-//! restored attach, or, for a grant secret that never changes, the
-//! attach client's own restart poll interval. `note_link_restored`
+//! restored attach, or, for a grant secret, the attach client's own
+//! restart poll interval. A grant secret is read from the saved server
+//! again before each restore. `note_link_restored`
 //! sets the slot and attempts the same restore synchronously. Every
 //! dial, restore, start, list and close runs under one operation lock,
 //! and a credential generation is consumed only by an attempt that
@@ -30,7 +31,9 @@ use super::{
     ForwardRegisterError, ForwardReturnOutcome, RegisteredForward,
 };
 
-use crate::remote_client::{SavedServerHandle, REMOTE_RESTART_POLL_INTERVAL_DURATION};
+use crate::remote_client::{
+    prepare_saved_server, SavedServerHandle, REMOTE_RESTART_POLL_INTERVAL_DURATION,
+};
 
 /// Why the carrier could not start or restore one forward.
 #[derive(Debug)]
@@ -227,8 +230,8 @@ impl CredentialSlot {
     }
 
     /// How long a watcher waits before retrying a standing credential:
-    /// the restart poll interval for a grant secret, which never
-    /// changes; a ticket waits for the next attach to set a new one.
+    /// the restart poll interval for a grant secret; a ticket waits for the
+    /// next attach to set a new one.
     fn retry_after_for_watch(&self) -> Option<Duration> {
         let state = self
             .state
@@ -423,6 +426,27 @@ impl CarrierInner {
         let _ = thread_builder_result;
     }
 
+    /// `credential` with the secret the saved server holds now, when it is a
+    /// grant secret. A join that is pending in the saved server is finished
+    /// first ([`prepare_saved_server`]). A transfer ticket stays as it is, and
+    /// so does the secret of a server that is not found or whose pending join
+    /// got no answer.
+    ///
+    /// Example: `koshi forward` runs under a grant that ended, and `koshi join --invite`
+    /// gives the saved server a new secret. The next restore presents that one.
+    fn refresh_grant_secret(&self, credential: ForwardCredential) -> ForwardCredential {
+        if !matches!(credential, ForwardCredential::GrantSecret(_)) {
+            return credential;
+        }
+        let Ok(saved_server) = self.saved_server_handle.refresh_saved_server() else {
+            return credential;
+        };
+        match prepare_saved_server(&saved_server) {
+            Ok(prepared_server) => ForwardCredential::GrantSecret(prepared_server.connection_token),
+            Err(_) => credential,
+        }
+    }
+
     /// Restore with `credential` at `generation`: resume the standing
     /// connection in place and save the address it opened on, or dial
     /// fresh and register every held forward again when the router holds
@@ -531,6 +555,7 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
         else {
             return;
         };
+        let credential = inner.refresh_grant_secret(credential);
         match inner.restore_with_credential(credential, generation) {
             Ok(RestoreOutcome::Restored) => {
                 last_engaged_generation = generation;

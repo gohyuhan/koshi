@@ -3,9 +3,7 @@
 //! verbs.
 //!
 //! The router runs under one test home and starts one session. The verbs run
-//! under a second test home, present a secret the router granted in
-//! `KOSHI_REMOTE_SECRET`, and name the server by its address and
-//! `--certificate-fingerprint`. Every path is absolute, so no path depends on
+//! under a second test home, which holds the server saved as `desk`. Every path is absolute, so no path depends on
 //! the home folder of the session. No connection leaves this machine.
 
 mod common;
@@ -47,9 +45,9 @@ use common::session_connection::{
 };
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory, create_session,
-    resolve_data_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
-    spawn_stand_in_remote_server, start_router_with_remote_access, write_saved_server_store,
-    RunningRouter, RunningSessions,
+    grant_device_access, resolve_data_directory_under_home, resolve_runtime_directory_under_home,
+    send_router_request, spawn_stand_in_remote_server, start_router_with_remote_access,
+    write_saved_server_store, RunningRouter, RunningSessions,
 };
 
 /// One router with remote access on and one running session.
@@ -93,43 +91,33 @@ fn start_shared_session() -> SharedSession {
     }
 }
 
-/// Ask the router for a grant to `viewer` on `scope`, and hand back its
-/// secret.
-///
-/// # Panics
-/// When the router answers anything else than `Granted`.
+/// Let the device `viewer` in on `scope`, and hand back its secret.
 fn grant_token(router_connection: &mut Connection, scope: TokenScope) -> ConnectionToken {
-    match send_router_request(
-        router_connection,
-        RouterRequestKind::GrantToken {
-            identity: "viewer".to_string(),
-            scope,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    }
+    grant_device_access(router_connection, "viewer", scope, None)
 }
 
-/// Run `koshi <verb_arguments> --remote <listener> --certificate-fingerprint
-/// sha256:<fingerprint>` under `viewer_home_directory`, presenting
-/// `connection_token`.
+/// Run `koshi <verb_arguments> --remote desk` under `viewer_home_directory`, which
+/// holds the server of `shared_session` saved as `desk` with `connection_token`.
 fn run_remote_verb(
     viewer_home_directory: &Path,
     shared_session: &SharedSession,
     connection_token: &ConnectionToken,
     verb_arguments: &[&str],
 ) -> Output {
+    write_saved_server_store(
+        viewer_home_directory,
+        vec![SavedServer {
+            connection_token: connection_token.clone(),
+            ..build_saved_server(
+                "desk",
+                shared_session.listener_address.to_string(),
+                Some(shared_session.certificate_fingerprint.clone()),
+            )
+        }],
+    );
     build_koshi_command_under_home(viewer_home_directory)
         .args(verb_arguments)
-        .arg("--remote")
-        .arg(shared_session.listener_address.to_string())
-        .arg("--certificate-fingerprint")
-        .arg(format!("sha256:{}", shared_session.certificate_fingerprint))
-        .env("KOSHI_REMOTE_SECRET", connection_token.expose_secret())
+        .args(["--remote", "desk"])
         .output()
         .expect("the koshi binary runs")
 }
@@ -361,7 +349,7 @@ fn a_ticket_transfer_that_dials_past_a_dead_address_saves_the_one_it_reached() {
     let remote_link = connect_remote_server(
         std::slice::from_ref(&listener_address),
         &connection_token,
-        None,
+        "desk",
         &shared_session.certificate_fingerprint,
         Duration::from_secs(10),
         Some(Duration::from_secs(10)),
@@ -403,6 +391,7 @@ fn a_ticket_transfer_that_dials_past_a_dead_address_saves_the_one_it_reached() {
         &SavedServerHandle::from_store_directory(
             viewer_data_directory.path().to_path_buf(),
             server_addresses,
+            None,
         ),
         &session_selector,
         &transfer_ticket,
@@ -492,6 +481,14 @@ fn download_remote_from_a_server_that_lists_no_session_is_refused_naming_the_ser
         },
     ]);
     let viewer_home_directory = build_short_test_directory();
+    write_saved_server_store(
+        viewer_home_directory.path(),
+        vec![build_saved_server(
+            "desk",
+            server_address,
+            Some(certificate_fingerprint),
+        )],
+    );
 
     let download_output = build_koshi_command_under_home(viewer_home_directory.path())
         .args([
@@ -503,19 +500,14 @@ fn download_remote_from_a_server_that_lists_no_session_is_refused_naming_the_ser
                 .to_str()
                 .expect("the test path is UTF-8"),
             "--remote",
-            &server_address,
-            "--certificate-fingerprint",
-            &format!("sha256:{certificate_fingerprint}"),
+            "desk",
         ])
-        .env("KOSHI_REMOTE_SECRET", "test-secret")
         .output()
         .expect("the koshi binary runs");
 
     assert_eq!(
         String::from_utf8_lossy(&download_output.stderr),
-        format!(
-            "koshi: {server_address} runs no session that this token reaches; start one there\n"
-        )
+        "koshi: desk runs no session that this token reaches; start one there\n"
     );
     assert_eq!(String::from_utf8_lossy(&download_output.stdout), "");
     assert_eq!(
@@ -647,10 +639,11 @@ fn an_unknown_transfer_ticket_and_an_unknown_secret_get_byte_equal_refusals() {
     assert_eq!(ticket_refusal_bytes, expected_refusal_bytes);
 }
 
-/// A shared session whose router granted `viewer` a whole-machine token, and
-/// the `koshi download` connection of an offer to the terminal of that grant
-/// whose link dropped, after it read `ReceiverAway`.
-fn offer_download_to_a_terminal_whose_link_dropped() -> (SharedSession, DownloadOfferConnection) {
+/// A shared session that let the device `viewer` in on the whole machine, the
+/// secret of that device, and the `koshi download` connection of an offer to its
+/// terminal whose link dropped, after it read `ReceiverAway`.
+fn offer_download_to_a_terminal_whose_link_dropped(
+) -> (SharedSession, ConnectionToken, DownloadOfferConnection) {
     let mut shared_session = start_shared_session();
     let connection_token = grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
     let runtime_directory =
@@ -708,12 +701,13 @@ fn offer_download_to_a_terminal_whose_link_dropped() -> (SharedSession, Download
 
     let (offer_connection, offer_update) = read_offer_update_within_wait(offer_connection);
     assert_eq!(offer_update, DownloadOfferUpdate::ReceiverAway);
-    (shared_session, offer_connection)
+    (shared_session, connection_token, offer_connection)
 }
 
 #[test]
 fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
-    let (mut shared_session, offer_connection) = offer_download_to_a_terminal_whose_link_dropped();
+    let (mut shared_session, _, offer_connection) =
+        offer_download_to_a_terminal_whose_link_dropped();
 
     let RouterResult::Revoked(revoked_scopes) = send_router_request(
         &mut shared_session.router_connection,
@@ -731,11 +725,16 @@ fn a_revoke_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped() {
 }
 
 #[test]
-fn a_grant_that_replaces_the_token_ends_the_pane_download_offered_to_a_terminal_whose_link_dropped()
-{
-    let (mut shared_session, offer_connection) = offer_download_to_a_terminal_whose_link_dropped();
+fn a_device_that_joins_again_ends_the_pane_download_offered_to_its_terminal_whose_link_dropped() {
+    let (mut shared_session, connection_token, offer_connection) =
+        offer_download_to_a_terminal_whose_link_dropped();
 
-    grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
+    grant_device_access(
+        &mut shared_session.router_connection,
+        "viewer",
+        TokenScope::HostWide,
+        Some(&connection_token),
+    );
 
     let (_, offer_update) = read_offer_update_within_wait(offer_connection);
     assert_eq!(offer_update, DownloadOfferUpdate::ReceiverLeft);

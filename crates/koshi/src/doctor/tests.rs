@@ -1362,7 +1362,7 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
                  no remote listen address from it when it started",
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi share open".to_string()),
+            help: Some("run: koshi invite".to_string()),
             detail: None,
         }
     );
@@ -1390,7 +1390,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
                 "a".repeat(64),
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi share open".to_string()),
+            help: Some("run: koshi invite".to_string()),
             detail: None,
         }
     );
@@ -1414,7 +1414,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
     assert_eq!(
         check_remote_listener(&doctor_context).help,
         Some(format!(
-            "fix the problem in {}, then run: koshi share open",
+            "fix the problem in {}, then run: koshi invite",
             build_router_config_file_path().display()
         ))
     );
@@ -1429,7 +1429,7 @@ fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_anothe
         "a".repeat(64)
     );
     let edit_help = format!(
-        "to change the remote port, edit `remote-listen` in {}, then run: koshi share open",
+        "to change the remote port, edit `remote-listen` in {}, then run: koshi invite",
         build_router_config_file_path().display()
     );
     let mut doctor_context = build_doctor_context(test_directory.path());
@@ -1483,7 +1483,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: "the router read no remote listen address when it started, so nothing is \
-                     listening; `koshi share open` opens a port"
+                     listening; `koshi invite` opens a port"
                 .to_string(),
             help: None,
             detail: None,
@@ -1499,7 +1499,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "remote access is off, so nothing is listening; `koshi share open` opens \
+            reason: "remote access is off, so nothing is listening; `koshi invite` opens \
                      127.0.0.1:7654"
                 .to_string(),
             help: None,
@@ -1518,7 +1518,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             reason: "remote access is on, and nothing is listening on 127.0.0.1:7654: the router \
                      could not open it when it started"
                 .to_string(),
-            help: Some("run: koshi share open".to_string()),
+            help: Some("run: koshi invite".to_string()),
             detail: None,
         }
     );

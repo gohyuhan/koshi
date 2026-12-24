@@ -1,6 +1,7 @@
 //! Tests for the thread that writes the last-used time of each admitted
 //! remote grant.
 
+use super::super::tests::add_test_grant;
 use super::*;
 
 use std::time::{Duration, UNIX_EPOCH};
@@ -24,8 +25,9 @@ fn write_token_store_with_grants(token_store_path: &Path, identities: &[&str]) -
     let token_hashes = identities
         .iter()
         .map(|identity| {
-            let (connection_token, _) = token_store.grant_token(
-                (*identity).to_string(),
+            let connection_token = add_test_grant(
+                &mut token_store,
+                identity,
                 TokenScope::HostWide,
                 build_time_after_epoch(1_000),
                 None,
@@ -160,8 +162,9 @@ fn writes_and_grants_that_run_at_the_same_time_keep_every_change() {
             .expect("the grant takes the store lock");
             let mut token_store = TokenStore::load_token_store_from_path(&grant_store_path)
                 .expect("the store reads back");
-            let _ = token_store.grant_token(
-                format!("granted-{change_index}"),
+            let _ = add_test_grant(
+                &mut token_store,
+                &format!("granted-{change_index}"),
                 TokenScope::HostWide,
                 build_time_after_epoch(1_000),
                 None,

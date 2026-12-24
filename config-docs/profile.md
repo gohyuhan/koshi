@@ -101,7 +101,7 @@ Every terminal that attaches after the first one opens on the first tab,
 focused on its first pane that shows. The markers name where the first
 terminal opens, not a setting the session keeps. Example: with `tab { pane }`
 and then `tab { focus; pane }`, the terminal that runs `koshi --profile` opens
-on the second tab, and a `koshi attach` from another terminal opens on the
+on the second tab, and a `koshi join` from another terminal opens on the
 first tab.
 
 ## Full example

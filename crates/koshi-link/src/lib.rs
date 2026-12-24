@@ -22,7 +22,7 @@
 //!   machine advertises to describe itself and turns the answers into listing
 //!   rows. [`in_session`] answers whether this program is running inside a
 //!   pane, from the `KOSHI_*` variables the pane's shell was given.
-//!   [`rejoin_claim`] reads the client a `koshi attach` started by another
+//!   [`rejoin_claim`] reads the client a `koshi join` started by another
 //!   koshi build asks its session to hand back.
 //!   [`server_build`] reads which koshi a server runs from the program file
 //!   it wrote, and names what to do when that server refuses this build.

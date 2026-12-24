@@ -47,7 +47,11 @@ use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, Proces
 use koshi_ipc::remote_servers::{
     resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
 };
-use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
+use koshi_ipc::remote_tokens::{hash_connection_token, TokenScope};
+use koshi_ipc::remote_wire::{
+    open_remote_connection, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
+    REMOTE_PROTOCOL_VERSION,
+};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequest, RouterRequestKind, RouterResponse,
     RouterResult, SessionAddress, SessionSelector,
@@ -55,6 +59,7 @@ use koshi_ipc::router::{
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
 use koshi_test_support::fixtures::start_program_process;
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use tempfile::TempDir;
@@ -509,9 +514,8 @@ pub fn write_test_config(home_directory: &Path, config_text: &str) {
 
 /// The `koshi` binary at `binary_path`, set to keep its files under
 /// `home_directory` rather than in the developer's own directories, and stripped
-/// of the pane identity so it runs as a CLI outside any session, and of
-/// `KOSHI_REMOTE_SECRET`. Standard input is closed, and both output streams are
-/// pipes the test reads. The runtime directory the child serves is
+/// of the pane identity so it runs as a CLI outside any session. Standard input
+/// is closed, and both output streams are pipes the test reads. The runtime directory the child serves is
 /// [`resolve_runtime_directory_under_home`].
 ///
 /// `HOME` and `USERPROFILE` name `home_directory`. On Unix other than macOS,
@@ -555,8 +559,8 @@ pub fn build_koshi_command_at(binary_path: &Path, home_directory: &Path) -> Comm
 /// `AppData\Roaming` and `AppData\Local` inside it. Removed on every
 /// platform: the pane identity variables a pane carries (`KOSHI`,
 /// `KOSHI_SESSION_ID`, `KOSHI_CLIENT_ID`, `KOSHI_PANE_ID`,
-/// `KOSHI_SOCKET`), `KOSHI_REMOTE_SECRET`, `KOSHI_REJOIN_CLIENT_ID`
-/// and `KOSHI_REJOIN_TOKEN`, so `InSessionContext::from_env` finds no
+/// `KOSHI_SOCKET`), `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT`,
+/// `KOSHI_REJOIN_CLIENT_ID` and `KOSHI_REJOIN_TOKEN`, so `InSessionContext::from_env` finds no
 /// `KOSHI` marker. On Unix also `ENV`, `BASH_ENV` and `ZDOTDIR`.
 ///
 /// One caller applies the sets to a `Command`; a caller whose spawn
@@ -624,7 +628,7 @@ pub fn build_koshi_child_environment(
         "KOSHI_CLIENT_ID",
         "KOSHI_PANE_ID",
         "KOSHI_SOCKET",
-        "KOSHI_REMOTE_SECRET",
+        "KOSHI_REJOIN_CERTIFICATE_FINGERPRINT",
         "KOSHI_REJOIN_CLIENT_ID",
         "KOSHI_REJOIN_TOKEN",
     ];
@@ -823,8 +827,8 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 ///
 /// `koshi.kdl` holds `version 2`, a free loopback port as `remote-listen`, and
 /// then `remote_config_text`, such as `remote-reconnect #false` and a line
-/// break. The port is found by binding port `0` and releasing it, and another
-/// program can take it before the router binds it. A router that answers the
+/// break. Another program can take the port before the router binds it. A router
+/// that answers the
 /// switch with anything else than `RemotePortOpen` is ended, and the next try
 /// writes a new port.
 ///
@@ -838,10 +842,7 @@ pub fn start_router_with_remote_access(
 ) -> (RunningRouter, Connection, SocketAddr, String) {
     let mut last_router_result = None;
     for _ in 0..MAX_ADDRESS_ATTEMPT_COUNT {
-        let remote_listen_address = TcpListener::bind("127.0.0.1:0")
-            .expect("a free loopback port")
-            .local_addr()
-            .expect("the free port's address can be read");
+        let remote_listen_address = find_unassigned_loopback_address();
         write_test_config(
             home_directory,
             &format!(
@@ -880,6 +881,68 @@ pub fn start_router_with_remote_access(
         "remote access was not switched on in {MAX_ADDRESS_ATTEMPT_COUNT} tries; \
          the last answer was {last_router_result:?}"
     );
+}
+
+/// Let a device in on `scope` under the name `identity`: make an invite, use it
+/// on the remote port as `koshi join --invite` does, and hand back the lasting
+/// secret of the device. The remote port must be open.
+///
+/// `previous_token` is the secret the device held before. Its grant ends.
+///
+/// # Panics
+/// When the router makes no invite, or the invite gives no grant.
+pub fn grant_device_access(
+    router_connection: &mut Connection,
+    identity: &str,
+    scope: TokenScope,
+    previous_token: Option<&ConnectionToken>,
+) -> ConnectionToken {
+    let invite_result = send_router_request(
+        router_connection,
+        RouterRequestKind::CreateInvite {
+            invited_identity: Some(identity.to_string()),
+            scope,
+            expires_in: None,
+        },
+    );
+    let RouterResult::InviteCreated { invite_secret } = invite_result else {
+        panic!("the invite was answered with {invite_result:?}");
+    };
+    let port_result = send_router_request(
+        router_connection,
+        RouterRequestKind::OpenConfiguredRemotePort {
+            is_default_port_approved: false,
+        },
+    );
+    let RouterResult::RemotePortOpen { remote_port, .. } = port_result else {
+        panic!("the port was answered with {port_result:?}");
+    };
+    let granted_token = ConnectionToken::generate();
+    let opening_answer = open_remote_connection(
+        &[remote_port.remote_listen_address.to_string()],
+        &remote_port.certificate_fingerprint,
+        &RemoteClientFrame::RedeemInvite {
+            minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
+            maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+            invite_secret,
+            device_name: identity.to_string(),
+            granted_token_hash: hash_connection_token(&granted_token),
+            previous_token_hash: previous_token.map(hash_connection_token),
+        },
+        WAIT_DURATION,
+        None,
+        None,
+        || {},
+    )
+    .expect("the remote port answers")
+    .opening_answer;
+    assert_eq!(
+        opening_answer,
+        RemoteServerFrame::InviteRedeemed {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        }
+    );
+    granted_token
 }
 
 /// Ask the router for a new session and hand back where it listens.
@@ -1042,18 +1105,31 @@ pub fn format_client_exit(running_client: &mut RunningClient) -> Option<String> 
     ))
 }
 
-/// Poll the overview of session `session_id` in `runtime_directory` every
-/// [`POLL_INTERVAL_DURATION`] until it lists `client_count` attached clients.
-///
-/// # Panics
-/// When the overview cannot be read, or lists another count after
-/// [`WAIT_DURATION`]. The message names how `running_client` exited, when it
-/// has.
+/// [`wait_for_client_count`] for a client that runs with pipes. The message of
+/// the panic names how `running_client` exited, when it has.
 pub fn wait_for_attached_client_count(
     runtime_directory: &Path,
     session_id: SessionId,
     client_count: usize,
     running_client: &mut RunningClient,
+) {
+    wait_for_client_count(runtime_directory, session_id, client_count, || {
+        format_client_exit(running_client)
+            .unwrap_or_else(|| "the client is still running".to_string())
+    });
+}
+
+/// Poll the overview of session `session_id` in `runtime_directory` every
+/// [`POLL_INTERVAL_DURATION`] until it lists `client_count` attached clients.
+///
+/// # Panics
+/// When the overview cannot be read, or lists another count after
+/// [`WAIT_DURATION`]. The message ends with what `describe_client` gives.
+pub fn wait_for_client_count(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    client_count: usize,
+    mut describe_client: impl FnMut() -> String,
 ) {
     let wait_deadline = Instant::now() + WAIT_DURATION;
     loop {
@@ -1072,14 +1148,13 @@ pub fn wait_for_attached_client_count(
             Instant::now() < wait_deadline,
             "session {session_id} lists {} clients, not {client_count}; {}",
             session_overview.clients.len(),
-            format_client_exit(running_client)
-                .unwrap_or_else(|| "the client is still running".to_string())
+            describe_client()
         );
         std::thread::sleep(POLL_INTERVAL_DURATION);
     }
 }
 
-/// Wait until `running_client`, a `koshi attach` whose output is a pipe, writes
+/// Wait until `running_client`, a `koshi join` whose output is a pipe, writes
 /// the first byte of its output. The client paints only after it reads the
 /// answer to its attach. The session lists the client before that.
 ///
@@ -1267,6 +1342,7 @@ pub fn build_saved_server(
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 

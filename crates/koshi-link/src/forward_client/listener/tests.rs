@@ -2,6 +2,8 @@
 //! a stop or a local close takes, and that their sockets are closed when
 //! the call returns.
 
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
+
 use super::*;
 
 /// A listener set with no connection.
@@ -9,16 +11,20 @@ fn build_test_listeners() -> ActiveForwardListeners {
     ActiveForwardListeners::new(Arc::new(ForwardConnectionHolder::new()))
 }
 
-/// Bind `listen_end` on this machine and hold it as the forward
-/// `forward_id`. Returns the listen end with its bound port filled in.
+/// Listen on a loopback port no other test takes, and hold the listener as the
+/// forward `forward_id`. Returns its listen end.
 fn hold_viewer_forward(
     listeners: &mut ActiveForwardListeners,
     forward_id: u64,
-    listen_end: &ForwardListenEnd,
 ) -> ForwardListenEnd {
-    let (bound_listen_end, bound_listener) =
-        bind_viewer_listen_end(ForwardDirection::ViewerListen, listen_end)
-            .expect("the loopback listen end binds");
+    let (bound_listen_end, bound_listener) = bind_viewer_listen_end(
+        ForwardDirection::ViewerListen,
+        &ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: find_unassigned_loopback_address().port(),
+        },
+    )
+    .expect("the loopback listen end binds");
     listeners.insert_started_forward(
         &RegisteredForward {
             forward_id,
@@ -46,14 +52,7 @@ fn read_tcp_port(listen_end: &ForwardListenEnd) -> u16 {
 #[test]
 fn a_stopped_viewer_listener_frees_its_port_before_the_stop_returns() {
     let mut listeners = build_test_listeners();
-    let bound_listen_end = hold_viewer_forward(
-        &mut listeners,
-        7,
-        &ForwardListenEnd::Tcp {
-            bind_address: None,
-            port: 0,
-        },
-    );
+    let bound_listen_end = hold_viewer_forward(&mut listeners, 7);
 
     assert_eq!(listeners.stop_viewer_listeners(&bound_listen_end), vec![7]);
 
@@ -74,14 +73,7 @@ fn a_stopped_viewer_listener_frees_its_port_before_the_stop_returns() {
 #[test]
 fn a_stop_takes_only_the_listener_on_the_named_listen_end() {
     let mut listeners = build_test_listeners();
-    let automatic_listen_end = hold_viewer_forward(
-        &mut listeners,
-        7,
-        &ForwardListenEnd::Tcp {
-            bind_address: None,
-            port: 0,
-        },
-    );
+    let automatic_listen_end = hold_viewer_forward(&mut listeners, 7);
     let same_port_listen_end = ForwardListenEnd::Tcp {
         bind_address: Some("127.0.0.2".to_string()),
         port: read_tcp_port(&automatic_listen_end),
@@ -117,14 +109,7 @@ fn a_stop_takes_only_the_listener_on_the_named_listen_end() {
 #[test]
 fn a_local_close_returns_the_spec_of_each_listener_it_stopped() {
     let mut listeners = build_test_listeners();
-    let bound_listen_end = hold_viewer_forward(
-        &mut listeners,
-        7,
-        &ForwardListenEnd::Tcp {
-            bind_address: None,
-            port: 0,
-        },
-    );
+    let bound_listen_end = hold_viewer_forward(&mut listeners, 7);
 
     assert_eq!(listeners.close_forward_local(8), Vec::new());
     assert_eq!(
@@ -144,22 +129,8 @@ fn a_local_close_returns_the_spec_of_each_listener_it_stopped() {
 #[test]
 fn closing_every_listener_frees_each_port_before_it_returns() {
     let mut listeners = build_test_listeners();
-    let first_listen_end = hold_viewer_forward(
-        &mut listeners,
-        7,
-        &ForwardListenEnd::Tcp {
-            bind_address: None,
-            port: 0,
-        },
-    );
-    let second_listen_end = hold_viewer_forward(
-        &mut listeners,
-        8,
-        &ForwardListenEnd::Tcp {
-            bind_address: None,
-            port: 0,
-        },
-    );
+    let first_listen_end = hold_viewer_forward(&mut listeners, 7);
+    let second_listen_end = hold_viewer_forward(&mut listeners, 8);
 
     listeners.close_all_listeners();
 

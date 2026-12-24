@@ -41,6 +41,7 @@ fn make_saved_server(certificate_fingerprint: Option<String>) -> SavedServer {
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 
@@ -375,6 +376,7 @@ fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
         certificate_fingerprint: Some(fake_desk.certificate_fingerprint.clone()),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 

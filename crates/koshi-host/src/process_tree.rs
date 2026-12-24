@@ -153,7 +153,7 @@ pub fn is_koshi_executable_name(executable_name: &str) -> bool {
 ///    below it, leaves the process out.
 ///
 /// Example: session process 5000 runs `zsh` 5001. `zsh` runs `sleep` 5002 and
-/// `koshi attach` 5003, and 5003 started a router 5004. The result holds 5001
+/// `koshi join` 5003, and 5003 started a router 5004. The result holds 5001
 /// and 5002.
 ///
 /// Example: `zsh` 5001 leads POSIX session 5001. A subshell of `zsh` started

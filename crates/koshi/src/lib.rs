@@ -72,17 +72,21 @@ pub mod folder_cmd;
 /// process.
 pub mod forward_cmd;
 
-/// The `koshi invite` command: print one code that lets one device in, and
-/// cancel the codes that no device has used.
+/// The `koshi invite` command: print one code that lets one device in, cancel
+/// the codes that no device has used, and list and stop the grants.
 pub mod invite;
 
-/// The `koshi remote` commands: list, forget and re-secret the servers this
+/// The `koshi join --invite` command: take the code of `koshi invite` on another
+/// machine, save that machine, and open its sessions.
+pub mod join;
+
+/// The `koshi remote` commands: change, list and forget the servers this
 /// machine has saved.
 pub mod remote_cmd;
 
-/// The `koshi share` commands: grant, revoke and list the remote access
-/// tokens this machine has handed out.
-pub mod share;
+/// The remote access of this machine: the port other machines connect to, and
+/// the grants that let them in.
+mod remote_access;
 
 /// Which running session a command goes to: in-session fast path, explicit
 /// `--session`/`--tab`/`--pane`/`--client` targets, and the count rule.

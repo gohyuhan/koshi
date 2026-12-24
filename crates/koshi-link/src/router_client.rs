@@ -52,7 +52,10 @@ use crate::ipc_client::{
     REFUSED_SERVER_RESTART_START_WAIT_DURATION, REFUSED_TOKEN_ADVERTISE_WAIT_DURATION,
     RESTART_POLL_INTERVAL_DURATION,
 };
-use crate::rejoin_claim::{REJOIN_CLIENT_ID_VARIABLE_NAME, REJOIN_TOKEN_VARIABLE_NAME};
+use crate::rejoin_claim::{
+    REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME, REJOIN_CLIENT_ID_VARIABLE_NAME,
+    REJOIN_TOKEN_VARIABLE_NAME,
+};
 use crate::server_build::{find_refusing_server_build, ProgramFileMatch, RefusingServerBuild};
 use crate::talk::{self, build_ipc_unavailable_error, RouterHelloAnswer};
 
@@ -1011,8 +1014,9 @@ fn spawn_router_detached(
 /// The command `<program_path> serve-router --runtime-dir <runtime_directory>`,
 /// with `--wait-for-lock` last when `should_wait_for_lock` holds,
 /// detached as [`spawn_router_detached`] states. It runs with this process's
-/// environment minus [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and
-/// [`REJOIN_TOKEN_VARIABLE_NAME`]. No session the router starts, and no pane
+/// environment minus [`REJOIN_CLIENT_ID_VARIABLE_NAME`],
+/// [`REJOIN_TOKEN_VARIABLE_NAME`] and
+/// [`REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME`]. No session the router starts, and no pane
 /// in it, receives them.
 fn build_router_command(
     program_path: &Path,
@@ -1025,6 +1029,7 @@ fn build_router_command(
         .arg(RUNTIME_DIRECTORY_FLAG)
         .arg(runtime_directory)
         .env_remove(REJOIN_CLIENT_ID_VARIABLE_NAME)
+        .env_remove(REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME)
         .env_remove(REJOIN_TOKEN_VARIABLE_NAME);
     if should_wait_for_lock {
         router_command.arg(WAIT_FOR_LOCK_FLAG);

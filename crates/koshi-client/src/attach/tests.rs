@@ -1,4 +1,4 @@
-//! Tests for the attached client: which session a bare `koshi attach` settles
+//! Tests for the attached client: which session a bare `koshi join` settles
 //! on from a listing, that joining by id asks the router nothing, how one frame
 //! read from the event stream decides whether the loop keeps reading and, when
 //! it does not, how it ended, and the mouse path — what the pile folds to, what
@@ -754,6 +754,7 @@ pub(crate) fn build_test_server_handle(server_address: &str) -> SavedServerHandl
     SavedServerHandle::from_store_directory(
         PathBuf::from("/koshi-test-missing-data-directory"),
         ServerAddresses::from_single_address(server_address.to_string()),
+        None,
     )
 }
 
@@ -797,7 +798,7 @@ fn a_death_reports_the_cause_and_how_to_reattach() {
         format!(
             "the session ended unexpectedly\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`"
+             reattach with `koshi join {session_id}`"
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -2993,7 +2994,7 @@ fn a_restart_this_client_cannot_come_back_from_reports_the_restart_and_the_attac
         format!(
             "the session restarted and this client could not reconnect to it\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`"
+             reattach with `koshi join {session_id}`"
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3016,7 +3017,7 @@ fn a_restart_whose_new_image_refuses_this_client_reports_the_refusal_and_the_att
         format!(
             "the session restarted and refused this client: IPC unavailable: this session holds \
              no such client\n  run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`"
+             reattach with `koshi join {session_id}`"
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3323,7 +3324,7 @@ fn a_restart_into_an_incompatible_build_with_no_client_path_reports_the_attach_c
             "the session restarted into another koshi build, and this client could not \
              reconnect to the session: this client could not read the path it was started from\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`"
+             reattach with `koshi join {session_id}`"
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3356,7 +3357,7 @@ fn a_restart_into_an_incompatible_build_whose_client_path_cannot_start_reports_w
             "the session restarted into another koshi build, and this client could not \
              reconnect to the session: could not start {}: {expected_start_error}\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`",
+             reattach with `koshi join {session_id}`",
             missing_executable_path.display()
         )
     );
@@ -3382,16 +3383,20 @@ fn the_attach_command_runs_the_client_executable_with_the_session_id_and_no_pane
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<String>>(),
-        vec![String::from("attach"), session_id.to_string()]
+        vec![String::from("join"), session_id.to_string()]
     );
     assert_eq!(
         attach_command.get_envs().collect::<Vec<_>>(),
         vec![
             (std::ffi::OsStr::new("KOSHI"), None),
+            (
+                std::ffi::OsStr::new("KOSHI_REJOIN_CERTIFICATE_FINGERPRINT"),
+                None,
+            ),
             (std::ffi::OsStr::new("KOSHI_REJOIN_CLIENT_ID"), None),
             (std::ffi::OsStr::new("KOSHI_REJOIN_TOKEN"), None),
         ],
-        "the command removes the pane marker and both rejoin variables, and sets none"
+        "the command removes the pane marker and every rejoin variable, and sets none"
     );
 }
 
@@ -3416,13 +3421,17 @@ fn the_attach_command_carries_the_claim_in_the_environment_and_not_in_its_argume
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<String>>(),
-        vec![String::from("attach"), session_id.to_string()]
+        vec![String::from("join"), session_id.to_string()]
     );
     let client_id_text = client_id.to_string();
     assert_eq!(
         attach_command.get_envs().collect::<Vec<_>>(),
         vec![
             (std::ffi::OsStr::new("KOSHI"), None),
+            (
+                std::ffi::OsStr::new("KOSHI_REJOIN_CERTIFICATE_FINGERPRINT"),
+                None,
+            ),
             (
                 std::ffi::OsStr::new("KOSHI_REJOIN_CLIENT_ID"),
                 Some(std::ffi::OsStr::new(&client_id_text)),
@@ -3436,7 +3445,7 @@ fn the_attach_command_carries_the_claim_in_the_environment_and_not_in_its_argume
 }
 
 #[test]
-fn the_attach_command_of_a_remote_session_names_every_known_address() {
+fn the_attach_command_of_a_remote_session_names_every_known_address_and_the_certificate() {
     let session_id = SessionId::new();
     let server_addresses = ServerAddresses::try_from(vec![
         "192.0.2.20:7654".to_string(),
@@ -3449,6 +3458,7 @@ fn the_attach_command_of_a_remote_session_names_every_known_address() {
             saved_server_handle: SavedServerHandle::from_store_directory(
                 PathBuf::from("/koshi-test-missing-data-directory"),
                 server_addresses,
+                Some("ab".repeat(32)),
             ),
         },
         session_id,
@@ -3461,10 +3471,23 @@ fn the_attach_command_of_a_remote_session_names_every_known_address() {
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<String>>(),
         vec![
-            String::from("attach"),
+            String::from("join"),
             String::from("--remote"),
             String::from("192.0.2.20:7654,[2001:db8::7]:7654"),
             session_id.to_string(),
+        ]
+    );
+    let certificate_fingerprint = "ab".repeat(32);
+    assert_eq!(
+        attach_command.get_envs().collect::<Vec<_>>(),
+        vec![
+            (std::ffi::OsStr::new("KOSHI"), None),
+            (
+                std::ffi::OsStr::new("KOSHI_REJOIN_CERTIFICATE_FINGERPRINT"),
+                Some(std::ffi::OsStr::new(&certificate_fingerprint)),
+            ),
+            (std::ffi::OsStr::new("KOSHI_REJOIN_CLIENT_ID"), None),
+            (std::ffi::OsStr::new("KOSHI_REJOIN_TOKEN"), None),
         ]
     );
 }
@@ -3668,6 +3691,7 @@ fn a_viewer_whose_build_is_refused_ends_its_forwards_before_the_attachment_ends(
             saved_server_handle: SavedServerHandle::from_store_directory(
                 data_directory.path().to_path_buf(),
                 ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+                None,
             ),
         },
         SessionId::new(),
@@ -3712,14 +3736,15 @@ fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
                 saved_server_handle: SavedServerHandle::from_store_directory(
                     data_directory.path().to_path_buf(),
                     ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+                    None,
                 ),
             },
             session_id
         ),
         format!(
-            "with the newer koshi, run `koshi attach --remote laptop.local:7654` to see that \
+            "with the newer koshi, run `koshi join --remote laptop.local:7654` to see that \
              server's sessions; if session {session_id} is among them, reattach with \
-             `koshi attach --remote laptop.local:7654 {session_id}`"
+             `koshi join --remote laptop.local:7654 {session_id}`"
         )
     );
 }
@@ -3962,7 +3987,7 @@ fn the_way_back_to_another_users_session_names_its_owner() {
         build_reattach_instructions(&home, session_id),
         format!(
             "run `koshi list-sessions`; if session {session_id} is still listed, reattach with \
-             `koshi attach 1001/{session_id}`"
+             `koshi join 1001/{session_id}`"
         )
     );
 }

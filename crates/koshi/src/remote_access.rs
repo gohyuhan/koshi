@@ -1,38 +1,23 @@
-//! The `koshi share` commands: hand one identity a remote access token, stop
-//! the tokens an identity holds, and list the grants this machine has made.
+//! The remote access of this machine: the port other machines connect to, and
+//! the grants that let them in. [`invite`](crate::invite) runs all of it.
 //!
-//! Every verb reaches the router over the control plane, and the router is the
-//! only writer of the token store. A `--session` flag names the one session a
-//! grant reaches. The session is resolved here, through the same targeting the
-//! discovery queries use: a name that matches no running session, or two of
-//! them, is refused before the router is asked anything.
+//! Every request goes to the router over the control plane, and the router is
+//! the only writer of the token store. A `--session` flag is resolved here,
+//! through the targeting that the discovery queries use: a name that matches no
+//! running session, or two of them, is refused before the router is asked.
 //!
-//! A grant and `koshi share open` then make this machine reachable, in one
-//! step that [`invite`](crate::invite) takes too. The router reads its own `koshi.kdl`, opens the port on the
-//! address that file names, or moves an open port there, and its open
-//! connections stay. With no address named and no port open, the step asks one
-//! question. On a yes the router opens the port and saves the address in its
-//! `koshi.kdl`. When this koshi reads another `koshi.kdl`, one line on standard
-//! error names both files first. A router that starts while the question waits
-//! and reads another file than the first one gets a line of its own.
+//! The router reads its own `koshi.kdl`, opens the port on the address that file
+//! names, or moves an open port there, and its open connections stay. With no
+//! address named and no port open, this koshi asks one question. On a yes the
+//! router opens the port and saves the address in its `koshi.kdl`. When this
+//! koshi reads another `koshi.kdl`, one line on standard error names both files
+//! first. A router that starts while the question waits and reads another file
+//! than the first one gets a line of its own.
 //!
-//! The token of a grant is minted before that step: a grant that fails opens
-//! no port. A granted token stands from the moment it is minted. Its secret is
-//! printed once, whatever the step does, and nothing prints it again.
-//!
-//! `koshi share open` mints no token, and prints the connect commands a grant
-//! prints. On a port that is already open on the named address it opens
-//! nothing and prints the same commands, fingerprint included.
-//!
-//! A verb run outside every pane is never refused, the revoke that cuts a live
-//! connection included. A verb run in a pane is refused while any client is
-//! attached to that pane's session from another machine.
-//!
-//! A revoke naming one session, for an identity that also holds a host-wide
+//! A revoke of one session's grant, for an identity that also holds a host-wide
 //! grant, asks before it stops anything: a yes stops both grants, a no stops
 //! neither.
 
-use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -43,7 +28,6 @@ use koshi_core::event::RejectReason;
 use koshi_core::ids::SessionId;
 use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses::{self, HostAddress};
-use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{
     is_bound_to_configured_address, RemoteAddressSave, RemoteListenSetting, RemotePort,
@@ -51,13 +35,13 @@ use koshi_ipc::router::{
 };
 use koshi_ipc::wire::WireName;
 
-use crate::cli::{Expiry, SessionReference, ShareCommand};
+use crate::cli::SessionReference;
 use crate::output::{ConnectTarget, RemoteListenNote, RemoteReady};
 use crate::{output, prompt, targeting};
 use koshi_link::config::APP_CONFIG_FILE_NAME;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
-use koshi_link::{ipc_client, router_client};
+use koshi_link::router_client;
 use koshi_pty::working_directory::get_local_hostname;
 
 #[cfg(test)]
@@ -71,8 +55,8 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
         .any(|client_discovery| matches!(client_discovery.origin, ClientOrigin::Remote { .. }))
 }
 
-/// Refuse `koshi <command_name>`, `share` or `invite`, run in a pane of a
-/// session that a client on another machine is attached to.
+/// Refuse `koshi invite` run in a pane of a session that a client on another
+/// machine is attached to.
 ///
 /// `in_session_context` is the pane environment the calling CLI inherited.
 /// [`refuse_in_watched_pane`] calls this only when it has one; a run outside
@@ -86,40 +70,41 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
 /// `fetch_session_overview` fails, an answer that does not decode included.
 /// Nothing is read from or written to the token store.
 fn refuse_while_watched_from_another_machine(
-    command_name: &str,
     in_session_context: &InSessionContext,
     fetch_session_overview: impl FnOnce(SessionId) -> Result<SessionOverview, CliError>,
 ) -> Result<(), CliError> {
-    let session_overview = fetch_session_overview(in_session_context.session_id)
-        .map_err(|overview_error| CliError::CommandRejected {
-        reason: RejectReason::Unauthorized,
-        help: Some(format!(
+    let session_overview =
+        fetch_session_overview(in_session_context.session_id).map_err(|overview_error| {
+            CliError::CommandRejected {
+                reason: RejectReason::Unauthorized,
+                help: Some(format!(
             "this session could not say who is attached to it, so whether anyone sees this \
-             pane from another machine is unknown: {overview_error}. Run `koshi {command_name}` from a \
+             pane from another machine is unknown: {overview_error}. Run `koshi invite` from a \
              terminal outside koshi."
         )),
-    })?;
+            }
+        })?;
     if !has_client_from_another_machine(&session_overview.clients) {
         return Ok(());
     }
     Err(CliError::CommandRejected {
         reason: RejectReason::Unauthorized,
-        help: Some(format!(
+        help: Some(
             "someone is attached to this session from another machine, and they see this \
-             pane. Run `koshi {command_name}` from a terminal outside koshi."
-        )),
+             pane. Run `koshi invite` from a terminal outside koshi."
+                .to_string(),
+        ),
     })
 }
 
-/// Refuse `koshi <command_name>`, `share` or `invite`, when it runs in a pane
-/// that a client on another machine can see. `in_session_context` is `None` for
-/// a run outside every pane, which is never refused.
+/// Refuse `koshi invite` when it runs in a pane that a client on another machine
+/// can see. `in_session_context` is `None` for a run outside every pane, which
+/// is never refused.
 ///
 /// # Errors
 /// [`CliError::CommandRejected`], as
 /// [`refuse_while_watched_from_another_machine`] states.
 pub(crate) fn refuse_in_watched_pane(
-    command_name: &str,
     in_session_context: Option<&InSessionContext>,
     runtime_directory: &Path,
 ) -> Result<(), CliError> {
@@ -127,7 +112,7 @@ pub(crate) fn refuse_in_watched_pane(
         return Ok(());
     };
     // The pane's own session advertises in this user's runtime directory.
-    refuse_while_watched_from_another_machine(command_name, in_session_context, |session_id| {
+    refuse_while_watched_from_another_machine(in_session_context, |session_id| {
         koshi_link::discovery::fetch_session_overview(
             runtime_directory,
             None,
@@ -161,116 +146,6 @@ pub(crate) fn open_remote_access(
     )
 }
 
-/// Run one `share` verb: resolve the scope it names, ask the router, and
-/// print the rendered answer.
-///
-/// A grant with no `--session` reaches every session on this machine; a
-/// revoke or a listing with no `--session` covers every scope. A router that
-/// refuses the request is [`CliError::Runtime`] carrying the router's own
-/// message. `config_directory` holds the `koshi.kdl` this koshi reads. A grant
-/// and an open compare its path with the path of the router's file, as
-/// `resolve_remote_access_ready` states. A `config_directory` of `None` names no
-/// file.
-///
-/// An open that leaves the port shut prints nothing on standard output and is
-/// [`CliError::Runtime`] carrying the block [`output::render_remote_ready`]
-/// gives, without its last newline.
-pub fn run_share_command(
-    command: &ShareCommand,
-    in_session_context: Option<&InSessionContext>,
-    config_directory: Option<&Path>,
-) -> Result<(), CliError> {
-    let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    refuse_in_watched_pane("share", in_session_context, &runtime_directory)?;
-    match command {
-        ShareCommand::Grant {
-            identity,
-            session_reference,
-            token_expiry,
-        } => {
-            let token_scope = resolve_token_scope(&runtime_directory, session_reference.as_ref())?
-                .unwrap_or(TokenScope::HostWide);
-            let expiration_duration = match token_expiry {
-                Expiry::After(expiration_duration) => Some(*expiration_duration),
-                Expiry::Never => None,
-            };
-            let router_request_kind = RouterRequestKind::GrantToken {
-                identity: identity.clone(),
-                scope: token_scope.clone(),
-                expires_in: expiration_duration,
-            };
-            match router_client::submit_router_request(&runtime_directory, router_request_kind)? {
-                RouterResult::Granted {
-                    connection_token,
-                    has_replaced_active_grant,
-                } => {
-                    let mut output_writer = io::stdout();
-                    write_share_grant(
-                        &mut output_writer,
-                        &connection_token,
-                        identity,
-                        &token_scope,
-                        has_replaced_active_grant,
-                        || open_remote_access(&runtime_directory, config_directory),
-                    )
-                    .map_err(|write_error| CliError::Runtime {
-                        detail: format!("the grant could not be printed: {write_error}"),
-                    })
-                }
-                unexpected_router_result => Err(build_router_refusal(&unexpected_router_result)),
-            }
-        }
-        ShareCommand::Open => {
-            let remote_ready = open_remote_access(&runtime_directory, config_directory)?;
-            let rendered_remote_ready = output::render_remote_ready(None, &remote_ready);
-            match remote_ready {
-                RemoteReady::On { .. } => {
-                    print!("{rendered_remote_ready}");
-                    Ok(())
-                }
-                RemoteReady::NoTerminal { .. } | RemoteReady::Off | RemoteReady::Blocked { .. } => {
-                    Err(CliError::Runtime {
-                        detail: rendered_remote_ready.trim_end().to_string(),
-                    })
-                }
-            }
-        }
-        ShareCommand::Revoke {
-            identity,
-            session_reference,
-        } => {
-            let token_scope = resolve_token_scope(&runtime_directory, session_reference.as_ref())?;
-            revoke_share_grants(
-                identity,
-                token_scope.as_ref(),
-                prompt::read_yes_answer,
-                |router_request_kind| {
-                    router_client::submit_router_request(&runtime_directory, router_request_kind)
-                },
-            )
-        }
-        ShareCommand::List {
-            session_reference,
-            output_format,
-        } => {
-            let token_scope = resolve_token_scope(&runtime_directory, session_reference.as_ref())?;
-            match router_client::submit_router_request(
-                &runtime_directory,
-                RouterRequestKind::ListTokens { scope: token_scope },
-            )? {
-                RouterResult::Tokens(token_entries) => {
-                    print!(
-                        "{}",
-                        output::render_share_list(&token_entries, *output_format)
-                    );
-                    Ok(())
-                }
-                unexpected_router_result => Err(build_router_refusal(&unexpected_router_result)),
-            }
-        }
-    }
-}
-
 /// Stop the grants `identity` holds, narrowed to one session when `token_scope`
 /// names one, and print what stopped.
 ///
@@ -295,7 +170,7 @@ pub fn run_share_command(
 /// refusal of the second revoke prints what the first one stopped, then reports
 /// that the host-wide grant is still standing and names the command that stops
 /// it.
-fn revoke_share_grants(
+pub(crate) fn revoke_grants(
     identity: &str,
     token_scope: Option<&TokenScope>,
     confirm_revoke: impl FnOnce(&str) -> bool,
@@ -304,7 +179,7 @@ fn revoke_share_grants(
     let Some(session_scope @ TokenScope::Session(_)) = token_scope else {
         print!(
             "{}",
-            output::render_share_revoke(&revoke_token_scope(
+            output::render_revoked_grants(&revoke_token_scope(
                 &mut request_router,
                 identity,
                 token_scope,
@@ -315,7 +190,7 @@ fn revoke_share_grants(
     if !has_active_host_wide_grant(&mut request_router, identity)? {
         print!(
             "{}",
-            output::render_share_revoke(&revoke_token_scope(
+            output::render_revoked_grants(&revoke_token_scope(
                 &mut request_router,
                 identity,
                 Some(session_scope),
@@ -339,15 +214,15 @@ fn revoke_share_grants(
                 .into_iter()
                 .chain(revoked_host_wide_scopes)
                 .collect();
-            print!("{}", output::render_share_revoke(&revoked_scopes));
+            print!("{}", output::render_revoked_grants(&revoked_scopes));
             Ok(())
         }
         Err(host_wide_revoke_error) => {
-            print!("{}", output::render_share_revoke(&revoked_session_scopes));
+            print!("{}", output::render_revoked_grants(&revoked_session_scopes));
             Err(CliError::Runtime {
                 detail: format!(
                     "{identity}'s host-wide grant is still standing, and still reaches that \
-                     session: {host_wide_revoke_error}\n  run `koshi share revoke {identity}` to stop it"
+                     session: {host_wide_revoke_error}\n  run `koshi invite --revoke {identity}` to stop it"
                 ),
             })
         }
@@ -395,50 +270,7 @@ fn has_active_host_wide_grant(
     }))
 }
 
-/// Write a share grant to `output_writer`: the secret first, then what it can reach.
-///
-/// Writes the secret block, flushes `output_writer`, calls
-/// `resolve_remote_ready`, then writes the block of its answer.
-/// `resolve_remote_ready` may prompt and may fail; nothing it does happens
-/// before the flush. When it fails, its error goes to standard error, and
-/// [`output::UNKNOWN_REMOTE_ACCESS_TEXT`] is written in place of the block.
-///
-/// # Errors
-/// Whatever `output_writer` reports.
-fn write_share_grant<Writer: Write>(
-    output_writer: &mut Writer,
-    connection_token: &ConnectionToken,
-    identity: &str,
-    token_scope: &TokenScope,
-    has_replaced_active_grant: bool,
-    resolve_remote_ready: impl FnOnce() -> Result<RemoteReady, CliError>,
-) -> io::Result<()> {
-    write!(
-        output_writer,
-        "{}",
-        output::render_share_grant(
-            connection_token,
-            identity,
-            token_scope,
-            has_replaced_active_grant,
-        )
-    )?;
-    output_writer.flush()?;
-    match resolve_remote_ready() {
-        Ok(remote_ready) => write!(
-            output_writer,
-            "{}",
-            output::render_remote_ready(Some(identity), &remote_ready)
-        ),
-        Err(remote_ready_error) => {
-            eprintln!("koshi: {remote_ready_error}");
-            write!(output_writer, "{}", output::UNKNOWN_REMOTE_ACCESS_TEXT)
-        }
-    }
-}
-
-/// Make this machine reachable from another machine, and say what a fresh grant
-/// can reach.
+/// Make this machine reachable from another machine, and say how.
 ///
 /// Sends [`RouterRequestKind::OpenConfiguredRemotePort`]. The router decides the
 /// address from its own `koshi.kdl`, opens the port and saves the address, as

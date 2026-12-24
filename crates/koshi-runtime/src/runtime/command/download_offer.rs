@@ -1009,7 +1009,7 @@ impl Server {
     /// terminal whose link dropped stops waiting for it
     /// ([`end_unreturned_client_offers`](Self::end_unreturned_client_offers)).
     ///
-    /// Example: `koshi share revoke alice` on this machine ends the grant
+    /// Example: `koshi invite --revoke alice` on this machine ends the grant
     /// that admitted `alice (laptop)`, whose link the revoke closed. The
     /// offer of `report.pdf` made to it ends with `ReceiverLeft` at the end
     /// of the dispatch pass.

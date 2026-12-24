@@ -3,21 +3,21 @@
 //!
 //! A session runs in one of two homes, and the home is picked before the first
 //! connection opens. A session on this machine is joined over its control
-//! socket: the router turns the value after `koshi attach` into that session's
+//! socket: the router turns the value after `koshi join` into that session's
 //! address, starting a router first when none runs, and the session's endpoint
 //! file holds the token the Hello presents. The Hello and a `Prepare` carrying
 //! the Attach are written back to back, and a `Commit` runs the Attach once
 //! the session answers `Prepared`, so joining costs two round trips.
 //!
 //! A session on another machine is joined over TLS through the server serving
-//! it: `koshi attach --remote <server> [session]` presents the secret that
+//! it: `koshi join --remote <server> [session]` presents the secret that
 //! server saved, only a certificate with the fingerprint saved for that server
 //! is accepted, and the server resolves the session against the sessions that
 //! secret reaches. The server presents that session's endpoint token and writes
 //! the Hello on this client's behalf. From the Attach on, both homes speak the
 //! same frames on the same loop.
 //!
-//! With no value at all, `koshi attach` offers the sessions running for this
+//! With no value at all, `koshi join` offers the sessions running for this
 //! user beside the sessions on every saved server that answered inside one
 //! deadline, and the one picked names both the session and its home.
 //!
@@ -212,7 +212,7 @@ use koshi_ipc::protocol::{
     IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, ViewerOpenOutcome,
     WireMouseAction,
 };
-use koshi_ipc::remote_servers::ServerAddresses;
+use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
@@ -251,11 +251,12 @@ use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::rejoin_claim::{
-    RejoinClaim, REJOIN_CLIENT_ID_VARIABLE_NAME, REJOIN_TOKEN_VARIABLE_NAME,
+    read_rejoin_certificate_fingerprint, RejoinClaim, REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME,
+    REJOIN_CLIENT_ID_VARIABLE_NAME, REJOIN_TOKEN_VARIABLE_NAME,
 };
 use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
 use koshi_link::remote_client::{
-    self, DialError, SavedServerAtAddressError, SavedServerHandle, ServerReference,
+    self, DialError, RemoteLink, SavedServerAtAddressError, SavedServerHandle,
     REMOTE_RESTART_POLL_INTERVAL_DURATION,
 };
 use koshi_link::router_client::{self, submit_router_request};
@@ -280,7 +281,7 @@ mod viewer_socket_request;
 pub(crate) mod tests;
 
 /// The size an attaching client reports when the terminal size cannot be read,
-/// which is what a `koshi attach` with redirected output finds.
+/// which is what a `koshi join` with redirected output finds.
 const FALLBACK_VIEWPORT: Size = Size {
     column_count: 80,
     row_count: 24,
@@ -2187,7 +2188,7 @@ enum AttachmentEnding {
     Restarting,
     /// The session replaced its own process image with a build that refused
     /// this client's protocol version. The koshi at the path this client was
-    /// started from runs `koshi attach <session id>` in this terminal next,
+    /// started from runs `koshi join <session id>` in this terminal next,
     /// asking for the client `rejoin_claim` names.
     RestartedIntoIncompatibleBuild {
         /// The client this viewer was and the resume token its last attach
@@ -2196,7 +2197,7 @@ enum AttachmentEnding {
     },
     /// A remote viewer dialled again and got a refusal that names the build of
     /// this koshi ([`is_build_refusal`]). The koshi now at the path this client
-    /// was started from runs `koshi attach --remote` in this terminal next when
+    /// was started from runs `koshi join --remote` in this terminal next when
     /// it is another program file, asking for the client `rejoin_claim` names.
     /// The session keeps running.
     RemoteRefusedThisBuild {
@@ -3634,7 +3635,7 @@ fn resolve_local_session_target(
 /// ([`RejoinClaim::from_env`]). Variables that do not read log one warning, with
 /// the read error, to the log of the session, and the attach takes a new
 /// client. Example: a client whose session restarted into another build runs
-/// `koshi attach session-<uuid>` with both set, and comes back as the same
+/// `koshi join session-<uuid>` with both set, and comes back as the same
 /// client while the session holds its record.
 pub fn attach_selected_session(
     selector: Option<&str>,
@@ -3671,14 +3672,7 @@ pub fn attach_selected_session(
 /// Join a session on the machine `server` names in this terminal.
 ///
 /// `server` is either the name this machine saved that server under or the
-/// `host:port` it listens on. `certificate_fingerprint_text` names the
-/// fingerprint the certificate of the server must have, as `sha256:` followed
-/// by 64 lowercase hex characters: a server reached for the first time needs
-/// it, and a saved server takes the one it holds and refuses any other.
-/// `save_as` is the name to save the server under: a server reached for the
-/// first time, or a saved server that holds no name, takes it; a saved server
-/// that holds that name already takes it too; a saved server that holds
-/// another name refuses it.
+/// `host:port` it listens on.
 ///
 /// `selector` is a `session-<uuid>` id, a bare UUID, or a session display name,
 /// and the server resolves it against the sessions this machine's secret
@@ -3693,8 +3687,9 @@ pub fn attach_selected_session(
 /// ([`RejoinClaim::from_env`]) and a `selector`, this terminal comes back after
 /// a restart into another koshi build. `server` is
 /// then the addresses of a saved server, separated by commas, and the
-/// attachment follows the saved server that holds any of them. The first attach
-/// asks for that client. A dial that reaches no address, and one that meets a
+/// attachment follows the saved server that holds any of them. When several do,
+/// it is the one with the fingerprint that `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT`
+/// holds. The first attach asks for that client. A dial that reaches no address, and one that meets a
 /// server or a session of an older release, goes out again: after 2 seconds,
 /// then 4, 8, and 8, for up to 120 seconds, and for up to 30 seconds with an
 /// older release.
@@ -3705,17 +3700,11 @@ pub fn attach_selected_session(
 /// [`CliError::Runtime`] when the server does not admit the secret, and when
 /// nothing this secret reaches is running on it. [`CliError::IpcUnavailable`]
 /// when the certificate it presents is not the expected one.
-/// [`CliError::InvalidArgs`] when a server reached for the first time comes
-/// with no fingerprint or a malformed one, when a saved server is given a
-/// fingerprint other than the one it holds, when it holds none, when it
-/// holds a name other than `save_as`, when
-/// [`remote_client::validate_saved_server_name`] refuses `save_as`, when
-/// `KOSHI_REMOTE_SECRET` holds a secret no saved server holds, and when the
-/// addresses of a terminal that comes back are not a [`ServerAddresses`].
+/// [`CliError::InvalidArgs`] when `server` names no saved server or more than one,
+/// when that server holds no fingerprint, and when the addresses of a terminal
+/// that comes back are not a [`ServerAddresses`].
 pub fn attach_remote_session(
     server: &str,
-    certificate_fingerprint_text: Option<&str>,
-    save_as: Option<&str>,
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
@@ -3727,9 +3716,13 @@ pub fn attach_remote_session(
                 .map_err(|addresses_error| CliError::InvalidArgs {
                     detail: addresses_error.to_string(),
                 })?;
+        let certificate_fingerprint = read_rejoin_certificate_fingerprint();
         return attach_home(
             Home::Remote {
-                saved_server_handle: SavedServerHandle::from_user_store(server_addresses)?,
+                saved_server_handle: SavedServerHandle::from_user_store(
+                    server_addresses,
+                    certificate_fingerprint,
+                )?,
             },
             build_session_selector(selector),
             config_directory.as_deref(),
@@ -3737,17 +3730,9 @@ pub fn attach_remote_session(
             rejoin_claim_reading,
         );
     }
-    let server_reference = remote_client::resolve_server(server, certificate_fingerprint_text)?;
+    let saved_server = remote_client::resolve_server(server)?;
     // This connection carries one listing. The attachment below dials its own.
-    let mut dial_progress_line = ProgressLine::from_stderr();
-    let (mut server_connection, saved_server) = remote_client::connect_saved_server(
-        &server_reference,
-        save_as,
-        Some(remote_client::REPLY_TIMEOUT_DURATION),
-        None,
-        Some(&mut dial_progress_line),
-    )?;
-    drop(dial_progress_line);
+    let (mut server_connection, saved_server) = connect_for_listing(&saved_server)?;
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
         None => select_remote_session(
@@ -3759,7 +3744,10 @@ pub fn attach_remote_session(
     drop(server_connection);
     attach_home(
         Home::Remote {
-            saved_server_handle: SavedServerHandle::from_user_store(saved_server.server_addresses)?,
+            saved_server_handle: SavedServerHandle::from_user_store(
+                saved_server.server_addresses,
+                saved_server.certificate_fingerprint,
+            )?,
         },
         session_selector,
         config_directory.as_deref(),
@@ -3768,7 +3756,58 @@ pub fn attach_remote_session(
     )
 }
 
-/// Join the session a bare `koshi attach` picks, from this user's own sessions
+/// Connect to `saved_server`, for a listing of its sessions, as [`remote_client::connect_saved_server`] states. A progress line
+/// on standard error names the stage of the dial.
+fn connect_for_listing(saved_server: &SavedServer) -> Result<(RemoteLink, SavedServer), CliError> {
+    let mut dial_progress_line = ProgressLine::from_stderr();
+    Ok(remote_client::connect_saved_server(
+        saved_server,
+        Some(remote_client::REPLY_TIMEOUT_DURATION),
+        None,
+        Some(&mut dial_progress_line),
+    )?)
+}
+
+/// Join a session on `joined_server`, a saved server that just let this machine
+/// in, in this terminal, as [`attach_remote_session`] does with no session named.
+/// Returns once the terminal has left the
+/// session.
+///
+/// `false`, with nothing attached, when the server runs no session that this
+/// machine reaches.
+///
+/// # Errors
+/// Those of [`attach_remote_session`].
+pub fn attach_joined_server(
+    joined_server: SavedServer,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<bool, CliError> {
+    let (mut server_connection, saved_server) = connect_for_listing(&joined_server)?;
+    let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
+    drop(server_connection);
+    if remote_session_rows.is_empty() {
+        return Ok(false);
+    }
+    let session_selector = select_remote_session(
+        &remote_client::format_saved_server_label(&saved_server),
+        &remote_session_rows,
+    )?;
+    attach_home(
+        Home::Remote {
+            saved_server_handle: SavedServerHandle::from_user_store(
+                saved_server.server_addresses,
+                saved_server.certificate_fingerprint,
+            )?,
+        },
+        session_selector,
+        koshi_paths::resolve_config_directory().as_deref(),
+        loaded_app_config,
+        Ok(None),
+    )?;
+    Ok(true)
+}
+
+/// Join the session a bare `koshi join` picks, from this user's own sessions
 /// and the sessions on every saved server that answered.
 ///
 /// The saved servers are asked through
@@ -3776,7 +3815,7 @@ pub fn attach_remote_session(
 /// which prints one stderr line for each server whose sessions it does not
 /// list, such as a server that refused or did not answer. A picked remote row
 /// is joined through the saved server that listed it, which presents the
-/// secret it holds. `KOSHI_REMOTE_SECRET` is not read.
+/// secret it holds.
 ///
 /// `loaded_app_config` is the `koshi.kdl` read at this process's start. Its
 /// layer names the shared directory other users' sessions are listed from,
@@ -3826,15 +3865,13 @@ fn attach_selected_session_from_listing(
             &reachable_session_rows[remote_session_index]
         }
     };
-    let server_addresses = match remote_client::resolve_listed_server(server_label)? {
-        ServerReference::Saved(saved_server) => saved_server.server_addresses,
-        ServerReference::New { server_address, .. } => {
-            ServerAddresses::from_single_address(server_address)
-        }
-    };
+    let saved_server = remote_client::resolve_server(server_label)?;
     attach_home(
         Home::Remote {
-            saved_server_handle: SavedServerHandle::from_user_store(server_addresses)?,
+            saved_server_handle: SavedServerHandle::from_user_store(
+                saved_server.server_addresses,
+                saved_server.certificate_fingerprint,
+            )?,
         },
         SessionSelector::SessionId(selected_session_row.session_id),
         config_directory,
@@ -3843,7 +3880,7 @@ fn attach_selected_session_from_listing(
     )
 }
 
-/// The session a `koshi attach --remote <server>` with no session named joins,
+/// The session a `koshi join --remote <server>` with no session named joins,
 /// picked from the sessions that server's secret reaches.
 ///
 /// One row is the answer on its own; more than one is printed and the number
@@ -4073,7 +4110,7 @@ fn attach_home(
 /// logged after it.
 ///
 /// `client_executable_watch` watches the path this program was started from,
-/// which [`report_attachment_ending`] runs `koshi attach` from when the session
+/// which [`report_attachment_ending`] runs `koshi join` from when the session
 /// restarted into a build that refused this client's protocol version, and when
 /// a server refused this build and the path holds another program file.
 ///
@@ -4281,7 +4318,7 @@ fn attach_once(
     ));
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
-    // `koshi attach` with redirected output finds, draws at
+    // `koshi join` with redirected output finds, draws at
     // [`FALLBACK_VIEWPORT`], the size this client told the session it has.
     let frame_output = terminal::TerminalOutput::from_terminal_sink(Box::new(io::stdout()));
     let paint_driver = terminal::PaintDriver::from_backend(
@@ -5861,7 +5898,7 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// starts to be written.
 ///
 /// Example — a server saved as `work` at `laptop.local:7654`, renamed `lab`
-/// and given a new secret with `koshi remote edit` after the viewer joined, is
+/// and given a new secret with `koshi join --invite` after the viewer joined, is
 /// dialled with the new secret, and a refusal names `lab`.
 ///
 /// `dial_progress_line`, when given, draws `connecting to <server>…` and
@@ -5899,8 +5936,7 @@ fn dial_remote(
         .refresh_saved_server()
         .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
     let (remote_link, saved_server) = remote_client::connect_saved_server(
-        &ServerReference::Saved(stored_saved_server),
-        None,
+        &stored_saved_server,
         Some(remote_client::JOIN_TIMEOUT_DURATION),
         None,
         dial_progress_line.as_deref_mut(),
@@ -5989,7 +6025,7 @@ fn dial_remote(
 /// [`CliError::CommittedRequestUnanswered`].
 #[allow(clippy::too_many_arguments)]
 fn join_remote_session(
-    remote_link: remote_client::RemoteLink,
+    remote_link: RemoteLink,
     connection_token: ConnectionToken,
     session_selector: &SessionSelector,
     resume_client_id: Option<ClientId>,
@@ -8064,7 +8100,7 @@ static CONSOLE_CLOSE_INCOMING_SENDER: std::sync::Mutex<Option<mpsc::SyncSender<I
 #[cfg(windows)]
 static HAS_RECEIVED_CONSOLE_BREAK: AtomicBool = AtomicBool::new(false);
 
-/// The signals that end `koshi attach` on Linux and macOS.
+/// The signals that end `koshi join` on Linux and macOS.
 #[cfg(unix)]
 const TERMINATION_SIGNALS: [libc::c_int; 4] =
     [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
@@ -9370,7 +9406,7 @@ fn classify_session_event(
 /// way back. A restart whose new image refused this client prints `the session
 /// restarted and refused this client: <refusal>`, then the same way back. On
 /// this machine, a restart into a build that refused this client's protocol
-/// version runs `koshi attach <session id>` from the path that
+/// version runs `koshi join <session id>` from the path that
 /// `client_executable_watch` watches instead, through
 /// [`attach_again_from_client_executable`].
 ///
@@ -9378,7 +9414,7 @@ fn classify_session_event(
 /// then `the session continues without you`, then that same way back. When the
 /// cause names the build of this koshi, the viewer has a claim to come back
 /// with, and `client_executable_watch` finds another program file at its path,
-/// `koshi attach --remote <addresses> <session id>` runs from that path instead.
+/// `koshi join --remote <addresses> <session id>` runs from that path instead.
 ///
 /// A viewer that pressed the quit keybinding with no link prints `left session
 /// <session id> while reconnecting`, then `the session continues without you`,
@@ -9523,10 +9559,11 @@ fn attach_again_from_client_executable(
 }
 
 /// The command that attaches to `session_id` in `home`, run from
-/// `client_executable_path`: `koshi attach <session id>` on this machine, and
-/// `koshi attach --remote <addresses> <session id>` on a server, where
+/// `client_executable_path`: `koshi join <session id>` on this machine, and
+/// `koshi join --remote <addresses> <session id>` on a server, where
 /// `<addresses>` is every address the saved server is known by, separated by
-/// commas. It runs with this process's environment minus the
+/// commas. `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT` holds the fingerprint of the
+/// server when it is known. It runs with this process's environment minus the
 /// [`IN_SESSION_MARKER_VARIABLE_NAME`](koshi_link::in_session::IN_SESSION_MARKER_VARIABLE_NAME),
 /// [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and [`REJOIN_TOKEN_VARIABLE_NAME`]
 /// variables. A client that runs inside a pane of another session attaches to
@@ -9542,7 +9579,9 @@ fn build_attach_command(
     rejoin_claim: Option<&RejoinClaim>,
 ) -> std::process::Command {
     let mut attach_command = std::process::Command::new(client_executable_path);
-    attach_command.arg("attach");
+    attach_command
+        .arg("join")
+        .env_remove(REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME);
     if let Home::Remote {
         saved_server_handle,
     } = home
@@ -9553,6 +9592,14 @@ fn build_attach_command(
                 .list_addresses()
                 .join(","),
         );
+        if let Some(certificate_fingerprint) =
+            saved_server_handle.find_known_certificate_fingerprint()
+        {
+            attach_command.env(
+                REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME,
+                certificate_fingerprint,
+            );
+        }
     }
     attach_command
         .arg(session_id.to_string())
@@ -9619,35 +9666,34 @@ fn run_attach_command(
 ///
 /// A session on this machine reads ``run `koshi list-sessions`; …``. Its
 /// attach command names the user id of a home that holds one, such as
-/// `koshi attach 1001/session-<uuid>`. One on a server names that server in
-/// both commands: `koshi attach --remote my-box` shows that server's sessions.
+/// `koshi join 1001/session-<uuid>`. One on a server names that server in
+/// both commands: `koshi join --remote my-box` shows that server's sessions.
 /// The server is named as the saved-server store names the saved server at
 /// the home's address now: its saved name, else its address. Example — a
 /// server saved as `work` and renamed `lab` while the viewer was attached
-/// reads `koshi attach --remote lab`.
+/// reads `koshi join --remote lab`.
 ///
 /// With no single saved server at its addresses, the way back names the next
 /// step for each [`SavedServerAtAddressError`]:
 ///
 /// - `NotSaved`: ``run `koshi remote list` to find the name that server is
-///   saved under now, then reattach with `koshi attach --remote <server>
-///   <session id>`; if it is not saved, run `koshi share grant` on that
-///   machine, then reattach with the command it prints, giving <session id>
-///   as the session``.
+///   saved under now, then reattach with `koshi join --remote <server>
+///   <session id>`; if it is not saved, run `koshi invite` on that machine,
+///   then `koshi join --invite` on this one``.
 /// - `SavedMoreThanOnce`: ``run `koshi remote list` to see the saved servers
 ///   at <addresses>, keep one of them, then reattach with
-///   `koshi attach --remote <first address> <session id>` ``.
+///   `koshi join --remote <first address> <session id>` ``.
 /// - `StoreUnreadable`: ``once the saved servers can be read, run `koshi
-///   attach --remote <first address>` to see that server's sessions; …``, the
+///   join --remote <first address>` to see that server's sessions; …``, the
 ///   two commands a saved server gets, naming the first address.
-/// - `StoreFromNewerKoshi`: ``with the newer koshi, run `koshi attach --remote
+/// - `StoreFromNewerKoshi`: ``with the newer koshi, run `koshi join --remote
 ///   <first address>` to see that server's sessions; …``, the same two
 ///   commands.
 fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
     match home {
         Home::Local { owner_user_id, .. } => format!(
             "run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {}`",
+             reattach with `koshi join {}`",
             format_session_target(session_id, *owner_user_id)
         ),
         Home::Remote {
@@ -9662,13 +9708,12 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
                 ),
                 Err(SavedServerAtAddressError::NotSaved { .. }) => format!(
                     "run `koshi remote list` to find the name that server is saved under now, \
-                     then reattach with `koshi attach --remote <server> {session_id}`; if it is \
-                     not saved, run `koshi share grant` on that machine, then reattach with the \
-                     command it prints, giving {session_id} as the session"
+                     then reattach with `koshi join --remote <server> {session_id}`; if it is \
+                     not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one"
                 ),
                 Err(SavedServerAtAddressError::SavedMoreThanOnce { .. }) => format!(
                     "run `koshi remote list` to see the saved servers at {known_addresses}, keep \
-                     one of them, then reattach with `koshi attach --remote {first_address} \
+                     one of them, then reattach with `koshi join --remote {first_address} \
                      {session_id}`"
                 ),
                 Err(SavedServerAtAddressError::StoreUnreadable { .. }) => format!(
@@ -9688,13 +9733,13 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
 /// names: the one that shows that server's sessions, and the one that joins
 /// the session.
 ///
-/// Example — `lab` gives ``run `koshi attach --remote lab` to see that
+/// Example — `lab` gives ``run `koshi join --remote lab` to see that
 /// server's sessions; if session <session id> is among them, reattach with
-/// `koshi attach --remote lab <session id>` ``.
+/// `koshi join --remote lab <session id>` ``.
 fn format_remote_reattach_commands(server_label: &str, session_id: SessionId) -> String {
     format!(
-        "run `koshi attach --remote {server_label}` to see that server's sessions; \
+        "run `koshi join --remote {server_label}` to see that server's sessions; \
          if session {session_id} is among them, reattach with \
-         `koshi attach --remote {server_label} {session_id}`"
+         `koshi join --remote {server_label} {session_id}`"
     )
 }

@@ -57,7 +57,7 @@ pub enum FolderOpenPlan {
     /// The folder is already mounted at this path.
     AlreadyMounted(PathBuf),
     /// The folder opens on a worker thread.
-    Start(PreparedFolderMount),
+    Start(Box<PreparedFolderMount>),
 }
 
 /// The inputs one worker thread needs to mount a saved server's folder.
@@ -99,11 +99,11 @@ impl SessionFolderService {
             if !crate::session_folder_mount::has_mount_tool() {
                 return Err(missing_mount_tool_message(&mount_key));
             }
-            Ok(FolderOpenPlan::Start(PreparedFolderMount {
+            Ok(FolderOpenPlan::Start(Box::new(PreparedFolderMount {
                 mount_key,
                 server_identity,
                 saved_server,
-            }))
+            })))
         }
     }
 

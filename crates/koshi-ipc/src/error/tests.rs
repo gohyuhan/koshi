@@ -131,7 +131,7 @@ fn connect_refused_display_names_the_address_and_the_way_out() {
     assert_eq!(
         ipc_error.to_string(),
         "laptop.local:7654 refused the connection: nothing is listening on that port. \
-         if remote access is not enabled on that machine, run `koshi share open` \
+         if remote access is not enabled on that machine, run `koshi invite` \
          there to open the port"
     );
 }
@@ -145,7 +145,7 @@ fn connect_timed_out_display_names_the_address_and_what_to_check() {
         ipc_error.to_string(),
         "connecting to laptop.local:7654 timed out: nothing answered. check that the \
          machine is up, the address and port are right, and the network path \
-         allows it"
+         allows it. if that machine runs a firewall, allow koshi in it"
     );
 }
 
@@ -170,8 +170,8 @@ fn tls_key_exchange_refused_display_names_the_address_the_group_and_the_next_ste
         ipc_error.to_string(),
         "laptop.local:7654 refused koshi's TLS key exchange. koshi connects only with the \
          X25519MLKEM768 key exchange, and every koshi server offers it. check that \
-         laptop.local:7654 is the address and port that `koshi share open` prints on that \
-         machine"
+         laptop.local:7654 is an address of that machine, with the port that `koshi doctor` \
+         prints there"
     );
     assert_eq!(ipc_error.render_sanitized_message(), ipc_error.to_string());
 }
@@ -281,7 +281,7 @@ fn a_remote_file_from_a_newer_koshi_names_both_formats_and_the_koshi_to_use() {
 }
 
 #[test]
-fn a_certificate_mismatch_names_both_fingerprints_and_where_the_new_one_comes_from() {
+fn a_certificate_mismatch_names_both_fingerprints_and_how_to_join_again() {
     let ipc_error = IpcError::CertificateMismatch {
         server_address: "laptop.local:7654".to_string(),
         expected_certificate_fingerprint: "aa".repeat(32),
@@ -292,9 +292,8 @@ fn a_certificate_mismatch_names_both_fingerprints_and_where_the_new_one_comes_fr
         ipc_error.to_string(),
         format!(
             "the certificate laptop.local:7654 presented is not the expected one: expected \
-             sha256:{}, presented sha256:{}. the secret was not sent. if that machine's certificate changed on \
-             purpose, `koshi share open` there prints the new fingerprint: give it with \
-             --certificate-fingerprint, or with `koshi remote edit` for a saved server",
+             sha256:{}, presented sha256:{}. the secret was not sent. if that machine was installed again, \
+             run `koshi invite` there, then `koshi join --invite` here",
             "aa".repeat(32),
             "bb".repeat(32)
         )
@@ -302,7 +301,7 @@ fn a_certificate_mismatch_names_both_fingerprints_and_where_the_new_one_comes_fr
 }
 
 #[test]
-fn a_certificate_mismatch_of_a_saved_server_names_the_edit_of_that_server() {
+fn a_certificate_mismatch_of_a_saved_server_names_the_forget_of_that_server() {
     let ipc_error = IpcError::CertificateMismatch {
         server_address: "laptop.local:7654".to_string(),
         expected_certificate_fingerprint: "aa".repeat(32),
@@ -313,9 +312,9 @@ fn a_certificate_mismatch_of_a_saved_server_names_the_edit_of_that_server() {
         ipc_error.to_string(),
         format!(
             "the certificate laptop.local:7654 presented is not the expected one: expected \
-             sha256:{}, presented sha256:{}. the secret was not sent. if that machine's certificate changed on \
-             purpose, `koshi share open` there prints the new fingerprint: give it with `koshi \
-             remote edit work`",
+             sha256:{}, presented sha256:{}. the secret was not sent. if that machine was installed again, \
+             run `koshi remote forget work` here and `koshi invite` there, then `koshi join \
+             --invite` here",
             "aa".repeat(32),
             "bb".repeat(32)
         )
@@ -409,7 +408,7 @@ fn a_message_koshi_wrote_is_filtered_and_never_cut() {
     assert_eq!(
         refused_error.render_sanitized_message(),
         "desk[2J.local:7654 refused the connection: nothing is listening on that port. if \
-         remote access is not enabled on that machine, run `koshi share open` there to open \
+         remote access is not enabled on that machine, run `koshi invite` there to open \
          the port"
     );
 }
@@ -443,8 +442,8 @@ fn a_server_no_address_of_which_answered_names_each_address_with_its_reason() {
         ipc_error.to_string(),
         "desk could not be reached: 192.0.2.20:7654 timed out; 100.101.102.103:7654 refused the \
          connection. check that the machine is up and that both machines share a network, a VPN \
-         or Tailscale, or that one address is public. run `koshi share open` on that machine if \
-         remote access is not enabled there"
+         or Tailscale, or that one address is public. if that machine runs a firewall, allow \
+         koshi in it. run `koshi invite` on that machine if remote access is not enabled there"
     );
     assert_eq!(ipc_error.render_sanitized_message(), ipc_error.to_string());
 }
@@ -499,10 +498,8 @@ fn each_reason_an_address_gave_no_stream_reads_in_its_own_words() {
             },
             format!(
                 "the server could not be reached: desk.local:7654 presented another certificate, \
-                 sha256:{}. an address with another certificate got no secret. if that machine's \
-                 certificate changed on purpose, `koshi share open` there prints the new \
-                 fingerprint: give it with --certificate-fingerprint, or with `koshi remote \
-                 edit` for a saved server",
+                 sha256:{}. an address with another certificate got no secret. if that machine \
+                 was installed again, run `koshi invite` there, then `koshi join --invite` here",
                 "bb".repeat(32)
             ),
         ),

@@ -16,6 +16,7 @@ koshi-ipc.workspace = true
 koshi-layout.workspace = true
 koshi-observability.workspace = true
 koshi-paths.workspace = true
+koshi-pty.workspace = true
 koshi-runtime.workspace = true
 koshi-storage.workspace = true
 notify = "9.0.0"

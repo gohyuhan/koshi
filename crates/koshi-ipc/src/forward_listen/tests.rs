@@ -2,10 +2,12 @@
 //! taken ports, and Unix socket modes.
 
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+use koshi_test_support::tcp_port::{find_unassigned_loopback_address, find_unassigned_port};
 
 use super::*;
 
@@ -620,12 +622,12 @@ fn is_ipv6_loopback_available() -> bool {
 
 #[test]
 fn a_wildcard_listeners_threads_end_on_stop_and_the_port_binds_again() {
+    let listen_port = find_unassigned_port(&[Ipv4Addr::UNSPECIFIED.into()]);
     let listen_end = ForwardListenEnd::Tcp {
         bind_address: Some("*".to_string()),
-        port: 0,
+        port: listen_port,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
-    let bound_port = bound_tcp_port(&bound_listener).expect("the bound port");
     let accept_sources = bound_listener.into_accept_sources();
     let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
     assert_eq!(
@@ -646,7 +648,7 @@ fn a_wildcard_listeners_threads_end_on_stop_and_the_port_binds_again() {
     for done_receiver in done_receivers {
         assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
     }
-    let rebound_listener = TcpListener::bind(("0.0.0.0", bound_port))
+    let rebound_listener = TcpListener::bind(("0.0.0.0", listen_port))
         .expect("the wildcard port binds again after the stop");
     drop(rebound_listener);
 }
@@ -869,8 +871,8 @@ fn an_ipv6_listener_is_not_inherited_by_child_processes() {
 
 #[test]
 fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
-    let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let listen_address = tcp_listener.local_addr().expect("the bound address");
+    let listen_address = find_unassigned_loopback_address();
+    let tcp_listener = TcpListener::bind(listen_address).expect("a loopback port");
     let (listener, accept_stop) =
         StoppableTcpListener::from_tcp_listener(tcp_listener).expect("the stoppable listener");
 

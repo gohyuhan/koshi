@@ -1,8 +1,7 @@
 //! Rendering for CLI answers: created ids from applied commands, discovery (`list-*`, `inspect`),
 //! action introspection (`actions list`, `actions explain`), keymap introspection (the `keys`
 //! queries), the `debug` dumps and the `debug events` listing, the two version answers (`version`,
-//! `server-version`), the four `share` answers, the `invite` answers, the three `remote`
-//! answers, the `kill-session` ending line, and the `doctor` answer. Read-only queries print as aligned columns
+//! `server-version`), the `invite` and `join` answers, the `remote` answers, the `kill-session` ending line, and the `doctor` answer. Read-only queries print as aligned columns
 //! (`--format table`, the default) or JSON (`--format json`).
 //!
 //! List queries render every item as one table row; `inspect`, `actions
@@ -11,10 +10,9 @@
 //! dump-layout` renders an indented tree, two spaces per level; `debug events`
 //! renders one table row per remembered event. `version`
 //! prints the one line `--version` prints, and `server-version` renders one
-//! table row per koshi server. `share list` renders one table row per grant
-//! and `remote list` one per saved server; `share grant`, `share open`,
-//! `share revoke`, `invite`, `remote forget` and `remote set-secret` report one outcome
-//! as plain lines and carry no `--format` flag. `kill-session` prints one line on how the
+//! table row per koshi server. `invite --list` renders one table row per
+//! grant and `remote list` one per saved server; every other `invite` and
+//! `remote` answer, and `join`, reports one outcome as plain lines. `kill-session` prints one line on how the
 //! session ended, and nothing for a session that quit and left no process
 //! running. `doctor` renders one table row per check.
 //!
@@ -116,10 +114,11 @@ mod doctor;
 mod entities;
 mod events;
 mod invite;
+mod join;
 mod keys;
 mod layout;
 mod remote;
-mod share;
+mod remote_access;
 mod version;
 
 pub use actions::*;
@@ -128,10 +127,11 @@ pub use doctor::*;
 pub use entities::*;
 pub use events::*;
 pub use invite::*;
+pub use join::*;
 pub use keys::*;
 pub use layout::*;
 pub use remote::*;
-pub use share::*;
+pub use remote_access::*;
 pub use version::*;
 
 #[cfg(test)]

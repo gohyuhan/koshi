@@ -32,7 +32,7 @@ use koshi_link::file_service_client::{
     dial_file_service_connection_until, FileRangeAnswer, FileServiceCallError,
     FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
 };
-use koshi_link::remote_client::SavedServerHandle;
+use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::file_service::write_journal::compute_fnv1a_64_hex;
@@ -332,8 +332,12 @@ enum ConnectionSlot {
         connection: Arc<FileServiceConnection>,
         connection_generation: u64,
     },
-    /// The server refused the dial. Latched for this folder.
-    GrantRefused { message: String },
+    /// The server refused the dial. Latched until the saved server holds
+    /// another secret than `refused_token`, or a pending join.
+    GrantRefused {
+        message: String,
+        refused_token: ConnectionToken,
+    },
 }
 
 /// One block claimed by a range fetch in flight, by path, version and block index.
@@ -348,7 +352,8 @@ struct RangeFetchKey {
 struct SharedSessionFolder {
     saved_server_handle: SavedServerHandle,
     expected_certificate_fingerprint: String,
-    connection_token: ConnectionToken,
+    /// The secret of the saved server at the last dial.
+    connection_token: Mutex<ConnectionToken>,
     connection_slot: Mutex<ConnectionSlot>,
     connection_slot_changed: Condvar,
     connection_generation_counter: Mutex<u64>,
@@ -550,13 +555,61 @@ impl SharedSessionFolder {
     /// latched refusal answers every call at once and serves no
     /// kept state.
     fn grant_refusal_error(&self) -> Option<SessionFolderError> {
+        self.release_refusal_of_replaced_secret();
         let connection_slot = lock(&self.connection_slot);
         match &*connection_slot {
-            ConnectionSlot::GrantRefused { message } => Some(SessionFolderError::GrantRefused {
-                message: message.clone(),
-            }),
+            ConnectionSlot::GrantRefused { message, .. } => {
+                Some(SessionFolderError::GrantRefused {
+                    message: message.clone(),
+                })
+            }
             _ => None,
         }
+    }
+
+    /// Return the slot from `GrantRefused` to `Idle` when the saved server
+    /// holds another secret than the refused one, or a pending join. The next
+    /// call then dials again. The store is read only while a refusal is
+    /// latched.
+    fn release_refusal_of_replaced_secret(&self) {
+        let mut connection_slot = lock(&self.connection_slot);
+        let ConnectionSlot::GrantRefused { refused_token, .. } = &*connection_slot else {
+            return;
+        };
+        let has_replaced_secret = self.find_stored_server().is_some_and(|saved_server| {
+            saved_server.connection_token != *refused_token || saved_server.pending_join.is_some()
+        });
+        if has_replaced_secret {
+            *connection_slot = ConnectionSlot::Idle;
+            self.connection_slot_changed.notify_all();
+        }
+    }
+
+    /// The saved server of this folder as the store holds it now, or `None`
+    /// when it is not found or presents another certificate than this folder
+    /// expects.
+    fn find_stored_server(&self) -> Option<SavedServer> {
+        self.saved_server_handle
+            .refresh_saved_server()
+            .ok()
+            .filter(|saved_server| {
+                saved_server.certificate_fingerprint.as_ref()
+                    == Some(&self.expected_certificate_fingerprint)
+            })
+    }
+
+    /// The secret to dial with: the one the saved server holds now, once a join
+    /// that is pending in it is finished. The secret of the last dial when the
+    /// server is not found, and when the pending join got no answer.
+    fn refresh_connection_token(&self) -> ConnectionToken {
+        let prepared_server = self
+            .find_stored_server()
+            .and_then(|saved_server| prepare_saved_server(&saved_server).ok());
+        let mut connection_token = lock(&self.connection_token);
+        if let Some(prepared_server) = prepared_server {
+            *connection_token = prepared_server.connection_token;
+        }
+        connection_token.clone()
     }
 
     /// Whether the call that started at `call_start` spent its
@@ -625,12 +678,13 @@ impl SharedSessionFolder {
         call_start: Instant,
     ) -> Result<LiveConnection, SessionFolderError> {
         let deadline = call_start + UNREACHABLE_READ_WAIT_DURATION;
+        self.release_refusal_of_replaced_secret();
         let mut slot = lock(&self.connection_slot);
         loop {
             if self.is_closed.load(Ordering::SeqCst) {
                 return Err(SessionFolderError::Unreachable);
             }
-            if let ConnectionSlot::GrantRefused { message } = &*slot {
+            if let ConnectionSlot::GrantRefused { message, .. } = &*slot {
                 return Err(SessionFolderError::GrantRefused {
                     message: message.clone(),
                 });
@@ -685,11 +739,12 @@ impl SharedSessionFolder {
     ) -> Result<LiveConnection, SessionFolderError> {
         let mut backoff_seconds: u64 = 1;
         loop {
+            let connection_token = self.refresh_connection_token();
             let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
             let dial_outcome = dial_file_service_connection_until(
                 &dial_addresses,
                 &self.expected_certificate_fingerprint,
-                &self.connection_token,
+                &connection_token,
                 deadline,
             );
             let admitted_connection = match dial_outcome {
@@ -714,6 +769,7 @@ impl SharedSessionFolder {
                 Err(FileServiceDialError::Refused { message }) => {
                     *lock(&self.connection_slot) = ConnectionSlot::GrantRefused {
                         message: message.clone(),
+                        refused_token: connection_token,
                     };
                     self.connection_slot_changed.notify_all();
                     tracing::info!("the file service dial was refused");
@@ -1061,9 +1117,10 @@ impl SessionFolder {
             saved_server_handle: SavedServerHandle::from_store_directory(
                 state_directory.to_path_buf(),
                 saved_server.server_addresses.clone(),
+                saved_server.certificate_fingerprint.clone(),
             ),
             expected_certificate_fingerprint: certificate_fingerprint.to_string(),
-            connection_token: saved_server.connection_token.clone(),
+            connection_token: Mutex::new(saved_server.connection_token.clone()),
             connection_slot: Mutex::new(ConnectionSlot::Idle),
             connection_slot_changed: Condvar::new(),
             connection_generation_counter: Mutex::new(0),

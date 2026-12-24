@@ -714,7 +714,7 @@ pub struct SwitchSessionArgs {
     /// looks a name up.
     pub session_id: SessionId,
     /// The user id whose folder of the shared directory advertises
-    /// `session_id`, as `koshi attach 1001/session-<uuid>` names it. The client
+    /// `session_id`, as `koshi join 1001/session-<uuid>` names it. The client
     /// that moves reads that one folder. `None` looks the id up in the runtime
     /// directory, then in every folder of the shared directory. A message
     /// without `owner_user_id` is refused.

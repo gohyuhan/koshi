@@ -3,9 +3,8 @@
 //! The crate provides event-sequence assertions, an in-memory PTY
 //! (pseudo-terminal) backend, layout checks, seeded terminal output, a
 //! rate-bounded byte pump, a runtime-directory fixture, framed TCP link halves,
-//! and on Unix a wait for
-//! a child process to exit and the lock on the process-wide `SIGPIPE`
-//! disposition.
+//! TCP ports that nothing listens on, and on Unix a wait for a child process to
+//! exit and the lock on the process-wide `SIGPIPE` disposition.
 
 /// Wait for a child process to exit, and leave the exit uncollected.
 ///
@@ -55,6 +54,12 @@ pub mod signal_disposition;
 /// [`tcp_link::build_tcp_link_halves`] wraps clones of one stream end, so a
 /// test attaches a stream engine to a loopback pair.
 pub mod tcp_link;
+
+/// TCP ports that a test names before anything listens on them.
+///
+/// [`tcp_port::find_unassigned_port`] gives each port once per process, from a
+/// range the operating system assigns no port from.
+pub mod tcp_port;
 
 /// Rate-bounded byte pump for tests that need a slow link.
 ///

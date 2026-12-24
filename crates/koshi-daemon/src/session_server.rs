@@ -170,7 +170,7 @@ const SUPERVISOR_PID_FLAG: &str = "--supervisor-pid";
 
 /// The part of the grace window after [`RESTART_WINDOW_DURATION`], how long a
 /// client waits for the router once the update lock is free, before it starts
-/// `koshi attach` again: 30 seconds.
+/// `koshi join` again: 30 seconds.
 const RECONNECT_GRACE_DURATION: Duration = Duration::from_secs(30);
 
 /// The grace window: how long the session keeps the records of the clients
@@ -837,7 +837,7 @@ fn seed_initial_session(
         loaded_profile.and_then(koshi_link::config::resolve_profile_template);
     let is_profile_seeded = match profile_template_document {
         // The name is the router's, not a fresh one: the router registered this
-        // session under it and a `koshi attach <name>` resolves against it.
+        // session under it and a `koshi join <name>` resolves against it.
         Some(profile_template_document) => match session_server.bootstrap_profile(
             session_start.session_id,
             session_start.session_name.clone(),
