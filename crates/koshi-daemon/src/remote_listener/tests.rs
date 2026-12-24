@@ -1660,8 +1660,9 @@ mod admission_answers {
     ///
     /// `should_admit_connection` says what it answers an
     /// [`AdmissionAsk::Admit`] with: a host-wide scope numbered 7 when it is
-    /// true, and a refusal when it is false. Every listing is empty and every
-    /// locate is refused.
+    /// true, and a refusal when it is false. An [`AdmissionAsk::RedeemInvite`]
+    /// gets a grant when it is true, and [`InviteRefusal::UnknownCode`] when it
+    /// is false. Every listing is empty and every locate is refused.
     fn spawn_test_admission_dispatcher(should_admit_connection: bool) -> Sender<RouterEvent> {
         let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
         std::thread::spawn(move || {
@@ -1698,6 +1699,15 @@ mod admission_answers {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::RedeemInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(
+                            should_admit_connection
+                                .then_some(())
+                                .ok_or(InviteRefusal::UnknownCode),
+                        );
                     }
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..
@@ -1965,6 +1975,11 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::RedeemInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(InviteRefusal::UnknownCode));
+                    }
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..
                     } => {
@@ -2540,6 +2555,221 @@ mod admission_answers {
             .expect("read TCP_NODELAY"));
         let _ = response_sender.send(None);
         let _ = client_thread.join();
+    }
+
+    /// The hash text a device sends for a lasting secret.
+    const TEST_TOKEN_HASH: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The use of an invite by `laptop` naming the remote protocol version
+    /// `remote_protocol_version` only, with the hashes `granted_token_hash` and
+    /// `previous_token_hash`.
+    fn build_redeem_invite(
+        remote_protocol_version: u32,
+        granted_token_hash: &str,
+        previous_token_hash: Option<&str>,
+    ) -> RemoteClientFrame {
+        RemoteClientFrame::RedeemInvite {
+            minimum_remote_version: remote_protocol_version,
+            maximum_remote_version: remote_protocol_version,
+            invite_secret: ConnectionToken::from_secret("inviteSecret"),
+            device_name: "laptop".to_string(),
+            granted_token_hash: granted_token_hash.to_string(),
+            previous_token_hash: previous_token_hash.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_redeemed_invite_is_answered_with_the_settled_version_and_the_connection_closes() {
+        let test_remote_listener = start_test_remote_listener(true);
+
+        let mut redeem_connection = remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
+            &test_remote_listener.certificate_fingerprint,
+            &build_redeem_invite(REMOTE_PROTOCOL_VERSION, TEST_TOKEN_HASH, None),
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect("the listener answers the opening frame");
+
+        assert_eq!(
+            redeem_connection.opening_answer,
+            RemoteServerFrame::InviteRedeemed {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            }
+        );
+        redeem_connection
+            .frame_reader
+            .recv::<RemoteServerFrame>()
+            .expect_err("the connection closes after the answer");
+    }
+
+    #[test]
+    fn a_refused_invite_is_answered_with_the_reason_the_dispatcher_gives() {
+        assert_eq!(
+            request_test_remote_listener(
+                &start_test_remote_listener(false),
+                &build_redeem_invite(
+                    REMOTE_PROTOCOL_VERSION,
+                    TEST_TOKEN_HASH,
+                    Some(TEST_TOKEN_HASH)
+                ),
+            ),
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::UnknownCode,
+            }
+        );
+    }
+
+    #[test]
+    fn an_invite_use_with_a_hash_that_is_no_hash_gets_the_refusal_an_unknown_secret_gets() {
+        // This dispatcher grants every invite use it is asked about.
+        let upper_case_token_hash = TEST_TOKEN_HASH.to_uppercase();
+        for redeem_invite_frame in [
+            build_redeem_invite(REMOTE_PROTOCOL_VERSION, "ab12", None),
+            build_redeem_invite(REMOTE_PROTOCOL_VERSION, &upper_case_token_hash, None),
+            build_redeem_invite(REMOTE_PROTOCOL_VERSION, TEST_TOKEN_HASH, Some("")),
+        ] {
+            assert_eq!(
+                request_test_remote_listener(
+                    &start_test_remote_listener(true),
+                    &redeem_invite_frame
+                ),
+                RemoteServerFrame::Refused {
+                    message: REMOTE_REFUSED.to_string(),
+                    remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+                    server_remote_protocol_versions: None,
+                },
+                "{redeem_invite_frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invite_use_speaking_no_remote_protocol_version_this_build_speaks_is_told_both_ranges() {
+        assert_eq!(
+            request_test_remote_listener(
+                &start_test_remote_listener(true),
+                &build_redeem_invite(REMOTE_PROTOCOL_VERSION + 1, TEST_TOKEN_HASH, None),
+            ),
+            RemoteServerFrame::Refused {
+                message: format_version_refusal(
+                    REMOTE_PROTOCOL_VERSION + 1,
+                    REMOTE_PROTOCOL_VERSION + 1,
+                ),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn the_dispatcher_is_asked_with_every_field_the_device_sent() {
+        let (listener, tls_config, certificate_fingerprint) = bind_test_tls_listener();
+        let test_remote_listener = TestRemoteListener {
+            remote_listen_address: listener
+                .local_addr()
+                .expect("read the bound address")
+                .to_string(),
+            certificate_fingerprint,
+            _program_directory: None,
+        };
+        let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
+        std::thread::spawn(move || {
+            let (accepted_socket, _) = listener.accept().expect("the listener accepts the client");
+            let admission_slot = AdmissionSlot::enter_admission(&Arc::new(AtomicUsize::new(0)))
+                .expect("a fresh count admits");
+            serve_remote_connection(
+                accepted_socket,
+                &tls_config,
+                &dispatcher_events_sender,
+                admission_slot,
+                build_test_counted_attempt(),
+            );
+        });
+        let previous_token_hash = "f".repeat(64);
+        let redeem_invite_frame = build_redeem_invite(
+            REMOTE_PROTOCOL_VERSION,
+            TEST_TOKEN_HASH,
+            Some(&previous_token_hash),
+        );
+        let client_thread = std::thread::spawn(move || {
+            request_test_remote_listener(&test_remote_listener, &redeem_invite_frame)
+        });
+
+        let Ok(RouterEvent::Admission(AdmissionAsk::RedeemInvite {
+            redeem_request,
+            response_sender,
+        })) = dispatcher_events_receiver.recv_timeout(REMOTE_DIAL_TIMEOUT_DURATION)
+        else {
+            panic!("the dispatcher was not asked to turn the invite into a grant");
+        };
+
+        assert_eq!(
+            redeem_request,
+            InviteRedeemRequest {
+                invite_secret: ConnectionToken::from_secret("inviteSecret"),
+                device_name: "laptop".to_string(),
+                granted_token_hash: TEST_TOKEN_HASH.to_string(),
+                previous_token_hash: Some(previous_token_hash),
+            }
+        );
+        let used_by_other_device = InviteRefusal::UsedByOtherDevice {
+            device_name: "phone".to_string(),
+        };
+        let _ = response_sender.send(Err(used_by_other_device.clone()));
+        assert_eq!(
+            client_thread.join().expect("the client ends"),
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: used_by_other_device,
+            }
+        );
+    }
+
+    #[test]
+    fn redeemed_invites_never_use_up_an_address_limit_and_refused_ones_do() {
+        let redeem_invite_frame =
+            build_redeem_invite(REMOTE_PROTOCOL_VERSION, TEST_TOKEN_HASH, None);
+        let granting_listener = start_test_remote_accept_loop(true);
+        for dial_index in 1..=2 * MAX_UNADMITTED_ATTEMPT_COUNT {
+            assert_eq!(
+                request_test_remote_listener(&granting_listener, &redeem_invite_frame),
+                RemoteServerFrame::InviteRedeemed {
+                    remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                },
+                "dial {dial_index} is answered"
+            );
+        }
+
+        let refusing_listener = start_test_remote_accept_loop(false);
+        for dial_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
+            assert_eq!(
+                request_test_remote_listener(&refusing_listener, &redeem_invite_frame),
+                RemoteServerFrame::InviteRefused {
+                    invite_refusal: InviteRefusal::UnknownCode,
+                },
+                "dial {dial_index} is answered"
+            );
+        }
+        let dropped_dial_error = remote_wire::open_remote_connection(
+            std::slice::from_ref(&refusing_listener.remote_listen_address),
+            &refusing_listener.certificate_fingerprint,
+            &redeem_invite_frame,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect_err("the dial past the limit gets no answer");
+        let IpcError::TlsHandshakeClosed { server_address } = dropped_dial_error else {
+            panic!("the dial past the limit is closed in its handshake: {dropped_dial_error:?}");
+        };
+        assert_eq!(server_address, refusing_listener.remote_listen_address);
     }
 
     #[test]
@@ -3147,6 +3377,11 @@ mod bridge_round_trip {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::RedeemInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(InviteRefusal::UnknownCode));
                     }
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..

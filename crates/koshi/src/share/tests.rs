@@ -1818,9 +1818,11 @@ fn a_pane_of_a_session_watched_only_from_this_machine_keeps_share() {
         ],
     );
 
-    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
-        Ok(session_overview.clone())
-    })
+    refuse_while_watched_from_another_machine(
+        "share",
+        &build_in_session_context(session_id),
+        |_| Ok(session_overview.clone()),
+    )
     .expect("a session nobody reaches over the network keeps `koshi share`");
 }
 
@@ -1841,6 +1843,7 @@ fn a_pane_of_a_remotely_watched_session_refuses_share() {
     );
 
     let share_error = refuse_while_watched_from_another_machine(
+        "share",
         &build_in_session_context(session_id),
         |asked_session_id| {
             assert_eq!(
@@ -1860,16 +1863,51 @@ fn a_pane_of_a_remotely_watched_session_refuses_share() {
 }
 
 #[test]
+fn a_pane_of_a_remotely_watched_session_refuses_an_invite_naming_koshi_invite() {
+    let session_id = SessionId::new();
+    let session_overview = build_session_overview_with_clients(
+        session_id,
+        vec![build_client_discovery(
+            ClientId::new(),
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+        )],
+    );
+
+    let invite_error = refuse_while_watched_from_another_machine(
+        "invite",
+        &build_in_session_context(session_id),
+        |_| Ok(session_overview),
+    )
+    .expect_err("someone sees the pane");
+
+    let CliError::CommandRejected { help, .. } = invite_error else {
+        panic!("expected a rejected command, got {invite_error:?}");
+    };
+    assert_eq!(
+        help.as_deref(),
+        Some(
+            "someone is attached to this session from another machine, and they see this pane. \
+             Run `koshi invite` from a terminal outside koshi."
+        )
+    );
+}
+
+#[test]
 fn a_session_answer_that_does_not_decode_refuses_share() {
     let session_id = SessionId::new();
 
-    let share_error =
-        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+    let share_error = refuse_while_watched_from_another_machine(
+        "share",
+        &build_in_session_context(session_id),
+        |_| {
             Err(CliError::IpcUnavailable {
                 detail: "missing field `origin`".to_string(),
             })
-        })
-        .expect_err("an answer that does not decode refuses the verb");
+        },
+    )
+    .expect_err("an answer that does not decode refuses the verb");
 
     let CliError::CommandRejected { reason, help } = share_error else {
         panic!("expected a rejection, got {share_error:?}");
@@ -1890,9 +1928,11 @@ fn a_session_answer_that_does_not_decode_refuses_share() {
 fn a_pane_of_a_session_nobody_is_attached_to_keeps_share() {
     let session_id = SessionId::new();
 
-    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
-        Ok(build_session_overview_with_clients(session_id, Vec::new()))
-    })
+    refuse_while_watched_from_another_machine(
+        "share",
+        &build_in_session_context(session_id),
+        |_| Ok(build_session_overview_with_clients(session_id, Vec::new())),
+    )
     .expect("a session with no attached client keeps `koshi share`");
 }
 
@@ -1900,13 +1940,16 @@ fn a_pane_of_a_session_nobody_is_attached_to_keeps_share() {
 fn a_session_that_cannot_be_asked_refuses_share() {
     let session_id = SessionId::new();
 
-    let share_error =
-        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+    let share_error = refuse_while_watched_from_another_machine(
+        "share",
+        &build_in_session_context(session_id),
+        |_| {
             Err(CliError::SessionNotFound {
                 session_name: session_id.to_string(),
             })
-        })
-        .expect_err("a session that cannot be asked refuses the verb");
+        },
+    )
+    .expect_err("a session that cannot be asked refuses the verb");
 
     let CliError::CommandRejected { reason, help } = share_error else {
         panic!("expected a rejection, got {share_error:?}");

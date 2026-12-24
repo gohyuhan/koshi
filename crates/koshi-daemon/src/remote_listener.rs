@@ -33,6 +33,12 @@
 //! paste that takes two minutes to arrive keeps the connection while each
 //! socket read gets a byte inside 30 seconds.
 //!
+//! A device that has an invite code and no grant opens with
+//! [`RedeemInvite`](koshi_ipc::remote_wire::RemoteClientFrame::RedeemInvite).
+//! The dispatcher turns the invite into a grant, or gives the reason it does
+//! not, and the connection closes after that one answer. The connection is
+//! never registered.
+//!
 //! Every refusal closes the connection. An admitted caller whose attach
 //! arrives while the router is about to restart into a new build is refused
 //! with [`ROUTER_RESTARTING_MESSAGE`](koshi_ipc::router::ROUTER_RESTARTING_MESSAGE),
@@ -40,8 +46,10 @@
 //! session its secret reaches, and that session cannot be opened, is refused
 //! with [`SESSION_NOT_ANSWERING_MESSAGE`](koshi_ipc::remote_wire::SESSION_NOT_ANSWERING_MESSAGE).
 //! A caller that opens with the Hello of koshi 0.3.0 or 0.4.0 gets the
-//! refusal naming both version ranges, and no secret is read from it. Every
-//! other refusal but the one naming both version ranges is
+//! refusal naming both version ranges, and no secret is read from it. An
+//! invite that gives no grant is answered with
+//! [`InviteRefused`](koshi_ipc::remote_wire::RemoteServerFrame::InviteRefused).
+//! Every other refusal but the one naming both version ranges is
 //! [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED). The refusal
 //! of a secret also carries the remote protocol version settled from the
 //! Hello. A wrong secret, a revoked secret, and an expired secret produce the
@@ -88,8 +96,9 @@ use koshi_ipc::forward_stream::{
 use koshi_ipc::protocol::{
     compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind, RemoteCaller,
 };
+use koshi_ipc::remote_invites::{InviteRedeemRequest, InviteRefusal};
 use koshi_ipc::remote_state::CertificateFile;
-use koshi_ipc::remote_tokens::TokenScope;
+use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
     RemoteSessionRow, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
@@ -213,6 +222,14 @@ pub(crate) enum AdmissionAsk {
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
         response_sender: Sender<Result<FileServiceAdmission, FileServiceAdmissionRefusal>>,
+    },
+    /// Turn an invite into a grant for the device that uses it. The connection
+    /// is not registered.
+    RedeemInvite {
+        /// What the device sent.
+        redeem_request: InviteRedeemRequest,
+        /// Where the answer goes: the grant stands, or why it does not.
+        response_sender: Sender<Result<(), InviteRefusal>>,
     },
     /// A forward connection ended. The listener hands its engine to the
     /// router, which holds it away when `should_keep_away` holds.
@@ -1125,6 +1142,32 @@ fn serve_remote_connection(
             );
             return;
         }
+        RemoteClientFrameRead::Frame(RemoteClientFrame::RedeemInvite {
+            minimum_remote_version,
+            maximum_remote_version,
+            invite_secret,
+            device_name,
+            granted_token_hash,
+            previous_token_hash,
+        }) => {
+            serve_redeem_invite(
+                writer,
+                RedeemInviteOpening {
+                    remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+                    redeem_request: InviteRedeemRequest {
+                        invite_secret,
+                        device_name,
+                        granted_token_hash,
+                        previous_token_hash,
+                    },
+                    admission_deadline,
+                },
+                dispatcher_events_sender,
+                admission_slot,
+                counted_attempt,
+            );
+            return;
+        }
         RemoteClientFrameRead::PreviousReleaseHello {
             minimum_remote_version,
             maximum_remote_version,
@@ -1724,6 +1767,95 @@ fn serve_file_service_hello(
     );
 }
 
+/// What a [`RemoteClientFrame::RedeemInvite`] named, and when its admission
+/// window ends.
+struct RedeemInviteOpening {
+    /// The remote protocol range the caller speaks, as `(minimum, maximum)`.
+    remote_protocol_versions: (u32, u32),
+    /// The invite and the device that uses it.
+    redeem_request: InviteRedeemRequest,
+    /// When the admission window of this connection ends.
+    admission_deadline: Instant,
+}
+
+/// Serve a connection that opened with a
+/// [`RemoteClientFrame::RedeemInvite`]: check its remote protocol range, turn
+/// the invite into a grant, and answer `InviteRedeemed` or `InviteRefused`. The
+/// connection closes after the answer.
+///
+/// A range that does not overlap gets the refusal naming both ranges. A hash
+/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`]. A redeemed
+/// invite takes this connection out of the count of its address, and a refused
+/// one stays counted as a failed attempt.
+fn serve_redeem_invite(
+    mut writer: TlsWriter,
+    redeem_invite_opening: RedeemInviteOpening,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    admission_slot: AdmissionSlot,
+    counted_attempt: CountedAttempt,
+) {
+    let RedeemInviteOpening {
+        remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+        redeem_request,
+        admission_deadline,
+    } = redeem_invite_opening;
+    let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
+        minimum_remote_version,
+        maximum_remote_version,
+        MIN_REMOTE_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+    ) else {
+        send_version_refusal(
+            &mut writer,
+            minimum_remote_version,
+            maximum_remote_version,
+            admission_deadline,
+        );
+        return;
+    };
+    let has_valid_hashes = is_token_hash_text(&redeem_request.granted_token_hash)
+        && redeem_request
+            .previous_token_hash
+            .as_deref()
+            .is_none_or(is_token_hash_text);
+    let redeem_answer = if has_valid_hashes {
+        ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+            AdmissionAsk::RedeemInvite {
+                redeem_request,
+                response_sender,
+            }
+        })
+    } else {
+        None
+    };
+    match redeem_answer {
+        Some(Ok(())) => {
+            drop(admission_slot);
+            counted_attempt.record_admission();
+            writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
+            let _ = send_remote_frame(
+                &mut writer,
+                &RemoteServerFrame::InviteRedeemed {
+                    remote_protocol_version: agreed_remote_protocol_version,
+                },
+            );
+        }
+        Some(Err(invite_refusal)) => {
+            writer.set_deadline(Some(compute_refusal_deadline(admission_deadline)));
+            let _ = send_remote_frame(
+                &mut writer,
+                &RemoteServerFrame::InviteRefused { invite_refusal },
+            );
+        }
+        None => send_refusal_message(
+            &mut writer,
+            REMOTE_REFUSED,
+            Some(agreed_remote_protocol_version),
+            compute_refusal_deadline(admission_deadline),
+        ),
+    }
+}
+
 /// End one file service connection: close its engine, which closes every
 /// call stream socket so each running call handler returns, then report the
 /// end to the dispatcher.
@@ -1992,7 +2124,8 @@ fn process_admitted_remote_frames(
             RemoteClientFrame::Hello { .. }
             | RemoteClientFrame::TransferHello { .. }
             | RemoteClientFrame::ForwardHello { .. }
-            | RemoteClientFrame::FileServiceHello { .. } => {
+            | RemoteClientFrame::FileServiceHello { .. }
+            | RemoteClientFrame::RedeemInvite { .. } => {
                 send_refusal(writer);
                 return AdmittedFramesEnd::Refused;
             }

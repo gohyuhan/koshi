@@ -456,6 +456,8 @@ which `koshi share grant` prints on that machine.
 | `koshi share open` | Open the port remote clients connect to, and print the commands that connect |
 | `koshi share revoke <IDENTITY> [--session <SESSION>]` | Revoke the tokens an identity holds |
 | `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
+| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
+| `koshi invite --cancel` | Cancel every code that no device has used |
 | `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
 | `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
 | `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
@@ -464,8 +466,8 @@ which `koshi share grant` prints on that machine.
 | `koshi remote forget <SERVER>` | Drop one saved server |
 | `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
 
-The `share` commands run on the machine holding the sessions; the rest run on
-the machine connecting to it.
+The `share` and `invite` commands run on the machine holding the sessions; the
+rest run on the machine connecting to it.
 
 An update keeps saved servers, certificates and grants; no re-enrollment is
 needed.

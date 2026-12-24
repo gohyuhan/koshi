@@ -215,7 +215,7 @@ impl<'de> Deserialize<'de> for Sha256Digest {
 
 /// The 32 bytes `hex_text` spells, or `None` when it is not exactly 64
 /// lowercase hex characters.
-fn parse_digest_hex(hex_text: &str) -> Option<[u8; DIGEST_BYTE_COUNT]> {
+pub(crate) fn parse_digest_hex(hex_text: &str) -> Option<[u8; DIGEST_BYTE_COUNT]> {
     let hex_bytes = hex_text.as_bytes();
     if hex_bytes.len() != DIGEST_BYTE_COUNT * 2 {
         return None;

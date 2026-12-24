@@ -110,6 +110,30 @@ pub fn remove_refused_characters(raw_text: &str) -> String {
         .collect()
 }
 
+/// The longest host name [`is_shareable_host_name`] accepts, in bytes: the
+/// longest text form of a DNS name.
+pub const MAX_HOST_NAME_BYTE_COUNT: usize = 253;
+
+/// Whether `host_name` can name a machine to the people who connect to it: it
+/// starts with an ASCII letter or digit, holds only ASCII letters, digits, `.`,
+/// `-` and `_`, has no dot-separated part that reads `localhost` in any case,
+/// and is at most [`MAX_HOST_NAME_BYTE_COUNT`] bytes long.
+///
+/// Example: `desk` and `desk.lan` can. `localhost.localdomain`, `-desk`,
+/// `my desk`, `desk$(id)` and an empty text cannot.
+#[must_use]
+pub fn is_shareable_host_name(host_name: &str) -> bool {
+    host_name.len() <= MAX_HOST_NAME_BYTE_COUNT
+        && host_name.starts_with(|first_character: char| first_character.is_ascii_alphanumeric())
+        && host_name.chars().all(|host_name_character| {
+            host_name_character.is_ascii_alphanumeric()
+                || matches!(host_name_character, '.' | '-' | '_')
+        })
+        && !host_name
+            .split('.')
+            .any(|host_name_part| host_name_part.eq_ignore_ascii_case("localhost"))
+}
+
 /// `quantity` and the noun for it: `singular_noun` when `quantity` is 1,
 /// `plural_noun` otherwise. `(2, "grant", "grants")` gives `"2 grants"`, and
 /// `(1, "process", "processes")` gives `"1 process"`.

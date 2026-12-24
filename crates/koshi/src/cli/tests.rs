@@ -1117,6 +1117,21 @@ fn actions_explain_requires_an_action() {
 }
 
 #[test]
+fn a_duration_is_written_in_the_largest_unit_that_divides_it() {
+    for (duration, duration_argument) in [
+        (Duration::from_secs(604_800), "7d"),
+        (Duration::from_secs(129_600), "36h"),
+        (Duration::from_secs(5_400), "90m"),
+        (Duration::from_secs(45), "45s"),
+        (Duration::from_secs(86_401), "86401s"),
+        (Duration::from_millis(1_500), "1s"),
+        (Duration::ZERO, "0s"),
+    ] {
+        assert_eq!(format_duration_argument(duration), duration_argument);
+    }
+}
+
+#[test]
 fn the_command_tree_lists_exactly_the_declared_subcommands() {
     let mut subcommand_names: Vec<String> = Cli::command()
         .get_subcommands()
@@ -1140,6 +1155,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "forward",
         "input",
         "inspect",
+        "invite",
         "keys",
         "kill-session",
         "list-clients",
@@ -3925,6 +3941,8 @@ fn the_self_run_and_store_verbs_map_to_no_action() {
         vec!["koshi", "serve-session", &session_id_text, "amber-fox"],
         vec!["koshi", "serve-pty-supervisor", &session_id_text, "token"],
         vec!["koshi", "share", "list"],
+        vec!["koshi", "invite", "bob"],
+        vec!["koshi", "invite", "--cancel"],
         vec!["koshi", "remote", "list"],
     ];
     for argument_values in &argument_value_lists {

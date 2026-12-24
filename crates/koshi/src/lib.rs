@@ -72,6 +72,10 @@ pub mod folder_cmd;
 /// process.
 pub mod forward_cmd;
 
+/// The `koshi invite` command: print one code that lets one device in, and
+/// cancel the codes that no device has used.
+pub mod invite;
+
 /// The `koshi remote` commands: list, forget and re-secret the servers this
 /// machine has saved.
 pub mod remote_cmd;

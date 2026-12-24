@@ -1,5 +1,6 @@
 //! Convert the remote files of older formats while their owning store is locked:
-//! format 1 of every file, and format 2 of the saved-server file.
+//! format 1 of every file, and format 2 of the token store and the saved-server
+//! file.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -35,10 +36,10 @@ struct PreviousRemoteAccessRecord {
     enabled_at: SystemTime,
 }
 
-/// One previous grant, with its original hash and timestamps.
+/// One format 1 grant, with its original hash and timestamps.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PreviousTokenRecord {
+struct Format1TokenRecord {
     identity: String,
     hash: String,
     scope: TokenScope,
@@ -48,12 +49,12 @@ struct PreviousTokenRecord {
     revoked_at: Option<SystemTime>,
 }
 
-/// The previous grant store.
+/// The format 1 grant store.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PreviousTokenStore {
+struct Format1TokenStore {
     format: u32,
-    records: Vec<PreviousTokenRecord>,
+    records: Vec<Format1TokenRecord>,
 }
 
 /// One format 1 saved server, with its original secret and certificate
@@ -148,7 +149,7 @@ where
 /// Convert the remote listener's certificate, remote access record, and token store.
 ///
 /// Call this while the router holds its lock, before opening the listener.
-/// Each file is replaced atomically; a retry accepts a file already at format 2.
+/// Each file is replaced atomically; a retry accepts a file already converted.
 /// A fault in one file leaves the other two eligible for conversion.
 #[must_use]
 pub fn migrate_remote_listener_files(data_directory: &Path) -> Vec<IpcError> {
@@ -207,56 +208,70 @@ fn migrate_remote_access_record_file(data_directory: &Path) -> Result<(), IpcErr
     Ok(())
 }
 
-/// Convert grant hashes and their original timestamps.
+/// Convert the token store, keeping every grant hash and timestamp.
 fn migrate_token_store_file(data_directory: &Path) -> Result<(), IpcError> {
     let token_store_path = crate::remote_tokens::resolve_token_store_path(data_directory);
-    if let Some(previous_token_store) = load_previous_token_store(&token_store_path)? {
-        convert_previous_token_store(previous_token_store)
-            .write_token_store_to_path(&token_store_path)?;
+    if let Some(converted_token_store) = load_older_token_store(&token_store_path)? {
+        converted_token_store.write_token_store_to_path(&token_store_path)?;
     }
     Ok(())
 }
 
-fn load_previous_token_store(
-    token_store_path: &Path,
-) -> Result<Option<PreviousTokenStore>, IpcError> {
-    load_previous_file::<TokenStore, PreviousTokenStore>(
+/// The format 1 or 2 token store at `token_store_path` as a store of
+/// [`TOKEN_STORE_FORMAT`] with no invite, or `None` when the file is missing or
+/// is at that format. The file is not changed.
+///
+/// A format 2 grant has the shape of a [`TokenRecord`].
+fn load_older_token_store(token_store_path: &Path) -> Result<Option<TokenStore>, IpcError> {
+    let format_2_token_records = load_format_2_records::<TokenRecord>(
         RemoteFile::TokenStore,
         token_store_path,
-        |token_store| token_store.store_format,
-        |previous_token_store| previous_token_store.format,
-        TOKEN_STORE_FORMAT,
-    )
-}
-
-fn convert_previous_token_store(previous_token_store: PreviousTokenStore) -> TokenStore {
-    TokenStore {
+        "token_records",
+        |_| Ok(()),
+    )?;
+    let token_records = match format_2_token_records {
+        Some(token_records) => token_records,
+        None => {
+            let format_1_token_store = load_previous_file::<TokenStore, Format1TokenStore>(
+                RemoteFile::TokenStore,
+                token_store_path,
+                |token_store| token_store.store_format,
+                |format_1_token_store| format_1_token_store.format,
+                TOKEN_STORE_FORMAT,
+            )?;
+            let Some(format_1_token_store) = format_1_token_store else {
+                return Ok(None);
+            };
+            format_1_token_store
+                .records
+                .into_iter()
+                .map(|format_1_token_record| TokenRecord {
+                    identity: format_1_token_record.identity,
+                    token_hash: format_1_token_record.hash,
+                    scope: format_1_token_record.scope,
+                    issued_at: format_1_token_record.issued_at,
+                    expires_at: format_1_token_record.expires_at,
+                    last_used_at: format_1_token_record.last_used_at,
+                    revoked_at: format_1_token_record.revoked_at,
+                })
+                .collect()
+        }
+    };
+    Ok(Some(TokenStore {
         store_format: TOKEN_STORE_FORMAT,
-        token_records: previous_token_store
-            .records
-            .into_iter()
-            .map(|previous_token_record| TokenRecord {
-                identity: previous_token_record.identity,
-                token_hash: previous_token_record.hash,
-                scope: previous_token_record.scope,
-                issued_at: previous_token_record.issued_at,
-                expires_at: previous_token_record.expires_at,
-                last_used_at: previous_token_record.last_used_at,
-                revoked_at: previous_token_record.revoked_at,
-            })
-            .collect(),
-    }
+        token_records,
+        invite_records: Vec::new(),
+    }))
 }
 
-/// Read format 1 or 2 grants for diagnostics without changing the file.
+/// Read the token store of any format for diagnostics without changing the file.
 ///
 /// # Errors
 /// Reports an unreadable grant file, including an unsupported format.
 pub fn load_token_store_for_diagnostics(data_directory: &Path) -> Result<TokenStore, IpcError> {
     let token_store_path = crate::remote_tokens::resolve_token_store_path(data_directory);
-    let previous_token_store = load_previous_token_store(&token_store_path)?;
-    match previous_token_store {
-        Some(previous_token_store) => Ok(convert_previous_token_store(previous_token_store)),
+    match load_older_token_store(&token_store_path)? {
+        Some(converted_token_store) => Ok(converted_token_store),
         None => TokenStore::load_token_store_from_path(&token_store_path),
     }
 }
@@ -274,7 +289,13 @@ pub fn load_token_store_for_diagnostics(data_directory: &Path) -> Result<TokenSt
 /// build does not convert, or a failed atomic replacement. The file stays as it
 /// was.
 pub fn migrate_saved_server_file(server_store_path: &Path) -> Result<(), IpcError> {
-    let saved_servers = match load_format_2_saved_servers(server_store_path)? {
+    let format_2_saved_servers = load_format_2_records::<Format2SavedServer>(
+        RemoteFile::SavedServers,
+        server_store_path,
+        "saved_servers",
+        |store_bytes| refuse_newer_server_store(server_store_path, store_bytes),
+    )?;
+    let saved_servers = match format_2_saved_servers {
         Some(format_2_saved_servers) => format_2_saved_servers
             .into_iter()
             .map(|saved_server| SavedServer {
@@ -320,36 +341,34 @@ pub fn migrate_saved_server_file(server_store_path: &Path) -> Result<(), IpcErro
     .write_server_store_to_path(server_store_path)
 }
 
-/// The servers of the format 2 store at `server_store_path`, or `None` when the
-/// file is missing or does not say that it is format 2.
+/// The records of the format 2 store at `remote_file_path`, read from its field
+/// `records_field_name`, or `None` when the file is missing or does not say that
+/// it is format 2. `check_store_bytes` runs on the bytes of the file first.
 ///
 /// # Errors
-/// [`IpcError::RemoteFileFromNewerKoshi`] as [`refuse_newer_server_store`]
-/// states. [`IpcError::RemoteFileUnreadable`] for a file that cannot be read,
-/// and for one that says it is format 2 and whose servers do not decode as
-/// format 2.
-fn load_format_2_saved_servers(
-    server_store_path: &Path,
-) -> Result<Option<Vec<Format2SavedServer>>, IpcError> {
+/// What `check_store_bytes` gives. [`IpcError::RemoteFileUnreadable`] on
+/// `remote_file` for a file that cannot be read, and for one that says it is
+/// format 2 and whose records do not decode as `Format2Record`.
+fn load_format_2_records<Format2Record: DeserializeOwned>(
+    remote_file: RemoteFile,
+    remote_file_path: &Path,
+    records_field_name: &str,
+    check_store_bytes: impl FnOnce(&[u8]) -> Result<(), IpcError>,
+) -> Result<Option<Vec<Format2Record>>, IpcError> {
     let build_refusal = |error_detail: String| {
-        build_unreadable_remote_file_error(
-            RemoteFile::SavedServers,
-            server_store_path,
-            error_detail,
-        )
+        build_unreadable_remote_file_error(remote_file, remote_file_path, error_detail)
     };
-    let server_store_bytes = match std::fs::read(server_store_path) {
-        Ok(server_store_bytes) => server_store_bytes,
+    let store_bytes = match std::fs::read(remote_file_path) {
+        Ok(store_bytes) => store_bytes,
         Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(read_error) => return Err(build_refusal(read_error.to_string())),
     };
-    refuse_newer_server_store(server_store_path, &server_store_bytes)?;
-    let mut store_document = match serde_json::from_slice::<serde_json::Value>(&server_store_bytes)
-    {
+    check_store_bytes(&store_bytes)?;
+    let mut store_document = match serde_json::from_slice::<serde_json::Value>(&store_bytes) {
         Ok(store_document) if store_document["store_format"] == 2 => store_document,
         _ => return Ok(None),
     };
-    serde_json::from_value(store_document["saved_servers"].take())
+    serde_json::from_value(store_document[records_field_name].take())
         .map(Some)
         .map_err(|decode_error| build_refusal(decode_error.to_string()))
 }

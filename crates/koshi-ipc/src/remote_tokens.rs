@@ -17,8 +17,9 @@
 //! [`resolve_token_store_path`](crate::remote_tokens::resolve_token_store_path) — inside the
 //! private koshi data directory. The file carries the format number
 //! [`TOKEN_STORE_FORMAT`](crate::remote_tokens::TOKEN_STORE_FORMAT). The normal reader refuses
-//! another number; [`remote_migration`](crate::remote_migration) converts format 1 grants
-//! when the router starts. Writes go through [`koshi_storage::atomic::write_atomic`]: a reader
+//! another number; [`remote_migration`](crate::remote_migration) converts formats 1 and 2
+//! when the router starts. The file also holds the invites this machine has made
+//! ([`remote_invites`](crate::remote_invites)). Writes go through [`koshi_storage::atomic::write_atomic`]: a reader
 //! finds the old content or the new, never a half-written middle. A writer holds the lock at
 //! [`resolve_token_store_lock_path`](crate::remote_tokens::resolve_token_store_lock_path) from
 //! the read that starts its change to the write that ends it.
@@ -34,6 +35,7 @@ use koshi_core::ids::SessionId;
 
 use crate::error::{IpcError, RemoteFile};
 use crate::protocol::ConnectionToken;
+use crate::remote_invites::InviteRecord;
 use crate::remote_state::{
     build_unreadable_remote_file_error, find_format_mismatch, write_remote_file,
 };
@@ -126,7 +128,7 @@ fn is_token_active_at(
 impl TokenRecord {
     /// Whether this record still stands at `current_time`: nobody revoked it, and it
     /// either never expires or expires after `current_time`.
-    fn is_active_at(&self, current_time: SystemTime) -> bool {
+    pub(crate) fn is_active_at(&self, current_time: SystemTime) -> bool {
         is_token_active_at(self.revoked_at, self.expires_at, current_time)
     }
 
@@ -203,7 +205,7 @@ impl TokenEntry {
     }
 }
 
-/// Every grant this machine has made.
+/// Every grant and every invite this machine has made.
 ///
 /// Decoding rejects any field it does not know; a misspelled field name is an
 /// error.
@@ -214,6 +216,8 @@ pub struct TokenStore {
     pub store_format: u32,
     /// One record per grant, in the order the grants were made.
     pub token_records: Vec<TokenRecord>,
+    /// One record per invite, in the order the invites were made.
+    pub invite_records: Vec<InviteRecord>,
 }
 
 impl Default for TokenStore {
@@ -229,6 +233,7 @@ impl TokenStore {
         TokenStore {
             store_format: TOKEN_STORE_FORMAT,
             token_records: Vec::new(),
+            invite_records: Vec::new(),
         }
     }
 
@@ -301,19 +306,38 @@ impl TokenStore {
                 && token_record.scope == scope
                 && token_record.is_active_at(issued_at)
         });
+        self.replace_token_record(
+            identity,
+            scope,
+            hash_connection_token(&connection_token),
+            issued_at,
+            expires_at,
+        );
+        (connection_token, has_replaced_active_grant)
+    }
+
+    /// Drop every record `identity` holds on `scope`, and add one at the end
+    /// that holds `token_hash`.
+    pub(crate) fn replace_token_record(
+        &mut self,
+        identity: String,
+        scope: TokenScope,
+        token_hash: String,
+        issued_at: SystemTime,
+        expires_at: Option<SystemTime>,
+    ) {
         self.token_records.retain(|token_record| {
             token_record.identity != identity || token_record.scope != scope
         });
         self.token_records.push(TokenRecord {
             identity,
-            token_hash: hash_connection_token(&connection_token),
+            token_hash,
             scope,
             issued_at,
             expires_at,
             last_used_at: None,
             revoked_at: None,
         });
-        (connection_token, has_replaced_active_grant)
     }
 
     /// Stop every standing grant `identity` holds, narrowed to one scope when
@@ -473,6 +497,13 @@ pub fn resolve_token_store_lock_path(token_store_path: &Path) -> PathBuf {
 #[must_use]
 pub fn hash_connection_token(connection_token: &ConnectionToken) -> String {
     crate::bytes::format_hex(&Sha256::digest(connection_token.expose_secret().as_bytes()))
+}
+
+/// Whether `token_hash` has the form [`hash_connection_token`] gives: 64
+/// lowercase hex characters.
+#[must_use]
+pub fn is_token_hash_text(token_hash: &str) -> bool {
+    crate::transfer::parse_digest_hex(token_hash).is_some()
 }
 
 /// Whether `presented_token_hash` equals `stored_token_hash`, compared in

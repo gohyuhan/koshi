@@ -191,10 +191,12 @@ use crate::runtime_file_keeper::RuntimeFileKeeper;
 use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
 use crate::upload_cleanup::UploadCleaner;
 
+mod invites;
 mod request_gate;
 mod resume_record;
 mod token_use_writer;
 
+use invites::InviteRunClock;
 use request_gate::{AdmittedRouterConnection, RouterRequestGate};
 use token_use_writer::TokenUseWriter;
 
@@ -248,6 +250,10 @@ const CONNECTION_DRAIN_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 /// The flag carrying a `--profile` name to the session server the router
 /// starts. The session opens that profile's tabs and panes.
 const PROFILE_FLAG: &str = "--profile";
+
+/// The refusal of a grant or an invite whose end the clock cannot represent.
+const GRANT_END_NOT_REPRESENTABLE_MESSAGE: &str =
+    "the expiry is further ahead than this machine's clock can represent";
 
 /// The error detail of a token store lock that another koshi still held at
 /// the deadline.
@@ -880,6 +886,8 @@ struct RemoteState {
     /// `None` when this machine has no token store or the thread could not
     /// start.
     token_use_writer: Option<TokenUseWriter>,
+    /// How long each waiting invite has waited, in router run time.
+    invite_run_clock: InviteRunClock,
     /// The forward connections that are away, by grant and resume token.
     forward_registry: ForwardConnectionRegistry,
     /// The forward records this router holds.
@@ -1959,6 +1967,7 @@ pub fn run_router(
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
+        invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
         forward_registry,
         forward_records,
         file_service_watch_registry: {
@@ -2188,8 +2197,8 @@ fn take_router_lock(lock_file: &File, should_wait_for_lock: bool) -> std::io::Re
 /// has switched remote access on.
 ///
 /// An address alone opens nothing. The port opens the first time the operator
-/// runs `koshi share open` or `koshi share grant`, and on every start after
-/// that, which is what the record beside the certificate remembers.
+/// runs `koshi share open`, `koshi share grant` or `koshi invite`, and on every
+/// start after that, which is what the record beside the certificate remembers.
 ///
 /// A certificate that cannot be made and an address that cannot be bound are
 /// both reported and nothing else changes: local clients are served whatever
@@ -3465,6 +3474,25 @@ fn serve_router_request(
         RouterRequestKind::ListTokens { scope } => {
             list_token_entries(token_store_path, scope.as_ref())
         }
+        RouterRequestKind::CreateInvite {
+            invited_identity,
+            scope,
+            expires_in,
+        } => invites::create_invite(
+            token_store_path,
+            &mut remote_state.invite_run_clock,
+            invited_identity,
+            scope,
+            expires_in,
+            SystemTime::now,
+            Instant::now(),
+        ),
+        RouterRequestKind::CancelInvites => invites::cancel_invites(
+            token_store_path,
+            &remote_state.invite_run_clock,
+            SystemTime::now,
+            Instant::now(),
+        ),
         RouterRequestKind::RemoteStatus => {
             build_remote_status_result(remote_state, config_directory)
         }
@@ -3738,6 +3766,19 @@ fn serve_remote_admission(
                 token_store_path,
                 connection_token,
                 remote_connection_stream,
+            ));
+        }
+        AdmissionAsk::RedeemInvite {
+            redeem_request,
+            response_sender,
+        } => {
+            let _ = response_sender.send(invites::redeem_invite(
+                runtime_directory,
+                token_store_path,
+                remote_state,
+                &redeem_request,
+                SystemTime::now,
+                Instant::now(),
             ));
         }
         AdmissionAsk::RegisterForward {
@@ -4471,7 +4512,10 @@ fn require_token_store_path(token_store_path: Option<&Path>) -> Result<&Path, Ro
 /// The remote access token store at `token_store_path`, without the grants
 /// that stopped working
 /// [`TOKEN_RECORD_RETENTION_DURATION`](koshi_ipc::remote_tokens::TOKEN_RECORD_RETENTION_DURATION)
-/// or longer ago ([`TokenStore::remove_ended_token_records`]).
+/// or longer ago ([`TokenStore::remove_ended_token_records`]), and without the
+/// invites that were used or ended
+/// [`INVITE_RECORD_RETENTION_DURATION`](koshi_ipc::remote_invites::INVITE_RECORD_RETENTION_DURATION)
+/// or longer ago ([`TokenStore::remove_ended_invite_records`]).
 ///
 /// A store whose bytes cannot be read is refused: every token request is
 /// refused, and nothing changes.
@@ -4479,7 +4523,9 @@ fn load_token_store(token_store_path: &Path) -> Result<TokenStore, RouterResult>
     let mut token_store = TokenStore::load_token_store_from_path(token_store_path).map_err(
         |token_store_read_error| build_refused_result(token_store_read_error.to_string()),
     )?;
-    token_store.remove_ended_token_records(SystemTime::now());
+    let current_time = SystemTime::now();
+    token_store.remove_ended_token_records(current_time);
+    token_store.remove_ended_invite_records(current_time);
     Ok(token_store)
 }
 
@@ -4554,12 +4600,7 @@ fn grant_token(
         None => None,
         Some(expiry_duration) => match issued_at.checked_add(expiry_duration) {
             Some(expiry_time) => Some(expiry_time),
-            None => {
-                return build_refused_result(
-                    "the expiry is further ahead than this machine's clock can represent"
-                        .to_string(),
-                )
-            }
+            None => return build_refused_result(GRANT_END_NOT_REPRESENTABLE_MESSAGE.to_string()),
         },
     };
     let replaced_token_hashes: Vec<String> = token_store

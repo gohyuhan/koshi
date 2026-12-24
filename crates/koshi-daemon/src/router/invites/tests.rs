@@ -1,0 +1,629 @@
+//! Tests for the router's half of an invite: what reaches the store, each
+//! refusal, the limit counted in router run time, and the connection a replaced
+//! grant admitted.
+//!
+//! Each clock a test names is near the real one: the store drops an invite that
+//! ended 24 hours before the real time.
+
+use std::sync::mpsc;
+
+use koshi_core::ids::SessionId;
+use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
+use koshi_ipc::remote_invites::InviteRecord;
+use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant};
+use koshi_test_support::fixtures::{build_accepted_hello_result, build_test_runtime_directory};
+use tempfile::TempDir;
+
+use super::super::tests::{
+    advertise_listening_session, build_latest_clock_second, build_loopback_connection_pair,
+    build_no_remote_state,
+};
+use super::super::{AdmittedRemoteConnection, RemoteConnectionRole};
+use super::*;
+
+/// The token store of one test, and the remote state of the router that owns it.
+struct InviteRouter {
+    /// The runtime and data directory of the router.
+    test_directory: TempDir,
+    /// The remote state, with no connection admitted.
+    remote_state: RemoteState,
+    /// When the router started.
+    started_at: Instant,
+}
+
+impl InviteRouter {
+    /// A router that starts now, with no token store on disk.
+    fn start() -> InviteRouter {
+        let started_at = Instant::now();
+        let mut remote_state = build_no_remote_state();
+        remote_state.invite_run_clock = InviteRunClock::from_router_start(started_at);
+        InviteRouter {
+            test_directory: build_test_runtime_directory(),
+            remote_state,
+            started_at,
+        }
+    }
+
+    /// Ask for an invite with no name for the whole machine that never expires.
+    fn create_invite_at(
+        &mut self,
+        read_current_time: fn() -> SystemTime,
+        now: Instant,
+    ) -> RouterResult {
+        create_invite(
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &mut self.remote_state.invite_run_clock,
+            None,
+            TokenScope::HostWide,
+            None,
+            read_current_time,
+            now,
+        )
+    }
+
+    /// Make one invite at the router start, by the real clock, and give its
+    /// secret.
+    fn create_test_invite(&mut self) -> ConnectionToken {
+        let started_at = self.started_at;
+        match self.create_invite_at(SystemTime::now, started_at) {
+            RouterResult::InviteCreated { invite_secret } => invite_secret,
+            unexpected_router_result => {
+                panic!("the invite was refused: {unexpected_router_result:?}")
+            }
+        }
+    }
+
+    /// Use the invite of `redeem_request`.
+    fn redeem_invite_at(
+        &mut self,
+        redeem_request: &InviteRedeemRequest,
+        read_current_time: fn() -> SystemTime,
+        now: Instant,
+    ) -> Result<(), InviteRefusal> {
+        redeem_invite(
+            self.test_directory.path(),
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &mut self.remote_state,
+            redeem_request,
+            read_current_time,
+            now,
+        )
+    }
+
+    /// Cancel the waiting invites.
+    fn cancel_invites_at(
+        &self,
+        read_current_time: fn() -> SystemTime,
+        now: Instant,
+    ) -> RouterResult {
+        cancel_invites(
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &self.remote_state.invite_run_clock,
+            read_current_time,
+            now,
+        )
+    }
+
+    /// The bytes of the store on disk.
+    fn read_store_bytes(&self) -> Vec<u8> {
+        std::fs::read(resolve_token_store_path(self.test_directory.path()))
+            .expect("the store is on disk")
+    }
+
+    /// The store on disk.
+    fn load_token_store(&self) -> TokenStore {
+        TokenStore::load_token_store_from_path(&resolve_token_store_path(
+            self.test_directory.path(),
+        ))
+        .expect("the store reads")
+    }
+
+    /// Register one connection that the grant holding `token_hash` admitted,
+    /// numbered `remote_connection_id`.
+    fn admit_connection(&mut self, token_hash: String, remote_connection_id: u64) {
+        let (_caller_stream, served_stream) = build_loopback_connection_pair();
+        self.remote_state
+            .admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash,
+                tcp_stream: served_stream,
+                remote_connection_id,
+                granted_identity: "laptop".to_string(),
+                has_whole_machine_grant: true,
+                grant_expires_at: None,
+                connection_role: RemoteConnectionRole::Admitted,
+            });
+    }
+
+    /// The number of each admitted connection.
+    fn list_admitted_connection_ids(&self) -> Vec<u64> {
+        self.remote_state
+            .admitted_remote_connections
+            .iter()
+            .map(|admitted_connection| admitted_connection.remote_connection_id)
+            .collect()
+    }
+}
+
+/// The use of the invite `invite_secret` by `laptop`, which made the lasting
+/// secret `granted_secret_text` and held none before.
+fn build_redeem_request(
+    invite_secret: &ConnectionToken,
+    granted_secret_text: &str,
+) -> InviteRedeemRequest {
+    InviteRedeemRequest {
+        invite_secret: invite_secret.clone(),
+        device_name: "laptop".to_string(),
+        granted_token_hash: hash_secret_text(granted_secret_text),
+        previous_token_hash: None,
+    }
+}
+
+/// The hash of the secret `secret_text`.
+fn hash_secret_text(secret_text: &str) -> String {
+    hash_connection_token(&ConnectionToken::from_secret(secret_text))
+}
+
+/// One hour before the real time.
+fn read_time_one_hour_back() -> SystemTime {
+    SystemTime::now() - Duration::from_secs(3_600)
+}
+
+/// One hour before 1970. The store cannot write a time before 1970.
+fn read_unwritable_time() -> SystemTime {
+    SystemTime::UNIX_EPOCH - Duration::from_secs(3_600)
+}
+
+#[test]
+fn an_invite_reaches_the_store_as_a_hash_and_a_ten_minute_end() {
+    let mut invite_router = InviteRouter::start();
+    let earliest_creation_time = SystemTime::now();
+
+    let invite_secret = invite_router.create_test_invite();
+
+    let latest_creation_time = SystemTime::now();
+    let token_store = invite_router.load_token_store();
+    assert_eq!(token_store.token_records, Vec::new());
+    assert_eq!(token_store.invite_records.len(), 1);
+    let invite_record = &token_store.invite_records[0];
+    assert_eq!(
+        invite_record.secret_hash,
+        hash_connection_token(&invite_secret)
+    );
+    assert_eq!(invite_record.redemption, None);
+    assert!(invite_record.expires_at >= earliest_creation_time + Duration::from_secs(600));
+    assert!(invite_record.expires_at <= latest_creation_time + Duration::from_secs(600));
+    assert!(
+        !String::from_utf8_lossy(&invite_router.read_store_bytes())
+            .contains(invite_secret.expose_secret()),
+        "the one-time secret never reaches the disk"
+    );
+}
+
+#[test]
+fn an_invite_that_cannot_be_made_is_refused_and_stores_nothing() {
+    let mut invite_router = InviteRouter::start();
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+    let started_at = invite_router.started_at;
+    let mut create_invite_with =
+        |token_store_path: Option<&Path>,
+         grant_lifetime_duration: Option<Duration>,
+         read_current_time: fn() -> SystemTime| {
+            create_invite(
+                token_store_path,
+                &mut invite_router.remote_state.invite_run_clock,
+                None,
+                TokenScope::HostWide,
+                grant_lifetime_duration,
+                read_current_time,
+                started_at,
+            )
+        };
+
+    assert_eq!(
+        create_invite_with(None, None, SystemTime::now),
+        build_refused_result(
+            "this machine has no data directory, so no remote access token can be stored"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        create_invite_with(
+            Some(&token_store_path),
+            Some(MAX_TOKEN_LIFETIME_DURATION + Duration::from_secs(1)),
+            SystemTime::now,
+        ),
+        build_refused_result(
+            "a token lasts at most 36500d; use never for a token that does not expire".to_string()
+        )
+    );
+    let clock_limit_refusal = build_refused_result(
+        "the expiry is further ahead than this machine's clock can represent".to_string(),
+    );
+    assert_eq!(
+        create_invite_with(Some(&token_store_path), None, build_latest_clock_second),
+        clock_limit_refusal,
+        "the end of the invite is past the clock"
+    );
+    assert_eq!(
+        create_invite_with(
+            Some(&token_store_path),
+            Some(Duration::from_secs(3_600)),
+            || build_latest_clock_second() - Duration::from_secs(1_200),
+        ),
+        clock_limit_refusal,
+        "the end of the grant is past the clock"
+    );
+    let unwritable_result = create_invite_with(Some(&token_store_path), None, read_unwritable_time);
+    let RouterResult::Error(write_refusal) = unwritable_result else {
+        panic!("an unwritable store gives no secret, got {unwritable_result:?}");
+    };
+    assert_eq!(
+        write_refusal.message,
+        format!(
+            "the remote access token store at {} could not be written: SystemTime must be later \
+             than UNIX_EPOCH",
+            token_store_path.display()
+        )
+    );
+    assert!(!token_store_path.exists());
+}
+
+#[test]
+fn a_seventeenth_waiting_invite_is_refused_until_a_cancel() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    for _ in 0..16 {
+        invite_router.create_test_invite();
+    }
+    let full_store_bytes = invite_router.read_store_bytes();
+
+    assert_eq!(
+        invite_router.create_invite_at(SystemTime::now, started_at),
+        build_refused_result(
+            "16 invites wait for a device, and that is the most at once; run `koshi invite \
+             --cancel` to end them all"
+                .to_string()
+        )
+    );
+    assert_eq!(invite_router.read_store_bytes(), full_store_bytes);
+
+    assert_eq!(
+        invite_router.cancel_invites_at(SystemTime::now, started_at),
+        RouterResult::InvitesCancelled {
+            cancelled_invite_count: 16
+        }
+    );
+    assert_eq!(
+        invite_router.cancel_invites_at(SystemTime::now, started_at),
+        RouterResult::InvitesCancelled {
+            cancelled_invite_count: 0
+        }
+    );
+    invite_router.create_test_invite();
+}
+
+#[test]
+fn a_cancelled_code_is_unknown() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let invite_secret = invite_router.create_test_invite();
+    invite_router.cancel_invites_at(SystemTime::now, started_at);
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Err(InviteRefusal::UnknownCode)
+    );
+    assert_eq!(invite_router.load_token_store().token_records, Vec::new());
+}
+
+#[test]
+fn a_clock_that_moved_back_does_not_keep_an_invite_past_ten_minutes_of_run_time() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let late_secret = invite_router.create_test_invite();
+    let early_secret = invite_router.create_test_invite();
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&early_secret, "early-secret"),
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(599),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&late_secret, "late-secret"),
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(600),
+        ),
+        Err(InviteRefusal::CodeEnded)
+    );
+    assert_eq!(
+        invite_router.cancel_invites_at(
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(600),
+        ),
+        RouterResult::InvitesCancelled {
+            cancelled_invite_count: 0
+        }
+    );
+}
+
+#[test]
+fn an_invite_ended_by_run_time_frees_its_place() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    for _ in 0..16 {
+        invite_router.create_test_invite();
+    }
+
+    let create_result = invite_router.create_invite_at(
+        read_time_one_hour_back,
+        started_at + Duration::from_secs(600),
+    );
+
+    let RouterResult::InviteCreated { invite_secret } = create_result else {
+        panic!("the ended invites free their places, got {create_result:?}");
+    };
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "laptop-secret"),
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(1_199),
+        ),
+        Ok(()),
+        "the new invite counts from its own creation"
+    );
+}
+
+#[test]
+fn an_invite_of_a_router_that_restarted_still_works_and_counts_from_the_new_start() {
+    let mut invite_router = InviteRouter::start();
+    let first_secret = invite_router.create_test_invite();
+    let second_secret = invite_router.create_test_invite();
+    let restarted_at = invite_router.started_at + Duration::from_secs(300);
+    invite_router.remote_state.invite_run_clock = InviteRunClock::from_router_start(restarted_at);
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&first_secret, "laptop-secret"),
+            SystemTime::now,
+            restarted_at + Duration::from_secs(599),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&second_secret, "phone-secret"),
+            SystemTime::now,
+            restarted_at + Duration::from_secs(600),
+        ),
+        Err(InviteRefusal::CodeEnded)
+    );
+}
+
+#[test]
+fn a_used_invite_admits_the_secret_of_its_device_and_a_repeat_writes_nothing() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let invite_secret = invite_router.create_test_invite();
+    let redeem_request = build_redeem_request(&invite_secret, "laptop-secret");
+
+    assert_eq!(
+        invite_router.redeem_invite_at(&redeem_request, SystemTime::now, started_at),
+        Ok(())
+    );
+    let store_bytes_after_first_use = invite_router.read_store_bytes();
+    assert_eq!(
+        invite_router.redeem_invite_at(&redeem_request, SystemTime::now, started_at),
+        Ok(())
+    );
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "phone-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Err(InviteRefusal::UsedByOtherDevice {
+            device_name: "laptop".to_string()
+        })
+    );
+
+    assert_eq!(
+        invite_router.read_store_bytes(),
+        store_bytes_after_first_use
+    );
+    assert_eq!(
+        invite_router.load_token_store().find_token_grant(
+            &ConnectionToken::from_secret("laptop-secret"),
+            SystemTime::now()
+        ),
+        Some(AdmittedGrant {
+            token_scope: TokenScope::HostWide,
+            granted_identity: "laptop".to_string(),
+            grant_expires_at: None,
+        })
+    );
+}
+
+#[test]
+fn a_new_grant_ends_only_the_connection_of_the_grant_it_replaces() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let first_invite_secret = invite_router.create_test_invite();
+    let second_invite_secret = invite_router.create_test_invite();
+    invite_router
+        .redeem_invite_at(
+            &build_redeem_request(&first_invite_secret, "first-secret"),
+            SystemTime::now,
+            started_at,
+        )
+        .expect("the first invite waits");
+    invite_router.admit_connection(hash_secret_text("first-secret"), 7);
+    invite_router.admit_connection(hash_secret_text("secret of another device"), 8);
+    let second_redeem_request = InviteRedeemRequest {
+        previous_token_hash: Some(hash_secret_text("first-secret")),
+        ..build_redeem_request(&second_invite_secret, "second-secret")
+    };
+
+    assert_eq!(
+        invite_router.redeem_invite_at(&second_redeem_request, read_unwritable_time, started_at),
+        Err(InviteRefusal::JoinNotSaved)
+    );
+    assert_eq!(
+        invite_router.list_admitted_connection_ids(),
+        [7, 8],
+        "a store that was not written ends no connection"
+    );
+
+    assert_eq!(
+        invite_router.redeem_invite_at(&second_redeem_request, SystemTime::now, started_at),
+        Ok(()),
+        "the invite still waits after the failed write"
+    );
+    assert_eq!(invite_router.list_admitted_connection_ids(), [8]);
+    let token_records = invite_router.load_token_store().token_records;
+    assert_eq!(token_records.len(), 1);
+    assert_eq!(
+        token_records[0].token_hash,
+        hash_secret_text("second-secret")
+    );
+}
+
+#[test]
+fn a_new_grant_tells_every_session_the_hash_of_the_grant_it_replaced() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let first_invite_secret = invite_router.create_test_invite();
+    let second_invite_secret = invite_router.create_test_invite();
+    invite_router
+        .redeem_invite_at(
+            &build_redeem_request(&first_invite_secret, "first-secret"),
+            SystemTime::now,
+            started_at,
+        )
+        .expect("the first invite waits");
+    let session_listener =
+        advertise_listening_session(invite_router.test_directory.path(), SessionId::new());
+    let (told_request_sender, told_request_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut router_connection = session_listener.accept().expect("the router connects");
+        for answer_result in [build_accepted_hello_result(), IpcResult::RemoteGrantsEnded] {
+            let ipc_request: IpcRequest = router_connection.recv().expect("the router asks");
+            router_connection
+                .send(&IpcResponse {
+                    request_id: Some(ipc_request.request_id),
+                    answer_result,
+                })
+                .expect("the session answers");
+            let _ = told_request_sender.send(ipc_request.request_kind);
+        }
+    });
+
+    invite_router
+        .redeem_invite_at(
+            &InviteRedeemRequest {
+                previous_token_hash: Some(hash_secret_text("first-secret")),
+                ..build_redeem_request(&second_invite_secret, "second-secret")
+            },
+            SystemTime::now,
+            started_at,
+        )
+        .expect("the second invite waits");
+
+    let hello_request_kind = told_request_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the router opens with a Hello");
+    assert!(
+        matches!(hello_request_kind, IpcRequestKind::Hello { .. }),
+        "{hello_request_kind:?}"
+    );
+    assert_eq!(
+        told_request_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the session is told"),
+        IpcRequestKind::EndRemoteGrants {
+            grant_token_hashes: vec![hash_secret_text("first-secret")],
+        }
+    );
+}
+
+#[test]
+fn a_write_drops_an_invite_that_ended_a_day_ago_and_keeps_one_that_ended_an_hour_ago() {
+    let mut invite_router = InviteRouter::start();
+    let build_ended_record =
+        |secret_hash_character: &str, ended_ago_duration: Duration| InviteRecord {
+            secret_hash: secret_hash_character.repeat(64),
+            invited_identity: None,
+            scope: TokenScope::HostWide,
+            grant_lifetime_duration: None,
+            expires_at: SystemTime::now() - ended_ago_duration,
+            redemption: None,
+        };
+    let mut token_store = TokenStore::new();
+    token_store.invite_records = vec![
+        build_ended_record("a", Duration::from_secs(24 * 3_600)),
+        build_ended_record("b", Duration::from_secs(3_600)),
+    ];
+    token_store
+        .write_token_store_to_path(&resolve_token_store_path(
+            invite_router.test_directory.path(),
+        ))
+        .expect("the store is written");
+
+    let invite_secret = invite_router.create_test_invite();
+
+    let stored_secret_hashes: Vec<String> = invite_router
+        .load_token_store()
+        .invite_records
+        .into_iter()
+        .map(|invite_record| invite_record.secret_hash)
+        .collect();
+    assert_eq!(
+        stored_secret_hashes,
+        ["b".repeat(64), hash_connection_token(&invite_secret)]
+    );
+}
+
+#[test]
+fn a_store_that_cannot_be_read_gives_no_grant_and_stays() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let invite_secret = invite_router.create_test_invite();
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+    std::fs::write(&token_store_path, b"damaged").expect("damage the store");
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Err(InviteRefusal::JoinNotSaved)
+    );
+    assert_eq!(invite_router.read_store_bytes(), b"damaged");
+}
+
+#[test]
+fn the_run_clock_forgets_an_invite_the_store_no_longer_holds() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    invite_router.create_test_invite();
+    invite_router.cancel_invites_at(SystemTime::now, started_at);
+
+    let invite_secret = invite_router.create_test_invite();
+
+    assert_eq!(
+        invite_router
+            .remote_state
+            .invite_run_clock
+            .created_at_by_secret_hash,
+        HashMap::from([(hash_connection_token(&invite_secret), started_at)])
+    );
+}

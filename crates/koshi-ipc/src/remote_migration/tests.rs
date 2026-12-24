@@ -78,6 +78,7 @@ fn listener_migration_preserves_certificate_access_mark_and_grant() {
                 last_used_at: Some(last_used_at),
                 revoked_at: None,
             }],
+            invite_records: Vec::new(),
         }
     );
 
@@ -258,6 +259,132 @@ fn a_format_2_store_that_does_not_decode_is_refused_and_stays() {
 }
 
 #[test]
+fn a_format_2_token_store_becomes_format_3_with_its_grants_and_no_invite() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let token_store_path = crate::remote_tokens::resolve_token_store_path(test_directory.path());
+    let issued_at = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+    let connection_token = ConnectionToken::from_secret("released-token");
+    let token_hash = crate::remote_tokens::hash_connection_token(&connection_token);
+    write_previous_file(
+        &token_store_path,
+        json!({"store_format": 2, "token_records": [
+            {
+                "identity": "ada", "token_hash": token_hash, "scope": "HostWide",
+                "issued_at": issued_at, "expires_at": null,
+                "last_used_at": issued_at, "revoked_at": null
+            },
+            {
+                "identity": "bob", "token_hash": "ab".repeat(32), "scope": "HostWide",
+                "issued_at": issued_at, "expires_at": issued_at,
+                "last_used_at": null, "revoked_at": issued_at
+            }
+        ]}),
+    );
+    let previous_bytes = std::fs::read(&token_store_path).expect("read the format 2 store");
+    let expected_token_store = TokenStore {
+        store_format: 3,
+        token_records: vec![
+            TokenRecord {
+                identity: "ada".to_string(),
+                token_hash,
+                scope: TokenScope::HostWide,
+                issued_at,
+                expires_at: None,
+                last_used_at: Some(issued_at),
+                revoked_at: None,
+            },
+            TokenRecord {
+                identity: "bob".to_string(),
+                token_hash: "ab".repeat(32),
+                scope: TokenScope::HostWide,
+                issued_at,
+                expires_at: Some(issued_at),
+                last_used_at: None,
+                revoked_at: Some(issued_at),
+            },
+        ],
+        invite_records: Vec::new(),
+    };
+
+    assert_eq!(
+        load_token_store_for_diagnostics(test_directory.path()).expect("inspect the store"),
+        expected_token_store
+    );
+    assert_eq!(
+        std::fs::read(&token_store_path).expect("read the store after inspection"),
+        previous_bytes
+    );
+
+    assert!(migrate_remote_listener_files(test_directory.path()).is_empty());
+    let migrated_token_store =
+        TokenStore::load_token_store_from_path(&token_store_path).expect("read the migrated store");
+    assert_eq!(migrated_token_store, expected_token_store);
+    assert_eq!(
+        migrated_token_store.find_token_grant(&connection_token, issued_at),
+        Some(AdmittedGrant {
+            token_scope: TokenScope::HostWide,
+            granted_identity: "ada".to_string(),
+            grant_expires_at: None,
+        })
+    );
+}
+
+#[test]
+fn a_migration_run_again_keeps_the_invites_of_a_format_3_token_store() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let token_store_path = crate::remote_tokens::resolve_token_store_path(test_directory.path());
+    let created_at = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+    let mut token_store = TokenStore::new();
+    token_store
+        .add_invite(
+            None,
+            TokenScope::HostWide,
+            None,
+            created_at,
+            created_at + Duration::from_secs(600),
+        )
+        .expect("the store has room for the invite");
+    token_store
+        .write_token_store_to_path(&token_store_path)
+        .expect("write the format 3 store");
+
+    assert!(migrate_remote_listener_files(test_directory.path()).is_empty());
+
+    assert_eq!(
+        TokenStore::load_token_store_from_path(&token_store_path).expect("read the store"),
+        token_store
+    );
+}
+
+#[test]
+fn a_format_2_token_store_that_does_not_decode_is_refused_and_stays() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let token_store_path = crate::remote_tokens::resolve_token_store_path(test_directory.path());
+    write_previous_file(
+        &token_store_path,
+        json!({"store_format": 2, "token_records": [{"identity": "ada"}]}),
+    );
+    let damaged_bytes = std::fs::read(&token_store_path).expect("read the damaged store");
+
+    let migration_errors = migrate_remote_listener_files(test_directory.path());
+
+    assert_eq!(
+        migration_errors
+            .into_iter()
+            .map(|migration_error| migration_error.to_string())
+            .collect::<Vec<_>>(),
+        vec![format!(
+            "the remote access token store at {} is unreadable: missing field `token_hash`",
+            token_store_path.display()
+        )]
+    );
+    assert_eq!(
+        std::fs::read(&token_store_path).expect("read the store again"),
+        damaged_bytes
+    );
+}
+
+#[test]
 fn unsupported_previous_format_is_refused_without_replacing_file() {
     let test_directory = TempDir::new().expect("create data directory");
     let certificate_path = CertificateFile::resolve_certificate_file_path(test_directory.path());
@@ -311,6 +438,7 @@ fn unreadable_certificate_does_not_block_grant_migration() {
         TokenStore {
             store_format: TOKEN_STORE_FORMAT,
             token_records: Vec::new(),
+            invite_records: Vec::new(),
         }
     );
 }
@@ -341,6 +469,7 @@ fn diagnostics_reads_previous_grants_without_changing_the_file() {
                 last_used_at: None,
                 revoked_at: None,
             }],
+            invite_records: Vec::new(),
         }
     );
     assert_eq!(

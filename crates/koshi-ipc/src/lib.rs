@@ -40,6 +40,9 @@ pub mod frame;
 pub mod handshake;
 /// The binary frames that carry the raw RGBA bytes of each image record.
 pub mod image_chunk;
+/// The invite code: the text that carries one invite from the machine that
+/// serves to the machine that connects.
+pub mod invite_code;
 /// One session's layout: each tab's split tree and the rectangles it solves to,
 /// and each floating pane with what each attached client draws for it.
 pub mod layout;
@@ -59,7 +62,10 @@ pub mod previous_release;
 /// answer that repeats a request's `request_id`, and the Hello that opens a
 /// connection.
 pub mod protocol;
-/// One-way conversion of remote access files written by version 0.4.0.
+/// The invites this machine has made: what the token store keeps about each one,
+/// and how the use of one becomes a grant.
+pub mod remote_invites;
+/// One-way conversion of remote access files that older releases wrote.
 pub mod remote_migration;
 /// The servers a dialling user has saved: the address, the secret, the
 /// certificate fingerprint, and the name the user chose for each.

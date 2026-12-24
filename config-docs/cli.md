@@ -1193,6 +1193,8 @@ exits 0.
 | `koshi share open` | Open the port remote clients connect to, and print the commands that connect |
 | `koshi share revoke <IDENTITY> [--session <SESSION>]` | Revoke the tokens an identity holds |
 | `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
+| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
+| `koshi invite --cancel` | Cancel every code that no device has used |
 | `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
 | `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
 | `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
@@ -1202,10 +1204,10 @@ exits 0.
 | `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
 | `koshi forward ssh-agent --remote <SERVER>` | Share this terminal's ssh agent with panes on the saved server while the command runs |
 
-The four `share` verbs run on the machine holding the sessions. The rest run
-on the machine connecting to it.
+The four `share` verbs and `koshi invite` run on the machine holding the
+sessions. The rest run on the machine connecting to it.
 
-The `--session` of a `share` verb names one of your own sessions. A session
+The `--session` of a `share` verb and of `koshi invite` names one of your own sessions. A session
 that another user of this machine started is not found and exits 3, such as
 `koshi: session 1001/session-3f2a… is not running`.
 
@@ -1495,6 +1497,62 @@ The `koshi share list` columns read:
 A time prints as RFC 3339 UTC text, such as `2025-01-01T00:00:00Z`, in the
 table and in JSON. An absent value prints as `-` in a table and `null` in JSON.
 `--format json` writes `scope` as `"host"` or the session id.
+
+### Letting one device in with a code
+
+`koshi invite` prints one code. The person on the other machine runs `koshi join`
+and pastes it. That device then has its own grant, and nobody copies a token, an
+address or a fingerprint.
+
+```text
+koshi invite
+Anyone with this code can run anything you can on desk.
+koshi-invite/1:Pw3…
+On the other machine, run `koshi join` and paste this code.
+It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
+The device then keeps access until `koshi share revoke` stops it. `koshi share list` names it.
+```
+
+The code is one long word on standard output. Every other line is on standard
+error, so `koshi invite | pbcopy` copies the code alone.
+
+The code holds the addresses of this machine, the port, the certificate
+fingerprint, this machine's host name and a one-time secret. The one-time secret
+opens no session. It only lets one device make its grant. This machine stores the
+sha256 of the secret, and never the secret.
+
+| Argument | Meaning |
+|---|---|
+| `NAME` | The name `koshi share list` shows for the device. Without it, koshi uses the host name of the device |
+| `--session <SESSION>` | The one session the device reaches. Without it, the device reaches every session on this machine |
+| `--expires <DURATION>` | How long the device keeps access, counted from the moment it joins. The values are those of `koshi share grant`. The default is `never` |
+
+If a grant that still works already has the name, the device gets a number, such
+as `laptop-2`. A host name keeps its ASCII letters, digits, `.`, `-` and `_`, up
+to 32 characters, and each run of other characters becomes one `-`.
+
+A code works once. It ends after 10 minutes by the clock of this machine, and
+after 10 minutes of router run time at the latest when that clock moves back. A
+code still works after the router restarts. At most 16 codes wait at once. The
+next `koshi invite` is refused and names `koshi invite --cancel`.
+
+`koshi invite --cancel` cancels every code that no device has used, and prints how
+many there were, such as `2 invites were cancelled.` A device that joined keeps its
+access. `koshi share revoke <NAME>` stops it.
+
+`koshi invite` first opens the port remote clients connect to, as `koshi share
+open` does, and asks the same question when `koshi.kdl` names no address. The
+`remote-listen` line decides the addresses in the code:
+
+- `0.0.0.0:7654` and `[::]:7654` give each address of this machine that `koshi
+  share grant` lists, and `<host name>.local`, such as `desk.local`. A code holds
+  at most 16 addresses. If some do not fit, a line says how many.
+- One address of this machine gives that address.
+- A loopback address or an IPv6 link-local address gives no code. The message says
+  that no other machine can use one, and names a `remote-listen` value that works.
+
+If the port stays closed, or this machine has no network address, koshi prints the
+reason, makes no code and exits 1.
 
 ### Connecting to another machine
 
@@ -1873,15 +1931,17 @@ folder of this machine's shared directory`.
 prints every identity holding one. Inside a koshi pane, the session paints that
 pane to every client viewing its tab, a client on another machine included.
 
-`koshi share grant`, `koshi share revoke` and `koshi share list` run inside
-a koshi pane are refused while any client is attached to that pane's session
-from another machine:
+`koshi invite` prints a code that lets a device in. The `share` verbs and `koshi
+invite`, run inside a koshi pane, are refused while any client is attached to that
+pane's session from another machine:
 
 ```text
 koshi: command not permitted
   someone is attached to this session from another machine, and they see this
   pane. Run `koshi share` from a terminal outside koshi.
 ```
+
+For `koshi invite`, the last sentence names `koshi invite`.
 
 A verb run in a pane asks that one session who is attached to it. It asks
 before it resolves `--session` and before it asks the router anything. A
@@ -1900,15 +1960,16 @@ A session answer that does not decode, such as a client row with no
 decode failure.
 
 Both refusals exit 1 and print nothing on standard output. No token is
-granted, revoked or listed, and the token store is neither read nor written.
+granted, revoked or listed, no code is made or cancelled, and the token store is
+neither read nor written.
 
-`KOSHI` in the environment is what marks a koshi pane. A `koshi share` verb run
+`KOSHI` in the environment is what marks a koshi pane. One of these verbs run
 outside every koshi pane always reaches the router, whoever is attached to
-whatever session. To run a share verb while somebody is attached to your pane's
+whatever session. To run one while somebody is attached to your pane's
 session from another machine, run it from a terminal outside koshi, or detach
 them first.
 
-Tokens are granted only from the machine holding the sessions.
+Tokens and codes are made only on the machine holding the sessions.
 
 ### Sharing your ssh agent
 
