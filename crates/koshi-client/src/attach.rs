@@ -9535,7 +9535,7 @@ fn build_attach_command(
     {
         attach_command.arg("--remote").arg(
             saved_server_handle
-                .get_known_addresses()
+                .list_known_addresses()
                 .list_addresses()
                 .join(","),
         );
@@ -9639,7 +9639,7 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
         Home::Remote {
             saved_server_handle,
         } => {
-            let known_addresses = saved_server_handle.get_known_addresses();
+            let known_addresses = saved_server_handle.list_known_addresses();
             let first_address = known_addresses.get_first_address();
             match saved_server_handle.refresh_saved_server() {
                 Ok(saved_server) => format_remote_reattach_commands(

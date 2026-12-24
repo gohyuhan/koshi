@@ -741,7 +741,7 @@ fn build_test_carrier(
     dial_address: String,
 ) -> AttachedForwardCarrier {
     AttachedForwardCarrier::new(
-        SavedServerHandle::new(
+        SavedServerHandle::from_store_directory(
             test_session
                 .server_home_directory
                 .path()
@@ -780,7 +780,10 @@ fn build_two_address_carrier(
     .write_server_store_to_path(&resolve_server_store_path(viewer_data_directory))
     .expect("the saved-server store is written");
     AttachedForwardCarrier::new(
-        SavedServerHandle::new(viewer_data_directory.to_path_buf(), server_addresses),
+        SavedServerHandle::from_store_directory(
+            viewer_data_directory.to_path_buf(),
+            server_addresses,
+        ),
         test_session.certificate_fingerprint.clone(),
         test_session
             .server_home_directory

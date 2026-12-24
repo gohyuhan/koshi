@@ -750,7 +750,7 @@ impl SavedServerHandle {
     /// The handle of the saved server at `server_addresses`, in the store under
     /// `private_data_directory`. Reads no file.
     #[must_use]
-    pub fn new(
+    pub fn from_store_directory(
         private_data_directory: PathBuf,
         server_addresses: ServerAddresses,
     ) -> SavedServerHandle {
@@ -766,7 +766,7 @@ impl SavedServerHandle {
     /// # Errors
     /// [`CliError::IpcUnavailable`] when the machine has no data directory.
     pub fn from_user_store(server_addresses: ServerAddresses) -> Result<Self, CliError> {
-        Ok(SavedServerHandle::new(
+        Ok(SavedServerHandle::from_store_directory(
             resolve_private_data_directory()?,
             server_addresses,
         ))
@@ -774,7 +774,7 @@ impl SavedServerHandle {
 
     /// The addresses the record held when it was last found.
     #[must_use]
-    pub fn get_known_addresses(&self) -> ServerAddresses {
+    pub fn list_known_addresses(&self) -> ServerAddresses {
         self.known_addresses
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
@@ -841,7 +841,7 @@ impl SavedServerHandle {
     pub fn refresh_server_reference(&self) -> String {
         match self.refresh_saved_server() {
             Ok(saved_server) => saved_server.get_server_reference().to_string(),
-            Err(_) => self.get_known_addresses().get_first_address().to_string(),
+            Err(_) => self.list_known_addresses().get_first_address().to_string(),
         }
     }
 
@@ -855,7 +855,7 @@ impl SavedServerHandle {
             Ok(saved_server) => saved_server.list_addresses_in_dial_order(),
             Err(lookup_error) => {
                 tracing::debug!(%lookup_error, "dialling the addresses known before");
-                self.get_known_addresses().into()
+                self.list_known_addresses().into()
             }
         }
     }

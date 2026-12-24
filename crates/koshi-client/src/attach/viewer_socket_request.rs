@@ -274,7 +274,7 @@ impl ViewerSocketRequests {
             .refresh_saved_server()
             .ok()
             .and_then(|saved_server| saved_server.server_name);
-        let server_addresses = saved_server_handle.get_known_addresses();
+        let server_addresses = saved_server_handle.list_known_addresses();
         let remote_server_config = find_remote_server_config(
             &client.get_client_config().remote_servers,
             server_name.as_deref(),

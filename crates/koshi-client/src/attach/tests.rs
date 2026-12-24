@@ -751,7 +751,7 @@ fn a_mouse_answer_keeps_the_stream_reading() {
 /// A handle of the saved server at `server_address`, in a data directory that
 /// does not exist: every lookup finds no saved server.
 pub(crate) fn build_test_server_handle(server_address: &str) -> SavedServerHandle {
-    SavedServerHandle::new(
+    SavedServerHandle::from_store_directory(
         PathBuf::from("/koshi-test-missing-data-directory"),
         ServerAddresses::from_single_address(server_address.to_string()),
     )
@@ -3446,7 +3446,7 @@ fn the_attach_command_of_a_remote_session_names_every_known_address() {
     let attach_command = build_attach_command(
         Path::new("/home/user/bin/koshi"),
         &Home::Remote {
-            saved_server_handle: SavedServerHandle::new(
+            saved_server_handle: SavedServerHandle::from_store_directory(
                 PathBuf::from("/koshi-test-missing-data-directory"),
                 server_addresses,
             ),
@@ -3636,7 +3636,7 @@ fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
     assert_eq!(
         build_reattach_instructions(
             &Home::Remote {
-                saved_server_handle: SavedServerHandle::new(
+                saved_server_handle: SavedServerHandle::from_store_directory(
                     data_directory.path().to_path_buf(),
                     ServerAddresses::from_single_address("laptop.local:7654".to_string()),
                 ),

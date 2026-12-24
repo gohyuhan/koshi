@@ -1058,7 +1058,7 @@ impl SessionFolder {
         let pending_rename = read_pending_rename(&state_folder_path.join("pending-rename.json"))
             .map_err(SessionFolderError::StateFolder)?;
         let shared = Arc::new(SharedSessionFolder {
-            saved_server_handle: SavedServerHandle::new(
+            saved_server_handle: SavedServerHandle::from_store_directory(
                 state_directory.to_path_buf(),
                 saved_server.server_addresses.clone(),
             ),

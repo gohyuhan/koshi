@@ -2801,10 +2801,27 @@ fn write_saved_servers(private_data_directory: &Path, saved_servers: Vec<SavedSe
     .expect("the store is written");
 }
 
+/// Write the store of [`build_previous_release_store_text`] for `home` under
+/// `private_data_directory`.
+fn write_previous_release_store(private_data_directory: &Path) {
+    let saved_server_store_path = resolve_server_store_path(private_data_directory);
+    std::fs::create_dir_all(
+        saved_server_store_path
+            .parent()
+            .expect("the remote directory"),
+    )
+    .expect("the directory is made");
+    std::fs::write(
+        &saved_server_store_path,
+        build_previous_release_store_text("home"),
+    )
+    .expect("the previous release's store is written");
+}
+
 #[test]
 fn a_handle_follows_a_server_whose_every_address_changes_one_edit_at_a_time() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
-    let saved_server_handle = SavedServerHandle::new(
+    let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_single_address("192.0.2.20:7654"),
     );
@@ -2824,7 +2841,7 @@ fn a_handle_follows_a_server_whose_every_address_changes_one_edit_at_a_time() {
             vec![build_second_saved_server(), saved_server.clone()],
         );
         assert_eq!(saved_server_handle.refresh_saved_server(), Ok(saved_server));
-        assert_eq!(cloned_handle.get_known_addresses(), server_addresses);
+        assert_eq!(cloned_handle.list_known_addresses(), server_addresses);
     }
     assert_eq!(cloned_handle.refresh_server_reference(), "work");
 }
@@ -2832,7 +2849,7 @@ fn a_handle_follows_a_server_whose_every_address_changes_one_edit_at_a_time() {
 #[test]
 fn a_handle_lists_the_addresses_the_store_holds_now_in_dial_order() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
-    let saved_server_handle = SavedServerHandle::new(
+    let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_single_address("192.0.2.20:7654"),
     );
@@ -2855,8 +2872,10 @@ fn a_handle_lists_the_addresses_the_store_holds_now_in_dial_order() {
 fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
     let known_addresses = build_server_addresses(&["192.0.2.20:7654", "desk.local:7654"]);
-    let saved_server_handle =
-        SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone());
+    let saved_server_handle = SavedServerHandle::from_store_directory(
+        data_directory.path().to_path_buf(),
+        known_addresses.clone(),
+    );
 
     let lookup_error = saved_server_handle
         .refresh_saved_server()
@@ -2867,7 +2886,7 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
         "no saved server is at 192.0.2.20:7654, desk.local:7654 any more: it was forgotten, or \
          saved under another address"
     );
-    assert_eq!(saved_server_handle.get_known_addresses(), known_addresses);
+    assert_eq!(saved_server_handle.list_known_addresses(), known_addresses);
     assert_eq!(
         saved_server_handle.refresh_dial_addresses(),
         ["192.0.2.20:7654", "desk.local:7654"]
@@ -2888,8 +2907,11 @@ fn a_handle_whose_addresses_belong_to_two_servers_names_neither() {
     );
 
     assert_eq!(
-        SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone())
-            .refresh_saved_server(),
+        SavedServerHandle::from_store_directory(
+            data_directory.path().to_path_buf(),
+            known_addresses.clone()
+        )
+        .refresh_saved_server(),
         Err(SavedServerAtAddressError::SavedMoreThanOnce {
             server_addresses: known_addresses
         })
@@ -2897,41 +2919,38 @@ fn a_handle_whose_addresses_belong_to_two_servers_names_neither() {
 }
 
 #[test]
-fn a_lookup_that_waited_for_another_one_reads_the_store_as_it_is_after_it() {
+fn a_lookup_holds_the_known_addresses_from_before_it_reads_the_store() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
-    let edited_addresses = build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]);
-    let saved_server = SavedServer {
-        server_addresses: build_single_address("192.0.2.20:7654"),
-        ..build_saved_server()
-    };
-    write_saved_servers(data_directory.path(), vec![saved_server.clone()]);
-    let saved_server_handle = SavedServerHandle::new(
+    write_previous_release_store(data_directory.path());
+    let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
-        saved_server.server_addresses.clone(),
+        build_single_address("desk.local:7654"),
     );
     let cloned_handle = saved_server_handle.clone();
+    // A store of the previous release is read under the store lock, so the
+    // lookup stays inside its read while this test holds that lock.
+    let held_store_lock =
+        acquire_saved_server_store_lock(data_directory.path(), STORE_LOCK_TIMEOUT_DURATION)
+            .expect("the lock");
 
-    // This thread is the lookup ahead: it holds the addresses while the user
-    // edits the server, then learns the new ones.
-    let mut known_addresses = saved_server_handle
-        .known_addresses
-        .lock()
-        .expect("the lock");
-    let waiting_lookup = std::thread::spawn(move || cloned_handle.refresh_saved_server());
-    std::thread::sleep(Duration::from_millis(200));
-    let edited_server = SavedServer {
-        server_addresses: edited_addresses.clone(),
-        ..saved_server
-    };
-    write_saved_servers(data_directory.path(), vec![edited_server.clone()]);
-    known_addresses.clone_from(&edited_addresses);
-    drop(known_addresses);
+    let reading_lookup = std::thread::spawn(move || cloned_handle.refresh_saved_server());
+    while saved_server_handle.known_addresses.try_lock().is_ok() {
+        assert!(
+            !reading_lookup.is_finished(),
+            "the lookup read the store without holding the known addresses"
+        );
+        std::thread::yield_now();
+    }
+    drop(held_store_lock);
 
     assert_eq!(
-        waiting_lookup.join().expect("the lookup ends"),
-        Ok(edited_server)
+        reading_lookup
+            .join()
+            .expect("the lookup ends")
+            .expect("the server is saved")
+            .server_addresses,
+        build_single_address("desk.local:7654")
     );
-    assert_eq!(saved_server_handle.get_known_addresses(), edited_addresses);
 }
 
 /// A handle of the server at `192.0.2.20:7654` and `100.101.102.103:7654`, and
@@ -2945,7 +2964,7 @@ fn write_two_address_server(private_data_directory: &Path) -> SavedServerHandle 
             ..build_saved_server()
         }],
     );
-    SavedServerHandle::new(private_data_directory.to_path_buf(), server_addresses)
+    SavedServerHandle::from_store_directory(private_data_directory.to_path_buf(), server_addresses)
 }
 
 #[test]
@@ -3002,7 +3021,7 @@ fn a_reached_address_is_not_saved_and_waits_for_nothing_while_another_koshi_hold
 #[test]
 fn a_reached_address_of_a_forgotten_server_writes_no_store() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
-    let saved_server_handle = SavedServerHandle::new(
+    let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]),
     );
@@ -3044,8 +3063,10 @@ fn a_store_from_a_newer_koshi_is_its_own_lookup_error_and_waits_for_no_lock() {
         acquire_saved_server_store_lock(data_directory.path(), STORE_LOCK_TIMEOUT_DURATION)
             .expect("another koshi holds the lock");
     let known_addresses = build_single_address("desk.local:7654");
-    let saved_server_handle =
-        SavedServerHandle::new(data_directory.path().to_path_buf(), known_addresses.clone());
+    let saved_server_handle = SavedServerHandle::from_store_directory(
+        data_directory.path().to_path_buf(),
+        known_addresses.clone(),
+    );
 
     let lookup_error = saved_server_handle
         .refresh_saved_server()
@@ -3058,7 +3079,7 @@ fn a_store_from_a_newer_koshi_is_its_own_lookup_error_and_waits_for_no_lock() {
             store_error_detail: newer_store_message.clone()
         }
     );
-    assert_eq!(saved_server_handle.get_known_addresses(), known_addresses);
+    assert_eq!(saved_server_handle.list_known_addresses(), known_addresses);
     let CliError::OutdatedKoshi { detail } = CliError::from(lookup_error) else {
         panic!("a newer store says this koshi is outdated");
     };
@@ -3124,7 +3145,7 @@ fn a_store_that_cannot_be_read_is_not_a_forgotten_server() {
     std::fs::write(&saved_server_store_path, "not a store").expect("the store is damaged");
 
     assert_eq!(
-        SavedServerHandle::new(
+        SavedServerHandle::from_store_directory(
             data_directory.path().to_path_buf(),
             build_single_address("desk.local:7654"),
         )
@@ -3161,17 +3182,7 @@ fn a_current_store_is_read_while_another_koshi_holds_its_lock() {
 fn a_format_2_store_is_converted_when_it_is_read_from_its_directory() {
     let data_directory = tempfile::tempdir().expect("a temp directory");
     let saved_server_store_path = resolve_server_store_path(data_directory.path());
-    std::fs::create_dir_all(
-        saved_server_store_path
-            .parent()
-            .expect("the remote directory"),
-    )
-    .expect("the directory is made");
-    std::fs::write(
-        &saved_server_store_path,
-        build_previous_release_store_text("home"),
-    )
-    .expect("the previous release's store is written");
+    write_previous_release_store(data_directory.path());
 
     let server_store =
         load_saved_server_store_from_directory(data_directory.path()).expect("the store reads");

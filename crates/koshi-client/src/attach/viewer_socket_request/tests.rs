@@ -520,7 +520,7 @@ fn always_sharing_goes_into_the_block_that_names_the_second_address() {
         incoming_sender,
     );
     let remote_home = Home::Remote {
-        saved_server_handle: SavedServerHandle::new(
+        saved_server_handle: SavedServerHandle::from_store_directory(
             config_directory.path().join("no-saved-servers"),
             ServerAddresses::try_from(vec![
                 TEST_REMOTE_ADDRESS.to_string(),

@@ -400,7 +400,10 @@ fn a_ticket_transfer_that_dials_past_a_dead_address_saves_the_one_it_reached() {
     .expect("the saved-server store is written");
 
     let _transfer_connection = open_ticket_transfer_connection(
-        &SavedServerHandle::new(viewer_data_directory.path().to_path_buf(), server_addresses),
+        &SavedServerHandle::from_store_directory(
+            viewer_data_directory.path().to_path_buf(),
+            server_addresses,
+        ),
         &session_selector,
         &transfer_ticket,
         link_timeout,
