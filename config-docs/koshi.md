@@ -585,8 +585,8 @@ file keeps its old list.
 in 30 seconds gets the same refusal. A late accepted answer ends its stream.
 
 The connection goes to the local socket only when the receiving terminal is a
-remote terminal with `allow-remote-actions #true` for that server and is
-sharing the variable: through `share-sockets`, a running
+remote terminal whose server is still saved, with `allow-remote-actions #true`
+for that server, and is sharing the variable: through `share-sockets`, a running
 `koshi forward ssh-agent` for `SSH_AUTH_SOCK`, or an answer to the viewer
 socket question. Otherwise the connection goes to the session's own socket.
 The viewer sends no key bytes and uses no signing operation itself. Every
@@ -1140,12 +1140,12 @@ you`, then the command that lists the session on that server and the command
 that joins it again — `koshi join --remote <server> <session>`. `<server>` is
 the saved name of the server at that moment, else its first address. It exits with a non-zero status.
 
-A dialing that stops because no saved server is at those addresses any more
+A dialing that stops because the server is not saved at those addresses any more
 prints that cause, then names `koshi remote list` to find the name the server
 is saved under now, and `koshi invite` to save it again:
 
 ```text
-koshi: no saved server is at laptop.local:7654 any more: it was forgotten, or saved under another address
+koshi: the server at laptop.local:7654 is not saved any more: it was forgotten, saved under another address, or replaced by another machine
   the session continues without you
   run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`; if it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```

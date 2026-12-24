@@ -1402,6 +1402,26 @@ fn a_join_cuts_the_address_list_to_sixteen_and_drops_the_oldest_ones() {
 }
 
 #[test]
+fn a_join_does_not_bring_back_an_address_the_user_removed() {
+    let mut store = ServerStore::new();
+    store.saved_servers.push(SavedServer {
+        last_reached_address: Some("192.0.2.99:7654".to_string()),
+        ..build_server_at(Some("desk"), &["old.local:7654"])
+    });
+
+    let saved_server = store.save_pending_join(
+        &build_invite_code(None, &["192.0.2.20"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    assert_eq!(
+        saved_server.server_addresses.list_addresses(),
+        ["192.0.2.20:7654", "old.local:7654"]
+    );
+}
+
+#[test]
 fn a_new_code_for_a_waiting_join_keeps_the_lasting_secret_of_that_join() {
     let mut store = ServerStore::new();
     let first_join = get_pending_join(&store.save_pending_join(

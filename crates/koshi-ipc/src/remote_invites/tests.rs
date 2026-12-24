@@ -210,6 +210,67 @@ fn a_device_that_asks_again_keeps_its_one_grant_also_after_the_invite_ended() {
 }
 
 #[test]
+fn a_code_that_gives_no_grant_keeps_the_grant_the_device_already_holds() {
+    let mut token_store = TokenStore::new();
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let ended_at = created_at + INVITE_LIFETIME_DURATION;
+    let ended_secret = add_test_invite(&mut token_store, None, None);
+    let used_secret = add_test_invite(&mut token_store, None, None);
+    let laptop_secret = add_test_invite(&mut token_store, None, None);
+    for (invite_secret, device_name, granted_secret_text) in [
+        (&used_secret, "phone", "phone-secret"),
+        (&laptop_secret, "laptop", "laptop-secret"),
+    ] {
+        token_store
+            .redeem_invite(
+                &build_redeem_request(invite_secret, device_name, granted_secret_text),
+                created_at,
+            )
+            .expect("the invite waits");
+    }
+    let refused_codes = [
+        (
+            ConnectionToken::from_secret("no invite has this secret"),
+            InviteRefusal::UnknownCode,
+        ),
+        (ended_secret, InviteRefusal::CodeEnded),
+        (
+            used_secret,
+            InviteRefusal::UsedByOtherDevice {
+                device_name: "phone".to_string(),
+            },
+        ),
+    ];
+
+    let unchanged_token_store = token_store.clone();
+    for (invite_secret, _) in &refused_codes {
+        assert_eq!(
+            token_store.redeem_invite(
+                &InviteRedeemRequest {
+                    previous_token_hash: Some(hash_secret_text("a replaced secret")),
+                    ..build_redeem_request(invite_secret, "laptop", "laptop-secret")
+                },
+                ended_at,
+            ),
+            Ok(InviteRedeemOutcome::AlreadyRedeemed)
+        );
+        assert_eq!(token_store, unchanged_token_store);
+    }
+
+    token_store.revoke_token_grants("laptop", None, created_at);
+    for (invite_secret, expected_refusal) in refused_codes {
+        assert_eq!(
+            token_store.redeem_invite(
+                &build_redeem_request(&invite_secret, "laptop", "laptop-secret"),
+                ended_at,
+            ),
+            Err(expected_refusal),
+            "a revoked grant admits nobody"
+        );
+    }
+}
+
+#[test]
 fn a_device_whose_grant_was_revoked_or_ran_out_gets_no_new_grant_from_the_used_invite() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
 

@@ -380,8 +380,8 @@ fn a_viewer_dials_again_with_the_secret_its_saved_server_holds_now() {
 /// joined session `session_id` through.
 fn build_not_saved_ending_text(listener_address: SocketAddr, session_id: SessionId) -> String {
     format!(
-        "koshi: no saved server is at {listener_address} any more: it was forgotten, or saved \
-         under another address\n  \
+        "koshi: the server at {listener_address} is not saved any more: it was forgotten, saved \
+         under another address, or replaced by another machine\n  \
          the session continues without you\n  \
          run `koshi remote list` to find the name that server is saved under now, then reattach \
          with `koshi join --remote <server> {session_id}`; if it is not saved, run `koshi invite` \
@@ -423,6 +423,33 @@ fn a_viewer_whose_saved_server_moved_to_another_address_stops_dialing_and_names_
             server_addresses: ServerAddresses::from_single_address("192.0.2.30:7654".to_string()),
             ..saved_servers[0].clone()
         }],
+    );
+    revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
+
+    let (exit_status, client_error_text) = wait_for_client_exit(&mut attached_viewer.remote_client);
+    assert_eq!(
+        exit_status.code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
+    assert_eq!(
+        client_error_text,
+        build_not_saved_ending_text(attached_viewer.listener_address, attached_viewer.session_id)
+    );
+}
+
+#[test]
+fn a_viewer_whose_address_another_machine_took_stops_dialing_and_names_the_next_step() {
+    let mut attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
+    let home_directory = attached_viewer.home_directory.path().to_path_buf();
+
+    // The store holds another machine at the address the client joined through.
+    write_saved_server_store(
+        &home_directory,
+        vec![build_saved_server(
+            "lab",
+            attached_viewer.listener_address.to_string(),
+            Some("cd".repeat(32)),
+        )],
     );
     revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
 

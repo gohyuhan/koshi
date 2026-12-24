@@ -10,19 +10,22 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{compute_viewer_socket_address, resolve_forward_ssh_agent_lock_path};
 use koshi_ipc::error::IpcError;
-use koshi_ipc::protocol::IpcRequestKind;
-use koshi_ipc::remote_servers::ServerAddresses;
+use koshi_ipc::protocol::{ConnectionToken, IpcRequestKind};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::transport::{Connection, Listener};
 use koshi_ipc::viewer_socket_stream::{decode_viewer_socket_frame, ViewerSocketFrame};
 use koshi_link::remote_client::SavedServerHandle;
+use tempfile::TempDir;
 
 use super::*;
-use crate::attach::tests::{build_test_server_handle, build_test_uplink};
+use crate::attach::tests::build_test_uplink;
 use crate::attach::{
     UplinkFrame, ViewerSocketByteBudget, ViewerSocketStreamCancellation,
     MAX_QUEUED_VIEWER_SOCKET_BYTE_COUNT,
@@ -157,9 +160,55 @@ fn receive_viewer_socket_frame(frame_receiver: &Receiver<UplinkFrame>) -> Viewer
     decode_viewer_socket_frame(&socket_frame_bytes).expect("the viewer socket frame is valid")
 }
 
-fn build_remote_home() -> Home {
-    Home::Remote {
-        saved_server_handle: build_test_server_handle(TEST_REMOTE_ADDRESS),
+/// The home of a terminal attached to a saved server, and the data directory
+/// that holds the saved-server store.
+struct TestRemoteHome {
+    home: Home,
+    _data_directory: TempDir,
+}
+
+/// The home of the server at [`TEST_REMOTE_ADDRESS`], which is saved there with
+/// no name.
+fn build_remote_home() -> TestRemoteHome {
+    build_remote_home_at(&[TEST_REMOTE_ADDRESS], "ab")
+}
+
+/// The home of a server at `remote_addresses` whose certificate fingerprint is
+/// `ab` 32 times. The store holds one server with no name at those addresses,
+/// whose fingerprint is `saved_fingerprint_part` 32 times.
+fn build_remote_home_at(remote_addresses: &[&str], saved_fingerprint_part: &str) -> TestRemoteHome {
+    let data_directory = tempfile::tempdir().expect("create the data directory");
+    let server_addresses = ServerAddresses::try_from(
+        remote_addresses
+            .iter()
+            .map(|remote_address| (*remote_address).to_string())
+            .collect::<Vec<String>>(),
+    )
+    .expect("the addresses are allowed");
+    ServerStore {
+        saved_servers: vec![SavedServer {
+            server_name: None,
+            server_addresses: server_addresses.clone(),
+            last_reached_address: None,
+            connection_token: ConnectionToken::generate(),
+            certificate_fingerprint: Some(saved_fingerprint_part.repeat(32)),
+            added_at: SystemTime::UNIX_EPOCH,
+            last_used_at: None,
+            pending_join: None,
+        }],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&resolve_server_store_path(data_directory.path()))
+    .expect("the saved servers are written");
+    TestRemoteHome {
+        home: Home::Remote {
+            saved_server_handle: SavedServerHandle::from_store_directory(
+                data_directory.path().to_path_buf(),
+                server_addresses,
+                Some("ab".repeat(32)),
+            ),
+        },
+        _data_directory: data_directory,
     }
 }
 
@@ -305,7 +354,7 @@ fn a_request_without_a_local_socket_is_refused() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         11,
         PaneId::new(),
@@ -314,6 +363,33 @@ fn a_request_without_a_local_socket_is_refused() {
     assert!(!receive_viewer_socket_answer(&frame_receiver, 11));
     assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
     assert!(viewer_socket_requests.active_by_request_id.is_empty());
+}
+
+#[test]
+fn a_listed_share_socket_is_refused_when_another_machine_is_saved_at_the_address() {
+    let local_viewer_socket = TestLocalViewerSocket::bind();
+    let (mut uplink, frame_receiver) = build_capturing_uplink();
+    uplink.sent_viewer_consent.can_server_act_on_viewer = true;
+    let mut client = crate::tests::build_test_client();
+    client.record_shared_viewer_socket(TEST_REMOTE_ADDRESS, &local_viewer_socket.variable_name);
+    let (incoming_sender, _incoming_receiver) = mpsc::sync_channel(16);
+    let mut viewer_socket_requests = ViewerSocketRequests::new(None, None, incoming_sender);
+
+    viewer_socket_requests.take_viewer_socket_request(
+        &mut uplink,
+        &mut client,
+        &build_remote_home_at(&[TEST_REMOTE_ADDRESS], "cd").home,
+        0,
+        12,
+        PaneId::new(),
+        local_viewer_socket.variable_name.clone(),
+    );
+
+    assert!(!receive_viewer_socket_answer(&frame_receiver, 12));
+    assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
+    assert!(viewer_socket_requests
+        .pending_connect_by_request_id
+        .is_empty());
 }
 
 #[test]
@@ -328,7 +404,7 @@ fn a_listed_share_socket_relays_bytes_in_both_directions() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         21,
         PaneId::new(),
@@ -432,7 +508,7 @@ fn an_unlisted_socket_asks_then_always_shares_and_revocation_ends_the_stream() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         31,
         PaneId::new(),
@@ -452,7 +528,7 @@ fn an_unlisted_socket_asks_then_always_shares_and_revocation_ends_the_stream() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         32,
         PaneId::new(),
@@ -519,22 +595,12 @@ fn always_sharing_goes_into_the_block_that_names_the_second_address() {
         None,
         incoming_sender,
     );
-    let remote_home = Home::Remote {
-        saved_server_handle: SavedServerHandle::from_store_directory(
-            config_directory.path().join("no-saved-servers"),
-            ServerAddresses::try_from(vec![
-                TEST_REMOTE_ADDRESS.to_string(),
-                SECOND_REMOTE_ADDRESS.to_string(),
-            ])
-            .expect("two addresses"),
-            None,
-        ),
-    };
+    let remote_home = build_remote_home_at(&[TEST_REMOTE_ADDRESS, SECOND_REMOTE_ADDRESS], "ab");
 
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &remote_home,
+        &remote_home.home,
         0,
         33,
         PaneId::new(),
@@ -603,7 +669,7 @@ fn an_allow_once_answer_relays_without_persisting_and_asks_again() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         41,
         PaneId::new(),
@@ -637,7 +703,7 @@ fn an_allow_once_answer_relays_without_persisting_and_asks_again() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         42,
         PaneId::new(),
@@ -665,7 +731,7 @@ fn a_deny_answer_refuses_without_an_active_stream() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         51,
         PaneId::new(),
@@ -708,7 +774,7 @@ fn always_sharing_persists_when_the_local_socket_cannot_open() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         61,
         PaneId::new(),
@@ -766,7 +832,7 @@ fn always_sharing_persists_when_the_local_socket_environment_disappears() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         71,
         PaneId::new(),
@@ -800,7 +866,7 @@ fn a_connection_change_drops_waiting_and_active_streams_without_frames() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         81,
         PaneId::new(),
@@ -884,7 +950,7 @@ fn a_duplicate_viewer_socket_request_id_keeps_the_waiting_question() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         101,
         PaneId::new(),
@@ -894,7 +960,7 @@ fn a_duplicate_viewer_socket_request_id_keeps_the_waiting_question() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         101,
         PaneId::new(),
@@ -947,7 +1013,7 @@ fn a_running_forward_ssh_agent_shares_ssh_auth_sock_without_a_question() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         111,
         PaneId::new(),
@@ -1006,7 +1072,7 @@ fn listed_ssh_auth_sock_sharing_stays_open_when_the_forward_ssh_agent_marker_sto
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         121,
         PaneId::new(),
@@ -1055,7 +1121,7 @@ fn a_running_forward_ssh_agent_does_not_share_another_variable() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         112,
         PaneId::new(),
@@ -1169,7 +1235,7 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
     viewer_socket_requests.take_viewer_socket_request(
         &mut uplink,
         &mut client,
-        &build_remote_home(),
+        &build_remote_home().home,
         0,
         221,
         PaneId::new(),

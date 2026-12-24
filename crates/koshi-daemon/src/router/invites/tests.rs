@@ -517,6 +517,36 @@ fn a_used_invite_admits_the_secret_of_its_device_and_a_repeat_writes_nothing() {
 }
 
 #[test]
+fn a_cancelled_code_from_a_device_with_a_standing_grant_is_accepted_and_writes_nothing() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let used_secret = invite_router.create_test_invite();
+    invite_router
+        .redeem_invite_at(
+            &build_redeem_request(&used_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        )
+        .expect("the invite waits");
+    let cancelled_secret = invite_router.create_test_invite();
+    invite_router.cancel_test_invites();
+    invite_router.admit_connection(hash_secret_text("laptop-secret"), 1);
+    let store_bytes_before = invite_router.read_store_bytes();
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&cancelled_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Ok(())
+    );
+
+    assert_eq!(invite_router.read_store_bytes(), store_bytes_before);
+    assert_eq!(invite_router.list_admitted_connection_ids(), [1]);
+}
+
+#[test]
 fn a_new_grant_ends_only_the_connection_of_the_grant_it_replaces() {
     let mut invite_router = InviteRouter::start();
     let started_at = invite_router.started_at;

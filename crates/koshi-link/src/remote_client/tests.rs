@@ -2240,8 +2240,8 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
 
     assert_eq!(
         lookup_error.to_string(),
-        "no saved server is at 192.0.2.20:7654, desk.local:7654 any more: it was forgotten, or \
-         saved under another address"
+        "the server at 192.0.2.20:7654, desk.local:7654 is not saved any more: it was forgotten, \
+         saved under another address, or replaced by another machine"
     );
     assert_eq!(saved_server_handle.list_known_addresses(), known_addresses);
     assert_eq!(
@@ -2477,8 +2477,8 @@ fn every_other_lookup_error_is_a_runtime_error_with_its_message() {
             SavedServerAtAddressError::NotSaved {
                 server_addresses: build_single_address("desk.local:7654"),
             },
-            "no saved server is at desk.local:7654 any more: it was forgotten, or saved under \
-             another address",
+            "the server at desk.local:7654 is not saved any more: it was forgotten, saved under \
+             another address, or replaced by another machine",
         ),
         (
             SavedServerAtAddressError::SavedMoreThanOnce {
@@ -2815,14 +2815,55 @@ fn a_handle_follows_the_server_with_its_fingerprint_among_servers_at_one_address
         build_handle(Some("cd".repeat(32))).refresh_saved_server(),
         Ok(second_server)
     );
-    for unknown_fingerprint in [None, Some("ef".repeat(32))] {
-        assert_eq!(
-            build_handle(unknown_fingerprint).refresh_saved_server(),
-            Err(SavedServerAtAddressError::SavedMoreThanOnce {
-                server_addresses: shared_addresses.clone()
-            })
-        );
-    }
+    assert_eq!(
+        build_handle(None).refresh_saved_server(),
+        Err(SavedServerAtAddressError::SavedMoreThanOnce {
+            server_addresses: shared_addresses.clone()
+        })
+    );
+    assert_eq!(
+        build_handle(Some("ef".repeat(32))).refresh_saved_server(),
+        Err(SavedServerAtAddressError::NotSaved {
+            server_addresses: shared_addresses.clone()
+        })
+    );
+}
+
+#[test]
+fn a_handle_does_not_take_another_machine_saved_at_the_address_of_its_server() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let shared_addresses = build_single_address("192.0.2.20:7654");
+    let first_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: shared_addresses.clone(),
+        certificate_fingerprint: Some("ab".repeat(32)),
+        ..build_saved_server()
+    };
+    let other_machine = SavedServer {
+        server_name: Some("lab".to_string()),
+        certificate_fingerprint: Some("cd".repeat(32)),
+        ..first_server.clone()
+    };
+    let saved_server_handle = SavedServerHandle::from_store_directory(
+        data_directory.path().to_path_buf(),
+        shared_addresses.clone(),
+        Some("ab".repeat(32)),
+    );
+
+    write_saved_servers(data_directory.path(), vec![other_machine]);
+    assert_eq!(
+        saved_server_handle.refresh_saved_server(),
+        Err(SavedServerAtAddressError::NotSaved {
+            server_addresses: shared_addresses
+        })
+    );
+    assert_eq!(
+        saved_server_handle.find_known_certificate_fingerprint(),
+        Some("ab".repeat(32))
+    );
+
+    write_saved_servers(data_directory.path(), vec![first_server.clone()]);
+    assert_eq!(saved_server_handle.refresh_saved_server(), Ok(first_server));
 }
 
 #[test]

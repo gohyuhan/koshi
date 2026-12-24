@@ -570,41 +570,44 @@ impl SharedSessionFolder {
     /// Return the slot from `GrantRefused` to `Idle` when the saved server
     /// holds another secret than the refused one, or a pending join. The next
     /// call then dials again. The store is read only while a refusal is
-    /// latched.
+    /// latched, and with the slot unlocked. A slot that changed during the read
+    /// stays as it is.
     fn release_refusal_of_replaced_secret(&self) {
-        let mut connection_slot = lock(&self.connection_slot);
-        let ConnectionSlot::GrantRefused { refused_token, .. } = &*connection_slot else {
-            return;
+        let latched_token = match &*lock(&self.connection_slot) {
+            ConnectionSlot::GrantRefused { refused_token, .. } => refused_token.clone(),
+            _ => return,
         };
-        let has_replaced_secret = self.find_stored_server().is_some_and(|saved_server| {
-            saved_server.connection_token != *refused_token || saved_server.pending_join.is_some()
-        });
-        if has_replaced_secret {
+        let has_replaced_secret =
+            self.saved_server_handle
+                .refresh_saved_server()
+                .is_ok_and(|saved_server| {
+                    saved_server.connection_token != latched_token
+                        || saved_server.pending_join.is_some()
+                });
+        if !has_replaced_secret {
+            return;
+        }
+        let mut connection_slot = lock(&self.connection_slot);
+        let is_same_refusal = matches!(
+            &*connection_slot,
+            ConnectionSlot::GrantRefused { refused_token, .. } if *refused_token == latched_token
+        );
+        if is_same_refusal {
             *connection_slot = ConnectionSlot::Idle;
             self.connection_slot_changed.notify_all();
         }
     }
 
-    /// The saved server of this folder as the store holds it now, or `None`
-    /// when it is not found or presents another certificate than this folder
-    /// expects.
-    fn find_stored_server(&self) -> Option<SavedServer> {
-        self.saved_server_handle
-            .refresh_saved_server()
-            .ok()
-            .filter(|saved_server| {
-                saved_server.certificate_fingerprint.as_ref()
-                    == Some(&self.expected_certificate_fingerprint)
-            })
-    }
-
     /// The secret to dial with: the one the saved server holds now, once a join
     /// that is pending in it is finished. The secret of the last dial when the
-    /// server is not found, and when the pending join got no answer.
-    fn refresh_connection_token(&self) -> ConnectionToken {
+    /// server is not found, and when the pending join was not finished by
+    /// `deadline`.
+    fn refresh_connection_token(&self, deadline: Instant) -> ConnectionToken {
         let prepared_server = self
-            .find_stored_server()
-            .and_then(|saved_server| prepare_saved_server(&saved_server).ok());
+            .saved_server_handle
+            .refresh_saved_server()
+            .ok()
+            .and_then(|saved_server| prepare_saved_server(&saved_server, Some(deadline)).ok());
         let mut connection_token = lock(&self.connection_token);
         if let Some(prepared_server) = prepared_server {
             *connection_token = prepared_server.connection_token;
@@ -739,7 +742,7 @@ impl SharedSessionFolder {
     ) -> Result<LiveConnection, SessionFolderError> {
         let mut backoff_seconds: u64 = 1;
         loop {
-            let connection_token = self.refresh_connection_token();
+            let connection_token = self.refresh_connection_token(deadline);
             let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
             let dial_outcome = dial_file_service_connection_until(
                 &dial_addresses,

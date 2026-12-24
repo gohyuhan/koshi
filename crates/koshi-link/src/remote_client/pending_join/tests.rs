@@ -104,7 +104,32 @@ fn a_server_with_no_waiting_join_is_prepared_as_it_is_with_nothing_dialled() {
     };
 
     assert_eq!(
-        prepare_saved_server(&saved_server).expect("nothing is asked"),
+        prepare_saved_server(&saved_server, None).expect("nothing is asked"),
         saved_server
+    );
+}
+
+#[test]
+fn a_wait_ends_at_the_deadline_and_never_passes_its_longest_duration() {
+    let longest_wait_duration = Duration::from_secs(10);
+    let now = Instant::now();
+
+    assert_eq!(
+        compute_wait_until(None, longest_wait_duration),
+        longest_wait_duration
+    );
+    assert_eq!(
+        compute_wait_until(Some(now + Duration::from_secs(60)), longest_wait_duration),
+        longest_wait_duration
+    );
+    assert_eq!(
+        compute_wait_until(Some(now), longest_wait_duration),
+        Duration::ZERO
+    );
+    let short_wait_duration =
+        compute_wait_until(Some(now + Duration::from_secs(5)), longest_wait_duration);
+    assert!(
+        short_wait_duration <= Duration::from_secs(5),
+        "{short_wait_duration:?}"
     );
 }

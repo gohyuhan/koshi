@@ -755,7 +755,7 @@ fn resolve_saved_server_for_forward(
     server_reference_text: &str,
 ) -> Result<koshi_ipc::remote_servers::SavedServer, CliError> {
     let saved_server = remote_client::resolve_server(server_reference_text)?;
-    Ok(remote_client::prepare_saved_server(&saved_server)?)
+    Ok(remote_client::prepare_saved_server(&saved_server, None)?)
 }
 
 /// Hold the ssh agent share marker of `saved_server` open until Ctrl+C.

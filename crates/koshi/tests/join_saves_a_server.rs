@@ -505,29 +505,26 @@ fn a_join_finishes_on_an_attach_and_a_server_with_no_session_stays_saved() {
 }
 
 #[test]
-fn a_code_the_server_forgot_joins_while_its_grant_stands() {
-    let (server_address, certificate_fingerprint) = spawn_scripted_remote_server(
-        vec![
-            vec![RemoteServerFrame::InviteRefused {
-                invite_refusal: InviteRefusal::UnknownCode,
-            }],
-            vec![WELCOME],
-        ]
-        .into_iter(),
-    );
+fn a_code_that_gives_nothing_keeps_the_access_of_a_join_whose_answer_was_lost() {
+    let (serving_machine, used_code) = ServingMachine::start_with_invite();
     let joining_home = build_short_test_directory();
+    let granted_token = lose_join_answer(joining_home.path(), &used_code);
+    let cancelled_code = serving_machine.create_invite_code();
+    let cancel_output = serving_machine.run_koshi(&["invite", "--cancel"]);
+    assert_eq!(cancel_output.exit_code, Some(0), "{cancel_output:?}");
 
     assert_eq!(
-        run_piped_join(
-            joining_home.path(),
-            &format_code(&build_stand_in_code(
-                &server_address,
-                &certificate_fingerprint
-            ))
-        ),
+        run_piped_join(joining_home.path(), &format_code(&cancelled_code)),
         build_joined_output("desk")
     );
-    assert_eq!(load_saved_server(joining_home.path()).pending_join, None);
+
+    let joined_server = load_saved_server(joining_home.path());
+    assert_eq!(joined_server.connection_token, granted_token);
+    assert_eq!(joined_server.pending_join, None);
+    let listing_output =
+        run_koshi_under_home(joining_home.path(), &["list-sessions", "--remote", "desk"]);
+    assert_eq!(listing_output.standard_error, "");
+    assert_eq!(listing_output.exit_code, Some(0));
 }
 
 #[test]

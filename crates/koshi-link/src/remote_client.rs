@@ -601,18 +601,20 @@ pub fn resolve_server(server_selector_text: &str) -> Result<SavedServer, CliErro
 /// The text names what happened.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SavedServerAtAddressError {
-    /// The saved-server store holds no server at any of `server_addresses`: it
-    /// was forgotten, or saved under another address.
+    /// The saved-server store holds no server at any of `server_addresses` with
+    /// the known certificate fingerprint: the server was forgotten, saved under
+    /// another address, or another machine is saved at its address.
     #[error(
-        "no saved server is at {server_addresses} any more: it was forgotten, or saved under \
-         another address"
+        "the server at {server_addresses} is not saved any more: it was forgotten, saved under \
+         another address, or replaced by another machine"
     )]
     NotSaved {
         /// The addresses looked up.
         server_addresses: ServerAddresses,
     },
     /// More than one server in the saved-server store holds one of
-    /// `server_addresses`.
+    /// `server_addresses` with the known certificate fingerprint, or with any
+    /// when none is known.
     #[error("more than one saved server is at {server_addresses}")]
     SavedMoreThanOnce {
         /// The addresses looked up.
@@ -726,9 +728,11 @@ impl SavedServerHandle {
     }
 
     /// The server the store holds now at one of the known addresses, read as
-    /// [`load_saved_server_store_from_directory`] reads it. When several servers
-    /// hold one, it is the one with the known certificate fingerprint. Its
-    /// addresses and its fingerprint become the known ones.
+    /// [`load_saved_server_store_from_directory`] reads it. While a certificate
+    /// fingerprint is known, only a server that holds it is found. While none is
+    /// known, a server is found by its address alone, and one with no fingerprint
+    /// is found among several. The addresses and the fingerprint of the server
+    /// become the known ones.
     ///
     /// One call at a time reads the store: a call on any clone waits for the one
     /// ahead of it, then reads the store as it is after that. The known
@@ -737,12 +741,15 @@ impl SavedServerHandle {
     /// Example — `desk` was at `192.0.2.20:7654`. The user adds
     /// `100.101.102.103:7654`, and one call later removes `192.0.2.20:7654`. The
     /// next call finds `desk` at `100.101.102.103:7654`. Once `desk` is
-    /// forgotten, a call gives [`SavedServerAtAddressError::NotSaved`].
+    /// forgotten, a call gives [`SavedServerAtAddressError::NotSaved`], also
+    /// when another machine is saved at `100.101.102.103:7654` then.
     ///
     /// # Errors
     /// [`SavedServerAtAddressError::NotSaved`] when no saved server holds a
-    /// known address, [`SavedServerAtAddressError::SavedMoreThanOnce`] when more
-    /// than one does and not exactly one of them holds the known fingerprint,
+    /// known address and the known fingerprint,
+    /// [`SavedServerAtAddressError::SavedMoreThanOnce`] when more than one does,
+    /// and when more than one holds a known address while no fingerprint is known
+    /// and not exactly one of them holds none,
     /// [`SavedServerAtAddressError::StoreFromNewerKoshi`] when a
     /// newer koshi wrote the store, and
     /// [`SavedServerAtAddressError::StoreUnreadable`] carrying the reason when
@@ -754,19 +761,21 @@ impl SavedServerHandle {
             load_saved_server_store_from_directory(&self.private_data_directory)?;
         let mut servers_at_known_addresses = saved_server_store.saved_servers;
         servers_at_known_addresses.retain(|saved_server| {
-            saved_server
-                .server_addresses
-                .has_address_in_common(&known_server.server_addresses)
+            let has_known_fingerprint = known_server.certificate_fingerprint.is_none()
+                || saved_server.certificate_fingerprint == known_server.certificate_fingerprint;
+            has_known_fingerprint
+                && saved_server
+                    .server_addresses
+                    .has_address_in_common(&known_server.server_addresses)
         });
         if servers_at_known_addresses.is_empty() {
             return Err(SavedServerAtAddressError::NotSaved {
                 server_addresses: known_server.server_addresses.clone(),
             });
         }
-        if servers_at_known_addresses.len() > 1 {
-            servers_at_known_addresses.retain(|saved_server| {
-                saved_server.certificate_fingerprint == known_server.certificate_fingerprint
-            });
+        if servers_at_known_addresses.len() > 1 && known_server.certificate_fingerprint.is_none() {
+            servers_at_known_addresses
+                .retain(|saved_server| saved_server.certificate_fingerprint.is_none());
         }
         let [saved_server] = servers_at_known_addresses.as_slice() else {
             return Err(SavedServerAtAddressError::SavedMoreThanOnce {
@@ -1448,7 +1457,7 @@ pub fn connect_saved_server(
             server_label: &format_saved_server_label(saved_server),
         }));
     }
-    let mut saved_server = prepare_saved_server(saved_server)?;
+    let mut saved_server = prepare_saved_server(saved_server, None)?;
     let remote_link = dial_saved_server(&saved_server, reply_timeout, transfer_stop, || {
         show_authenticating_stage(dial_progress_line);
     })?;

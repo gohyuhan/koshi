@@ -302,7 +302,7 @@ the running version, or prints no version, is not run again at a connection
 until it changes again. If the server refuses a command for its protocol
 version, it runs `<program> --version` again, unless the last run of the same
 file printed the running version. Example: sessions run koshi 0.5.0, and a package manager installs 0.6.0
-at the same path. The next `koshi join` makes the session restart into 0.6.0,
+at the same path. The next `koshi list-sessions` makes the session restart into 0.6.0,
 and its panes keep running. The program file is the path koshi was started as,
 with its symbolic links kept. A package manager that points a link such as
 `/usr/local/bin/koshi` at the new version's file changes that program file too,
@@ -370,7 +370,7 @@ koshi: this router has no request kind named OpenConfiguredRemotePort; it runs k
 ```
 
 In the opposite case an older koshi sends a request that a newer router no longer
-has. The router then names the koshi to use. Example, for `koshi invite` of
+has. The router then names the koshi to use. Example, for `koshi share open` of
 koshi 0.7.0 and a router of koshi 0.8.0:
 
 ```text
@@ -1501,6 +1501,10 @@ Every refusal names the next step:
 
 A refused code removes a server that this code saved. A server that was saved
 before keeps the secret it had.
+
+If that machine already gave this one access and only its answer was lost, a
+code that is unknown, ended or used by another device is not refused. The join
+finishes, and this machine keeps that access.
 
 ### Connecting to another machine
 

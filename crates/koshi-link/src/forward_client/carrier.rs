@@ -441,7 +441,7 @@ impl CarrierInner {
         let Ok(saved_server) = self.saved_server_handle.refresh_saved_server() else {
             return credential;
         };
-        match prepare_saved_server(&saved_server) {
+        match prepare_saved_server(&saved_server, None) {
             Ok(prepared_server) => ForwardCredential::GrantSecret(prepared_server.connection_token),
             Err(_) => credential,
         }

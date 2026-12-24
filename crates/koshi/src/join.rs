@@ -184,7 +184,7 @@ fn join_server(
     dial_progress_line.show_text(&format_dial_stage_text(DialStage::Connecting {
         server_label: &format_saved_server_label(&pending_server),
     }));
-    let join_result = complete_pending_join(&pending_server);
+    let join_result = complete_pending_join(&pending_server, None);
     drop(dial_progress_line);
     match join_result {
         Ok(joined_server) => Ok((

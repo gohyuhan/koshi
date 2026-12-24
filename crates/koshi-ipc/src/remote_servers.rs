@@ -449,11 +449,11 @@ impl ServerStore {
     ///
     /// The server is the record with the certificate fingerprint of the code,
     /// and the last used one of them when there are several. That record keeps
-    /// its name and its secret. Its addresses are its last reached address, then
-    /// `typed_address`, an address of the server as `host:port`, then the ones of
-    /// the code, then the others it holds, cut to [`MAX_SERVER_ADDRESS_COUNT`]. A
-    /// join that is pending in it already passes its `granted_token` on to the new
-    /// one. Every other record of that
+    /// its name and its secret. Its addresses are its last reached address when
+    /// it still holds that one, then `typed_address`, an address of the server as
+    /// `host:port`, then the ones of the code, then the others it holds, cut to
+    /// [`MAX_SERVER_ADDRESS_COUNT`]. A join that is pending in it already passes
+    /// its `granted_token` on to the new one. Every other record of that
     /// fingerprint loses the addresses that this one holds then, and leaves the
     /// store when it has none left.
     ///
@@ -502,6 +502,11 @@ impl ServerStore {
                     saved_server
                         .last_reached_address
                         .iter()
+                        .filter(|last_reached_address| {
+                            saved_server
+                                .server_addresses
+                                .has_address(last_reached_address)
+                        })
                         .chain(&invite_addresses)
                         .chain(saved_server.server_addresses.list_addresses()),
                 );
