@@ -4518,10 +4518,16 @@ fn load_token_store(token_store_path: &Path) -> Result<TokenStore, RouterResult>
     let mut token_store = TokenStore::load_token_store_from_path(token_store_path).map_err(
         |token_store_read_error| build_refused_result(token_store_read_error.to_string()),
     )?;
-    let current_time = SystemTime::now();
+    remove_ended_records(&mut token_store, SystemTime::now());
+    Ok(token_store)
+}
+
+/// Drop every grant and every invite of `token_store` whose retention is over
+/// at `current_time` ([`TokenStore::remove_ended_token_records`],
+/// [`TokenStore::remove_ended_invite_records`]).
+fn remove_ended_records(token_store: &mut TokenStore, current_time: SystemTime) {
     token_store.remove_ended_token_records(current_time);
     token_store.remove_ended_invite_records(current_time);
-    Ok(token_store)
 }
 
 /// Take the lock beside the token store at `token_store_path`, waiting up to
@@ -4541,18 +4547,21 @@ fn acquire_token_store_lock(token_store_path: &Path) -> Result<File, String> {
 }
 
 /// The path of the remote access token store, the store lock, and the store
-/// as [`load_token_store`] reads it. The lock is taken before the read
-/// ([`acquire_token_store_lock`]) and held until the returned file drops.
+/// with every record its file holds, those whose retention is over included.
+/// The lock is taken before the read ([`acquire_token_store_lock`]) and held
+/// until the returned file drops.
 ///
-/// Refused as [`require_token_store_path`] and [`load_token_store`] state, and
-/// with the error detail of a lock that cannot be taken.
+/// Refused as [`require_token_store_path`] states, for a store whose bytes
+/// cannot be read, and with the error detail of a lock that cannot be taken.
 fn load_locked_token_store(
     token_store_path: Option<&Path>,
 ) -> Result<(&Path, File, TokenStore), RouterResult> {
     let token_store_path = require_token_store_path(token_store_path)?;
     let store_lock_file =
         acquire_token_store_lock(token_store_path).map_err(build_refused_result)?;
-    let token_store = load_token_store(token_store_path)?;
+    let token_store = TokenStore::load_token_store_from_path(token_store_path).map_err(
+        |token_store_read_error| build_refused_result(token_store_read_error.to_string()),
+    )?;
     Ok((token_store_path, store_lock_file, token_store))
 }
 
@@ -4591,6 +4600,7 @@ fn grant_token(
             Err(refusal_result) => return refusal_result,
         };
     let issued_at = read_current_time();
+    remove_ended_records(&mut token_store, issued_at);
     let expires_at = match expires_in {
         None => None,
         Some(expiry_duration) => match issued_at.checked_add(expiry_duration) {
@@ -4627,8 +4637,9 @@ fn grant_token(
 }
 
 /// Stop the grants `identity` holds, narrowed to one scope when `scope` is
-/// given, and write the store back when this call stopped anything. The store
-/// lock is held from the read to the write ([`load_locked_token_store`]).
+/// given, and write the store back when this call stopped anything. A grant
+/// that ran out is stopped too, however long ago that was. The store lock is
+/// held from the read to the write ([`load_locked_token_store`]).
 ///
 /// Every connection those grants admitted ends once the store is written. A
 /// connection that never attached ends with the rest. The revoked hashes are

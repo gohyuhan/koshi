@@ -160,6 +160,12 @@ fn read_time_one_hour_back() -> SystemTime {
     SystemTime::now() - Duration::from_secs(3_600)
 }
 
+/// The clock two days behind, longer than a used or ended invite stays in the
+/// store.
+fn read_time_two_days_back() -> SystemTime {
+    SystemTime::now() - Duration::from_secs(2 * 86_400)
+}
+
 /// One hour before 1970. The store cannot write a time before 1970.
 fn read_unwritable_time() -> SystemTime {
     SystemTime::UNIX_EPOCH - Duration::from_secs(3_600)
@@ -346,29 +352,34 @@ fn a_clock_that_moved_back_does_not_keep_an_invite_past_ten_minutes_of_run_time(
 
 #[test]
 fn a_code_cancelled_while_the_clock_was_ahead_stays_cancelled_when_the_clock_is_corrected() {
-    let mut invite_router = InviteRouter::start();
-    let started_at = invite_router.started_at;
-    let RouterResult::InviteCreated { invite_secret } =
-        invite_router.create_invite_at(read_time_one_hour_back, started_at)
-    else {
-        panic!("the invite was refused");
-    };
+    let read_corrected_times: [fn() -> SystemTime; 2] =
+        [read_time_one_hour_back, read_time_two_days_back];
+    for read_corrected_time in read_corrected_times {
+        let mut invite_router = InviteRouter::start();
+        let started_at = invite_router.started_at;
+        let RouterResult::InviteCreated { invite_secret } =
+            invite_router.create_invite_at(read_corrected_time, started_at)
+        else {
+            panic!("the invite was refused");
+        };
 
-    assert_eq!(
-        invite_router.cancel_test_invites(),
-        RouterResult::InvitesCancelled {
-            cancelled_invite_count: 1
-        }
-    );
-    assert_eq!(
-        invite_router.redeem_invite_at(
-            &build_redeem_request(&invite_secret, "laptop-secret"),
-            read_time_one_hour_back,
-            started_at + Duration::from_secs(120),
-        ),
-        Err(InviteRefusal::UnknownCode)
-    );
-    assert_eq!(invite_router.load_token_store().token_records, Vec::new());
+        assert_eq!(
+            invite_router.cancel_test_invites(),
+            RouterResult::InvitesCancelled {
+                cancelled_invite_count: 1
+            }
+        );
+        assert_eq!(invite_router.load_token_store(), TokenStore::new());
+        assert_eq!(
+            invite_router.redeem_invite_at(
+                &build_redeem_request(&invite_secret, "laptop-secret"),
+                read_corrected_time,
+                started_at + Duration::from_secs(120),
+            ),
+            Err(InviteRefusal::UnknownCode)
+        );
+        assert_eq!(invite_router.load_token_store(), TokenStore::new());
+    }
 }
 
 #[test]

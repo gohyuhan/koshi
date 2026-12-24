@@ -11,8 +11,8 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,27 @@ use common::{
 
 /// How long a dial in this test may take.
 const TEST_DIAL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+
+/// A port from 20000 to 29999 that is free on each of `listen_addresses`. No
+/// two calls in this process give the same port.
+///
+/// The default range an operating system takes a port from for a bind to port
+/// `0` and for an outgoing connection starts at 32768 on Linux and at 49152 on
+/// macOS and Windows. No such bind or connection takes a port this function
+/// gives.
+fn find_unassigned_port(listen_addresses: &[IpAddr]) -> u16 {
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(20_000);
+    loop {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 30_000, "no port from 20000 to 29999 is free");
+        let is_port_free = listen_addresses
+            .iter()
+            .all(|listen_address| TcpListener::bind((*listen_address, port)).is_ok());
+        if is_port_free {
+            return port;
+        }
+    }
+}
 
 /// The bytes the transfer moves each way through the echo server.
 const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
@@ -1556,11 +1577,7 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         viewer_home_directory.path(),
         "version 1\nremote-server \"desk\" {\n    allow-remote-actions #true\n}\n",
     );
-    let listen_port = TcpListener::bind("127.0.0.1:0")
-        .expect("bind a free port")
-        .local_addr()
-        .expect("the free port")
-        .port();
+    let listen_port = find_unassigned_port(&[Ipv4Addr::LOCALHOST.into()]);
 
     // Start the real `koshi attach --remote desk` client on a pseudo
     // terminal, the way a person attaches from the laptop.
@@ -1598,11 +1615,7 @@ fn an_attach_and_its_forward_move_to_the_other_address_when_the_first_one_stops_
         "version 1\nremote-reconnect #true\nremote-server \"desk\" {\n    \
          allow-remote-actions #true\n}\n",
     );
-    let listen_port = TcpListener::bind("127.0.0.1:0")
-        .expect("bind a free port")
-        .local_addr()
-        .expect("the free port")
-        .port();
+    let listen_port = find_unassigned_port(&[Ipv4Addr::LOCALHOST.into()]);
     let mut attach_client = spawn_attach_client_on_pty(
         viewer_home_directory.path(),
         &test_session.session_id.to_string(),
@@ -1993,11 +2006,7 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
     let listen_address = std::net::IpAddr::from([127, 0, 0, 2]);
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let listen_address = find_pane_listener_address();
-    let listen_port = TcpListener::bind((listen_address, 0))
-        .expect("bind a free port")
-        .local_addr()
-        .expect("the free port")
-        .port();
+    let listen_port = find_unassigned_port(&[listen_address, Ipv4Addr::LOCALHOST.into()]);
 
     let mut attach_client = spawn_attach_client_on_pty(
         viewer_home_directory.path(),

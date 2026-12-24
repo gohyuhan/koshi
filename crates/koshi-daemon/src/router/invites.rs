@@ -23,8 +23,8 @@ use koshi_ipc::remote_tokens::{
 use koshi_ipc::router::RouterResult;
 
 use super::{
-    build_refused_result, load_locked_token_store, start_remote_grant_end_notice, RemoteState,
-    GRANT_END_NOT_REPRESENTABLE_MESSAGE,
+    build_refused_result, load_locked_token_store, remove_ended_records,
+    start_remote_grant_end_notice, RemoteState, GRANT_END_NOT_REPRESENTABLE_MESSAGE,
 };
 
 /// How long each waiting invite has waited, in router run time.
@@ -120,6 +120,7 @@ pub(super) fn create_invite(
     else {
         return build_refused_result(GRANT_END_NOT_REPRESENTABLE_MESSAGE.to_string());
     };
+    remove_ended_records(&mut token_store, current_time);
     invite_run_clock.end_invites_past_run_time(&mut token_store, now, current_time);
     let Some(invite_secret) = token_store.add_invite(
         invited_identity,
@@ -140,8 +141,9 @@ pub(super) fn create_invite(
     RouterResult::InviteCreated { invite_secret }
 }
 
-/// Remove every invite that no device has used, those that ended included, and
-/// give how many there were. The store is written only when there was one.
+/// Remove every invite that no device has used, and give how many there were.
+/// An invite that ended is removed too, however long ago that was. The store is
+/// written only when there was one.
 pub(super) fn cancel_invites(token_store_path: Option<&Path>) -> RouterResult {
     let (token_store_path, _store_lock_file, mut token_store) =
         match load_locked_token_store(token_store_path) {
@@ -189,6 +191,7 @@ pub(super) fn redeem_invite(
             InviteRefusal::JoinNotSaved
         })?;
     let current_time = read_current_time();
+    remove_ended_records(&mut token_store, current_time);
     remote_state
         .invite_run_clock
         .end_invites_past_run_time(&mut token_store, now, current_time);

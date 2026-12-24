@@ -7338,6 +7338,50 @@ fn a_bare_revoke_stops_every_grant_the_identity_holds_in_the_stores_order() {
     }
 }
 
+/// The clock 60 days behind.
+fn read_time_sixty_days_back() -> SystemTime {
+    SystemTime::now() - Duration::from_secs(60 * 86_400)
+}
+
+#[test]
+fn a_grant_revoked_while_the_clock_was_ahead_stays_revoked_when_the_clock_is_corrected() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let RouterResult::Granted {
+        connection_token, ..
+    } = grant_token(
+        runtime_directory.path(),
+        Some(&token_store_path),
+        &mut build_no_remote_state(),
+        "ada".to_string(),
+        TokenScope::HostWide,
+        Some(Duration::from_secs(86_400)),
+        read_time_sixty_days_back,
+    )
+    else {
+        panic!("the grant was refused");
+    };
+
+    let revoke_result = answer_token_request(
+        Some(&token_store_path),
+        RouterRequestKind::RevokeToken {
+            identity: "ada".to_string(),
+            scope: None,
+        },
+    );
+
+    assert_eq!(
+        revoke_result,
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+    assert_eq!(
+        TokenStore::load_token_store_from_path(&token_store_path)
+            .expect("the store reads back")
+            .find_token_grant(&connection_token, read_time_sixty_days_back()),
+        None
+    );
+}
+
 #[test]
 fn a_scoped_revoke_stops_that_one_grant_and_leaves_the_other_standing() {
     let runtime_directory = build_test_runtime_directory();

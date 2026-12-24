@@ -1538,8 +1538,8 @@ code still works after the router restarts. At most 16 codes wait at once. The
 next `koshi invite` is refused and names `koshi invite --cancel`.
 
 `koshi invite --cancel` cancels every code that no device has used, and prints how
-many there were, such as `2 invites were cancelled.` The number includes the codes
-that ended unused in the last 24 hours. A device that joined keeps its
+many there were, such as `2 invites were cancelled.` The number includes codes
+that ended unused. A device that joined keeps its
 access. `koshi share revoke <NAME>` stops it.
 
 `koshi invite` first opens the port remote clients connect to, as `koshi share
