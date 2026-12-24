@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::*;
 use koshi_core::client::sanitize_client_label;
-use koshi_core::text::sanitize_reported_text;
+use koshi_core::text::{is_shareable_host_name, sanitize_reported_text};
 use koshi_host::host_addresses::HostAddress;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::{TokenEntry, TokenScope};
@@ -65,9 +65,8 @@ pub struct ConnectTarget {
     /// The name this machine goes by, as
     /// [`get_local_hostname`](koshi_pty::working_directory::get_local_hostname)
     /// gives it, or `None` when the OS cannot say. Each connect command
-    /// offers it as `--save-as` when it starts with an ASCII letter or
-    /// digit, holds only ASCII letters, digits, `.`, `-` and `_`, has no
-    /// dot-separated part that reads `localhost` in any case, and passes
+    /// offers it as `--save-as` when [`is_shareable_host_name`] accepts it
+    /// and it passes
     /// [`validate_saved_server_name`](koshi_link::remote_client::validate_saved_server_name).
     /// Example — `desk` gives `--save-as desk`; `localhost.localdomain`,
     /// `-desk`, `my desk` and `desk$(id)` give no `--save-as`.
@@ -207,6 +206,16 @@ pub const UNKNOWN_REMOTE_ACCESS_TEXT: &str =
 /// fixed. This token cannot be used to connect until the port opens.`
 #[must_use]
 pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteReady) -> String {
+    render_remote_ready_for_command("share open", token_identity, remote_ready)
+}
+
+/// [`render_remote_ready`], where `koshi <command_name>` is the command that
+/// opens a port that is closed or did not move.
+pub(crate) fn render_remote_ready_for_command(
+    command_name: &str,
+    token_identity: Option<&str>,
+    remote_ready: &RemoteReady,
+) -> String {
     let token_sentence = match token_identity {
         Some(_) => TOKEN_WAITS_FOR_PORT_SENTENCE,
         None => "",
@@ -222,11 +231,13 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
             format!(
                 "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
                  `remote-listen \"0.0.0.0:{DEFAULT_REMOTE_LISTEN_PORT}\"` to \
-                 {config_file_description}, then run `koshi share open`.{token_sentence}\n"
+                 {config_file_description}, then run `koshi {command_name}`.{token_sentence}\n"
             )
         }
         RemoteReady::Off => {
-            format!("the port stays closed. Run `koshi share open` to open it.{token_sentence}\n")
+            format!(
+                "the port stays closed. Run `koshi {command_name}` to open it.{token_sentence}\n"
+            )
         }
         RemoteReady::Blocked {
             is_remote_access_enabled,
@@ -242,13 +253,13 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
             match connect_target {
                 Some(connect_target) => format!(
                     "{remote_access_state}, and the port did not move: {open_refusal}. Run `koshi \
-                     share open` once that is fixed.\nthe port is still open on {}.\n{}",
+                     {command_name}` once that is fixed.\nthe port is still open on {}.\n{}",
                     connect_target.remote_listen_address,
                     render_connect_commands(token_identity, connect_target)
                 ),
                 None => format!(
                     "{remote_access_state}, and the port did not open: {open_refusal}. Run `koshi \
-                     share open` once that is fixed.{token_sentence}\n"
+                     {command_name}` once that is fixed.{token_sentence}\n"
                 ),
             }
         }
@@ -257,15 +268,27 @@ pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteRe
             remote_listen_notes,
         } => {
             let mut rendered_output = render_connect_commands(token_identity, connect_target);
-            for remote_listen_note in remote_listen_notes {
-                rendered_output.push_str(&render_remote_listen_note(
-                    remote_listen_note,
-                    connect_target.remote_listen_address,
-                ));
-            }
+            rendered_output.push_str(&render_remote_listen_notes(
+                remote_listen_notes,
+                connect_target.remote_listen_address,
+            ));
             rendered_output
         }
     }
+}
+
+/// One line per entry of `remote_listen_notes`, for a port open on
+/// `remote_listen_address`.
+pub(crate) fn render_remote_listen_notes(
+    remote_listen_notes: &[RemoteListenNote],
+    remote_listen_address: SocketAddr,
+) -> String {
+    remote_listen_notes
+        .iter()
+        .map(|remote_listen_note| {
+            render_remote_listen_note(remote_listen_note, remote_listen_address)
+        })
+        .collect()
 }
 
 /// The line `remote_listen_note` prints below the connect commands of a port
@@ -638,18 +661,7 @@ fn build_save_as_option(host_name: Option<&str>) -> String {
     let Some(host_name) = host_name else {
         return String::new();
     };
-    let is_first_character_alphanumeric =
-        host_name.starts_with(|first_character: char| first_character.is_ascii_alphanumeric());
-    let has_only_host_name_characters = host_name.chars().all(|host_name_character| {
-        host_name_character.is_ascii_alphanumeric()
-            || matches!(host_name_character, '.' | '-' | '_')
-    });
-    let has_localhost_part = host_name
-        .split('.')
-        .any(|host_name_part| host_name_part.eq_ignore_ascii_case("localhost"));
-    if !is_first_character_alphanumeric
-        || !has_only_host_name_characters
-        || has_localhost_part
+    if !is_shareable_host_name(host_name)
         || koshi_link::remote_client::validate_saved_server_name(host_name).is_err()
     {
         return String::new();

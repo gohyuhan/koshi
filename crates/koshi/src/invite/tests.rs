@@ -1,0 +1,546 @@
+//! Tests for `koshi invite`: how its arguments parse, the addresses a code
+//! holds for each listen address, what the router is asked, and every case that
+//! makes no code.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use koshi_core::ids::SessionId;
+use koshi_host::host_addresses::HostAddress;
+use koshi_ipc::invite_code::parse_invite_code;
+use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
+
+use super::*;
+use crate::cli::{Cli, CliCommand, ShareCommand};
+use crate::output::RemoteListenNote;
+
+/// The parsed `invite` subcommand of `argv`: the name, the session, the
+/// expiry, and whether it cancels.
+fn parse_invite_command(argv: &[&str]) -> (Option<String>, Option<SessionReference>, Expiry, bool) {
+    match Cli::try_parse_from(argv)
+        .expect("argv must parse")
+        .command
+        .expect("argv must carry a subcommand")
+    {
+        CliCommand::Invite {
+            invited_identity,
+            session_reference,
+            grant_expiry,
+            should_cancel,
+        } => (
+            invited_identity,
+            session_reference,
+            grant_expiry,
+            should_cancel,
+        ),
+        unexpected_cli_command => {
+            panic!("argv must parse as an invite, got {unexpected_cli_command:?}")
+        }
+    }
+}
+
+/// The address and port `address_text` names.
+fn parse_listen_address(address_text: &str) -> SocketAddr {
+    address_text.parse().expect("an address literal")
+}
+
+/// An open port on `remote_listen_address` of the machine `host_name`, which
+/// has the addresses `host_address_texts`.
+fn build_connect_target(
+    remote_listen_address: &str,
+    host_name: Option<&str>,
+    host_address_texts: &[&str],
+) -> ConnectTarget {
+    ConnectTarget {
+        remote_listen_address: parse_listen_address(remote_listen_address),
+        host_addresses: host_address_texts
+            .iter()
+            .map(|host_address_text| HostAddress {
+                ip_address: host_address_text.parse().expect("an address literal"),
+                interface_name: "en0".to_string(),
+            })
+            .collect(),
+        host_name: host_name.map(str::to_string),
+        certificate_fingerprint: "ab".repeat(32),
+    }
+}
+
+/// The address `address_text` in a code.
+fn build_ip_address(address_text: &str) -> InviteAddress {
+    InviteAddress::IpAddress(address_text.parse().expect("an address literal"))
+}
+
+/// The text of the [`CliError::Runtime`] `cli_error`.
+fn get_runtime_detail(cli_error: CliError) -> String {
+    let CliError::Runtime { detail } = cli_error else {
+        panic!("expected a runtime error, got {cli_error:?}");
+    };
+    detail
+}
+
+/// The answer to a [`RouterRequestKind::CreateInvite`].
+fn build_invite_created() -> RouterResult {
+    RouterResult::InviteCreated {
+        invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
+    }
+}
+
+/// [`prepare_invite`] with no name, for the whole machine, with no end, and a
+/// router that must not be asked.
+fn prepare_refused_invite(remote_ready: RemoteReady) -> String {
+    get_runtime_detail(
+        prepare_invite(
+            None,
+            TokenScope::HostWide,
+            Expiry::Never,
+            remote_ready,
+            |router_request_kind| panic!("the router was asked for {router_request_kind:?}"),
+        )
+        .expect_err("no code can be made"),
+    )
+}
+
+#[test]
+fn an_invite_with_no_argument_names_nothing_and_ends_the_access_after_24_hours() {
+    let one_day_expiry = Expiry::After(Duration::from_secs(86_400));
+    assert_eq!(
+        parse_invite_command(&["koshi", "invite"]),
+        (None, None, one_day_expiry, false)
+    );
+    assert_eq!(
+        parse_invite_command(&["koshi", "invite", "--cancel"]),
+        (None, None, one_day_expiry, true)
+    );
+    assert_eq!(
+        parse_invite_command(&["koshi", "invite", "--expires", "never"]),
+        (None, None, Expiry::Never, false)
+    );
+}
+
+#[test]
+fn an_invite_and_a_share_grant_give_the_same_access_for_the_same_flags() {
+    for flags in [
+        &[][..],
+        &["--session", "work"],
+        &["--expires", "7d"],
+        &["--expires", "never"],
+    ] {
+        let (invited_identity, invite_session, invite_expiry, _) =
+            parse_invite_command(&[&["koshi", "invite", "bob"], flags].concat());
+        let grant_cli = Cli::try_parse_from([&["koshi", "share", "grant", "bob"], flags].concat())
+            .expect("argv must parse");
+
+        assert_eq!(
+            grant_cli.command,
+            Some(CliCommand::Share {
+                command: ShareCommand::Grant {
+                    identity: invited_identity.expect("the invite has a name"),
+                    session_reference: invite_session,
+                    token_expiry: invite_expiry,
+                }
+            })
+        );
+    }
+}
+
+#[test]
+fn an_invite_takes_a_name_a_session_and_an_expiry() {
+    assert_eq!(
+        parse_invite_command(&[
+            "koshi",
+            "invite",
+            "Bob's laptop",
+            "--session",
+            "work",
+            "--expires",
+            "7d",
+        ]),
+        (
+            Some("Bob's laptop".to_string()),
+            Some(SessionReference::SessionName("work".to_string())),
+            Expiry::After(Duration::from_secs(7 * 86_400)),
+            false,
+        )
+    );
+}
+
+#[test]
+fn a_cancel_with_any_other_argument_and_a_blank_name_are_usage_errors() {
+    for (argv, expected_error_kind) in [
+        (
+            vec!["koshi", "invite", "bob", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--cancel", "--session", "work"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--cancel", "--expires", "never"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "  "],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+        (
+            vec!["koshi", "invite", "\u{1b}"],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+        (
+            vec!["koshi", "invite", "--expires", "36501d"],
+            clap::error::ErrorKind::ValueValidation,
+        ),
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(&argv)
+                .expect_err("argv must be refused")
+                .kind(),
+            expected_error_kind,
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn a_port_on_every_address_gives_each_address_once_and_the_local_name() {
+    for listen_address in ["0.0.0.0:7654", "[::]:7654", "[::ffff:0.0.0.0]:7654"] {
+        assert_eq!(
+            list_invite_addresses(
+                &build_connect_target(
+                    listen_address,
+                    None,
+                    &["192.0.2.20", "100.101.102.103", "192.0.2.20"],
+                ),
+                Some("desk.lan"),
+            )
+            .expect("the port is reachable"),
+            ListedInviteAddresses {
+                invite_addresses: vec![
+                    build_ip_address("192.0.2.20"),
+                    build_ip_address("100.101.102.103"),
+                    InviteAddress::HostName("desk.local".to_string()),
+                ],
+                left_out_address_count: 0,
+            },
+            "for {listen_address}"
+        );
+    }
+}
+
+#[test]
+fn a_machine_with_no_name_or_too_long_a_label_gives_its_addresses_alone() {
+    let connect_target = build_connect_target("0.0.0.0:7654", None, &["192.0.2.20"]);
+    let too_long_label = "a".repeat(250);
+
+    for host_name in [None, Some(too_long_label.as_str())] {
+        assert_eq!(
+            list_invite_addresses(&connect_target, host_name)
+                .expect("the port is reachable")
+                .invite_addresses,
+            vec![build_ip_address("192.0.2.20")]
+        );
+    }
+}
+
+#[test]
+fn a_port_on_one_address_gives_that_address_alone() {
+    for (listen_address, expected_address) in [
+        ("192.0.2.20:7654", "192.0.2.20"),
+        ("[2001:db8::20]:7654", "2001:db8::20"),
+        ("[::ffff:192.0.2.20]:7654", "192.0.2.20"),
+    ] {
+        assert_eq!(
+            list_invite_addresses(
+                &build_connect_target(listen_address, None, &[]),
+                Some("desk"),
+            )
+            .expect("the port is reachable"),
+            ListedInviteAddresses {
+                invite_addresses: vec![build_ip_address(expected_address)],
+                left_out_address_count: 0,
+            }
+        );
+    }
+}
+
+#[test]
+fn more_addresses_than_a_code_holds_keep_the_first_ones_and_the_local_name() {
+    let host_address_texts: Vec<String> = (1..=20)
+        .map(|last_octet| format!("192.0.2.{last_octet}"))
+        .collect();
+    let host_address_texts: Vec<&str> = host_address_texts.iter().map(String::as_str).collect();
+    let connect_target = build_connect_target("0.0.0.0:7654", None, &host_address_texts);
+
+    let named_addresses =
+        list_invite_addresses(&connect_target, Some("desk")).expect("the port is reachable");
+    assert_eq!(named_addresses.invite_addresses.len(), 16);
+    assert_eq!(
+        named_addresses.invite_addresses[14],
+        build_ip_address("192.0.2.15")
+    );
+    assert_eq!(
+        named_addresses.invite_addresses[15],
+        InviteAddress::HostName("desk.local".to_string())
+    );
+    assert_eq!(named_addresses.left_out_address_count, 5);
+
+    let unnamed_addresses =
+        list_invite_addresses(&connect_target, None).expect("the port is reachable");
+    assert_eq!(
+        unnamed_addresses.invite_addresses.last(),
+        Some(&build_ip_address("192.0.2.16"))
+    );
+    assert_eq!(unnamed_addresses.left_out_address_count, 4);
+}
+
+#[test]
+fn a_port_no_other_machine_reaches_makes_no_code_and_asks_the_router_nothing() {
+    for (listen_address, address_kind) in [
+        ("127.0.0.1:7654", "a loopback address"),
+        ("[::1]:7654", "a loopback address"),
+        ("[::ffff:127.0.0.1]:7654", "a loopback address"),
+        ("[fe80::1]:7654", "an IPv6 link-local address"),
+    ] {
+        assert_eq!(
+            prepare_refused_invite(RemoteReady::On {
+                connect_target: build_connect_target(listen_address, Some("desk"), &[]),
+                remote_listen_notes: Vec::new(),
+            }),
+            format!(
+                "the router listens on {listen_address}, {address_kind}, so no other machine can \
+                 use a code. Set remote-listen in koshi.kdl to an address of this machine, such \
+                 as 0.0.0.0:7654, then run `koshi invite` again"
+            )
+        );
+    }
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::On {
+            connect_target: build_connect_target("0.0.0.0:7654", Some("desk"), &[]),
+            remote_listen_notes: Vec::new(),
+        }),
+        "this machine has no network address right now, so no other machine can use a code. \
+         Connect it to a network, then run `koshi invite` again"
+    );
+}
+
+#[test]
+fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::Off),
+        "the port stays closed. Run `koshi invite` to open it. No code was made."
+    );
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::NoTerminal {
+            router_config_file_path: Some(PathBuf::from("/home/user/koshi.kdl")),
+        }),
+        "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
+         `remote-listen \"0.0.0.0:7654\"` to /home/user/koshi.kdl, then run `koshi invite`. No \
+         code was made."
+    );
+    assert_eq!(
+        prepare_refused_invite(RemoteReady::Blocked {
+            is_remote_access_enabled: false,
+            open_refusal: "the port is in use".to_string(),
+            connect_target: None,
+        }),
+        "remote access stays off, and the port did not open: the port is in use. Run `koshi \
+         invite` once that is fixed. No code was made."
+    );
+}
+
+#[test]
+fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serves() {
+    let session_scope = TokenScope::Session(SessionId::new());
+    let config_file_path = PathBuf::from("/home/user/koshi.kdl");
+
+    let prepared_invite = prepare_invite(
+        Some("bob"),
+        session_scope.clone(),
+        Expiry::After(Duration::from_secs(3_600)),
+        RemoteReady::On {
+            connect_target: build_connect_target("0.0.0.0:7655", Some("desk"), &["192.0.2.20"]),
+            remote_listen_notes: vec![
+                RemoteListenNote::DefaultPortTaken,
+                RemoteListenNote::AddressSaved { config_file_path },
+            ],
+        },
+        |router_request_kind| {
+            assert_eq!(
+                router_request_kind,
+                RouterRequestKind::CreateInvite {
+                    invited_identity: Some("bob".to_string()),
+                    scope: session_scope,
+                    expires_in: Some(Duration::from_secs(3_600)),
+                }
+            );
+            Ok(build_invite_created())
+        },
+    )
+    .expect("the code is made");
+
+    assert_eq!(prepared_invite.host_name, Some("desk".to_string()));
+    assert_eq!(
+        prepared_invite.port_notes,
+        "port 7654 could not be opened, so the router took port 7655.\n\
+         saved `remote-listen \"0.0.0.0:7655\"` in /home/user/koshi.kdl, so the port opens each \
+         time koshi starts.\n"
+    );
+    assert_eq!(
+        parse_invite_code(&prepared_invite.invite_code_text),
+        Ok(InviteCode {
+            certificate_fingerprint: "ab".repeat(32),
+            invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
+            port: 7655,
+            host_name: Some("desk".to_string()),
+            invite_addresses: vec![
+                build_ip_address("192.0.2.20"),
+                InviteAddress::HostName("desk.local".to_string()),
+            ],
+        })
+    );
+}
+
+#[test]
+fn a_port_that_did_not_move_gives_a_code_for_the_port_that_is_open() {
+    let prepared_invite = prepare_invite(
+        None,
+        TokenScope::HostWide,
+        Expiry::Never,
+        RemoteReady::Blocked {
+            is_remote_access_enabled: true,
+            open_refusal: "the port is\u{1b}[31m in use".to_string(),
+            connect_target: Some(build_connect_target(
+                "192.0.2.20:7654",
+                Some("localhost"),
+                &[],
+            )),
+        },
+        |router_request_kind| {
+            assert_eq!(
+                router_request_kind,
+                RouterRequestKind::CreateInvite {
+                    invited_identity: None,
+                    scope: TokenScope::HostWide,
+                    expires_in: None,
+                }
+            );
+            Ok(build_invite_created())
+        },
+    )
+    .expect("the code is made");
+
+    assert_eq!(
+        prepared_invite.port_notes,
+        "the port did not move: the port is[31m in use. This code uses the port that is still open \
+         on 192.0.2.20:7654.\n"
+    );
+    assert_eq!(
+        prepared_invite.host_name, None,
+        "localhost names no machine to another one"
+    );
+    assert_eq!(
+        parse_invite_code(&prepared_invite.invite_code_text)
+            .expect("the code reads")
+            .host_name,
+        None
+    );
+}
+
+#[test]
+fn a_code_with_no_room_for_an_address_says_how_to_choose_one() {
+    let host_address_texts: Vec<String> = (1..=16)
+        .map(|last_octet| format!("192.0.2.{last_octet}"))
+        .collect();
+    let host_address_texts: Vec<&str> = host_address_texts.iter().map(String::as_str).collect();
+
+    let prepared_invite = prepare_invite(
+        None,
+        TokenScope::HostWide,
+        Expiry::Never,
+        RemoteReady::On {
+            connect_target: build_connect_target("0.0.0.0:7654", Some("desk"), &host_address_texts),
+            remote_listen_notes: Vec::new(),
+        },
+        |_| Ok(build_invite_created()),
+    )
+    .expect("the code is made");
+
+    assert_eq!(
+        prepared_invite.port_notes,
+        "the code has no room for 1 network address of this machine. If the other machine cannot \
+         connect, set remote-listen in koshi.kdl to the address it can reach, then run `koshi \
+         invite` again.\n"
+    );
+}
+
+#[test]
+fn a_router_that_refuses_the_invite_is_quoted_and_no_code_is_made() {
+    let invite_refusal = prepare_invite(
+        None,
+        TokenScope::HostWide,
+        Expiry::Never,
+        RemoteReady::On {
+            connect_target: build_connect_target("192.0.2.20:7654", Some("desk"), &[]),
+            remote_listen_notes: Vec::new(),
+        },
+        |_| {
+            Ok(RouterResult::Error(IpcErrorPayload {
+                code: IpcErrorCode::RequestFailed,
+                message: "16 invites wait for a device".to_string(),
+            }))
+        },
+    )
+    .expect_err("the router refused");
+
+    assert_eq!(
+        get_runtime_detail(invite_refusal),
+        "16 invites wait for a device"
+    );
+}
+
+#[test]
+fn the_lines_around_a_code_name_the_machine_the_session_and_the_end_of_the_access() {
+    assert_eq!(
+        output::render_invite_warning(Some("desk")),
+        "Anyone with this code can run anything you can on desk.\n"
+    );
+    assert_eq!(
+        output::render_invite_warning(None),
+        "Anyone with this code can run anything you can on this machine.\n"
+    );
+    assert_eq!(
+        output::render_invite_steps(None, Expiry::Never),
+        "On the other machine, run `koshi join` and paste this code.\n\
+         It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.\n\
+         The device then keeps access until `koshi share revoke` stops it. `koshi share list` \
+         names it.\n"
+    );
+    assert_eq!(
+        output::render_invite_steps(
+            Some(&SessionReference::SessionName("work".to_string())),
+            Expiry::After(Duration::from_secs(7 * 86_400)),
+        ),
+        "On the other machine, run `koshi join` and paste this code.\n\
+         It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.\n\
+         It reaches session work only.\n\
+         The device then keeps access for 7d, or until `koshi share revoke` stops it. `koshi \
+         share list` names it.\n"
+    );
+}
+
+#[test]
+fn a_cancel_says_how_many_invites_waited() {
+    for (cancelled_invite_count, expected_line) in [
+        (0, "no invite was waiting.\n"),
+        (1, "1 invite was cancelled.\n"),
+        (2, "2 invites were cancelled.\n"),
+    ] {
+        assert_eq!(
+            output::render_cancelled_invites(cancelled_invite_count),
+            expected_line
+        );
+    }
+}

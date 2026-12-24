@@ -1716,7 +1716,7 @@ fn build_unread_executable_watch() -> Arc<ExecutableWatch> {
 /// Remote access as a machine that has none holds it: no listen address, no
 /// data directory, no listener, and nothing carried. No test here opens a
 /// remote connection.
-fn build_no_remote_state() -> RemoteState {
+pub(super) fn build_no_remote_state() -> RemoteState {
     RemoteState {
         startup_listen_address: None,
         data_directory: None,
@@ -1727,6 +1727,7 @@ fn build_no_remote_state() -> RemoteState {
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: None,
+        invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
         file_service_watch_registry: crate::file_service::watch::create_watch_registry_with_limit(
             0,
         ),
@@ -2758,7 +2759,10 @@ fn a_session_still_being_described_is_not_asked_again_until_its_answer_is_applie
 
 /// Advertise `session_id` in `runtime_directory` with an endpoint file and a
 /// listener bound at its address, and hand back that listener.
-fn advertise_listening_session(runtime_directory: &Path, session_id: SessionId) -> Listener {
+pub(super) fn advertise_listening_session(
+    runtime_directory: &Path,
+    session_id: SessionId,
+) -> Listener {
     let socket_address = compute_socket_address(runtime_directory, session_id);
     let session_listener = bind_test_session_listener(&socket_address);
     write_test_endpoint_file(runtime_directory, session_id, &socket_address);
@@ -7143,7 +7147,7 @@ const UNREPRESENTABLE_EXPIRY_REFUSAL_MESSAGE: &str =
 /// after 1970 on Unix, where the clock counts seconds in an `i64`, and
 /// 910692730085 seconds after 1970 on Windows, where the clock counts
 /// 100-nanosecond ticks from 1601 in an `i64`.
-fn build_latest_clock_second() -> SystemTime {
+pub(super) fn build_latest_clock_second() -> SystemTime {
     #[cfg(unix)]
     let latest_second_count = i64::MAX.unsigned_abs();
     #[cfg(windows)]
@@ -7332,6 +7336,50 @@ fn a_bare_revoke_stops_every_grant_the_identity_holds_in_the_stores_order() {
             "the stamp is the clock reading the revoke took"
         );
     }
+}
+
+/// The clock 60 days behind.
+fn read_time_sixty_days_back() -> SystemTime {
+    SystemTime::now() - Duration::from_secs(60 * 86_400)
+}
+
+#[test]
+fn a_grant_revoked_while_the_clock_was_ahead_stays_revoked_when_the_clock_is_corrected() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    for identity in ["ada", "grace"] {
+        let grant_result = grant_token(
+            runtime_directory.path(),
+            Some(&token_store_path),
+            &mut build_no_remote_state(),
+            identity.to_string(),
+            TokenScope::HostWide,
+            Some(Duration::from_secs(86_400)),
+            read_time_sixty_days_back,
+        );
+        assert!(
+            matches!(grant_result, RouterResult::Granted { .. }),
+            "the grant was refused: {grant_result:?}"
+        );
+    }
+
+    let revoke_result = answer_token_request(
+        Some(&token_store_path),
+        RouterRequestKind::RevokeToken {
+            identity: "ada".to_string(),
+            scope: None,
+        },
+    );
+
+    assert_eq!(
+        revoke_result,
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+    assert_eq!(
+        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back"),
+        TokenStore::new(),
+        "the file holds neither the revoked grant nor the other one that ran out 59 days ago"
+    );
 }
 
 #[test]
@@ -7795,7 +7843,7 @@ fn build_token_store_with_alice_grant(token_store_path: &Path) -> ConnectionToke
 
 /// The two ends of one loopback TCP connection: the caller end, then the
 /// served end.
-fn build_loopback_connection_pair() -> (TcpStream, TcpStream) {
+pub(super) fn build_loopback_connection_pair() -> (TcpStream, TcpStream) {
     let loopback_listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     let loopback_address = loopback_listener
         .local_addr()
@@ -7901,6 +7949,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
+            invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
             file_service_watch_registry:
                 crate::file_service::watch::create_watch_registry_with_limit(0),
             file_service_write_context: crate::file_service::write::create_write_context(
@@ -8655,6 +8704,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             next_remote_connection_id: 0,
             full_capacity_warning: WarningRateLimiter::new(),
             token_use_writer: None,
+            invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
             file_service_watch_registry:
                 crate::file_service::watch::create_watch_registry_with_limit(0),
             file_service_write_context: crate::file_service::write::create_write_context(
@@ -12512,6 +12562,7 @@ fn write_active_grant_store(directory: &std::path::Path, grant_token_hash: &str)
             last_used_at: None,
             revoked_at: None,
         }],
+        invite_records: Vec::new(),
     };
     let store_path = directory.join("tokens");
     std::fs::write(

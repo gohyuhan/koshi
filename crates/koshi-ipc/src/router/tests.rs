@@ -514,6 +514,61 @@ fn this_build_speaks_control_plane_versions_three_to_four() {
     assert_eq!(MIN_ROUTER_PROTOCOL_VERSION, 3);
 }
 
+/// A request for an invite for `bob` on every session whose grant lasts one
+/// hour.
+fn build_create_invite_request() -> RouterRequestKind {
+    RouterRequestKind::CreateInvite {
+        invited_identity: Some("bob".to_string()),
+        scope: TokenScope::HostWide,
+        expires_in: Some(Duration::from_secs(3_600)),
+    }
+}
+
+#[test]
+fn the_invite_requests_and_answers_travel_as_these_exact_bytes() {
+    for (request_kind, expected_json) in [
+        (
+            build_create_invite_request(),
+            r#"{"CreateInvite":{"invited_identity":"bob","scope":"HostWide","expires_in":{"secs":3600,"nanos":0}}}"#,
+        ),
+        (
+            RouterRequestKind::CreateInvite {
+                invited_identity: None,
+                scope: TokenScope::HostWide,
+                expires_in: None,
+            },
+            r#"{"CreateInvite":{"invited_identity":null,"scope":"HostWide","expires_in":null}}"#,
+        ),
+        (RouterRequestKind::CancelInvites, r#""CancelInvites""#),
+    ] {
+        assert_eq!(serialize_test_wire_message(&request_kind), expected_json);
+        assert_eq!(
+            serde_json::from_str::<RouterRequestKind>(expected_json).expect("the request reads"),
+            request_kind
+        );
+    }
+    for (router_result, expected_json) in [
+        (
+            RouterResult::InviteCreated {
+                invite_secret: ConnectionToken::from_secret("k7QxSecret"),
+            },
+            r#"{"InviteCreated":{"invite_secret":"k7QxSecret"}}"#,
+        ),
+        (
+            RouterResult::InvitesCancelled {
+                cancelled_invite_count: 2,
+            },
+            r#"{"InvitesCancelled":{"cancelled_invite_count":2}}"#,
+        ),
+    ] {
+        assert_eq!(serialize_test_wire_message(&router_result), expected_json);
+        assert_eq!(
+            serde_json::from_str::<RouterResult>(expected_json).expect("the answer reads"),
+            router_result
+        );
+    }
+}
+
 #[test]
 fn every_request_kind_names_itself_without_its_payload() {
     assert_eq!(
@@ -567,6 +622,14 @@ fn every_request_kind_names_itself_without_its_payload() {
         "ListTokens"
     );
     assert_eq!(
+        build_create_invite_request().get_request_kind_name(),
+        "CreateInvite"
+    );
+    assert_eq!(
+        RouterRequestKind::CancelInvites.get_request_kind_name(),
+        "CancelInvites"
+    );
+    assert_eq!(
         RouterRequestKind::RemoteStatus.get_request_kind_name(),
         "RemoteStatus"
     );
@@ -608,6 +671,8 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             scope: None,
         },
         RouterRequestKind::ListTokens { scope: None },
+        build_create_invite_request(),
+        RouterRequestKind::CancelInvites,
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
@@ -647,6 +712,18 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         (
             RouterResult::Tokens(vec![build_test_token_entry()]),
             "Tokens",
+        ),
+        (
+            RouterResult::InviteCreated {
+                invite_secret: build_test_connection_token(),
+            },
+            "InviteCreated",
+        ),
+        (
+            RouterResult::InvitesCancelled {
+                cancelled_invite_count: 2,
+            },
+            "InvitesCancelled",
         ),
         (
             RouterResult::RemoteStatus {
@@ -1307,6 +1384,8 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
             "RevokeToken",
         ),
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
+        (build_create_invite_request(), "CreateInvite"),
+        (RouterRequestKind::CancelInvites, "CancelInvites"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (
             RouterRequestKind::OpenConfiguredRemotePort {

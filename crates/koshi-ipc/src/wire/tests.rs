@@ -893,6 +893,12 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             scope: None,
         },
         RouterRequestKind::ListTokens { scope: None },
+        RouterRequestKind::CreateInvite {
+            invited_identity: None,
+            scope: crate::remote_tokens::TokenScope::HostWide,
+            expires_in: None,
+        },
+        RouterRequestKind::CancelInvites,
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: false,
@@ -931,6 +937,12 @@ fn sample_router_results() -> Vec<RouterResult> {
         },
         RouterResult::Revoked(Vec::new()),
         RouterResult::Tokens(Vec::new()),
+        RouterResult::InviteCreated {
+            invite_secret: ConnectionToken::from_secret("secret"),
+        },
+        RouterResult::InvitesCancelled {
+            cancelled_invite_count: 0,
+        },
         RouterResult::RemoteStatus {
             remote_listen_address: None,
             config_file_path: None,

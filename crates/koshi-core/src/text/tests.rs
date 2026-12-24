@@ -1,6 +1,6 @@
 //! Tests for `sanitize_reported_text`, `sanitize_text_to_byte_count`,
-//! `MAX_REPORTED_TEXT_BYTE_COUNT`, `remove_refused_characters` and
-//! `format_counted_noun`.
+//! `MAX_REPORTED_TEXT_BYTE_COUNT`, `remove_refused_characters`,
+//! `is_shareable_host_name` and `format_counted_noun`.
 //!
 //! Every refused character is asserted from a literal in the test.
 
@@ -286,6 +286,36 @@ fn is_url_scheme_takes_a_letter_then_scheme_characters() {
     assert!(!is_url_scheme("1http"));
     assert!(!is_url_scheme("ht tp"));
     assert!(!is_url_scheme(""));
+}
+
+#[test]
+fn a_host_name_is_shareable_when_it_names_one_machine_and_holds_no_shell_text() {
+    for shareable_host_name in ["desk", "desk.lan", "7box", "my_box-1.local", "localhosts"] {
+        assert!(
+            is_shareable_host_name(shareable_host_name),
+            "{shareable_host_name:?}"
+        );
+    }
+    for refused_host_name in [
+        "",
+        "-desk",
+        ".local",
+        "my desk",
+        "desk$(id)",
+        "desk\n",
+        "机",
+        "localhost",
+        "LocalHost",
+        "localhost.localdomain",
+        "desk.localhost",
+    ] {
+        assert!(
+            !is_shareable_host_name(refused_host_name),
+            "{refused_host_name:?}"
+        );
+    }
+    assert!(is_shareable_host_name(&"a".repeat(253)));
+    assert!(!is_shareable_host_name(&"a".repeat(254)));
 }
 
 #[test]

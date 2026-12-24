@@ -221,7 +221,7 @@ fn a_file_with_an_unknown_field_is_unreadable() {
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        r#"{"store_format":2,"token_records":[],"extra":1}"#,
+        r#"{"store_format":3,"token_records":[],"invite_records":[],"extra":1}"#,
     )
     .expect("write file");
 
@@ -234,7 +234,7 @@ fn a_file_with_an_unknown_field_is_unreadable() {
             assert_eq!(reported_file_path, token_store_path.display().to_string());
             assert_eq!(
                 error_detail,
-                "unknown field `extra`, expected `store_format` or `token_records` at line 1 column 44"
+                "unknown field `extra`, expected one of `store_format`, `token_records`, `invite_records` at line 1 column 64"
             );
         }
         unexpected_error => {
@@ -244,12 +244,12 @@ fn a_file_with_an_unknown_field_is_unreadable() {
 }
 
 #[test]
-fn a_file_whose_format_number_is_three_is_unreadable() {
+fn a_file_whose_format_number_is_four_is_unreadable() {
     let test_directory = TempDir::new().expect("create test directory");
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        r#"{"store_format":3,"token_records":[]}"#,
+        r#"{"store_format":4,"token_records":[],"invite_records":[]}"#,
     )
     .expect("write file");
 
@@ -260,7 +260,7 @@ fn a_file_whose_format_number_is_three_is_unreadable() {
             error_detail,
         }) => {
             assert_eq!(reported_file_path, token_store_path.display().to_string());
-            assert_eq!(error_detail, "format 3 is not the 2 this build reads");
+            assert_eq!(error_detail, "format 4 is not the 3 this build reads");
         }
         unexpected_error => {
             panic!("expected a token store RemoteFileUnreadable, got {unexpected_error:?}")
@@ -1119,7 +1119,7 @@ fn a_store_whose_bytes_stop_part_way_is_refused_and_admits_nothing() {
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        br#"{"store_format":2,"token_records":[{"identity":"ad"#,
+        br#"{"store_format":3,"token_records":[{"identity":"ad"#,
     )
     .expect("write the truncated store");
 
@@ -1169,7 +1169,7 @@ fn a_store_holding_no_records_reads_back_as_a_store_holding_no_records() {
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        br#"{"store_format":2,"token_records":[]}"#,
+        br#"{"store_format":3,"token_records":[],"invite_records":[]}"#,
     )
     .expect("write the empty store");
 
@@ -1178,6 +1178,7 @@ fn a_store_holding_no_records_reads_back_as_a_store_holding_no_records() {
 
     assert_eq!(token_store.store_format, TOKEN_STORE_FORMAT);
     assert_eq!(token_store.token_records, Vec::new());
+    assert_eq!(token_store.invite_records, Vec::new());
     assert_eq!(token_store.list_token_entries(None), Vec::new());
 }
 
@@ -1242,10 +1243,10 @@ fn a_revoked_secret_and_an_expired_one_are_admitted_by_nothing() {
 }
 
 #[test]
-fn this_build_writes_token_store_format_two() {
-    // A store written by this build carries format 2. A build that reads only
+fn this_build_writes_token_store_format_three() {
+    // A store written by this build carries format 3. A build that reads only
     // another number refuses this machine's grants.
-    assert_eq!(TOKEN_STORE_FORMAT, 2);
+    assert_eq!(TOKEN_STORE_FORMAT, 3);
 }
 
 // --- Whether a listed grant still stands ---
@@ -1449,6 +1450,7 @@ fn a_store_holding_one_record_with_every_field_set_is_written_as_these_exact_byt
             last_used_at: Some(build_system_time_at_seconds(200)),
             revoked_at: Some(build_system_time_at_seconds(300)),
         }],
+        invite_records: Vec::new(),
     };
 
     token_store
@@ -1457,12 +1459,29 @@ fn a_store_holding_one_record_with_every_field_set_is_written_as_these_exact_byt
 
     assert_eq!(
         std::fs::read_to_string(&token_store_path).expect("read file bytes"),
-        r#"{"store_format":2,"token_records":[{"identity":"ada","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","scope":{"Session":"00000000-0000-0000-0000-000000000001"},"issued_at":{"secs_since_epoch":100,"nanos_since_epoch":0},"expires_at":{"secs_since_epoch":900,"nanos_since_epoch":0},"last_used_at":{"secs_since_epoch":200,"nanos_since_epoch":0},"revoked_at":{"secs_since_epoch":300,"nanos_since_epoch":0}}]}"#
+        r#"{"store_format":3,"token_records":[{"identity":"ada","token_hash":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","scope":{"Session":"00000000-0000-0000-0000-000000000001"},"issued_at":{"secs_since_epoch":100,"nanos_since_epoch":0},"expires_at":{"secs_since_epoch":900,"nanos_since_epoch":0},"last_used_at":{"secs_since_epoch":200,"nanos_since_epoch":0},"revoked_at":{"secs_since_epoch":300,"nanos_since_epoch":0}}],"invite_records":[]}"#
     );
     assert_eq!(
         TokenStore::load_token_store_from_path(&token_store_path).expect("read token store"),
         token_store
     );
+}
+
+#[test]
+fn a_hash_text_is_64_lowercase_hex_characters_and_nothing_else() {
+    assert!(is_token_hash_text(&hash_connection_token(
+        &ConnectionToken::from_secret("any secret")
+    )));
+    for refused_text in [
+        String::new(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+        "é".repeat(32),
+    ] {
+        assert!(!is_token_hash_text(&refused_text), "{refused_text:?}");
+    }
 }
 
 #[test]
@@ -1500,7 +1519,7 @@ fn a_record_carrying_an_unknown_field_makes_the_store_unreadable() {
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        r#"{"store_format":2,"token_records":[{"identity":"ada","token_hash":"h","scope":"HostWide","issued_at":{"secs_since_epoch":100,"nanos_since_epoch":0},"expires_at":null,"last_used_at":null,"revoked_at":null,"extra":1}]}"#,
+        r#"{"store_format":3,"token_records":[{"identity":"ada","token_hash":"h","scope":"HostWide","issued_at":{"secs_since_epoch":100,"nanos_since_epoch":0},"expires_at":null,"last_used_at":null,"revoked_at":null,"extra":1}],"invite_records":[]}"#,
     )
     .expect("write file");
 
@@ -1546,7 +1565,7 @@ fn a_listed_grant_carrying_a_field_this_build_does_not_know_still_reads() {
 fn a_file_missing_its_record_list_is_unreadable() {
     let test_directory = TempDir::new().expect("create test directory");
     let token_store_path = test_directory.path().join("tokens");
-    std::fs::write(&token_store_path, r#"{"store_format":2}"#).expect("write file");
+    std::fs::write(&token_store_path, r#"{"store_format":3}"#).expect("write file");
 
     let missing_records_field_error = TokenStore::load_token_store_from_path(&token_store_path)
         .expect_err("a store without records is refused");
@@ -1572,7 +1591,7 @@ fn a_file_whose_format_number_is_zero_is_unreadable() {
     let token_store_path = test_directory.path().join("tokens");
     std::fs::write(
         &token_store_path,
-        r#"{"store_format":0,"token_records":[]}"#,
+        r#"{"store_format":0,"token_records":[],"invite_records":[]}"#,
     )
     .expect("write file");
 
@@ -1588,7 +1607,7 @@ fn a_file_whose_format_number_is_zero_is_unreadable() {
         panic!("expected a token store RemoteFileUnreadable, got {unsupported_format_error:?}");
     };
     assert_eq!(reported_file_path, token_store_path.display().to_string());
-    assert_eq!(error_detail, "format 0 is not the 2 this build reads");
+    assert_eq!(error_detail, "format 0 is not the 3 this build reads");
 }
 
 #[test]

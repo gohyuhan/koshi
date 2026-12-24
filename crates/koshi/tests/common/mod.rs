@@ -1079,6 +1079,37 @@ pub fn wait_for_attached_client_count(
     }
 }
 
+/// Wait until `running_client`, a `koshi attach` whose output is a pipe, writes
+/// the first byte of its output. The client paints only after it reads the
+/// answer to its attach. The session lists the client before that.
+///
+/// Takes that first byte. The rest of the output stays in the pipe.
+///
+/// # Panics
+/// When the client ends first, or has written nothing after
+/// [`WAIT_DURATION`]. The message names how the client exited, when it has.
+pub fn wait_for_client_paint(running_client: &mut RunningClient) {
+    let mut client_output_stream = running_client
+        .child_process
+        .stdout
+        .take()
+        .expect("the client's output is a pipe");
+    let (output_stream_sender, output_stream_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        if client_output_stream.read_exact(&mut [0; 1]).is_ok() {
+            let _ = output_stream_sender.send(client_output_stream);
+        }
+    });
+    let Ok(client_output_stream) = output_stream_receiver.recv_timeout(WAIT_DURATION) else {
+        panic!(
+            "the client painted nothing; {}",
+            format_client_exit(running_client)
+                .unwrap_or_else(|| "the client is still running".to_string())
+        );
+    };
+    running_client.child_process.stdout = Some(client_output_stream);
+}
+
 /// Wait for `running_client` to end, polling every [`POLL_INTERVAL_DURATION`],
 /// and hand back its exit status and its error stream.
 ///

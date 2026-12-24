@@ -1743,6 +1743,7 @@ fn count_standing_grants_counts_only_the_grants_that_still_stand() {
                 None,
             ),
         ],
+        invite_records: Vec::new(),
     };
 
     assert_eq!(count_standing_grants(&token_store, current_time), 2);

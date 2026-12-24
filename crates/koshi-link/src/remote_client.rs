@@ -1613,6 +1613,12 @@ fn validate_remote_server_answer(
                 detail: format_unexpected_remote_answer(server_address, "FileServiceAdmitted"),
             }))
         }
+        RemoteServerFrame::InviteRedeemed { .. } => Err(DialError::Refused(CliError::Runtime {
+            detail: format_unexpected_remote_answer(server_address, "InviteRedeemed"),
+        })),
+        RemoteServerFrame::InviteRefused { .. } => Err(DialError::Refused(CliError::Runtime {
+            detail: format_unexpected_remote_answer(server_address, "InviteRefused"),
+        })),
     }
 }
 
@@ -1921,6 +1927,16 @@ pub fn list_remote_sessions(
         RemoteServerFrame::FileServiceAdmitted { .. } => {
             Err(DialError::Refused(CliError::IpcUnavailable {
                 detail: format_unexpected_remote_answer("the server", "FileServiceAdmitted"),
+            }))
+        }
+        RemoteServerFrame::InviteRedeemed { .. } => {
+            Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: format_unexpected_remote_answer("the server", "InviteRedeemed"),
+            }))
+        }
+        RemoteServerFrame::InviteRefused { .. } => {
+            Err(DialError::Refused(CliError::IpcUnavailable {
+                detail: format_unexpected_remote_answer("the server", "InviteRefused"),
             }))
         }
     }

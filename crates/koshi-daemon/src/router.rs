@@ -191,10 +191,12 @@ use crate::runtime_file_keeper::RuntimeFileKeeper;
 use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
 use crate::upload_cleanup::UploadCleaner;
 
+mod invites;
 mod request_gate;
 mod resume_record;
 mod token_use_writer;
 
+use invites::InviteRunClock;
 use request_gate::{AdmittedRouterConnection, RouterRequestGate};
 use token_use_writer::TokenUseWriter;
 
@@ -248,6 +250,10 @@ const CONNECTION_DRAIN_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 /// The flag carrying a `--profile` name to the session server the router
 /// starts. The session opens that profile's tabs and panes.
 const PROFILE_FLAG: &str = "--profile";
+
+/// The refusal of a grant or an invite whose end the clock cannot represent.
+const GRANT_END_NOT_REPRESENTABLE_MESSAGE: &str =
+    "the expiry is further ahead than this machine's clock can represent";
 
 /// The error detail of a token store lock that another koshi still held at
 /// the deadline.
@@ -880,6 +886,8 @@ struct RemoteState {
     /// `None` when this machine has no token store or the thread could not
     /// start.
     token_use_writer: Option<TokenUseWriter>,
+    /// How long each waiting invite has waited, in router run time.
+    invite_run_clock: InviteRunClock,
     /// The forward connections that are away, by grant and resume token.
     forward_registry: ForwardConnectionRegistry,
     /// The forward records this router holds.
@@ -1959,6 +1967,7 @@ pub fn run_router(
         next_remote_connection_id: 0,
         full_capacity_warning: WarningRateLimiter::new(),
         token_use_writer: token_store_path.clone().and_then(TokenUseWriter::start),
+        invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
         forward_registry,
         forward_records,
         file_service_watch_registry: {
@@ -2188,8 +2197,8 @@ fn take_router_lock(lock_file: &File, should_wait_for_lock: bool) -> std::io::Re
 /// has switched remote access on.
 ///
 /// An address alone opens nothing. The port opens the first time the operator
-/// runs `koshi share open` or `koshi share grant`, and on every start after
-/// that, which is what the record beside the certificate remembers.
+/// runs `koshi share open`, `koshi share grant` or `koshi invite`, and on every
+/// start after that, which is what the record beside the certificate remembers.
 ///
 /// A certificate that cannot be made and an address that cannot be bound are
 /// both reported and nothing else changes: local clients are served whatever
@@ -3465,6 +3474,20 @@ fn serve_router_request(
         RouterRequestKind::ListTokens { scope } => {
             list_token_entries(token_store_path, scope.as_ref())
         }
+        RouterRequestKind::CreateInvite {
+            invited_identity,
+            scope,
+            expires_in,
+        } => invites::create_invite(
+            token_store_path,
+            &mut remote_state.invite_run_clock,
+            invited_identity,
+            scope,
+            expires_in,
+            SystemTime::now,
+            Instant::now(),
+        ),
+        RouterRequestKind::CancelInvites => invites::cancel_invites(token_store_path),
         RouterRequestKind::RemoteStatus => {
             build_remote_status_result(remote_state, config_directory)
         }
@@ -3738,6 +3761,19 @@ fn serve_remote_admission(
                 token_store_path,
                 connection_token,
                 remote_connection_stream,
+            ));
+        }
+        AdmissionAsk::RedeemInvite {
+            redeem_request,
+            response_sender,
+        } => {
+            let _ = response_sender.send(invites::redeem_invite(
+                runtime_directory,
+                token_store_path,
+                remote_state,
+                &redeem_request,
+                SystemTime::now,
+                Instant::now(),
             ));
         }
         AdmissionAsk::RegisterForward {
@@ -4471,7 +4507,10 @@ fn require_token_store_path(token_store_path: Option<&Path>) -> Result<&Path, Ro
 /// The remote access token store at `token_store_path`, without the grants
 /// that stopped working
 /// [`TOKEN_RECORD_RETENTION_DURATION`](koshi_ipc::remote_tokens::TOKEN_RECORD_RETENTION_DURATION)
-/// or longer ago ([`TokenStore::remove_ended_token_records`]).
+/// or longer ago ([`TokenStore::remove_ended_token_records`]), and without the
+/// invites that were used or ended
+/// [`INVITE_RECORD_RETENTION_DURATION`](koshi_ipc::remote_invites::INVITE_RECORD_RETENTION_DURATION)
+/// or longer ago ([`TokenStore::remove_ended_invite_records`]).
 ///
 /// A store whose bytes cannot be read is refused: every token request is
 /// refused, and nothing changes.
@@ -4479,8 +4518,16 @@ fn load_token_store(token_store_path: &Path) -> Result<TokenStore, RouterResult>
     let mut token_store = TokenStore::load_token_store_from_path(token_store_path).map_err(
         |token_store_read_error| build_refused_result(token_store_read_error.to_string()),
     )?;
-    token_store.remove_ended_token_records(SystemTime::now());
+    remove_ended_records(&mut token_store, SystemTime::now());
     Ok(token_store)
+}
+
+/// Drop every grant and every invite of `token_store` whose retention is over
+/// at `current_time` ([`TokenStore::remove_ended_token_records`],
+/// [`TokenStore::remove_ended_invite_records`]).
+fn remove_ended_records(token_store: &mut TokenStore, current_time: SystemTime) {
+    token_store.remove_ended_token_records(current_time);
+    token_store.remove_ended_invite_records(current_time);
 }
 
 /// Take the lock beside the token store at `token_store_path`, waiting up to
@@ -4500,18 +4547,21 @@ fn acquire_token_store_lock(token_store_path: &Path) -> Result<File, String> {
 }
 
 /// The path of the remote access token store, the store lock, and the store
-/// as [`load_token_store`] reads it. The lock is taken before the read
-/// ([`acquire_token_store_lock`]) and held until the returned file drops.
+/// with every record its file holds, those whose retention is over included.
+/// The lock is taken before the read ([`acquire_token_store_lock`]) and held
+/// until the returned file drops.
 ///
-/// Refused as [`require_token_store_path`] and [`load_token_store`] state, and
-/// with the error detail of a lock that cannot be taken.
+/// Refused as [`require_token_store_path`] states, for a store whose bytes
+/// cannot be read, and with the error detail of a lock that cannot be taken.
 fn load_locked_token_store(
     token_store_path: Option<&Path>,
 ) -> Result<(&Path, File, TokenStore), RouterResult> {
     let token_store_path = require_token_store_path(token_store_path)?;
     let store_lock_file =
         acquire_token_store_lock(token_store_path).map_err(build_refused_result)?;
-    let token_store = load_token_store(token_store_path)?;
+    let token_store = TokenStore::load_token_store_from_path(token_store_path).map_err(
+        |token_store_read_error| build_refused_result(token_store_read_error.to_string()),
+    )?;
     Ok((token_store_path, store_lock_file, token_store))
 }
 
@@ -4550,16 +4600,12 @@ fn grant_token(
             Err(refusal_result) => return refusal_result,
         };
     let issued_at = read_current_time();
+    remove_ended_records(&mut token_store, issued_at);
     let expires_at = match expires_in {
         None => None,
         Some(expiry_duration) => match issued_at.checked_add(expiry_duration) {
             Some(expiry_time) => Some(expiry_time),
-            None => {
-                return build_refused_result(
-                    "the expiry is further ahead than this machine's clock can represent"
-                        .to_string(),
-                )
-            }
+            None => return build_refused_result(GRANT_END_NOT_REPRESENTABLE_MESSAGE.to_string()),
         },
     };
     let replaced_token_hashes: Vec<String> = token_store
@@ -4591,8 +4637,11 @@ fn grant_token(
 }
 
 /// Stop the grants `identity` holds, narrowed to one scope when `scope` is
-/// given, and write the store back when this call stopped anything. The store
-/// lock is held from the read to the write ([`load_locked_token_store`]).
+/// given, and write the store back when this call stopped anything. A grant
+/// that ran out is stopped too, however long ago that was. The written store
+/// holds no record whose retention is over ([`remove_ended_records`]). The
+/// store lock is held from the read to the write
+/// ([`load_locked_token_store`]).
 ///
 /// Every connection those grants admitted ends once the store is written. A
 /// connection that never attached ends with the rest. The revoked hashes are
@@ -4621,10 +4670,12 @@ fn revoke_token(
         })
         .map(|token_record| token_record.token_hash.clone())
         .collect();
-    let revoked_scopes = token_store.revoke_token_grants(identity, scope, SystemTime::now());
+    let current_time = SystemTime::now();
+    let revoked_scopes = token_store.revoke_token_grants(identity, scope, current_time);
     if revoked_scopes.is_empty() {
         return RouterResult::Revoked(revoked_scopes);
     }
+    remove_ended_records(&mut token_store, current_time);
     if let Err(token_store_write_error) = token_store.write_token_store_to_path(token_store_path) {
         return build_refused_result(token_store_write_error.to_string());
     }

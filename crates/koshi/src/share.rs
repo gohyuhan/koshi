@@ -8,7 +8,7 @@
 //! them, is refused before the router is asked anything.
 //!
 //! A grant and `koshi share open` then make this machine reachable, in one
-//! step they share. The router reads its own `koshi.kdl`, opens the port on the
+//! step that [`invite`](crate::invite) takes too. The router reads its own `koshi.kdl`, opens the port on the
 //! address that file names, or moves an open port there, and its open
 //! connections stay. With no address named and no port open, the step asks one
 //! question. On a yes the router opens the port and saves the address in its
@@ -71,12 +71,12 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
         .any(|client_discovery| matches!(client_discovery.origin, ClientOrigin::Remote { .. }))
 }
 
-/// Refuse a `share` verb run in a pane of a session that a client on another
-/// machine is attached to.
+/// Refuse `koshi <command_name>`, `share` or `invite`, run in a pane of a
+/// session that a client on another machine is attached to.
 ///
 /// `in_session_context` is the pane environment the calling CLI inherited.
-/// [`run_share_command`] calls this only when it has one; a run outside every
-/// pane is never refused. `fetch_session_overview` asks one session to
+/// [`refuse_in_watched_pane`] calls this only when it has one; a run outside
+/// every pane is never refused. `fetch_session_overview` asks one session to
 /// describe itself; the command passes
 /// [`discovery::fetch_session_overview`](koshi_link::discovery::fetch_session_overview).
 ///
@@ -86,6 +86,7 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
 /// `fetch_session_overview` fails, an answer that does not decode included.
 /// Nothing is read from or written to the token store.
 fn refuse_while_watched_from_another_machine(
+    command_name: &str,
     in_session_context: &InSessionContext,
     fetch_session_overview: impl FnOnce(SessionId) -> Result<SessionOverview, CliError>,
 ) -> Result<(), CliError> {
@@ -94,8 +95,8 @@ fn refuse_while_watched_from_another_machine(
         reason: RejectReason::Unauthorized,
         help: Some(format!(
             "this session could not say who is attached to it, so whether anyone sees this \
-             pane from another machine is unknown: {overview_error}. Run `koshi share` from a terminal \
-             outside koshi."
+             pane from another machine is unknown: {overview_error}. Run `koshi {command_name}` from a \
+             terminal outside koshi."
         )),
     })?;
     if !has_client_from_another_machine(&session_overview.clients) {
@@ -103,12 +104,61 @@ fn refuse_while_watched_from_another_machine(
     }
     Err(CliError::CommandRejected {
         reason: RejectReason::Unauthorized,
-        help: Some(
+        help: Some(format!(
             "someone is attached to this session from another machine, and they see this \
-             pane. Run `koshi share` from a terminal outside koshi."
-                .to_string(),
-        ),
+             pane. Run `koshi {command_name}` from a terminal outside koshi."
+        )),
     })
+}
+
+/// Refuse `koshi <command_name>`, `share` or `invite`, when it runs in a pane
+/// that a client on another machine can see. `in_session_context` is `None` for
+/// a run outside every pane, which is never refused.
+///
+/// # Errors
+/// [`CliError::CommandRejected`], as
+/// [`refuse_while_watched_from_another_machine`] states.
+pub(crate) fn refuse_in_watched_pane(
+    command_name: &str,
+    in_session_context: Option<&InSessionContext>,
+    runtime_directory: &Path,
+) -> Result<(), CliError> {
+    let Some(in_session_context) = in_session_context else {
+        return Ok(());
+    };
+    // The pane's own session advertises in this user's runtime directory.
+    refuse_while_watched_from_another_machine(command_name, in_session_context, |session_id| {
+        koshi_link::discovery::fetch_session_overview(
+            runtime_directory,
+            None,
+            session_id,
+            None,
+            None,
+        )
+    })
+}
+
+/// Make this machine reachable from another machine, as
+/// [`resolve_remote_access_ready`] states, with the question asked in this
+/// terminal. `config_directory` holds the `koshi.kdl` this koshi reads.
+///
+/// # Errors
+/// As [`resolve_remote_access_ready`] states.
+pub(crate) fn open_remote_access(
+    runtime_directory: &Path,
+    config_directory: Option<&Path>,
+) -> Result<RemoteReady, CliError> {
+    let config_file_path: Option<PathBuf> =
+        config_directory.map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
+    resolve_remote_access_ready(
+        config_file_path.as_deref(),
+        get_local_hostname(),
+        |router_file_fact| eprintln!("koshi: {router_file_fact}"),
+        prompt::read_default_yes_answer,
+        |router_request_kind| {
+            router_client::submit_router_request(runtime_directory, router_request_kind)
+        },
+    )
 }
 
 /// Run one `share` verb: resolve the scope it names, ask the router, and
@@ -131,31 +181,7 @@ pub fn run_share_command(
     config_directory: Option<&Path>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    let config_file_path: Option<PathBuf> =
-        config_directory.map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME));
-    if let Some(in_session_context) = in_session_context {
-        // The pane's own session advertises in this user's runtime directory.
-        refuse_while_watched_from_another_machine(in_session_context, |session_id| {
-            koshi_link::discovery::fetch_session_overview(
-                &runtime_directory,
-                None,
-                session_id,
-                None,
-                None,
-            )
-        })?;
-    }
-    let open_remote_access = || {
-        resolve_remote_access_ready(
-            config_file_path.as_deref(),
-            get_local_hostname(),
-            |router_file_fact| eprintln!("koshi: {router_file_fact}"),
-            prompt::read_default_yes_answer,
-            |router_request_kind| {
-                router_client::submit_router_request(&runtime_directory, router_request_kind)
-            },
-        )
-    };
+    refuse_in_watched_pane("share", in_session_context, &runtime_directory)?;
     match command {
         ShareCommand::Grant {
             identity,
@@ -185,7 +211,7 @@ pub fn run_share_command(
                         identity,
                         &token_scope,
                         has_replaced_active_grant,
-                        open_remote_access,
+                        || open_remote_access(&runtime_directory, config_directory),
                     )
                     .map_err(|write_error| CliError::Runtime {
                         detail: format!("the grant could not be printed: {write_error}"),
@@ -195,7 +221,7 @@ pub fn run_share_command(
             }
         }
         ShareCommand::Open => {
-            let remote_ready = open_remote_access()?;
+            let remote_ready = open_remote_access(&runtime_directory, config_directory)?;
             let rendered_remote_ready = output::render_remote_ready(None, &remote_ready);
             match remote_ready {
                 RemoteReady::On { .. } => {
@@ -658,7 +684,7 @@ fn list_host_addresses_for_listen_address(
 /// started is not found. `<user id>/<session id>` is
 /// [`CliError::SessionNotFound`] naming it, or [`CliError::InvalidArgs`] when
 /// the user id is this user's.
-fn resolve_token_scope(
+pub(crate) fn resolve_token_scope(
     runtime_directory: &Path,
     session_reference: Option<&SessionReference>,
 ) -> Result<Option<TokenScope>, CliError> {
@@ -682,7 +708,7 @@ fn resolve_token_scope(
 /// The failure behind an answer that is not the one the request asks for: the
 /// router's own message when it refused, else the reply naming a result the
 /// request cannot produce.
-fn build_router_refusal(router_result: &RouterResult) -> CliError {
+pub(crate) fn build_router_refusal(router_result: &RouterResult) -> CliError {
     match router_result {
         RouterResult::Error(error_payload) => CliError::Runtime {
             detail: error_payload.message.clone(),

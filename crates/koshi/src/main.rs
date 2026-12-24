@@ -14,6 +14,7 @@ use koshi::doctor;
 use koshi::file_transfer;
 use koshi::folder_cmd;
 use koshi::forward_cmd;
+use koshi::invite;
 use koshi::keymap::{self, KeymapView};
 use koshi::output;
 use koshi::remote_cmd;
@@ -231,6 +232,28 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         return share::run_share_command(
             command,
             InSessionContext::from_env()?.as_ref(),
+            config_directory.as_deref(),
+        );
+    }
+
+    if let Some(CliCommand::Invite {
+        invited_identity,
+        session_reference,
+        grant_expiry,
+        should_cancel,
+    }) = &cli.command
+    {
+        // An invite writes the token store through the router, under the same
+        // checks as a share verb.
+        let in_session_context = InSessionContext::from_env()?;
+        if *should_cancel {
+            return invite::run_cancel_invites(in_session_context.as_ref());
+        }
+        return invite::run_create_invite(
+            invited_identity.as_deref(),
+            session_reference.as_ref(),
+            *grant_expiry,
+            in_session_context.as_ref(),
             config_directory.as_deref(),
         );
     }

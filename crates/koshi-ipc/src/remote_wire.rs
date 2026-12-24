@@ -43,6 +43,15 @@
 //! the stream frames of `crate::forward_stream`. A dropped link ends the
 //! connection and every call on it. The client dials again and asks again.
 //!
+//! A device that has an invite code and no grant opens with
+//! [`RedeemInvite`](crate::remote_wire::RemoteClientFrame::RedeemInvite) in place
+//! of the Hello. The server answers
+//! [`InviteRedeemed`](crate::remote_wire::RemoteServerFrame::InviteRedeemed) once
+//! the grant is saved, or
+//! [`InviteRefused`](crate::remote_wire::RemoteServerFrame::InviteRefused) with
+//! the reason, and closes the connection. The device then opens a new
+//! connection with a Hello and its own secret.
+//!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
 //! admitted, the server opens the session and sends one
@@ -63,7 +72,8 @@
 //! [`TransferWaiting`](crate::remote_wire::RemoteServerFrame::TransferWaiting)
 //! before its `Welcome` or its `Bridged`, and waits until one of them ends.
 //!
-//! Every refusal carries the same sentence,
+//! Every [`Refused`](crate::remote_wire::RemoteServerFrame::Refused) carries the
+//! same sentence,
 //! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but three: a remote
 //! protocol range that does not overlap; an attach that arrives while the
 //! router is about to restart into a new build, which carries
@@ -80,6 +90,7 @@ use koshi_core::ids::SessionId;
 
 use crate::error::IpcError;
 use crate::protocol::ConnectionToken;
+use crate::remote_invites::InviteRefusal;
 use crate::router::SessionSelector;
 use crate::tls::{self, ReachedTlsStream};
 use crate::transfer::TransferStop;
@@ -260,6 +271,31 @@ pub enum RemoteClientFrame {
         /// The secret of a whole-machine grant of a saved server.
         connection_token: ConnectionToken,
     },
+    /// Uses an invite: names the remote protocol versions the device speaks,
+    /// presents the one-time secret of the invite code, and hands over the hash
+    /// of the lasting secret the device made. Sent in place of a
+    /// [`Hello`](Self::Hello), before any other frame. A device that got no
+    /// answer sends the same frame again, and gets the same grant.
+    RedeemInvite {
+        /// The lowest remote protocol version the device speaks.
+        minimum_remote_version: u32,
+        /// The highest remote protocol version the device speaks.
+        maximum_remote_version: u32,
+        /// The one-time secret of the invite code.
+        invite_secret: ConnectionToken,
+        /// The host name of the device. The server names the grant after it
+        /// when the invite carries no name.
+        device_name: String,
+        /// The sha256 of the lasting secret the device made, as 64 lowercase
+        /// hex characters. The secret itself is not sent.
+        granted_token_hash: String,
+        /// The sha256 of the lasting secret the device already held on this
+        /// server, or `None` when it held none. The new grant takes the place
+        /// of that one. Left off the wire when `None`; absent, it reads as
+        /// `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_token_hash: Option<String>,
+    },
     /// Open a transfer connection to one session, with no attach and no
     /// ticket: the connection a script's `koshi download --remote` and
     /// `koshi upload --remote` move files over.
@@ -417,6 +453,19 @@ pub enum RemoteServerFrame {
         /// The remote protocol version both ends settled on: the highest they
         /// both speak.
         remote_protocol_version: u32,
+    },
+    /// Answers [`RemoteClientFrame::RedeemInvite`]: the grant of the device
+    /// stands. The connection closes after it.
+    InviteRedeemed {
+        /// The remote protocol version both ends settled on: the highest they
+        /// both speak.
+        remote_protocol_version: u32,
+    },
+    /// Answers [`RemoteClientFrame::RedeemInvite`]: the device got no grant.
+    /// The connection closes after it.
+    InviteRefused {
+        /// Why.
+        invite_refusal: InviteRefusal,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

@@ -24,6 +24,7 @@ use std::time::Duration;
 use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use koshi_core::action::ActionReference;
+use koshi_core::client::sanitize_client_label;
 use koshi_core::command::{
     CloseFloatingPaneArgs, ClosePaneArgs, CloseTabArgs, Command, DetachArgs, DockFloatingPaneArgs,
     FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs, MoveFloatingPaneArgs, MovePaneArgs,
@@ -188,6 +189,10 @@ pub fn parse_session_reference(session_argument: &str) -> Result<SessionReferenc
     })
 }
 
+/// How long a grant works when `--expires` is not given: `24h`, for
+/// `koshi share grant` and for `koshi invite`.
+const DEFAULT_GRANT_EXPIRY_ARGUMENT: &str = "24h";
+
 /// How long a granted token works, counted from the moment the grant is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiry {
@@ -266,6 +271,27 @@ pub fn parse_expiry(expiry_argument: &str) -> Result<Expiry, String> {
         EXPECTED_EXPIRY_ERROR_MESSAGE,
         TOKEN_LIFETIME_TOO_LONG_MESSAGE,
     )?))
+}
+
+/// `duration` in the form [`parse_expiry`] reads, in the largest unit that
+/// divides it: `7d`, `36h`, `90m` or `45s`. A part of a second is dropped.
+pub(crate) fn format_duration_argument(duration: Duration) -> String {
+    let duration_seconds = duration.as_secs();
+    for (unit_seconds, unit_character) in [(86400, 'd'), (3600, 'h'), (60, 'm')] {
+        if duration_seconds > 0 && duration_seconds.is_multiple_of(unit_seconds) {
+            return format!("{}{unit_character}", duration_seconds / unit_seconds);
+        }
+    }
+    format!("{duration_seconds}s")
+}
+
+/// Parse the name of an invited device. A name with no shown character, such as
+/// `"  "`, is `Err("expected a name such as bob")`.
+fn parse_invited_identity(identity_argument: &str) -> Result<String, String> {
+    if sanitize_client_label(identity_argument).is_empty() {
+        return Err("expected a name such as bob".to_string());
+    }
+    Ok(identity_argument.to_string())
 }
 
 /// Parse a `--since` flag value: a decimal count followed by one unit
@@ -422,9 +448,9 @@ pub struct NewPaneFlags {
 /// arguments; their answers are rendered by [`crate::output`]. `actions`
 /// introspects the action registry through its `list`/`explain` subcommands,
 /// and `keys` introspects the keymap through its own subcommand tree.
-/// `config` validates and migrates files locally. `share` reaches the router
-/// over the control plane; the router is the only writer of the remote access
-/// token store. `remote` reads and writes the servers this machine has saved,
+/// `config` validates and migrates files locally. `share` and `invite` reach the
+/// router over the control plane; the router is the only writer of the remote
+/// access token store. `remote` reads and writes the servers this machine has saved,
 /// and reaches no network. `version` prints this program's own build, and
 /// `server-version` asks each running koshi server for the build it runs; both
 /// carry `--format` and render through [`crate::output`].
@@ -885,6 +911,34 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: ShareCommand,
     },
+    /// Print one code that lets one device in. The code works once, for 10
+    /// minutes. On the other machine, `koshi join` takes it. Opens the port
+    /// remote clients connect to, as `koshi share open` does.
+    Invite {
+        /// The name `koshi share list` shows for the device. Without it, the
+        /// device is named after its host name.
+        #[arg(value_name = "NAME", value_parser = parse_invited_identity)]
+        invited_identity: Option<String>,
+        /// The one session the device reaches, by id or name. Without this
+        /// flag it reaches every session on this machine.
+        #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
+        session_reference: Option<SessionReference>,
+        /// How long the device keeps access after it joins: a length such as
+        /// `30s`, `15m`, `24h` or `7d`, at most `36500d`, or the word `never`.
+        #[arg(
+            long = "expires",
+            value_parser = parse_expiry,
+            value_name = "DURATION",
+            default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
+        )]
+        grant_expiry: Expiry,
+        /// Cancel every code that no device has used, and make none.
+        #[arg(
+            long = "cancel",
+            conflicts_with_all = ["invited_identity", "session_reference", "grant_expiry"]
+        )]
+        should_cancel: bool,
+    },
     /// Save, change, list, forget and re-secret the servers this machine has
     /// saved.
     Remote {
@@ -1193,7 +1247,7 @@ pub enum ShareCommand {
             long = "expires",
             value_parser = parse_expiry,
             value_name = "DURATION",
-            default_value = "24h"
+            default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
         )]
         token_expiry: Expiry,
     },
@@ -1605,6 +1659,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
+            | CliCommand::Invite { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
@@ -1654,7 +1709,7 @@ impl CliCommand {
     /// read-only discovery and local queries (`inspect`, the `list-*` verbs,
     /// `actions list`, `actions explain`, `keys`, `config`, and the `debug`
     /// dumps), `update`,
-    /// `restart-servers`, `version`, `server-version`, `share`, `remote`, and the
+    /// `restart-servers`, `version`, `server-version`, `share`, `invite`, `remote`, and the
     /// hidden `serve-router`, `serve-session`, `serve-pty-supervisor` and
     /// `resume-support`.
     #[must_use]
@@ -2023,6 +2078,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
+            | CliCommand::Invite { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
@@ -2263,6 +2319,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Share { .. }
+            | CliCommand::Invite { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }

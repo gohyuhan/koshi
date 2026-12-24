@@ -1267,6 +1267,6 @@ fn forward_ssh_agent_marker_reports_its_shared_lock() {
     assert!(!is_forward_ssh_agent_running(runtime_directory, "desk"));
     marker_file.lock_shared().expect("hold the shared lock");
     assert!(is_forward_ssh_agent_running(runtime_directory, "desk"));
-    drop(marker_file);
+    marker_file.unlock().expect("release the shared lock");
     assert!(!is_forward_ssh_agent_running(runtime_directory, "desk"));
 }

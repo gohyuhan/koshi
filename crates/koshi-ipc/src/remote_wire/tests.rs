@@ -91,6 +91,19 @@ fn get_malformed_detail(frame_read_result: Result<RemoteClientFrame, IpcError>) 
     }
 }
 
+/// The use of an invite by `laptop`, which held a grant whose secret hashes to
+/// `previous_token_hash`, or none for `None`.
+fn build_redeem_invite_frame(previous_token_hash: Option<&str>) -> RemoteClientFrame {
+    RemoteClientFrame::RedeemInvite {
+        minimum_remote_version: 4,
+        maximum_remote_version: 4,
+        invite_secret: ConnectionToken::from_secret("k7QxSecret"),
+        device_name: "laptop".to_string(),
+        granted_token_hash: "ab12".to_string(),
+        previous_token_hash: previous_token_hash.map(str::to_string),
+    }
+}
+
 #[test]
 fn every_frame_a_client_opens_with_reads_back_as_itself() {
     for frame in [
@@ -104,6 +117,7 @@ fn every_frame_a_client_opens_with_reads_back_as_itself() {
             session_selector: SessionSelector::SessionId(SessionId::new()),
             link_timeout_ms: Some(30_000),
         },
+        build_redeem_invite_frame(None),
     ] {
         let framed_remote_client_bytes = build_framed_remote_client_frame(&frame);
         let (frame_read_result, consumed_byte_count) =
@@ -385,6 +399,14 @@ fn every_client_frame_travels_as_these_exact_bytes() {
             },
             r#"{"ForwardHello":{"minimum_remote_version":4,"maximum_remote_version":4,"forward_credential":{"TransferTicket":"k7QxSecret"},"forward_return":{"forward_resume_token":"r3TurnToken","stream_resume":{"stream_resume_counts":[{"stream_id":7,"written_byte_count":12345,"received_byte_count":23456,"is_open":true}],"highest_seen_peer_stream_id":8}}}}"#,
         ),
+        (
+            build_redeem_invite_frame(None),
+            r#"{"RedeemInvite":{"minimum_remote_version":4,"maximum_remote_version":4,"invite_secret":"k7QxSecret","device_name":"laptop","granted_token_hash":"ab12"}}"#,
+        ),
+        (
+            build_redeem_invite_frame(Some("cd34")),
+            r#"{"RedeemInvite":{"minimum_remote_version":4,"maximum_remote_version":4,"invite_secret":"k7QxSecret","device_name":"laptop","granted_token_hash":"ab12","previous_token_hash":"cd34"}}"#,
+        ),
     ] {
         assert_eq!(
             serde_json::to_string(&frame).expect("a client frame encodes"),
@@ -478,6 +500,44 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 }),
             },
             r#"{"ForwardAdmitted":{"remote_protocol_version":4,"forward_resume_token":"n3wResumeToken","resumed_streams":{"stream_resume_counts":[{"stream_id":9,"written_byte_count":67890,"received_byte_count":78901,"is_open":false}],"highest_seen_peer_stream_id":11}}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRedeemed {
+                remote_protocol_version: 4,
+            },
+            r#"{"InviteRedeemed":{"remote_protocol_version":4}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::UnknownCode,
+            },
+            r#"{"InviteRefused":{"invite_refusal":"UnknownCode"}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::CodeEnded,
+            },
+            r#"{"InviteRefused":{"invite_refusal":"CodeEnded"}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::UsedByOtherDevice {
+                    device_name: "laptop".to_string(),
+                },
+            },
+            r#"{"InviteRefused":{"invite_refusal":{"UsedByOtherDevice":{"device_name":"laptop"}}}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::GrantEnded,
+            },
+            r#"{"InviteRefused":{"invite_refusal":"GrantEnded"}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::JoinNotSaved,
+            },
+            r#"{"InviteRefused":{"invite_refusal":"JoinNotSaved"}}"#,
         ),
     ] {
         assert_eq!(

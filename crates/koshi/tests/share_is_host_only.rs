@@ -1,6 +1,7 @@
-//! `koshi share` runs on the machine hosting the session and nowhere else.
+//! `koshi share` and `koshi invite` run on the machine hosting the session and
+//! nowhere else.
 //!
-//! Two paths could carry a share verb to another machine, and neither does.
+//! Two paths could carry one of these verbs to another machine, and neither does.
 //! This file holds the outer one, the `--remote` flag, refused two ways
 //! depending on where the flag sits. The inner one — a verb run while this
 //! machine serves anyone from another machine — is refused in `koshi::share`,
@@ -14,12 +15,14 @@ mod common;
 
 use common::{build_koshi_command_under_home, build_short_test_directory};
 
-/// Every `share` verb, without the `--remote` flag.
-const SHARE_COMMAND_ARGUMENTS: [&[&str]; 4] = [
+/// Every `share` verb and both forms of `invite`, without the `--remote` flag.
+const HOST_ONLY_COMMAND_ARGUMENTS: [&[&str]; 6] = [
     &["share", "grant", "bob"],
     &["share", "open"],
     &["share", "revoke", "bob"],
     &["share", "list"],
+    &["invite", "bob"],
+    &["invite", "--cancel"],
 ];
 
 /// A server name this machine has not saved.
@@ -41,10 +44,10 @@ fn run_koshi_with_arguments(arguments: &[&str]) -> (Option<i32>, String, String)
 }
 
 #[test]
-fn a_remote_flag_before_a_share_verb_is_a_usage_error() {
-    for share_command_arguments in SHARE_COMMAND_ARGUMENTS {
+fn a_remote_flag_before_a_host_only_verb_is_a_usage_error() {
+    for host_only_command_arguments in HOST_ONLY_COMMAND_ARGUMENTS {
         let mut command_arguments = vec!["--remote", UNSAVED_SERVER_NAME];
-        command_arguments.extend_from_slice(share_command_arguments);
+        command_arguments.extend_from_slice(host_only_command_arguments);
         let (exit_code, stdout, stderr) = run_koshi_with_arguments(&command_arguments);
 
         // The root flags conflict with every subcommand
@@ -68,15 +71,15 @@ fn a_remote_flag_before_a_share_verb_is_a_usage_error() {
 }
 
 #[test]
-fn a_remote_flag_after_a_share_verb_is_refused_before_anything_is_asked() {
-    for share_command_arguments in SHARE_COMMAND_ARGUMENTS {
-        let mut command_arguments = share_command_arguments.to_vec();
+fn a_remote_flag_after_a_host_only_verb_is_refused_before_anything_is_asked() {
+    for host_only_command_arguments in HOST_ONLY_COMMAND_ARGUMENTS {
+        let mut command_arguments = host_only_command_arguments.to_vec();
         command_arguments.extend_from_slice(&["--remote", UNSAVED_SERVER_NAME]);
         let (exit_code, stdout, stderr) = run_koshi_with_arguments(&command_arguments);
 
         // `--remote` is global: this spelling parses and reaches koshi's own
         // check. `--remote` carries `attach`, `list-sessions`, `download`,
-        // `upload`, and the action verbs, and a share verb is none of them. Exit 2 is
+        // `upload`, and the action verbs, and a host-only verb is none of them. Exit 2 is
         // `CliExitCode::UsageOrConfig`, which `CliError::InvalidArgs` maps to
         // — the same code clap's own usage error uses.
         assert_eq!(

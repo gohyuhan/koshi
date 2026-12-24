@@ -113,6 +113,9 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// A router speaking 4 answers the `EnableRemote` of a caller that speaks 3 with
 /// the `RequestFailed` code, and its sentence names the koshi that router runs.
 ///
+/// Version 4 adds the `CreateInvite` and `CancelInvites` requests and their
+/// `InviteCreated` and `InvitesCancelled` answers.
+///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
 /// `v0.5.0` router leaves it out, and a `v0.5.0` caller ignores it.
@@ -151,14 +154,18 @@ pub const SUPERVISOR_PROTOCOL: Surface = Surface {
     released_version: Some(3),
 };
 
-/// The remote access token store: the file this machine keeps its grants in.
+/// The remote access token store: the file this machine keeps its grants and
+/// its invites in.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted
-/// before the token store is opened.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. This build writes 3.
+/// Formats 1 and 2 are converted before the token store is opened.
+///
+/// Format 3 adds `invite_records`, the invites `koshi invite` made. A store of
+/// format 1 or 2 becomes one with no invite.
 pub const TOKEN_STORE_FORMAT: Surface = Surface {
     surface_name: "token store format",
     minimum_version: 1,
-    maximum_version: 2,
+    maximum_version: 3,
     released_version: Some(2),
 };
 
@@ -188,6 +195,12 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// - `FileServiceAdmitted` answers a `FileServiceHello`: it carries the
 ///   settled remote protocol version. The stream frames of a file service
 ///   connection follow it.
+/// - `RedeemInvite` opens a connection that uses an invite: it names the
+///   remote protocol versions, the one-time secret of the invite code, the
+///   name of the device, the hash of the secret the device keeps, and the
+///   hash of the secret it held before, when it held one.
+/// - `InviteRedeemed` and `InviteRefused` answer a `RedeemInvite`: the
+///   grant stands, or the reason it does not. The connection then closes.
 /// - A stream open the other side has not answered stays across a dropped
 ///   link. A return opens it when the other side lists it as open, and
 ///   sends its open again when its id is above the highest id the other
@@ -259,6 +272,17 @@ pub const UPLOAD_FOLDER_FORMAT: Surface = Surface {
     minimum_version: 1,
     maximum_version: 1,
     released_version: Some(1),
+};
+
+/// The invite code: the text `koshi invite` prints on one machine and a person
+/// carries to another, `koshi-invite/<format>:` followed by base64url text.
+///
+/// No release before this one prints an invite code.
+pub const INVITE_CODE_FORMAT: Surface = Surface {
+    surface_name: "invite code format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
 };
 
 /// The saved server file: the servers a dialling machine has saved, with the
@@ -515,6 +539,7 @@ pub const SURFACES: &[Surface] = &[
     TOKEN_STORE_FORMAT,
     REMOTE_PROTOCOL,
     UPLOAD_FOLDER_FORMAT,
+    INVITE_CODE_FORMAT,
     SAVED_SERVER_FORMAT,
     REMOTE_CERTIFICATE_FORMAT,
     REMOTE_ACCESS_RECORD_FORMAT,

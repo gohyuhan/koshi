@@ -1489,19 +1489,20 @@ This only says where the sockets go. Nobody else reaches them until
 
 `remote-listen "0.0.0.0:7654"` names the address the remote listener binds, and
 does nothing else: writing this line opens no port and makes this machine
-reachable by nobody. The port opens the first time you run `koshi share open` or
-`koshi share grant`, and on every start after that. When the file has no such
+reachable by nobody. The port opens the first time you run `koshi share open`,
+`koshi share grant` or `koshi invite`, and on every start after that. When the file has no such
 line and no port is open, those commands ask before they open a port. The router
 then adds the line at the end of the file, after a blank line, as `koshi share
 grant` in `cli.md` shows. It never changes a line that is there.
 The value is an IP address and a port: IPv4 such as `192.0.2.20:7654`, or
 IPv6 in brackets such as `[::1]:7654`. A host name, such as
 `laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi share
-open` and `koshi share grant` then open and move nothing, and name that line
-until you fix or delete it. `0.0.0.0`
+open`, `koshi share grant` and `koshi invite` then open and move nothing, and name
+that line until you fix or delete it. `0.0.0.0`
 and `[::]` accept connections on every IPv4 or IPv6 address of this machine.
 `koshi share grant` and `koshi share open` then name each of those addresses
-in their connect command, as `koshi share grant` in `cli.md` shows.
+in their connect command, as `koshi share grant` in `cli.md` shows. `koshi
+invite` puts each of them in its code.
 
 The router reads this line when it starts. To apply a line you add or change
 while the router runs, run `koshi share open`: the port opens on the new address

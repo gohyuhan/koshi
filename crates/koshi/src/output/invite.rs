@@ -1,0 +1,70 @@
+//! Renderers for the `koshi invite` answers: the lines around a code, and the
+//! line a cancel prints.
+
+use koshi_core::text::{format_counted_noun, sanitize_reported_text};
+use koshi_ipc::remote_invites::INVITE_LIFETIME_DURATION;
+
+use crate::cli::{format_duration_argument, Expiry, SessionReference};
+
+/// The line above the code: what its holder can do on the machine named
+/// `host_name`, or on `this machine` for `None`.
+#[must_use]
+pub fn render_invite_warning(host_name: Option<&str>) -> String {
+    format!(
+        "Anyone with this code can run anything you can on {}.\n",
+        host_name.unwrap_or("this machine")
+    )
+}
+
+/// The lines below the code: what to do with it, how long it works, which
+/// session it reaches when `session_reference` names one, and how long the
+/// device keeps access.
+///
+/// Example: `None` and [`Expiry::After`] 24 hours render:
+///
+/// ```text
+/// On the other machine, run `koshi join` and paste this code.
+/// It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
+/// The device then keeps access for 1d, or until `koshi share revoke` stops it. `koshi share list` names it.
+/// ```
+#[must_use]
+pub fn render_invite_steps(
+    session_reference: Option<&SessionReference>,
+    grant_expiry: Expiry,
+) -> String {
+    let session_line = match session_reference {
+        Some(session_reference) => format!(
+            "It reaches session {} only.\n",
+            sanitize_reported_text(&session_reference.to_string())
+        ),
+        None => String::new(),
+    };
+    let access_end = match grant_expiry {
+        Expiry::After(expiration_duration) => format!(
+            "for {}, or until `koshi share revoke` stops it",
+            format_duration_argument(expiration_duration)
+        ),
+        Expiry::Never => "until `koshi share revoke` stops it".to_string(),
+    };
+    format!(
+        "On the other machine, run `koshi join` and paste this code.\n\
+         It works once, for {} minutes. Cancel it with `koshi invite --cancel`.\n\
+         {session_line}\
+         The device then keeps access {access_end}. `koshi share list` names it.\n",
+        INVITE_LIFETIME_DURATION.as_secs() / 60
+    )
+}
+
+/// The line `koshi invite --cancel` prints: `2 invites were cancelled.`, or `no
+/// invite was waiting.` for 0.
+#[must_use]
+pub fn render_cancelled_invites(cancelled_invite_count: usize) -> String {
+    match cancelled_invite_count {
+        0 => "no invite was waiting.\n".to_string(),
+        1 => "1 invite was cancelled.\n".to_string(),
+        _ => format!(
+            "{} were cancelled.\n",
+            format_counted_noun(cancelled_invite_count, "invite", "invites")
+        ),
+    }
+}

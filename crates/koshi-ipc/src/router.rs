@@ -240,6 +240,27 @@ pub enum RouterRequestKind {
         /// the host-wide grants alone.
         scope: Option<TokenScope>,
     },
+    /// Make an invite: a one-time secret that one device turns into a grant on
+    /// `scope`. It ends
+    /// [`INVITE_LIFETIME_DURATION`](crate::remote_invites::INVITE_LIFETIME_DURATION)
+    /// after the router serves this request.
+    ///
+    /// Refused while
+    /// [`MAX_WAITING_INVITE_COUNT`](crate::remote_invites::MAX_WAITING_INVITE_COUNT)
+    /// invites wait, and for a span or an end [`GrantToken`](Self::GrantToken)
+    /// refuses.
+    CreateInvite {
+        /// The name of the grant, in the words the operator typed, or `None`
+        /// to take the name of the device that uses the invite.
+        invited_identity: Option<String>,
+        /// How far the grant reaches.
+        scope: TokenScope,
+        /// How long the grant works, counted from the use of the invite, or
+        /// `None` when it never stops working.
+        expires_in: Option<Duration>,
+    },
+    /// Remove every invite that no device has used, those that ended included.
+    CancelInvites,
     /// Report where this machine would serve remote clients, and whether the
     /// operator has switched remote access on.
     RemoteStatus,
@@ -310,6 +331,8 @@ impl RouterRequestKind {
             RouterRequestKind::GrantToken { .. } => "GrantToken",
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
             RouterRequestKind::ListTokens { .. } => "ListTokens",
+            RouterRequestKind::CreateInvite { .. } => "CreateInvite",
+            RouterRequestKind::CancelInvites => "CancelInvites",
             RouterRequestKind::RemoteStatus => "RemoteStatus",
             RouterRequestKind::OpenConfiguredRemotePort { .. } => "OpenConfiguredRemotePort",
             RouterRequestKind::ListForwards => "ListForwards",
@@ -396,6 +419,17 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::ListTokens`]: one entry per grant,
     /// narrowed by the request's scope.
     Tokens(Vec<TokenEntry>),
+    /// Answers [`RouterRequestKind::CreateInvite`]: the invite waits.
+    InviteCreated {
+        /// The one-time secret the invite code carries. `ConnectionToken`'s
+        /// `Debug` and `Display` write it redacted.
+        invite_secret: ConnectionToken,
+    },
+    /// Answers [`RouterRequestKind::CancelInvites`]: no invite waits.
+    InvitesCancelled {
+        /// How many invites this call removed.
+        cancelled_invite_count: usize,
+    },
     /// Answers [`RouterRequestKind::RemoteStatus`]: what this machine's
     /// remote access is set to.
     RemoteStatus {
@@ -687,6 +721,8 @@ impl WireVariants for RouterRequestKind {
         "GrantToken",
         "RevokeToken",
         "ListTokens",
+        "CreateInvite",
+        "CancelInvites",
         "RemoteStatus",
         "OpenConfiguredRemotePort",
         "ListForwards",
@@ -713,6 +749,8 @@ impl WireVariants for RouterResult {
         "Granted",
         "Revoked",
         "Tokens",
+        "InviteCreated",
+        "InvitesCancelled",
         "RemoteStatus",
         "RemotePortOpen",
         "RemotePortQuestion",
@@ -735,6 +773,8 @@ impl WireName for RouterResult {
             RouterResult::Granted { .. } => "Granted",
             RouterResult::Revoked(_) => "Revoked",
             RouterResult::Tokens(_) => "Tokens",
+            RouterResult::InviteCreated { .. } => "InviteCreated",
+            RouterResult::InvitesCancelled { .. } => "InvitesCancelled",
             RouterResult::RemoteStatus { .. } => "RemoteStatus",
             RouterResult::RemotePortOpen { .. } => "RemotePortOpen",
             RouterResult::RemotePortQuestion { .. } => "RemotePortQuestion",
