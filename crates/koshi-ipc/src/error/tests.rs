@@ -266,6 +266,21 @@ fn a_remote_file_names_which_file_it_is_as_well_as_its_path() {
 }
 
 #[test]
+fn a_remote_file_from_a_newer_koshi_names_both_formats_and_the_koshi_to_use() {
+    assert_eq!(
+        IpcError::RemoteFileFromNewerKoshi {
+            remote_file: RemoteFile::SavedServers,
+            remote_file_path: "/home/user/.local/share/koshi/remote/servers".to_string(),
+            found_format: 4,
+            readable_format: 3,
+        }
+        .render_sanitized_message(),
+        "the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer \
+         koshi: it is in format 4, and this koshi reads format 3; use the newer koshi"
+    );
+}
+
+#[test]
 fn a_certificate_mismatch_names_both_fingerprints_and_where_the_new_one_comes_from() {
     let ipc_error = IpcError::CertificateMismatch {
         server_address: "laptop.local:7654".to_string(),
@@ -397,4 +412,105 @@ fn a_message_koshi_wrote_is_filtered_and_never_cut() {
          remote access is not enabled on that machine, run `koshi share open` there to open \
          the port"
     );
+}
+
+/// The failure of the dial to `server_address` that `build_address_error`
+/// gives for that address.
+fn build_address_failure(
+    server_address: &str,
+    build_address_error: impl FnOnce(String) -> IpcError,
+) -> ServerAddressFailure {
+    ServerAddressFailure {
+        server_address: server_address.to_string(),
+        address_error: build_address_error(server_address.to_string()),
+    }
+}
+
+#[test]
+fn a_server_no_address_of_which_answered_names_each_address_with_its_reason() {
+    let ipc_error = IpcError::NoServerAddressAnswered {
+        server_label: Some("desk".to_string()),
+        address_failures: vec![
+            build_address_failure("192.0.2.20:7654", |server_address| {
+                IpcError::ConnectTimedOut { server_address }
+            }),
+            build_address_failure("100.101.102.103:7654", |server_address| {
+                IpcError::ConnectRefused { server_address }
+            }),
+        ],
+    };
+    assert_eq!(
+        ipc_error.to_string(),
+        "desk could not be reached: 192.0.2.20:7654 timed out; 100.101.102.103:7654 refused the \
+         connection. check that the machine is up and that both machines share a network, a VPN \
+         or Tailscale, or that one address is public. run `koshi share open` on that machine if \
+         remote access is not enabled there"
+    );
+    assert_eq!(ipc_error.render_sanitized_message(), ipc_error.to_string());
+}
+
+#[test]
+fn each_reason_an_address_gave_no_stream_reads_in_its_own_words() {
+    let server_address = "desk.local:7654";
+    for (build_address_error, expected_message) in [
+        (
+            (|server_address| IpcError::TlsHandshakeClosed { server_address })
+                as fn(String) -> IpcError,
+            "the server could not be reached: desk.local:7654 closed the connection during the TLS \
+             handshake"
+                .to_string(),
+        ),
+        (
+            |server_address| IpcError::TlsKeyExchangeRefused { server_address },
+            "the server could not be reached: desk.local:7654 refused koshi's TLS key exchange"
+                .to_string(),
+        ),
+        (
+            |server_address| IpcError::TlsHandshakeFailed {
+                server_address,
+                error_detail: "bad record".to_string(),
+            },
+            "the server could not be reached: desk.local:7654 failed: bad record".to_string(),
+        ),
+        (
+            |server_address| IpcError::Transport {
+                error_detail: format!("{server_address} could not be looked up: no such host"),
+            },
+            "the server could not be reached: desk.local:7654 could not be looked up: no such host. \
+             check that the machine is up and that both machines share a network, a VPN or \
+             Tailscale, or that one address is public"
+                .to_string(),
+        ),
+        (
+            |_| IpcError::Transport {
+                error_detail: "no thread\u{1b}[2J started".to_string(),
+            },
+            "the server could not be reached: desk.local:7654 failed: no thread[2J started. check that \
+             the machine is up and that both machines share a network, a VPN or Tailscale, or \
+             that one address is public"
+                .to_string(),
+        ),
+        (
+            |server_address| IpcError::CertificateMismatch {
+                server_address,
+                expected_certificate_fingerprint: "aa".repeat(32),
+                presented_certificate_fingerprint: "bb".repeat(32),
+                saved_server_label: None,
+            },
+            format!(
+                "the server could not be reached: desk.local:7654 presented another certificate, \
+                 sha256:{}. an address with another certificate got no secret. if that machine's \
+                 certificate changed on purpose, `koshi share open` there prints the new \
+                 fingerprint: give it with --certificate-fingerprint, or with `koshi remote \
+                 edit` for a saved server",
+                "bb".repeat(32)
+            ),
+        ),
+    ] {
+        let ipc_error = IpcError::NoServerAddressAnswered {
+            server_label: None,
+            address_failures: vec![build_address_failure(server_address, build_address_error)],
+        };
+        assert_eq!(ipc_error.to_string(), expected_message);
+    }
 }

@@ -15,7 +15,8 @@ use koshi_ipc::protocol::{IpcRequest, PaintedInputView};
 
 use crate::attach::tests::{
     build_counted_attempt, build_expected_lock_command, build_input_incoming,
-    build_key_inputs_for_text, build_quit_chord, build_test_uplink, TestViewerWithoutLink,
+    build_key_inputs_for_text, build_quit_chord, build_test_server_handle, build_test_uplink,
+    TestViewerWithoutLink,
 };
 use crate::attach::{
     build_held_binding, build_incoming_channel, handle_terminal_input_event, AttachmentEnding,
@@ -54,7 +55,7 @@ impl TestPasteUpload {
         let session_id = SessionId::new();
         uplink.paste_upload = PasteUpload::from_destination(
             Some(UploadDestination::Remote(RemoteSession {
-                server_address: "host:7654".to_string(),
+                saved_server_handle: build_test_server_handle("host:7654"),
                 session_id,
             })),
             incoming_sender,

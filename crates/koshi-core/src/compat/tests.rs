@@ -188,7 +188,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("token store format", 1, 2, Some(2)),
             ("remote protocol", 4, 4, Some(3)),
             ("uploads folder format", 1, 1, Some(1)),
-            ("saved server file format", 1, 2, Some(2)),
+            ("saved server file format", 1, 3, Some(2)),
             ("remote certificate file format", 1, 2, Some(2)),
             ("remote access record format", 1, 2, Some(2)),
             ("resume file format", 1, 7, Some(6)),

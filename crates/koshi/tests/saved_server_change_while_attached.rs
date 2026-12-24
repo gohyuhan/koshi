@@ -9,30 +9,35 @@
 //! revokes the grant to `viewer`, which ends the client's connection. Each
 //! dial the client makes after that, and the way back it prints when it stops,
 //! reads the saved server at the address it joined through from the store. One
-//! test overwrites the store with bytes that are not a store.
+//! test overwrites the store with bytes that are not a store. The tests of a
+//! store from a newer koshi run the client from a copy of the binary, and
+//! replace that copy as an update does.
 //!
 //! Every wait is bounded by [`WAIT_DURATION`](common::WAIT_DURATION).
 
 mod common;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::{ClientId, SessionId};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_migration::migrate_saved_server_file;
-use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer, ServerStore};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore, SERVER_STORE_FORMAT,
+};
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
 use koshi_ipc::transport::Connection;
 
 use common::{
-    build_koshi_command_under_home, build_saved_server, build_short_test_directory, create_session,
-    format_client_exit, resolve_data_directory_under_home, resolve_runtime_directory_under_home,
-    send_router_request, start_router_with_remote_access, wait_for_attached_client_count,
-    wait_for_client_exit, write_saved_server_store, RunningClient, RunningRouter, RunningSessions,
+    build_koshi_command_at, build_koshi_command_under_home, build_saved_server,
+    build_short_test_directory, create_session, format_client_exit,
+    resolve_data_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
+    start_router_with_remote_access, wait_for_attached_client_count, wait_for_client_exit,
+    write_saved_server_store, RunningClient, RunningRouter, RunningSessions,
     POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 
@@ -73,6 +78,17 @@ struct AttachedViewer {
 /// sha256:<fingerprint> --save-as work <session id>`, presenting that token
 /// in `KOSHI_REMOTE_SECRET`. Returns once the session lists the client.
 fn attach_viewer_saved_as_work(remote_config_text: &str) -> AttachedViewer {
+    attach_viewer_from_program(remote_config_text, |_| {
+        PathBuf::from(env!("CARGO_BIN_EXE_koshi"))
+    })
+}
+
+/// [`attach_viewer_saved_as_work`], with the client run from the program file
+/// `prepare_program` hands back. It gets the test home.
+fn attach_viewer_from_program(
+    remote_config_text: &str,
+    prepare_program: impl FnOnce(&Path) -> PathBuf,
+) -> AttachedViewer {
     let home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     let (router, mut router_connection, listener_address, certificate_fingerprint) =
@@ -88,7 +104,8 @@ fn attach_viewer_saved_as_work(remote_config_text: &str) -> AttachedViewer {
     };
     let session_id = created_session.session_id;
     let connection_token = grant_host_wide_token(&mut router_connection, "viewer");
-    let child_process = build_koshi_command_under_home(home_directory.path())
+    let client_program_path = prepare_program(home_directory.path());
+    let child_process = build_koshi_command_at(&client_program_path, home_directory.path())
         .arg("attach")
         .arg("--remote")
         .arg(listener_address.to_string())
@@ -261,7 +278,7 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_when_its_link_ends
             .iter()
             .map(|saved_server| (
                 saved_server.server_name.clone(),
-                saved_server.server_address.clone()
+                saved_server.server_addresses.to_string()
             ))
             .collect::<Vec<_>>(),
         vec![(Some("work".to_string()), listener_address.to_string())]
@@ -418,7 +435,7 @@ fn a_viewer_whose_saved_server_moved_to_another_address_stops_dialing_and_names_
     write_saved_server_store(
         &home_directory,
         vec![SavedServer {
-            server_address: "192.0.2.30:7654".to_string(),
+            server_addresses: ServerAddresses::from_single_address("192.0.2.30:7654".to_string()),
             ..saved_servers[0].clone()
         }],
     );
@@ -501,5 +518,262 @@ fn a_viewer_whose_saved_servers_cannot_be_read_stops_dialing_and_names_the_next_
              to see that server's sessions; if session {session_id} is among them, reattach with \
              `koshi attach --remote {listener_address} {session_id}`\n"
         )
+    );
+}
+
+/// Where the client of the replaced-program tests runs from, under
+/// `home_directory`.
+fn resolve_client_program_path(home_directory: &Path) -> PathBuf {
+    home_directory.join(if cfg!(windows) { "koshi.exe" } else { "koshi" })
+}
+
+/// Copy the binary this build produced to [`resolve_client_program_path`], set
+/// the time of the copy to now, and hand back that path. A copy on Windows
+/// starts with the time of its source.
+fn copy_client_program(home_directory: &Path) -> PathBuf {
+    let client_program_path = resolve_client_program_path(home_directory);
+    std::fs::copy(env!("CARGO_BIN_EXE_koshi"), &client_program_path)
+        .expect("the koshi binary is copied");
+    std::fs::File::options()
+        .write(true)
+        .open(&client_program_path)
+        .and_then(|client_program_file| client_program_file.set_modified(SystemTime::now()))
+        .expect("the time of the copy is set");
+    client_program_path
+}
+
+/// Overwrite the store under `home_directory` with one of the next format
+/// number, whose other fields this build does not know, as a newer koshi writes
+/// it. Hands back the path of the store.
+fn write_store_of_newer_koshi(home_directory: &Path) -> PathBuf {
+    let server_store_path =
+        resolve_server_store_path(&resolve_data_directory_under_home(home_directory));
+    std::fs::write(
+        &server_store_path,
+        format!(
+            r#"{{"store_format":{},"servers":[]}}"#,
+            SERVER_STORE_FORMAT + 1
+        ),
+    )
+    .expect("the saved-server store is overwritten");
+    server_store_path
+}
+
+/// The message for the store at `server_store_path` that
+/// [`write_store_of_newer_koshi`] wrote.
+fn format_newer_store_message(server_store_path: &Path) -> String {
+    format!(
+        "the saved servers file at {} is from a newer koshi: it is in format {}, and this koshi \
+         reads format {SERVER_STORE_FORMAT}; use the newer koshi",
+        server_store_path.display(),
+        SERVER_STORE_FORMAT + 1
+    )
+}
+
+#[test]
+fn a_viewer_whose_store_a_newer_koshi_wrote_stops_dialing_while_its_own_program_file_stays() {
+    let mut attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
+    let listener_address = attached_viewer.listener_address;
+    let session_id = attached_viewer.session_id;
+
+    let server_store_path = write_store_of_newer_koshi(attached_viewer.home_directory.path());
+    revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
+
+    let (exit_status, client_error_text) = wait_for_client_exit(&mut attached_viewer.remote_client);
+    assert_eq!(
+        exit_status.code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
+    assert_eq!(
+        client_error_text,
+        format!(
+            "koshi: {}\n  \
+             the session continues without you\n  \
+             with the newer koshi, run `koshi attach --remote {listener_address}` to see that \
+             server's sessions; if session {session_id} is among them, reattach with `koshi \
+             attach --remote {listener_address} {session_id}`\n",
+            format_newer_store_message(&server_store_path)
+        )
+    );
+}
+
+#[test]
+fn a_viewer_whose_program_file_was_replaced_runs_the_new_one_once_and_exits_with_its_code() {
+    let mut attached_viewer =
+        attach_viewer_from_program(RECONNECT_CONFIG_TEXT, copy_client_program);
+    let home_directory = attached_viewer.home_directory.path().to_path_buf();
+    let client_program_path = resolve_client_program_path(&home_directory);
+
+    // The new program file is the same build, which does not read the store
+    // either: it stops at its first dial, and starts no program again.
+    std::fs::rename(&client_program_path, home_directory.join("koshi.old"))
+        .expect("the running program file is moved away");
+    copy_client_program(&home_directory);
+    let server_store_path = write_store_of_newer_koshi(&home_directory);
+    revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
+
+    let (exit_status, client_error_text) = wait_for_client_exit(&mut attached_viewer.remote_client);
+    assert_eq!(
+        exit_status.code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
+    assert_eq!(
+        client_error_text,
+        format!(
+            "koshi: another koshi build is installed now; attaching to session {} again with {}\n\
+             koshi: {}\n",
+            attached_viewer.session_id,
+            client_program_path.display(),
+            format_newer_store_message(&server_store_path)
+        )
+    );
+}
+
+/// The new program file is a script: it converts the store, as a newer koshi
+/// does, then runs the koshi binary with the arguments and the environment it
+/// got. A Windows program file cannot be a script.
+#[cfg(unix)]
+#[test]
+fn a_viewer_whose_program_file_was_replaced_comes_back_as_the_same_client() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut attached_viewer =
+        attach_viewer_from_program(RECONNECT_CONFIG_TEXT, copy_client_program);
+    let home_directory = attached_viewer.home_directory.path().to_path_buf();
+    let saved_servers = load_saved_servers(&home_directory);
+    let replacement_token =
+        grant_host_wide_token(&mut attached_viewer.router_connection, "viewer-2");
+    let first_attached_at = list_attached_clients(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+    )[0]
+    .1;
+
+    // The store the new koshi reads: `work` under another name, at one more
+    // address, with the secret granted to `viewer-2`.
+    write_saved_server_store(
+        &home_directory,
+        vec![SavedServer {
+            connection_token: replacement_token,
+            server_addresses: ServerAddresses::try_from(vec![
+                "127.0.0.1:1".to_string(),
+                attached_viewer.listener_address.to_string(),
+            ])
+            .expect("two addresses"),
+            ..rename_saved_server(&saved_servers[0], "lab")
+        }],
+    );
+    let server_store_path =
+        resolve_server_store_path(&resolve_data_directory_under_home(&home_directory));
+    let converted_store_path = home_directory.join("converted-store");
+    std::fs::copy(&server_store_path, &converted_store_path).expect("the store is copied");
+    write_store_of_newer_koshi(&home_directory);
+
+    let new_program_path = home_directory.join("koshi.new");
+    std::fs::write(
+        &new_program_path,
+        format!(
+            "#!/bin/sh\ncp '{}' '{}' && exec '{}' \"$@\"\n",
+            converted_store_path.display(),
+            server_store_path.display(),
+            env!("CARGO_BIN_EXE_koshi")
+        ),
+    )
+    .expect("the new program file is written");
+    std::fs::set_permissions(&new_program_path, std::fs::Permissions::from_mode(0o755))
+        .expect("the new program file runs");
+    std::fs::rename(
+        &new_program_path,
+        resolve_client_program_path(&home_directory),
+    )
+    .expect("the program file is replaced");
+    revoke_every_grant(&mut attached_viewer.router_connection, "viewer");
+
+    wait_for_client_to_attach_again(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+        attached_viewer.first_client_id,
+        first_attached_at,
+        &mut attached_viewer.remote_client,
+    );
+}
+
+#[test]
+fn a_terminal_that_comes_back_finds_its_server_by_any_address_it_was_known_by() {
+    let mut attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
+    let child_process = build_koshi_command_under_home(attached_viewer.home_directory.path())
+        .arg("attach")
+        .arg("--remote")
+        .arg(format!(
+            "192.0.2.30:7654,{}",
+            attached_viewer.listener_address
+        ))
+        .arg(attached_viewer.session_id.to_string())
+        .env("KOSHI_REJOIN_CLIENT_ID", ClientId::new().to_string())
+        .env("KOSHI_REJOIN_TOKEN", "a token the session never minted")
+        // `koshi attach` on a saved server refuses a secret no saved server
+        // holds, and a terminal that comes back reads the saved one alone.
+        .env("KOSHI_REMOTE_SECRET", "a secret no saved server holds")
+        .spawn()
+        .expect("the koshi binary starts");
+    let mut second_client = RunningClient { child_process };
+
+    wait_for_attached_client_count(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+        2,
+        &mut second_client,
+    );
+    assert!(list_attached_client_ids(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id
+    )
+    .contains(&attached_viewer.first_client_id));
+    assert_eq!(format_client_exit(&mut attached_viewer.remote_client), None);
+}
+
+#[test]
+fn a_terminal_that_comes_back_dials_again_while_no_address_answers() {
+    let attached_viewer = attach_viewer_saved_as_work(RECONNECT_CONFIG_TEXT);
+    let home_directory = attached_viewer.home_directory.path().to_path_buf();
+    let saved_servers = load_saved_servers(&home_directory);
+    // Nothing listens on port 1, the one address of the saved server.
+    write_saved_server_store(
+        &home_directory,
+        vec![SavedServer {
+            server_addresses: ServerAddresses::from_single_address("127.0.0.1:1".to_string()),
+            ..saved_servers[0].clone()
+        }],
+    );
+    let child_process = build_koshi_command_under_home(&home_directory)
+        .arg("attach")
+        .arg("--remote")
+        .arg("127.0.0.1:1")
+        .arg(attached_viewer.session_id.to_string())
+        .env("KOSHI_REJOIN_CLIENT_ID", ClientId::new().to_string())
+        .env("KOSHI_REJOIN_TOKEN", "a token the session never minted")
+        .spawn()
+        .expect("the koshi binary starts");
+    let mut returning_client = RunningClient { child_process };
+
+    // The first dial goes out and fails. Then the server is reachable.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    write_saved_server_store(
+        &home_directory,
+        vec![SavedServer {
+            server_addresses: ServerAddresses::try_from(vec![
+                "127.0.0.1:1".to_string(),
+                attached_viewer.listener_address.to_string(),
+            ])
+            .expect("two addresses"),
+            ..saved_servers[0].clone()
+        }],
+    );
+
+    wait_for_attached_client_count(
+        &attached_viewer.runtime_directory,
+        attached_viewer.session_id,
+        2,
+        &mut returning_client,
     );
 }

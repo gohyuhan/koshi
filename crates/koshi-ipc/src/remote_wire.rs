@@ -81,7 +81,7 @@ use koshi_core::ids::SessionId;
 use crate::error::IpcError;
 use crate::protocol::ConnectionToken;
 use crate::router::SessionSelector;
-use crate::tls;
+use crate::tls::{self, ReachedTlsStream};
 use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
 
@@ -119,8 +119,11 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 
 /// How many connections from one address may be inside the admission window,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
-/// before the server closes the rest before their TLS handshake: 10. A
-/// connection whose secret is admitted stops counting at its admission.
+/// before the server closes the rest before their TLS handshake: 10. An
+/// admission takes out of its address's count the admitted connection and every
+/// connection that sent nothing: one still open, or one the caller closed. A
+/// connection that sent something and was not admitted stays counted until the
+/// window passes.
 pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;
 
 /// How many connections may be inside the server's admission window at once,
@@ -427,8 +430,27 @@ pub enum RemoteServerFrame {
     },
 }
 
-/// Open a TLS stream to `server_address`, send `hello_frame`, and read the one frame the
+/// An open connection to a server, with the one frame the server answered the
+/// Hello with.
+#[derive(Debug)]
+pub struct OpenedRemoteConnection {
+    /// The frames the server sends after its first one.
+    pub frame_reader: FrameReader,
+    /// The frames this client sends after its Hello.
+    pub frame_writer: FrameWriter,
+    /// The first frame the server sent.
+    pub opening_answer: RemoteServerFrame,
+    /// The address the connection reached, one of the addresses dialled.
+    pub reached_address: String,
+}
+
+/// Open a TLS stream to the first of `server_addresses` that presents the
+/// expected certificate, send `hello_frame` on it, and read the one frame the
 /// server answers it with.
+///
+/// `server_addresses` holds at least one `host:port`, dialled in that order as
+/// [`tls::connect_first_tls_stream`] states. `hello_frame` goes to one address
+/// alone.
 ///
 /// `expected_certificate_fingerprint` is the fingerprint the server's certificate must have.
 /// `hello_frame` is written only after the server presented that certificate.
@@ -450,9 +472,9 @@ pub enum RemoteServerFrame {
 /// `report_tls_handshake_done` runs once the TLS handshake ends and the
 /// certificate passed the check, before the Hello is written.
 ///
-/// Returns the two framed halves and the answer.
-///
 /// # Errors
+/// With more than one address, [`IpcError::NoServerAddressAnswered`] when no
+/// address gave a TLS stream. With one address:
 /// [`IpcError::ConnectRefused`] when nothing accepts the TCP connection,
 /// [`IpcError::ConnectTimedOut`] when the connect deadline passes,
 /// [`IpcError::TlsHandshakeClosed`] when the connection closes before the
@@ -468,16 +490,20 @@ pub enum RemoteServerFrame {
 /// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT), and
 /// [`IpcError::MalformedFrame`] when its answer does not decode.
 pub fn open_remote_connection(
-    server_address: &str,
+    server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     hello_frame: &RemoteClientFrame,
     connection_timeout: Duration,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
     report_tls_handshake_done: impl FnOnce(),
-) -> Result<(FrameReader, FrameWriter, RemoteServerFrame), IpcError> {
-    let (mut tls_reader, mut tls_writer) = tls::connect_tls_stream(
-        server_address,
+) -> Result<OpenedRemoteConnection, IpcError> {
+    let ReachedTlsStream {
+        mut tls_reader,
+        mut tls_writer,
+        reached_address,
+    } = tls::connect_first_tls_stream(
+        server_addresses,
         expected_certificate_fingerprint,
         connection_timeout,
     )?;
@@ -487,20 +513,25 @@ pub fn open_remote_connection(
                 .try_clone_socket()
                 .map_err(|clone_error| IpcError::Transport {
                     error_detail: format!(
-                        "the socket to {server_address} could not be duplicated: {clone_error}"
+                        "the socket to {reached_address} could not be duplicated: {clone_error}"
                     ),
                 })?;
         transfer_stop.register_attempt_socket(attempt_socket);
     }
     report_tls_handshake_done();
     write_message(&mut tls_writer, hello_frame)?;
-    let server_response = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
+    let opening_answer = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);
     tls_reader.set_deadline(reply_deadline);
     tls_writer.set_deadline(reply_deadline);
     let (frame_reader, frame_writer) =
         build_frame_halves(Box::new(tls_reader), Box::new(tls_writer));
-    Ok((frame_reader, frame_writer, server_response))
+    Ok(OpenedRemoteConnection {
+        frame_reader,
+        frame_writer,
+        opening_answer,
+        reached_address,
+    })
 }
 
 /// One session as a remote client may see it.

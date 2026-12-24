@@ -47,7 +47,7 @@ use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId, TransferStop}
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_link::error::CliError;
 use koshi_link::ipc_client;
-use koshi_link::remote_client::{open_ticket_transfer_connection, DialError};
+use koshi_link::remote_client::{open_ticket_transfer_connection, DialError, SavedServerHandle};
 use koshi_link::talk;
 use koshi_link::upload_sender::{send_upload, UploadSendError};
 use koshi_renderer::file_upload_card::FileUploadCardKind;
@@ -89,7 +89,7 @@ const MIN_BYTE_RATE_DURATION: Duration = Duration::from_secs(1);
 
 /// Where an upload goes: the machine of a session whose programs cannot read
 /// this machine's files.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum UploadDestination {
     /// A session on a server, reached through a transfer connection that
     /// presents this attach's transfer ticket ([`Uplink::transfer_ticket`]).
@@ -109,10 +109,10 @@ pub(super) enum UploadDestination {
 }
 
 /// A session on a server, as a transfer connection reaches it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct RemoteSession {
-    /// Where the saved server listens, as `host:port`.
-    pub(super) server_address: String,
+    /// The saved server that serves the session.
+    pub(super) saved_server_handle: SavedServerHandle,
     /// The session the attach joined.
     pub(super) session_id: SessionId,
 }
@@ -1895,7 +1895,7 @@ fn open_upload_connection(
                 });
             };
             open_ticket_transfer_connection(
-                &remote_session.server_address,
+                &remote_session.saved_server_handle,
                 &SessionSelector::SessionId(remote_session.session_id),
                 transfer_ticket,
                 Duration::from_millis(u64::from(remote_link_timeout_ms)),

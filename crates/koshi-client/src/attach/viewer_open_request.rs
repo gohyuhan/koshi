@@ -36,16 +36,17 @@ use koshi_ipc::protocol::{
     IpcRequestKind, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 
+use koshi_link::remote_client::SavedServerHandle;
+
 use super::forward_worker::ForwardWorkerJob;
 use super::{Home, Incoming, Uplink};
 use crate::viewer_opener::{build_viewer_open_plan, ViewerOpenPlan};
 use crate::{Client, ViewerOpenAnswer};
 
 /// Opens the targets of one request on this terminal and returns the outcome:
-/// `targets`, `options`, and the address of the server the terminal is
-/// attached to.
+/// `targets`, `options`, and the saved server the terminal is attached to.
 pub(super) type ViewerOpenTargetOpener =
-    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&str>) -> ViewerOpenOutcome;
+    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&SavedServerHandle>) -> ViewerOpenOutcome;
 
 /// The opener worker threads of one attachment.
 const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
@@ -71,8 +72,9 @@ struct ViewerOpenJob {
     targets: Vec<ViewerOpenTarget>,
     /// How the targets open.
     options: ViewerOpenOptions,
-    /// The address of the server this terminal is attached to.
-    server_address: Option<String>,
+    /// The saved server this terminal is attached to, or `None` for a session
+    /// on this machine.
+    saved_server_handle: Option<SavedServerHandle>,
     /// The URL scheme the worker adds to `open-url-schemes` before it opens,
     /// after an `Always` answer.
     url_scheme_to_trust: Option<String>,
@@ -348,7 +350,12 @@ impl ViewerOpenRequests {
             connection_index,
             targets,
             options,
-            server_address: find_server_address(home).map(str::to_owned),
+            saved_server_handle: match home {
+                Home::Local { .. } => None,
+                Home::Remote {
+                    saved_server_handle,
+                } => Some(saved_server_handle.clone()),
+            },
             url_scheme_to_trust: None,
             access_ticket,
             active_open_slot,
@@ -541,10 +548,13 @@ impl ViewerOpenRequests {
             return;
         }
         let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
-        let can_forward = viewer_open_job
-            .server_address
-            .as_deref()
-            .is_some_and(|server_address| uplink.ensure_forward_worker(server_address).is_ok());
+        let can_forward =
+            viewer_open_job
+                .saved_server_handle
+                .as_ref()
+                .is_some_and(|saved_server_handle| {
+                    uplink.ensure_forward_worker(saved_server_handle).is_ok()
+                });
         if !can_forward {
             send_viewer_open_refusal(
                 uplink,
@@ -666,7 +676,7 @@ fn start_viewer_open_workers(
                         open_viewer_targets(
                             &viewer_open_job.targets,
                             &viewer_open_job.options,
-                            viewer_open_job.server_address.as_deref(),
+                            viewer_open_job.saved_server_handle.as_ref(),
                         )
                     } else {
                         denied_viewer_open_outcome(&viewer_open_job)
@@ -697,15 +707,6 @@ fn add_url_scheme_to_trust(config_directory: Option<&Path>, url_scheme: &str) ->
     koshi_link::config::add_open_url_scheme_to_config(config_directory, url_scheme)
         .err()
         .map(|config_error| config_error.to_string())
-}
-
-/// The address of the server the attachment to `home` reaches, or `None`
-/// for a session on this machine.
-fn find_server_address(home: &Home) -> Option<&str> {
-    match home {
-        Home::Local { .. } => None,
-        Home::Remote { server_address } => Some(server_address.as_str()),
-    }
 }
 
 /// The first target of `viewer_open_job`, which an open request always has.

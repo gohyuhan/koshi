@@ -77,9 +77,9 @@ fn build_link_halves(stream: &TcpStream) -> (FrameReader, koshi_ipc::transport::
 fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnection {
     ForwardConnection {
         engine,
-        server_address: "127.0.0.1:1".to_string(),
         expected_certificate_fingerprint: "00".repeat(32),
         forward_resume_token: Mutex::new(ConnectionToken::from_secret("resumeToken")),
+        reached_address: Mutex::new("127.0.0.1:1".to_string()),
         link_generation: Mutex::new(0),
         return_lock: Mutex::new(()),
     }
@@ -99,9 +99,10 @@ fn a_return_while_the_link_stands_is_refused_without_a_dial() {
     let forward_connection = build_test_forward_connection(engine);
 
     let return_error = forward_connection
-        .return_after_drop(ForwardCredential::GrantSecret(
-            ConnectionToken::from_secret("secret"),
-        ))
+        .return_after_drop(
+            &["127.0.0.1:1".to_string()],
+            ForwardCredential::GrantSecret(ConnectionToken::from_secret("secret")),
+        )
         .expect_err("the return is refused while the link stands");
 
     assert!(matches!(return_error, ForwardDialError::LinkNotDropped));
@@ -139,7 +140,7 @@ fn a_dial_to_a_silent_listener_fails_as_a_transport_error() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the listener");
     let listener_address = listener.local_addr().expect("the listener address");
     let dial_result = dial_forward_connection(
-        &listener_address.to_string(),
+        &[listener_address.to_string()],
         &"00".repeat(32),
         ForwardCredential::GrantSecret(ConnectionToken::from_secret("secret")),
     );

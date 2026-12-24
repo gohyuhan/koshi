@@ -10,7 +10,7 @@ use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::IpcRequest;
 
 use crate::attach::build_incoming_channel;
-use crate::attach::tests::build_test_uplink;
+use crate::attach::tests::{build_test_server_handle, build_test_uplink};
 use crate::notification_center::tests::list_test_download_offer_ids;
 use crate::tests::build_test_client;
 
@@ -44,7 +44,7 @@ impl TestPaneDownload {
         uplink.session_name = "desk".to_string();
         uplink.pane_download = PaneDownload::from_remote_session(
             is_remote.then(|| RemoteSession {
-                server_address: "host:7654".to_string(),
+                saved_server_handle: build_test_server_handle("host:7654"),
                 session_id: SessionId::new(),
             }),
             incoming_sender,

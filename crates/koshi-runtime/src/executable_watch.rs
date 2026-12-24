@@ -11,6 +11,10 @@
 //! version. Example: a session that runs `0.5.0`, whose program file now prints
 //! `koshi 0.6.0`, hands `0.6.0` to its caller, and the caller restarts the
 //! session into that file.
+//!
+//! [`ExecutableWatch::is_executable_file_replaced`] tells a terminal attached to
+//! another machine whether an update replaced the program file it started from.
+//! It reads the metadata of the file and runs no program.
 
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
@@ -40,8 +44,8 @@ const BUSY_PROGRAM_FILE_RETRY_INTERVAL_DURATION: Duration = Duration::from_milli
 /// process holds open for writing: `ERROR_SHARING_VIOLATION`.
 const WINDOWS_SHARING_VIOLATION_ERROR_CODE: i32 = 32;
 
-/// The program file one server started from, and what the server last read
-/// of it.
+/// The program file one server or client started from, and what it last read of
+/// it.
 #[derive(Debug)]
 pub struct ExecutableWatch {
     /// The path the server started from.
@@ -101,8 +105,8 @@ impl ExecutableFileIdentity {
 }
 
 impl ExecutableWatch {
-    /// A watch of the program file at `executable_path`, for a server that
-    /// runs `running_version` and started from that file. The file as it is
+    /// A watch of the program file at `executable_path`, for a server or a
+    /// client that runs `running_version` and started from that file. The file as it is
     /// now counts as examined: [`check_executable_file`](Self::check_executable_file)
     /// reads its version only once the file has changed.
     #[must_use]
@@ -127,6 +131,24 @@ impl ExecutableWatch {
     #[must_use]
     pub fn get_executable_path(&self) -> &Path {
         &self.executable_path
+    }
+
+    /// Whether the path holds another program file than the one the last version
+    /// read ran, or than the one the watch found when it was made while no
+    /// version was read. `false` when the file cannot be read.
+    ///
+    /// Example: an update that puts `0.6.0` at `/usr/local/bin/koshi` while a
+    /// `0.5.0` started from that path runs gives `true`.
+    #[must_use]
+    pub fn is_executable_file_replaced(&self) -> bool {
+        let file_identity = ExecutableFileIdentity::load_from_path(&self.executable_path);
+        file_identity.is_some()
+            && file_identity
+                != self
+                    .watch_state
+                    .lock()
+                    .expect("executable watch")
+                    .examined_file_identity
     }
 
     /// The program file a server watched by this watch writes beside its

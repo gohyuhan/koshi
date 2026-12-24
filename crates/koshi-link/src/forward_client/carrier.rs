@@ -30,7 +30,7 @@ use super::{
     ForwardRegisterError, ForwardReturnOutcome, RegisteredForward,
 };
 
-use crate::remote_client::REMOTE_RESTART_POLL_INTERVAL_DURATION;
+use crate::remote_client::{SavedServerHandle, REMOTE_RESTART_POLL_INTERVAL_DURATION};
 
 /// Why the carrier could not start or restore one forward.
 #[derive(Debug)]
@@ -270,8 +270,8 @@ struct CarrierInner {
     record_ended_reporter: Arc<Mutex<Option<CarrierRecordEndedReporter>>>,
     /// The reporter of each forward link the drop watcher brought back.
     link_restored_reporter: Mutex<Option<CarrierLinkRestoredReporter>>,
-    /// The server address every dial names.
-    server_address: String,
+    /// The saved server every dial reaches.
+    saved_server_handle: SavedServerHandle,
     /// The fingerprint every dial expects.
     expected_certificate_fingerprint: String,
     /// The folder that holds the loopback port locks of this user's
@@ -316,18 +316,21 @@ impl CarrierInner {
         }
     }
 
-    /// Dial a fresh connection with `credential`, point the listeners
-    /// at it, and register every held forward on it again. The caller
-    /// holds the operation lock.
+    /// Dial a fresh connection with `credential`, save the address it
+    /// opened on, point the listeners at it, and register every held
+    /// forward on it again. The caller holds the operation lock.
     fn connect_fresh(
         self: &Arc<Self>,
         credential: ForwardCredential,
     ) -> Result<Arc<ForwardConnection>, CarrierForwardError> {
+        let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
         let connection = Arc::new(dial_forward_connection(
-            &self.server_address,
+            &dial_addresses,
             &self.expected_certificate_fingerprint,
             credential.clone(),
         )?);
+        self.saved_server_handle
+            .save_reached_address(&dial_addresses, &connection.get_reached_address());
         let listeners_for_handler: Weak<Mutex<ActiveForwardListeners>> =
             Arc::downgrade(&self.listeners);
         let record_ended_reporter = Arc::clone(&self.record_ended_reporter);
@@ -421,8 +424,9 @@ impl CarrierInner {
     }
 
     /// Restore with `credential` at `generation`: resume the standing
-    /// connection in place, or dial fresh and register every held
-    /// forward again when the router holds nothing for the old token.
+    /// connection in place and save the address it opened on, or dial
+    /// fresh and register every held forward again when the router holds
+    /// nothing for the old token.
     fn restore_with_credential(
         self: &Arc<Self>,
         credential: ForwardCredential,
@@ -438,8 +442,11 @@ impl CarrierInner {
             return Ok(RestoreOutcome::AlreadyLive);
         }
         self.slot.mark_consumed(generation);
-        match connection.return_after_drop(credential.clone()) {
+        let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
+        match connection.return_after_drop(&dial_addresses, credential.clone()) {
             Ok(ForwardReturnOutcome::Resumed) => {
+                self.saved_server_handle
+                    .save_reached_address(&dial_addresses, &connection.get_reached_address());
                 self.reconcile_after_resume(&connection);
                 self.register_unregistered_listeners(&connection);
                 Ok(RestoreOutcome::Restored)
@@ -575,7 +582,7 @@ impl AttachedForwardCarrier {
     /// port locks in `port_lock_directory`.
     #[must_use]
     pub fn new(
-        server_address: String,
+        saved_server_handle: SavedServerHandle,
         expected_certificate_fingerprint: String,
         port_lock_directory: PathBuf,
     ) -> AttachedForwardCarrier {
@@ -590,7 +597,7 @@ impl AttachedForwardCarrier {
                 report_line: Mutex::new(None),
                 record_ended_reporter: Arc::new(Mutex::new(None)),
                 link_restored_reporter: Mutex::new(None),
-                server_address,
+                saved_server_handle,
                 expected_certificate_fingerprint,
                 port_lock_directory,
             }),

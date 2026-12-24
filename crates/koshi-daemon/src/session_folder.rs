@@ -32,6 +32,7 @@ use koshi_link::file_service_client::{
     dial_file_service_connection_until, FileRangeAnswer, FileServiceCallError,
     FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
 };
+use koshi_link::remote_client::SavedServerHandle;
 use serde::{Deserialize, Serialize};
 
 use crate::file_service::write_journal::compute_fnv1a_64_hex;
@@ -345,7 +346,7 @@ struct RangeFetchKey {
 
 /// The shared state of one `SessionFolder`.
 struct SharedSessionFolder {
-    server_address: String,
+    saved_server_handle: SavedServerHandle,
     expected_certificate_fingerprint: String,
     connection_token: ConnectionToken,
     connection_slot: Mutex<ConnectionSlot>,
@@ -675,8 +676,8 @@ impl SharedSessionFolder {
     }
 
     /// Dial one connection for the caller that holds `Dialing`:
-    /// dial, learn roots, open the watch, publish `Live`, with
-    /// backoff inside the call's wait window.
+    /// dial, save the reached address, learn roots, open the watch,
+    /// publish `Live`, with backoff inside the call's wait window.
     fn dial_as_dialer(
         self: &Arc<Self>,
         call_start: Instant,
@@ -684,14 +685,17 @@ impl SharedSessionFolder {
     ) -> Result<LiveConnection, SessionFolderError> {
         let mut backoff_seconds: u64 = 1;
         loop {
+            let dial_addresses = self.saved_server_handle.refresh_dial_addresses();
             let dial_outcome = dial_file_service_connection_until(
-                &self.server_address,
+                &dial_addresses,
                 &self.expected_certificate_fingerprint,
                 &self.connection_token,
                 deadline,
             );
             let admitted_connection = match dial_outcome {
                 Ok(connection) => {
+                    self.saved_server_handle
+                        .save_reached_address(&dial_addresses, connection.get_reached_address());
                     let admitted_connection = Arc::new(connection);
                     match self.learn_root_kind(&admitted_connection, deadline) {
                         Ok(()) => Some(admitted_connection),
@@ -1054,7 +1058,10 @@ impl SessionFolder {
         let pending_rename = read_pending_rename(&state_folder_path.join("pending-rename.json"))
             .map_err(SessionFolderError::StateFolder)?;
         let shared = Arc::new(SharedSessionFolder {
-            server_address: saved_server.server_address.clone(),
+            saved_server_handle: SavedServerHandle::from_store_directory(
+                state_directory.to_path_buf(),
+                saved_server.server_addresses.clone(),
+            ),
             expected_certificate_fingerprint: certificate_fingerprint.to_string(),
             connection_token: saved_server.connection_token.clone(),
             connection_slot: Mutex::new(ConnectionSlot::Idle),

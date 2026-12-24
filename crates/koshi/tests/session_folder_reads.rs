@@ -8,7 +8,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use koshi_daemon::session_folder::{
     FolderListing, SessionFolder, SessionFolderError, ROOT_ENTRY_ID,
@@ -23,7 +23,7 @@ use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterR
 use koshi_ipc::transport::Connection;
 
 use common::{
-    build_short_test_directory, connect_to_router, create_session,
+    build_saved_server, build_short_test_directory, connect_to_router, create_session,
     resolve_runtime_directory_under_home, send_router_request, start_router_with_remote_access,
     RunningRouter, RunningSessions, WAIT_DURATION,
 };
@@ -69,12 +69,12 @@ impl SessionFolderTestSession {
     /// Open a `SessionFolder` for this test's saved server.
     fn open_session_folder(&self) -> SessionFolder {
         let saved_server = SavedServer {
-            server_name: Some("desk".to_string()),
-            server_address: self.listener_address.to_string(),
             connection_token: self.granted_token.clone(),
-            certificate_fingerprint: Some(self.certificate_fingerprint.clone()),
-            added_at: SystemTime::UNIX_EPOCH,
-            last_used_at: None,
+            ..build_saved_server(
+                "desk",
+                self.listener_address.to_string(),
+                Some(self.certificate_fingerprint.clone()),
+            )
         };
         SessionFolder::open(self.viewer_state_directory.path(), &saved_server)
             .expect("the session folder opens")

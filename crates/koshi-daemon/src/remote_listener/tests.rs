@@ -1,6 +1,6 @@
 //! Tests for the remote listener's connection-attempt table: how many
-//! connections one address may have unadmitted inside a window, that an
-//! admitted connection stops counting, that an address crossing its limit is
+//! connections one address may have unadmitted inside a window, which of them
+//! an admission takes out of the count, that an address crossing its limit is
 //! logged once rather than once per attempt, that a window ends on its own,
 //! and that the table cannot grow past the count it is bounded at.
 //!
@@ -57,6 +57,7 @@ fn an_address_inside_its_limit_is_served_every_time() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
+                admitted_connection_count: 0,
             },
             "attempt {attempt_index} of {MAX_UNADMITTED_ATTEMPT_COUNT} is inside the limit"
         );
@@ -74,6 +75,7 @@ fn crossing_the_limit_is_logged_once_and_then_dropped_in_silence() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
+                admitted_connection_count: 0,
             }
         );
     }
@@ -101,7 +103,10 @@ fn a_window_that_has_passed_lets_the_same_address_back_in() {
         assert_eq!(
             peer_address_rate_table
                 .decide_attempt(build_test_caller_ip_address(1), window_started_at),
-            PeerAddressAttemptDecision::Serve { window_started_at }
+            PeerAddressAttemptDecision::Serve {
+                window_started_at,
+                admitted_connection_count: 0,
+            }
         );
     }
     assert_eq!(
@@ -124,6 +129,7 @@ fn a_window_that_has_passed_lets_the_same_address_back_in() {
         peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), after_window_end),
         PeerAddressAttemptDecision::Serve {
             window_started_at: after_window_end,
+            admitted_connection_count: 0,
         }
     );
 }
@@ -138,6 +144,7 @@ fn each_address_is_counted_on_its_own() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
+                admitted_connection_count: 0,
             }
         );
     }
@@ -151,6 +158,7 @@ fn each_address_is_counted_on_its_own() {
         peer_address_rate_table.decide_attempt(build_test_caller_ip_address(2), current_time),
         PeerAddressAttemptDecision::Serve {
             window_started_at: current_time,
+            admitted_connection_count: 0,
         }
     );
 }
@@ -225,118 +233,196 @@ fn a_full_table_drops_the_address_whose_window_opened_first() {
 
 /// One connection from `::1` counted in a fresh [`PeerAddressRateTable`].
 fn build_test_counted_attempt() -> CountedAttempt {
-    let peer_ip_address = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    let mut peer_address_rate_table = PeerAddressRateTable::new();
-    let PeerAddressAttemptDecision::Serve { window_started_at } =
-        peer_address_rate_table.decide_attempt(peer_ip_address, Instant::now())
+    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
+    serve_test_attempt(
+        &peer_address_rate_table,
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        Instant::now(),
+    )
+}
+
+/// The connection that `peer_address_rate_table` serves for `peer_ip_address`
+/// at `current_time`, counted as silent.
+///
+/// # Panics
+/// When the address is at its limit.
+fn serve_test_attempt(
+    peer_address_rate_table: &Arc<Mutex<PeerAddressRateTable>>,
+    peer_ip_address: IpAddr,
+    current_time: Instant,
+) -> CountedAttempt {
+    let attempt_decision = peer_address_rate_table
+        .lock()
+        .expect("peer address rate table")
+        .decide_attempt(peer_ip_address, current_time);
+    let PeerAddressAttemptDecision::Serve {
+        window_started_at,
+        admitted_connection_count,
+    } = attempt_decision
     else {
-        panic!("a fresh table serves the first attempt");
+        panic!("the address is inside its limit, and the table answered {attempt_decision:?}");
     };
     CountedAttempt {
-        peer_address_rate_table: Arc::new(Mutex::new(peer_address_rate_table)),
+        peer_address_rate_table: Arc::clone(peer_address_rate_table),
         peer_ip_address,
         window_started_at,
+        admitted_connection_count,
     }
 }
 
+/// The silent count and the failed count of `peer_ip_address`, in that order.
+fn get_attempt_counts(
+    peer_address_rate_table: &Arc<Mutex<PeerAddressRateTable>>,
+    peer_ip_address: IpAddr,
+) -> (u32, u32) {
+    let peer_address_rate_table = peer_address_rate_table
+        .lock()
+        .expect("peer address rate table");
+    let peer_address_rate_window =
+        &peer_address_rate_table.window_by_peer_ip_address[&peer_ip_address];
+    (
+        peer_address_rate_window.silent_attempt_count,
+        peer_address_rate_window.failed_attempt_count,
+    )
+}
+
 #[test]
-fn an_admitted_attempt_stops_counting_and_lets_one_more_from_its_address_in() {
-    let mut peer_address_rate_table = PeerAddressRateTable::new();
+fn an_admission_takes_out_itself_and_the_silent_connections_and_leaves_the_failed_ones() {
+    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
+    let peer_ip_address = build_test_caller_ip_address(1);
     let current_time = Instant::now();
-    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        assert_eq!(
-            peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-            PeerAddressAttemptDecision::Serve {
-                window_started_at: current_time,
-            }
-        );
+    let serve_attempt =
+        || serve_test_attempt(&peer_address_rate_table, peer_ip_address, current_time);
+    for _ in 1..=4 {
+        serve_attempt().mark_failed();
     }
-
-    peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
-
+    for _ in 1..=3 {
+        serve_attempt();
+    }
+    let admitted_attempt = serve_attempt();
     assert_eq!(
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-        PeerAddressAttemptDecision::Serve {
-            window_started_at: current_time,
-        }
+        get_attempt_counts(&peer_address_rate_table, peer_ip_address),
+        (4, 4)
     );
+
+    admitted_attempt.mark_failed();
+    admitted_attempt.record_admission();
+
     assert_eq!(
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-        PeerAddressAttemptDecision::DropAndSay
+        get_attempt_counts(&peer_address_rate_table, peer_ip_address),
+        (0, 4)
     );
 }
 
 #[test]
-fn a_dropped_attempt_is_not_counted_and_the_limit_is_logged_once_per_window() {
-    let mut peer_address_rate_table = PeerAddressRateTable::new();
+fn a_connection_served_before_an_admission_that_fails_after_it_is_counted_once() {
+    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
+    let peer_ip_address = build_test_caller_ip_address(1);
     let current_time = Instant::now();
-    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time);
-    }
-    assert_eq!(
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-        PeerAddressAttemptDecision::DropAndSay
-    );
-    for _ in 0..5 {
-        assert_eq!(
-            peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-            PeerAddressAttemptDecision::DropInSilence
-        );
-    }
+    let serve_attempt =
+        || serve_test_attempt(&peer_address_rate_table, peer_ip_address, current_time);
+    let attempt_that_fails_later = serve_attempt();
+    let admitted_attempt = serve_attempt();
+    admitted_attempt.mark_failed();
+    admitted_attempt.record_admission();
+    serve_attempt();
 
-    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
-    }
+    attempt_that_fails_later.mark_failed();
 
-    for attempt_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        assert_eq!(
-            peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-            PeerAddressAttemptDecision::Serve {
-                window_started_at: current_time,
-            },
-            "attempt {attempt_index} is served: the six dropped ones were never counted"
-        );
-    }
     assert_eq!(
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-        PeerAddressAttemptDecision::DropInSilence,
-        "this window already logged its limit"
+        get_attempt_counts(&peer_address_rate_table, peer_ip_address),
+        (1, 1),
+        "the connection served after the admission stays in the silent count"
     );
 }
 
 #[test]
-fn an_attempt_counted_in_a_window_that_has_passed_is_not_taken_out_of_the_next_one() {
-    let mut peer_address_rate_table = PeerAddressRateTable::new();
-    let first_window_started_at = Instant::now();
-    peer_address_rate_table
-        .decide_attempt(build_test_caller_ip_address(1), first_window_started_at);
-    let next_window_started_at = first_window_started_at + RATE_WINDOW_DURATION;
-    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        assert_eq!(
-            peer_address_rate_table
-                .decide_attempt(build_test_caller_ip_address(1), next_window_started_at),
-            PeerAddressAttemptDecision::Serve {
-                window_started_at: next_window_started_at,
-            }
-        );
-    }
-
-    peer_address_rate_table
-        .remove_attempt(build_test_caller_ip_address(1), first_window_started_at);
-
-    assert_eq!(
+fn silent_and_failed_connections_reach_the_limit_together_and_a_dropped_one_is_not_counted() {
+    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
+    let peer_ip_address = build_test_caller_ip_address(1);
+    let current_time = Instant::now();
+    let serve_attempt =
+        || serve_test_attempt(&peer_address_rate_table, peer_ip_address, current_time);
+    let decide_attempt = || {
         peer_address_rate_table
-            .decide_attempt(build_test_caller_ip_address(1), next_window_started_at),
-        PeerAddressAttemptDecision::DropAndSay
+            .lock()
+            .expect("peer address rate table")
+            .decide_attempt(peer_ip_address, current_time)
+    };
+    let admitted_attempt = serve_attempt();
+    admitted_attempt.mark_failed();
+    for _ in 1..=4 {
+        serve_attempt().mark_failed();
+    }
+    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT - 5 {
+        serve_attempt();
+    }
+    assert_eq!(decide_attempt(), PeerAddressAttemptDecision::DropAndSay);
+    for _ in 0..5 {
+        assert_eq!(decide_attempt(), PeerAddressAttemptDecision::DropInSilence);
+    }
+
+    admitted_attempt.record_admission();
+
+    for attempt_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT - 4 {
+        assert_eq!(
+            decide_attempt(),
+            PeerAddressAttemptDecision::Serve {
+                window_started_at: current_time,
+                admitted_connection_count: 1,
+            },
+            "attempt {attempt_index} after the admission"
+        );
+    }
+    assert_eq!(
+        decide_attempt(),
+        PeerAddressAttemptDecision::DropInSilence,
+        "the four failed connections still count, and this window already logged its limit"
     );
 }
 
 #[test]
-fn removing_an_attempt_of_an_address_the_table_does_not_hold_changes_nothing() {
+fn a_connection_counted_in_a_window_that_has_passed_changes_nothing_in_the_next_one() {
+    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
+    let peer_ip_address = build_test_caller_ip_address(1);
+    let first_window_started_at = Instant::now();
+    let serve_first_window_attempt = || {
+        serve_test_attempt(
+            &peer_address_rate_table,
+            peer_ip_address,
+            first_window_started_at,
+        )
+    };
+    let failed_attempt = serve_first_window_attempt();
+    let admitted_attempt = serve_first_window_attempt();
+    admitted_attempt.mark_failed();
+    let next_window_started_at = first_window_started_at + RATE_WINDOW_DURATION;
+    let serve_next_window_attempt = || {
+        serve_test_attempt(
+            &peer_address_rate_table,
+            peer_ip_address,
+            next_window_started_at,
+        )
+    };
+    serve_next_window_attempt();
+    serve_next_window_attempt().mark_failed();
+
+    failed_attempt.mark_failed();
+    admitted_attempt.record_admission();
+
+    assert_eq!(
+        get_attempt_counts(&peer_address_rate_table, peer_ip_address),
+        (1, 1)
+    );
+}
+
+#[test]
+fn a_failure_and_an_admission_of_an_address_the_table_does_not_hold_change_nothing() {
     let mut peer_address_rate_table = PeerAddressRateTable::new();
     let current_time = Instant::now();
 
-    peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
+    peer_address_rate_table.mark_attempt_failed(build_test_caller_ip_address(1), current_time, 0);
+    peer_address_rate_table.record_admission(build_test_caller_ip_address(1), current_time);
 
     assert_eq!(peer_address_rate_table.window_by_peer_ip_address.len(), 0);
 }
@@ -492,7 +578,10 @@ fn an_address_whose_window_is_exactly_over_starts_a_fresh_one() {
         assert_eq!(
             peer_address_rate_table
                 .decide_attempt(build_test_caller_ip_address(1), window_started_at),
-            PeerAddressAttemptDecision::Serve { window_started_at }
+            PeerAddressAttemptDecision::Serve {
+                window_started_at,
+                admitted_connection_count: 0,
+            }
         );
     }
     assert_eq!(
@@ -515,6 +604,7 @@ fn an_address_whose_window_is_exactly_over_starts_a_fresh_one() {
         ),
         PeerAddressAttemptDecision::Serve {
             window_started_at: window_started_at + RATE_WINDOW_DURATION,
+            admitted_connection_count: 0,
         },
         "at exactly {RATE_WINDOW_DURATION:?} the window is over"
     );
@@ -605,6 +695,27 @@ fn unreadable_remote_client_json_is_refused_and_truncated_frame_is_closed() {
         ),
         RemoteClientFrameRead::Closed,
         "and so does a length prefix that ends early"
+    );
+}
+
+/// A reader whose every read runs out of time.
+struct TimedOutReader;
+
+impl Read for TimedOutReader {
+    fn read(&mut self, _read_buffer: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[test]
+fn a_stream_that_ends_before_its_first_byte_hung_up_and_one_that_times_out_is_closed() {
+    assert_eq!(
+        read_client_frame(&mut Cursor::new(Vec::new()), REMOTE_HELLO_MAX_BYTE_COUNT),
+        RemoteClientFrameRead::HungUp
+    );
+    assert_eq!(
+        read_client_frame(&mut TimedOutReader, REMOTE_HELLO_MAX_BYTE_COUNT),
+        RemoteClientFrameRead::Closed
     );
 }
 
@@ -1723,8 +1834,8 @@ mod admission_answers {
         test_remote_listener: &TestRemoteListener,
         opening_frame: &RemoteClientFrame,
     ) -> RemoteServerFrame {
-        let (_frame_reader, _frame_writer, response_frame) = remote_wire::open_remote_connection(
-            &test_remote_listener.remote_listen_address,
+        remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             opening_frame,
             REMOTE_DIAL_TIMEOUT_DURATION,
@@ -1732,8 +1843,8 @@ mod admission_answers {
             None,
             || {},
         )
-        .expect("the listener answers the opening frame");
-        response_frame
+        .expect("the listener answers the opening frame")
+        .opening_answer
     }
 
     /// A Hello naming the remote protocol versions `minimum_remote_version` to
@@ -2018,21 +2129,25 @@ mod admission_answers {
             );
         });
 
-        let (mut first_reader, mut first_writer, first_answer) =
-            remote_wire::open_remote_connection(
-                &remote_listen_address,
-                &certificate_fingerprint,
-                &build_forward_hello(
-                    REMOTE_PROTOCOL_VERSION,
-                    REMOTE_PROTOCOL_VERSION,
-                    "testSecret",
-                ),
-                REMOTE_DIAL_TIMEOUT_DURATION,
-                None,
-                None,
-                || {},
-            )
-            .expect("the first forward connection dials");
+        let remote_wire::OpenedRemoteConnection {
+            frame_reader: mut first_reader,
+            frame_writer: mut first_writer,
+            opening_answer: first_answer,
+            ..
+        } = remote_wire::open_remote_connection(
+            std::slice::from_ref(&remote_listen_address),
+            &certificate_fingerprint,
+            &build_forward_hello(
+                REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+                "testSecret",
+            ),
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect("the first forward connection dials");
         let first_resume_token = match first_answer {
             RemoteServerFrame::ForwardAdmitted {
                 forward_resume_token,
@@ -2095,17 +2210,21 @@ mod admission_answers {
                 },
             }),
         };
-        let (mut second_reader, mut second_writer, second_answer) =
-            remote_wire::open_remote_connection(
-                &remote_listen_address,
-                &certificate_fingerprint,
-                &return_hello,
-                REMOTE_DIAL_TIMEOUT_DURATION,
-                None,
-                None,
-                || {},
-            )
-            .expect("the return dials");
+        let remote_wire::OpenedRemoteConnection {
+            frame_reader: mut second_reader,
+            frame_writer: mut second_writer,
+            opening_answer: second_answer,
+            ..
+        } = remote_wire::open_remote_connection(
+            std::slice::from_ref(&remote_listen_address),
+            &certificate_fingerprint,
+            &return_hello,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect("the return dials");
         assert!(
             matches!(second_answer, RemoteServerFrame::ForwardAdmitted { .. }),
             "want ForwardAdmitted, got {second_answer:?}"
@@ -2393,7 +2512,7 @@ mod admission_answers {
         });
         let client_thread = std::thread::spawn(move || {
             remote_wire::open_remote_connection(
-                &remote_listen_address,
+                std::slice::from_ref(&remote_listen_address),
                 &certificate_fingerprint,
                 &build_remote_hello(
                     MIN_REMOTE_PROTOCOL_VERSION,
@@ -2443,7 +2562,7 @@ mod admission_answers {
         }
 
         let dropped_dial = remote_wire::open_remote_connection(
-            &test_remote_listener.remote_listen_address,
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             &wrong_secret_hello,
             REMOTE_DIAL_TIMEOUT_DURATION,
@@ -2458,10 +2577,143 @@ mod admission_answers {
                 "the dial past the limit is closed before its TLS handshake finishes, \
                  not refused with: {dial_error:?}"
             ),
-            Ok((_, _, response_frame)) => panic!(
+            Ok(opened_connection) => panic!(
                 "the dial past the limit is closed before its TLS handshake finishes, \
-                 not answered with {response_frame:?}"
+                 not answered with {:?}",
+                opened_connection.opening_answer
             ),
+        };
+        assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
+    #[test]
+    fn callers_that_send_nothing_never_use_up_the_limit_of_an_address_that_is_admitted() {
+        // A dial of a server with four addresses is admitted on one connection
+        // and closes three: one before its TLS handshake, one inside it, and one
+        // after it.
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        for round_index in 0..=MAX_UNADMITTED_ATTEMPT_COUNT {
+            drop(
+                TcpStream::connect(&test_remote_listener.remote_listen_address)
+                    .expect("the listener takes the connection"),
+            );
+            let mut handshaking_stream =
+                TcpStream::connect(&test_remote_listener.remote_listen_address)
+                    .expect("the listener takes the connection");
+            // The first bytes of a TLS handshake record.
+            handshaking_stream
+                .write_all(&[22, 3, 1])
+                .expect("the bytes go out");
+            drop(handshaking_stream);
+            drop(
+                tls::connect_tls_stream(
+                    &test_remote_listener.remote_listen_address,
+                    &test_remote_listener.certificate_fingerprint,
+                    REMOTE_DIAL_TIMEOUT_DURATION,
+                )
+                .expect("the TLS handshake finishes"),
+            );
+            assert_eq!(
+                request_test_remote_listener(
+                    &test_remote_listener,
+                    &build_remote_hello(
+                        MIN_REMOTE_PROTOCOL_VERSION,
+                        REMOTE_PROTOCOL_VERSION,
+                        "testSecret",
+                    ),
+                ),
+                RemoteServerFrame::Welcome {
+                    remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                },
+                "round {round_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_admission_leaves_the_broken_tls_handshakes_of_its_address_in_the_count() {
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT - 1 {
+            let mut caller_stream = TcpStream::connect(&test_remote_listener.remote_listen_address)
+                .expect("the listener takes the connection");
+            caller_stream
+                .write_all(b"these bytes are no TLS record")
+                .expect("the bytes go out");
+            // The listener closes the connection once it is counted.
+            let _ = caller_stream.read_to_end(&mut Vec::new());
+        }
+        let hello = build_remote_hello(
+            MIN_REMOTE_PROTOCOL_VERSION,
+            REMOTE_PROTOCOL_VERSION,
+            "testSecret",
+        );
+        assert_eq!(
+            request_test_remote_listener(&test_remote_listener, &hello),
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            }
+        );
+        assert_eq!(
+            request_test_remote_listener(&test_remote_listener, &RemoteClientFrame::List),
+            RemoteServerFrame::Refused {
+                message: REMOTE_REFUSED.to_string(),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: None,
+            }
+        );
+
+        let dropped_dial = tls::connect_tls_stream(
+            &test_remote_listener.remote_listen_address,
+            &test_remote_listener.certificate_fingerprint,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+        );
+
+        let Err(IpcError::TlsHandshakeClosed { server_address }) = dropped_dial else {
+            panic!("the dial past the limit is closed before its TLS handshake finishes");
+        };
+        assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
+    #[test]
+    fn an_admission_leaves_the_refused_connections_of_its_address_in_the_count() {
+        // This dispatcher admits every secret. A List arriving first is refused.
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        let request_refusal = || {
+            assert_eq!(
+                request_test_remote_listener(&test_remote_listener, &RemoteClientFrame::List),
+                RemoteServerFrame::Refused {
+                    message: REMOTE_REFUSED.to_string(),
+                    remote_protocol_version: None,
+                    server_remote_protocol_versions: None,
+                }
+            );
+        };
+        for _ in 1..MAX_UNADMITTED_ATTEMPT_COUNT {
+            request_refusal();
+        }
+        assert_eq!(
+            request_test_remote_listener(
+                &test_remote_listener,
+                &build_remote_hello(
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                    "testSecret",
+                ),
+            ),
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            }
+        );
+        request_refusal();
+
+        let dropped_dial = tls::connect_tls_stream(
+            &test_remote_listener.remote_listen_address,
+            &test_remote_listener.certificate_fingerprint,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+        );
+
+        let Err(IpcError::TlsHandshakeClosed { server_address }) = dropped_dial else {
+            panic!("the dial past the limit is closed before its TLS handshake finishes");
         };
         assert_eq!(server_address, test_remote_listener.remote_listen_address);
     }
@@ -2974,7 +3226,7 @@ mod bridge_round_trip {
         test_remote_listener: &TestRemoteListener,
     ) -> remote_client::RemoteLink {
         remote_client::connect_remote_server(
-            server_address,
+            &[server_address.to_string()],
             &ConnectionToken::from_secret("testSecret"),
             None,
             &test_remote_listener.certificate_fingerprint,
@@ -3037,23 +3289,27 @@ mod bridge_round_trip {
         let test_remote_listener =
             start_test_remote_listener(running_session.get_located_session());
 
-        let (mut frame_reader, frame_writer, response_frame) =
-            koshi_ipc::remote_wire::open_remote_connection(
-                &test_remote_listener.remote_listen_address,
-                &test_remote_listener.certificate_fingerprint,
-                &RemoteClientFrame::TransferHello {
-                    minimum_remote_version: REMOTE_PROTOCOL_VERSION,
-                    maximum_remote_version: REMOTE_PROTOCOL_VERSION,
-                    minimum_protocol_version: MIN_PROTOCOL_VERSION,
-                    maximum_protocol_version: PROTOCOL_VERSION,
-                    transfer_ticket: ConnectionToken::from_secret("ticket"),
-                },
-                Duration::from_secs(10),
-                None,
-                None,
-                || {},
-            )
-            .expect("the listener answers the TransferHello");
+        let koshi_ipc::remote_wire::OpenedRemoteConnection {
+            mut frame_reader,
+            frame_writer,
+            opening_answer: response_frame,
+            ..
+        } = koshi_ipc::remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
+            &test_remote_listener.certificate_fingerprint,
+            &RemoteClientFrame::TransferHello {
+                minimum_remote_version: REMOTE_PROTOCOL_VERSION,
+                maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+                minimum_protocol_version: MIN_PROTOCOL_VERSION,
+                maximum_protocol_version: PROTOCOL_VERSION,
+                transfer_ticket: ConnectionToken::from_secret("ticket"),
+            },
+            Duration::from_secs(10),
+            None,
+            None,
+            || {},
+        )
+        .expect("the listener answers the TransferHello");
 
         assert_eq!(
             response_frame,
@@ -3692,6 +3948,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             frame_reader: _frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
         let expected_prepare = IpcRequest {
             request_id: 2,
@@ -3790,6 +4047,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             mut frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
         frame_writer
             .send(&RemoteClientFrame::Attach {
@@ -3881,6 +4139,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             mut frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
 
         frame_writer

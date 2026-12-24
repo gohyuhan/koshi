@@ -264,14 +264,19 @@ pub const UPLOAD_FOLDER_FORMAT: Surface = Surface {
 /// The saved server file: the servers a dialling machine has saved, with the
 /// secret and the certificate fingerprint for each.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 1 is converted when
-/// the dialling machine opens its saved-server store. At the same point, a saved
-/// name with the shape of a secret, 64 lowercase hex characters, which
-/// `v0.5.0` writes, is dropped, and the store stays at 2.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. This build writes 3. Formats
+/// 1 and 2 are converted when the dialling machine opens its saved-server store.
+/// At the same point, a saved name with the shape of a secret, 64 lowercase hex
+/// characters, which `v0.5.0` writes, is dropped, and the store stays at 3.
+///
+/// Format 3 holds `server_addresses`, a list of 1 to 16 addresses, where format 2
+/// holds the one `server_address`, which becomes the only entry of the list. It
+/// also holds `last_reached_address`, the address the last connection opened on,
+/// which a server of format 1 or 2 comes without.
 pub const SAVED_SERVER_FORMAT: Surface = Surface {
     surface_name: "saved server file format",
     minimum_version: 1,
-    maximum_version: 2,
+    maximum_version: 3,
     released_version: Some(2),
 };
 

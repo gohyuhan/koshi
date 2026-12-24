@@ -35,8 +35,8 @@ pub struct MountedFolderIdentity {
     pub mount_key: String,
     /// The stable identity of the saved server.
     pub server_identity: String,
-    /// The saved server address at mount time.
-    pub server_address: String,
+    /// The saved server addresses at mount time.
+    pub server_addresses: koshi_ipc::remote_servers::ServerAddresses,
     /// The saved server name at mount time.
     pub saved_server_name: Option<String>,
 }

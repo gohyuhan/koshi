@@ -212,7 +212,7 @@ use koshi_ipc::protocol::{
     IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, ViewerOpenOutcome,
     WireMouseAction,
 };
-use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_servers::ServerAddresses;
 use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
@@ -229,6 +229,7 @@ use koshi_renderer::snapshot::{
     RenderSnapshot, TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::{solve_painted_client_chip_groups, PaintedClientChipGroups};
+use koshi_runtime::executable_watch::ExecutableWatch;
 use koshi_runtime::runtime::event::RuntimeEvent;
 use koshi_runtime::runtime::painted_update::{
     PaintedUpdateReceiver, ReceivedPaintedFrame, SessionFrame,
@@ -254,7 +255,7 @@ use koshi_link::rejoin_claim::{
 };
 use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
 use koshi_link::remote_client::{
-    self, DialError, SavedServerAtAddressError, ServerReference,
+    self, DialError, SavedServerAtAddressError, SavedServerHandle, ServerReference,
     REMOTE_RESTART_POLL_INTERVAL_DURATION,
 };
 use koshi_link::router_client::{self, submit_router_request};
@@ -2193,6 +2194,18 @@ enum AttachmentEnding {
         /// minted. `None` when that attach minted no token.
         rejoin_claim: Option<RejoinClaim>,
     },
+    /// A remote viewer dialled again and got a refusal that names the build of
+    /// this koshi ([`is_build_refusal`]). The koshi now at the path this client
+    /// was started from runs `koshi attach --remote` in this terminal next when
+    /// it is another program file, asking for the client `rejoin_claim` names.
+    /// The session keeps running.
+    RemoteRefusedThisBuild {
+        /// What the dial was refused with.
+        refusal: Box<CliError>,
+        /// The client this viewer was and the resume token its last attach
+        /// minted. `None` when that attach minted no token.
+        rejoin_claim: Option<RejoinClaim>,
+    },
     /// The session replaced its own process image, and its new image answered
     /// this client's join with the refusal carried here. The session keeps
     /// running without this client.
@@ -2212,7 +2225,8 @@ enum AttachmentEnding {
 /// fields. A [`AttachmentEnding::SwitchSession`] compares its [`SessionId`] and
 /// its user id. A [`AttachmentEnding::RestartedIntoIncompatibleBuild`]
 /// compares its claim: the client id and the resume token. A
-/// [`AttachmentEnding::LinkLost`] and a
+/// [`AttachmentEnding::RemoteRefusedThisBuild`] compares its claim and the text
+/// its refusal prints. A [`AttachmentEnding::LinkLost`] and a
 /// [`AttachmentEnding::RefusedAfterRestart`] compare the text their cause
 /// prints, which is what the viewer shows.
 impl PartialEq for AttachmentEnding {
@@ -2234,6 +2248,19 @@ impl PartialEq for AttachmentEnding {
                     rejoin_claim: second_rejoin_claim,
                 },
             ) => first_rejoin_claim == second_rejoin_claim,
+            (
+                AttachmentEnding::RemoteRefusedThisBuild {
+                    refusal: first_refusal,
+                    rejoin_claim: first_rejoin_claim,
+                },
+                AttachmentEnding::RemoteRefusedThisBuild {
+                    refusal: second_refusal,
+                    rejoin_claim: second_rejoin_claim,
+                },
+            ) => {
+                first_refusal.to_string() == second_refusal.to_string()
+                    && first_rejoin_claim == second_rejoin_claim
+            }
             (
                 AttachmentEnding::SwitchSession {
                     session_id: first_session_id,
@@ -2887,7 +2914,10 @@ impl Uplink {
                 message: "allow-remote-actions is off for this server".to_string(),
             });
         }
-        let Home::Remote { server_address } = home else {
+        let Home::Remote {
+            saved_server_handle,
+        } = home
+        else {
             return Some(ForwardStartOutcome::Refused {
                 message: "this terminal has no server to forward to".to_string(),
             });
@@ -2897,7 +2927,7 @@ impl Uplink {
                 message: "this terminal holds no ticket to carry a forward".to_string(),
             });
         }
-        if let Err(message) = self.ensure_forward_worker(server_address) {
+        if let Err(message) = self.ensure_forward_worker(saved_server_handle) {
             return Some(ForwardStartOutcome::Refused { message });
         }
         self.queue_forward_job(forward_worker::ForwardWorkerJob::StartPaneForward {
@@ -2924,10 +2954,13 @@ impl Uplink {
         if self.forward_job_sender.is_none() && pane_listening_ports.is_empty() {
             return;
         }
-        let Home::Remote { server_address } = home else {
+        let Home::Remote {
+            saved_server_handle,
+        } = home
+        else {
             return;
         };
-        if let Err(message) = self.ensure_forward_worker(server_address) {
+        if let Err(message) = self.ensure_forward_worker(saved_server_handle) {
             tracing::warn!("automatic forwards cannot start: {message}");
             return;
         }
@@ -2942,22 +2975,21 @@ impl Uplink {
     /// the saved server cannot be read or names no fingerprint, or when
     /// this machine has no state folder for the forward port locks. The
     /// worker thread owns the carrier alone.
-    fn ensure_forward_worker(&mut self, server_address: &str) -> Result<(), String> {
+    fn ensure_forward_worker(
+        &mut self,
+        saved_server_handle: &SavedServerHandle,
+    ) -> Result<(), String> {
         if self.forward_job_sender.is_some() {
             return Ok(());
         }
-        let saved_server =
-            match koshi_link::remote_client::find_saved_server_at_address(server_address) {
-                Ok(saved_server) => saved_server,
-                Err(_) => {
-                    return Err(format!(
-                        "this machine has no saved server at {server_address}"
-                    ));
-                }
-            };
+        let saved_server = saved_server_handle
+            .refresh_saved_server()
+            .map_err(|lookup_error| lookup_error.to_string())?;
+        let server_label = saved_server.get_server_reference().to_string();
         let Some(certificate_fingerprint) = saved_server.certificate_fingerprint else {
             return Err(format!(
-                "the saved server at {server_address} has no certificate fingerprint"
+                "the saved server at {} has no certificate fingerprint",
+                saved_server.server_addresses
             ));
         };
         let Some(port_lock_directory) =
@@ -2965,12 +2997,9 @@ impl Uplink {
         else {
             return Err("this machine has no state folder for forward port locks".to_string());
         };
-        let server_label = saved_server
-            .server_name
-            .unwrap_or_else(|| server_address.to_string());
         self.install_forward_worker(
             AttachedForwardCarrier::new(
-                server_address.to_string(),
+                saved_server_handle.clone(),
                 certificate_fingerprint,
                 port_lock_directory,
             ),
@@ -3466,11 +3495,11 @@ enum Home {
     },
     /// A session on another machine, joined through the server serving it.
     Remote {
-        /// Where the saved server this viewer joined through listens, as
-        /// `host:port`. Every dial, and every way back an ending prints, reads
-        /// the saved server at this address from the saved-server store at
-        /// that moment: its name, its secret and its certificate fingerprint.
-        server_address: String,
+        /// The saved server this viewer joined through. Every dial, and every
+        /// way back an ending prints, reads its record from the saved-server
+        /// store at that moment: its name, its addresses, its secret and its
+        /// certificate fingerprint.
+        saved_server_handle: SavedServerHandle,
     },
 }
 
@@ -3660,6 +3689,18 @@ pub fn attach_selected_session(
 /// `loaded_app_config` is the `koshi.kdl` the caller read at this process's
 /// start. The first attachment runs on it.
 ///
+/// With `KOSHI_REJOIN_CLIENT_ID` and `KOSHI_REJOIN_TOKEN` set
+/// ([`RejoinClaim::from_env`]) and a `selector`, this terminal comes back after
+/// a restart into another koshi build. `server` is
+/// then the addresses of a saved server, separated by commas, and the
+/// attachment follows the saved server that holds any of them. The first attach
+/// asks for that client. A dial that reaches no address, and one that meets a
+/// server or a session of an older release, goes out again: after 2 seconds,
+/// then 4, 8, and 8, for up to 120 seconds, and for up to 30 seconds with an
+/// older release.
+/// Variables that do not read log one warning, and the attach takes a new
+/// client.
+///
 /// # Errors
 /// [`CliError::Runtime`] when the server does not admit the secret, and when
 /// nothing this secret reaches is running on it. [`CliError::IpcUnavailable`]
@@ -3668,8 +3709,9 @@ pub fn attach_selected_session(
 /// with no fingerprint or a malformed one, when a saved server is given a
 /// fingerprint other than the one it holds, when it holds none, when it
 /// holds a name other than `save_as`, when
-/// [`remote_client::validate_saved_server_name`] refuses `save_as`, and when
-/// `KOSHI_REMOTE_SECRET` holds a secret no saved server holds.
+/// [`remote_client::validate_saved_server_name`] refuses `save_as`, when
+/// `KOSHI_REMOTE_SECRET` holds a secret no saved server holds, and when the
+/// addresses of a terminal that comes back are not a [`ServerAddresses`].
 pub fn attach_remote_session(
     server: &str,
     certificate_fingerprint_text: Option<&str>,
@@ -3677,6 +3719,24 @@ pub fn attach_remote_session(
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
+    let rejoin_claim_reading = RejoinClaim::from_env();
+    let config_directory = koshi_paths::resolve_config_directory();
+    if let (Ok(Some(_)), Some(selector)) = (&rejoin_claim_reading, selector) {
+        let server_addresses =
+            ServerAddresses::try_from(server.split(',').map(str::to_string).collect::<Vec<_>>())
+                .map_err(|addresses_error| CliError::InvalidArgs {
+                    detail: addresses_error.to_string(),
+                })?;
+        return attach_home(
+            Home::Remote {
+                saved_server_handle: SavedServerHandle::from_user_store(server_addresses)?,
+            },
+            build_session_selector(selector),
+            config_directory.as_deref(),
+            loaded_app_config,
+            rejoin_claim_reading,
+        );
+    }
     let server_reference = remote_client::resolve_server(server, certificate_fingerprint_text)?;
     // This connection carries one listing. The attachment below dials its own.
     let mut dial_progress_line = ProgressLine::from_stderr();
@@ -3699,12 +3759,12 @@ pub fn attach_remote_session(
     drop(server_connection);
     attach_home(
         Home::Remote {
-            server_address: saved_server.server_address,
+            saved_server_handle: SavedServerHandle::from_user_store(saved_server.server_addresses)?,
         },
         session_selector,
-        koshi_paths::resolve_config_directory().as_deref(),
+        config_directory.as_deref(),
         loaded_app_config,
-        Ok(None),
+        rejoin_claim_reading,
     )
 }
 
@@ -3766,12 +3826,16 @@ fn attach_selected_session_from_listing(
             &reachable_session_rows[remote_session_index]
         }
     };
-    let server_address = match remote_client::resolve_listed_server(server_label)? {
-        ServerReference::Saved(saved_server) => saved_server.server_address,
-        ServerReference::New { server_address, .. } => server_address,
+    let server_addresses = match remote_client::resolve_listed_server(server_label)? {
+        ServerReference::Saved(saved_server) => saved_server.server_addresses,
+        ServerReference::New { server_address, .. } => {
+            ServerAddresses::from_single_address(server_address)
+        }
     };
     attach_home(
-        Home::Remote { server_address },
+        Home::Remote {
+            saved_server_handle: SavedServerHandle::from_user_store(server_addresses)?,
+        },
         SessionSelector::SessionId(selected_session_row.session_id),
         config_directory,
         loaded_app_config,
@@ -3948,7 +4012,15 @@ fn attach_home(
             None
         }
     };
-    let client_executable_path = koshi_host::program_path::resolve_program_path().ok();
+    let client_executable_watch =
+        koshi_host::program_path::resolve_program_path()
+            .ok()
+            .map(|client_executable_path| {
+                ExecutableWatch::from_executable_path(
+                    client_executable_path,
+                    env!("CARGO_PKG_VERSION"),
+                )
+            });
     let mut next_session_selector = session_selector;
     let mut first_loaded_app_config = Some(loaded_app_config);
     loop {
@@ -3960,7 +4032,7 @@ fn attach_home(
             &home,
             &next_session_selector,
             rejoin_claim.take().as_ref(),
-            client_executable_path.as_deref(),
+            client_executable_watch.as_ref(),
             config_directory,
             attachment_app_config,
         );
@@ -4000,9 +4072,10 @@ fn attach_home(
 /// ([`initialize_session_log`]). The config warnings and the warning above are
 /// logged after it.
 ///
-/// `client_executable_path` is the path this program was started from, which
-/// [`report_attachment_ending`] runs `koshi attach` from when the session
-/// restarted into a build that refused this client's protocol version.
+/// `client_executable_watch` watches the path this program was started from,
+/// which [`report_attachment_ending`] runs `koshi attach` from when the session
+/// restarted into a build that refused this client's protocol version, and when
+/// a server refused this build and the path holds another program file.
 ///
 /// The attachment runs on `loaded_app_config`, the `koshi.kdl` already read
 /// for it, and on the theme it names and the `keybinding.kdl` read here from
@@ -4015,7 +4088,7 @@ fn attach_once(
     home: &Home,
     session_selector: &SessionSelector,
     rejoin_claim: Option<&RejoinClaim>,
-    client_executable_path: Option<&Path>,
+    client_executable_watch: Option<&ExecutableWatch>,
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
@@ -4258,7 +4331,7 @@ fn attach_once(
     drop(terminal_close_watch);
     drop(config_file_watch);
     end_process_after_termination_signal();
-    report_attachment_ending(home, ending, session_id, client_executable_path)
+    report_attachment_ending(home, ending, session_id, client_executable_watch)
 }
 
 /// Where a paste upload of an attachment of `home` to the session
@@ -4277,8 +4350,10 @@ fn find_upload_destination(
     shared_sessions_base_directory: Option<PathBuf>,
 ) -> Option<UploadDestination> {
     match home {
-        Home::Remote { server_address } => Some(UploadDestination::Remote(RemoteSession {
-            server_address: server_address.clone(),
+        Home::Remote {
+            saved_server_handle,
+        } => Some(UploadDestination::Remote(RemoteSession {
+            saved_server_handle: saved_server_handle.clone(),
             session_id,
         })),
         Home::Local {
@@ -4350,6 +4425,12 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// one, on the link it holds then. A `Ping` that falls due while the loop
 /// holds no link goes up on the link it gets back, after that link's size
 /// report. Example: `30000` sends one at the start, then one every 10 seconds.
+///
+/// A loop that ends as [`AttachmentEnding::TerminalGone`],
+/// [`AttachmentEnding::SwitchSession`] or
+/// [`AttachmentEnding::RemoteRefusedThisBuild`] ends every forward first
+/// ([`Uplink::end_all_forwards`]), waiting at most
+/// [`MAX_QUIT_WRITE_WAIT_DURATION`].
 ///
 /// A loop that ends as [`AttachmentEnding::TerminalGone`] or
 /// [`AttachmentEnding::SwitchSession`] queues `Leaving` with `is_returning`
@@ -5189,10 +5270,13 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 }
                 // The link to a session on a server broke, and
                 // `remote-reconnect` is on: the viewer dials that server again.
-                (AttachmentEnding::ConnectionDied, Home::Remote { server_address })
-                    if client.get_client_config().should_reconnect_remote_session =>
-                {
-                    let redial_server_address = server_address.clone();
+                (
+                    AttachmentEnding::ConnectionDied,
+                    Home::Remote {
+                        saved_server_handle,
+                    },
+                ) if client.get_client_config().should_reconnect_remote_session => {
+                    let redial_server_handle = saved_server_handle.clone();
                     let redial_resume_token = resume_token.clone();
                     let redial_remote_servers = client.get_client_config().remote_servers.clone();
                     let redial_should_show_system_notifications = client
@@ -5203,21 +5287,25 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     (
                         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
                         Arc::new(move || {
-                            build_redial_answer(dial_remote(
-                                &redial_server_address,
-                                &SessionSelector::SessionId(session_id),
-                                None,
+                            build_redial_answer(
+                                dial_remote(
+                                    &redial_server_handle,
+                                    &SessionSelector::SessionId(session_id),
+                                    None,
+                                    redial_resume_token.as_ref(),
+                                    attach_settings,
+                                    cell_size,
+                                    placement_preview_target,
+                                    painted_input_view,
+                                    is_viewer_local_input_mode_on,
+                                    &redial_remote_servers,
+                                    redial_should_show_system_notifications,
+                                    remote_link_timeout_ms,
+                                    None,
+                                ),
+                                client_id,
                                 redial_resume_token.as_ref(),
-                                attach_settings,
-                                cell_size,
-                                placement_preview_target,
-                                painted_input_view,
-                                is_viewer_local_input_mode_on,
-                                &redial_remote_servers,
-                                redial_should_show_system_notifications,
-                                remote_link_timeout_ms,
-                                None,
-                            ))
+                            )
                         }),
                     )
                 }
@@ -5409,6 +5497,17 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             uplink.send_request(IpcRequestKind::PaintedUpdate { update_sequence });
         }
     };
+    // The forwards end before another session, or the koshi build this terminal
+    // starts next, takes their ports.
+    if matches!(
+        attachment_ending,
+        AttachmentEnding::TerminalGone
+            | AttachmentEnding::SwitchSession { .. }
+            | AttachmentEnding::RemoteRefusedThisBuild { .. }
+    ) && !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION)
+    {
+        tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
+    }
     // A viewer whose terminal went away, or that the session moved to another
     // session, does not attach again: its last request says so. A link this
     // loop already left takes nothing.
@@ -5416,9 +5515,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         attachment_ending,
         AttachmentEnding::TerminalGone | AttachmentEnding::SwitchSession { .. }
     ) {
-        if !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
-            tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
-        }
         uplink.send_request(IpcRequestKind::Leaving {
             is_returning: false,
         });
@@ -5594,11 +5690,13 @@ fn dial_session(
                 },
             )
         }
-        Home::Remote { server_address } => {
+        Home::Remote {
+            saved_server_handle,
+        } => {
             let mut dial_progress_line = ProgressLine::from_stderr();
-            remote_client::dial_through_router_restart(RESTART_WINDOW_DURATION, || {
+            let dial_connection = || {
                 dial_remote(
-                    server_address,
+                    saved_server_handle,
                     session_selector,
                     resume_client_id,
                     resume_token,
@@ -5612,41 +5710,98 @@ fn dial_session(
                     remote_link_timeout_ms,
                     Some(&mut dial_progress_line),
                 )
-            })
-            .map_err(CliError::from)
+            };
+            let dial_result = match rejoin_claim {
+                Some(_) => dial_after_relaunch(RESTART_WINDOW_DURATION, dial_connection),
+                None => remote_client::dial_through_router_restart(
+                    RESTART_WINDOW_DURATION,
+                    dial_connection,
+                ),
+            };
+            dial_result.map_err(CliError::from)
         }
     }
 }
 
-/// The block of `remote_servers` naming `saved_server`: its
-/// `server_reference` equals the server's name, or its address when the
-/// server has no name.
-fn find_remote_server_config<'a>(
-    remote_servers: &'a [RemoteServerConfig],
-    saved_server: &SavedServer,
-) -> Option<&'a RemoteServerConfig> {
-    let server_reference = saved_server
-        .server_name
-        .as_deref()
-        .unwrap_or(&saved_server.server_address);
-    remote_servers
-        .iter()
-        .find(|remote_server_config| remote_server_config.server_reference == server_reference)
+/// Run `dial_connection` for a terminal that came back after a restart into
+/// another koshi build, and dial again while the link that dropped before that
+/// restart stays down, on the pauses of [`RedialSchedule`]: 2 seconds after the
+/// first failed dial, then 4, 8, and 8, inside 120 seconds.
+///
+/// A dial that is [`DialError::Unreachable`] or [`DialError::Restarting`] is
+/// dialled again. So is a [`DialError::Refused`] that says the server or the
+/// session runs another release ([`CliError::OutdatedServer`],
+/// [`CliError::ProtocolVersionRefused`]), until `restart_window_duration` has
+/// passed since the first one: a server whose program file was replaced restarts
+/// into it once it gets such a dial.
+///
+/// # Errors
+/// Every other [`DialError::Refused`], at once. Else the last dial's answer
+/// once its window has passed.
+fn dial_after_relaunch<Joined>(
+    restart_window_duration: Duration,
+    mut dial_connection: impl FnMut() -> Result<Joined, DialError>,
+) -> Result<Joined, DialError> {
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(Instant::now());
+    let mut server_restart_deadline = None;
+    loop {
+        let dial_error = match dial_connection() {
+            Ok(joined) => return Ok(joined),
+            Err(dial_error) => dial_error,
+        };
+        let dial_failed_at = Instant::now();
+        let is_dial_worth_repeating = match &dial_error {
+            DialError::Unreachable(_) | DialError::Restarting(_) => true,
+            DialError::Refused(
+                CliError::OutdatedServer { .. } | CliError::ProtocolVersionRefused { .. },
+            ) => {
+                dial_failed_at
+                    < *server_restart_deadline
+                        .get_or_insert(dial_failed_at + restart_window_duration)
+            }
+            DialError::Refused(_) => false,
+        };
+        if !is_dial_worth_repeating || !redial_schedule.schedule_next_dial(dial_failed_at) {
+            return Err(dial_error);
+        }
+        redial_schedule.wait_for_next_dial();
+    }
 }
 
-/// Whether a program in a pane of the saved server at `server_address` may
-/// act on this machine, and whether system notifications show here: the
-/// matching block's `can_server_act_on_viewer` (or `false` when no block
+/// The block of `remote_servers` naming the saved server called `server_name`
+/// at `server_addresses`: its `server_reference` equals the name, or one of the
+/// addresses when the server has no name.
+fn find_remote_server_config<'a>(
+    remote_servers: &'a [RemoteServerConfig],
+    server_name: Option<&str>,
+    server_addresses: &ServerAddresses,
+) -> Option<&'a RemoteServerConfig> {
+    remote_servers.iter().find(|remote_server_config| {
+        let server_reference = remote_server_config.server_reference.as_str();
+        match server_name {
+            Some(server_name) => server_name == server_reference,
+            None => server_addresses.has_address(server_reference),
+        }
+    })
+}
+
+/// Whether a program in a pane of the saved server `saved_server_handle`
+/// follows may act on this machine, and whether system notifications show here:
+/// the matching block's `can_server_act_on_viewer` (or `false` when no block
 /// matches or the store does not read) and `should_show_system_notifications`.
 fn compute_viewer_consent(
     remote_servers: &[RemoteServerConfig],
     should_show_system_notifications: bool,
-    server_address: &str,
+    saved_server_handle: &SavedServerHandle,
 ) -> ViewerConsent {
     let (can_server_act_on_viewer, should_auto_forward_ports) =
-        match remote_client::find_saved_server_at_address(server_address) {
+        match saved_server_handle.refresh_saved_server() {
             Ok(saved_server) => {
-                let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+                let remote_server_config = find_remote_server_config(
+                    remote_servers,
+                    saved_server.server_name.as_deref(),
+                    &saved_server.server_addresses,
+                );
                 let can_server_act_on_viewer =
                     remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
                 let should_auto_forward_ports = can_server_act_on_viewer
@@ -5670,10 +5825,12 @@ fn compute_viewer_consent_for_home(
     should_show_system_notifications: bool,
 ) -> ViewerConsent {
     match home {
-        Home::Remote { server_address } => compute_viewer_consent(
+        Home::Remote {
+            saved_server_handle,
+        } => compute_viewer_consent(
             remote_servers,
             should_show_system_notifications,
-            server_address,
+            saved_server_handle,
         ),
         Home::Local { .. } => ViewerConsent {
             can_server_act_on_viewer: false,
@@ -5693,13 +5850,14 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
     );
 }
 
-/// Dial the saved server at `server_address`, ask it for the session `session_selector`
-/// names, and join that session as a client: read the saved server at that
-/// address from the saved-server store, open the connection with the secret
-/// and the certificate fingerprint it holds, then [`join_remote_session`] over
-/// it. The join runs under a deadline of [`remote_client::JOIN_TIMEOUT_DURATION`] after
-/// the connection opens until the session answers `Prepared`. The `Commit` and
-/// its answer then run under a deadline of the same length after the `Commit`
+/// Dial the saved server `saved_server_handle` follows, ask it for the session
+/// `session_selector` names, and join that session as a client: read the
+/// server's record from the saved-server store, open the connection to the
+/// first of its addresses that answers, with the secret and the certificate
+/// fingerprint it holds, then [`join_remote_session`] over it. The join runs
+/// under a deadline of [`remote_client::JOIN_TIMEOUT_DURATION`] after the
+/// connection opens until the session answers `Prepared`. The `Commit` and its
+/// answer then run under a deadline of the same length after the `Commit`
 /// starts to be written.
 ///
 /// Example — a server saved as `work` at `laptop.local:7654`, renamed `lab`
@@ -5712,11 +5870,10 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// session joins this client.
 ///
 /// # Errors
-/// [`DialError::Refused`] carrying [`CliError::Runtime`] with the text of the
+/// [`DialError::Refused`] carrying the [`CliError`] of the
 /// [`SavedServerAtAddressError`]
-/// that [`find_saved_server_at_address`](remote_client::find_saved_server_at_address)
-/// gives when the store holds no single saved server at `server_address` or
-/// cannot be read, and nothing is dialled.
+/// that [`SavedServerHandle::refresh_saved_server`] gives when the store holds no
+/// such server or cannot be read, and nothing is dialled.
 /// [`DialError::Unreachable`] when the connection could not be opened.
 /// [`DialError::Refused`] when the saved record holds no certificate
 /// fingerprint, the certificate the server presents is not the expected one,
@@ -5724,7 +5881,7 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// overlap. Every error that [`join_remote_session`] returns.
 #[allow(clippy::too_many_arguments)]
 fn dial_remote(
-    server_address: &str,
+    saved_server_handle: &SavedServerHandle,
     session_selector: &SessionSelector,
     resume_client_id: Option<ClientId>,
     resume_token: Option<&ConnectionToken>,
@@ -5738,12 +5895,9 @@ fn dial_remote(
     remote_link_timeout_ms: u32,
     mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<JoinedSession, DialError> {
-    let stored_saved_server =
-        remote_client::find_saved_server_at_address(server_address).map_err(|lookup_error| {
-            DialError::Refused(CliError::Runtime {
-                detail: lookup_error.to_string(),
-            })
-        })?;
+    let stored_saved_server = saved_server_handle
+        .refresh_saved_server()
+        .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
     let (remote_link, saved_server) = remote_client::connect_saved_server(
         &ServerReference::Saved(stored_saved_server),
         None,
@@ -5754,7 +5908,11 @@ fn dial_remote(
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
-    let remote_server_config = find_remote_server_config(remote_servers, &saved_server);
+    let remote_server_config = find_remote_server_config(
+        remote_servers,
+        saved_server.server_name.as_deref(),
+        &saved_server.server_addresses,
+    );
     let can_server_act_on_viewer =
         remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
     let viewer_consent = ViewerConsent {
@@ -5765,7 +5923,6 @@ fn dial_remote(
     };
     join_remote_session(
         remote_link,
-        &saved_server.server_address,
         saved_server.connection_token,
         session_selector,
         resume_client_id,
@@ -5781,9 +5938,9 @@ fn dial_remote(
 }
 
 /// Join the session `session_selector` names, as a client, over `remote_link`:
-/// an open connection to the server at `server_address` that admitted
-/// `connection_token`. The returned session carries `connection_token`. A
-/// refusal of the join names `server_address`.
+/// an open connection to a server that admitted `connection_token`. The
+/// returned session carries `connection_token`. A refusal of the join names the
+/// address the link reached.
 ///
 /// The serving machine presents that session's endpoint token and writes the
 /// Hello on this client's behalf. The Attach and this client's own `Prepare`,
@@ -5833,7 +5990,6 @@ fn dial_remote(
 #[allow(clippy::too_many_arguments)]
 fn join_remote_session(
     remote_link: remote_client::RemoteLink,
-    server_address: &str,
     connection_token: ConnectionToken,
     session_selector: &SessionSelector,
     resume_client_id: Option<ClientId>,
@@ -5847,6 +6003,7 @@ fn join_remote_session(
     remote_link_timeout_ms: u32,
 ) -> Result<JoinedSession, DialError> {
     let link_timeout = Duration::from_millis(u64::from(remote_link_timeout_ms));
+    let server_address = remote_link.server_address.clone();
     let (mut reader, mut writer) =
         remote_client::attach_remote_session(remote_link, session_selector.clone(), link_timeout)
             .map_err(DialError::Unreachable)?;
@@ -5864,7 +6021,7 @@ fn join_remote_session(
         ))
         .map_err(build_link_failure)?;
     let forwarded_hello_answer =
-        remote_client::read_forwarded_hello_answer(&mut reader, server_address, session_selector)?;
+        remote_client::read_forwarded_hello_answer(&mut reader, &server_address, session_selector)?;
     talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
         .map_err(DialError::Refused)?;
     let ping_interval = compute_heartbeat_interval(remote_link_timeout_ms);
@@ -6103,10 +6260,12 @@ fn reconnect_after_restart(
             }
             rejoin_result
         }
-        Home::Remote { server_address } => redial_restarted_remote_session_with(
+        Home::Remote {
+            saved_server_handle,
+        } => redial_restarted_remote_session_with(
             || {
                 dial_remote(
-                    server_address,
+                    saved_server_handle,
                     &SessionSelector::SessionId(session_id),
                     Some(client_id),
                     resume_token,
@@ -6122,6 +6281,8 @@ fn reconnect_after_restart(
                 )
             },
             restart_deadline,
+            client_id,
+            resume_token,
         ),
     }
 }
@@ -6131,35 +6292,32 @@ fn reconnect_after_restart(
 ///
 /// The pause of [`REMOTE_RESTART_POLL_INTERVAL_DURATION`] comes before each
 /// dial. A dial that fails is dialed again until `restart_deadline` passes. A
-/// [`DialError::Refused`] carrying [`CliError::ProtocolVersionRefused`], which
-/// says the restarted session speaks none of this build's protocol versions,
-/// ends the dialing at once.
+/// [`DialError::Refused`] that names the build of this koshi
+/// ([`is_build_refusal`]) ends the dialing at once.
 ///
 /// # Errors
-/// [`AttachmentEnding::RefusedAfterRestart`] carrying the refused protocol
-/// version, at once. After the first failed dial that ends past
-/// `restart_deadline`: [`AttachmentEnding::RefusedAfterRestart`] carrying that
+/// [`AttachmentEnding::RemoteRefusedThisBuild`] carrying that refusal and the
+/// claim on `client_id` and `resume_token`, at once. After the first failed dial
+/// that ends past `restart_deadline`: [`AttachmentEnding::RefusedAfterRestart`] carrying that
 /// dial's refusal when it is a [`DialError::Refused`], and
 /// [`AttachmentEnding::Restarting`] when it is a [`DialError::Unreachable`] or a
 /// [`DialError::Restarting`].
 fn redial_restarted_remote_session_with(
     mut dial_connection: impl FnMut() -> Result<JoinedSession, DialError>,
     restart_deadline: Instant,
+    client_id: ClientId,
+    resume_token: Option<&ConnectionToken>,
 ) -> Result<JoinedSession, AttachmentEnding> {
     loop {
         thread::sleep(REMOTE_RESTART_POLL_INTERVAL_DURATION);
         let redial_error = match dial_connection() {
             Ok(joined_session) => return Ok(joined_session),
-            Err(DialError::Refused(
-                protocol_version_refusal @ CliError::ProtocolVersionRefused { .. },
-            )) => {
-                tracing::warn!(
-                    %protocol_version_refusal,
-                    "the restarted session refused this client's protocol version"
-                );
-                return Err(AttachmentEnding::RefusedAfterRestart(Box::new(
-                    protocol_version_refusal,
-                )));
+            Err(DialError::Refused(build_refusal)) if is_build_refusal(&build_refusal) => {
+                tracing::warn!(%build_refusal, "the server refused this koshi build");
+                return Err(AttachmentEnding::RemoteRefusedThisBuild {
+                    refusal: Box::new(build_refusal),
+                    rejoin_claim: build_rejoin_claim(client_id, resume_token),
+                });
             }
             Err(redial_error) => redial_error,
         };
@@ -6177,6 +6335,28 @@ fn redial_restarted_remote_session_with(
             }
         });
     }
+}
+
+/// Whether `refusal` holds for this koshi build and may not hold for another one:
+/// this koshi is too old ([`CliError::OutdatedKoshi`]), or the session speaks
+/// none of its protocol versions ([`CliError::ProtocolVersionRefused`]).
+fn is_build_refusal(refusal: &CliError) -> bool {
+    matches!(
+        refusal,
+        CliError::OutdatedKoshi { .. } | CliError::ProtocolVersionRefused { .. }
+    )
+}
+
+/// The claim that asks a session for `client_id` back with `resume_token`, or
+/// `None` with no token.
+fn build_rejoin_claim(
+    client_id: ClientId,
+    resume_token: Option<&ConnectionToken>,
+) -> Option<RejoinClaim> {
+    resume_token.map(|resume_token| RejoinClaim {
+        client_id,
+        resume_token: resume_token.clone(),
+    })
 }
 
 /// Whether a pause of `pause_duration`, begun `elapsed_duration` after the
@@ -6270,6 +6450,14 @@ impl RedialSchedule {
             self.next_dial_at = None;
         }
         is_dial_due
+    }
+
+    /// Sleep until the next dial is due, then mark it as running. Returns at once
+    /// while a dial runs.
+    pub fn wait_for_next_dial(&mut self) {
+        if let Some(next_dial_at) = self.next_dial_at.take() {
+            thread::sleep(next_dial_at.saturating_duration_since(Instant::now()));
+        }
     }
 
     /// Schedule the next dial after the running one failed at
@@ -6884,18 +7072,32 @@ fn spawn_rejoin_attempt(
 }
 
 /// The answer one redial gives the loop: [`RejoinAnswer::Joined`] for a dial
-/// that joined; [`RejoinAnswer::Ended`] carrying [`AttachmentEnding::LinkLost`]
-/// with the refusal for a [`DialError::Refused`], which every identical dial
-/// gets again; and [`RejoinAnswer::Unreachable`] for a
+/// that joined; [`RejoinAnswer::Ended`] for a [`DialError::Refused`], which every
+/// identical dial gets again, carrying
+/// [`AttachmentEnding::RemoteRefusedThisBuild`] with the claim on `client_id` and
+/// `resume_token` when the refusal names the build of this koshi
+/// ([`is_build_refusal`]), and [`AttachmentEnding::LinkLost`] otherwise; and
+/// [`RejoinAnswer::Unreachable`] for a
 /// [`DialError::Unreachable`] or a [`DialError::Restarting`].
-fn build_redial_answer(dial_result: Result<JoinedSession, DialError>) -> RejoinAnswer {
+fn build_redial_answer(
+    dial_result: Result<JoinedSession, DialError>,
+    client_id: ClientId,
+    resume_token: Option<&ConnectionToken>,
+) -> RejoinAnswer {
     match dial_result {
         Ok(joined_session) => RejoinAnswer::Joined(Box::new(
             JoinedSessionGuard::from_joined_session(joined_session),
         )),
         Err(DialError::Refused(dial_refusal)) => {
             tracing::warn!(%dial_refusal, "the server refused this client's dial");
-            RejoinAnswer::Ended(AttachmentEnding::LinkLost(Box::new(dial_refusal)))
+            RejoinAnswer::Ended(if is_build_refusal(&dial_refusal) {
+                AttachmentEnding::RemoteRefusedThisBuild {
+                    refusal: Box::new(dial_refusal),
+                    rejoin_claim: build_rejoin_claim(client_id, resume_token),
+                }
+            } else {
+                AttachmentEnding::LinkLost(Box::new(dial_refusal))
+            })
         }
         Err(DialError::Unreachable(dial_failure) | DialError::Restarting(dial_failure)) => {
             RejoinAnswer::Unreachable(dial_failure)
@@ -7633,10 +7835,7 @@ fn rejoin_session(
             Err(DialError::Refused(join_refusal @ CliError::ProtocolVersionRefused { .. })) => {
                 tracing::warn!(%join_refusal, "the restarted session refused this client");
                 return Err(AttachmentEnding::RestartedIntoIncompatibleBuild {
-                    rejoin_claim: resume_token.map(|resume_token| RejoinClaim {
-                        client_id,
-                        resume_token: resume_token.clone(),
-                    }),
+                    rejoin_claim: build_rejoin_claim(client_id, resume_token),
                 });
             }
             Err(DialError::Refused(join_refusal)) => {
@@ -9171,11 +9370,15 @@ fn classify_session_event(
 /// way back. A restart whose new image refused this client prints `the session
 /// restarted and refused this client: <refusal>`, then the same way back. On
 /// this machine, a restart into a build that refused this client's protocol
-/// version runs `koshi attach <session id>` from `client_executable_path`
-/// instead, through [`attach_again_from_client_executable`].
+/// version runs `koshi attach <session id>` from the path that
+/// `client_executable_watch` watches instead, through
+/// [`attach_again_from_client_executable`].
 ///
 /// A remote viewer that gave up dialing again names the cause it gave up on,
-/// then `the session continues without you`, then that same way back.
+/// then `the session continues without you`, then that same way back. When the
+/// cause names the build of this koshi, the viewer has a claim to come back
+/// with, and `client_executable_watch` finds another program file at its path,
+/// `koshi attach --remote <addresses> <session id>` runs from that path instead.
 ///
 /// A viewer that pressed the quit keybinding with no link prints `left session
 /// <session id> while reconnecting`, then `the session continues without you`,
@@ -9184,7 +9387,7 @@ fn report_attachment_ending(
     home: &Home,
     ending: AttachmentEnding,
     session_id: SessionId,
-    client_executable_path: Option<&Path>,
+    client_executable_watch: Option<&ExecutableWatch>,
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
     match ending {
         AttachmentEnding::Detached => {
@@ -9215,22 +9418,35 @@ fn report_attachment_ending(
             attach_again_from_client_executable(
                 home,
                 session_id,
+                "the session restarted into another koshi build",
                 rejoin_claim.as_ref(),
-                client_executable_path,
+                client_executable_watch.map(ExecutableWatch::get_executable_path),
             )
         }
+        AttachmentEnding::RemoteRefusedThisBuild {
+            refusal,
+            rejoin_claim,
+        } => match (rejoin_claim, client_executable_watch) {
+            (Some(rejoin_claim), Some(client_executable_watch))
+                if client_executable_watch.is_executable_file_replaced() =>
+            {
+                attach_again_from_client_executable(
+                    home,
+                    session_id,
+                    "another koshi build is installed now",
+                    Some(&rejoin_claim),
+                    Some(client_executable_watch.get_executable_path()),
+                )
+            }
+            _ => Err(build_link_lost_error(home, session_id, &refusal)),
+        },
         AttachmentEnding::RefusedAfterRestart(refusal) => Err(CliError::Runtime {
             detail: format!(
                 "the session restarted and refused this client: {refusal}\n  {}",
                 build_reattach_instructions(home, session_id)
             ),
         }),
-        AttachmentEnding::LinkLost(cause) => Err(CliError::Runtime {
-            detail: format!(
-                "{cause}\n  the session continues without you\n  {}",
-                build_reattach_instructions(home, session_id)
-            ),
-        }),
+        AttachmentEnding::LinkLost(cause) => Err(build_link_lost_error(home, session_id, &cause)),
         AttachmentEnding::LeftWhileReconnecting => {
             println!(
                 "left session {session_id} while reconnecting\n  the session continues without you\n  {}",
@@ -9247,25 +9463,38 @@ fn report_attachment_ending(
     }
 }
 
-/// Run `koshi attach <session id>` from `client_executable_path` in this
-/// terminal, after the session restarted into a build that refused this
-/// client's protocol version. The command asks for the client `rejoin_claim`
-/// names ([`build_attach_command`]).
+/// The error of a remote viewer that lost its link and stopped dialing for
+/// `cause`: the cause, `the session continues without you`, and the way back
+/// from [`build_reattach_instructions`].
+fn build_link_lost_error(home: &Home, session_id: SessionId, cause: &CliError) -> CliError {
+    CliError::Runtime {
+        detail: format!(
+            "{cause}\n  the session continues without you\n  {}",
+            build_reattach_instructions(home, session_id)
+        ),
+    }
+}
+
+/// Run the command of [`build_attach_command`] in this terminal, after this
+/// koshi build was refused. The command asks for the client `rejoin_claim`
+/// names. `relaunch_reason` is the clause that says what happened, such as
+/// `the session restarted into another koshi build`.
 ///
-/// Prints `koshi: the session restarted into another koshi build; attaching to
-/// session <session id> again with <path>` on stderr first. On Unix the command
+/// Prints `koshi: <relaunch reason>; attaching to session <session id> again
+/// with <path>` on stderr first. On Unix the command
 /// replaces this process's image and keeps its process id. On Windows the
 /// command runs as a child in this console, and this process exits with the
 /// child's exit code once the child ends, or with 1 when the child reports no
 /// code.
 ///
 /// # Errors
-/// [`CliError::Runtime`] naming the restart, why the command did not start, and
-/// the way back from [`build_reattach_instructions`]: when
+/// [`CliError::Runtime`] naming `relaunch_reason`, why the command did not start,
+/// and the way back from [`build_reattach_instructions`]: when
 /// `client_executable_path` is `None`, and when the command could not start.
 fn attach_again_from_client_executable(
     home: &Home,
     session_id: SessionId,
+    relaunch_reason: &str,
     rejoin_claim: Option<&RejoinClaim>,
     client_executable_path: Option<&Path>,
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
@@ -9273,11 +9502,11 @@ fn attach_again_from_client_executable(
         None => String::from("this client could not read the path it was started from"),
         Some(client_executable_path) => {
             eprintln!(
-                "koshi: the session restarted into another koshi build; \
-                 attaching to session {session_id} again with {}",
+                "koshi: {relaunch_reason}; attaching to session {session_id} again with {}",
                 client_executable_path.display()
             );
-            let start_error = run_attach_command(client_executable_path, session_id, rejoin_claim);
+            let start_error =
+                run_attach_command(client_executable_path, home, session_id, rejoin_claim);
             format!(
                 "could not start {}: {start_error}",
                 client_executable_path.display()
@@ -9286,15 +9515,18 @@ fn attach_again_from_client_executable(
     };
     Err(CliError::Runtime {
         detail: format!(
-            "the session restarted into another koshi build and this client could not \
-             reconnect to it: {start_failure_reason}\n  {}",
+            "{relaunch_reason}, and this client could not reconnect to the session: \
+             {start_failure_reason}\n  {}",
             build_reattach_instructions(home, session_id)
         ),
     })
 }
 
-/// The command `koshi attach <session id>`, run from `client_executable_path`
-/// with this process's environment minus the
+/// The command that attaches to `session_id` in `home`, run from
+/// `client_executable_path`: `koshi attach <session id>` on this machine, and
+/// `koshi attach --remote <addresses> <session id>` on a server, where
+/// `<addresses>` is every address the saved server is known by, separated by
+/// commas. It runs with this process's environment minus the
 /// [`IN_SESSION_MARKER_VARIABLE_NAME`](koshi_link::in_session::IN_SESSION_MARKER_VARIABLE_NAME),
 /// [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and [`REJOIN_TOKEN_VARIABLE_NAME`]
 /// variables. A client that runs inside a pane of another session attaches to
@@ -9305,12 +9537,24 @@ fn attach_again_from_client_executable(
 /// The arguments never carry the token.
 fn build_attach_command(
     client_executable_path: &Path,
+    home: &Home,
     session_id: SessionId,
     rejoin_claim: Option<&RejoinClaim>,
 ) -> std::process::Command {
     let mut attach_command = std::process::Command::new(client_executable_path);
+    attach_command.arg("attach");
+    if let Home::Remote {
+        saved_server_handle,
+    } = home
+    {
+        attach_command.arg("--remote").arg(
+            saved_server_handle
+                .list_known_addresses()
+                .list_addresses()
+                .join(","),
+        );
+    }
     attach_command
-        .arg("attach")
         .arg(session_id.to_string())
         .env_remove(koshi_link::in_session::IN_SESSION_MARKER_VARIABLE_NAME)
         .env_remove(REJOIN_CLIENT_ID_VARIABLE_NAME)
@@ -9339,12 +9583,14 @@ fn build_attach_command(
 #[cfg(unix)]
 fn run_attach_command(
     client_executable_path: &Path,
+    home: &Home,
     session_id: SessionId,
     rejoin_claim: Option<&RejoinClaim>,
 ) -> io::Error {
     let _ = io::stdout().flush();
     koshi_link::process::exec_and_keep_ignoring_sigpipe(&mut build_attach_command(
         client_executable_path,
+        home,
         session_id,
         rejoin_claim,
     ))
@@ -9357,11 +9603,12 @@ fn run_attach_command(
 #[cfg(windows)]
 fn run_attach_command(
     client_executable_path: &Path,
+    home: &Home,
     session_id: SessionId,
     rejoin_claim: Option<&RejoinClaim>,
 ) -> io::Error {
     let _ = io::stdout().flush();
-    match build_attach_command(client_executable_path, session_id, rejoin_claim).status() {
+    match build_attach_command(client_executable_path, home, session_id, rejoin_claim).status() {
         Ok(child_exit_status) => std::process::exit(child_exit_status.code().unwrap_or(1)),
         Err(spawn_error) => spawn_error,
     }
@@ -9379,7 +9626,7 @@ fn run_attach_command(
 /// server saved as `work` and renamed `lab` while the viewer was attached
 /// reads `koshi attach --remote lab`.
 ///
-/// With no single saved server at that address, the way back names the next
+/// With no single saved server at its addresses, the way back names the next
 /// step for each [`SavedServerAtAddressError`]:
 ///
 /// - `NotSaved`: ``run `koshi remote list` to find the name that server is
@@ -9388,11 +9635,14 @@ fn run_attach_command(
 ///   machine, then reattach with the command it prints, giving <session id>
 ///   as the session``.
 /// - `SavedMoreThanOnce`: ``run `koshi remote list` to see the saved servers
-///   at <address>, keep one of them, then reattach with
-///   `koshi attach --remote <address> <session id>` ``.
+///   at <addresses>, keep one of them, then reattach with
+///   `koshi attach --remote <first address> <session id>` ``.
 /// - `StoreUnreadable`: ``once the saved servers can be read, run `koshi
-///   attach --remote <address>` to see that server's sessions; …``, the two
-///   commands a saved server gets, naming the address.
+///   attach --remote <first address>` to see that server's sessions; …``, the
+///   two commands a saved server gets, naming the first address.
+/// - `StoreFromNewerKoshi`: ``with the newer koshi, run `koshi attach --remote
+///   <first address>` to see that server's sessions; …``, the same two
+///   commands.
 fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
     match home {
         Home::Local { owner_user_id, .. } => format!(
@@ -9400,8 +9650,12 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
              reattach with `koshi attach {}`",
             format_session_target(session_id, *owner_user_id)
         ),
-        Home::Remote { server_address } => {
-            match remote_client::find_saved_server_at_address(server_address) {
+        Home::Remote {
+            saved_server_handle,
+        } => {
+            let known_addresses = saved_server_handle.list_known_addresses();
+            let first_address = known_addresses.get_first_address();
+            match saved_server_handle.refresh_saved_server() {
                 Ok(saved_server) => format_remote_reattach_commands(
                     &remote_client::format_saved_server_label(&saved_server),
                     session_id,
@@ -9413,13 +9667,17 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
                      command it prints, giving {session_id} as the session"
                 ),
                 Err(SavedServerAtAddressError::SavedMoreThanOnce { .. }) => format!(
-                    "run `koshi remote list` to see the saved servers at {server_address}, keep \
-                     one of them, then reattach with `koshi attach --remote {server_address} \
+                    "run `koshi remote list` to see the saved servers at {known_addresses}, keep \
+                     one of them, then reattach with `koshi attach --remote {first_address} \
                      {session_id}`"
                 ),
                 Err(SavedServerAtAddressError::StoreUnreadable { .. }) => format!(
                     "once the saved servers can be read, {}",
-                    format_remote_reattach_commands(server_address, session_id)
+                    format_remote_reattach_commands(first_address, session_id)
+                ),
+                Err(SavedServerAtAddressError::StoreFromNewerKoshi { .. }) => format!(
+                    "with the newer koshi, {}",
+                    format_remote_reattach_commands(first_address, session_id)
                 ),
             }
         }

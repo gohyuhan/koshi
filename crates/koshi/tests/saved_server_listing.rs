@@ -21,7 +21,9 @@ use common::{
 };
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
-use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::remote_wire::{
     RemoteServerFrame, RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
@@ -180,6 +182,72 @@ fn list_sessions_lists_each_session_a_saved_server_answers_with_beside_its_name(
 }
 
 #[test]
+fn list_sessions_reaches_a_saved_server_at_its_second_address_and_starts_there_next() {
+    let remote_session_row = RemoteSessionRow {
+        session_id: SessionId::new(),
+        session_name: "quiet-lake".to_string(),
+    };
+    let (answering_server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        },
+        RemoteServerFrame::Sessions {
+            session_rows: vec![remote_session_row.clone()],
+        },
+    ]);
+    let saved_server = build_saved_server(
+        "work",
+        answering_server_address.clone(),
+        Some(certificate_fingerprint),
+    );
+
+    let home_directory = build_short_test_directory();
+    write_saved_server_store(
+        home_directory.path(),
+        vec![SavedServer {
+            server_addresses: ServerAddresses::try_from(vec![
+                "127.0.0.1:1".to_string(),
+                answering_server_address.clone(),
+            ])
+            .expect("two addresses"),
+            ..saved_server
+        }],
+    );
+
+    let listing_output = build_koshi_command_under_home(home_directory.path())
+        .arg("list-sessions")
+        .output()
+        .expect("the koshi binary runs");
+
+    assert_eq!(String::from_utf8_lossy(&listing_output.stderr), "");
+    assert_eq!(
+        String::from_utf8_lossy(&listing_output.stdout),
+        koshi::output::render_sessions(
+            &[SessionRow::from_session(
+                remote_session_row.session_id,
+                &remote_session_row.session_name,
+                Some("work".to_string()),
+            )],
+            koshi::cli::OutputFormat::Table
+        )
+    );
+    assert_eq!(
+        listing_output.status.code(),
+        Some(CliExitCode::Success.get_exit_code())
+    );
+    let stored_server = ServerStore::load_server_store_from_path(&resolve_server_store_path(
+        &resolve_data_directory_under_home(home_directory.path()),
+    ))
+    .expect("the saved-server store is read")
+    .saved_servers
+    .remove(0);
+    assert_eq!(
+        stored_server.list_addresses_in_dial_order(),
+        vec![answering_server_address, "127.0.0.1:1".to_string()]
+    );
+}
+
+#[test]
 fn list_sessions_asks_the_first_16_saved_servers_and_names_how_many_are_saved() {
     let saved_servers: Vec<SavedServer> = (1..=17)
         .map(|server_number| {
@@ -253,7 +321,9 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
             r#"[
   {{
     "server_name": "work",
-    "server_address": "{answering_server_address}",
+    "server_addresses": [
+      "{answering_server_address}"
+    ],
     "certificate_fingerprint": "sha256:{answering_server_certificate_fingerprint}",
     "last_used_at": null
   }}
@@ -320,19 +390,25 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
             r#"[
   {{
     "server_name": null,
-    "server_address": "127.0.0.1:1",
+    "server_addresses": [
+      "127.0.0.1:1"
+    ],
     "certificate_fingerprint": null,
     "last_used_at": null
   }},
   {{
     "server_name": null,
-    "server_address": "127.0.0.1:2",
+    "server_addresses": [
+      "127.0.0.1:2"
+    ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
     "last_used_at": null
   }},
   {{
     "server_name": "work",
-    "server_address": "127.0.0.1:3",
+    "server_addresses": [
+      "127.0.0.1:3"
+    ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
     "last_used_at": null
   }}

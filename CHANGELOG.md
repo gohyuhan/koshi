@@ -2,6 +2,12 @@
 
 Notable user-facing changes are recorded here.
 
+## v0.8.0
+
+- A saved server holds up to 16 addresses, such as a home address and a VPN address. Each connection tries them until one answers, and an attached terminal reconnects through whichever address works.
+- A terminal attached to another machine continues in the new koshi after an update, as the same client, when the old one can no longer connect.
+- **Before you update from v0.7.0:** close the terminals that are attached to another machine. The update converts the saved servers, and a v0.7.0 terminal that is still open cannot reconnect after its connection drops. The session keeps running: attach again once both machines run v0.8.0.
+
 ## v0.7.0
 
 - Floating panes hold split layouts: pane commands work inside a floating pane, a whole floating pane docks into a tab, and one pane undocks out of it. A floating pane sizes to the clients that show it.

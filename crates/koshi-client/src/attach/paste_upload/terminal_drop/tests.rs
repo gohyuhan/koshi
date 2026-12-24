@@ -15,7 +15,7 @@ use koshi_renderer::file_upload_card::FileUploadCardKind;
 
 use super::*;
 use crate::attach::paste_upload::{PasteClass, PasteUploadEvent, RemoteSession, UploadDestination};
-use crate::attach::tests::build_test_uplink;
+use crate::attach::tests::{build_test_server_handle, build_test_uplink};
 use crate::attach::{build_incoming_channel, handle_host_drag_and_drop, Incoming};
 use crate::input::InputReadStamp;
 use crate::tests::{build_input_read_stamp, build_test_client};
@@ -40,7 +40,7 @@ impl TestDropUplink {
         let session_id = SessionId::new();
         uplink.paste_upload = PasteUpload::from_destination(
             Some(UploadDestination::Remote(RemoteSession {
-                server_address: "host:7654".to_string(),
+                saved_server_handle: build_test_server_handle("host:7654"),
                 session_id,
             })),
             incoming_sender,
@@ -141,7 +141,7 @@ fn a_paste_upload_registers_for_drops_only_with_an_upload_destination() {
     let session_id = SessionId::new();
     let mut remote_paste_upload = PasteUpload::from_destination(
         Some(UploadDestination::Remote(RemoteSession {
-            server_address: "host:7654".to_string(),
+            saved_server_handle: build_test_server_handle("host:7654"),
             session_id,
         })),
         build_incoming_channel().0,

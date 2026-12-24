@@ -759,7 +759,7 @@ fn run_download_attempt(
     remote_link_timeout_ms: u32,
 ) -> Result<Vec<String>, DownloadAttemptError> {
     let (mut frame_reader, frame_writer) = open_ticket_transfer_connection(
-        &remote_session.server_address,
+        &remote_session.saved_server_handle,
         &SessionSelector::SessionId(remote_session.session_id),
         transfer_ticket,
         Duration::from_millis(u64::from(remote_link_timeout_ms)),

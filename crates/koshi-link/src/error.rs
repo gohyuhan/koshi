@@ -48,6 +48,15 @@ pub enum CliError {
     /// this build writes. `detail` is the sentence the read failure gave.
     #[error("IPC unavailable: {detail}; the user who started it runs: koshi restart-servers")]
     PreviousReleaseServer { detail: String },
+    /// This koshi is older than what it has to work with: the server on
+    /// another machine speaks newer remote protocol versions only, or a newer
+    /// koshi wrote the saved servers.
+    #[error("{detail}")]
+    OutdatedKoshi { detail: String },
+    /// The server on another machine speaks remote protocol versions older than
+    /// every one this koshi speaks.
+    #[error("{detail}")]
+    OutdatedServer { detail: String },
     /// The session is replacing its process image: it refused the request with
     /// [`IpcErrorCode::Restarting`](koshi_ipc::protocol::IpcErrorCode::Restarting),
     /// or no endpoint file advertises it while its resume file is young. The
@@ -118,8 +127,9 @@ fn format_rejection_message(reason: RejectReason, help: Option<&str>) -> String 
 /// endpoint, a refused protocol version, a refused connection token, a server
 /// that koshi 0.1.0 to 0.4.0 started, a session that is restarting, a session
 /// or a router that did not answer in time, or a session that took a request
-/// and gave no answer exits 4, and a runtime error, a rejected command, or a
-/// failed update exits 1.
+/// and gave no answer exits 4, and a runtime error, a koshi or a server on
+/// another machine that is too old, a rejected command, or a failed update
+/// exits 1.
 impl From<&CliError> for CliExitCode {
     fn from(cli_error: &CliError) -> Self {
         match cli_error {
@@ -139,6 +149,8 @@ impl From<&CliError> for CliExitCode {
             | CliError::CommittedRequestUnanswered { .. } => CliExitCode::IpcUnavailable,
             CliError::SessionNotFound { .. } | CliError::NoSessions => CliExitCode::SessionNotFound,
             CliError::Runtime { .. }
+            | CliError::OutdatedKoshi { .. }
+            | CliError::OutdatedServer { .. }
             | CliError::CommandRejected { .. }
             | CliError::Update { .. } => CliExitCode::RuntimeAction,
             CliError::Interrupted { .. } => CliExitCode::Interrupted,

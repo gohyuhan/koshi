@@ -458,8 +458,8 @@ which `koshi share grant` prints on that machine.
 | `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
 | `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
 | `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
-| `koshi remote new` | Save a server, asking for its name, address, certificate fingerprint and secret |
-| `koshi remote edit <SERVER>` | Change one saved server's name, address, certificate fingerprint or secret |
+| `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
+| `koshi remote edit <SERVER>` | Change one saved server's name, addresses, certificate fingerprint or secret |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote forget <SERVER>` | Drop one saved server |
 | `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |

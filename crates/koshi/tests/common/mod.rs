@@ -44,7 +44,9 @@ use koshi_core::process::{ShellKind, SpawnSpec};
 use koshi_host::process_tree;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
-use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer, ServerStore};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequest, RouterRequestKind, RouterResponse,
@@ -1228,7 +1230,8 @@ pub fn build_saved_server(
 ) -> SavedServer {
     SavedServer {
         server_name: Some(server_name.to_string()),
-        server_address,
+        server_addresses: ServerAddresses::from_single_address(server_address),
+        last_reached_address: None,
         connection_token: ConnectionToken::from_secret("test-secret"),
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
@@ -1253,8 +1256,9 @@ pub fn write_saved_server_store(home_directory: &Path, saved_servers: Vec<SavedS
         .expect("the saved-server store is written");
 }
 
-/// The name, the address and the certificate fingerprint of each server the
-/// saved-server store under `home_directory` holds, in store order.
+/// The name, the addresses separated by `, ` and the certificate fingerprint of
+/// each server the saved-server store under `home_directory` holds, in store
+/// order.
 ///
 /// # Panics
 /// When the store cannot be read.
@@ -1270,7 +1274,7 @@ pub fn list_saved_server_records(
     .map(|saved_server| {
         (
             saved_server.server_name,
-            saved_server.server_address,
+            saved_server.server_addresses.to_string(),
             saved_server.certificate_fingerprint,
         )
     })

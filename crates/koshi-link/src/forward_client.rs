@@ -18,8 +18,8 @@ use koshi_ipc::forward_stream::{
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
-    open_remote_connection, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    open_remote_connection, ForwardCredential, ForwardReturn, OpenedRemoteConnection,
+    RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 
 use crate::remote_client::DIAL_TIMEOUT_DURATION;
@@ -155,14 +155,17 @@ pub enum ForwardReturnOutcome {
 /// session machine over one TLS link at a time.
 pub struct ForwardConnection {
     engine: ForwardStreamEngine,
-    server_address: String,
     expected_certificate_fingerprint: String,
     forward_resume_token: Mutex<ConnectionToken>,
+    /// The address the last dial, or the last return that resumed, opened on.
+    reached_address: Mutex<String>,
     link_generation: Mutex<u64>,
     return_lock: Mutex<()>,
 }
 
-/// Dial a forward connection to `server_address`.
+/// Dial a forward connection to the first of `server_addresses` that presents
+/// the expected certificate, as [`open_remote_connection`] states.
+/// `server_addresses` holds at least one `host:port`.
 ///
 /// `expected_certificate_fingerprint` is the fingerprint the server's
 /// certificate must have. `forward_credential` is the transfer ticket of a
@@ -174,7 +177,7 @@ pub struct ForwardConnection {
 /// [`ForwardDialError::UnexpectedFrame`] when the answer is no forward
 /// frame.
 pub fn dial_forward_connection(
-    server_address: &str,
+    server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     forward_credential: ForwardCredential,
 ) -> Result<ForwardConnection, ForwardDialError> {
@@ -184,8 +187,13 @@ pub fn dial_forward_connection(
         forward_credential,
         forward_return: None,
     };
-    let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
-        server_address,
+    let OpenedRemoteConnection {
+        frame_reader,
+        frame_writer,
+        opening_answer,
+        reached_address,
+    } = open_remote_connection(
+        server_addresses,
         expected_certificate_fingerprint,
         &hello_frame,
         DIAL_TIMEOUT_DURATION,
@@ -220,9 +228,9 @@ pub fn dial_forward_connection(
             };
             Ok(ForwardConnection {
                 engine,
-                server_address: server_address.to_string(),
                 expected_certificate_fingerprint: expected_certificate_fingerprint.to_string(),
                 forward_resume_token: Mutex::new(forward_resume_token),
+                reached_address: Mutex::new(reached_address),
                 link_generation: Mutex::new(link_generation),
                 return_lock: Mutex::new(()),
             })
@@ -242,7 +250,18 @@ impl ForwardConnection {
             .unwrap_or_else(|poison_error| poison_error.into_inner())
     }
 
-    /// Dial again after the link dropped: claim the next link generation,
+    /// The address the last dial, or the last return that resumed, opened on:
+    /// one of the `server_addresses` it was given.
+    #[must_use]
+    pub fn get_reached_address(&self) -> String {
+        self.reached_address
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .clone()
+    }
+
+    /// Dial `server_addresses` again after the link dropped, as
+    /// [`dial_forward_connection`] dials them: claim the next link generation,
     /// then present the resume token the last admitted answer carried and
     /// this side's stream resume: the resume counts of each stream it still
     /// holds, and the highest router stream id it has seen. One return
@@ -259,6 +278,7 @@ impl ForwardConnection {
     /// when the connection has ended or a return could not be prepared.
     pub fn return_after_drop(
         &self,
+        server_addresses: &[String],
         forward_credential: ForwardCredential,
     ) -> Result<ForwardReturnOutcome, ForwardDialError> {
         let _return_guard = self
@@ -291,8 +311,13 @@ impl ForwardConnection {
                 stream_resume,
             }),
         };
-        let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
-            &self.server_address,
+        let OpenedRemoteConnection {
+            frame_reader,
+            frame_writer,
+            opening_answer,
+            reached_address,
+        } = open_remote_connection(
+            server_addresses,
             &self.expected_certificate_fingerprint,
             &hello_frame,
             DIAL_TIMEOUT_DURATION,
@@ -334,6 +359,10 @@ impl ForwardConnection {
                         .lock()
                         .unwrap_or_else(|poison_error| poison_error.into_inner()) =
                         new_forward_resume_token;
+                    *self
+                        .reached_address
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner()) = reached_address;
                     Ok(ForwardReturnOutcome::Resumed)
                 }
                 None => {

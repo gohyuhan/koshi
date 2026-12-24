@@ -507,7 +507,6 @@ fn open_remote_attempt(
     };
     remote_client::open_remote_transfer(
         remote_link,
-        &saved_server_record.server_address,
         &SessionSelector::SessionId(first_session_row.session_id),
         link_timeout,
         |live_transfer_connection_count| {
@@ -573,14 +572,7 @@ fn wait_for_redial(
         _ => RedialSchedule::from_link_drop_at(ended_at),
     };
     eprintln!("koshi {verb_name}: {attempt_error}; dialing again");
-    let mut current_time = ended_at;
-    while !next_redial_schedule.start_due_dial(current_time) {
-        let Some(wakeup_duration) = next_redial_schedule.compute_next_wakeup(current_time) else {
-            break;
-        };
-        std::thread::sleep(wakeup_duration);
-        current_time = Instant::now();
-    }
+    next_redial_schedule.wait_for_next_dial();
     *redial_schedule = Some(next_redial_schedule);
     Ok(())
 }

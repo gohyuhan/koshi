@@ -717,17 +717,127 @@ pub fn connect_tcp_stream(
 /// 250 ms, the connection attempt delay RFC 8305 section 5 recommends.
 pub const CONNECTION_ATTEMPT_DELAY_DURATION: Duration = Duration::from_millis(250);
 
+/// Why [`run_staggered_attempts`] connected nothing.
+#[derive(Debug)]
+pub(crate) struct StaggeredAttemptsFailure<AttemptFailure> {
+    /// One entry per target, in the order of the targets: the failure of its
+    /// attempt, or `None` for an attempt that did not start or did not end
+    /// before the deadline.
+    pub(crate) attempt_failures: Vec<Option<AttemptFailure>>,
+    /// Whether the deadline passed. `false` when every attempt failed before
+    /// it.
+    pub(crate) has_deadline_passed: bool,
+}
+
+/// Run `attempt_connection` for each of `targets`, and hand back the index of
+/// the first target that connected, with its connection.
+///
+/// Each attempt runs on its own thread, and is given the time left until
+/// `deadline` when it starts. The attempts start in the order of `targets`:
+/// the next one starts when an attempt fails, or `attempt_delay` after the one
+/// before it started, whichever comes first. Every attempt already started
+/// keeps running. No attempt starts after one connected. A connection that
+/// opens after the first one is dropped.
+///
+/// `convert_thread_start_error` gives the failure of an attempt whose thread
+/// did not start.
+///
+/// Example: two targets, a delay of 250 ms, and a first target that never
+/// answers. The second attempt starts 250 ms in and connects, and the result
+/// names index 1.
+///
+/// # Errors
+/// [`StaggeredAttemptsFailure`] when every attempt failed, and when
+/// `deadline` passed first.
+pub(crate) fn run_staggered_attempts<Target, Connected, AttemptFailure>(
+    targets: Vec<Target>,
+    attempt_delay: Duration,
+    deadline: Instant,
+    convert_thread_start_error: fn(io::Error) -> AttemptFailure,
+    attempt_connection: impl Fn(&Target, Duration) -> Result<Connected, AttemptFailure>
+        + Send
+        + Sync
+        + 'static,
+) -> Result<(usize, Connected), StaggeredAttemptsFailure<AttemptFailure>>
+where
+    Target: Send + 'static,
+    Connected: Send + 'static,
+    AttemptFailure: Send + 'static,
+{
+    let attempt_connection = Arc::new(attempt_connection);
+    let (attempt_result_sender, attempt_result_receiver) = mpsc::channel();
+    let mut attempt_failures: Vec<Option<AttemptFailure>> = targets.iter().map(|_| None).collect();
+    let mut waiting_targets = targets.into_iter().enumerate().peekable();
+    let mut running_attempt_count = 0;
+    let mut next_attempt_at = Instant::now();
+    loop {
+        let current_time = Instant::now();
+        let remaining_duration = deadline.saturating_duration_since(current_time);
+        if remaining_duration.is_zero() {
+            return Err(StaggeredAttemptsFailure {
+                attempt_failures,
+                has_deadline_passed: true,
+            });
+        }
+        if current_time >= next_attempt_at {
+            if let Some((target_index, target)) = waiting_targets.next() {
+                let thread_attempt_connection = Arc::clone(&attempt_connection);
+                let thread_attempt_result_sender = attempt_result_sender.clone();
+                let attempt_thread = std::thread::Builder::new()
+                    .name("koshi-dial".to_string())
+                    .spawn(move || {
+                        let attempt_result = thread_attempt_connection(&target, remaining_duration);
+                        let _ = thread_attempt_result_sender.send((target_index, attempt_result));
+                    });
+                if let Err(thread_start_error) = attempt_thread {
+                    let _ = attempt_result_sender.send((
+                        target_index,
+                        Err(convert_thread_start_error(thread_start_error)),
+                    ));
+                }
+                running_attempt_count += 1;
+                next_attempt_at = current_time + attempt_delay;
+                continue;
+            }
+        }
+        if running_attempt_count == 0 && waiting_targets.peek().is_none() {
+            return Err(StaggeredAttemptsFailure {
+                attempt_failures,
+                has_deadline_passed: false,
+            });
+        }
+        let wait_until = if waiting_targets.peek().is_some() {
+            next_attempt_at.min(deadline)
+        } else {
+            deadline
+        };
+        match attempt_result_receiver
+            .recv_timeout(wait_until.saturating_duration_since(current_time))
+        {
+            Ok((target_index, Ok(connected))) => return Ok((target_index, connected)),
+            Ok((target_index, Err(attempt_failure))) => {
+                running_attempt_count -= 1;
+                next_attempt_at = Instant::now();
+                if next_attempt_at < deadline {
+                    attempt_failures[target_index] = Some(attempt_failure);
+                }
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
 /// Connect to the first of `resolved_server_addresses` that accepts before
 /// `deadline`, and hand back that socket with the address it reached.
 ///
 /// The addresses are dialled in the order RFC 8305 section 4 gives: the family
-/// of the first address first, then the two families taking turns. Each dial
-/// runs on its own thread. The next dial starts when the one before it fails,
-/// or [`CONNECTION_ATTEMPT_DELAY_DURATION`] after it started, whichever comes
-/// first, and every dial already started keeps running. The first socket that
-/// connects is handed back with `TCP_NODELAY` set: each write goes out at
-/// once, without waiting for the peer to acknowledge the write before it
-/// (Nagle's algorithm). A socket that connects after it is closed.
+/// of the first address first, then the two families taking turns. The next
+/// dial starts when a dial fails, or [`CONNECTION_ATTEMPT_DELAY_DURATION`]
+/// after the one before it started, whichever comes first
+/// (`run_staggered_attempts`). The first socket that connects is handed back
+/// with `TCP_NODELAY` set: each write goes out at once, without waiting for the
+/// peer to acknowledge the write before it (Nagle's algorithm). A socket that
+/// connects after it is closed.
 ///
 /// Example: `laptop.example:7654` gives `[2001:db8::20]:7654` and
 /// `192.0.2.20:7654`, and nothing answers on IPv6. The IPv4 dial starts
@@ -751,68 +861,34 @@ pub fn connect_first_reachable_address(
     deadline: Instant,
 ) -> Result<(TcpStream, SocketAddr), IpcError> {
     let dial_addresses = order_addresses_by_family(resolved_server_addresses);
-    let (dial_result_sender, dial_result_receiver) = mpsc::channel();
-    let mut next_dial_index = 0;
-    let mut running_dial_count = 0;
-    let mut next_dial_at = Instant::now();
-    let mut first_address_failure: Option<io::Error> = None;
-    loop {
-        let current_time = Instant::now();
-        let remaining_duration = deadline.saturating_duration_since(current_time);
-        if remaining_duration.is_zero() {
-            return Err(IpcError::ConnectTimedOut {
-                server_address: server_address.to_string(),
-            });
-        }
-        if next_dial_index < dial_addresses.len() && current_time >= next_dial_at {
-            let dial_address = dial_addresses[next_dial_index];
-            let dial_index = next_dial_index;
-            let thread_dial_result_sender = dial_result_sender.clone();
-            let dial_thread = std::thread::Builder::new()
-                .name("koshi-dial".to_string())
-                .spawn(move || {
-                    let dial_result = connect_tcp_stream(&dial_address, remaining_duration);
-                    let _ = thread_dial_result_sender.send((dial_index, dial_address, dial_result));
-                });
-            if let Err(thread_start_error) = dial_thread {
-                let _ =
-                    dial_result_sender.send((dial_index, dial_address, Err(thread_start_error)));
-            }
-            running_dial_count += 1;
-            next_dial_index += 1;
-            next_dial_at = current_time + CONNECTION_ATTEMPT_DELAY_DURATION;
-            continue;
-        }
-        if running_dial_count == 0 {
-            let first_address_error =
-                first_address_failure.expect("the dial to the first address failed");
-            return Err(convert_dial_error(server_address, &first_address_error));
-        }
-        let wait_until = if next_dial_index < dial_addresses.len() {
-            next_dial_at.min(deadline)
-        } else {
-            deadline
-        };
-        match dial_result_receiver.recv_timeout(wait_until.saturating_duration_since(current_time))
-        {
-            Ok((_, dial_address, Ok(socket))) => {
-                socket.set_nodelay(true).map_err(|nodelay_error| {
-                    IpcError::Transport {
-                        error_detail: format!(
-                            "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
-                        ),
-                    }
+    let dial_result = run_staggered_attempts(
+        dial_addresses.clone(),
+        CONNECTION_ATTEMPT_DELAY_DURATION,
+        deadline,
+        |thread_start_error| thread_start_error,
+        connect_tcp_stream,
+    );
+    match dial_result {
+        Ok((dial_index, socket)) => {
+            socket
+                .set_nodelay(true)
+                .map_err(|nodelay_error| IpcError::Transport {
+                    error_detail: format!(
+                        "the connection to {server_address} refused TCP_NODELAY: {nodelay_error}"
+                    ),
                 })?;
-                return Ok((socket, dial_address));
-            }
-            Ok((dial_index, _, Err(dial_error))) => {
-                running_dial_count -= 1;
-                next_dial_at = Instant::now();
-                if dial_index == 0 {
-                    first_address_failure = Some(dial_error);
+            Ok((socket, dial_addresses[dial_index]))
+        }
+        Err(dial_failure) => {
+            let first_address_error = dial_failure.attempt_failures.into_iter().next().flatten();
+            match first_address_error {
+                Some(first_address_error) if !dial_failure.has_deadline_passed => {
+                    Err(convert_dial_error(server_address, &first_address_error))
                 }
+                _ => Err(IpcError::ConnectTimedOut {
+                    server_address: server_address.to_string(),
+                }),
             }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
     }
 }
@@ -3738,7 +3814,7 @@ fn is_no_listener_error(io_error: &io::Error) -> bool {
 /// [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) or
 /// [`NotConnected`](io::ErrorKind::NotConnected) (`ENOTCONN`, `Socket is not
 /// connected`).
-pub(crate) fn is_peer_gone_error(io_error: &io::Error) -> bool {
+pub fn is_peer_gone_error(io_error: &io::Error) -> bool {
     matches!(
         io_error.kind(),
         io::ErrorKind::UnexpectedEof

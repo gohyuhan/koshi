@@ -18,7 +18,10 @@ fn make_temp_directory() -> PathBuf {
 fn make_shared(state_directory: &Path, write_verifier: u64) -> SharedServer {
     let saved_server = koshi_ipc::remote_servers::SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: "desk.server:7654".to_string(),
+        server_addresses: koshi_ipc::remote_servers::ServerAddresses::from_single_address(
+            "desk.server:7654".to_string(),
+        ),
+        last_reached_address: None,
         connection_token: koshi_ipc::protocol::ConnectionToken::from_secret("a secret"),
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: std::time::SystemTime::UNIX_EPOCH,
