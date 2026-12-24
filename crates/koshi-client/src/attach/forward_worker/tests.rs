@@ -11,6 +11,7 @@ use std::time::Duration;
 use koshi_link::forward_client::port_lock::ForwardPortLock;
 
 use super::*;
+use crate::attach::tests::build_test_server_handle;
 
 /// An address where no server listens.
 const UNREACHABLE_SERVER_ADDRESS: &str = "127.0.0.1:1";
@@ -22,7 +23,7 @@ const MAX_JOB_WAIT_DURATION: Duration = Duration::from_secs(30);
 /// `port_lock_directory`.
 fn build_unreachable_carrier(port_lock_directory: &Path) -> AttachedForwardCarrier {
     AttachedForwardCarrier::new(
-        UNREACHABLE_SERVER_ADDRESS.to_string(),
+        build_test_server_handle(UNREACHABLE_SERVER_ADDRESS),
         "test-fingerprint".to_string(),
         port_lock_directory.to_path_buf(),
     )
@@ -425,7 +426,7 @@ fn wait_for_accepted_count(accepted_count: &AtomicUsize, expected_count: usize) 
 fn read_closing_listener_start_failure_text(listener_address: &str) -> String {
     let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let start_outcome = AttachedForwardCarrier::new(
-        listener_address.to_string(),
+        build_test_server_handle(listener_address),
         "test-fingerprint".to_string(),
         port_lock_directory.path().to_path_buf(),
     )
@@ -450,7 +451,7 @@ fn a_transport_failure_dials_again_by_itself_while_the_attach_link_stands() {
     let (incoming_sender, incoming_receiver) = std::sync::mpsc::sync_channel(64);
     let job_sender = spawn_forward_worker(
         AttachedForwardCarrier::new(
-            listener_address,
+            build_test_server_handle(&listener_address),
             "test-fingerprint".to_string(),
             port_lock_directory.path().to_path_buf(),
         ),
@@ -495,7 +496,7 @@ fn a_lost_attach_link_clears_the_retry_and_schedules_none_after_a_failure() {
     let (listener_address, accepted_count) = start_closing_listener();
     let (mut forward_worker, _incoming_receiver) = build_test_forward_worker(
         AttachedForwardCarrier::new(
-            listener_address,
+            build_test_server_handle(&listener_address),
             "test-fingerprint".to_string(),
             port_lock_directory.path().to_path_buf(),
         ),

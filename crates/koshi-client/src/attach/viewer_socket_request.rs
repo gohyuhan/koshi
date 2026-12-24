@@ -43,8 +43,8 @@ use koshi_ipc::transport::{Connection, ConnectionCloser};
 use koshi_ipc::viewer_socket_stream::{ViewerSocketFrame, MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT};
 
 use super::{
-    Home, Incoming, Uplink, ViewerSocketByteBudget, ViewerSocketBytePermit,
-    ViewerSocketStreamCancellation,
+    find_remote_server_config, Home, Incoming, Uplink, ViewerSocketByteBudget,
+    ViewerSocketBytePermit, ViewerSocketStreamCancellation,
 };
 use crate::{Client, ViewerSocketAnswer};
 
@@ -263,37 +263,33 @@ impl ViewerSocketRequests {
         {
             return;
         }
-        let server_address = match home {
-            Home::Remote { server_address, .. } => server_address.clone(),
-            Home::Local { .. } => {
-                send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
-                return;
-            }
+        let Home::Remote {
+            saved_server_handle,
+        } = home
+        else {
+            send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
+            return;
         };
-        let (server_reference, is_listed_for_sharing) = {
-            let remote_servers = &client.get_client_config().remote_servers;
-            let saved_server =
-                koshi_link::remote_client::find_saved_server_at_address(&server_address).ok();
-            let server_reference = saved_server
-                .as_ref()
-                .map(|saved_server| {
-                    saved_server
-                        .server_name
-                        .clone()
-                        .unwrap_or_else(|| saved_server.server_address.clone())
-                })
-                .unwrap_or_else(|| server_address.clone());
-            let matching_remote_server = remote_servers
-                .iter()
-                .find(|remote_server| remote_server.server_reference == server_reference);
-            let is_listed_for_sharing = matching_remote_server.is_some_and(|remote_server| {
-                remote_server
-                    .share_sockets
-                    .iter()
-                    .any(|shared| shared == &variable_name)
-            });
-            (server_reference, is_listed_for_sharing)
-        };
+        let server_name = saved_server_handle
+            .find_saved_server()
+            .ok()
+            .and_then(|saved_server| saved_server.server_name);
+        let server_addresses = saved_server_handle.get_known_addresses();
+        let remote_server_config = find_remote_server_config(
+            &client.get_client_config().remote_servers,
+            server_name.as_deref(),
+            &server_addresses,
+        );
+        let server_reference =
+            server_name.unwrap_or_else(|| server_addresses.get_first_address().to_string());
+        let is_listed_for_sharing = remote_server_config.is_some_and(|remote_server_config| {
+            remote_server_config.share_sockets.contains(&variable_name)
+        });
+        // An answer that is saved goes into the block that names this server.
+        let config_server_reference = remote_server_config.map_or_else(
+            || server_reference.clone(),
+            |remote_server_config| remote_server_config.server_reference.clone(),
+        );
         let is_forward_ssh_agent_running = variable_name == "SSH_AUTH_SOCK"
             && self
                 .runtime_directory
@@ -315,7 +311,7 @@ impl ViewerSocketRequests {
         if is_listed_for_sharing || is_forward_ssh_agent_running {
             let forward_ssh_agent_server_reference = (is_forward_ssh_agent_running
                 && !is_listed_for_sharing)
-                .then(|| server_reference.clone());
+                .then_some(server_reference);
             self.spawn_local_socket_connect(
                 uplink,
                 connection_index,
@@ -332,7 +328,7 @@ impl ViewerSocketRequests {
         client.post_viewer_socket_request_notification(
             pane_id,
             &variable_name,
-            &server_reference,
+            &config_server_reference,
             viewer_socket_request_id,
             SystemTime::now(),
         );
@@ -341,7 +337,7 @@ impl ViewerSocketRequests {
             WaitingViewerSocket {
                 connection_index,
                 variable_name,
-                server_reference,
+                server_reference: config_server_reference,
                 question_deadline: Instant::now() + VIEWER_SOCKET_ANSWER_TIMEOUT,
             },
         );

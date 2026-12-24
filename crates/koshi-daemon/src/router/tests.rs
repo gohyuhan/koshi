@@ -7928,7 +7928,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     // The first connection attaches to the session through the router's
     // bridge.
     let attaching_connection = remote_client::connect_remote_server(
-        &remote_listen_address.to_string(),
+        &[remote_listen_address.to_string()],
         &connection_token,
         None,
         &certificate_fingerprint,
@@ -7958,7 +7958,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
 
     // The second connection lists the sessions and keeps the connection open.
     let mut listing_connection = remote_client::connect_remote_server(
-        &remote_listen_address.to_string(),
+        &[remote_listen_address.to_string()],
         &connection_token,
         None,
         &certificate_fingerprint,
@@ -8577,17 +8577,21 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: ConnectionToken::generate(),
     };
-    let (_frame_reader, _frame_writer, remote_server_response) =
-        remote_wire::open_remote_connection(
-            &remote_listen_address.to_string(),
-            &certificate_fingerprint,
-            &hello_frame,
-            DIAL_TIMEOUT_DURATION,
-            None,
-            None,
-            || {},
-        )
-        .expect("the server answers the opening frame");
+    let remote_wire::OpenedRemoteConnection {
+        frame_reader: _frame_reader,
+        frame_writer: _frame_writer,
+        opening_answer: remote_server_response,
+        ..
+    } = remote_wire::open_remote_connection(
+        &[remote_listen_address.to_string()],
+        &certificate_fingerprint,
+        &hello_frame,
+        DIAL_TIMEOUT_DURATION,
+        None,
+        None,
+        || {},
+    )
+    .expect("the server answers the opening frame");
 
     let RemoteServerFrame::Refused {
         message,
@@ -8683,17 +8687,21 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
-    let (_frame_reader, _frame_writer, remote_server_response) =
-        remote_wire::open_remote_connection(
-            &remote_listen_address.to_string(),
-            &certificate_fingerprint,
-            &hello_frame,
-            DIAL_TIMEOUT_DURATION,
-            None,
-            None,
-            || {},
-        )
-        .expect("the server answers the opening frame");
+    let remote_wire::OpenedRemoteConnection {
+        frame_reader: _frame_reader,
+        frame_writer: _frame_writer,
+        opening_answer: remote_server_response,
+        ..
+    } = remote_wire::open_remote_connection(
+        &[remote_listen_address.to_string()],
+        &certificate_fingerprint,
+        &hello_frame,
+        DIAL_TIMEOUT_DURATION,
+        None,
+        None,
+        || {},
+    )
+    .expect("the server answers the opening frame");
 
     assert_eq!(
         remote_server_response,
@@ -13444,7 +13452,10 @@ fn session_folder_open_completion_answers_every_open_waiter() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = koshi_ipc::remote_servers::SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: "127.0.0.1:1".to_string(),
+        server_addresses: koshi_ipc::remote_servers::ServerAddresses::from_single_address(
+            "127.0.0.1:1".to_string(),
+        ),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
@@ -13491,7 +13502,10 @@ fn session_folder_open_completion_answers_close_during_open() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = koshi_ipc::remote_servers::SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: "127.0.0.1:1".to_string(),
+        server_addresses: koshi_ipc::remote_servers::ServerAddresses::from_single_address(
+            "127.0.0.1:1".to_string(),
+        ),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,

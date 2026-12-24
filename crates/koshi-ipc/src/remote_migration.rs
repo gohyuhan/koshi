@@ -1,4 +1,5 @@
-//! Convert format 1 remote files while their owning store is locked.
+//! Convert the remote files of older formats while their owning store is locked:
+//! format 1 of every file, and format 2 of the saved-server file.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -8,7 +9,9 @@ use serde::Deserialize;
 
 use crate::error::{IpcError, RemoteFile};
 use crate::protocol::ConnectionToken;
-use crate::remote_servers::{SavedServer, ServerStore, SERVER_STORE_FORMAT};
+use crate::remote_servers::{
+    refuse_newer_server_store, SavedServer, ServerAddresses, ServerStore, SERVER_STORE_FORMAT,
+};
 use crate::remote_state::{
     build_unreadable_remote_file_error, CertificateFile, RemoteAccessRecord,
     CERTIFICATE_FILE_FORMAT, REMOTE_ACCESS_RECORD_FILE_FORMAT,
@@ -53,11 +56,11 @@ struct PreviousTokenStore {
     records: Vec<PreviousTokenRecord>,
 }
 
-/// One previous saved server, with its original secret and certificate
+/// One format 1 saved server, with its original secret and certificate
 /// fingerprint.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PreviousSavedServer {
+struct Format1SavedServer {
     name: Option<String>,
     address: String,
     secret: ConnectionToken,
@@ -67,12 +70,25 @@ struct PreviousSavedServer {
     last_used_at: Option<SystemTime>,
 }
 
-/// The previous saved-server store.
+/// The format 1 saved-server store.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PreviousServerStore {
+struct Format1ServerStore {
     format: u32,
-    records: Vec<PreviousSavedServer>,
+    records: Vec<Format1SavedServer>,
+}
+
+/// One format 2 saved server, which holds one address.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Format2SavedServer {
+    server_name: Option<String>,
+    server_address: String,
+    connection_token: ConnectionToken,
+    #[serde(default)]
+    certificate_fingerprint: Option<String>,
+    added_at: SystemTime,
+    last_used_at: Option<SystemTime>,
 }
 
 /// Read the format 1 file at `remote_file_path` that still needs converting.
@@ -245,36 +261,97 @@ pub fn load_token_store_for_diagnostics(data_directory: &Path) -> Result<TokenSt
     }
 }
 
-/// Convert the saved-server file while its store lock is held.
+/// Convert the saved-server file while its store lock is held. A missing file
+/// and a file at the current format stay as they are.
+///
+/// A format 1 file and a format 2 file hold one address for each server, which
+/// becomes the server's only address. The name, the secret, the fingerprint and
+/// both times stay.
 ///
 /// # Errors
-/// Reports an unreadable source or a failed atomic replacement.
+/// [`IpcError::RemoteFileFromNewerKoshi`] for a store of a format higher than
+/// [`SERVER_STORE_FORMAT`]. Reports an unreadable source, another format this
+/// build does not convert, or a failed atomic replacement. The file stays as it
+/// was.
 pub fn migrate_saved_server_file(server_store_path: &Path) -> Result<(), IpcError> {
-    if let Some(previous_server_store) = load_previous_file::<ServerStore, PreviousServerStore>(
-        RemoteFile::SavedServers,
-        server_store_path,
-        |server_store| server_store.store_format,
-        |previous_server_store| previous_server_store.format,
-        SERVER_STORE_FORMAT,
-    )? {
-        ServerStore {
-            store_format: SERVER_STORE_FORMAT,
-            saved_servers: previous_server_store
+    let saved_servers = match load_format_2_saved_servers(server_store_path)? {
+        Some(format_2_saved_servers) => format_2_saved_servers
+            .into_iter()
+            .map(|saved_server| SavedServer {
+                server_name: saved_server.server_name,
+                server_addresses: ServerAddresses::from_single_address(saved_server.server_address),
+                last_reached_address: None,
+                connection_token: saved_server.connection_token,
+                certificate_fingerprint: saved_server.certificate_fingerprint,
+                added_at: saved_server.added_at,
+                last_used_at: saved_server.last_used_at,
+            })
+            .collect(),
+        None => {
+            let format_1_server_store = load_previous_file::<ServerStore, Format1ServerStore>(
+                RemoteFile::SavedServers,
+                server_store_path,
+                |server_store| server_store.store_format,
+                |format_1_server_store| format_1_server_store.format,
+                SERVER_STORE_FORMAT,
+            )?;
+            let Some(format_1_server_store) = format_1_server_store else {
+                return Ok(());
+            };
+            format_1_server_store
                 .records
                 .into_iter()
-                .map(|previous_saved_server| SavedServer {
-                    server_name: previous_saved_server.name,
-                    server_address: previous_saved_server.address,
-                    connection_token: previous_saved_server.secret,
-                    certificate_fingerprint: previous_saved_server.fingerprint,
-                    added_at: previous_saved_server.added_at,
-                    last_used_at: previous_saved_server.last_used_at,
+                .map(|saved_server| SavedServer {
+                    server_name: saved_server.name,
+                    server_addresses: ServerAddresses::from_single_address(saved_server.address),
+                    last_reached_address: None,
+                    connection_token: saved_server.secret,
+                    certificate_fingerprint: saved_server.fingerprint,
+                    added_at: saved_server.added_at,
+                    last_used_at: saved_server.last_used_at,
                 })
-                .collect(),
+                .collect()
         }
-        .write_server_store_to_path(server_store_path)?;
+    };
+    ServerStore {
+        store_format: SERVER_STORE_FORMAT,
+        saved_servers,
     }
-    Ok(())
+    .write_server_store_to_path(server_store_path)
+}
+
+/// The servers of the format 2 store at `server_store_path`, or `None` when the
+/// file is missing or does not say that it is format 2.
+///
+/// # Errors
+/// [`IpcError::RemoteFileFromNewerKoshi`] as [`refuse_newer_server_store`]
+/// states. [`IpcError::RemoteFileUnreadable`] for a file that cannot be read,
+/// and for one that says it is format 2 and whose servers do not decode as
+/// format 2.
+fn load_format_2_saved_servers(
+    server_store_path: &Path,
+) -> Result<Option<Vec<Format2SavedServer>>, IpcError> {
+    let build_refusal = |error_detail: String| {
+        build_unreadable_remote_file_error(
+            RemoteFile::SavedServers,
+            server_store_path,
+            error_detail,
+        )
+    };
+    let server_store_bytes = match std::fs::read(server_store_path) {
+        Ok(server_store_bytes) => server_store_bytes,
+        Err(read_error) if read_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(read_error) => return Err(build_refusal(read_error.to_string())),
+    };
+    refuse_newer_server_store(server_store_path, &server_store_bytes)?;
+    let mut store_document = match serde_json::from_slice::<serde_json::Value>(&server_store_bytes)
+    {
+        Ok(store_document) if store_document["store_format"] == 2 => store_document,
+        _ => return Ok(None),
+    };
+    serde_json::from_value(store_document["saved_servers"].take())
+        .map(Some)
+        .map_err(|decode_error| build_refusal(decode_error.to_string()))
 }
 
 #[cfg(test)]

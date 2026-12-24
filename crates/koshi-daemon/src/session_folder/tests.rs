@@ -16,7 +16,7 @@ use koshi_ipc::forward_stream::{
     CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
 };
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
 use koshi_ipc::tls::{
     build_remote_crypto_provider, compute_certificate_fingerprint, run_tls_handshake,
@@ -33,7 +33,8 @@ const TEST_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef
 fn make_saved_server(certificate_fingerprint: Option<String>) -> SavedServer {
     SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: "127.0.0.1:4242".to_string(),
+        server_addresses: ServerAddresses::from_single_address("127.0.0.1:4242".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
@@ -366,7 +367,8 @@ fn spawn_fake_desk_with_path_attributes(
 fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
     SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: fake_desk.address.clone(),
+        server_addresses: ServerAddresses::from_single_address(fake_desk.address.clone()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some(fake_desk.certificate_fingerprint.clone()),
         added_at: SystemTime::UNIX_EPOCH,

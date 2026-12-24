@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 
 use crate::cli::{Cli, CliCommand, OutputFormat};
 
@@ -38,7 +38,8 @@ fn build_two_saved_server_records() -> Vec<SavedServer> {
     vec![
         SavedServer {
             server_name: Some("work".to_string()),
-            server_address: "laptop.local:7654".to_string(),
+            server_addresses: ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+            last_reached_address: None,
             connection_token: ConnectionToken::from_secret("f00d"),
             certificate_fingerprint: Some("aa".repeat(32)),
             added_at: build_test_system_time_at_seconds(10),
@@ -46,7 +47,8 @@ fn build_two_saved_server_records() -> Vec<SavedServer> {
         },
         SavedServer {
             server_name: None,
-            server_address: "192.0.2.4:7654".to_string(),
+            server_addresses: ServerAddresses::from_single_address("192.0.2.4:7654".to_string()),
+            last_reached_address: None,
             connection_token: ConnectionToken::from_secret("beef"),
             certificate_fingerprint: Some("bb".repeat(32)),
             added_at: build_test_system_time_at_seconds(30),
@@ -107,7 +109,7 @@ fn a_listing_renders_one_table_row_per_saved_server_with_an_absent_value_as_a_da
     assert_eq!(
         output::render_remote_list(&build_two_saved_server_records(), OutputFormat::Table),
         format!(
-            "name  address            fingerprint{}  last_used\n\
+            "name  addresses          fingerprint{}  last_used\n\
              work  laptop.local:7654  sha256:{}  1970-01-01T00:00:20Z\n\
              -     192.0.2.4:7654     sha256:{}  -\n",
             " ".repeat("sha256:".len() + 64 - "fingerprint".len()),
@@ -125,13 +127,17 @@ fn a_listing_renders_every_saved_server_as_json_with_the_time_the_table_prints()
             r#"[
   {{
     "server_name": "work",
-    "server_address": "laptop.local:7654",
+    "server_addresses": [
+      "laptop.local:7654"
+    ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": "1970-01-01T00:00:20Z"
   }},
   {{
     "server_name": null,
-    "server_address": "192.0.2.4:7654",
+    "server_addresses": [
+      "192.0.2.4:7654"
+    ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": null
   }}
@@ -139,6 +145,41 @@ fn a_listing_renders_every_saved_server_as_json_with_the_time_the_table_prints()
 "#,
             "aa".repeat(32),
             "bb".repeat(32)
+        )
+    );
+}
+
+#[test]
+fn a_listing_renders_every_address_of_a_server_in_the_order_the_user_gave() {
+    let mut saved_server = build_two_saved_server_records().remove(0);
+    saved_server.server_addresses = build_two_server_addresses();
+    saved_server.last_reached_address = Some("100.101.102.103:7654".to_string());
+
+    assert_eq!(
+        output::render_remote_list(std::slice::from_ref(&saved_server), OutputFormat::Table),
+        format!(
+            "name  addresses                                fingerprint{}  last_used\n\
+             work  laptop.local:7654, 100.101.102.103:7654  sha256:{}  1970-01-01T00:00:20Z\n",
+            " ".repeat("sha256:".len() + 64 - "fingerprint".len()),
+            "aa".repeat(32),
+        )
+    );
+    assert_eq!(
+        output::render_remote_list(std::slice::from_ref(&saved_server), OutputFormat::Json),
+        format!(
+            r#"[
+  {{
+    "server_name": "work",
+    "server_addresses": [
+      "laptop.local:7654",
+      "100.101.102.103:7654"
+    ],
+    "certificate_fingerprint": "sha256:{}",
+    "last_used_at": "1970-01-01T00:00:20Z"
+  }}
+]
+"#,
+            "aa".repeat(32)
         )
     );
 }
@@ -175,15 +216,26 @@ fn a_listing_never_prints_a_saved_secret_in_either_format() {
 fn an_empty_listing_is_the_header_row_alone_and_an_empty_json_array() {
     assert_eq!(
         output::render_remote_list(&[], OutputFormat::Table),
-        "name  address  fingerprint  last_used\n"
+        "name  addresses  fingerprint  last_used\n"
     );
     assert_eq!(output::render_remote_list(&[], OutputFormat::Json), "[]\n");
+}
+
+/// The addresses `laptop.local:7654` and `100.101.102.103:7654`.
+fn build_two_server_addresses() -> ServerAddresses {
+    ServerAddresses::try_from(vec![
+        "laptop.local:7654".to_string(),
+        "100.101.102.103:7654".to_string(),
+    ])
+    .expect("two addresses")
 }
 
 #[test]
 fn a_forget_names_the_address_it_dropped() {
     assert_eq!(
-        output::render_remote_forget("laptop.local:7654"),
+        output::render_remote_forget(&ServerAddresses::from_single_address(
+            "laptop.local:7654".to_string()
+        )),
         "forgot laptop.local:7654.\n"
     );
 }
@@ -191,7 +243,9 @@ fn a_forget_names_the_address_it_dropped() {
 #[test]
 fn a_replaced_secret_names_the_address_it_belongs_to() {
     assert_eq!(
-        output::render_remote_secret("laptop.local:7654"),
+        output::render_remote_secret(&ServerAddresses::from_single_address(
+            "laptop.local:7654".to_string()
+        )),
         "the secret for laptop.local:7654 was replaced.\n"
     );
 }
@@ -210,13 +264,15 @@ fn a_saved_server_is_found_by_its_name_and_by_its_address() {
     assert_eq!(
         find_saved_server(&server_store, "work")
             .expect("the name is saved")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "laptop.local:7654"
     );
     assert_eq!(
         find_saved_server(&server_store, "192.0.2.4:7654")
             .expect("the address is saved")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "192.0.2.4:7654"
     );
 }
@@ -259,7 +315,8 @@ fn a_word_naming_one_server_and_addressing_another_is_refused_as_ambiguous() {
     let server_store = build_server_store(vec![
         SavedServer {
             server_name: Some("desk:7654".to_string()),
-            server_address: "laptop.local:7654".to_string(),
+            server_addresses: ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+            last_reached_address: None,
             connection_token: ConnectionToken::from_secret("f00d"),
             certificate_fingerprint: Some("aa".repeat(32)),
             added_at: build_test_system_time_at_seconds(10),
@@ -267,7 +324,8 @@ fn a_word_naming_one_server_and_addressing_another_is_refused_as_ambiguous() {
         },
         SavedServer {
             server_name: None,
-            server_address: "desk:7654".to_string(),
+            server_addresses: ServerAddresses::from_single_address("desk:7654".to_string()),
+            last_reached_address: None,
             connection_token: ConnectionToken::from_secret("beef"),
             certificate_fingerprint: Some("bb".repeat(32)),
             added_at: build_test_system_time_at_seconds(20),
@@ -456,7 +514,8 @@ fn an_address_another_record_answers_to_is_refused_naming_the_edit_command() {
 fn build_new_saved_server_record() -> SavedServer {
     SavedServer {
         server_name: Some("desk".to_string()),
-        server_address: "desk.local:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("desk.local:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::from_secret("cafe"),
         certificate_fingerprint: Some("cc".repeat(32)),
         added_at: build_test_system_time_at_seconds(40),
@@ -478,7 +537,7 @@ fn a_new_record_joins_the_saved_servers_already_there() {
         settled_server_store
             .saved_servers
             .iter()
-            .map(|saved_server| saved_server.server_address.as_str())
+            .map(|saved_server| saved_server.server_addresses.get_first_address())
             .collect::<Vec<_>>(),
         vec!["laptop.local:7654", "192.0.2.4:7654", "desk.local:7654"]
     );
@@ -487,7 +546,8 @@ fn a_new_record_joins_the_saved_servers_already_there() {
 #[test]
 fn a_replaced_record_leaves_the_store_and_the_new_one_takes_its_place() {
     let mut moved_saved_server = build_two_saved_server_records().remove(0);
-    moved_saved_server.server_address = "desk.local:7655".to_string();
+    moved_saved_server.server_addresses =
+        ServerAddresses::from_single_address("desk.local:7655".to_string());
 
     let mut settled_server_store = build_server_store(build_two_saved_server_records());
     save_saved_server(&mut settled_server_store, &moved_saved_server, Some("work"))
@@ -499,7 +559,7 @@ fn a_replaced_record_leaves_the_store_and_the_new_one_takes_its_place() {
             .iter()
             .map(|saved_server| (
                 saved_server.server_name.as_deref(),
-                saved_server.server_address.as_str()
+                saved_server.server_addresses.get_first_address()
             ))
             .collect::<Vec<_>>(),
         vec![(None, "192.0.2.4:7654"), (Some("work"), "desk.local:7655")],
@@ -573,7 +633,8 @@ fn a_name_another_record_took_meanwhile_is_refused_and_changes_nothing() {
 #[test]
 fn an_address_another_record_took_meanwhile_is_refused_and_changes_nothing() {
     let mut taken_saved_server = build_new_saved_server_record();
-    taken_saved_server.server_address = "192.0.2.4:7654".to_string();
+    taken_saved_server.server_addresses =
+        ServerAddresses::from_single_address("192.0.2.4:7654".to_string());
     let mut server_store = build_server_store(build_two_saved_server_records());
 
     assert_eq!(
@@ -595,7 +656,8 @@ fn an_address_another_record_took_meanwhile_is_refused_and_changes_nothing() {
 #[test]
 fn a_replacement_refused_after_the_record_left_puts_every_saved_server_back() {
     let mut moved_saved_server = build_two_saved_server_records().remove(0);
-    moved_saved_server.server_address = "192.0.2.4:7654".to_string();
+    moved_saved_server.server_addresses =
+        ServerAddresses::from_single_address("192.0.2.4:7654".to_string());
     let mut server_store = build_server_store(build_two_saved_server_records());
 
     assert_eq!(
@@ -732,7 +794,8 @@ fn a_fingerprint_another_koshi_wrote_meanwhile_refuses_the_edit() {
 fn an_address_another_koshi_moved_meanwhile_refuses_the_edit() {
     let held_saved_server = build_two_saved_server_records().remove(0);
     let mut moved_server_records = build_two_saved_server_records();
-    moved_server_records[0].server_address = "laptop.local:7655".to_string();
+    moved_server_records[0].server_addresses =
+        ServerAddresses::from_single_address("laptop.local:7655".to_string());
 
     assert_eq!(
         find_unchanged_saved_server(
@@ -744,6 +807,49 @@ fn an_address_another_koshi_moved_meanwhile_refuses_the_edit() {
         .to_string(),
         "invalid arguments: work changed while the questions were open, so nothing \
          was saved; run `koshi remote edit work` again"
+    );
+}
+
+#[test]
+fn an_address_another_koshi_added_meanwhile_refuses_the_edit() {
+    let held_saved_server = build_two_saved_server_records().remove(0);
+    let mut extended_server_records = build_two_saved_server_records();
+    extended_server_records[0].server_addresses = build_two_server_addresses();
+
+    assert_eq!(
+        find_unchanged_saved_server(
+            &build_server_store(extended_server_records),
+            "work",
+            &held_saved_server,
+        )
+        .expect_err("it holds one more address now")
+        .to_string(),
+        "invalid arguments: work changed while the questions were open, so nothing \
+         was saved; run `koshi remote edit work` again"
+    );
+}
+
+#[test]
+fn a_replacement_whose_second_address_is_taken_is_refused_and_changes_nothing() {
+    let mut moved_saved_server = build_two_saved_server_records().remove(0);
+    moved_saved_server.server_addresses = ServerAddresses::try_from(vec![
+        "laptop.local:7654".to_string(),
+        "192.0.2.4:7654".to_string(),
+    ])
+    .expect("two addresses");
+    let mut server_store = build_server_store(build_two_saved_server_records());
+
+    assert_eq!(
+        save_saved_server(&mut server_store, &moved_saved_server, Some("work"))
+            .expect_err("the other saved server already answers to the second address")
+            .to_string(),
+        "invalid arguments: 192.0.2.4:7654 already answers for a saved server; \
+         run `koshi remote edit 192.0.2.4:7654` to change it"
+    );
+    assert_eq!(
+        server_store.saved_servers,
+        build_two_saved_server_records(),
+        "work is still saved"
     );
 }
 
@@ -786,7 +892,8 @@ fn a_name_another_koshi_changed_meanwhile_refuses_the_edit() {
 fn a_selector_that_answers_for_two_saved_servers_meanwhile_refuses_the_edit() {
     let held_saved_server = build_two_saved_server_records().remove(0);
     let mut ambiguous_server_records = build_two_saved_server_records();
-    ambiguous_server_records[1].server_address = "work".to_string();
+    ambiguous_server_records[1].server_addresses =
+        ServerAddresses::from_single_address("work".to_string());
 
     assert_eq!(
         find_unchanged_saved_server(

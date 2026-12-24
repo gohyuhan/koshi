@@ -27,11 +27,31 @@ fn build_timestamp(elapsed_seconds: u64) -> SystemTime {
 fn build_saved_server(server_name: Option<&str>, server_address: &str) -> SavedServer {
     SavedServer {
         server_name: server_name.map(str::to_string),
-        server_address: server_address.to_string(),
+        server_addresses: ServerAddresses::from_single_address(server_address.to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::from_secret("a secret"),
         certificate_fingerprint: Some("ab".repeat(32)),
         added_at: build_timestamp(100),
         last_used_at: None,
+    }
+}
+
+/// The addresses `server_addresses` names, in that order.
+fn build_server_addresses(server_addresses: &[&str]) -> ServerAddresses {
+    ServerAddresses::try_from(
+        server_addresses
+            .iter()
+            .map(|server_address| (*server_address).to_string())
+            .collect::<Vec<String>>(),
+    )
+    .expect("the addresses follow the rules")
+}
+
+/// A saved server at every address of `server_addresses`, named `server_name`.
+fn build_server_at(server_name: Option<&str>, server_addresses: &[&str]) -> SavedServer {
+    SavedServer {
+        server_addresses: build_server_addresses(server_addresses),
+        ..build_saved_server(server_name, server_addresses[0])
     }
 }
 
@@ -117,11 +137,11 @@ fn the_written_file_and_its_directory_are_private_to_the_owner() {
 }
 
 #[test]
-fn a_file_at_another_format_number_is_refused() {
+fn a_file_at_an_older_format_number_is_refused() {
     let test_directory = TempDir::new().expect("make a test directory");
     let server_store_path = resolve_server_store_path(test_directory.path());
     let mut store = build_single_server_store();
-    store.store_format = SERVER_STORE_FORMAT + 1;
+    store.store_format = SERVER_STORE_FORMAT - 1;
     store
         .write_server_store_to_path(&server_store_path)
         .expect("write the store");
@@ -133,21 +153,53 @@ fn a_file_at_another_format_number_is_refused() {
             "the saved servers file at {} is unreadable: format {} is not the \
              {SERVER_STORE_FORMAT} this build reads",
             server_store_path.display(),
-            SERVER_STORE_FORMAT + 1
+            SERVER_STORE_FORMAT - 1
         )
     );
+}
+
+#[test]
+fn a_store_from_a_newer_koshi_is_refused_by_its_format_number_whatever_its_other_fields() {
+    let test_directory = TempDir::new().expect("make a test directory");
+    let server_store_path = resolve_server_store_path(test_directory.path());
+    let newer_format = SERVER_STORE_FORMAT + 1;
+    std::fs::create_dir_all(server_store_path.parent().expect("the store's directory"))
+        .expect("make the store's directory");
+    for newer_store_json in [
+        format!(r#"{{"store_format":{newer_format},"saved_servers":[]}}"#),
+        format!(r#"{{"servers":{{"work":1}},"store_format":{newer_format}}}"#),
+    ] {
+        std::fs::write(&server_store_path, &newer_store_json).expect("write the store");
+        let IpcError::RemoteFileFromNewerKoshi {
+            remote_file,
+            remote_file_path,
+            found_format,
+            readable_format,
+        } = ServerStore::load_server_store_from_path(&server_store_path)
+            .expect_err("a newer format is refused")
+        else {
+            panic!("{newer_store_json} is a store from a newer koshi");
+        };
+        assert_eq!(remote_file, RemoteFile::SavedServers);
+        assert_eq!(remote_file_path, server_store_path.display().to_string());
+        assert_eq!(
+            (found_format, readable_format),
+            (newer_format, SERVER_STORE_FORMAT)
+        );
+    }
 }
 
 #[test]
 fn a_server_is_found_by_its_name_and_by_its_address() {
     let store = build_single_server_store();
     assert_eq!(
-        find_saved_server(&store, "work").map(|saved_server| saved_server.server_address.as_str()),
+        find_saved_server(&store, "work")
+            .map(|saved_server| saved_server.server_addresses.get_first_address()),
         Some("laptop.local:7654")
     );
     assert_eq!(
         find_saved_server(&store, "laptop.local:7654")
-            .map(|saved_server| saved_server.server_address.as_str()),
+            .map(|saved_server| saved_server.server_addresses.get_first_address()),
         Some("laptop.local:7654")
     );
     assert_eq!(store.find_saved_server("desk"), SavedServerLookup::NotSaved);
@@ -164,7 +216,8 @@ fn a_selector_that_is_one_record_s_name_and_another_s_address_is_neither() {
         .saved_servers
         .push(build_saved_server(Some("work"), "laptop.local:7654"));
     assert_eq!(
-        find_saved_server(&store, "work").map(|saved_server| saved_server.server_address.as_str()),
+        find_saved_server(&store, "work")
+            .map(|saved_server| saved_server.server_addresses.get_first_address()),
         None
     );
 }
@@ -180,11 +233,11 @@ fn saving_the_same_address_again_takes_the_place_of_the_old_record() {
 }
 
 #[test]
-fn forgetting_a_server_returns_its_address_and_drops_it() {
+fn forgetting_a_server_returns_its_record_and_drops_it() {
     let mut store = build_single_server_store();
     assert_eq!(
         store.forget_saved_server("work"),
-        Some("laptop.local:7654".to_string())
+        Some(build_saved_server(Some("work"), "laptop.local:7654"))
     );
     assert!(store.saved_servers.is_empty());
     assert_eq!(store.forget_saved_server("work"), None);
@@ -193,33 +246,32 @@ fn forgetting_a_server_returns_its_address_and_drops_it() {
 #[test]
 fn a_replaced_secret_lands_on_the_named_server() {
     let mut store = build_single_server_store();
-    assert_eq!(
-        store.set_connection_token("work", ConnectionToken::from_secret("a rotated secret")),
-        Some("laptop.local:7654".to_string())
-    );
+    assert!(store.set_connection_token("work", ConnectionToken::from_secret("a rotated secret")));
     assert_eq!(
         store.saved_servers[0].connection_token,
         ConnectionToken::from_secret("a rotated secret")
     );
-    assert_eq!(
-        store.set_connection_token("desk", ConnectionToken::from_secret("x")),
-        None
-    );
+    assert!(!store.set_connection_token("desk", ConnectionToken::from_secret("x")));
 }
 
 #[test]
-fn touching_a_server_stamps_its_last_used_time() {
-    let mut store = build_single_server_store();
-    store.mark_server_used("work", build_timestamp(500));
-    assert_eq!(
-        store.saved_servers[0].last_used_at,
-        Some(build_timestamp(500))
-    );
-    store.mark_server_used("desk", build_timestamp(900));
-    assert_eq!(
-        store.saved_servers[0].last_used_at,
-        Some(build_timestamp(500))
-    );
+fn marking_a_server_used_stamps_the_time_and_the_address_it_was_reached_at() {
+    let mut store = ServerStore::new();
+    let saved_server = build_server_at(Some("work"), &["192.0.2.20:7654", "laptop.local:7654"]);
+    store
+        .save_server(saved_server.clone())
+        .expect("a store with nothing in it takes any name");
+
+    store.mark_server_used("laptop.local:7654", build_timestamp(500));
+    let stamped_server = SavedServer {
+        last_used_at: Some(build_timestamp(500)),
+        last_reached_address: Some("laptop.local:7654".to_string()),
+        ..saved_server
+    };
+    assert_eq!(store.saved_servers, vec![stamped_server.clone()]);
+
+    store.mark_server_used("desk.local:7654", build_timestamp(900));
+    assert_eq!(store.saved_servers, vec![stamped_server]);
 }
 
 #[test]
@@ -257,7 +309,7 @@ fn a_record_carries_the_four_fields_a_listing_reports_and_the_secret_it_leaves_b
             "certificate_fingerprint",
             "connection_token",
             "last_used_at",
-            "server_address",
+            "server_addresses",
             "server_name"
         ]
     );
@@ -291,7 +343,7 @@ fn a_record_with_no_fingerprint_travels_without_the_field_and_reads_back() {
 fn a_file_written_when_every_record_carried_a_fingerprint_still_reads() {
     let previous_saved_server_json = serde_json::json!({
         "server_name": "work",
-        "server_address": "laptop.local:7654",
+        "server_addresses": ["laptop.local:7654"],
         "connection_token": "a secret",
         "certificate_fingerprint": "ab".repeat(32),
         "added_at": SystemTime::UNIX_EPOCH,
@@ -312,7 +364,8 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
     let mut store = ServerStore::new();
     store.saved_servers.push(SavedServer {
         server_name: Some("target.example:7654".to_string()),
-        server_address: "other.example:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("other.example:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
@@ -320,7 +373,8 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
     });
     store.saved_servers.push(SavedServer {
         server_name: None,
-        server_address: "target.example:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("target.example:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("bb".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
@@ -334,10 +388,7 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
     );
     assert_eq!(store.forget_saved_server("target.example:7654"), None);
     assert_eq!(store.saved_servers.len(), 2, "and it removed nothing");
-    assert_eq!(
-        store.set_connection_token("target.example:7654", ConnectionToken::generate()),
-        None
-    );
+    assert!(!store.set_connection_token("target.example:7654", ConnectionToken::generate()));
 }
 
 #[test]
@@ -346,7 +397,8 @@ fn a_selector_matching_one_record_by_both_its_name_and_its_address_is_that_recor
     let mut store = ServerStore::new();
     store.saved_servers.push(SavedServer {
         server_name: Some("desk.local:7654".to_string()),
-        server_address: "desk.local:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("desk.local:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("cc".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
@@ -355,7 +407,10 @@ fn a_selector_matching_one_record_by_both_its_name_and_its_address_is_that_recor
 
     let found_saved_server =
         find_saved_server(&store, "desk.local:7654").expect("one record answers both ways");
-    assert_eq!(found_saved_server.server_address, "desk.local:7654");
+    assert_eq!(
+        found_saved_server.server_addresses.get_first_address(),
+        "desk.local:7654"
+    );
 }
 
 #[test]
@@ -363,7 +418,8 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
     let mut store = ServerStore::new();
     store.saved_servers.push(SavedServer {
         server_name: Some("work".to_string()),
-        server_address: "desk.local:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("desk.local:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("dd".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
@@ -371,7 +427,8 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
     });
     store.saved_servers.push(SavedServer {
         server_name: None,
-        server_address: "laptop.local:7654".to_string(),
+        server_addresses: ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+        last_reached_address: None,
         connection_token: ConnectionToken::generate(),
         certificate_fingerprint: Some("ee".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
@@ -381,13 +438,15 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
     assert_eq!(
         find_saved_server(&store, "work")
             .expect("the named record")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "desk.local:7654"
     );
     assert_eq!(
         find_saved_server(&store, "laptop.local:7654")
             .expect("the addressed record")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "laptop.local:7654"
     );
 }
@@ -431,7 +490,10 @@ fn a_name_another_machine_holds_is_refused_rather_than_doubled() {
         .expect_err("a second machine cannot take the name");
 
     assert_eq!(save_refusal.server_name, "work");
-    assert_eq!(save_refusal.server_address, "desk.local:7654");
+    assert_eq!(
+        save_refusal.server_addresses.get_first_address(),
+        "desk.local:7654"
+    );
     assert_eq!(
         save_refusal.to_string(),
         "the name work already belongs to desk.local:7654; run `koshi remote forget work` \
@@ -441,7 +503,8 @@ fn a_name_another_machine_holds_is_refused_rather_than_doubled() {
     assert_eq!(
         find_saved_server(&store, "work")
             .expect("the name still answers")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "desk.local:7654",
         "for the machine that had it"
     );
@@ -460,12 +523,13 @@ fn a_name_another_machine_already_answers_to_by_address_is_refused() {
         .expect_err("a word another record answers to cannot be taken as a name");
 
     assert_eq!(save_refusal.server_name, "work");
-    assert_eq!(save_refusal.server_address, "work");
+    assert_eq!(save_refusal.server_addresses.get_first_address(), "work");
     assert_eq!(store.saved_servers.len(), 1, "and nothing was added");
     assert_eq!(
         find_saved_server(&store, "work")
             .expect("the word still answers")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "work",
         "for the machine that had it"
     );
@@ -484,12 +548,16 @@ fn an_address_another_machine_already_answers_to_by_name_is_refused() {
         .expect_err("a word another record answers to cannot be taken as an address");
 
     assert_eq!(save_refusal.server_name, "work");
-    assert_eq!(save_refusal.server_address, "laptop.local:7654");
+    assert_eq!(
+        save_refusal.server_addresses.get_first_address(),
+        "laptop.local:7654"
+    );
     assert_eq!(store.saved_servers.len(), 1, "and nothing was added");
     assert_eq!(
         find_saved_server(&store, "work")
             .expect("the word still answers")
-            .server_address,
+            .server_addresses
+            .get_first_address(),
         "laptop.local:7654"
     );
 }
@@ -522,14 +590,26 @@ fn a_free_name_reports_free_and_a_held_one_does_not() {
         .save_server(build_saved_server(Some("work"), "desk.local:7654"))
         .expect("the first save");
 
-    assert!(store.is_server_name_free("home", "laptop.local:7654"));
-    assert!(
-        store.is_server_name_free("work", "desk.local:7654"),
+    let laptop_addresses = build_server_addresses(&["laptop.local:7654"]);
+    assert_eq!(
+        store.find_other_server_holding_name("home", &laptop_addresses),
+        None
+    );
+    assert_eq!(
+        store.find_other_server_holding_name(
+            "work",
+            &build_server_addresses(&["192.0.2.20:7654", "desk.local:7654"])
+        ),
+        None,
         "the machine that already holds the name may keep it"
     );
-    assert!(!store.is_server_name_free("work", "laptop.local:7654"));
-    assert!(
-        !store.is_server_name_free("desk.local:7654", "laptop.local:7654"),
+    assert_eq!(
+        store.find_other_server_holding_name("work", &laptop_addresses),
+        Some(&store.saved_servers[0])
+    );
+    assert_eq!(
+        store.find_other_server_holding_name("desk.local:7654", &laptop_addresses),
+        Some(&store.saved_servers[0]),
         "a word another record answers to by address is not free either"
     );
 }
@@ -553,10 +633,7 @@ fn a_selector_matching_two_records_matches_neither_however_they_match() {
     );
     assert_eq!(store.forget_saved_server("work"), None);
     assert_eq!(store.saved_servers.len(), 2, "and nothing was removed");
-    assert_eq!(
-        store.set_connection_token("work", ConnectionToken::generate()),
-        None
-    );
+    assert!(!store.set_connection_token("work", ConnectionToken::generate()));
     store.mark_server_used("work", SystemTime::now());
     assert_eq!(
         store.saved_servers[0].last_used_at, None,
@@ -584,7 +661,8 @@ fn each_machine_still_answers_to_its_own_name_and_its_own_address() {
         assert_eq!(
             find_saved_server(&store, server_selector)
                 .expect("one record answers")
-                .server_address,
+                .server_addresses
+                .get_first_address(),
             expected_server_address,
             "the selector {server_selector}"
         );
@@ -641,10 +719,7 @@ fn an_empty_store_answers_to_nothing_and_forgets_nothing() {
     assert_eq!(store.find_saved_server("work"), SavedServerLookup::NotSaved);
     assert_eq!(store.find_saved_server(""), SavedServerLookup::NotSaved);
     assert_eq!(store.forget_saved_server("work"), None);
-    assert_eq!(
-        store.set_connection_token("work", ConnectionToken::from_secret("x")),
-        None
-    );
+    assert!(!store.set_connection_token("work", ConnectionToken::from_secret("x")));
     assert_eq!(store.saved_servers, Vec::new());
 }
 
@@ -660,7 +735,7 @@ fn a_store_holding_one_record_is_written_as_these_exact_bytes() {
     assert_eq!(
         serialized_store_text,
         format!(
-            r#"{{"store_format":{SERVER_STORE_FORMAT},"saved_servers":[{{"server_name":"work","server_address":"laptop.local:7654","connection_token":"a secret","certificate_fingerprint":"{}","added_at":{{"secs_since_epoch":100,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#,
+            r#"{{"store_format":{SERVER_STORE_FORMAT},"saved_servers":[{{"server_name":"work","server_addresses":["laptop.local:7654"],"connection_token":"a secret","certificate_fingerprint":"{}","added_at":{{"secs_since_epoch":100,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#,
             "ab".repeat(32)
         )
     );
@@ -718,7 +793,7 @@ fn a_record_carrying_an_unknown_field_makes_the_store_unreadable() {
     let test_directory = TempDir::new().expect("make a test directory");
     let server_store_path = resolve_server_store_path(test_directory.path());
     let serialized_store_json = format!(
-        r#"{{"store_format":{SERVER_STORE_FORMAT},"saved_servers":[{{"server_name":"work","server_address":"laptop.local:7654","connection_token":"a secret","colour":"red","added_at":{{"secs_since_epoch":100,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#
+        r#"{{"store_format":{SERVER_STORE_FORMAT},"saved_servers":[{{"server_name":"work","server_addresses":["laptop.local:7654"],"connection_token":"a secret","colour":"red","added_at":{{"secs_since_epoch":100,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#
     );
     std::fs::create_dir_all(server_store_path.parent().expect("the remote directory"))
         .expect("make it");
@@ -755,7 +830,7 @@ fn a_store_carrying_an_unknown_top_level_field_is_unreadable() {
 fn a_fingerprint_written_as_null_reads_back_as_none() {
     let saved_server_json = serde_json::json!({
         "server_name": "work",
-        "server_address": "laptop.local:7654",
+        "server_addresses": ["laptop.local:7654"],
         "connection_token": "a secret",
         "certificate_fingerprint": null,
         "added_at": SystemTime::UNIX_EPOCH,
@@ -883,7 +958,13 @@ fn a_server_may_be_named_by_its_own_address() {
         store.find_saved_server("desk.local:7654"),
         SavedServerLookup::Saved(&store.saved_servers[0])
     );
-    assert!(store.is_server_name_free("desk.local:7654", "desk.local:7654"));
+    assert_eq!(
+        store.find_other_server_holding_name(
+            "desk.local:7654",
+            &build_server_addresses(&["desk.local:7654"])
+        ),
+        None
+    );
 }
 
 #[test]
@@ -902,7 +983,10 @@ fn a_name_several_records_hold_is_refused_naming_the_first_holder() {
         .expect_err("the name is held");
 
     assert_eq!(save_refusal.server_name, "work");
-    assert_eq!(save_refusal.server_address, "desk.local:7654");
+    assert_eq!(
+        save_refusal.server_addresses.get_first_address(),
+        "desk.local:7654"
+    );
     assert_eq!(store.saved_servers.len(), 2, "and nothing was added");
 }
 
@@ -918,7 +1002,7 @@ fn forgetting_one_of_two_servers_leaves_the_other_where_it_was() {
 
     assert_eq!(
         store.forget_saved_server("desk.local:7654"),
-        Some("desk.local:7654".to_string())
+        Some(build_saved_server(Some("work"), "desk.local:7654"))
     );
 
     assert_eq!(
@@ -953,7 +1037,171 @@ fn a_refusal_over_an_address_held_as_a_name_says_how_to_free_it() {
     );
     assert_eq!(
         store.forget_saved_server("laptop.local:7654"),
-        Some("desk.local:7654".to_string()),
+        Some(build_saved_server(
+            Some("laptop.local:7654"),
+            "desk.local:7654"
+        )),
         "the forget the message names drops the holder"
     );
+}
+
+#[test]
+fn an_address_list_refuses_none_too_many_and_a_repeat() {
+    let build_numbered_addresses = |address_count: usize| -> Vec<String> {
+        (1..=address_count)
+            .map(|address_number| format!("192.0.2.{address_number}:7654"))
+            .collect()
+    };
+
+    assert_eq!(
+        ServerAddresses::try_from(Vec::new()),
+        Err(ServerAddressesError::NoAddress)
+    );
+    assert_eq!(
+        ServerAddresses::try_from(build_numbered_addresses(16)).map(Vec::from),
+        Ok(build_numbered_addresses(16))
+    );
+    let too_many_error = ServerAddresses::try_from(build_numbered_addresses(17))
+        .expect_err("a server holds at most 16 addresses");
+    assert_eq!(
+        too_many_error,
+        ServerAddressesError::TooManyAddresses { address_count: 17 }
+    );
+    assert_eq!(
+        too_many_error.to_string(),
+        "a server holds at most 16 addresses, and 17 were given"
+    );
+    let repeated_error = ServerAddresses::try_from(vec![
+        "desk.local:7654".to_string(),
+        "192.0.2.20:7654".to_string(),
+        "desk.local:7654".to_string(),
+    ])
+    .expect_err("one address is given twice");
+    assert_eq!(
+        repeated_error.to_string(),
+        "the address desk.local:7654 is given twice"
+    );
+}
+
+#[test]
+fn a_file_whose_server_has_no_address_or_a_repeated_one_is_refused() {
+    for (addresses_json, expected_detail) in [
+        ("[]", "a server needs at least one address"),
+        (
+            r#"["desk.local:7654","desk.local:7654"]"#,
+            "the address desk.local:7654 is given twice",
+        ),
+    ] {
+        let decode_error = serde_json::from_str::<ServerAddresses>(addresses_json)
+            .expect_err("the list breaks a rule");
+        assert_eq!(decode_error.to_string(), expected_detail);
+    }
+}
+
+#[test]
+fn a_server_with_several_addresses_survives_the_file_it_is_written_to() {
+    let test_directory = TempDir::new().expect("make a test directory");
+    let server_store_path = resolve_server_store_path(test_directory.path());
+    let mut store = ServerStore::new();
+    store
+        .save_server(SavedServer {
+            last_reached_address: Some("desk.local:7654".to_string()),
+            ..build_server_at(Some("work"), &["192.0.2.20:7654", "desk.local:7654"])
+        })
+        .expect("the first save");
+
+    store
+        .write_server_store_to_path(&server_store_path)
+        .expect("write the store");
+
+    assert_eq!(
+        std::fs::read_to_string(&server_store_path).expect("read the file"),
+        format!(
+            r#"{{"store_format":3,"saved_servers":[{{"server_name":"work","server_addresses":["192.0.2.20:7654","desk.local:7654"],"last_reached_address":"desk.local:7654","connection_token":"a secret","certificate_fingerprint":"{}","added_at":{{"secs_since_epoch":100,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#,
+            "ab".repeat(32)
+        )
+    );
+    assert_eq!(
+        ServerStore::load_server_store_from_path(&server_store_path).expect("read it back"),
+        store
+    );
+}
+
+#[test]
+fn a_dial_starts_with_the_last_reached_address_and_keeps_the_order_of_the_others() {
+    let mut saved_server = build_server_at(
+        None,
+        &["192.0.2.20:7654", "desk.local:7654", "100.101.102.103:7654"],
+    );
+    for (last_reached_address, expected_dial_addresses) in [
+        (
+            None,
+            ["192.0.2.20:7654", "desk.local:7654", "100.101.102.103:7654"],
+        ),
+        (
+            Some("100.101.102.103:7654"),
+            ["100.101.102.103:7654", "192.0.2.20:7654", "desk.local:7654"],
+        ),
+        (
+            Some("gone.local:7654"),
+            ["192.0.2.20:7654", "desk.local:7654", "100.101.102.103:7654"],
+        ),
+    ] {
+        saved_server.last_reached_address = last_reached_address.map(str::to_string);
+        assert_eq!(
+            saved_server.list_addresses_in_dial_order(),
+            expected_dial_addresses,
+            "last reached at {last_reached_address:?}"
+        );
+    }
+}
+
+#[test]
+fn a_server_is_found_by_every_one_of_its_addresses() {
+    let mut store = ServerStore::new();
+    store
+        .save_server(build_server_at(
+            Some("work"),
+            &["192.0.2.20:7654", "desk.local:7654"],
+        ))
+        .expect("the first save");
+
+    for server_selector in ["work", "192.0.2.20:7654", "desk.local:7654"] {
+        assert_eq!(
+            store.find_saved_server(server_selector),
+            SavedServerLookup::Saved(&store.saved_servers[0]),
+            "the selector {server_selector}"
+        );
+    }
+    assert_eq!(store.saved_servers[0].get_server_reference(), "work");
+    assert_eq!(
+        build_server_at(None, &["192.0.2.20:7654", "desk.local:7654"]).get_server_reference(),
+        "192.0.2.20:7654"
+    );
+}
+
+#[test]
+fn saving_a_server_replaces_the_records_it_covers_and_refuses_one_it_shares_an_address_with() {
+    let mut store = ServerStore::new();
+    store
+        .save_server(build_saved_server(Some("work"), "192.0.2.20:7654"))
+        .expect("the first save");
+    let covering_server = build_server_at(Some("work"), &["192.0.2.20:7654", "desk.local:7654"]);
+    store
+        .save_server(covering_server.clone())
+        .expect("every address of the old record is in the new one");
+    assert_eq!(store.saved_servers, vec![covering_server.clone()]);
+
+    let save_refusal = store
+        .save_server(build_server_at(
+            Some("home"),
+            &["laptop.local:7654", "desk.local:7654"],
+        ))
+        .expect_err("one address belongs to another server");
+    assert_eq!(
+        save_refusal.to_string(),
+        "the name desk.local:7654 already belongs to 192.0.2.20:7654, desk.local:7654; run \
+         `koshi remote forget desk.local:7654` first, or pick another name"
+    );
+    assert_eq!(store.saved_servers, vec![covering_server]);
 }

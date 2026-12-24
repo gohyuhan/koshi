@@ -6,7 +6,8 @@
 //! stream, the cause a failed dial carries and the words it prints, the
 //! deadline a handshake, an opening exchange, a read and a write finish
 //! inside, against a peer that answers nothing and against one that sends a
-//! byte at a time, how a read ends when the peer closes the stream, cuts it
+//! byte at a time, which address of a server a dial reaches and that no other
+//! one reads a frame, how a read ends when the peer closes the stream, cuts it
 //! or sends bytes that do not decrypt, how much of one write is taken, both
 //! ends writing at once over a slow link, the socket timeouts a deadline and
 //! an idle timeout set and take away, and the reads and writes an idle timeout
@@ -27,8 +28,8 @@ use rustls::{NamedGroup, ServerConfig, ServerConnection};
 use super::*;
 use crate::protocol::ConnectionToken;
 use crate::remote_wire::{
-    open_remote_connection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    open_remote_connection, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame,
+    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 use crate::transport::{
     build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
@@ -1208,6 +1209,304 @@ fn a_dial_offers_tls_1_3_alone() {
     );
 }
 
+/// Serve `server_config` on a loopback port. The thread takes one connection,
+/// waits `handshake_delay`, runs the handshake, and gives what the first frame
+/// on the stream is: `None` when the handshake fails or the stream ends with no
+/// frame. A frame is answered with a `Welcome`.
+fn serve_opening_exchange(
+    server_config: ServerConfig,
+    handshake_delay: Duration,
+) -> (String, std::thread::JoinHandle<Option<RemoteClientFrame>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the client");
+        std::thread::sleep(handshake_delay);
+        let server_connection =
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection");
+        let mut tls_connection = rustls::Connection::Server(server_connection);
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .ok()?;
+        let (reader, writer) =
+            split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+        let (mut frame_reader, mut frame_writer) =
+            build_frame_halves(Box::new(reader), Box::new(writer));
+        let opening_frame: RemoteClientFrame = frame_reader.recv().ok()?;
+        frame_writer
+            .send(&RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            })
+            .expect("answer the opening frame");
+        Some(opening_frame)
+    });
+    (server_address.to_string(), server_thread)
+}
+
+/// Open a connection to the first of `server_addresses` that presents the
+/// certificate `certificate_fingerprint` names, with [`build_opening_frame`].
+fn open_test_connection(
+    server_addresses: &[String],
+    certificate_fingerprint: &str,
+) -> Result<OpenedRemoteConnection, IpcError> {
+    open_remote_connection(
+        server_addresses,
+        certificate_fingerprint,
+        &build_opening_frame(),
+        LOOPBACK_TIMEOUT_DURATION,
+        None,
+        None,
+        || {},
+    )
+}
+
+#[test]
+fn a_server_whose_first_or_second_address_refuses_is_reached_at_the_other() {
+    for serving_address_index in [0, 1] {
+        let (server_config, certificate_fingerprint) = build_fresh_server_config();
+        let (serving_address, server_thread) =
+            serve_opening_exchange(server_config, Duration::ZERO);
+        let mut server_addresses = vec![build_refusing_loopback_address().to_string()];
+        server_addresses.insert(serving_address_index, serving_address.clone());
+
+        let opened_connection = open_test_connection(&server_addresses, &certificate_fingerprint)
+            .expect("one address answers");
+
+        assert_eq!(opened_connection.reached_address, serving_address);
+        assert_eq!(
+            opened_connection.opening_answer,
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION
+            }
+        );
+        assert_eq!(
+            server_thread.join().expect("the server thread finished"),
+            Some(build_opening_frame())
+        );
+    }
+}
+
+#[test]
+fn a_server_whose_first_address_never_answers_is_reached_at_the_second_after_the_delay() {
+    // Bound and never accepted: the handshake there waits for the whole timeout.
+    let silent_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let silent_address = silent_listener
+        .local_addr()
+        .expect("read the bound address");
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (serving_address, server_thread) = serve_opening_exchange(server_config, Duration::ZERO);
+
+    let dial_started_at = Instant::now();
+    let opened_connection = open_test_connection(
+        &[silent_address.to_string(), serving_address.clone()],
+        &certificate_fingerprint,
+    )
+    .expect("the second address answers");
+    let dial_duration = dial_started_at.elapsed();
+
+    assert_eq!(opened_connection.reached_address, serving_address);
+    assert!(
+        dial_duration >= CONNECTION_ATTEMPT_DELAY_DURATION
+            && dial_duration < CONNECTION_ATTEMPT_DELAY_DURATION + DEADLINE_SLACK_DURATION,
+        "the dial took {dial_duration:?}"
+    );
+    assert_eq!(
+        server_thread.join().expect("the server thread finished"),
+        Some(build_opening_frame())
+    );
+}
+
+#[test]
+fn an_address_with_another_certificate_gets_no_frame_and_the_next_address_is_used() {
+    let (other_server_config, _) = build_fresh_server_config();
+    let (other_address, other_server_thread) =
+        serve_opening_exchange(other_server_config, Duration::ZERO);
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (serving_address, server_thread) = serve_opening_exchange(server_config, Duration::ZERO);
+
+    let opened_connection = open_test_connection(
+        &[other_address, serving_address.clone()],
+        &certificate_fingerprint,
+    )
+    .expect("the second address holds the certificate");
+
+    assert_eq!(opened_connection.reached_address, serving_address);
+    assert_eq!(
+        other_server_thread.join().expect("the other thread ended"),
+        None,
+        "the other machine read no frame"
+    );
+    assert_eq!(
+        server_thread.join().expect("the server thread finished"),
+        Some(build_opening_frame())
+    );
+}
+
+#[test]
+fn a_stream_that_opens_after_the_first_one_closes_with_no_frame_on_it() {
+    let (slow_server_config, certificate_fingerprint) = build_fresh_server_config();
+    let fast_server_config = slow_server_config.clone();
+    let (slow_address, slow_server_thread) =
+        serve_opening_exchange(slow_server_config, CONNECTION_ATTEMPT_DELAY_DURATION * 4);
+    let (fast_address, fast_server_thread) =
+        serve_opening_exchange(fast_server_config, Duration::ZERO);
+
+    let opened_connection = open_test_connection(
+        &[slow_address, fast_address.clone()],
+        &certificate_fingerprint,
+    )
+    .expect("both addresses hold the certificate");
+
+    assert_eq!(opened_connection.reached_address, fast_address);
+    assert_eq!(
+        fast_server_thread.join().expect("the fast thread finished"),
+        Some(build_opening_frame())
+    );
+    assert_eq!(
+        slow_server_thread.join().expect("the slow thread finished"),
+        None,
+        "the slower address read no frame"
+    );
+}
+
+#[test]
+fn a_server_with_sixteen_addresses_is_reached_at_the_last_one() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (serving_address, server_thread) = serve_opening_exchange(server_config, Duration::ZERO);
+    let silent_listeners: Vec<TcpListener> = (0..MAX_SERVER_ADDRESS_COUNT - 1)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind loopback"))
+        .collect();
+    let mut server_addresses: Vec<String> = silent_listeners
+        .iter()
+        .map(|listener| {
+            listener
+                .local_addr()
+                .expect("read the bound address")
+                .to_string()
+        })
+        .collect();
+    server_addresses.push(serving_address.clone());
+
+    let dial_started_at = Instant::now();
+    let opened_connection = open_test_connection(&server_addresses, &certificate_fingerprint)
+        .expect("the sixteenth address answers");
+    let dial_duration = dial_started_at.elapsed();
+
+    assert_eq!(server_addresses.len(), 16);
+    assert_eq!(opened_connection.reached_address, serving_address);
+    assert!(
+        dial_duration < ADDRESS_DIALS_START_WITHIN_DURATION + DEADLINE_SLACK_DURATION,
+        "the dial took {dial_duration:?}"
+    );
+    assert_eq!(
+        server_thread.join().expect("the server thread finished"),
+        Some(build_opening_frame())
+    );
+}
+
+#[test]
+fn a_server_no_address_of_which_answers_reports_the_failure_of_each_one() {
+    let (other_server_config, other_certificate_fingerprint) = build_fresh_server_config();
+    let (other_address, other_server_thread) =
+        serve_opening_exchange(other_server_config, Duration::ZERO);
+    let silent_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let silent_address = silent_listener
+        .local_addr()
+        .expect("read the bound address")
+        .to_string();
+
+    let ipc_error = connect_first_tls_stream(
+        &[other_address.clone(), silent_address.clone()],
+        UNMATCHED_CERTIFICATE_FINGERPRINT,
+        OPENING_TIMEOUT_DURATION,
+    )
+    .expect_err("no address gives a stream");
+
+    assert_eq!(
+        ipc_error.to_string(),
+        format!(
+            "the server could not be reached: {other_address} presented another certificate, \
+             sha256:{other_certificate_fingerprint}; {silent_address} timed out. check that the \
+             machine is up and that both machines share a network, a VPN or Tailscale, or that \
+             one address is public. an address with another certificate got no secret. if that \
+             machine's certificate changed on purpose, `koshi share open` there prints the new \
+             fingerprint: give it with --certificate-fingerprint, or with `koshi remote edit` \
+             for a saved server"
+        )
+    );
+    assert_eq!(
+        other_server_thread.join().expect("the other thread ended"),
+        None
+    );
+}
+
+#[test]
+fn a_dial_of_two_addresses_with_no_time_left_times_out_at_both() {
+    let server_addresses = [
+        "192.0.2.20:7654".to_string(),
+        "100.101.102.103:7654".to_string(),
+    ];
+    let ipc_error = connect_first_tls_stream(
+        &server_addresses,
+        UNMATCHED_CERTIFICATE_FINGERPRINT,
+        Duration::ZERO,
+    )
+    .expect_err("no time is left");
+
+    let IpcError::NoServerAddressAnswered {
+        server_label: None,
+        address_failures,
+    } = ipc_error
+    else {
+        panic!("a dial of two addresses reports both: {ipc_error}");
+    };
+    let address_messages: Vec<String> = address_failures
+        .iter()
+        .map(|address_failure| address_failure.address_error.to_string())
+        .collect();
+    assert_eq!(
+        address_messages,
+        server_addresses
+            .map(|server_address| { IpcError::ConnectTimedOut { server_address }.to_string() })
+    );
+}
+
+#[test]
+fn a_server_with_one_address_reports_the_failure_of_a_dial_of_that_address() {
+    let server_address = build_refusing_loopback_address().to_string();
+
+    let ipc_error = open_test_connection(
+        std::slice::from_ref(&server_address),
+        UNMATCHED_CERTIFICATE_FINGERPRINT,
+    )
+    .expect_err("nothing listens there");
+
+    assert_eq!(
+        ipc_error.to_string(),
+        IpcError::ConnectRefused { server_address }.to_string()
+    );
+}
+
+#[test]
+fn the_last_address_is_dialled_within_one_second_of_the_first() {
+    for (server_address_count, expected_dial_delay) in [
+        (1, Duration::from_millis(250)),
+        (2, Duration::from_millis(250)),
+        (5, Duration::from_millis(250)),
+        (6, Duration::from_millis(200)),
+        (16, Duration::from_nanos(66_666_666)),
+    ] {
+        assert_eq!(
+            compute_address_dial_delay(server_address_count),
+            expected_dial_delay,
+            "{server_address_count} addresses"
+        );
+    }
+}
+
 /// The opening frame a dialling client sends.
 fn build_opening_frame() -> RemoteClientFrame {
     RemoteClientFrame::Hello {
@@ -1248,7 +1547,7 @@ fn a_server_that_drips_its_answer_ends_the_opening_exchange_at_the_deadline() {
 
     let exchange_started_at = Instant::now();
     let ipc_error = open_remote_connection(
-        &server_address.to_string(),
+        &[server_address.to_string()],
         &certificate_fingerprint,
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
@@ -1310,8 +1609,13 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
     });
 
     let mut tls_handshake_report_count = 0;
-    let (mut frame_reader, _frame_writer, opening_response) = open_remote_connection(
-        &server_address.to_string(),
+    let OpenedRemoteConnection {
+        mut frame_reader,
+        frame_writer: _frame_writer,
+        opening_answer,
+        ..
+    } = open_remote_connection(
+        &[server_address.to_string()],
         &certificate_fingerprint,
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
@@ -1322,7 +1626,7 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
     .expect("the opening exchange finishes");
     assert_eq!(tls_handshake_report_count, 1);
     assert_eq!(
-        opening_response,
+        opening_answer,
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION
         }
@@ -1376,8 +1680,13 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
     });
 
     let bounded_wait_duration = PAUSE_AFTER_OPENING_RESPONSE_DURATION / 2;
-    let (mut frame_reader, _frame_writer, opening_response) = open_remote_connection(
-        &server_address.to_string(),
+    let OpenedRemoteConnection {
+        mut frame_reader,
+        frame_writer: _frame_writer,
+        opening_answer,
+        ..
+    } = open_remote_connection(
+        &[server_address.to_string()],
         &certificate_fingerprint,
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
@@ -1387,7 +1696,7 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
     )
     .expect("the opening exchange finishes");
     assert_eq!(
-        opening_response,
+        opening_answer,
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION
         }
@@ -1455,8 +1764,13 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
     });
 
     let bounded_wait_duration = PAUSE_AFTER_OPENING_RESPONSE_DURATION / 2;
-    let (mut frame_reader, mut frame_writer, opening_response) = open_remote_connection(
-        &server_address.to_string(),
+    let OpenedRemoteConnection {
+        mut frame_reader,
+        mut frame_writer,
+        opening_answer,
+        ..
+    } = open_remote_connection(
+        &[server_address.to_string()],
         &certificate_fingerprint,
         &build_opening_frame(),
         OPENING_TIMEOUT_DURATION,
@@ -1466,7 +1780,7 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
     )
     .expect("the opening exchange finishes");
     assert_eq!(
-        opening_response,
+        opening_answer,
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION
         }

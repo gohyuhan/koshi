@@ -7,7 +7,7 @@
 //! this module renders can print one.
 
 use super::*;
-use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 use koshi_ipc::tls::format_certificate_fingerprint;
 
 /// Render a `remote list` answer.
@@ -30,15 +30,15 @@ pub fn render_remote_list(saved_servers: &[SavedServer], output_format: OutputFo
 /// Render a `remote forget` answer: the one line naming the server that is no
 /// longer saved.
 #[must_use]
-pub fn render_remote_forget(server_address: &str) -> String {
-    format!("forgot {server_address}.\n")
+pub fn render_remote_forget(server_addresses: &ServerAddresses) -> String {
+    format!("forgot {server_addresses}.\n")
 }
 
 /// Render a `remote set-secret` answer: the one line naming the server whose
 /// secret this machine now presents.
 #[must_use]
-pub fn render_remote_secret(server_address: &str) -> String {
-    format!("the secret for {server_address} was replaced.\n")
+pub fn render_remote_secret(server_addresses: &ServerAddresses) -> String {
+    format!("the secret for {server_addresses} was replaced.\n")
 }
 
 /// Render a `remote new` answer: the one line naming the server this machine
@@ -62,16 +62,17 @@ pub fn render_remote_discarded() -> String {
 }
 
 /// The one line a settled record renders to: `status_verb`, the name when the record
-/// has one, and the address.
+/// has one, and every address.
 ///
-/// Example — a named record renders `saved work at laptop.local:7654.`
+/// Example — a named record with two addresses renders
+/// `saved work at 192.0.2.20:7654, laptop.local:7654.`
 fn render_settled_server_line(status_verb: &str, saved_server: &SavedServer) -> String {
     let server_name_prefix = match &saved_server.server_name {
         Some(server_name) => format!("{server_name} at "),
         None => String::new(),
     };
-    let server_address = &saved_server.server_address;
-    format!("{status_verb} {server_name_prefix}{server_address}.\n")
+    let server_addresses = &saved_server.server_addresses;
+    format!("{status_verb} {server_name_prefix}{server_addresses}.\n")
 }
 
 /// One saved server as a listing reports it. The secret is not a field here.
@@ -80,8 +81,8 @@ struct RemoteServerRow {
     /// The name the user chose for this server, or `None` when they chose
     /// none.
     server_name: Option<String>,
-    /// Where the server listens, as `host:port`.
-    server_address: String,
+    /// Where the server listens, each address as `host:port`.
+    server_addresses: ServerAddresses,
     /// The sha256 of the certificate this server must present, as `sha256:`
     /// followed by 64 lowercase hex characters, or `None` when the record
     /// holds none.
@@ -94,13 +95,13 @@ struct RemoteServerRow {
 
 /// Column headers for saved-server listings, matching
 /// [`render_remote_server_row_cells`].
-const REMOTE_HEADERS: &[&str] = &["name", "address", "fingerprint", "last_used"];
+const REMOTE_HEADERS: &[&str] = &["name", "addresses", "fingerprint", "last_used"];
 
 /// One [`SavedServer`] as a listing row, leaving its secret behind.
 fn build_remote_server_row(saved_server: &SavedServer) -> RemoteServerRow {
     RemoteServerRow {
         server_name: saved_server.server_name.clone(),
-        server_address: saved_server.server_address.clone(),
+        server_addresses: saved_server.server_addresses.clone(),
         certificate_fingerprint: saved_server
             .certificate_fingerprint
             .as_deref()
@@ -113,7 +114,7 @@ fn build_remote_server_row(saved_server: &SavedServer) -> RemoteServerRow {
 fn render_remote_server_row_cells(remote_server_row: &RemoteServerRow) -> Vec<String> {
     vec![
         format_optional_cell(remote_server_row.server_name.as_ref()),
-        remote_server_row.server_address.clone(),
+        remote_server_row.server_addresses.to_string(),
         format_optional_cell(remote_server_row.certificate_fingerprint.as_ref()),
         format_optional_cell(remote_server_row.last_used_at.as_ref()),
     ]

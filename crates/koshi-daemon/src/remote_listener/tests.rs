@@ -240,26 +240,24 @@ fn build_test_counted_attempt() -> CountedAttempt {
 }
 
 #[test]
-fn an_admitted_attempt_stops_counting_and_lets_one_more_from_its_address_in() {
+fn an_admitted_attempt_clears_the_count_of_its_address() {
     let mut peer_address_rate_table = PeerAddressRateTable::new();
     let current_time = Instant::now();
     for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
+        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time);
+    }
+
+    peer_address_rate_table.clear_attempts(build_test_caller_ip_address(1), current_time);
+
+    for attempt_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
         assert_eq!(
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
-            }
+            },
+            "attempt {attempt_index} after the admission"
         );
     }
-
-    peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
-
-    assert_eq!(
-        peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
-        PeerAddressAttemptDecision::Serve {
-            window_started_at: current_time,
-        }
-    );
     assert_eq!(
         peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
         PeerAddressAttemptDecision::DropAndSay
@@ -284,9 +282,7 @@ fn a_dropped_attempt_is_not_counted_and_the_limit_is_logged_once_per_window() {
         );
     }
 
-    for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
-        peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
-    }
+    peer_address_rate_table.clear_attempts(build_test_caller_ip_address(1), current_time);
 
     for attempt_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
         assert_eq!(
@@ -305,7 +301,7 @@ fn a_dropped_attempt_is_not_counted_and_the_limit_is_logged_once_per_window() {
 }
 
 #[test]
-fn an_attempt_counted_in_a_window_that_has_passed_is_not_taken_out_of_the_next_one() {
+fn an_attempt_counted_in_a_window_that_has_passed_does_not_clear_the_next_one() {
     let mut peer_address_rate_table = PeerAddressRateTable::new();
     let first_window_started_at = Instant::now();
     peer_address_rate_table
@@ -322,7 +318,7 @@ fn an_attempt_counted_in_a_window_that_has_passed_is_not_taken_out_of_the_next_o
     }
 
     peer_address_rate_table
-        .remove_attempt(build_test_caller_ip_address(1), first_window_started_at);
+        .clear_attempts(build_test_caller_ip_address(1), first_window_started_at);
 
     assert_eq!(
         peer_address_rate_table
@@ -332,11 +328,11 @@ fn an_attempt_counted_in_a_window_that_has_passed_is_not_taken_out_of_the_next_o
 }
 
 #[test]
-fn removing_an_attempt_of_an_address_the_table_does_not_hold_changes_nothing() {
+fn clearing_the_attempts_of_an_address_the_table_does_not_hold_changes_nothing() {
     let mut peer_address_rate_table = PeerAddressRateTable::new();
     let current_time = Instant::now();
 
-    peer_address_rate_table.remove_attempt(build_test_caller_ip_address(1), current_time);
+    peer_address_rate_table.clear_attempts(build_test_caller_ip_address(1), current_time);
 
     assert_eq!(peer_address_rate_table.window_by_peer_ip_address.len(), 0);
 }
@@ -1723,8 +1719,8 @@ mod admission_answers {
         test_remote_listener: &TestRemoteListener,
         opening_frame: &RemoteClientFrame,
     ) -> RemoteServerFrame {
-        let (_frame_reader, _frame_writer, response_frame) = remote_wire::open_remote_connection(
-            &test_remote_listener.remote_listen_address,
+        remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             opening_frame,
             REMOTE_DIAL_TIMEOUT_DURATION,
@@ -1732,8 +1728,8 @@ mod admission_answers {
             None,
             || {},
         )
-        .expect("the listener answers the opening frame");
-        response_frame
+        .expect("the listener answers the opening frame")
+        .opening_answer
     }
 
     /// A Hello naming the remote protocol versions `minimum_remote_version` to
@@ -2018,21 +2014,25 @@ mod admission_answers {
             );
         });
 
-        let (mut first_reader, mut first_writer, first_answer) =
-            remote_wire::open_remote_connection(
-                &remote_listen_address,
-                &certificate_fingerprint,
-                &build_forward_hello(
-                    REMOTE_PROTOCOL_VERSION,
-                    REMOTE_PROTOCOL_VERSION,
-                    "testSecret",
-                ),
-                REMOTE_DIAL_TIMEOUT_DURATION,
-                None,
-                None,
-                || {},
-            )
-            .expect("the first forward connection dials");
+        let remote_wire::OpenedRemoteConnection {
+            frame_reader: mut first_reader,
+            frame_writer: mut first_writer,
+            opening_answer: first_answer,
+            ..
+        } = remote_wire::open_remote_connection(
+            std::slice::from_ref(&remote_listen_address),
+            &certificate_fingerprint,
+            &build_forward_hello(
+                REMOTE_PROTOCOL_VERSION,
+                REMOTE_PROTOCOL_VERSION,
+                "testSecret",
+            ),
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect("the first forward connection dials");
         let first_resume_token = match first_answer {
             RemoteServerFrame::ForwardAdmitted {
                 forward_resume_token,
@@ -2095,17 +2095,21 @@ mod admission_answers {
                 },
             }),
         };
-        let (mut second_reader, mut second_writer, second_answer) =
-            remote_wire::open_remote_connection(
-                &remote_listen_address,
-                &certificate_fingerprint,
-                &return_hello,
-                REMOTE_DIAL_TIMEOUT_DURATION,
-                None,
-                None,
-                || {},
-            )
-            .expect("the return dials");
+        let remote_wire::OpenedRemoteConnection {
+            frame_reader: mut second_reader,
+            frame_writer: mut second_writer,
+            opening_answer: second_answer,
+            ..
+        } = remote_wire::open_remote_connection(
+            std::slice::from_ref(&remote_listen_address),
+            &certificate_fingerprint,
+            &return_hello,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect("the return dials");
         assert!(
             matches!(second_answer, RemoteServerFrame::ForwardAdmitted { .. }),
             "want ForwardAdmitted, got {second_answer:?}"
@@ -2393,7 +2397,7 @@ mod admission_answers {
         });
         let client_thread = std::thread::spawn(move || {
             remote_wire::open_remote_connection(
-                &remote_listen_address,
+                std::slice::from_ref(&remote_listen_address),
                 &certificate_fingerprint,
                 &build_remote_hello(
                     MIN_REMOTE_PROTOCOL_VERSION,
@@ -2443,7 +2447,7 @@ mod admission_answers {
         }
 
         let dropped_dial = remote_wire::open_remote_connection(
-            &test_remote_listener.remote_listen_address,
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             &wrong_secret_hello,
             REMOTE_DIAL_TIMEOUT_DURATION,
@@ -2458,12 +2462,39 @@ mod admission_answers {
                 "the dial past the limit is closed before its TLS handshake finishes, \
                  not refused with: {dial_error:?}"
             ),
-            Ok((_, _, response_frame)) => panic!(
+            Ok(opened_connection) => panic!(
                 "the dial past the limit is closed before its TLS handshake finishes, \
-                 not answered with {response_frame:?}"
+                 not answered with {:?}",
+                opened_connection.opening_answer
             ),
         };
         assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
+    #[test]
+    fn a_caller_whose_every_second_connection_is_admitted_never_reaches_its_address_limit() {
+        // A dial of a server with two addresses closes one of its connections.
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        for round_index in 0..=MAX_UNADMITTED_ATTEMPT_COUNT {
+            drop(
+                TcpStream::connect(&test_remote_listener.remote_listen_address)
+                    .expect("the listener takes the connection"),
+            );
+            assert_eq!(
+                request_test_remote_listener(
+                    &test_remote_listener,
+                    &build_remote_hello(
+                        MIN_REMOTE_PROTOCOL_VERSION,
+                        REMOTE_PROTOCOL_VERSION,
+                        "testSecret",
+                    ),
+                ),
+                RemoteServerFrame::Welcome {
+                    remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                },
+                "round {round_index}"
+            );
+        }
     }
 
     #[test]
@@ -2974,7 +3005,7 @@ mod bridge_round_trip {
         test_remote_listener: &TestRemoteListener,
     ) -> remote_client::RemoteLink {
         remote_client::connect_remote_server(
-            server_address,
+            &[server_address.to_string()],
             &ConnectionToken::from_secret("testSecret"),
             None,
             &test_remote_listener.certificate_fingerprint,
@@ -3037,23 +3068,27 @@ mod bridge_round_trip {
         let test_remote_listener =
             start_test_remote_listener(running_session.get_located_session());
 
-        let (mut frame_reader, frame_writer, response_frame) =
-            koshi_ipc::remote_wire::open_remote_connection(
-                &test_remote_listener.remote_listen_address,
-                &test_remote_listener.certificate_fingerprint,
-                &RemoteClientFrame::TransferHello {
-                    minimum_remote_version: REMOTE_PROTOCOL_VERSION,
-                    maximum_remote_version: REMOTE_PROTOCOL_VERSION,
-                    minimum_protocol_version: MIN_PROTOCOL_VERSION,
-                    maximum_protocol_version: PROTOCOL_VERSION,
-                    transfer_ticket: ConnectionToken::from_secret("ticket"),
-                },
-                Duration::from_secs(10),
-                None,
-                None,
-                || {},
-            )
-            .expect("the listener answers the TransferHello");
+        let koshi_ipc::remote_wire::OpenedRemoteConnection {
+            mut frame_reader,
+            frame_writer,
+            opening_answer: response_frame,
+            ..
+        } = koshi_ipc::remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
+            &test_remote_listener.certificate_fingerprint,
+            &RemoteClientFrame::TransferHello {
+                minimum_remote_version: REMOTE_PROTOCOL_VERSION,
+                maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+                minimum_protocol_version: MIN_PROTOCOL_VERSION,
+                maximum_protocol_version: PROTOCOL_VERSION,
+                transfer_ticket: ConnectionToken::from_secret("ticket"),
+            },
+            Duration::from_secs(10),
+            None,
+            None,
+            || {},
+        )
+        .expect("the listener answers the TransferHello");
 
         assert_eq!(
             response_frame,
@@ -3692,6 +3727,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             frame_reader: _frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
         let expected_prepare = IpcRequest {
             request_id: 2,
@@ -3790,6 +3826,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             mut frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
         frame_writer
             .send(&RemoteClientFrame::Attach {
@@ -3881,6 +3918,7 @@ mod bridge_round_trip {
         let remote_client::RemoteLink {
             mut frame_reader,
             mut frame_writer,
+            ..
         } = connect_test_remote_client(&test_remote_listener);
 
         frame_writer

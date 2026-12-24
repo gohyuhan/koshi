@@ -1,7 +1,7 @@
 //! The dialling side of remote access: reach the sessions on another
 //! machine.
 //!
-//! A user names a server either by the address it listens on, `host:port`, or
+//! A user names a server either by an address it listens on, `host:port`, or
 //! by the name they saved it under. [`resolve_server`] turns what they typed
 //! into one of the two, reading the saved-server store on this machine.
 //! A server this machine has not saved also needs the fingerprint of the
@@ -16,15 +16,19 @@
 //! saved server holds. The sweep of every saved server does not read
 //! `KOSHI_REMOTE_SECRET`.
 //!
-//! [`connect_remote_server`] opens the TLS stream, checks the certificate
-//! against the fingerprint it was given, presents the secret, and hands back a
-//! [`RemoteLink`] once the server answers
-//! `Welcome`. [`connect_saved_server`] wraps
+//! [`connect_remote_server`] dials every address of the server, opens the TLS
+//! stream to the first one whose certificate has the fingerprint it was given,
+//! presents the secret there, and hands back a [`RemoteLink`] once the server
+//! answers `Welcome`. [`connect_saved_server`] wraps
 //! that with the store: a server reached for the first time is saved with the
 //! fingerprint it was dialled with, and a saved one has its last-used time
 //! stamped. A saved one that holds no name takes the name `--save-as` gives.
 //! [`dial_stage`] names the stage a dial is in, which a
 //! [`ProgressLine`] draws while a person waits for it.
+//!
+//! A [`SavedServerHandle`] follows one saved server for as long as a terminal,
+//! a forward or a folder uses it, and gives the addresses the store holds at
+//! the moment of each dial.
 //!
 //! From an open link a caller lists the sessions the secret reaches, attaches
 //! to one, submits one command to one, or asks one to describe itself.
@@ -39,7 +43,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use fs4::{FileExt, TryLockError};
@@ -60,11 +64,11 @@ use koshi_ipc::protocol::{
 use koshi_ipc::remote_migration::migrate_saved_server_file;
 use koshi_ipc::remote_servers::{
     resolve_server_store_lock_path, resolve_server_store_path, SavedServer, SavedServerLookup,
-    ServerStore,
+    ServerAddresses, ServerNameTakenError, ServerStore,
 };
 use koshi_ipc::remote_wire::{
-    self, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION,
-    REMOTE_PROTOCOL_VERSION, SESSION_NOT_ANSWERING_MESSAGE,
+    self, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{format_certificate_fingerprint, CERTIFICATE_FINGERPRINT_PREFIX};
@@ -172,15 +176,12 @@ fn format_missing_fingerprint_refusal(saved_server_label: &str) -> String {
 }
 
 /// How one saved server is named in a message: the name the user chose when
-/// they chose one, else the address it listens on, with every character
+/// they chose one, else its first address, with every character
 /// [`remove_refused_characters`] removes taken out. Example — the address
 /// `"desk\u{7}.local:7654"` gives `desk.local:7654`.
 #[must_use]
 pub fn format_saved_server_label(saved_server: &SavedServer) -> String {
-    match &saved_server.server_name {
-        Some(server_name) => remove_refused_characters(server_name),
-        None => remove_refused_characters(&saved_server.server_address),
-    }
+    remove_refused_characters(saved_server.get_server_reference())
 }
 
 /// An open connection to a server, past the secret exchange.
@@ -190,6 +191,8 @@ pub struct RemoteLink {
     pub frame_reader: FrameReader,
     /// The frames this client sends.
     pub frame_writer: FrameWriter,
+    /// The address the connection opened on, as `host:port`.
+    pub server_address: String,
 }
 
 /// Why one dial did not hand back a connection.
@@ -239,7 +242,7 @@ impl From<DialError> for CliError {
 enum Reach {
     /// The server answered with the sessions this machine's secret reaches.
     Reached {
-        /// The server's name when it has one, else its address.
+        /// The server's name when it has one, else its first address.
         server_label: String,
         /// The sessions, in the order the server sent them.
         session_rows: Vec<RemoteSessionRow>,
@@ -249,7 +252,7 @@ enum Reach {
     /// its record holds the fingerprint of, refused or closed the connection,
     /// or answered a frame the request cannot produce.
     Failed {
-        /// The server's name when it has one, else its address.
+        /// The server's name when it has one, else its first address.
         server_label: String,
         /// The failure in the words a dial to that server prints for it: the
         /// `Display` of its [`CliError`].
@@ -258,13 +261,13 @@ enum Reach {
     /// Nothing answered before the deadline: the dial or the listing was
     /// still running when it passed, or failed at or after it.
     Unanswered {
-        /// The server's name when it has one, else its address.
+        /// The server's name when it has one, else its first address.
         server_label: String,
     },
     /// The record holds no certificate fingerprint, and the sweep did not
     /// dial it.
     Unchecked {
-        /// The server's name when it has one, else its address.
+        /// The server's name when it has one, else its first address.
         server_label: String,
     },
 }
@@ -272,32 +275,80 @@ enum Reach {
 /// The saved-server store and the path it came from, under the private data
 /// directory, read under its lock.
 ///
-/// A format 1 store is converted first. A saved name that is 64 lowercase hex
-/// characters once its surrounding whitespace is trimmed, the shape of a
-/// secret, is dropped, and the store is written back once.
+/// A store of format 1 or 2 is converted first. A saved name that is 64
+/// lowercase hex characters once its surrounding whitespace is trimmed, the
+/// shape of a secret, is dropped, and the store is written back once.
 ///
 /// # Errors
 /// [`CliError::IpcUnavailable`] when the machine has no data directory or
 /// the store lock, migration, read, or write-back fails.
 pub fn load_saved_server_store() -> Result<(PathBuf, ServerStore), CliError> {
     let private_data_directory = resolve_private_data_directory()?;
-    let saved_server_store_path = resolve_server_store_path(&private_data_directory);
-    let store_lock_file = acquire_saved_server_store_lock(&private_data_directory)?;
-    let saved_server_store = load_locked_saved_server_store(&saved_server_store_path)?;
+    let saved_server_store = load_saved_server_store_under_lock(&private_data_directory)?;
+    Ok((
+        resolve_server_store_path(&private_data_directory),
+        saved_server_store,
+    ))
+}
+
+/// The saved-server store under `private_data_directory`.
+///
+/// A store at the current format is read with no lock: every write replaces the
+/// whole file. A store of format 1 or 2 is converted under its lock first.
+///
+/// # Errors
+/// [`SavedServerAtAddressError::StoreFromNewerKoshi`] for a store of a format
+/// newer than this build reads, with no lock taken.
+/// [`SavedServerAtAddressError::StoreUnreadable`] when the read fails, and when
+/// the lock or the conversion fails.
+pub fn load_saved_server_store_from_directory(
+    private_data_directory: &Path,
+) -> Result<ServerStore, SavedServerAtAddressError> {
+    ServerStore::load_server_store_from_path(&resolve_server_store_path(private_data_directory))
+        .or_else(|load_error| match load_error {
+            IpcError::RemoteFileFromNewerKoshi { .. } => {
+                Err(build_saved_server_store_error(load_error))
+            }
+            _ => load_saved_server_store_under_lock(private_data_directory),
+        })
+        .map_err(|store_error| match store_error {
+            CliError::OutdatedKoshi { detail } => SavedServerAtAddressError::StoreFromNewerKoshi {
+                store_error_detail: detail,
+            },
+            CliError::IpcUnavailable { detail } => SavedServerAtAddressError::StoreUnreadable {
+                store_error_detail: detail,
+            },
+            other_error => SavedServerAtAddressError::StoreUnreadable {
+                store_error_detail: other_error.to_string(),
+            },
+        })
+}
+
+/// The saved-server store under `private_data_directory`, read under its lock as
+/// [`load_locked_saved_server_store`] reads it.
+///
+/// # Errors
+/// [`CliError::IpcUnavailable`] when the lock cannot be taken, and what
+/// [`load_locked_saved_server_store`] gives.
+fn load_saved_server_store_under_lock(
+    private_data_directory: &Path,
+) -> Result<ServerStore, CliError> {
+    let store_lock_file = acquire_saved_server_store_lock(private_data_directory)?;
+    let saved_server_store =
+        load_locked_saved_server_store(&resolve_server_store_path(private_data_directory))?;
     drop(store_lock_file);
-    Ok((saved_server_store_path, saved_server_store))
+    Ok(saved_server_store)
 }
 
 /// Read the saved-server store at `saved_server_store_path`, whose lock the
 /// caller holds.
 ///
-/// A format 1 store is converted first. Then every saved name that is 64
-/// lowercase hex characters once its surrounding whitespace is trimmed, the
+/// A store of format 1 or 2 is converted first. Then every saved name that is
+/// 64 lowercase hex characters once its surrounding whitespace is trimmed, the
 /// shape of a secret, and every saved name that holds a character
 /// [`is_refused_character`] names, is dropped, and the store is written back
-/// once. The
-/// server keeps its address, its secret, its fingerprint and its times. A
-/// store holding no such name is not written.
+/// once. The server keeps its addresses, its secret, its fingerprint and its
+/// times. A store holding no such name is not written.
 ///
 /// Example — a saved server named with 64 `a` characters at
 /// `desk.local:7654` comes back with no name, and every message names it
@@ -501,16 +552,20 @@ fn acquire_saved_server_store_lock(private_data_directory: &Path) -> Result<File
     })
 }
 
-/// A saved-server store that could not be read or written.
+/// A saved-server store that could not be read or written:
+/// [`CliError::OutdatedKoshi`] for [`IpcError::RemoteFileFromNewerKoshi`], else
+/// [`CliError::IpcUnavailable`]. Both carry the message of `ipc_error`.
 fn build_saved_server_store_error(ipc_error: IpcError) -> CliError {
-    CliError::IpcUnavailable {
-        detail: ipc_error.to_string(),
+    let detail = ipc_error.to_string();
+    match ipc_error {
+        IpcError::RemoteFileFromNewerKoshi { .. } => CliError::OutdatedKoshi { detail },
+        _ => CliError::IpcUnavailable { detail },
     }
 }
 
-/// The server selector names: a saved record whose name or address matches the
-/// selector, or a server this machine has not saved when the selector is an
-/// address.
+/// The server selector names: a saved record whose name or one of whose
+/// addresses matches the selector, or a server this machine has not saved when
+/// the selector is an address.
 ///
 /// `certificate_fingerprint_text` is the value given with
 /// `--certificate-fingerprint`, such as `sha256:` followed by 64 lowercase hex
@@ -560,7 +615,7 @@ pub fn resolve_server(
 }
 
 /// The saved server that a row of [`list_saved_server_session_rows`] names by
-/// `server_label`, its saved name or else its address, as
+/// `server_label`, its saved name or else its first address, as
 /// [`resolve_server`] resolves it with no `--certificate-fingerprint`.
 /// `KOSHI_REMOTE_SECRET` is not read.
 ///
@@ -577,26 +632,26 @@ pub fn resolve_listed_server(server_label: &str) -> Result<ServerReference, CliE
     )
 }
 
-/// Why [`find_saved_server_at_address`] found no single saved server at an
-/// address. The text names what happened.
+/// Why [`SavedServerHandle::find_saved_server`] found no single saved server.
+/// The text names what happened.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SavedServerAtAddressError {
-    /// The saved-server store holds no server at `server_address`: it was
-    /// forgotten, or saved under another address.
+    /// The saved-server store holds no server at any of `server_addresses`: it
+    /// was forgotten, or saved under another address.
     #[error(
-        "no saved server is at {server_address} any more: it was forgotten, or saved under \
+        "no saved server is at {server_addresses} any more: it was forgotten, or saved under \
          another address"
     )]
     NotSaved {
-        /// The address looked up, as `host:port`.
-        server_address: String,
+        /// The addresses looked up.
+        server_addresses: ServerAddresses,
     },
-    /// More than one server in the saved-server store answers to
-    /// `server_address`.
-    #[error("more than one saved server is at {server_address}")]
+    /// More than one server in the saved-server store holds one of
+    /// `server_addresses`.
+    #[error("more than one saved server is at {server_addresses}")]
     SavedMoreThanOnce {
-        /// The address looked up, as `host:port`.
-        server_address: String,
+        /// The addresses looked up.
+        server_addresses: ServerAddresses,
     },
     /// The saved-server store could not be read.
     #[error("the saved servers could not be read: {store_error_detail}")]
@@ -605,44 +660,148 @@ pub enum SavedServerAtAddressError {
         /// changing the saved servers; try again`.
         store_error_detail: String,
     },
+    /// A newer koshi wrote the saved-server store, in a format this build does
+    /// not read.
+    #[error("{store_error_detail}")]
+    StoreFromNewerKoshi {
+        /// The message of [`IpcError::RemoteFileFromNewerKoshi`].
+        store_error_detail: String,
+    },
 }
 
-/// The server the saved-server store holds at `server_address` now, read
-/// with its lock held. `KOSHI_REMOTE_SECRET` is not read.
-///
-/// Example — a server saved as `work` at `laptop.local:7654` and renamed
-/// `lab` gives the server named `lab`; once forgotten, it gives
-/// [`SavedServerAtAddressError::NotSaved`].
-///
-/// # Errors
-/// [`SavedServerAtAddressError::NotSaved`] when no saved server answers to
-/// `server_address`, [`SavedServerAtAddressError::SavedMoreThanOnce`] when
-/// more than one does, and [`SavedServerAtAddressError::StoreUnreadable`]
-/// carrying the reason when the store cannot be read.
-pub fn find_saved_server_at_address(
-    server_address: &str,
-) -> Result<SavedServer, SavedServerAtAddressError> {
-    let saved_server_store = match load_saved_server_store() {
-        Ok((_, saved_server_store)) => saved_server_store,
-        Err(CliError::IpcUnavailable { detail }) => {
-            return Err(SavedServerAtAddressError::StoreUnreadable {
-                store_error_detail: detail,
-            })
+/// [`SavedServerAtAddressError::StoreFromNewerKoshi`] is
+/// [`CliError::OutdatedKoshi`], and every other lookup error is
+/// [`CliError::Runtime`]. Both carry the message of the lookup error.
+impl From<SavedServerAtAddressError> for CliError {
+    fn from(lookup_error: SavedServerAtAddressError) -> Self {
+        let detail = lookup_error.to_string();
+        match lookup_error {
+            SavedServerAtAddressError::StoreFromNewerKoshi { .. } => {
+                CliError::OutdatedKoshi { detail }
+            }
+            _ => CliError::Runtime { detail },
         }
-        Err(store_error) => {
-            return Err(SavedServerAtAddressError::StoreUnreadable {
-                store_error_detail: store_error.to_string(),
-            })
+    }
+}
+
+/// One saved server that a terminal, a forward or a folder keeps using while
+/// the user can change its record: the store that holds it, and the addresses
+/// its record held at the last look. Every clone shares those addresses.
+#[derive(Debug, Clone)]
+pub struct SavedServerHandle {
+    /// The private data directory the saved-server store is under.
+    private_data_directory: PathBuf,
+    /// The addresses the record held when it was last found.
+    known_addresses: Arc<Mutex<ServerAddresses>>,
+}
+
+impl SavedServerHandle {
+    /// The handle of the saved server at `server_addresses`, in the store under
+    /// `private_data_directory`. Reads no file.
+    #[must_use]
+    pub fn new(
+        private_data_directory: PathBuf,
+        server_addresses: ServerAddresses,
+    ) -> SavedServerHandle {
+        SavedServerHandle {
+            private_data_directory,
+            known_addresses: Arc::new(Mutex::new(server_addresses)),
         }
-    };
-    match saved_server_store.find_saved_server(server_address) {
-        SavedServerLookup::Saved(saved_server) => Ok(saved_server.clone()),
-        SavedServerLookup::NotSaved => Err(SavedServerAtAddressError::NotSaved {
-            server_address: server_address.to_string(),
-        }),
-        SavedServerLookup::Ambiguous => Err(SavedServerAtAddressError::SavedMoreThanOnce {
-            server_address: server_address.to_string(),
-        }),
+    }
+
+    /// The handle of the saved server at `server_addresses`, in the store of
+    /// this machine's user. Reads no file.
+    ///
+    /// # Errors
+    /// [`CliError::IpcUnavailable`] when the machine has no data directory.
+    pub fn from_user_store(server_addresses: ServerAddresses) -> Result<Self, CliError> {
+        Ok(SavedServerHandle::new(
+            resolve_private_data_directory()?,
+            server_addresses,
+        ))
+    }
+
+    /// The addresses the record held when it was last found.
+    #[must_use]
+    pub fn get_known_addresses(&self) -> ServerAddresses {
+        self.known_addresses
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .clone()
+    }
+
+    /// The server the store holds now at one of the known addresses, read as
+    /// [`load_saved_server_store_from_directory`] reads it. Its addresses
+    /// become the known ones. `KOSHI_REMOTE_SECRET` is not read.
+    ///
+    /// Example — `desk` was at `192.0.2.20:7654`. The user adds
+    /// `100.101.102.103:7654`, and one call later removes `192.0.2.20:7654`. The
+    /// next call finds `desk` at `100.101.102.103:7654`. Once `desk` is
+    /// forgotten, a call gives [`SavedServerAtAddressError::NotSaved`].
+    ///
+    /// # Errors
+    /// [`SavedServerAtAddressError::NotSaved`] when no saved server holds a
+    /// known address, [`SavedServerAtAddressError::SavedMoreThanOnce`] when more
+    /// than one does, [`SavedServerAtAddressError::StoreFromNewerKoshi`] when a
+    /// newer koshi wrote the store, and
+    /// [`SavedServerAtAddressError::StoreUnreadable`] carrying the reason when
+    /// the store cannot be read otherwise. The known addresses
+    /// stay as they were.
+    pub fn find_saved_server(&self) -> Result<SavedServer, SavedServerAtAddressError> {
+        let saved_server_store =
+            load_saved_server_store_from_directory(&self.private_data_directory)?;
+        let mut known_addresses = self
+            .known_addresses
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        let mut servers_at_known_addresses =
+            saved_server_store
+                .saved_servers
+                .into_iter()
+                .filter(|saved_server| {
+                    saved_server
+                        .server_addresses
+                        .has_address_in_common(&known_addresses)
+                });
+        let Some(saved_server) = servers_at_known_addresses.next() else {
+            return Err(SavedServerAtAddressError::NotSaved {
+                server_addresses: known_addresses.clone(),
+            });
+        };
+        if servers_at_known_addresses.next().is_some() {
+            return Err(SavedServerAtAddressError::SavedMoreThanOnce {
+                server_addresses: known_addresses.clone(),
+            });
+        }
+        drop(servers_at_known_addresses);
+        known_addresses.clone_from(&saved_server.server_addresses);
+        Ok(saved_server)
+    }
+
+    /// The word that names the server in a file name or a request
+    /// ([`SavedServer::get_server_reference`]): its name, else its first
+    /// address, as the store holds it now. The first known address when
+    /// [`find_saved_server`](Self::find_saved_server) finds no server.
+    #[must_use]
+    pub fn find_server_reference(&self) -> String {
+        match self.find_saved_server() {
+            Ok(saved_server) => saved_server.get_server_reference().to_string(),
+            Err(_) => self.get_known_addresses().get_first_address().to_string(),
+        }
+    }
+
+    /// The addresses to dial, in dial order: the ones the store holds now
+    /// ([`SavedServer::list_addresses_in_dial_order`]), or the known ones when
+    /// [`find_saved_server`](Self::find_saved_server) finds no server.
+    #[must_use]
+    pub fn list_dial_addresses(&self) -> Vec<String> {
+        match self.find_saved_server() {
+            Ok(saved_server) => saved_server.list_addresses_in_dial_order(),
+            Err(lookup_error) => {
+                tracing::debug!(%lookup_error, "dialling the addresses known before");
+                self.get_known_addresses().into()
+            }
+        }
     }
 }
 
@@ -941,32 +1100,28 @@ fn is_secret_shaped(typed_text: &str) -> bool {
 }
 
 /// Refuse a saved name that another saved server already answers to, by its
-/// own name or its own address ([`ServerStore::is_server_name_free`]). The
-/// server at `server_address` may keep a name it holds. Reads the store.
+/// own name or one of its addresses
+/// ([`ServerStore::find_other_server_holding_name`]). The server at
+/// `server_addresses` may keep a name it holds. Reads the store.
 ///
 /// # Errors
-/// [`CliError::InvalidArgs`] when another address already holds the saved
+/// [`CliError::InvalidArgs`] when another server already answers to the saved
 /// name. [`CliError::IpcUnavailable`] when the store cannot be read.
-fn validate_save_as_is_free(saved_server_name: &str, server_address: &str) -> Result<(), CliError> {
+fn validate_save_as_is_free(
+    saved_server_name: &str,
+    server_addresses: &ServerAddresses,
+) -> Result<(), CliError> {
     let (_, saved_server_store) = load_saved_server_store()?;
-    if !saved_server_store.is_server_name_free(saved_server_name, server_address) {
-        let owning_server_address = saved_server_store
-            .saved_servers
-            .iter()
-            .find(|saved_server| {
-                saved_server.server_name.as_deref() == Some(saved_server_name)
-                    || saved_server.server_address == saved_server_name
-            })
-            .map(|saved_server| saved_server.server_address.clone())
-            .unwrap_or_default();
-        return Err(CliError::InvalidArgs {
-            detail: format!(
-                "the name {saved_server_name} already belongs to {owning_server_address}; run `koshi remote forget {saved_server_name}` \
-                 first, or pick another name"
-            ),
-        });
+    match saved_server_store.find_other_server_holding_name(saved_server_name, server_addresses) {
+        Some(name_holding_server) => Err(CliError::InvalidArgs {
+            detail: ServerNameTakenError {
+                server_name: saved_server_name.to_string(),
+                server_addresses: name_holding_server.server_addresses.clone(),
+            }
+            .to_string(),
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The secret to present to the server at `server_address`.
@@ -1103,9 +1258,15 @@ fn build_input_ended_error() -> CliError {
     }
 }
 
-/// Open a connection to `server_address` and present `connection_token`.
+/// Open a connection to the first of `server_addresses` that presents the
+/// expected certificate, and present `connection_token` there.
 ///
-/// `saved_server_label` is the name, else the address, of the saved server
+/// `server_addresses` holds at least one `host:port`. They are dialled in that
+/// order, each one 250 ms or less after the one before it, or at once when a
+/// dial fails ([`koshi_ipc::tls::connect_first_tls_stream`]).
+/// `connection_token` goes to one address alone.
+///
+/// `saved_server_label` is the name, else the first address, of the saved server
 /// whose secret `connection_token` is, or `None` for a secret given to this
 /// dial. When the server does not admit the secret, the last step of the
 /// refusal names `koshi remote set-secret <saved_server_label>`. With `None`
@@ -1113,15 +1274,14 @@ fn build_input_ended_error() -> CliError {
 /// when the next dial asks.
 ///
 /// `expected_certificate_fingerprint` is the fingerprint the server's
-/// certificate must have. A server presenting another certificate is refused
+/// certificate must have. An address presenting another certificate is refused
 /// before `connection_token` is sent. The last step of that refusal names
 /// `koshi remote edit <saved_server_label>`. With `None` it names
 /// `--certificate-fingerprint`, or `koshi remote edit` for a saved server.
 ///
-/// `dial_timeout` bounds the connect, the TLS handshake and the secret exchange
-/// together. The name lookup before them is the operating system's own and
-/// carries no timeout. `reply_timeout` bounds the reply after the connection
-/// opens when it is `Some`.
+/// `dial_timeout` bounds the name lookups, the dials of every address and the
+/// secret exchange together. `reply_timeout` bounds the reply after the
+/// connection opens when it is `Some`.
 ///
 /// `transfer_stop`, when given, keeps a handle on the connection's socket
 /// from the moment the TLS handshake ends
@@ -1132,13 +1292,13 @@ fn build_input_ended_error() -> CliError {
 ///
 /// # Errors
 /// [`DialError::Unreachable`] when the connection could not be opened or the
-/// exchange ran out of time. [`DialError::Refused`] when the certificate is not
-/// the expected one, the server did not admit the secret, the remote protocol
-/// version it settled on is one this build does not speak, or it answered
-/// something else.
+/// exchange ran out of time. [`DialError::Refused`] when every address
+/// presented a certificate that is not the expected one, the server did not
+/// admit the secret, the remote protocol version it settled on is one this
+/// build does not speak, or it answered something else.
 #[allow(clippy::too_many_arguments)]
 pub fn connect_remote_server(
-    server_address: &str,
+    server_addresses: &[String],
     connection_token: &ConnectionToken,
     saved_server_label: Option<&str>,
     expected_certificate_fingerprint: &str,
@@ -1154,8 +1314,8 @@ pub fn connect_remote_server(
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
-    let (frame_reader, frame_writer, remote_server_answer) = remote_wire::open_remote_connection(
-        server_address,
+    let opened_connection = remote_wire::open_remote_connection(
+        server_addresses,
         expected_certificate_fingerprint,
         &remote_hello,
         dial_timeout,
@@ -1164,17 +1324,25 @@ pub fn connect_remote_server(
         report_tls_handshake_done,
     )
     .map_err(|ipc_error| classify_dial_failure(ipc_error, saved_server_label))?;
-    validate_remote_server_answer(server_address, saved_server_label, &remote_server_answer)?;
+    validate_remote_server_answer(
+        &opened_connection.reached_address,
+        saved_server_label,
+        &opened_connection.opening_answer,
+    )?;
     Ok(RemoteLink {
-        frame_reader,
-        frame_writer,
+        frame_reader: opened_connection.frame_reader,
+        frame_writer: opened_connection.frame_writer,
+        server_address: opened_connection.reached_address,
     })
 }
 
-/// How one dial's transport failure classifies: a certificate that is not the
-/// expected one is [`DialError::Refused`], naming `saved_server_label` as the
-/// saved server whose fingerprint `koshi remote edit` changes. Every other
-/// transport failure is [`DialError::Unreachable`]. The message is
+/// How one dial's transport failure classifies. A certificate that is not the
+/// expected one, at every address dialled, is [`DialError::Refused`]. Every
+/// other transport failure is [`DialError::Unreachable`], a dial where one
+/// address presented another certificate and one did not answer included.
+///
+/// A message that names `koshi remote edit` names `saved_server_label` as the
+/// saved server whose fingerprint it changes. The message is
 /// [`build_ipc_unavailable_error`]'s either way.
 fn classify_dial_failure(ipc_error: IpcError, saved_server_label: Option<&str>) -> DialError {
     match ipc_error {
@@ -1189,6 +1357,25 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: Option<&str>) 
             presented_certificate_fingerprint,
             saved_server_label: saved_server_label.map(str::to_string),
         })),
+        IpcError::NoServerAddressAnswered {
+            address_failures, ..
+        } => {
+            let is_every_certificate_refused = address_failures.iter().all(|address_failure| {
+                matches!(
+                    address_failure.address_error,
+                    IpcError::CertificateMismatch { .. }
+                )
+            });
+            let dial_failure = build_ipc_unavailable_error(IpcError::NoServerAddressAnswered {
+                server_label: saved_server_label.map(str::to_string),
+                address_failures,
+            });
+            if is_every_certificate_refused {
+                DialError::Refused(dial_failure)
+            } else {
+                DialError::Unreachable(dial_failure)
+            }
+        }
         _ => DialError::Unreachable(build_ipc_unavailable_error(ipc_error)),
     }
 }
@@ -1225,7 +1412,10 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: Option<&str>) 
 /// Any other refusal message is the server's own sentence, filtered by
 /// [`sanitize_reported_text`], with `server_address` after it.
 ///
-/// Every refusal built here carries [`CliError::Runtime`].
+/// The refusal of a server that runs a newer release carries
+/// [`CliError::OutdatedKoshi`], and of one that runs an older release
+/// [`CliError::OutdatedServer`]. Every other refusal built here carries
+/// [`CliError::Runtime`].
 ///
 /// Example — a `Refused` frame carrying `"the session is gone"` from
 /// `desk.local:7654` reads `"the session is gone (server desk.local:7654)"`.
@@ -1291,7 +1481,7 @@ fn validate_remote_server_answer(
             server_remote_protocol_versions: Some((_, server_maximum_remote_version)),
             ..
         } if *server_maximum_remote_version < MIN_REMOTE_PROTOCOL_VERSION => {
-            Err(DialError::Refused(CliError::Runtime {
+            Err(DialError::Refused(CliError::OutdatedServer {
                 detail: format!(
                     "the koshi on {server_address} runs an older release than this koshi {}, so \
                      the two cannot connect. update koshi on {server_address} to {}",
@@ -1304,7 +1494,7 @@ fn validate_remote_server_answer(
             server_remote_protocol_versions: Some((server_minimum_remote_version, _)),
             ..
         } if *server_minimum_remote_version > REMOTE_PROTOCOL_VERSION => {
-            Err(DialError::Refused(CliError::Runtime {
+            Err(DialError::Refused(CliError::OutdatedKoshi {
                 detail: format!(
                     "the koshi on {server_address} runs a newer release than this koshi {}, so \
                      the two cannot connect. update koshi on this machine to the release \
@@ -1317,7 +1507,7 @@ fn validate_remote_server_answer(
             message: refusal_message,
             ..
         } if refusal_message.starts_with("the caller speaks remote protocol versions ") => {
-            Err(DialError::Refused(CliError::Runtime {
+            Err(DialError::Refused(CliError::OutdatedServer {
                 detail: format!(
                     "the koshi on {server_address} runs an older release than this koshi {}, so \
                      the two cannot connect. update koshi on {server_address} to {}",
@@ -1359,10 +1549,10 @@ fn validate_remote_server_answer(
 /// connection needs.
 ///
 /// A saved server presents the secret its record holds and expects the
-/// fingerprint its record holds, and its last-used time is stamped once the
-/// connection opens. A record holding no fingerprint is refused, and nothing
-/// is dialled. A store that will not take the stamp leaves a log line and the
-/// connection stands.
+/// fingerprint its record holds. Its last-used time and the address the
+/// connection opened on are stamped once the connection opens. A record holding
+/// no fingerprint is refused, and nothing is dialled. A store that will not
+/// take the stamp leaves a log line and the connection stands.
 ///
 /// A server reached for the first time asks for its secret ([`resolve_server_connection_token`]),
 /// expects the fingerprint its [`ServerReference::New`] carries, and is saved
@@ -1372,8 +1562,8 @@ fn validate_remote_server_answer(
 /// `save_as` is the name the server is saved under. A `save_as` that
 /// [`validate_saved_server_name`] refuses is refused first, whatever the
 /// server holds, and nothing is dialled. A saved server that holds
-/// no name takes it once it admits the connection, and the stamp of its
-/// last-used time goes into the same write. A store that will not take that
+/// no name takes it once it admits the connection, and the stamp goes into the
+/// same write. A store that will not take that
 /// name fails the call. A saved server that holds `save_as` already is dialled
 /// as with no `save_as`. A saved server that holds another name refuses
 /// `save_as`, and nothing is dialled.
@@ -1383,7 +1573,7 @@ fn validate_remote_server_answer(
 ///
 /// `dial_progress_line`, when given, draws
 /// [`DialStage::Connecting`] with
-/// the server's saved name, else its address, right before the dial, after
+/// the server's saved name, else its first address, right before the dial, after
 /// any secret was asked for, and
 /// [`DialStage::Authenticating`]
 /// once the TLS handshake ends.
@@ -1412,7 +1602,7 @@ pub fn connect_saved_server(
         ServerReference::Saved(saved_server_record) => {
             let server_name_to_give = match (save_as, saved_server_record.server_name.as_deref()) {
                 (Some(save_as_name), None) => {
-                    validate_save_as_is_free(save_as_name, &saved_server_record.server_address)
+                    validate_save_as_is_free(save_as_name, &saved_server_record.server_addresses)
                         .map_err(DialError::Refused)?;
                     Some(save_as_name)
                 }
@@ -1423,7 +1613,7 @@ pub fn connect_saved_server(
                         detail: format!(
                             "{} is already saved as {saved_server_name}; run `koshi remote \
                                  edit {saved_server_name}` to rename it to {save_as_name}",
-                            saved_server_record.server_address
+                            saved_server_record.server_addresses
                         ),
                     }));
                 }
@@ -1444,7 +1634,7 @@ pub fn connect_saved_server(
                 let named_saved_server = update_saved_server_store(|saved_server_store| {
                     name_saved_server(
                         saved_server_store,
-                        &saved_server_record.server_address,
+                        &remote_link.server_address,
                         save_as_name,
                         connection_opened_at,
                     )
@@ -1454,7 +1644,7 @@ pub fn connect_saved_server(
             }
             let store_update_result = update_saved_server_store(|saved_server_store| {
                 saved_server_store
-                    .mark_server_used(&saved_server_record.server_address, connection_opened_at);
+                    .mark_server_used(&remote_link.server_address, connection_opened_at);
                 Ok(())
             });
             if let Err(store_update_error) = store_update_result {
@@ -1462,14 +1652,16 @@ pub fn connect_saved_server(
             }
             let mut updated_saved_server = saved_server_record.clone();
             updated_saved_server.last_used_at = Some(connection_opened_at);
+            updated_saved_server.last_reached_address = Some(remote_link.server_address.clone());
             Ok((remote_link, updated_saved_server))
         }
         ServerReference::New {
             server_address,
             certificate_fingerprint,
         } => {
+            let server_addresses = ServerAddresses::from_single_address(server_address.clone());
             if let Some(save_as_name) = save_as {
-                validate_save_as_is_free(save_as_name, server_address)
+                validate_save_as_is_free(save_as_name, &server_addresses)
                     .map_err(DialError::Refused)?;
             }
             let connection_token =
@@ -1480,7 +1672,7 @@ pub fn connect_saved_server(
                 }));
             }
             let remote_link = connect_remote_server(
-                server_address,
+                server_addresses.list_addresses(),
                 &connection_token,
                 None,
                 certificate_fingerprint,
@@ -1492,7 +1684,8 @@ pub fn connect_saved_server(
             let connection_opened_at = SystemTime::now();
             let new_saved_server = SavedServer {
                 server_name: save_as.map(str::to_string),
-                server_address: server_address.clone(),
+                server_addresses,
+                last_reached_address: Some(remote_link.server_address.clone()),
                 connection_token,
                 certificate_fingerprint: Some(certificate_fingerprint.clone()),
                 added_at: connection_opened_at,
@@ -1519,9 +1712,9 @@ fn show_authenticating_stage(dial_progress_line: Option<&mut ProgressLine>) {
     }
 }
 
-/// Give the saved server at `server_address` the name `server_name` and the
-/// last-used time `last_used_at`, and return that server as `server_store`
-/// now holds it.
+/// Give the saved server that holds `reached_address` the name `server_name`,
+/// the last-used time `last_used_at` and the last reached address
+/// `reached_address`, and return that server as `server_store` now holds it.
 ///
 /// The server must hold no name, or `server_name` already. Its secret, its
 /// fingerprint and its added time stay as `server_store` holds them. It moves
@@ -1531,23 +1724,23 @@ fn show_authenticating_stage(dial_progress_line: Option<&mut ProgressLine>) {
 /// The store is not written; the caller does that.
 ///
 /// # Errors
-/// [`CliError::InvalidArgs`] when no single saved server is at `server_address`,
+/// [`CliError::InvalidArgs`] when no single saved server is at `reached_address`,
 /// when that server holds another name, and when another saved server answers
 /// to `server_name`.
 fn name_saved_server(
     server_store: &mut ServerStore,
-    server_address: &str,
+    reached_address: &str,
     server_name: &str,
     last_used_at: SystemTime,
 ) -> Result<SavedServer, CliError> {
     let changed_server_error = CliError::InvalidArgs {
         detail: format!(
-            "{server_address} changed while this connection opened, so it was not named \
+            "{reached_address} changed while this connection opened, so it was not named \
              {server_name}; run the command again"
         ),
     };
     let SavedServerLookup::Saved(stored_saved_server) =
-        server_store.find_saved_server(server_address)
+        server_store.find_saved_server(reached_address)
     else {
         return Err(changed_server_error);
     };
@@ -1561,6 +1754,7 @@ fn name_saved_server(
     let named_saved_server = SavedServer {
         server_name: Some(server_name.to_string()),
         last_used_at: Some(last_used_at),
+        last_reached_address: Some(reached_address.to_string()),
         ..stored_saved_server.clone()
     };
     server_store
@@ -1574,7 +1768,7 @@ fn name_saved_server(
 /// Open a connection to the saved server `saved_server_record` names,
 /// presenting the secret its record holds and expecting the fingerprint its
 /// record holds, as [`connect_remote_server`] does with the record's name,
-/// else its address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout`,
+/// else its first address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout`,
 /// `transfer_stop` and `report_tls_handshake_done`. The saved-server store
 /// is not read or written.
 ///
@@ -1598,7 +1792,7 @@ fn dial_saved_server(
         }));
     };
     connect_remote_server(
-        &saved_server_record.server_address,
+        &saved_server_record.list_addresses_in_dial_order(),
         &saved_server_record.connection_token,
         Some(&format_saved_server_label(saved_server_record)),
         saved_certificate_fingerprint,
@@ -1686,6 +1880,7 @@ pub fn attach_remote_session(
     let RemoteLink {
         frame_reader,
         mut frame_writer,
+        ..
     } = remote_link;
     let link_timeout_ms = u32::try_from(link_timeout.as_millis()).unwrap_or(u32::MAX);
     frame_writer
@@ -1710,7 +1905,7 @@ pub struct ForwardedHelloAnswer {
 }
 
 /// Open a transfer connection to the session `session_selector` names on
-/// `remote_link`, a link the server at `server_address` welcomed: the
+/// `remote_link`, a link the server welcomed: the
 /// connection one `koshi download --remote` or `koshi upload --remote` moves
 /// files over, with no attach and no ticket.
 ///
@@ -1736,7 +1931,6 @@ pub struct ForwardedHelloAnswer {
 /// connection.
 pub fn open_remote_transfer(
     remote_link: RemoteLink,
-    server_address: &str,
     session_selector: &SessionSelector,
     link_timeout: Duration,
     mut report_transfer_wait: impl FnMut(u32),
@@ -1744,6 +1938,7 @@ pub fn open_remote_transfer(
     let RemoteLink {
         mut frame_reader,
         mut frame_writer,
+        server_address,
     } = remote_link;
     let build_link_failure =
         |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
@@ -1775,7 +1970,7 @@ pub fn open_remote_transfer(
         }) => {
             return Err(build_forwarded_attach_refusal(
                 refusal_message,
-                server_address,
+                &server_address,
                 session_selector,
             ));
         }
@@ -1868,14 +2063,14 @@ pub fn read_forwarded_hello_answer(
     })
 }
 
-/// Open a transfer connection to the server at `server_address` with the
-/// ticket `transfer_ticket` that the server handed the attach to
+/// Open a transfer connection to the server `saved_server_handle` follows, with
+/// the ticket `transfer_ticket` that the server handed the attach to
 /// `session_selector`, and read the session's answer to the Hello the
 /// server writes on this connection's behalf.
 ///
-/// 1. The saved server at `server_address` names the certificate fingerprint
-///    the server must present. A server with no saved fingerprint is refused
-///    and nothing is dialled.
+/// 1. The saved server's record names the addresses to dial and the certificate
+///    fingerprint the server must present. A server with no saved fingerprint
+///    is refused, and nothing is dialled.
 /// 2. A [`RemoteClientFrame::TransferHello`] goes out, and its first answer
 ///    comes back, under [`JOIN_TIMEOUT_DURATION`].
 /// 3. Each [`RemoteServerFrame::TransferWaiting`] calls
@@ -1892,23 +2087,22 @@ pub fn read_forwarded_hello_answer(
 /// # Errors
 /// [`DialError::Unreachable`] when the connection could not be opened.
 /// [`DialError::Restarting`] for a refusal carrying
-/// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] when no saved server
-/// holds `server_address`, when it holds no fingerprint, for every other
-/// refusal, for a `Welcome` naming a version this build does not speak, for
-/// any other frame, and for a Hello answer that refuses the connection.
+/// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] when
+/// [`SavedServerHandle::find_saved_server`] finds no server, when it holds no
+/// fingerprint, for every other refusal, for a `Welcome` naming a version this
+/// build does not speak, for any other frame, and for a Hello answer that
+/// refuses the connection.
 pub fn open_ticket_transfer_connection(
-    server_address: &str,
+    saved_server_handle: &SavedServerHandle,
     session_selector: &SessionSelector,
     transfer_ticket: &ConnectionToken,
     link_timeout: Duration,
     transfer_stop: Option<&TransferStop>,
     report_transfer_wait: impl FnMut(u32),
 ) -> Result<(FrameReader, FrameWriter), DialError> {
-    let saved_server = find_saved_server_at_address(server_address).map_err(|lookup_error| {
-        DialError::Refused(CliError::Runtime {
-            detail: lookup_error.to_string(),
-        })
-    })?;
+    let saved_server = saved_server_handle
+        .find_saved_server()
+        .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
     let saved_server_label = format_saved_server_label(&saved_server);
     let Some(expected_certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref()
     else {
@@ -1923,21 +2117,25 @@ pub fn open_ticket_transfer_connection(
         maximum_protocol_version: PROTOCOL_VERSION,
         transfer_ticket: transfer_ticket.clone(),
     };
-    let (mut frame_reader, mut frame_writer, first_server_frame) =
-        remote_wire::open_remote_connection(
-            server_address,
-            expected_certificate_fingerprint,
-            &transfer_hello,
-            JOIN_TIMEOUT_DURATION,
-            None,
-            transfer_stop,
-            || {},
-        )
-        .map_err(|ipc_error| classify_dial_failure(ipc_error, Some(&saved_server_label)))?;
+    let OpenedRemoteConnection {
+        mut frame_reader,
+        mut frame_writer,
+        opening_answer,
+        reached_address,
+    } = remote_wire::open_remote_connection(
+        &saved_server.list_addresses_in_dial_order(),
+        expected_certificate_fingerprint,
+        &transfer_hello,
+        JOIN_TIMEOUT_DURATION,
+        None,
+        transfer_stop,
+        || {},
+    )
+    .map_err(|ipc_error| classify_dial_failure(ipc_error, Some(&saved_server_label)))?;
     read_transfer_connection_answers(
         &mut frame_reader,
-        first_server_frame,
-        server_address,
+        opening_answer,
+        &reached_address,
         session_selector,
         report_transfer_wait,
     )?;
@@ -2373,17 +2571,15 @@ fn run_remote_session_exchange<ExchangeAnswer>(
             None,
             || {},
         )?;
+        let server_address = remote_link.server_address.clone();
         let (mut frame_reader, mut frame_writer) = attach_remote_session(
             remote_link,
             session_selector.clone(),
             REPLY_TIMEOUT_DURATION,
         )
         .map_err(DialError::Unreachable)?;
-        let forwarded_hello_answer = read_forwarded_hello_answer(
-            &mut frame_reader,
-            &saved_server_record.server_address,
-            &session_selector,
-        )?;
+        let forwarded_hello_answer =
+            read_forwarded_hello_answer(&mut frame_reader, &server_address, &session_selector)?;
         talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
             .map_err(DialError::Refused)?;
         frame_writer.send(ipc_request).map_err(build_link_failure)?;
@@ -2399,7 +2595,7 @@ fn run_remote_session_exchange<ExchangeAnswer>(
 }
 
 /// The sessions on every saved server that answered within 2 seconds, each
-/// beside the label of the server serving it: its saved name, else its
+/// beside the label of the server serving it: its saved name, else its first
 /// address. The rows come in the order of the server labels.
 ///
 /// Each saved server presents the secret it holds. `KOSHI_REMOTE_SECRET` is
@@ -2567,7 +2763,7 @@ fn complete_reach_results(
 
 /// Ask one saved server for its sessions, presenting the secret its record
 /// holds as [`connect_remote_server`] does with the record's name, else its
-/// address.
+/// first address.
 ///
 /// A record holding no certificate fingerprint is [`Reach::Unchecked`] and is
 /// not dialled. A dial or listing that fails before `reach_deadline` is
@@ -2586,7 +2782,7 @@ fn probe_saved_server(saved_server_record: &SavedServer, reach_deadline: Instant
     };
     let remaining_wait_duration = reach_deadline.saturating_duration_since(Instant::now());
     let listing_result = connect_remote_server(
-        &saved_server_record.server_address,
+        &saved_server_record.list_addresses_in_dial_order(),
         &saved_server_record.connection_token,
         Some(&server_label),
         saved_certificate_fingerprint,

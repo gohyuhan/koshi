@@ -170,7 +170,7 @@ fn dial(
     connection_token: &ConnectionToken,
 ) -> Result<FileServiceConnection, FileServiceDialError> {
     dial_file_service_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         connection_token,
     )
@@ -343,6 +343,28 @@ fn a_file_service_hello_with_a_one_session_grant_gets_the_generic_refusal() {
 }
 
 #[test]
+fn a_file_service_dial_reaches_the_second_address_when_nothing_listens_at_the_first() {
+    let mut test_session = start_file_service_test_session();
+    let granted_token = grant_token(&mut test_session.router_connection, TokenScope::HostWide);
+    let file_path = test_session.server_home_directory.path().join("notes.txt");
+    write_file(&file_path, b"notes");
+
+    let connection = dial_file_service_connection(
+        &[
+            "127.0.0.1:1".to_string(),
+            test_session.listener_address.to_string(),
+        ],
+        &test_session.certificate_fingerprint,
+        &granted_token,
+    )
+    .expect("the second address answers");
+
+    connection
+        .read_entry_attributes(&path_names_of(&file_path))
+        .expect("the connection answers a call");
+}
+
+#[test]
 fn a_file_service_hello_with_a_wrong_secret_gets_the_generic_refusal() {
     let test_session = start_file_service_test_session();
     let wrong_token = ConnectionToken::generate();
@@ -363,8 +385,8 @@ fn a_file_service_hello_with_a_disjoint_version_range_gets_the_version_refusal()
         maximum_remote_version: 2,
         connection_token: granted_token,
     };
-    let (_reader, _writer, opening_answer) = open_remote_connection(
-        &test_session.listener_address.to_string(),
+    let opened_connection = open_remote_connection(
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         &hello_frame,
         Duration::from_secs(10),
@@ -374,7 +396,7 @@ fn a_file_service_hello_with_a_disjoint_version_range_gets_the_version_refusal()
     )
     .expect("the hello exchange completes");
     assert_eq!(
-        opening_answer,
+        opened_connection.opening_answer,
         RemoteServerFrame::Refused {
             message: format_version_refusal(2, 2),
             remote_protocol_version: None,

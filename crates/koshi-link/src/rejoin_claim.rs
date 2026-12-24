@@ -3,7 +3,11 @@
 //!
 //! A client whose session restarted into a build that refuses its protocol
 //! version runs `koshi attach <session id>` from the path it was started from.
-//! It sets [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and [`REJOIN_TOKEN_VARIABLE_NAME`]
+//! A client of a session on another machine that is too old for that machine, or
+//! for the saved servers, runs `koshi attach --remote <addresses> <session id>`
+//! from that path once it holds another program file. `<addresses>` is every
+//! address of the saved server, separated by commas. The client sets
+//! [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and [`REJOIN_TOKEN_VARIABLE_NAME`]
 //! on that command, and the command reads them once with
 //! [`RejoinClaim::from_env`]. A koshi build that does not know the variables
 //! ignores them, and its attach takes a new client.

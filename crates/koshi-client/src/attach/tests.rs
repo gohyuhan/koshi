@@ -748,6 +748,23 @@ fn a_mouse_answer_keeps_the_stream_reading() {
     assert_eq!(classify_session_event(&Ok(session_event)), None);
 }
 
+/// A handle of the saved server at `server_address`, in a data directory that
+/// does not exist: every lookup finds no saved server.
+pub(crate) fn build_test_server_handle(server_address: &str) -> SavedServerHandle {
+    SavedServerHandle::new(
+        PathBuf::from("/koshi-test-missing-data-directory"),
+        ServerAddresses::from_single_address(server_address.to_string()),
+    )
+}
+
+/// A claim on a new client id with the resume token [`PREVIOUS_RESUME_TOKEN`].
+fn build_test_rejoin_claim() -> RejoinClaim {
+    RejoinClaim {
+        client_id: ClientId::new(),
+        resume_token: ConnectionToken::from_secret(PREVIOUS_RESUME_TOKEN),
+    }
+}
+
 /// A session on this machine, which is the home every report test below uses
 /// unless it names the remote one.
 fn build_local_home() -> Home {
@@ -761,7 +778,7 @@ fn build_local_home() -> Home {
 /// `laptop.local:7654`.
 fn build_remote_home() -> Home {
     Home::Remote {
-        server_address: "laptop.local:7654".to_string(),
+        saved_server_handle: build_test_server_handle("laptop.local:7654"),
     }
 }
 
@@ -866,9 +883,13 @@ fn a_link_that_breaks_is_an_unreachable_dial() {
 
 #[test]
 fn a_refused_redial_ends_the_stretch_with_no_link_with_that_refusal() {
-    let redial_answer = build_redial_answer(Err(DialError::Refused(CliError::Runtime {
-        detail: "the server host:7654 did not admit the connection".to_string(),
-    })));
+    let redial_answer = build_redial_answer(
+        Err(DialError::Refused(CliError::Runtime {
+            detail: "the server host:7654 did not admit the connection".to_string(),
+        })),
+        ClientId::new(),
+        Some(&ConnectionToken::from_secret(PREVIOUS_RESUME_TOKEN)),
+    );
 
     let RejoinAnswer::Ended(attachment_ending) = redial_answer else {
         panic!("a refused dial ends the redial");
@@ -883,14 +904,20 @@ fn a_refused_redial_ends_the_stretch_with_no_link_with_that_refusal() {
 
 #[test]
 fn an_unreachable_or_restarting_server_answers_a_redial_as_unreachable() {
-    let unreachable_answer =
-        build_redial_answer(Err(DialError::Unreachable(CliError::IpcUnavailable {
+    let unreachable_answer = build_redial_answer(
+        Err(DialError::Unreachable(CliError::IpcUnavailable {
             detail: "connection refused".to_string(),
-        })));
-    let restarting_answer =
-        build_redial_answer(Err(DialError::Restarting(CliError::IpcUnavailable {
+        })),
+        ClientId::new(),
+        None,
+    );
+    let restarting_answer = build_redial_answer(
+        Err(DialError::Restarting(CliError::IpcUnavailable {
             detail: "the router is restarting".to_string(),
-        })));
+        })),
+        ClientId::new(),
+        None,
+    );
 
     let RejoinAnswer::Unreachable(CliError::IpcUnavailable {
         detail: unreachable_detail,
@@ -911,6 +938,7 @@ fn an_unreachable_or_restarting_server_answers_a_redial_as_unreachable() {
 #[test]
 fn a_restarted_remote_session_that_refuses_this_protocol_version_ends_the_redial_at_once_with_that_refusal(
 ) {
+    let rejoin_claim = build_test_rejoin_claim();
     let mut dial_count = 0_u32;
     let redial_result = redial_restarted_remote_session_with(
         || {
@@ -920,15 +948,18 @@ fn a_restarted_remote_session_that_refuses_this_protocol_version_ends_the_redial
             }))
         },
         Instant::now() + RESTART_WINDOW_DURATION,
+        rejoin_claim.client_id,
+        Some(&rejoin_claim.resume_token),
     );
 
     assert_eq!(
         redial_result.map(|joined_session| joined_session.attach_answer.client_id),
-        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
-            CliError::ProtocolVersionRefused {
+        Err(AttachmentEnding::RemoteRefusedThisBuild {
+            refusal: Box::new(CliError::ProtocolVersionRefused {
                 detail: "this session speaks protocol version 9".to_string(),
-            }
-        )))
+            }),
+            rejoin_claim: Some(rejoin_claim),
+        })
     );
     assert_eq!(dial_count, 1);
 }
@@ -944,20 +975,23 @@ fn a_restarted_remote_session_that_refuses_for_another_reason_is_dialed_again() 
                     detail: "session 7 is running but did not answer: it is restarting".to_string(),
                 }));
             }
-            Err(DialError::Refused(CliError::ProtocolVersionRefused {
-                detail: "this session speaks protocol version 9".to_string(),
+            Err(DialError::Refused(CliError::OutdatedKoshi {
+                detail: "the koshi on host:7654 runs a newer release".to_string(),
             }))
         },
         Instant::now() + RESTART_WINDOW_DURATION,
+        ClientId::new(),
+        None,
     );
 
     assert_eq!(
         redial_result.map(|joined_session| joined_session.attach_answer.client_id),
-        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
-            CliError::ProtocolVersionRefused {
-                detail: "this session speaks protocol version 9".to_string(),
-            }
-        )))
+        Err(AttachmentEnding::RemoteRefusedThisBuild {
+            refusal: Box::new(CliError::OutdatedKoshi {
+                detail: "the koshi on host:7654 runs a newer release".to_string(),
+            }),
+            rejoin_claim: None,
+        })
     );
     assert_eq!(dial_count, 2);
 }
@@ -973,6 +1007,8 @@ fn a_restarted_remote_session_still_refusing_past_the_deadline_ends_with_that_re
             }))
         },
         Instant::now(),
+        ClientId::new(),
+        None,
     );
 
     assert_eq!(
@@ -1004,6 +1040,8 @@ fn a_restarted_remote_session_refused_first_and_unreachable_past_the_deadline_en
             }))
         },
         restart_deadline,
+        ClientId::new(),
+        None,
     );
 
     assert_eq!(
@@ -1024,6 +1062,8 @@ fn a_restarted_remote_session_still_unreachable_past_the_deadline_ends_the_redia
             }))
         },
         Instant::now(),
+        ClientId::new(),
+        None,
     );
 
     assert_eq!(
@@ -1523,8 +1563,8 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         remote_client::RemoteLink {
             frame_reader,
             frame_writer,
+            server_address: "host:7654".to_string(),
         },
-        "host:7654",
         ConnectionToken::generate(),
         &SessionSelector::SessionId(session_id),
         None,
@@ -1668,8 +1708,8 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         remote_client::RemoteLink {
             frame_reader,
             frame_writer,
+            server_address: "host:7654".to_string(),
         },
-        "host:7654",
         connection_token.clone(),
         &SessionSelector::SessionId(session_id),
         None,
@@ -1750,36 +1790,23 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
         share_sockets: Vec::new(),
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
-    let named_server = SavedServer {
-        server_name: Some("desk".to_string()),
-        server_address: "laptop.local:7654".to_string(),
-        connection_token: ConnectionToken::generate(),
-        certificate_fingerprint: None,
-        added_at: SystemTime::UNIX_EPOCH,
-        last_used_at: None,
-    };
-    assert_eq!(
-        find_remote_server_config(&remote_servers, &named_server),
-        Some(&desk_block)
-    );
+    let server_addresses = ServerAddresses::try_from(vec![
+        "192.0.2.20:7654".to_string(),
+        "laptop.local:7654".to_string(),
+    ])
+    .expect("two addresses are taken");
 
-    let unnamed_server = SavedServer {
-        server_name: None,
-        ..named_server.clone()
-    };
-    assert_eq!(
-        find_remote_server_config(&remote_servers, &unnamed_server),
-        Some(&address_block)
-    );
-
-    let other_server = SavedServer {
-        server_name: Some("lab".to_string()),
-        ..named_server
-    };
-    assert_eq!(
-        find_remote_server_config(&remote_servers, &other_server),
-        None
-    );
+    for (server_name, expected_block) in [
+        (Some("desk"), Some(&desk_block)),
+        (None, Some(&address_block)),
+        (Some("lab"), None),
+    ] {
+        assert_eq!(
+            find_remote_server_config(&remote_servers, server_name, &server_addresses),
+            expected_block,
+            "the server named {server_name:?}"
+        );
+    }
 }
 
 #[test]
@@ -1808,8 +1835,8 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
                 remote_client::RemoteLink {
                     frame_reader: client_frame_reader,
                     frame_writer: client_frame_writer,
+                    server_address: "host:7654".to_string(),
                 },
-                "host:7654",
                 ConnectionToken::generate(),
                 &SessionSelector::SessionId(session_id),
                 None,
@@ -1919,8 +1946,8 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             remote_client::RemoteLink {
                 frame_reader: client_frame_reader,
                 frame_writer: client_frame_writer,
+                server_address: "host:7654".to_string(),
             },
-            "host:7654",
             ConnectionToken::generate(),
             &SessionSelector::SessionId(session_id),
             None,
@@ -2098,8 +2125,8 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             remote_client::RemoteLink {
                 frame_reader: client_frame_reader,
                 frame_writer: client_frame_writer,
+                server_address: "host:7654".to_string(),
             },
-            "host:7654",
             ConnectionToken::generate(),
             &SessionSelector::SessionId(session_id),
             None,
@@ -3293,8 +3320,8 @@ fn a_restart_into_an_incompatible_build_with_no_client_path_reports_the_attach_c
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build and this client could not \
-             reconnect to it: this client could not read the path it was started from\n  \
+            "the session restarted into another koshi build, and this client could not \
+             reconnect to the session: this client could not read the path it was started from\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
              reattach with `koshi attach {session_id}`"
         )
@@ -3317,14 +3344,17 @@ fn a_restart_into_an_incompatible_build_whose_client_path_cannot_start_reports_w
         &build_local_home(),
         AttachmentEnding::RestartedIntoIncompatibleBuild { rejoin_claim: None },
         session_id,
-        Some(&missing_executable_path),
+        Some(&ExecutableWatch::from_executable_path(
+            missing_executable_path.clone(),
+            "1.0.0",
+        )),
     )
     .expect_err("a command that cannot start is an error");
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build and this client could not \
-             reconnect to it: could not start {}: {expected_start_error}\n  \
+            "the session restarted into another koshi build, and this client could not \
+             reconnect to the session: could not start {}: {expected_start_error}\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
              reattach with `koshi attach {session_id}`",
             missing_executable_path.display()
@@ -3336,7 +3366,12 @@ fn a_restart_into_an_incompatible_build_whose_client_path_cannot_start_reports_w
 #[test]
 fn the_attach_command_runs_the_client_executable_with_the_session_id_and_no_pane_marker() {
     let session_id = SessionId::new();
-    let attach_command = build_attach_command(Path::new("/home/user/bin/koshi"), session_id, None);
+    let attach_command = build_attach_command(
+        Path::new("/home/user/bin/koshi"),
+        &build_local_home(),
+        session_id,
+        None,
+    );
 
     assert_eq!(
         attach_command.get_program(),
@@ -3371,6 +3406,7 @@ fn the_attach_command_carries_the_claim_in_the_environment_and_not_in_its_argume
 
     let attach_command = build_attach_command(
         Path::new("/home/user/bin/koshi"),
+        &build_local_home(),
         session_id,
         Some(&rejoin_claim),
     );
@@ -3397,6 +3433,300 @@ fn the_attach_command_carries_the_claim_in_the_environment_and_not_in_its_argume
             ),
         ]
     );
+}
+
+#[test]
+fn the_attach_command_of_a_remote_session_names_every_known_address() {
+    let session_id = SessionId::new();
+    let server_addresses = ServerAddresses::try_from(vec![
+        "192.0.2.20:7654".to_string(),
+        "[2001:db8::7]:7654".to_string(),
+    ])
+    .expect("two addresses");
+    let attach_command = build_attach_command(
+        Path::new("/home/user/bin/koshi"),
+        &Home::Remote {
+            saved_server_handle: SavedServerHandle::new(
+                PathBuf::from("/koshi-test-missing-data-directory"),
+                server_addresses,
+            ),
+        },
+        session_id,
+        None,
+    );
+
+    assert_eq!(
+        attach_command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<String>>(),
+        vec![
+            String::from("attach"),
+            String::from("--remote"),
+            String::from("192.0.2.20:7654,[2001:db8::7]:7654"),
+            session_id.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_redial_refused_for_this_build_ends_with_the_refusal_and_the_claim() {
+    let rejoin_claim = build_test_rejoin_claim();
+    let outdated_koshi_answer = build_redial_answer(
+        Err(DialError::Refused(CliError::OutdatedKoshi {
+            detail: "a newer koshi wrote the saved servers".to_string(),
+        })),
+        rejoin_claim.client_id,
+        Some(&rejoin_claim.resume_token),
+    );
+    let refused_protocol_answer = build_redial_answer(
+        Err(DialError::Refused(CliError::ProtocolVersionRefused {
+            detail: "this session speaks protocol version 9".to_string(),
+        })),
+        rejoin_claim.client_id,
+        None,
+    );
+
+    let RejoinAnswer::Ended(outdated_koshi_ending) = outdated_koshi_answer else {
+        panic!("a refused dial ends the redial");
+    };
+    assert_eq!(
+        outdated_koshi_ending,
+        AttachmentEnding::RemoteRefusedThisBuild {
+            refusal: Box::new(CliError::OutdatedKoshi {
+                detail: "a newer koshi wrote the saved servers".to_string(),
+            }),
+            rejoin_claim: Some(rejoin_claim),
+        }
+    );
+    let RejoinAnswer::Ended(refused_protocol_ending) = refused_protocol_answer else {
+        panic!("a refused dial ends the redial");
+    };
+    assert_eq!(
+        refused_protocol_ending,
+        AttachmentEnding::RemoteRefusedThisBuild {
+            refusal: Box::new(CliError::ProtocolVersionRefused {
+                detail: "this session speaks protocol version 9".to_string(),
+            }),
+            rejoin_claim: None,
+        }
+    );
+}
+
+/// The ending of a remote viewer whose dial was refused with
+/// [`CliError::OutdatedKoshi`] reading `refusal_detail`.
+fn build_outdated_koshi_ending(
+    refusal_detail: &str,
+    rejoin_claim: Option<RejoinClaim>,
+) -> AttachmentEnding {
+    AttachmentEnding::RemoteRefusedThisBuild {
+        refusal: Box::new(CliError::OutdatedKoshi {
+            detail: refusal_detail.to_string(),
+        }),
+        rejoin_claim,
+    }
+}
+
+#[test]
+fn two_refusals_of_this_build_are_equal_only_with_the_same_text_and_claim() {
+    let rejoin_claim = build_test_rejoin_claim();
+
+    assert_eq!(
+        build_outdated_koshi_ending("too old", Some(rejoin_claim.clone())),
+        build_outdated_koshi_ending("too old", Some(rejoin_claim.clone()))
+    );
+    assert_ne!(
+        build_outdated_koshi_ending("too old", Some(rejoin_claim.clone())),
+        build_outdated_koshi_ending("far too old", Some(rejoin_claim.clone()))
+    );
+    assert_ne!(
+        build_outdated_koshi_ending("too old", Some(rejoin_claim)),
+        build_outdated_koshi_ending("too old", None)
+    );
+}
+
+#[test]
+fn a_refused_build_reports_the_refusal_when_no_other_build_can_take_over() {
+    let session_id = SessionId::new();
+    let program_directory = build_test_runtime_directory();
+    let same_program_path = program_directory.path().join("koshi");
+    std::fs::write(&same_program_path, "this build").expect("the program file is written");
+    let same_program_watch = ExecutableWatch::from_executable_path(same_program_path, "1.0.0");
+    let replaced_program_path = program_directory.path().join("replaced-koshi");
+    let replaced_program_watch =
+        ExecutableWatch::from_executable_path(replaced_program_path.clone(), "1.0.0");
+    std::fs::write(&replaced_program_path, "another build").expect("the program file is written");
+
+    for (rejoin_claim, client_executable_watch) in [
+        (Some(build_test_rejoin_claim()), None),
+        (Some(build_test_rejoin_claim()), Some(&same_program_watch)),
+        (None, Some(&replaced_program_watch)),
+    ] {
+        let ending_error = report_attachment_ending(
+            &build_remote_home(),
+            build_outdated_koshi_ending(
+                "the koshi on host:7654 runs a newer release",
+                rejoin_claim,
+            ),
+            session_id,
+            client_executable_watch,
+        )
+        .expect_err("a refused build is an error");
+        assert_eq!(
+            ending_error.to_string(),
+            format!(
+                "the koshi on host:7654 runs a newer release\n  \
+                 the session continues without you\n  \
+                 {}",
+                build_reattach_instructions(&build_remote_home(), session_id)
+            )
+        );
+        assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
+    }
+}
+
+#[test]
+fn a_refused_build_whose_replaced_program_cannot_start_reports_why_and_the_way_back() {
+    let session_id = SessionId::new();
+    let program_directory = build_test_runtime_directory();
+    let program_path = program_directory.path().join("koshi");
+    let client_executable_watch =
+        ExecutableWatch::from_executable_path(program_path.clone(), "1.0.0");
+    // A directory at the path is another file there, and it does not run.
+    std::fs::create_dir(&program_path).expect("a directory is made at the program path");
+    let expected_start_error = std::process::Command::new(&program_path)
+        .status()
+        .expect_err("a directory does not run");
+
+    let ending_error = report_attachment_ending(
+        &build_remote_home(),
+        build_outdated_koshi_ending("too old", Some(build_test_rejoin_claim())),
+        session_id,
+        Some(&client_executable_watch),
+    )
+    .expect_err("a command that cannot start is an error");
+    assert_eq!(
+        ending_error.to_string(),
+        format!(
+            "another koshi build is installed now, and this client could not reconnect to the \
+             session: could not start {}: {expected_start_error}\n  {}",
+            program_path.display(),
+            build_reattach_instructions(&build_remote_home(), session_id)
+        )
+    );
+}
+
+#[test]
+fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
+    let data_directory = build_test_runtime_directory();
+    let server_store_path =
+        koshi_ipc::remote_servers::resolve_server_store_path(data_directory.path());
+    std::fs::create_dir_all(server_store_path.parent().expect("the store's directory"))
+        .expect("the store's directory is made");
+    std::fs::write(
+        &server_store_path,
+        format!(
+            r#"{{"store_format":{}}}"#,
+            koshi_ipc::remote_servers::SERVER_STORE_FORMAT + 1
+        ),
+    )
+    .expect("a newer koshi writes the store");
+    let session_id = SessionId::new();
+
+    assert_eq!(
+        build_reattach_instructions(
+            &Home::Remote {
+                saved_server_handle: SavedServerHandle::new(
+                    data_directory.path().to_path_buf(),
+                    ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+                ),
+            },
+            session_id
+        ),
+        format!(
+            "with the newer koshi, run `koshi attach --remote laptop.local:7654` to see that \
+             server's sessions; if session {session_id} is among them, reattach with \
+             `koshi attach --remote laptop.local:7654 {session_id}`"
+        )
+    );
+}
+
+#[test]
+fn a_dial_after_a_relaunch_goes_out_again_while_the_link_is_down() {
+    let dial_started_at = Instant::now();
+    let mut dial_count = 0_u32;
+    let dial_result = dial_after_relaunch(RESTART_WINDOW_DURATION, || {
+        dial_count += 1;
+        if dial_count == 1 {
+            return Err(DialError::Unreachable(CliError::IpcUnavailable {
+                detail: "network is unreachable".to_string(),
+            }));
+        }
+        Ok(dial_count)
+    });
+
+    let Ok(joined_dial) = dial_result else {
+        panic!("the second dial joins");
+    };
+    assert_eq!(joined_dial, 2);
+    assert!(dial_started_at.elapsed() >= Duration::from_secs(2));
+}
+
+#[test]
+fn a_dial_after_a_relaunch_goes_out_again_while_the_server_restarts_into_its_new_build() {
+    for older_server_refusal in [
+        CliError::OutdatedServer {
+            detail: "the koshi on host:7654 runs an older release".to_string(),
+        },
+        CliError::ProtocolVersionRefused {
+            detail: "this session speaks protocol version 6".to_string(),
+        },
+    ] {
+        let mut first_refusal = Some(older_server_refusal);
+        let dial_result =
+            dial_after_relaunch(RESTART_WINDOW_DURATION, || match first_refusal.take() {
+                Some(older_server_refusal) => Err(DialError::Refused(older_server_refusal)),
+                None => Ok("joined"),
+            });
+        assert!(matches!(dial_result, Ok("joined")));
+    }
+}
+
+#[test]
+fn a_dial_after_a_relaunch_stops_at_a_refusal_another_dial_cannot_change() {
+    for (restart_window_duration, dial_refusal) in [
+        // The restart window of an older server is over at its first refusal.
+        (
+            Duration::ZERO,
+            CliError::OutdatedServer {
+                detail: "refused".to_string(),
+            },
+        ),
+        (
+            RESTART_WINDOW_DURATION,
+            CliError::OutdatedKoshi {
+                detail: "refused".to_string(),
+            },
+        ),
+        (
+            RESTART_WINDOW_DURATION,
+            CliError::Runtime {
+                detail: "refused".to_string(),
+            },
+        ),
+    ] {
+        let mut dial_refusal = Some(dial_refusal);
+        let dial_result: Result<(), DialError> =
+            dial_after_relaunch(restart_window_duration, || {
+                Err(DialError::Refused(
+                    dial_refusal.take().expect("one dial goes out"),
+                ))
+            });
+        let Err(DialError::Refused(reported_refusal)) = dial_result else {
+            panic!("the refusal is the answer");
+        };
+        assert_eq!(reported_refusal.to_string(), "refused");
+    }
 }
 
 #[test]
@@ -12173,9 +12503,13 @@ fn an_unreachable_redial_whose_next_pause_passes_the_window_ends_with_its_cause(
 fn a_refused_redial_ends_the_stretch_at_once_with_that_refusal() {
     let mut viewer = TestViewerWithoutLink::new();
     let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> = Arc::new(|| {
-        build_redial_answer(Err(DialError::Refused(CliError::Runtime {
-            detail: String::from("the server host:7654 did not admit the connection"),
-        })))
+        build_redial_answer(
+            Err(DialError::Refused(CliError::Runtime {
+                detail: String::from("the server host:7654 did not admit the connection"),
+            })),
+            ClientId::new(),
+            None,
+        )
     });
 
     let stretch_result = viewer.run_without_link(
@@ -20111,7 +20445,7 @@ fn build_test_pane_listening_port(port: u16) -> PaneListeningPort {
 /// A remote home at an address no test server listens on.
 fn build_unreachable_remote_home() -> Home {
     Home::Remote {
-        server_address: "127.0.0.1:1".to_string(),
+        saved_server_handle: build_test_server_handle("127.0.0.1:1"),
     }
 }
 
@@ -20291,7 +20625,7 @@ fn ending_every_forward_waits_for_the_worker_and_drops_its_queue() {
     let mut uplink = build_test_uplink(request_sender);
     uplink.install_forward_worker(
         AttachedForwardCarrier::new(
-            "127.0.0.1:1".to_string(),
+            build_test_server_handle("127.0.0.1:1"),
             "test-fingerprint".to_string(),
             port_lock_directory.path().to_path_buf(),
         ),

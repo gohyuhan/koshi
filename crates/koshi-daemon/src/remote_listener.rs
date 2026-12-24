@@ -686,9 +686,9 @@ fn run_remote_accept_loop(
 }
 
 /// One connection counted in its address's window of the
-/// [`PeerAddressRateTable`]. It stays counted until
-/// [`remove_attempt`](Self::remove_attempt) runs at its admission. A connection
-/// that ends any other way stays counted until its window passes.
+/// [`PeerAddressRateTable`]. It stays counted until a connection from its
+/// address is admitted ([`clear_attempts`](Self::clear_attempts)), or until its
+/// window passes.
 struct CountedAttempt {
     /// The table the connection is counted in.
     peer_address_rate_table: Arc<Mutex<PeerAddressRateTable>>,
@@ -699,13 +699,13 @@ struct CountedAttempt {
 }
 
 impl CountedAttempt {
-    /// Take this connection out of its address's count, as
-    /// [`PeerAddressRateTable::remove_attempt`] states.
-    fn remove_attempt(self) {
+    /// Clear the count of this connection's address, as
+    /// [`PeerAddressRateTable::clear_attempts`] states.
+    fn clear_attempts(self) {
         self.peer_address_rate_table
             .lock()
             .expect("peer address rate table")
-            .remove_attempt(self.peer_ip_address, self.window_started_at);
+            .clear_attempts(self.peer_ip_address, self.window_started_at);
     }
 }
 
@@ -761,9 +761,8 @@ enum PeerAddressAttemptDecision {
 
 /// What one address has done inside the window it opened.
 struct PeerAddressRateWindow {
-    /// How many connections from that address served since `window_started_at`
-    /// are not admitted: the ones still inside the admission window and the
-    /// ones that left it without being admitted.
+    /// How many connections from that address were served since
+    /// `window_started_at`, or since the last one that was admitted.
     unadmitted_attempt_count: u32,
     /// Whether a dropped attempt from that address was logged inside this
     /// window.
@@ -804,7 +803,7 @@ impl PeerAddressRateTable {
     /// [`PeerAddressAttemptDecision::Serve`], attempt 11 is
     /// [`PeerAddressAttemptDecision::DropAndSay`], and attempts 12 onward are
     /// [`PeerAddressAttemptDecision::DropInSilence`] until the window passes
-    /// or [`remove_attempt`](Self::remove_attempt) takes one of the 10 out.
+    /// or [`clear_attempts`](Self::clear_attempts) runs.
     fn decide_attempt(
         &mut self,
         peer_ip_address: IpAddr,
@@ -853,11 +852,15 @@ impl PeerAddressRateTable {
         PeerAddressAttemptDecision::DropAndSay
     }
 
-    /// Take one served connection from `peer_ip_address` out of the count of
-    /// the window that opened at `window_started_at`. Nothing changes when
-    /// that address's window is gone or opened at another moment: the
-    /// connection was counted in a window that has passed.
-    fn remove_attempt(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
+    /// Set the count of `peer_ip_address` to zero, once a connection from it
+    /// that was counted in the window opened at `window_started_at` is
+    /// admitted. Nothing changes when that address's window is gone or opened
+    /// at another moment: the connection was counted in a window that has
+    /// passed.
+    ///
+    /// Example — a client that dials two addresses of this machine closes one
+    /// connection and is admitted on the other. Both leave the count.
+    fn clear_attempts(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
         let Some(peer_address_rate_window) =
             self.window_by_peer_ip_address.get_mut(&peer_ip_address)
         else {
@@ -866,9 +869,7 @@ impl PeerAddressRateTable {
         if peer_address_rate_window.window_started_at != window_started_at {
             return;
         }
-        peer_address_rate_window.unadmitted_attempt_count = peer_address_rate_window
-            .unadmitted_attempt_count
-            .saturating_sub(1);
+        peer_address_rate_window.unadmitted_attempt_count = 0;
     }
 }
 
@@ -924,8 +925,8 @@ enum PreviousReleaseRemoteClientFrame {
 ///
 /// `admission_slot` holds this connection's place in the admission window and
 /// is dropped the moment the secret is admitted. `counted_attempt` counts this
-/// connection against its address, and is removed from that count the moment
-/// the secret is admitted.
+/// connection against its address, and clears that count the moment the secret
+/// is admitted.
 ///
 /// On Unix the thread blocks SIGPIPE on its own signal mask; a write to a peer
 /// that hung up returns an error whatever the process-wide disposition is.
@@ -1093,10 +1094,10 @@ fn serve_remote_connection(
         return;
     };
 
-    // The caller leaves the admission window and stops counting against its
-    // address.
+    // The caller leaves the admission window, and the count of its address
+    // goes back to 0.
     drop(admission_slot);
-    counted_attempt.remove_attempt();
+    counted_attempt.clear_attempts();
 
     // Both halves lose their deadlines. Each socket read and write then waits
     // at most ADMITTED_FRAME_TIMEOUT_DURATION for a byte.
@@ -1152,8 +1153,8 @@ struct TransferHelloOpening {
 /// arrives while the router is about to restart gets
 /// [`ROUTER_RESTARTING_MESSAGE`].
 ///
-/// An admitted ticket leaves the admission window and its address count, as an
-/// admitted secret does. A connection over its grant's
+/// An admitted ticket leaves the admission window and sets the count of its
+/// address back to 0, as an admitted secret does. A connection over its grant's
 /// [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] gets one
 /// [`RemoteServerFrame::TransferWaiting`] and waits for a free place. Then the
 /// `Welcome` goes out, and the bridge carries the connection, timed by the
@@ -1219,7 +1220,7 @@ fn serve_transfer_hello(
         }
     };
     drop(admission_slot);
-    counted_attempt.remove_attempt();
+    counted_attempt.clear_attempts();
 
     let mut reader = reader;
     reader.set_deadline(None);
@@ -1410,7 +1411,7 @@ fn serve_forward_hello(
         }
     };
     drop(admission_slot);
-    counted_attempt.remove_attempt();
+    counted_attempt.clear_attempts();
 
     reader.set_deadline(None);
     writer.set_deadline(None);
@@ -1590,7 +1591,7 @@ fn serve_file_service_hello(
         }
     };
     drop(admission_slot);
-    counted_attempt.remove_attempt();
+    counted_attempt.clear_attempts();
 
     reader.set_deadline(None);
     writer.set_deadline(None);

@@ -29,8 +29,8 @@ use koshi_ipc::forward_stream::{
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
-    open_remote_connection, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
-    REMOTE_PROTOCOL_VERSION,
+    open_remote_connection, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 
 use crate::remote_client::DIAL_TIMEOUT_DURATION;
@@ -363,7 +363,9 @@ impl fmt::Debug for FileServiceConnection {
     }
 }
 
-/// Dial a file service connection to `server_address`.
+/// Dial a file service connection to the first of `server_addresses` that
+/// presents the expected certificate, as [`open_remote_connection`] states.
+/// `server_addresses` holds at least one `host:port`.
 ///
 /// `expected_certificate_fingerprint` is the fingerprint the
 /// server's certificate must have. `connection_token` is the secret
@@ -376,12 +378,12 @@ impl fmt::Debug for FileServiceConnection {
 /// file service frame, and [`FileServiceDialError::ConnectionClosed`]
 /// when the stream engine cannot start.
 pub fn dial_file_service_connection(
-    server_address: &str,
+    server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     connection_token: &ConnectionToken,
 ) -> Result<FileServiceConnection, FileServiceDialError> {
     dial_file_service_connection_until(
-        server_address,
+        server_addresses,
         expected_certificate_fingerprint,
         connection_token,
         Instant::now() + DIAL_TIMEOUT_DURATION,
@@ -393,7 +395,7 @@ pub fn dial_file_service_connection(
 /// # Errors
 /// Returns the same errors as [`dial_file_service_connection`].
 pub fn dial_file_service_connection_until(
-    server_address: &str,
+    server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     connection_token: &ConnectionToken,
     deadline: Instant,
@@ -403,8 +405,13 @@ pub fn dial_file_service_connection_until(
         maximum_remote_version: REMOTE_PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
-    let (frame_reader, frame_writer, opening_answer) = open_remote_connection(
-        server_address,
+    let OpenedRemoteConnection {
+        frame_reader,
+        frame_writer,
+        opening_answer,
+        ..
+    } = open_remote_connection(
+        server_addresses,
         expected_certificate_fingerprint,
         &hello_frame,
         deadline.saturating_duration_since(Instant::now()),

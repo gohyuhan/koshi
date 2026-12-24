@@ -442,6 +442,36 @@ fn a_program_file_that_appears_where_none_was_is_read() {
     assert_eq!(count_program_runs(&run_log_path), 1);
 }
 
+#[test]
+fn a_program_file_is_replaced_once_the_path_holds_another_file() {
+    let program_directory = TempDir::new().expect("a test directory");
+    let (program_path, executable_watch) = start_watch_of_running_program(program_directory.path());
+    let run_log_path = program_directory.path().join("runs");
+    assert!(!executable_watch.is_executable_file_replaced());
+
+    replace_program(&program_path, &run_log_path, "koshi 1.0.0");
+    assert!(executable_watch.is_executable_file_replaced());
+    assert!(
+        executable_watch.is_executable_file_replaced(),
+        "the check does not count the file as examined"
+    );
+    assert_eq!(count_program_runs(&run_log_path), 0);
+
+    std::fs::remove_file(&program_path).expect("the program file is removed");
+    assert!(!executable_watch.is_executable_file_replaced());
+}
+
+#[test]
+fn a_program_file_that_appears_where_none_was_is_a_replaced_one() {
+    let program_directory = TempDir::new().expect("a test directory");
+    let program_path = program_directory.path().join("koshi");
+    let executable_watch = ExecutableWatch::from_executable_path(program_path.clone(), "1.0.0");
+    assert!(!executable_watch.is_executable_file_replaced());
+
+    std::fs::write(&program_path, "another build").expect("the program file is written");
+    assert!(executable_watch.is_executable_file_replaced());
+}
+
 /// Move the retry instant `executable_watch` holds to now, as if
 /// [`RESTART_RETRY_INTERVAL_DURATION`] had passed since
 /// [`ExecutableWatch::schedule_restart_retry`].

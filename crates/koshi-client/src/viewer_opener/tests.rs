@@ -1,6 +1,8 @@
 //! Tests for opening viewer targets on this terminal.
 
 use super::*;
+#[cfg(unix)]
+use crate::attach::tests::build_test_server_handle;
 
 fn refused_outcome(target: &ViewerOpenTarget, refusal: ViewerOpenRefusal) -> ViewerOpenOutcome {
     ViewerOpenOutcome::Refused {
@@ -127,10 +129,10 @@ fn a_remote_file_and_folder_open_under_the_session_folder_mount_root() {
     let outcome = open_on_viewer_with_path(
         &[file_target.clone(), folder_target.clone()],
         &ViewerOpenOptions::default(),
-        Some("host:7654"),
+        Some(&build_test_server_handle("host:7654")),
         Some(temporary_directory.path().as_os_str()),
-        &|server_address| {
-            assert_eq!(server_address, "host:7654");
+        &|saved_server_handle| {
+            assert_eq!(saved_server_handle.find_server_reference(), "host:7654");
             resolution_count.set(resolution_count.get() + 1);
             Ok(PathBuf::from("/home/user/koshi/laptop"))
         },
@@ -156,7 +158,7 @@ fn a_remote_file_and_folder_open_under_the_session_folder_mount_root() {
 
 #[cfg(unix)]
 #[test]
-fn a_remote_file_target_without_a_server_address_is_refused_as_session_folder_unavailable() {
+fn a_remote_file_target_without_a_saved_server_is_refused_as_session_folder_unavailable() {
     let target = ViewerOpenTarget::File {
         path_names: vec![
             "home".to_string(),
@@ -190,10 +192,10 @@ fn a_remote_folder_without_a_mounted_session_folder_is_refused_as_session_folder
         open_on_viewer_with_path(
             std::slice::from_ref(&target),
             &ViewerOpenOptions::default(),
-            Some("host:7654"),
+            Some(&build_test_server_handle("host:7654")),
             None,
-            &|server_address| {
-                assert_eq!(server_address, "host:7654");
+            &|saved_server_handle| {
+                assert_eq!(saved_server_handle.find_server_reference(), "host:7654");
                 Err(ViewerOpenRefusal::SessionFolderUnavailable)
             },
         ),

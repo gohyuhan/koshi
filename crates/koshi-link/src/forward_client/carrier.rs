@@ -30,7 +30,7 @@ use super::{
     ForwardRegisterError, ForwardReturnOutcome, RegisteredForward,
 };
 
-use crate::remote_client::REMOTE_RESTART_POLL_INTERVAL_DURATION;
+use crate::remote_client::{SavedServerHandle, REMOTE_RESTART_POLL_INTERVAL_DURATION};
 
 /// Why the carrier could not start or restore one forward.
 #[derive(Debug)]
@@ -270,8 +270,8 @@ struct CarrierInner {
     record_ended_reporter: Arc<Mutex<Option<CarrierRecordEndedReporter>>>,
     /// The reporter of each forward link the drop watcher brought back.
     link_restored_reporter: Mutex<Option<CarrierLinkRestoredReporter>>,
-    /// The server address every dial names.
-    server_address: String,
+    /// The saved server every dial reaches.
+    saved_server_handle: SavedServerHandle,
     /// The fingerprint every dial expects.
     expected_certificate_fingerprint: String,
     /// The folder that holds the loopback port locks of this user's
@@ -324,7 +324,7 @@ impl CarrierInner {
         credential: ForwardCredential,
     ) -> Result<Arc<ForwardConnection>, CarrierForwardError> {
         let connection = Arc::new(dial_forward_connection(
-            &self.server_address,
+            &self.saved_server_handle.list_dial_addresses(),
             &self.expected_certificate_fingerprint,
             credential.clone(),
         )?);
@@ -438,7 +438,10 @@ impl CarrierInner {
             return Ok(RestoreOutcome::AlreadyLive);
         }
         self.slot.mark_consumed(generation);
-        match connection.return_after_drop(credential.clone()) {
+        match connection.return_after_drop(
+            &self.saved_server_handle.list_dial_addresses(),
+            credential.clone(),
+        ) {
             Ok(ForwardReturnOutcome::Resumed) => {
                 self.reconcile_after_resume(&connection);
                 self.register_unregistered_listeners(&connection);
@@ -575,7 +578,7 @@ impl AttachedForwardCarrier {
     /// port locks in `port_lock_directory`.
     #[must_use]
     pub fn new(
-        server_address: String,
+        saved_server_handle: SavedServerHandle,
         expected_certificate_fingerprint: String,
         port_lock_directory: PathBuf,
     ) -> AttachedForwardCarrier {
@@ -590,7 +593,7 @@ impl AttachedForwardCarrier {
                 report_line: Mutex::new(None),
                 record_ended_reporter: Arc::new(Mutex::new(None)),
                 link_restored_reporter: Mutex::new(None),
-                server_address,
+                saved_server_handle,
                 expected_certificate_fingerprint,
                 port_lock_directory,
             }),

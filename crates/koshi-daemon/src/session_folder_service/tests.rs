@@ -19,7 +19,10 @@ fn build_saved_server(
 ) -> koshi_ipc::remote_servers::SavedServer {
     koshi_ipc::remote_servers::SavedServer {
         server_name: server_name.map(str::to_string),
-        server_address: server_address.to_string(),
+        server_addresses: koshi_ipc::remote_servers::ServerAddresses::from_single_address(
+            server_address.to_string(),
+        ),
+        last_reached_address: None,
         connection_token: koshi_ipc::protocol::ConnectionToken::from_secret("a secret"),
         certificate_fingerprint: Some(certificate_fingerprint.to_string()),
         added_at: std::time::SystemTime::UNIX_EPOCH,
@@ -56,7 +59,10 @@ fn carried_folder_restores_the_server_with_its_state_key_after_a_name_swap() {
     let selected_server =
         saved_server_for_carried_folder(&store, "desk", &carried_state_folder_key)
             .expect("the carried folder finds its original server");
-    assert_eq!(selected_server.server_address, "first.server:7654");
+    assert_eq!(
+        selected_server.server_addresses.list_addresses(),
+        ["first.server:7654"]
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -75,7 +81,10 @@ fn carried_folder_restores_the_named_server_when_its_key_matches() {
     let selected_server =
         saved_server_for_carried_folder(&store, "desk", &carried_state_folder_key)
             .expect("the matching named server restores");
-    assert_eq!(selected_server.server_address, "desk.server:7654");
+    assert_eq!(
+        selected_server.server_addresses.list_addresses(),
+        ["desk.server:7654"]
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -138,4 +147,69 @@ fn close_waiters_are_taken_with_open_waiters() {
     let (open_waiters, close_waiters) = service.take_folder_waiters("desk");
     assert_eq!(open_waiters.len(), 1);
     assert_eq!(close_waiters.len(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_store_the_previous_build_wrote_is_converted_before_the_router_reads_it() {
+    let data_directory = tempfile::tempdir().expect("the temp folder makes");
+    let server_store_path =
+        koshi_ipc::remote_servers::resolve_server_store_path(data_directory.path());
+    let saved_server = build_saved_server(Some("desk"), "desk.local:7654", &"aa".repeat(32));
+    koshi_ipc::remote_servers::ServerStore::new()
+        .write_server_store_to_path(&server_store_path)
+        .expect("the store folder is made");
+    std::fs::write(
+        &server_store_path,
+        format!(
+            r#"{{"store_format":2,"saved_servers":[{{"server_name":"desk","server_address":"desk.local:7654","connection_token":"a secret","certificate_fingerprint":"{}","added_at":{{"secs_since_epoch":0,"nanos_since_epoch":0}},"last_used_at":null}}]}}"#,
+            "aa".repeat(32)
+        ),
+    )
+    .expect("the store of the previous build is written");
+
+    let server_store = load_server_store(data_directory.path()).expect("the store converts");
+
+    assert_eq!(server_store.saved_servers, vec![saved_server]);
+    assert_eq!(
+        koshi_ipc::remote_servers::ServerStore::load_server_store_from_path(&server_store_path)
+            .expect("the converted store is on disk"),
+        server_store
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_idle_minutes_come_from_a_block_that_names_the_server_or_any_of_its_addresses() {
+    let mut saved_server = build_saved_server(Some("desk"), "192.0.2.20:7654", &"aa".repeat(32));
+    saved_server.server_addresses = koshi_ipc::remote_servers::ServerAddresses::try_from(vec![
+        "192.0.2.20:7654".to_string(),
+        "100.101.102.103:7654".to_string(),
+    ])
+    .expect("two addresses");
+    for (block_server_reference, expected_idle_minutes) in [
+        ("desk", 30),
+        ("192.0.2.20:7654", 30),
+        ("100.101.102.103:7654", 30),
+        (
+            "lab",
+            koshi_config::types::DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
+        ),
+    ] {
+        let config_directory = tempfile::tempdir().expect("the temp folder makes");
+        std::fs::write(
+            config_directory.path().join("koshi.kdl"),
+            format!(
+                "version 1\nremote-server \"{block_server_reference}\" {{\n    \
+                 session-folder-idle-minutes 30\n}}\n"
+            ),
+        )
+        .expect("the config is written");
+
+        assert_eq!(
+            saved_server_idle_minutes(Some(config_directory.path()), &saved_server),
+            expected_idle_minutes,
+            "the block names {block_server_reference}"
+        );
+    }
 }

@@ -18,12 +18,16 @@
 //! and still checks the server's handshake signature: the proof that the
 //! server holds the private key of the certificate it presented.
 //!
-//! [`connect_tls_stream`](crate::tls::connect_tls_stream) takes one timeout and turns it into one
-//! deadline. The connect and the whole handshake finish inside it, whatever
-//! pace the server sends its bytes at. The two halves come back carrying that
-//! same deadline; the opening exchange the caller makes finishes inside it
-//! too. Numeric addresses skip the lookup. The caller waits for a system
-//! name lookup only until that same deadline.
+//! [`connect_first_tls_stream`](crate::tls::connect_first_tls_stream) dials a
+//! server that listens on several addresses, and hands back the stream to the
+//! first address whose certificate passed the check.
+//!
+//! [`connect_tls_stream`](crate::tls::connect_tls_stream) dials one address. It
+//! takes one timeout and turns it into one deadline. The connect and the whole
+//! handshake finish inside it, whatever pace the server sends its bytes at. The
+//! two halves come back carrying that same deadline; the opening exchange the
+//! caller makes finishes inside it too. Numeric addresses skip the lookup. The
+//! caller waits for a system name lookup only until that same deadline.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -45,10 +49,11 @@ use windows_sys::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::CancelIoEx;
 
-use crate::error::IpcError;
+use crate::error::{IpcError, ServerAddressFailure};
+use crate::remote_servers::MAX_SERVER_ADDRESS_COUNT;
 use crate::transport::{
     compute_remaining_duration_until, compute_step_deadline, connect_first_reachable_address,
-    is_io_timeout, is_peer_gone_error,
+    is_io_timeout, is_peer_gone_error, run_staggered_attempts, CONNECTION_ATTEMPT_DELAY_DURATION,
 };
 
 /// How many raw bytes [`TlsReader`] takes off the socket in one read.
@@ -926,6 +931,119 @@ impl ServerCertVerifier for FingerprintVerifier {
     }
 }
 
+/// How many system name lookups run at once in this process, the ones that
+/// outlived their callers included: 16 servers with
+/// [`MAX_SERVER_ADDRESS_COUNT`] addresses each.
+const MAX_ACTIVE_LOOKUP_COUNT: usize = 16 * MAX_SERVER_ADDRESS_COUNT;
+
+/// How long after the first dial of a server the dial to its last address has
+/// started at the latest: 1 s.
+const ADDRESS_DIALS_START_WITHIN_DURATION: Duration = Duration::from_secs(1);
+
+/// A TLS stream to one of a server's addresses.
+#[derive(Debug)]
+pub struct ReachedTlsStream {
+    /// The reading half.
+    pub tls_reader: TlsReader,
+    /// The writing half.
+    pub tls_writer: TlsWriter,
+    /// The address the stream reached, as the caller gave it.
+    pub reached_address: String,
+}
+
+/// Open a TLS 1.3 stream to the first of `server_addresses` that presents the
+/// certificate `expected_certificate_fingerprint` names.
+///
+/// `server_addresses` holds at least one `host:port`. Each address is dialled
+/// as [`connect_tls_stream`] dials it: the lookup, the connect and the whole
+/// handshake. The dials start in the order of `server_addresses`. The next one
+/// starts when a dial fails, or 250 ms after the one before it started,
+/// whichever comes first. With more than 5 addresses that wait is 1 s divided
+/// by the number of addresses after the first. No dial starts after one stream
+/// opened. A stream that opens after the first one is closed, and nothing is
+/// written on it.
+///
+/// Every dial shares `connection_timeout`, and both halves carry its deadline.
+///
+/// Example: `192.0.2.20:7654` never answers and `100.101.102.103:7654` does.
+/// The second dial starts 250 ms in, and its stream comes back with
+/// `100.101.102.103:7654` as the reached address.
+///
+/// # Errors
+/// With one address, what [`connect_tls_stream`] gives. With more,
+/// [`IpcError::NoServerAddressAnswered`], naming no server and holding the
+/// failure of each address: [`IpcError::ConnectTimedOut`] for an address whose
+/// dial had not ended at the deadline, and what [`connect_tls_stream`] gives
+/// for every other one.
+pub fn connect_first_tls_stream(
+    server_addresses: &[String],
+    expected_certificate_fingerprint: &str,
+    connection_timeout: Duration,
+) -> Result<ReachedTlsStream, IpcError> {
+    if let [server_address] = server_addresses {
+        let (tls_reader, tls_writer) = connect_tls_stream(
+            server_address,
+            expected_certificate_fingerprint,
+            connection_timeout,
+        )?;
+        return Ok(ReachedTlsStream {
+            tls_reader,
+            tls_writer,
+            reached_address: server_address.clone(),
+        });
+    }
+    let build_address_failures = |attempt_failures: Vec<Option<IpcError>>| {
+        let address_failures = server_addresses
+            .iter()
+            .zip(attempt_failures)
+            .map(|(server_address, attempt_failure)| ServerAddressFailure {
+                server_address: server_address.clone(),
+                address_error: attempt_failure.unwrap_or_else(|| IpcError::ConnectTimedOut {
+                    server_address: server_address.clone(),
+                }),
+            })
+            .collect();
+        IpcError::NoServerAddressAnswered {
+            server_label: None,
+            address_failures,
+        }
+    };
+    let Some(deadline) = Instant::now().checked_add(connection_timeout) else {
+        return Err(build_address_failures(
+            server_addresses.iter().map(|_| None).collect(),
+        ));
+    };
+    let certificate_fingerprint = expected_certificate_fingerprint.to_string();
+    let (address_index, (tls_reader, tls_writer)) = run_staggered_attempts(
+        server_addresses.to_vec(),
+        compute_address_dial_delay(server_addresses.len()),
+        deadline,
+        |thread_start_error| build_transport_error(thread_start_error.to_string()),
+        move |server_address, remaining_duration| {
+            connect_tls_stream(server_address, &certificate_fingerprint, remaining_duration)
+        },
+    )
+    .map_err(|dial_failure| build_address_failures(dial_failure.attempt_failures))?;
+    Ok(ReachedTlsStream {
+        tls_reader,
+        tls_writer,
+        reached_address: server_addresses[address_index].clone(),
+    })
+}
+
+/// How long a dial of `server_address_count` addresses waits on one address
+/// before it also dials the next one: [`CONNECTION_ATTEMPT_DELAY_DURATION`], or
+/// [`ADDRESS_DIALS_START_WITHIN_DURATION`] divided by the number of addresses
+/// after the first when that is shorter.
+///
+/// Example: 2 to 5 addresses give 250 ms, and 16 addresses give 66.7 ms.
+fn compute_address_dial_delay(server_address_count: usize) -> Duration {
+    let later_dial_count = u32::try_from(server_address_count.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    CONNECTION_ATTEMPT_DELAY_DURATION.min(ADDRESS_DIALS_START_WITHIN_DURATION / later_dial_count)
+}
+
 /// Open a TLS 1.3 stream to `server_address`, refusing a certificate whose
 /// fingerprint is not `expected_certificate_fingerprint`.
 ///
@@ -974,11 +1092,9 @@ pub fn connect_tls_stream(
     let resolved_server_addresses = if let Ok(address) = server_address.parse::<SocketAddr>() {
         vec![address]
     } else {
-        // At most 32 system lookups can outlive their callers.
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
         static ACTIVE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
-        const MAX_ACTIVE_LOOKUPS: usize = 32;
 
         if Instant::now() >= deadline {
             return Err(IpcError::ConnectTimedOut {
@@ -989,7 +1105,7 @@ pub fn connect_tls_stream(
         let address = server_address.to_owned();
         ACTIVE_LOOKUPS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < MAX_ACTIVE_LOOKUPS).then_some(count + 1)
+                (count < MAX_ACTIVE_LOOKUP_COUNT).then_some(count + 1)
             })
             .map_err(|_| build_transport_error("too many concurrent name lookups".to_owned()))?;
         std::thread::Builder::new()

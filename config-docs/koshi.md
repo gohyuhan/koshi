@@ -420,7 +420,8 @@ parse when a pass runs, that pass deletes no finished upload.
 
 The terminal you are sitting at reads a `remote-server "<server>"` block for
 each saved server. You may write any number of blocks. Each block names one
-saved server by its name, or by its address when the saved server has no name.
+saved server by its name, or by any of its addresses when the saved server has
+no name.
 `allow-remote-actions` says whether a program in a pane of that server may act
 on the machine of this terminal. `auto-forward-ports` says whether a port a
 program in a pane of that server listens on is forwarded to this machine by
@@ -1103,9 +1104,12 @@ that joins it again. It exits with status zero. With the link up, the quit
 keybinding sends the quit to the session and leaves without waiting for the
 session's answer.
 
-Each dial reads the saved server at the address the terminal joined through,
-as `koshi remote list` shows it at that moment, and dials with the secret and
-the fingerprint it holds then. A `koshi remote edit` or `koshi remote
+Each dial reads the saved server that the terminal joined through, as `koshi
+remote list` shows it at that moment, and tries every address it holds then,
+with the secret and the fingerprint it holds then. When a laptop leaves the home
+network, a server saved with a home address and a VPN address is joined again
+through the VPN address, and the forwards of the terminal come back through it
+too. A `koshi remote edit` or `koshi remote
 set-secret` made while the terminal is attached takes effect at the next dial,
 and a message that names the saved server names it as it is saved at that
 moment: a server saved as `work` and renamed `lab` reads `lab`.
@@ -1114,19 +1118,29 @@ A refusal no dial can change stops the dialing at once, without waiting the 120
 seconds out: the certificate the server presents is not the expected one, the
 server does not admit the token, the token does not reach the session, or the
 two builds share no protocol version. The dialing also stops when no saved
-server is at that address any more, as after `koshi remote forget` or a
-`koshi remote edit` that gives the server another address, and when the saved
-servers cannot be read. Every identical dial gets that same answer, so no dial
-follows it.
+server is at any of those addresses any more, as after `koshi remote forget` or
+a `koshi remote edit` that replaces every address, when a newer koshi wrote the
+saved servers, and when the saved servers cannot be read. Every identical dial
+gets that same answer, so no dial follows it.
+
+When the dialing stops because this koshi is too old for the server, the session
+or the saved servers, and the path the terminal was started from holds another
+program file, as after `koshi update` or a package manager update, the terminal
+continues in the new koshi. It prints `koshi: another koshi build is installed
+now; attaching to session <session> again with <path>`, and the new koshi joins
+the session in the same terminal, as the same client while the session still
+holds that client. The new koshi dials again while the link stays down, 2, 4, 8,
+then 8 seconds apart, for up to 120 seconds. A server or a session that still
+runs an older koshi is dialled again for up to 30 seconds. Ctrl+C stops the
+dialing.
 
 When the dialing stops, koshi puts your terminal back the way it found it.
 Then it prints the cause it stopped on, then `the session continues without
 you`, then the command that lists the session on that server and the command
 that joins it again — `koshi attach --remote <server> <session>`. `<server>` is
-the saved name of the server at that address at that moment, else the
-address. It exits with a non-zero status.
+the saved name of the server at that moment, else its first address. It exits with a non-zero status.
 
-A dialing that stops because no saved server is at that address any more
+A dialing that stops because no saved server is at those addresses any more
 prints that cause, then names `koshi remote list` to find the name the server
 is saved under now, and `koshi share grant` on that machine to save it again:
 
@@ -1138,7 +1152,15 @@ koshi: no saved server is at laptop.local:7654 any more: it was forgotten, or sa
 
 Saved servers that cannot be read print `the saved servers could not be
 read:` and the reason, then the two commands, after `once the saved servers
-can be read,`.
+can be read,`. Saved servers that a newer koshi wrote, while the terminal's own
+program file is still the old one, print both format numbers, then the two
+commands, after `with the newer koshi,`:
+
+```text
+koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3; use the newer koshi
+  the session continues without you
+  with the newer koshi, run `koshi attach --remote laptop.local:7654` to see that server's sessions; if session session-<uuid> is among them, reattach with `koshi attach --remote laptop.local:7654 session-<uuid>`
+```
 
 Off, a dropped link ends the terminal, printing how to attach again by hand.
 

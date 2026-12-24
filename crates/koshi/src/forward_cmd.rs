@@ -24,7 +24,7 @@ use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::forward_client::{format_forward_register_refusal, RegisteredForward};
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
-use koshi_link::remote_client::{self, ServerReference};
+use koshi_link::remote_client::{self, SavedServerHandle, ServerReference};
 use koshi_link::router_client::submit_router_request;
 
 use crate::cli::{parse_pane_id, ForwardCommand, SessionReference};
@@ -770,10 +770,7 @@ fn run_viewer_ssh_agent(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
     server_label: &str,
 ) -> Result<(), CliError> {
-    let server_reference = saved_server
-        .server_name
-        .as_deref()
-        .unwrap_or(&saved_server.server_address);
+    let server_reference = saved_server.get_server_reference();
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
     let lock_path = koshi_ipc::endpoint::resolve_forward_ssh_agent_lock_path(
         &runtime_directory,
@@ -831,7 +828,7 @@ fn run_viewer_forward_command(
             },
         )?;
     let mut forward_carrier = AttachedForwardCarrier::new(
-        saved_server.server_address.clone(),
+        SavedServerHandle::from_user_store(saved_server.server_addresses.clone())?,
         certificate_fingerprint,
         port_lock_directory,
     );

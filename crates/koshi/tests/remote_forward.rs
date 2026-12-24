@@ -16,12 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+use koshi_core::discovery::{PaneLifecycle, SessionOverview};
 use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordState,
 };
-use koshi_core::ids::SessionId;
+use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use koshi_ipc::remote_servers::{
+    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+};
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     ForwardCredential, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
@@ -39,13 +43,14 @@ use sha2::{Digest, Sha256};
 use koshi_link::forward_client::{
     dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
 };
-use koshi_link::remote_client::{attach_remote_session, RemoteLink};
+use koshi_link::remote_client::{attach_remote_session, RemoteLink, SavedServerHandle};
 
 use common::{
-    build_koshi_command_under_home, build_short_test_directory, connect_to_router,
-    copy_koshi_binary, create_session, resolve_runtime_directory_under_home, send_router_request,
-    start_router_from_binary, start_router_with_remote_access, write_saved_server_store,
-    write_test_config, RunningRouter, RunningSessions, WAIT_DURATION,
+    build_koshi_command_under_home, build_saved_server, build_short_test_directory,
+    connect_to_router, copy_koshi_binary, create_session, resolve_data_directory_under_home,
+    resolve_runtime_directory_under_home, send_router_request, start_router_from_binary,
+    start_router_with_remote_access, write_saved_server_store, write_test_config, RunningRouter,
+    RunningSessions, WAIT_DURATION,
 };
 
 /// How long a dial in this test may take.
@@ -385,6 +390,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         RemoteLink {
             frame_reader: attach_frame_reader,
             frame_writer: attach_frame_writer,
+            server_address: test_session.listener_address.to_string(),
         },
         SessionSelector::SessionId(test_session.session_id),
         Duration::from_secs(30),
@@ -404,7 +410,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         .recv()
         .expect("the session answers its hello");
     let forward_connection: ForwardConnection = dial_forward_connection(
-        &proxy.proxy_address.to_string(),
+        &[proxy.proxy_address.to_string()],
         &test_session.certificate_fingerprint,
         ForwardCredential::GrantSecret(granted_token.clone()),
     )
@@ -449,7 +455,10 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
-            .return_after_drop(ForwardCredential::GrantSecret(granted_token.clone()))
+            .return_after_drop(
+                &[proxy.proxy_address.to_string()],
+                ForwardCredential::GrantSecret(granted_token.clone()),
+            )
             .expect("the return dials"),
         ForwardReturnOutcome::Resumed
     );
@@ -509,7 +518,7 @@ fn a_registered_forward_survives_a_return_and_opens_a_stream_after_it() {
     let proxy = start_link_proxy(test_session.listener_address);
 
     let forward_connection = dial_forward_connection(
-        &proxy.proxy_address.to_string(),
+        &[proxy.proxy_address.to_string()],
         &test_session.certificate_fingerprint,
         ForwardCredential::GrantSecret(granted_token.clone()),
     )
@@ -520,7 +529,10 @@ fn a_registered_forward_survives_a_return_and_opens_a_stream_after_it() {
     wait_for_forward_link_drop(&forward_connection);
     assert_eq!(
         forward_connection
-            .return_after_drop(ForwardCredential::GrantSecret(granted_token))
+            .return_after_drop(
+                &[proxy.proxy_address.to_string()],
+                ForwardCredential::GrantSecret(granted_token),
+            )
             .expect("the return dials"),
         ForwardReturnOutcome::Resumed
     );
@@ -543,13 +555,56 @@ fn a_registered_forward_survives_a_return_and_opens_a_stream_after_it() {
 }
 
 #[test]
+fn a_forward_returns_through_the_second_address_when_the_first_one_stops_answering() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let dial_addresses = [
+        proxy.proxy_address.to_string(),
+        test_session.listener_address.to_string(),
+    ];
+    let forward_connection = dial_forward_connection(
+        &dial_addresses,
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the forward connection dials");
+    let echo_forward_id = register_echo_forward(&forward_connection, echo_port);
+    let (engine_end_stream, mut viewer_program_stream) = build_tcp_pair();
+    viewer_program_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    open_forward_stream(&forward_connection, echo_forward_id, engine_end_stream);
+
+    proxy.set_blocked(true);
+    proxy.cut();
+    wait_for_forward_link_drop(&forward_connection);
+    assert_eq!(
+        forward_connection
+            .return_after_drop(&dial_addresses, grant_credential(&granted_token))
+            .expect("the second address answers"),
+        ForwardReturnOutcome::Resumed
+    );
+
+    viewer_program_stream
+        .write_all(b"same stream")
+        .expect("write after the return");
+    let mut echoed_bytes = [0u8; 11];
+    viewer_program_stream
+        .read_exact(&mut echoed_bytes)
+        .expect("read after the return");
+    assert_eq!(&echoed_bytes, b"same stream");
+}
+
+#[test]
 fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
 
     let forward_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         ForwardCredential::GrantSecret(granted_token.clone()),
     )
@@ -589,7 +644,7 @@ fn dropping_a_forward_connection_ends_its_registration_on_the_router() {
     }
 
     let redialled_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         ForwardCredential::GrantSecret(granted_token),
     )
@@ -606,7 +661,7 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
 
     let forward_connection = Arc::new(
         dial_forward_connection(
-            &proxy.proxy_address.to_string(),
+            &[proxy.proxy_address.to_string()],
             &test_session.certificate_fingerprint,
             ForwardCredential::GrantSecret(granted_token.clone()),
         )
@@ -639,9 +694,11 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
         let barrier_for_thread = Arc::clone(&return_barrier);
         let sender_for_thread = return_sender.clone();
         let credential = ForwardCredential::GrantSecret(granted_token.clone());
+        let dial_addresses = [proxy.proxy_address.to_string()];
         return_threads.push(std::thread::spawn(move || {
             barrier_for_thread.wait();
-            let _ = sender_for_thread.send(connection_for_thread.return_after_drop(credential));
+            let _ = sender_for_thread
+                .send(connection_for_thread.return_after_drop(&dial_addresses, credential));
         }));
     }
     drop(return_sender);
@@ -677,20 +734,42 @@ fn two_concurrent_returns_resume_once_and_the_other_finds_the_link_live() {
     assert_eq!(&echoed_after, b"after the returns");
 }
 
-/// A carrier that dials `dial_address` and checks the test router's
-/// certificate, with its port locks in the test home.
+/// A carrier that dials `dial_address`, which no store holds, and checks the
+/// test router's certificate, with its port locks in the test home.
 fn build_test_carrier(
     test_session: &ForwardTestSession,
     dial_address: String,
 ) -> AttachedForwardCarrier {
     AttachedForwardCarrier::new(
-        dial_address,
+        SavedServerHandle::new(
+            test_session
+                .server_home_directory
+                .path()
+                .join("viewer-data"),
+            ServerAddresses::from_single_address(dial_address),
+        ),
         test_session.certificate_fingerprint.clone(),
         test_session
             .server_home_directory
             .path()
             .join("forward-ports"),
     )
+}
+
+/// A saved server named `desk` at the address `test_session` listens on,
+/// holding `granted_token` and the certificate it presents.
+fn build_test_session_saved_server(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+) -> SavedServer {
+    SavedServer {
+        connection_token: granted_token.clone(),
+        ..build_saved_server(
+            "desk",
+            test_session.listener_address.to_string(),
+            Some(test_session.certificate_fingerprint.clone()),
+        )
+    }
 }
 
 /// A grant secret credential for `granted_token`.
@@ -869,6 +948,68 @@ fn a_connection_through_a_viewer_listener_survives_a_cut_and_a_return() {
 }
 
 #[test]
+fn a_carrier_returns_through_the_second_address_when_the_first_one_stops_answering() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = AttachedForwardCarrier::new(
+        SavedServerHandle::new(
+            test_session
+                .server_home_directory
+                .path()
+                .join("viewer-data"),
+            ServerAddresses::try_from(vec![
+                proxy.proxy_address.to_string(),
+                test_session.listener_address.to_string(),
+            ])
+            .expect("two addresses"),
+        ),
+        test_session.certificate_fingerprint.clone(),
+        test_session
+            .server_home_directory
+            .path()
+            .join("forward-ports"),
+    );
+    let registered_forward = carrier
+        .start_forward(
+            grant_credential(&granted_token),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+    let ForwardListenEnd::Tcp {
+        port: bound_port, ..
+    } = registered_forward.bound_listen_end
+    else {
+        panic!("a loopback listen end fills its port");
+    };
+    let mut client_stream =
+        TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the viewer listener");
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    client_stream.write_all(b"before").expect("write");
+    let mut echoed_before = [0u8; 6];
+    client_stream.read_exact(&mut echoed_before).expect("read");
+    assert_eq!(&echoed_before, b"before");
+
+    proxy.set_blocked(true);
+    proxy.cut();
+    carrier
+        .note_link_restored(grant_credential(&granted_token))
+        .expect("the carrier returns through the second address");
+
+    client_stream.write_all(b"after").expect("write after");
+    let mut echoed_after = [0u8; 5];
+    client_stream
+        .read_exact(&mut echoed_after)
+        .expect("read after");
+    assert_eq!(&echoed_after, b"after");
+}
+
+#[test]
 fn the_drop_watcher_reports_each_forward_link_it_brings_back() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
@@ -909,7 +1050,7 @@ fn after_the_carrier_is_cut_the_next_connection_takes_its_remote_forward_over() 
     let echo_port = start_echo_server();
     let proxy = start_link_proxy(test_session.listener_address);
     let first_connection = dial_forward_connection(
-        &proxy.proxy_address.to_string(),
+        &[proxy.proxy_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )
@@ -926,7 +1067,7 @@ fn after_the_carrier_is_cut_the_next_connection_takes_its_remote_forward_over() 
     proxy.cut();
 
     let second_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )
@@ -974,7 +1115,7 @@ fn dropping_the_carrier_ends_its_records_on_the_router() {
         )
         .expect("the viewer listener starts");
     let listing_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )
@@ -995,20 +1136,12 @@ fn dropping_the_carrier_ends_its_records_on_the_router() {
 fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    use std::time::SystemTime;
 
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let viewer_home_directory = build_short_test_directory();
-    let saved_server = koshi_ipc::remote_servers::SavedServer {
-        server_name: Some("desk".to_string()),
-        server_address: test_session.listener_address.to_string(),
-        connection_token: granted_token.clone(),
-        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
-        added_at: SystemTime::UNIX_EPOCH,
-        last_used_at: None,
-    };
+    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
     write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
     let spec_text = format!("0:127.0.0.1:{echo_port}");
     let mut child_command = build_koshi_command_under_home(viewer_home_directory.path());
@@ -1097,7 +1230,7 @@ fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
     assert_eq!(child_status.code(), Some(0));
 
     let listing_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )
@@ -1346,23 +1479,11 @@ fn spawn_attach_client_on_pty(
 
 #[test]
 fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_terminal() {
-    use std::io::Write;
-    use std::time::SystemTime;
-
-    use common::{write_saved_server_store, write_test_config};
-
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
     let viewer_home_directory = build_short_test_directory();
-    let saved_server = koshi_ipc::remote_servers::SavedServer {
-        server_name: Some("desk".to_string()),
-        server_address: test_session.listener_address.to_string(),
-        connection_token: granted_token.clone(),
-        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
-        added_at: SystemTime::UNIX_EPOCH,
-        last_used_at: None,
-    };
+    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
     write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
     write_test_config(
         viewer_home_directory.path(),
@@ -1380,6 +1501,142 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
         viewer_home_directory.path(),
         &test_session.session_id.to_string(),
     );
+    start_forward_from_pane(&mut attach_client, listen_port, echo_port);
+    drop(connect_to_pane_forward(&attach_client, listen_port));
+
+    (attach_client.terminate)();
+}
+
+#[test]
+fn an_attach_and_its_forward_move_to_the_other_address_when_the_first_one_stops_answering() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let listener_address = test_session.listener_address.to_string();
+    let viewer_home_directory = build_short_test_directory();
+    write_saved_server_store(
+        viewer_home_directory.path(),
+        vec![SavedServer {
+            server_addresses: ServerAddresses::try_from(vec![
+                proxy.proxy_address.to_string(),
+                listener_address.clone(),
+            ])
+            .expect("two addresses"),
+            ..build_test_session_saved_server(&test_session, &granted_token)
+        }],
+    );
+    write_test_config(
+        viewer_home_directory.path(),
+        "version 1\nremote-reconnect #true\nremote-server \"desk\" {\n    \
+         allow-remote-actions #true\n}\n",
+    );
+    let listen_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind a free port")
+        .local_addr()
+        .expect("the free port")
+        .port();
+    let mut attach_client = spawn_attach_client_on_pty(
+        viewer_home_directory.path(),
+        &test_session.session_id.to_string(),
+    );
+    start_forward_from_pane(&mut attach_client, listen_port, echo_port);
+    let mut client_stream = connect_to_pane_forward(&attach_client, listen_port);
+    assert_eq!(
+        load_last_reached_address(viewer_home_directory.path()),
+        Some(proxy.proxy_address.to_string())
+    );
+    let overview_before = fetch_test_session_overview(&test_session);
+
+    // The first network goes away: its open connections end, and every dial to
+    // it is closed.
+    proxy.set_blocked(true);
+    proxy.cut();
+
+    client_stream
+        .set_read_timeout(Some(WAIT_DURATION))
+        .expect("set the read timeout");
+    client_stream
+        .write_all(b"after the move")
+        .expect("the forwarded connection is still open");
+    let mut echoed_after_move = [0u8; 14];
+    client_stream
+        .read_exact(&mut echoed_after_move)
+        .unwrap_or_else(|read_error| {
+            panic!(
+                "the forwarded connection ended: {read_error}; terminal tail: {}",
+                format_terminal_output_tail(&attach_client.output_bytes)
+            )
+        });
+    assert_eq!(&echoed_after_move, b"after the move");
+    assert_eq!(
+        load_last_reached_address(viewer_home_directory.path()),
+        Some(listener_address)
+    );
+    let overview_after = fetch_test_session_overview(&test_session);
+    assert_eq!(
+        list_client_ids(&overview_after),
+        list_client_ids(&overview_before)
+    );
+    assert_eq!(
+        list_pane_lifecycles(&overview_after),
+        list_pane_lifecycles(&overview_before)
+    );
+
+    (attach_client.terminate)();
+}
+
+/// The address that the first server the store under `home_directory` holds was
+/// last reached at.
+fn load_last_reached_address(home_directory: &std::path::Path) -> Option<String> {
+    ServerStore::load_server_store_from_path(&resolve_server_store_path(
+        &resolve_data_directory_under_home(home_directory),
+    ))
+    .expect("the saved-server store is read")
+    .saved_servers
+    .remove(0)
+    .last_reached_address
+}
+
+/// What the session of `test_session` answers about itself.
+fn fetch_test_session_overview(test_session: &ForwardTestSession) -> SessionOverview {
+    let runtime_directory =
+        resolve_runtime_directory_under_home(test_session.server_home_directory.path());
+    koshi_link::discovery::fetch_session_overview(
+        &runtime_directory,
+        None,
+        test_session.session_id,
+        None,
+        None,
+    )
+    .expect("the session server describes itself")
+}
+
+/// The id of each client attached to the session.
+fn list_client_ids(session_overview: &SessionOverview) -> Vec<ClientId> {
+    session_overview
+        .clients
+        .iter()
+        .map(|client_discovery| client_discovery.client_id)
+        .collect()
+}
+
+/// The id and the lifecycle of each pane of the session.
+fn list_pane_lifecycles(session_overview: &SessionOverview) -> Vec<(PaneId, PaneLifecycle)> {
+    session_overview
+        .panes
+        .iter()
+        .map(|pane_discovery| (pane_discovery.pane_id, pane_discovery.lifecycle))
+        .collect()
+}
+
+/// Type `koshi forward -L <listen_port>:<echo_port>` into the pane
+/// `attach_client` shows, once that pane's shell echoes what is typed.
+fn start_forward_from_pane(
+    attach_client: &mut SpawnedAttachClient,
+    listen_port: u16,
+    echo_port: u16,
+) {
     let terminal_output_bytes = Arc::clone(&attach_client.output_bytes);
     // Readiness on every shell: type an echo of an invented marker
     // until the marker stands in the terminal output. The marker in
@@ -1464,7 +1721,12 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
             break;
         }
     }
+}
 
+/// Connect to the forward that `attach_client` carries on `listen_port`, and
+/// hand back the connection after 21 bytes came back through it from the echo
+/// server.
+fn connect_to_pane_forward(attach_client: &SpawnedAttachClient, listen_port: u16) -> TcpStream {
     // The viewer port answers once the receiving terminal carries the
     // forward: connect and echo through it, retrying until it stands.
     let echo_deadline = Instant::now() + Duration::from_secs(20);
@@ -1478,20 +1740,19 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
             if client_stream.write_all(b"from the pane forward").is_ok()
                 && client_stream.read_exact(&mut echoed_bytes).is_ok()
             {
-                break;
+                assert_eq!(&echoed_bytes, b"from the pane forward");
+                return client_stream;
             }
         }
         assert!(
             Instant::now() < echo_deadline,
             "the pane-started forward never carried a connection; terminal tail: {}",
-            format_terminal_output_tail(&terminal_output_bytes)
+            format_terminal_output_tail(&attach_client.output_bytes)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(&echoed_bytes, b"from the pane forward");
-
-    (attach_client.terminate)();
 }
+
 /// The address this machine reaches the network by, read from a UDP
 /// socket that sends nothing. The pane listener binds it on systems
 /// where `127.0.0.2` is not routed to loopback, so the viewer's
@@ -1640,21 +1901,13 @@ struct PaneListenerScenarioOutcome {
 /// `should_auto_forward_ports`, `auto-forward-ports #true`.
 fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerScenarioOutcome {
     use std::io::Write;
-    use std::time::SystemTime;
 
     use common::{write_saved_server_store, write_test_config};
 
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let viewer_home_directory = build_short_test_directory();
-    let saved_server = koshi_ipc::remote_servers::SavedServer {
-        server_name: Some("desk".to_string()),
-        server_address: test_session.listener_address.to_string(),
-        connection_token: granted_token.clone(),
-        certificate_fingerprint: Some(test_session.certificate_fingerprint.clone()),
-        added_at: SystemTime::UNIX_EPOCH,
-        last_used_at: None,
-    };
+    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
     write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
     let auto_forward_key_line = if should_auto_forward_ports {
         "    auto-forward-ports #true\n"
@@ -1799,7 +2052,7 @@ fn list_viewer_record_connect_ends(
     listen_port: u16,
 ) -> Vec<ForwardConnectEnd> {
     let listing_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(granted_token),
     )
@@ -1934,7 +2187,7 @@ fn a_carrier_whose_router_engine_ended_dials_fresh_and_registers_its_forward_aga
     for _crowding_index in 0..8 {
         crowding_connections.push(
             dial_forward_connection(
-                &crowding_proxy.proxy_address.to_string(),
+                &[crowding_proxy.proxy_address.to_string()],
                 &test_session.certificate_fingerprint,
                 grant_credential(&granted_token),
             )
@@ -2000,7 +2253,7 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
         panic!("a loopback listen end fills its port");
     };
     let closing_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )
@@ -2053,7 +2306,7 @@ fn a_listing_that_misses_a_router_ended_forward_returns_after_its_reporter() {
         )
         .expect("the viewer listener starts");
     let closing_connection = dial_forward_connection(
-        &test_session.listener_address.to_string(),
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         grant_credential(&granted_token),
     )

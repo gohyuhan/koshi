@@ -31,7 +31,9 @@ pub struct CarriedSessionFolder {
 struct MountedFolderRecord {
     mount_key: String,
     server_identity: String,
-    server_address: String,
+    /// The saved server's addresses at mount time. Empty for a folder mounted
+    /// with no identity.
+    server_addresses: Vec<String>,
     saved_server_name: Option<String>,
     mounted_folder: crate::session_folder_mount::MountedSessionFolder,
 }
@@ -67,8 +69,6 @@ pub struct PreparedFolderMount {
     pub server_identity: String,
     /// The saved server whose folder opens.
     pub saved_server: koshi_ipc::remote_servers::SavedServer,
-    /// The name or address the open request gave for the saved server.
-    pub server_reference: String,
 }
 
 impl SessionFolderService {
@@ -80,14 +80,9 @@ impl SessionFolderService {
         server_reference: &str,
     ) -> Result<FolderOpenPlan, String> {
         {
-            let server_store_path =
-                koshi_ipc::remote_servers::resolve_server_store_path(data_directory);
-            let server_store = koshi_ipc::remote_servers::ServerStore::load_server_store_from_path(
-                &server_store_path,
-            )
-            .map_err(|load_error| format!("the saved servers could not be read: {load_error}"))?;
+            let server_store = load_server_store(data_directory)?;
             let saved_server = saved_server_for_reference(&server_store, server_reference)?;
-            let mount_key = mount_key_of_saved_server(&saved_server);
+            let mount_key = saved_server.get_server_reference().to_string();
             validate_mount_key(&mount_key)?;
             let server_identity = server_identity_of_saved_server(&saved_server);
             if let Some(mounted_folder_record) =
@@ -108,7 +103,6 @@ impl SessionFolderService {
                 mount_key,
                 server_identity,
                 saved_server,
-                server_reference: server_reference.to_string(),
             }))
         }
     }
@@ -120,14 +114,14 @@ impl SessionFolderService {
         mount_key: String,
         mounted_folder: crate::session_folder_mount::MountedSessionFolder,
     ) {
-        let (server_identity, server_address, saved_server_name) =
+        let (server_identity, server_addresses, saved_server_name) =
             match mounted_folder.mount_identity() {
                 Some(mount_identity) => (
                     mount_identity.server_identity.clone(),
-                    mount_identity.server_address.clone(),
+                    mount_identity.server_addresses.list_addresses().to_vec(),
                     mount_identity.saved_server_name.clone(),
                 ),
-                None => (mount_key.clone(), String::new(), None),
+                None => (mount_key.clone(), Vec::new(), None),
             };
         let record_mount_key = mounted_folder
             .mount_identity()
@@ -138,7 +132,7 @@ impl SessionFolderService {
             MountedFolderRecord {
                 mount_key: record_mount_key,
                 server_identity,
-                server_address,
+                server_addresses,
                 saved_server_name,
                 mounted_folder,
             },
@@ -193,12 +187,7 @@ impl SessionFolderService {
         server_reference: &str,
     ) -> Result<String, String> {
         {
-            let server_store_path =
-                koshi_ipc::remote_servers::resolve_server_store_path(data_directory);
-            let server_store = koshi_ipc::remote_servers::ServerStore::load_server_store_from_path(
-                &server_store_path,
-            )
-            .map_err(|load_error| format!("the saved servers could not be read: {load_error}"))?;
+            let server_store = load_server_store(data_directory)?;
             match server_store.find_saved_server(server_reference) {
                 koshi_ipc::remote_servers::SavedServerLookup::Saved(saved_server) => {
                     let server_identity = server_identity_of_saved_server(saved_server);
@@ -211,7 +200,7 @@ impl SessionFolderService {
                     {
                         return Ok(mounted_folder_record.mount_key.clone());
                     }
-                    let mount_key = mount_key_of_saved_server(saved_server);
+                    let mount_key = saved_server.get_server_reference().to_string();
                     validate_mount_key(&mount_key)?;
                     Ok(mount_key)
                 }
@@ -221,7 +210,10 @@ impl SessionFolderService {
                         .values()
                         .find(|mounted_folder_record| {
                             mounted_folder_record.mount_key == server_reference
-                                || mounted_folder_record.server_address == server_reference
+                                || mounted_folder_record
+                                    .server_addresses
+                                    .iter()
+                                    .any(|server_address| server_address == server_reference)
                                 || mounted_folder_record.saved_server_name.as_deref()
                                     == Some(server_reference)
                         })
@@ -274,7 +266,8 @@ impl SessionFolderService {
                     server_reference: mounted_folder_record
                         .saved_server_name
                         .clone()
-                        .unwrap_or_else(|| mounted_folder_record.server_address.clone()),
+                        .or_else(|| mounted_folder_record.server_addresses.first().cloned())
+                        .unwrap_or_default(),
                     mount_key: mounted_folder_record.mount_key.clone(),
                     idle_minutes: mounted_folder_record
                         .mounted_folder
@@ -367,20 +360,14 @@ impl SessionFolderService {
             let mount_path = session_folder_mount_path(&carried_session_folder.mount_key)?;
             Some(mount_path)
         };
-        let server_store_path =
-            koshi_ipc::remote_servers::resolve_server_store_path(data_directory);
-        let server_store =
-            koshi_ipc::remote_servers::ServerStore::load_server_store_from_path(&server_store_path)
-                .map_err(|load_error| {
-                    format!("the saved servers could not be read: {load_error}")
-                })?;
+        let server_store = load_server_store(data_directory)?;
         let saved_server = saved_server_for_carried_folder(
             &server_store,
             &carried_session_folder.server_reference,
             &carried_session_folder.state_folder_key,
         )?;
         let mount_key = if carried_session_folder.mount_key.is_empty() {
-            mount_key_of_saved_server(&saved_server)
+            saved_server.get_server_reference().to_string()
         } else {
             carried_session_folder.mount_key.clone()
         };
@@ -433,7 +420,7 @@ impl SessionFolderService {
         mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
             mount_key: mount_key.clone(),
             server_identity: server_identity_of_saved_server(&saved_server),
-            server_address: saved_server.server_address.clone(),
+            server_addresses: saved_server.server_addresses.clone(),
             saved_server_name: saved_server.server_name.clone(),
         });
         self.register_mounted_folder(mount_key, mounted_folder);
@@ -520,6 +507,16 @@ impl SessionFolderService {
     }
 }
 
+/// The saved-server store under `data_directory`, converted first when it is of
+/// an older format.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn load_server_store(
+    data_directory: &Path,
+) -> Result<koshi_ipc::remote_servers::ServerStore, String> {
+    koshi_link::remote_client::load_saved_server_store_from_directory(data_directory)
+        .map_err(|load_error| load_error.to_string())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_for_carried_folder(
     server_store: &koshi_ipc::remote_servers::ServerStore,
@@ -587,20 +584,15 @@ fn saved_server_for_reference(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn mount_key_of_saved_server(saved_server: &koshi_ipc::remote_servers::SavedServer) -> String {
-    saved_server
-        .server_name
-        .clone()
-        .unwrap_or_else(|| saved_server.server_address.clone())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_identity_of_saved_server(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> String {
     match &saved_server.certificate_fingerprint {
         Some(certificate_fingerprint) => format!("certificate:{certificate_fingerprint}"),
-        None => format!("address:{}", saved_server.server_address),
+        None => format!(
+            "address:{}",
+            saved_server.server_addresses.get_first_address()
+        ),
     }
 }
 
@@ -613,11 +605,8 @@ pub fn open_prepared_folder(
     config_directory: Option<&Path>,
     prepared_folder_mount: PreparedFolderMount,
 ) -> Result<crate::session_folder_mount::MountedSessionFolder, String> {
-    let idle_minutes = saved_server_idle_minutes(
-        config_directory,
-        &prepared_folder_mount.server_reference,
-        &prepared_folder_mount.saved_server,
-    );
+    let idle_minutes =
+        saved_server_idle_minutes(config_directory, &prepared_folder_mount.saved_server);
     let session_folder = std::sync::Arc::new(
         crate::session_folder::SessionFolder::open_with_idle_minutes(
             data_directory,
@@ -639,7 +628,7 @@ pub fn open_prepared_folder(
     mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
         mount_key: prepared_folder_mount.mount_key,
         server_identity: prepared_folder_mount.server_identity,
-        server_address: prepared_folder_mount.saved_server.server_address,
+        server_addresses: prepared_folder_mount.saved_server.server_addresses,
         saved_server_name: prepared_folder_mount.saved_server.server_name,
     });
     Ok(mounted_folder)
@@ -686,7 +675,6 @@ fn missing_mount_tool_message(server_name: &str) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_idle_minutes(
     config_directory: Option<&Path>,
-    server_reference: &str,
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> u32 {
     let loaded_app_config = koshi_link::config::load_app_config_file(config_directory);
@@ -698,14 +686,7 @@ fn saved_server_idle_minutes(
     };
     remote_servers
         .iter()
-        .find(|remote_server| {
-            remote_server.server_reference == server_reference
-                || remote_server.server_reference == saved_server.server_address
-                || saved_server
-                    .server_name
-                    .as_deref()
-                    .is_some_and(|name| remote_server.server_reference == name)
-        })
+        .find(|remote_server| saved_server.has_name_or_address(&remote_server.server_reference))
         .map(|remote_server| remote_server.session_folder_idle_minutes)
         .unwrap_or(koshi_config::types::DEFAULT_SESSION_FOLDER_IDLE_MINUTES)
 }

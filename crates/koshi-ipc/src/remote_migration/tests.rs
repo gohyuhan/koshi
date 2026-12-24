@@ -1,4 +1,4 @@
-//! Tests for automatic conversion of format 1 remote files.
+//! Tests for automatic conversion of the remote files of older formats.
 
 use std::time::Duration;
 
@@ -123,13 +123,137 @@ fn saved_server_migration_preserves_secret_pin_and_timestamps() {
             store_format: SERVER_STORE_FORMAT,
             saved_servers: vec![SavedServer {
                 server_name: Some("work".to_string()),
-                server_address: "host.example:7777".to_string(),
+                server_addresses: ServerAddresses::from_single_address(
+                    "host.example:7777".to_string()
+                ),
+                last_reached_address: None,
                 connection_token: ConnectionToken::from_secret("old-secret"),
                 certificate_fingerprint: Some("cd".repeat(32)),
                 added_at,
                 last_used_at: Some(last_used_at),
             }],
         }
+    );
+}
+
+#[test]
+fn a_format_2_store_becomes_format_3_with_one_address_per_server() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let server_store_path = crate::remote_servers::resolve_server_store_path(test_directory.path());
+    let added_at = SystemTime::UNIX_EPOCH + Duration::from_secs(400);
+    let last_used_at = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+    write_previous_file(
+        &server_store_path,
+        json!({"store_format": 2, "saved_servers": [
+            {
+                "server_name": "work", "server_address": "host.example:7777",
+                "connection_token": "work-secret", "certificate_fingerprint": "cd".repeat(32),
+                "added_at": added_at, "last_used_at": last_used_at
+            },
+            {
+                "server_name": null, "server_address": "192.0.2.20:7654",
+                "connection_token": "home-secret", "added_at": added_at, "last_used_at": null
+            }
+        ]}),
+    );
+
+    migrate_saved_server_file(&server_store_path).expect("migrate saved servers");
+    let migrated_store =
+        ServerStore::load_server_store_from_path(&server_store_path).expect("read saved servers");
+    assert_eq!(
+        migrated_store,
+        ServerStore {
+            store_format: 3,
+            saved_servers: vec![
+                SavedServer {
+                    server_name: Some("work".to_string()),
+                    server_addresses: ServerAddresses::from_single_address(
+                        "host.example:7777".to_string()
+                    ),
+                    last_reached_address: None,
+                    connection_token: ConnectionToken::from_secret("work-secret"),
+                    certificate_fingerprint: Some("cd".repeat(32)),
+                    added_at,
+                    last_used_at: Some(last_used_at),
+                },
+                SavedServer {
+                    server_name: None,
+                    server_addresses: ServerAddresses::from_single_address(
+                        "192.0.2.20:7654".to_string()
+                    ),
+                    last_reached_address: None,
+                    connection_token: ConnectionToken::from_secret("home-secret"),
+                    certificate_fingerprint: None,
+                    added_at,
+                    last_used_at: None,
+                },
+            ],
+        }
+    );
+
+    let migrated_bytes = std::fs::read(&server_store_path).expect("read migrated bytes");
+    migrate_saved_server_file(&server_store_path).expect("a format 3 store stays");
+    assert_eq!(
+        std::fs::read(&server_store_path).expect("read the bytes again"),
+        migrated_bytes
+    );
+}
+
+#[test]
+fn a_store_from_a_newer_koshi_is_not_converted_and_stays() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let server_store_path = crate::remote_servers::resolve_server_store_path(test_directory.path());
+    let newer_store = json!({"store_format": SERVER_STORE_FORMAT + 1, "servers": ["work"]});
+    write_previous_file(&server_store_path, newer_store.clone());
+
+    let migration_error =
+        migrate_saved_server_file(&server_store_path).expect_err("a newer store is refused");
+    let IpcError::RemoteFileFromNewerKoshi {
+        remote_file,
+        remote_file_path,
+        found_format,
+        readable_format,
+    } = migration_error
+    else {
+        panic!("expected a store from a newer koshi, got {migration_error:?}");
+    };
+    assert_eq!(remote_file, crate::error::RemoteFile::SavedServers);
+    assert_eq!(remote_file_path, server_store_path.display().to_string());
+    assert_eq!(
+        (found_format, readable_format),
+        (SERVER_STORE_FORMAT + 1, SERVER_STORE_FORMAT)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&server_store_path).expect("read the unchanged store")
+        )
+        .expect("decode the unchanged store"),
+        newer_store
+    );
+}
+
+#[test]
+fn a_format_2_store_that_does_not_decode_is_refused_and_stays() {
+    let test_directory = TempDir::new().expect("create data directory");
+    let server_store_path = crate::remote_servers::resolve_server_store_path(test_directory.path());
+    let damaged_store = json!({"store_format": 2, "saved_servers": [{"server_name": "work"}]});
+    write_previous_file(&server_store_path, damaged_store.clone());
+
+    let migration_error =
+        migrate_saved_server_file(&server_store_path).expect_err("a field is missing");
+    assert_eq!(
+        migration_error.to_string(),
+        format!(
+            "the saved servers file at {} is unreadable: missing field `server_address`",
+            server_store_path.display()
+        )
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&server_store_path).expect("read the unchanged store")
+        )
+        .expect("decode the unchanged store"),
+        damaged_store
     );
 }
 

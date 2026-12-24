@@ -247,12 +247,9 @@ impl ClipboardReadRequests {
             return;
         }
         let server_reference = match home {
-            Home::Remote { server_address, .. } => {
-                koshi_link::remote_client::find_saved_server_at_address(server_address)
-                    .ok()
-                    .and_then(|saved_server| saved_server.server_name)
-                    .unwrap_or_else(|| server_address.clone())
-            }
+            Home::Remote {
+                saved_server_handle,
+            } => saved_server_handle.find_server_reference(),
             Home::Local { .. } => "this machine".to_owned(),
         };
         self.pending_by_request_id.insert(

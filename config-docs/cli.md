@@ -173,10 +173,24 @@ after it restarts. While `koshi update` or `koshi restart-servers` holds
 `update.lock`, the 60 seconds start when that command releases the lock. A
 client from koshi 0.5.0-pr.2 or 0.5.0 comes back as a new client. The restarted
 session holds no record of a client from koshi 0.5.0 or older. A client from
-koshi 0.5.0-pr.1 or earlier prints the attach command instead. A client of a
-session on another machine prints the refusal, then the attach command. If the
-restarted session refuses a client for another reason, the client prints that
-refusal, then the attach command, such as
+koshi 0.5.0-pr.1 or earlier prints the attach command instead.
+
+A client of a session on another machine does the same with `koshi attach
+--remote` once the koshi at the path it was started from is another program
+file: when the server or the session speaks only newer protocol versions, and
+when a newer koshi wrote the saved servers
+([`remote-reconnect`](koshi.md#remote-reconnect)). Update koshi on both
+machines. While the path still holds the old koshi, the client prints the
+refusal, then the attach command.
+
+A terminal of koshi 0.7.0 or older that is attached to another machine does not
+do this. Koshi 0.8.0 converts the saved servers at their first read, and koshi
+0.7.0 cannot read them after that. If the link of such a terminal drops, the
+terminal ends, and the session keeps running. Close those terminals before the
+update, or attach again with the new koshi once both machines run it.
+
+If the restarted session refuses a client for another reason, the client prints
+that refusal, then the attach command, such as
 `the session restarted and refused this client: IPC unavailable: <reason>`.
 For a session named `workspace`, start the installed build and run
 `koshi attach workspace`.
@@ -191,8 +205,8 @@ router did restart into the installed build, and their panes keep running.
 
 The router converts the remote listener's certificate, remote access record, and grants.
 Koshi converts saved servers on their first read. For example, a saved server
-keeps its secret and certificate fingerprint, and an existing grant keeps its
-scope and expiry. A saved server that holds no fingerprint, such as one an
+keeps its secret and certificate fingerprint, the one address it had becomes
+its list of addresses, and an existing grant keeps its scope and expiry. A saved server that holds no fingerprint, such as one an
 older koshi saved before it ever connected, is not dialled until `koshi remote
 edit` gives it one.
 
@@ -1181,8 +1195,8 @@ exits 0.
 | `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
 | `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
 | `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
-| `koshi remote new` | Save a server, asking for its name, address, certificate fingerprint and secret |
-| `koshi remote edit <SERVER>` | Change one saved server's name, address, certificate fingerprint or secret |
+| `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
+| `koshi remote edit <SERVER>` | Change one saved server's name, addresses, certificate fingerprint or secret |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote forget <SERVER>` | Drop one saved server |
 | `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
@@ -1551,7 +1565,7 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 ```
 
 A connection to a saved server names that server, by its name or else its
-address:
+first address:
 
 ```text
 koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the expected one: expected sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0, presented sha256:0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c. the secret was not sent. if that machine's certificate changed on purpose, `koshi share open` there prints the new fingerprint: give it with `koshi remote edit work`
@@ -1580,7 +1594,7 @@ A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
 in 60 seconds that were not admitted. A connection whose secret is
-admitted does not count toward the 10. The connecting side cannot tell these
+admitted sets that count back to 0. The connecting side cannot tell these
 cases apart, nor tell them from another program on that port that closes the
 connection. The refusal names all of them:
 
@@ -1606,8 +1620,9 @@ name; `koshi remote edit <SERVER>` changes its name. The connect command that
 `koshi share grant` prints runs again with the same result.
 
 The store lives on the connecting machine and is readable only by its owner.
-`koshi remote list` prints the name, address, fingerprint and last-used time of
-each saved server, and never a secret. Once the serving machine grants a fresh
+`koshi remote list` prints the name, addresses, fingerprint and last-used time of
+each saved server, and never a secret. With `--format json`, `server_addresses`
+is an array of strings. Once the serving machine grants a fresh
 secret, `koshi remote set-secret <SERVER>` replaces the saved one; it reads the
 new secret the same way a connection does.
 
@@ -1626,20 +1641,46 @@ variable connect with the secret the named server saved. A bare
 secret, and do not read `KOSHI_REMOTE_SECRET`.
 
 `koshi remote new` saves a server without attaching to one of its sessions. It
-asks four questions in turn — the name, the address, the fingerprint of the
+asks four questions in turn — the name, the addresses, the fingerprint of the
 server's certificate, and the secret — and every answer is needed. It then
-dials the server once to check that it presents that certificate and admits
-the secret:
+dials the server once to check that one address presents that certificate and
+admits the secret:
 
 ```text
 $ koshi remote new
 every answer is needed. Ctrl-C stops without saving.
 name: work
-address: laptop.local:7654
+addresses, separated by commas: laptop.local:7654
 fingerprint: sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0
 secret:
 checking laptop.local:7654 …
 saved work at laptop.local:7654.
+```
+
+A server takes 1 to 16 addresses, such as one for the home network and one for a
+VPN. An address given twice, and a 17th address, are refused, and the question
+is asked again. With more than one address, the check names the one that
+answered:
+
+```text
+addresses, separated by commas: 192.0.2.20:7654, 100.101.102.103:7654
+fingerprint: sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0
+secret:
+checking 192.0.2.20:7654, 100.101.102.103:7654 …
+100.101.102.103:7654 answered.
+saved work at 192.0.2.20:7654, 100.101.102.103:7654.
+```
+
+Each connection to a saved server starts with the address that answered last
+time. The next address starts when an address fails, or when it has not
+answered within 250 milliseconds. With more than five addresses that wait is
+shorter, so every address starts within 1 second. The connection uses the first
+address that presents the saved certificate, and closes the others. Only that
+address gets the secret. When no address answers, the error names each address
+with its reason:
+
+```text
+koshi: IPC unavailable: work could not be reached: 192.0.2.20:7654 timed out; 100.101.102.103:7654 refused the connection. check that the machine is up and that both machines share a network, a VPN or Tailscale, or that one address is public. run `koshi share open` on that machine if remote access is not enabled there
 ```
 
 A fingerprint that is not `sha256:` followed by 64 lowercase hex characters is
@@ -1653,9 +1694,9 @@ fingerprint:
 
 An answer, or a `--save-as` name, with the shape of a secret is never printed
 back. The shape of a secret is 64 lowercase hex characters, with or without
-spaces around them. Of the other refused answers, only two are printed back: a
-name with the `host:port` shape, and a name or an address that another saved
-server already answers to. An address that is not `host:port` is not printed
+spaces around them. Of the other refused answers, only three are printed back: a
+name with the `host:port` shape, a name or an address that another saved
+server already answers to, and an address given twice. An address that is not `host:port` is not printed
 back, and reads `koshi: invalid arguments: an address is host:port, such as
 laptop.local:7654`. A name or a fingerprint with the shape of a secret is
 refused, at the questions and at `--save-as`:
@@ -1678,7 +1719,7 @@ koshi: invalid arguments: no saved server is named by the 64 hex characters give
 A name with the shape of a secret that koshi 0.5.0 saved is dropped by the
 first command that opens the saved servers. The server stays saved: `koshi
 remote list` prints `-` for its name, and every message names it by its
-address.
+first address.
 
 A server that does not pass the check is named, and the last question is
 whether to save what was typed anyway. A server saved that way holds the
@@ -1695,13 +1736,14 @@ Answering anything else prints `nothing was saved.` and writes nothing.
 
 `koshi remote edit <SERVER>` asks the same four questions with the saved
 values in brackets. An empty answer keeps the value in brackets, and an empty
-secret keeps the saved secret, so only what changes is typed:
+secret keeps the saved secret, so only what changes is typed. The addresses
+typed replace every address in brackets:
 
 ```text
 $ koshi remote edit work
 press Enter to keep the value in brackets. An empty secret keeps the saved one. Ctrl-C stops without saving.
 name [work]:
-address [laptop.local:7654]: laptop.local:7655
+addresses, separated by commas [laptop.local:7654]: laptop.local:7655
 fingerprint [sha256:3f6a0c2e9b8d4f17a5c3e1d0b9f8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0]:
 secret:
 checking laptop.local:7655 …
@@ -1735,16 +1777,17 @@ secret is typed. A server another `koshi` forgot meanwhile is refused, and the
 record it forgot stays forgotten.
 
 An edit reads the record it changes again at that same moment. A record whose
-name, address, secret or fingerprint another `koshi` changed while the
+name, addresses, secret or fingerprint another `koshi` changed while the
 questions were open is refused, and the older values are not written:
 
 ```text
 koshi: invalid arguments: work changed while the questions were open, so nothing was saved; run `koshi remote edit work` again
 ```
 
-The added time and the last-used time are not compared. Another `koshi` that
-only dialled this server does not stop the edit, and the edit carries the
-values the record on disk holds for both.
+The added time, the last-used time and the address that answered last are not
+compared. Another `koshi` that only dialled this server does not stop the edit.
+The edit carries the added time that the record on disk holds. When the check
+did not pass, it carries the other two as well.
 
 A saved server that holds no certificate fingerprint is never dialled. The
 sweep that a bare `koshi list-sessions` and a bare `koshi attach` make over

@@ -16,11 +16,13 @@ use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{compute_viewer_socket_address, resolve_forward_ssh_agent_lock_path};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::IpcRequestKind;
+use koshi_ipc::remote_servers::ServerAddresses;
 use koshi_ipc::transport::{Connection, Listener};
 use koshi_ipc::viewer_socket_stream::{decode_viewer_socket_frame, ViewerSocketFrame};
+use koshi_link::remote_client::SavedServerHandle;
 
 use super::*;
-use crate::attach::tests::build_test_uplink;
+use crate::attach::tests::{build_test_server_handle, build_test_uplink};
 use crate::attach::{
     UplinkFrame, ViewerSocketByteBudget, ViewerSocketStreamCancellation,
     MAX_QUEUED_VIEWER_SOCKET_BYTE_COUNT,
@@ -157,7 +159,7 @@ fn receive_viewer_socket_frame(frame_receiver: &Receiver<UplinkFrame>) -> Viewer
 
 fn build_remote_home() -> Home {
     Home::Remote {
-        server_address: TEST_REMOTE_ADDRESS.to_string(),
+        saved_server_handle: build_test_server_handle(TEST_REMOTE_ADDRESS),
     }
 }
 
@@ -500,6 +502,87 @@ fn an_unlisted_socket_asks_then_always_shares_and_revocation_ends_the_stream() {
     );
     assert!(viewer_socket_requests.active_by_request_id.is_empty());
     assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
+}
+
+#[test]
+fn always_sharing_goes_into_the_block_that_names_the_second_address() {
+    const SECOND_REMOTE_ADDRESS: &str = "viewer-socket-second.invalid:7654";
+    let mut local_viewer_socket = TestLocalViewerSocket::bind();
+    let config_directory = tempfile::tempdir().expect("create the config folder");
+    let (mut uplink, frame_receiver) = build_capturing_uplink();
+    uplink.sent_viewer_consent.can_server_act_on_viewer = true;
+    let mut client = crate::tests::build_test_client();
+    client.record_shared_viewer_socket(SECOND_REMOTE_ADDRESS, "KOSHI_TEST_OTHER_SOCKET");
+    let (incoming_sender, incoming_receiver) = mpsc::sync_channel(16);
+    let mut viewer_socket_requests = ViewerSocketRequests::new(
+        Some(config_directory.path().to_path_buf()),
+        None,
+        incoming_sender,
+    );
+    let remote_home = Home::Remote {
+        saved_server_handle: SavedServerHandle::new(
+            config_directory.path().join("no-saved-servers"),
+            ServerAddresses::try_from(vec![
+                TEST_REMOTE_ADDRESS.to_string(),
+                SECOND_REMOTE_ADDRESS.to_string(),
+            ])
+            .expect("two addresses"),
+        ),
+    };
+
+    viewer_socket_requests.take_viewer_socket_request(
+        &mut uplink,
+        &mut client,
+        &remote_home,
+        0,
+        33,
+        PaneId::new(),
+        local_viewer_socket.variable_name.clone(),
+    );
+    client
+        .queued_viewer_socket_answers
+        .push((33, ViewerSocketAnswer::AlwaysShareSocket));
+    viewer_socket_requests.apply_viewer_socket_answers(&mut uplink, &mut client);
+    assert_eq!(
+        deliver_local_connect_and_share_save_finished(
+            &mut viewer_socket_requests,
+            &mut uplink,
+            &incoming_receiver,
+        ),
+        None
+    );
+    assert!(receive_viewer_socket_answer(&frame_receiver, 33));
+    let _local_connection_guard = local_viewer_socket.receive_accepted_connection();
+
+    let config_text = fs::read_to_string(config_directory.path().join("koshi.kdl"))
+        .expect("Always writes the viewer config");
+    assert!(
+        config_text.contains(&format!("remote-server \"{SECOND_REMOTE_ADDRESS}\"")),
+        "{config_text}"
+    );
+    assert!(!config_text.contains(TEST_REMOTE_ADDRESS), "{config_text}");
+    let shared_sockets_by_server: Vec<(&str, &[String])> = client
+        .get_client_config()
+        .remote_servers
+        .iter()
+        .map(|remote_server| {
+            (
+                remote_server.server_reference.as_str(),
+                remote_server.share_sockets.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shared_sockets_by_server,
+        vec![(
+            SECOND_REMOTE_ADDRESS,
+            [
+                "KOSHI_TEST_OTHER_SOCKET".to_string(),
+                local_viewer_socket.variable_name.clone(),
+            ]
+            .as_slice()
+        )]
+    );
 }
 
 #[test]

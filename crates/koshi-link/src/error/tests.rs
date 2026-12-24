@@ -122,6 +122,20 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             1,
         ),
         (
+            CliError::OutdatedKoshi {
+                detail: "a newer koshi wrote the saved servers".into(),
+            },
+            "a newer koshi wrote the saved servers",
+            1,
+        ),
+        (
+            CliError::OutdatedServer {
+                detail: "the koshi on host runs an older release".into(),
+            },
+            "the koshi on host runs an older release",
+            1,
+        ),
+        (
             CliError::Update {
                 detail: "the download stopped halfway".into(),
             },

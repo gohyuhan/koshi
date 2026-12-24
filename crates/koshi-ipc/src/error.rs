@@ -16,7 +16,8 @@ use crate::tls::format_certificate_fingerprint;
 /// [`TlsHandshakeClosed`](IpcError::TlsHandshakeClosed),
 /// [`TlsHandshakeFailed`](IpcError::TlsHandshakeFailed),
 /// [`TlsKeyExchangeRefused`](IpcError::TlsKeyExchangeRefused),
-/// [`CertificateMismatch`](IpcError::CertificateMismatch)), a refused frame
+/// [`CertificateMismatch`](IpcError::CertificateMismatch),
+/// [`NoServerAddressAnswered`](IpcError::NoServerAddressAnswered)), a refused frame
 /// ([`FrameTooLarge`](IpcError::FrameTooLarge),
 /// [`UnexpectedBinaryFrame`](IpcError::UnexpectedBinaryFrame)), an answer from a server that
 /// koshi 0.1.0 to 0.4.0 started
@@ -34,6 +35,7 @@ use crate::tls::format_certificate_fingerprint;
 /// ([`ProgramFileUnreadable`](IpcError::ProgramFileUnreadable)), and a remote
 /// access file the caller cannot read or write
 /// ([`RemoteFileUnreadable`](IpcError::RemoteFileUnreadable),
+/// [`RemoteFileFromNewerKoshi`](IpcError::RemoteFileFromNewerKoshi),
 /// [`RemoteFileWrite`](IpcError::RemoteFileWrite)).
 ///
 /// Session-fatal: a failed endpoint-file write
@@ -157,6 +159,18 @@ pub enum IpcError {
         remote_file_path: String,
         error_detail: String,
     },
+    /// A remote access file whose format number is higher than the one this
+    /// build reads.
+    #[error(
+        "the {remote_file} at {remote_file_path} is from a newer koshi: it is in format \
+         {found_format}, and this koshi reads format {readable_format}; use the newer koshi"
+    )]
+    RemoteFileFromNewerKoshi {
+        remote_file: RemoteFile,
+        remote_file_path: String,
+        found_format: u32,
+        readable_format: u32,
+    },
     /// Writing a remote access file failed. What the caller changed never
     /// reached the disk.
     #[error("the {remote_file} at {remote_file_path} could not be written: {error_detail}")]
@@ -248,6 +262,116 @@ pub enum IpcError {
         presented_certificate_fingerprint: String,
         saved_server_label: Option<String>,
     },
+    /// A dial of a server with more than one address opened no TLS stream to any
+    /// of them. No secret was sent.
+    ///
+    /// `server_label` is the name, else the first address, of the saved server
+    /// dialled, or `None` for a server that is not saved. `address_failures`
+    /// holds one entry per address dialled.
+    ///
+    /// Example — ``desk could not be reached: 192.0.2.20:7654 timed out;
+    /// 100.101.102.103:7654 refused the connection. check that the machine is up
+    /// and that both machines share a network, a VPN or Tailscale, or that one
+    /// address is public. run `koshi share open` on that machine if remote
+    /// access is not enabled there``.
+    #[error("{}", format_no_address_answered(server_label.as_deref(), address_failures))]
+    NoServerAddressAnswered {
+        server_label: Option<String>,
+        address_failures: Vec<ServerAddressFailure>,
+    },
+}
+
+/// Why a dial opened no TLS stream to one address of a server.
+#[derive(Debug)]
+pub struct ServerAddressFailure {
+    /// The address dialled, as `host:port`.
+    pub server_address: String,
+    /// The failure a dial of that address alone reports.
+    pub address_error: IpcError,
+}
+
+impl ServerAddressFailure {
+    /// The address and the reason it gave no stream, with no next step.
+    ///
+    /// Example — `192.0.2.20:7654 timed out`.
+    fn format_reason(&self) -> String {
+        let server_address = &self.server_address;
+        match &self.address_error {
+            IpcError::ConnectRefused { .. } => format!("{server_address} refused the connection"),
+            IpcError::ConnectTimedOut { .. } => format!("{server_address} timed out"),
+            IpcError::TlsHandshakeClosed { .. } => {
+                format!("{server_address} closed the connection during the TLS handshake")
+            }
+            IpcError::TlsKeyExchangeRefused { .. } => {
+                format!("{server_address} refused koshi's TLS key exchange")
+            }
+            IpcError::CertificateMismatch {
+                presented_certificate_fingerprint,
+                ..
+            } => format!(
+                "{server_address} presented another certificate, {}",
+                format_certificate_fingerprint(presented_certificate_fingerprint)
+            ),
+            // The detail names the address.
+            IpcError::Transport { error_detail } if error_detail.starts_with(server_address) => {
+                sanitize_reported_text(error_detail)
+            }
+            IpcError::Transport { error_detail }
+            | IpcError::TlsHandshakeFailed { error_detail, .. } => {
+                format!(
+                    "{server_address} failed: {}",
+                    sanitize_reported_text(error_detail)
+                )
+            }
+            other_error => format!("{server_address} failed: {other_error}"),
+        }
+    }
+}
+
+/// The message of [`IpcError::NoServerAddressAnswered`]: each address with its
+/// reason, then one next step for each kind of reason among them.
+fn format_no_address_answered(
+    server_label: Option<&str>,
+    address_failures: &[ServerAddressFailure],
+) -> String {
+    let address_reasons: Vec<String> = address_failures
+        .iter()
+        .map(ServerAddressFailure::format_reason)
+        .collect();
+    let mut message = format!(
+        "{} could not be reached: {}",
+        server_label.unwrap_or("the server"),
+        address_reasons.join("; ")
+    );
+    let has_failure = |is_failure_kind: fn(&IpcError) -> bool| {
+        address_failures
+            .iter()
+            .any(|address_failure| is_failure_kind(&address_failure.address_error))
+    };
+    if has_failure(|address_error| {
+        matches!(
+            address_error,
+            IpcError::ConnectTimedOut { .. } | IpcError::Transport { .. }
+        )
+    }) {
+        message.push_str(
+            ". check that the machine is up and that both machines share a network, a VPN or \
+             Tailscale, or that one address is public",
+        );
+    }
+    if has_failure(|address_error| matches!(address_error, IpcError::ConnectRefused { .. })) {
+        message.push_str(
+            ". run `koshi share open` on that machine if remote access is not enabled there",
+        );
+    }
+    if has_failure(|address_error| matches!(address_error, IpcError::CertificateMismatch { .. })) {
+        message.push_str(&format!(
+            ". an address with another certificate got no secret. if that machine's certificate \
+             changed on purpose, `koshi share open` there prints the new fingerprint: {}",
+            format_new_fingerprint_step(server_label)
+        ));
+    }
+    message
 }
 
 impl IpcError {
@@ -294,11 +418,13 @@ impl IpcError {
             | IpcError::SocketBusy { .. }
             | IpcError::EndpointFileMissing { .. }
             | IpcError::Koshi010WindowEndpointFile { .. }
+            | IpcError::RemoteFileFromNewerKoshi { .. }
             | IpcError::ConnectRefused { .. }
             | IpcError::ConnectTimedOut { .. }
             | IpcError::TlsHandshakeClosed { .. }
             | IpcError::TlsKeyExchangeRefused { .. }
-            | IpcError::CertificateMismatch { .. } => {
+            | IpcError::CertificateMismatch { .. }
+            | IpcError::NoServerAddressAnswered { .. } => {
                 return remove_refused_characters(&message);
             }
         };
@@ -330,7 +456,8 @@ fn format_new_fingerprint_step(saved_server_label: Option<&str>) -> String {
 }
 
 /// Which of the four files under `remote/` an
-/// [`IpcError::RemoteFileUnreadable`] or [`IpcError::RemoteFileWrite`] names.
+/// [`IpcError::RemoteFileUnreadable`], [`IpcError::RemoteFileFromNewerKoshi`]
+/// or [`IpcError::RemoteFileWrite`] names.
 /// `Display` writes `saved servers file`, `remote access certificate`,
 /// `remote access record` or `remote access token store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

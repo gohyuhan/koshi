@@ -9,7 +9,7 @@ use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
 
 use super::*;
-use crate::attach::tests::build_test_uplink;
+use crate::attach::tests::{build_test_server_handle, build_test_uplink};
 use crate::attach::{build_incoming_channel, INITIAL_CONNECTION_INDEX};
 use crate::tests::build_test_client;
 
@@ -27,7 +27,7 @@ static VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED: std::sync::atomic::AtomicBool =
 fn counting_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
-    _server_address: Option<&str>,
+    _saved_server_handle: Option<&SavedServerHandle>,
 ) -> ViewerOpenOutcome {
     REVOKED_VIEWER_OPEN_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ViewerOpenOutcome::Opened
@@ -66,7 +66,7 @@ fn capture_access_ticket(viewer_open_requests: &ViewerOpenRequests) -> ViewerOpe
 fn blocking_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
-    _server_address: Option<&str>,
+    _saved_server_handle: Option<&SavedServerHandle>,
 ) -> ViewerOpenOutcome {
     VIEWER_OPEN_WORKERS_STARTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     while !VIEWER_OPEN_WORKERS_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -78,7 +78,7 @@ fn blocking_viewer_open_targets(
 fn blocking_lock_test_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
-    _server_address: Option<&str>,
+    _saved_server_handle: Option<&SavedServerHandle>,
 ) -> ViewerOpenOutcome {
     VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
     while !VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -116,7 +116,7 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
         connection_index: INITIAL_CONNECTION_INDEX,
         targets: Vec::new(),
         options: ViewerOpenOptions::default(),
-        server_address: None,
+        saved_server_handle: None,
         url_scheme_to_trust: None,
         access_ticket: build_valid_access_ticket(),
         active_open_slot: build_active_open_slot_for_test(),
@@ -176,7 +176,7 @@ const MAX_QUESTION_ENTRY_COUNT: u64 = 256;
 fn opened_viewer_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
-    _server_address: Option<&str>,
+    _saved_server_handle: Option<&SavedServerHandle>,
 ) -> ViewerOpenOutcome {
     ViewerOpenOutcome::Opened
 }
@@ -561,7 +561,7 @@ fn always_on_a_question_that_offers_no_always_trusts_nothing() {
 }
 
 #[test]
-fn a_loopback_url_with_no_server_address_is_refused_as_forward_unavailable() {
+fn a_loopback_url_with_no_saved_server_is_refused_as_forward_unavailable() {
     let mut test_viewer_open = TestViewerOpen::new(None);
     let first_target = build_url_target("http://localhost:5173/app");
 
@@ -607,7 +607,7 @@ fn hold_forwarding_open(test_viewer_open: &mut TestViewerOpen, open_on_viewer_re
                     connection_index: INITIAL_CONNECTION_INDEX,
                     targets: vec![build_url_target("http://localhost:5173/app")],
                     options: ViewerOpenOptions::default(),
-                    server_address: Some("host:7654".to_string()),
+                    saved_server_handle: Some(build_test_server_handle("host:7654")),
                     url_scheme_to_trust: None,
                     access_ticket,
                     active_open_slot: build_active_open_slot_for_test(),
@@ -855,7 +855,7 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         connection_index: INITIAL_CONNECTION_INDEX,
         targets: vec![target.clone()],
         options: ViewerOpenOptions::default(),
-        server_address: None,
+        saved_server_handle: None,
         url_scheme_to_trust: None,
         access_ticket,
         active_open_slot: build_active_open_slot_for_test(),
@@ -924,7 +924,7 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
             connection_index: INITIAL_CONNECTION_INDEX,
             targets: vec![build_url_target("https://example.com")],
             options: ViewerOpenOptions::default(),
-            server_address: None,
+            saved_server_handle: None,
             url_scheme_to_trust: None,
             access_ticket,
             active_open_slot: build_active_open_slot_for_test(),
