@@ -3616,11 +3616,10 @@ fn a_refused_build_whose_replaced_program_cannot_start_reports_why_and_the_way_b
     );
 }
 
-#[test]
-fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
-    let data_directory = build_test_runtime_directory();
-    let server_store_path =
-        koshi_ipc::remote_servers::resolve_server_store_path(data_directory.path());
+/// Write a saved-server store of one format newer than this build reads under
+/// `data_directory`.
+fn write_newer_server_store(data_directory: &Path) {
+    let server_store_path = koshi_ipc::remote_servers::resolve_server_store_path(data_directory);
     std::fs::create_dir_all(server_store_path.parent().expect("the store's directory"))
         .expect("the store's directory is made");
     std::fs::write(
@@ -3631,6 +3630,80 @@ fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
         ),
     )
     .expect("a newer koshi writes the store");
+}
+
+#[test]
+fn a_viewer_whose_build_is_refused_ends_its_forwards_before_the_attachment_ends() {
+    let data_directory = build_test_runtime_directory();
+    write_newer_server_store(data_directory.path());
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    // Stands in for the forward worker: gives whether an `EndAll` job arrived
+    // before the job queue closed.
+    let forward_worker = thread::spawn(move || {
+        for forward_worker_job in forward_job_receiver {
+            if let forward_worker::ForwardWorkerJob::EndAll { finished_sender } = forward_worker_job
+            {
+                let _ = finished_sender.send(());
+                return true;
+            }
+        }
+        false
+    });
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    incoming_sender
+        .send(Incoming::Frame {
+            connection_index: INITIAL_CONNECTION_INDEX,
+            session_event_result: Err(IpcError::Disconnected),
+        })
+        .expect("the loop's channel takes it");
+    let mut cell_size_query = terminal::CellSizeQuery::from_current_measurement(None, false, false);
+
+    let attachment_ending = run_attachment(
+        &Home::Remote {
+            saved_server_handle: SavedServerHandle::from_store_directory(
+                data_directory.path().to_path_buf(),
+                ServerAddresses::from_single_address("laptop.local:7654".to_string()),
+            ),
+        },
+        SessionId::new(),
+        client_id,
+        ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        None,
+        &mut client,
+        &mut build_test_screen(),
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut cell_size_query,
+        &mut Vec::new(),
+        incoming_sender,
+        incoming_receiver,
+        None,
+    );
+    drop(uplink);
+
+    let AttachmentEnding::RemoteRefusedThisBuild {
+        refusal,
+        rejoin_claim: None,
+    } = attachment_ending
+    else {
+        panic!("a store from a newer koshi refuses this build");
+    };
+    assert!(matches!(*refusal, CliError::OutdatedKoshi { .. }));
+    assert!(
+        forward_worker.join().expect("the stand-in ends"),
+        "the forwards end with the attachment"
+    );
+}
+
+#[test]
+fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
+    let data_directory = build_test_runtime_directory();
+    write_newer_server_store(data_directory.path());
     let session_id = SessionId::new();
 
     assert_eq!(

@@ -4426,6 +4426,12 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// holds no link goes up on the link it gets back, after that link's size
 /// report. Example: `30000` sends one at the start, then one every 10 seconds.
 ///
+/// A loop that ends as [`AttachmentEnding::TerminalGone`],
+/// [`AttachmentEnding::SwitchSession`] or
+/// [`AttachmentEnding::RemoteRefusedThisBuild`] ends every forward first
+/// ([`Uplink::end_all_forwards`]), waiting at most
+/// [`MAX_QUIT_WRITE_WAIT_DURATION`].
+///
 /// A loop that ends as [`AttachmentEnding::TerminalGone`] or
 /// [`AttachmentEnding::SwitchSession`] queues `Leaving` with `is_returning`
 /// set to `false` as its last request, then waits up to
@@ -5491,6 +5497,17 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             uplink.send_request(IpcRequestKind::PaintedUpdate { update_sequence });
         }
     };
+    // The forwards end before another session, or the koshi build this terminal
+    // starts next, takes their ports.
+    if matches!(
+        attachment_ending,
+        AttachmentEnding::TerminalGone
+            | AttachmentEnding::SwitchSession { .. }
+            | AttachmentEnding::RemoteRefusedThisBuild { .. }
+    ) && !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION)
+    {
+        tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
+    }
     // A viewer whose terminal went away, or that the session moved to another
     // session, does not attach again: its last request says so. A link this
     // loop already left takes nothing.
@@ -5498,9 +5515,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         attachment_ending,
         AttachmentEnding::TerminalGone | AttachmentEnding::SwitchSession { .. }
     ) {
-        if !uplink.end_all_forwards(Instant::now() + MAX_QUIT_WRITE_WAIT_DURATION) {
-            tracing::warn!("the forward worker did not end its forwards in time; leaving anyway");
-        }
         uplink.send_request(IpcRequestKind::Leaving {
             is_returning: false,
         });

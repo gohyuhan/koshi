@@ -2588,14 +2588,23 @@ mod admission_answers {
 
     #[test]
     fn callers_that_send_nothing_never_use_up_the_limit_of_an_address_that_is_admitted() {
-        // A dial of a server with three addresses is admitted on one connection
-        // and closes two: one inside its TLS handshake, one after it.
+        // A dial of a server with four addresses is admitted on one connection
+        // and closes three: one before its TLS handshake, one inside it, and one
+        // after it.
         let test_remote_listener = start_test_remote_accept_loop(true);
         for round_index in 0..=MAX_UNADMITTED_ATTEMPT_COUNT {
             drop(
                 TcpStream::connect(&test_remote_listener.remote_listen_address)
                     .expect("the listener takes the connection"),
             );
+            let mut handshaking_stream =
+                TcpStream::connect(&test_remote_listener.remote_listen_address)
+                    .expect("the listener takes the connection");
+            // The first bytes of a TLS handshake record.
+            handshaking_stream
+                .write_all(&[22, 3, 1])
+                .expect("the bytes go out");
+            drop(handshaking_stream);
             drop(
                 tls::connect_tls_stream(
                     &test_remote_listener.remote_listen_address,

@@ -1373,6 +1373,39 @@ fn a_stream_that_opens_after_the_first_one_closes_with_no_frame_on_it() {
 }
 
 #[test]
+fn a_dial_that_waits_inside_its_handshake_closes_once_another_address_answers() {
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let stalled_address = stalled_listener
+        .local_addr()
+        .expect("read the bound address")
+        .to_string();
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (serving_address, server_thread) = serve_opening_exchange(server_config, Duration::ZERO);
+
+    let opened_connection = open_test_connection(
+        &[stalled_address, serving_address.clone()],
+        &certificate_fingerprint,
+    )
+    .expect("the second address answers");
+
+    let (mut stalled_socket, _) = stalled_listener.accept().expect("accept the first dial");
+    stalled_socket
+        .set_read_timeout(Some(DEADLINE_SLACK_DURATION))
+        .expect("bound the read");
+    let mut client_hello_bytes = Vec::new();
+    stalled_socket
+        .read_to_end(&mut client_hello_bytes)
+        .expect("the first dial closes its connection inside the read timeout");
+    // Record type 22 is a handshake record.
+    assert_eq!(client_hello_bytes[0], 22);
+    assert_eq!(opened_connection.reached_address, serving_address);
+    assert_eq!(
+        server_thread.join().expect("the server thread finished"),
+        Some(build_opening_frame())
+    );
+}
+
+#[test]
 fn a_server_with_sixteen_addresses_is_reached_at_the_last_one() {
     let (server_config, certificate_fingerprint) = build_fresh_server_config();
     let (serving_address, server_thread) = serve_opening_exchange(server_config, Duration::ZERO);

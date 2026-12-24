@@ -1189,7 +1189,9 @@ pub fn decode_transfer_chunk_frame(
 }
 
 /// The stop of one transfer flow: the flag its sending and counting loops
-/// read, and the connection its running attempt holds.
+/// read, and the connection its running attempt holds. A dial of a server with
+/// several addresses holds one per address
+/// ([`connect_first_tls_stream`](crate::tls::connect_first_tls_stream)).
 ///
 /// [`TransferStop::stop`] sets the flag and ends that connection, as
 /// [`TransferStop::end_attempt_connection`] states. A read or a write that

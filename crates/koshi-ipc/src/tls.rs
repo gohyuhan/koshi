@@ -51,6 +51,7 @@ use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::error::{IpcError, ServerAddressFailure};
 use crate::remote_servers::MAX_SERVER_ADDRESS_COUNT;
+use crate::transfer::TransferStop;
 use crate::transport::{
     compute_remaining_duration_until, compute_step_deadline, connect_first_reachable_address,
     is_io_timeout, is_peer_gone_error, run_staggered_attempts, CONNECTION_ATTEMPT_DELAY_DURATION,
@@ -960,7 +961,8 @@ pub struct ReachedTlsStream {
 /// starts when a dial fails, or 250 ms after the one before it started,
 /// whichever comes first. With more than 5 addresses that wait is 1 s divided
 /// by the number of addresses after the first. No dial starts after one stream
-/// opened. A stream that opens after the first one is closed, and nothing is
+/// opened. Once one stream opened, the connection of every other dial is shut
+/// down in both directions, inside its handshake or after it, and no frame is
 /// written on it.
 ///
 /// Every dial shares `connection_timeout`, and both halves carry its deadline.
@@ -1014,16 +1016,34 @@ pub fn connect_first_tls_stream(
         ));
     };
     let certificate_fingerprint = expected_certificate_fingerprint.to_string();
+    let dial_stops: Vec<Arc<TransferStop>> = server_addresses
+        .iter()
+        .map(|_| Arc::new(TransferStop::default()))
+        .collect();
     let (address_index, (tls_reader, tls_writer)) = run_staggered_attempts(
-        server_addresses.to_vec(),
+        server_addresses
+            .iter()
+            .cloned()
+            .zip(dial_stops.iter().cloned())
+            .collect(),
         compute_address_dial_delay(server_addresses.len()),
         deadline,
         |thread_start_error| build_transport_error(thread_start_error.to_string()),
-        move |server_address, remaining_duration| {
-            connect_tls_stream(server_address, &certificate_fingerprint, remaining_duration)
+        move |(server_address, dial_stop), remaining_duration| {
+            connect_stoppable_tls_stream(
+                server_address,
+                &certificate_fingerprint,
+                remaining_duration,
+                Some(dial_stop),
+            )
         },
     )
     .map_err(|dial_failure| build_address_failures(dial_failure.attempt_failures))?;
+    for (dial_index, dial_stop) in dial_stops.iter().enumerate() {
+        if dial_index != address_index {
+            dial_stop.stop();
+        }
+    }
     Ok(ReachedTlsStream {
         tls_reader,
         tls_writer,
@@ -1083,6 +1103,29 @@ pub fn connect_tls_stream(
     server_address: &str,
     expected_certificate_fingerprint: &str,
     connection_timeout: Duration,
+) -> Result<(TlsReader, TlsWriter), IpcError> {
+    connect_stoppable_tls_stream(
+        server_address,
+        expected_certificate_fingerprint,
+        connection_timeout,
+        None,
+    )
+}
+
+/// [`connect_tls_stream`], with a `dial_stop` that keeps a handle on the
+/// socket from the moment it connects, before the TLS handshake starts
+/// ([`TransferStop::register_attempt_socket`]). [`TransferStop::stop`] ends the
+/// handshake that waits on the socket at once, and a socket that connects after
+/// the stop is shut down before its handshake.
+///
+/// # Errors
+/// What [`connect_tls_stream`] gives, and [`IpcError::Transport`] when the
+/// handle on the socket cannot be made.
+fn connect_stoppable_tls_stream(
+    server_address: &str,
+    expected_certificate_fingerprint: &str,
+    connection_timeout: Duration,
+    dial_stop: Option<&TransferStop>,
 ) -> Result<(TlsReader, TlsWriter), IpcError> {
     let deadline = Instant::now()
         .checked_add(connection_timeout)
@@ -1147,6 +1190,14 @@ pub fn connect_tls_stream(
     }
     let (mut socket, resolved_server_address) =
         connect_first_reachable_address(server_address, resolved_server_addresses, deadline)?;
+    if let Some(dial_stop) = dial_stop {
+        let dial_socket = socket.try_clone().map_err(|clone_error| {
+            build_transport_error(format!(
+                "the socket to {server_address} could not be duplicated: {clone_error}"
+            ))
+        })?;
+        dial_stop.register_attempt_socket(dial_socket);
+    }
 
     let certificate_verifier =
         Arc::new(FingerprintVerifier::from_expected_certificate_fingerprint(
