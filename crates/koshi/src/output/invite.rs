@@ -20,12 +20,12 @@ pub fn render_invite_warning(host_name: Option<&str>) -> String {
 /// session it reaches when `session_reference` names one, and how long the
 /// device keeps access.
 ///
-/// Example: `None` and [`Expiry::Never`] render:
+/// Example: `None` and [`Expiry::After`] 24 hours render:
 ///
 /// ```text
 /// On the other machine, run `koshi join` and paste this code.
 /// It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
-/// The device then keeps access until `koshi share revoke` stops it. `koshi share list` names it.
+/// The device then keeps access for 1d, or until `koshi share revoke` stops it. `koshi share list` names it.
 /// ```
 #[must_use]
 pub fn render_invite_steps(

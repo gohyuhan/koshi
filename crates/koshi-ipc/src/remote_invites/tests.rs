@@ -365,6 +365,99 @@ fn a_name_that_a_standing_grant_has_gets_the_first_free_number() {
     );
 }
 
+/// Use one new invite named `invited_identity` from the device `device_name`,
+/// which made the lasting secret `granted_secret_text`.
+fn redeem_new_invite(
+    token_store: &mut TokenStore,
+    invited_identity: Option<&str>,
+    device_name: &str,
+    granted_secret_text: &str,
+) {
+    let invite_secret = add_test_invite(token_store, invited_identity, None);
+    token_store
+        .redeem_invite(
+            &build_redeem_request(&invite_secret, device_name, granted_secret_text),
+            build_system_time_at_seconds(CREATED_AT_SECONDS),
+        )
+        .expect("the invite waits");
+}
+
+#[test]
+fn devices_with_one_32_character_name_get_names_that_show_apart() {
+    let device_name = "abcdefghijklmnopqrstuvwxyzabcdef";
+    let mut token_store = TokenStore::new();
+    for device_index in 0..10 {
+        redeem_new_invite(
+            &mut token_store,
+            None,
+            device_name,
+            &format!("secret-{device_index}"),
+        );
+    }
+
+    let identities = list_identities(&token_store);
+    assert_eq!(
+        identities,
+        [
+            "abcdefghijklmnopqrstuvwxyzabcdef",
+            "abcdefghijklmnopqrstuvwxyzabcd-2",
+            "abcdefghijklmnopqrstuvwxyzabcd-3",
+            "abcdefghijklmnopqrstuvwxyzabcd-4",
+            "abcdefghijklmnopqrstuvwxyzabcd-5",
+            "abcdefghijklmnopqrstuvwxyzabcd-6",
+            "abcdefghijklmnopqrstuvwxyzabcd-7",
+            "abcdefghijklmnopqrstuvwxyzabcd-8",
+            "abcdefghijklmnopqrstuvwxyzabcd-9",
+            "abcdefghijklmnopqrstuvwxyzabc-10",
+        ]
+    );
+    for identity in identities {
+        assert_eq!(sanitize_client_label(identity), identity);
+    }
+}
+
+#[test]
+fn a_name_that_a_standing_grant_shows_in_other_words_gets_a_number() {
+    let long_identity = "abcdefghijklmnopqrstuvwxyzabcdefgh";
+    for (standing_identity, invited_identity, device_name, expected_identity) in [
+        (
+            long_identity,
+            None,
+            "abcdefghijklmnopqrstuvwxyzabcdef",
+            "abcdefghijklmnopqrstuvwxyzabcd-2",
+        ),
+        (
+            long_identity,
+            Some(long_identity),
+            "phone",
+            "abcdefghijklmnopqrstuvwxyzabcd-2",
+        ),
+        ("Bob Smith", Some("Bob\tSmith"), "phone", "Bob Smith-2"),
+        ("bob\u{200B}", Some("bob"), "phone", "bob-2"),
+        ("bob", Some(long_identity), "phone", long_identity),
+    ] {
+        let mut token_store = TokenStore::new();
+        token_store.grant_token(
+            standing_identity.to_string(),
+            TokenScope::HostWide,
+            build_system_time_at_seconds(CREATED_AT_SECONDS),
+            None,
+        );
+
+        redeem_new_invite(
+            &mut token_store,
+            invited_identity,
+            device_name,
+            "device-secret",
+        );
+
+        assert_eq!(
+            list_identities(&token_store),
+            [standing_identity, expected_identity]
+        );
+    }
+}
+
 #[test]
 fn a_given_name_is_kept_in_the_operators_own_words() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
@@ -406,7 +499,7 @@ fn a_seventeenth_waiting_invite_is_not_added_and_an_ended_one_frees_its_place() 
 }
 
 #[test]
-fn a_cancel_removes_the_waiting_invites_and_keeps_the_used_and_the_ended() {
+fn a_cancel_removes_the_waiting_and_the_ended_invites_and_keeps_the_used() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     let mut token_store = TokenStore::new();
     let used_secret = add_test_invite(&mut token_store, None, None);
@@ -428,8 +521,8 @@ fn a_cancel_removes_the_waiting_invites_and_keeps_the_used_and_the_ended() {
         )
         .expect("the store has room for the invite");
 
-    assert_eq!(token_store.remove_waiting_invites(cancelled_at), 1);
-    assert_eq!(token_store.remove_waiting_invites(cancelled_at), 0);
+    assert_eq!(token_store.remove_unused_invites(), 2);
+    assert_eq!(token_store.remove_unused_invites(), 0);
 
     assert_eq!(
         token_store.redeem_invite(
@@ -441,9 +534,17 @@ fn a_cancel_removes_the_waiting_invites_and_keeps_the_used_and_the_ended() {
     assert_eq!(
         token_store.redeem_invite(
             &build_redeem_request(&ended_secret, "phone", "phone-secret"),
+            created_at + Duration::from_secs(120),
+        ),
+        Err(InviteRefusal::UnknownCode),
+        "a clock that is back before the end does not bring the code back"
+    );
+    assert_eq!(
+        token_store.redeem_invite(
+            &build_redeem_request(&used_secret, "laptop", "laptop-secret"),
             cancelled_at,
         ),
-        Err(InviteRefusal::CodeEnded)
+        Ok(InviteRedeemOutcome::AlreadyRedeemed)
     );
     assert_eq!(list_identities(&token_store), ["laptop"]);
 }

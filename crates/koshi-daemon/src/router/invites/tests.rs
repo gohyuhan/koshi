@@ -90,18 +90,9 @@ impl InviteRouter {
         )
     }
 
-    /// Cancel the waiting invites.
-    fn cancel_invites_at(
-        &self,
-        read_current_time: fn() -> SystemTime,
-        now: Instant,
-    ) -> RouterResult {
-        cancel_invites(
-            Some(&resolve_token_store_path(self.test_directory.path())),
-            &self.remote_state.invite_run_clock,
-            read_current_time,
-            now,
-        )
+    /// Cancel the invites that no device has used.
+    fn cancel_test_invites(&self) -> RouterResult {
+        cancel_invites(Some(&resolve_token_store_path(self.test_directory.path())))
     }
 
     /// The bytes of the store on disk.
@@ -289,13 +280,13 @@ fn a_seventeenth_waiting_invite_is_refused_until_a_cancel() {
     assert_eq!(invite_router.read_store_bytes(), full_store_bytes);
 
     assert_eq!(
-        invite_router.cancel_invites_at(SystemTime::now, started_at),
+        invite_router.cancel_test_invites(),
         RouterResult::InvitesCancelled {
             cancelled_invite_count: 16
         }
     );
     assert_eq!(
-        invite_router.cancel_invites_at(SystemTime::now, started_at),
+        invite_router.cancel_test_invites(),
         RouterResult::InvitesCancelled {
             cancelled_invite_count: 0
         }
@@ -308,7 +299,7 @@ fn a_cancelled_code_is_unknown() {
     let mut invite_router = InviteRouter::start();
     let started_at = invite_router.started_at;
     let invite_secret = invite_router.create_test_invite();
-    invite_router.cancel_invites_at(SystemTime::now, started_at);
+    invite_router.cancel_test_invites();
 
     assert_eq!(
         invite_router.redeem_invite_at(
@@ -345,14 +336,39 @@ fn a_clock_that_moved_back_does_not_keep_an_invite_past_ten_minutes_of_run_time(
         Err(InviteRefusal::CodeEnded)
     );
     assert_eq!(
-        invite_router.cancel_invites_at(
-            read_time_one_hour_back,
-            started_at + Duration::from_secs(600),
-        ),
+        invite_router.cancel_test_invites(),
         RouterResult::InvitesCancelled {
-            cancelled_invite_count: 0
+            cancelled_invite_count: 1
+        },
+        "the cancel removes the ended invite and keeps the used one"
+    );
+}
+
+#[test]
+fn a_code_cancelled_while_the_clock_was_ahead_stays_cancelled_when_the_clock_is_corrected() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let RouterResult::InviteCreated { invite_secret } =
+        invite_router.create_invite_at(read_time_one_hour_back, started_at)
+    else {
+        panic!("the invite was refused");
+    };
+
+    assert_eq!(
+        invite_router.cancel_test_invites(),
+        RouterResult::InvitesCancelled {
+            cancelled_invite_count: 1
         }
     );
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&invite_secret, "laptop-secret"),
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(120),
+        ),
+        Err(InviteRefusal::UnknownCode)
+    );
+    assert_eq!(invite_router.load_token_store().token_records, Vec::new());
 }
 
 #[test]
@@ -615,7 +631,7 @@ fn the_run_clock_forgets_an_invite_the_store_no_longer_holds() {
     let mut invite_router = InviteRouter::start();
     let started_at = invite_router.started_at;
     invite_router.create_test_invite();
-    invite_router.cancel_invites_at(SystemTime::now, started_at);
+    invite_router.cancel_test_invites();
 
     let invite_secret = invite_router.create_test_invite();
 

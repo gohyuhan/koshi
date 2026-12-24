@@ -259,7 +259,7 @@ pub enum RouterRequestKind {
         /// `None` when it never stops working.
         expires_in: Option<Duration>,
     },
-    /// Remove every invite that no device has used and that has not ended.
+    /// Remove every invite that no device has used, those that ended included.
     CancelInvites,
     /// Report where this machine would serve remote clients, and whether the
     /// operator has switched remote access on.

@@ -187,10 +187,8 @@ fn cut_client_label(label: &str, max_cell_count: usize, max_byte_count: usize) -
 ///
 /// A client with no base label, or with a base label that is empty, takes a
 /// generated `C-<adjective>-<noun>` that is not held ([`generate_name`]). A
-/// base label that is not held is the label. A held base label takes the first
-/// suffix of `-2`, `-3`, … that gives a label that is not held. The base is cut
-/// first ([`MAX_CLIENT_LABEL_CELL_COUNT`] and [`MAX_REPORTED_TEXT_BYTE_COUNT`]
-/// less the suffix), so base and suffix fit both limits.
+/// base label that is not held is the label. A held base label gets a number
+/// ([`find_free_client_label`]).
 ///
 /// - remote `"bob"`, nothing held → `bob`; `bob` held → `bob-2`; `bob` and
 ///   `bob-2` held → `bob-3`
@@ -219,14 +217,29 @@ pub fn resolve_client_label(
     if base_label.is_empty() {
         return generate_name(NameKind::Client, is_label_held);
     }
-    if !is_label_held(&base_label) {
-        return base_label;
+    find_free_client_label(&base_label, is_label_held)
+}
+
+/// `base_label` when `is_label_held` reports it as not held, else the first of
+/// `-2`, `-3`, … after it that gives a label that is not held. The base is cut
+/// first, so base and suffix together take at most
+/// [`MAX_CLIENT_LABEL_CELL_COUNT`] cells and [`MAX_REPORTED_TEXT_BYTE_COUNT`]
+/// bytes.
+///
+/// `base_label` is a label that [`sanitize_client_label`] gave.
+///
+/// - `"bob"`, nothing held → `bob`; `bob` and `bob-2` held → `bob-3`
+/// - 32 `a`, held → 30 `a` then `-2`
+#[must_use]
+pub fn find_free_client_label(base_label: &str, is_label_held: impl Fn(&str) -> bool) -> String {
+    if !is_label_held(base_label) {
+        return base_label.to_owned();
     }
     let mut suffix_number: u64 = 2;
     loop {
         let suffix = format!("-{suffix_number}");
         let cut_base_label = cut_client_label(
-            &base_label,
+            base_label,
             MAX_CLIENT_LABEL_CELL_COUNT - suffix.len(),
             MAX_REPORTED_TEXT_BYTE_COUNT - suffix.len(),
         );

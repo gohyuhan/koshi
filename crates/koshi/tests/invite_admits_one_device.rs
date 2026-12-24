@@ -203,7 +203,7 @@ fn a_code_lets_one_device_in_until_a_revoke_also_across_a_restart() {
         format!(
             "{}{}",
             koshi::output::render_invite_warning(invite_code.host_name.as_deref()),
-            koshi::output::render_invite_steps(None, Expiry::Never)
+            koshi::output::render_invite_steps(None, Expiry::After(Duration::from_secs(86_400)))
         )
     );
     let laptop_secret = ConnectionToken::generate();

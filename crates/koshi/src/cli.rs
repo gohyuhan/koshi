@@ -189,6 +189,10 @@ pub fn parse_session_reference(session_argument: &str) -> Result<SessionReferenc
     })
 }
 
+/// How long a grant works when `--expires` is not given: `24h`, for
+/// `koshi share grant` and for `koshi invite`.
+const DEFAULT_GRANT_EXPIRY_ARGUMENT: &str = "24h";
+
 /// How long a granted token works, counted from the moment the grant is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiry {
@@ -925,7 +929,7 @@ pub enum CliCommand {
             long = "expires",
             value_parser = parse_expiry,
             value_name = "DURATION",
-            default_value = "never"
+            default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
         )]
         grant_expiry: Expiry,
         /// Cancel every code that no device has used, and make none.
@@ -1243,7 +1247,7 @@ pub enum ShareCommand {
             long = "expires",
             value_parser = parse_expiry,
             value_name = "DURATION",
-            default_value = "24h"
+            default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
         )]
         token_expiry: Expiry,
     },

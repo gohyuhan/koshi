@@ -3487,12 +3487,7 @@ fn serve_router_request(
             SystemTime::now,
             Instant::now(),
         ),
-        RouterRequestKind::CancelInvites => invites::cancel_invites(
-            token_store_path,
-            &remote_state.invite_run_clock,
-            SystemTime::now,
-            Instant::now(),
-        ),
+        RouterRequestKind::CancelInvites => invites::cancel_invites(token_store_path),
         RouterRequestKind::RemoteStatus => {
             build_remote_status_result(remote_state, config_directory)
         }

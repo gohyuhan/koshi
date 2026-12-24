@@ -10,13 +10,16 @@
 //! An invite waits until a device uses it, it ends, or `koshi invite --cancel`
 //! removes it. A used or ended invite stays for
 //! [`INVITE_RECORD_RETENTION_DURATION`](crate::remote_invites::INVITE_RECORD_RETENTION_DURATION),
-//! and a device that uses it then gets the reason.
+//! and a device that uses it then gets the reason. A cancel removes an ended
+//! invite that no device used, and keeps a used one.
 
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use koshi_core::client::MAX_CLIENT_LABEL_CELL_COUNT;
+use koshi_core::client::{
+    find_free_client_label, is_same_shown_label, sanitize_client_label, MAX_CLIENT_LABEL_CELL_COUNT,
+};
 
 use crate::protocol::ConnectionToken;
 use crate::remote_tokens::{hash_connection_token, is_token_hash_matching, TokenScope, TokenStore};
@@ -161,12 +164,13 @@ impl TokenStore {
         Some(invite_secret)
     }
 
-    /// Remove every invite that waits at `current_time`, and give how many
-    /// there were. The store is not written; the caller does that.
-    pub fn remove_waiting_invites(&mut self, current_time: SystemTime) -> usize {
+    /// Remove every invite that no device has used, those that ended included,
+    /// and give how many there were. The store is not written; the caller does
+    /// that.
+    pub fn remove_unused_invites(&mut self) -> usize {
         let previous_invite_count = self.invite_records.len();
         self.invite_records
-            .retain(|invite_record| !invite_record.is_waiting_at(current_time));
+            .retain(|invite_record| invite_record.redemption.is_some());
         previous_invite_count - self.invite_records.len()
     }
 
@@ -190,8 +194,9 @@ impl TokenStore {
     /// and mark it used by that device.
     ///
     /// The grant takes the name the operator gave the invite, else the name of
-    /// the device ([`clean_device_name`]). When a standing grant has that name,
-    /// the new one gets the first free number from 2: `laptop-2`. A grant that
+    /// the device ([`clean_device_name`]). When a standing grant shows the same
+    /// client label ([`sanitize_client_label`]), the new one gets the first free
+    /// number from 2: `laptop-2` ([`find_free_client_label`]). A grant that
     /// holds `previous_token_hash` or `granted_token_hash` leaves the store
     /// first, and its name is free.
     ///
@@ -306,22 +311,29 @@ impl TokenStore {
         replaced_token_hashes
     }
 
-    /// `wanted_identity`, or it with `-2`, `-3` and so on after it: the first
-    /// one that no grant standing at `current_time` has, on any scope.
+    /// `wanted_identity` when no grant standing at `current_time`, on any
+    /// scope, shows the same client label. Else that label with the first free
+    /// number after it, in at most [`MAX_CLIENT_LABEL_CELL_COUNT`] cells.
+    ///
+    /// Example: with a standing grant named 32 `a`, another 32 `a` gives 30 `a`
+    /// then `-2`.
     fn find_free_identity(&self, wanted_identity: String, current_time: SystemTime) -> String {
-        let is_identity_free = |candidate_identity: &str| {
-            !self.token_records.iter().any(|token_record| {
-                token_record.identity == candidate_identity
-                    && token_record.is_active_at(current_time)
-            })
+        let held_labels: Vec<String> = self
+            .token_records
+            .iter()
+            .filter(|token_record| token_record.is_active_at(current_time))
+            .map(|token_record| sanitize_client_label(&token_record.identity))
+            .collect();
+        let is_label_held = |candidate_label: &str| {
+            held_labels
+                .iter()
+                .any(|held_label| is_same_shown_label(held_label, candidate_label))
         };
-        let mut candidate_identity = wanted_identity.clone();
-        let mut identity_number = 2;
-        while !is_identity_free(&candidate_identity) {
-            candidate_identity = format!("{wanted_identity}-{identity_number}");
-            identity_number += 1;
+        let wanted_label = sanitize_client_label(&wanted_identity);
+        if !is_label_held(&wanted_label) {
+            return wanted_identity;
         }
-        candidate_identity
+        find_free_client_label(&wanted_label, is_label_held)
     }
 }
 

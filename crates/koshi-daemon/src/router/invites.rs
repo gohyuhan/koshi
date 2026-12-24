@@ -1,5 +1,5 @@
-//! The router's half of an invite: make one, cancel the ones that wait, and turn
-//! one into a grant for the device that uses it.
+//! The router's half of an invite: make one, cancel the ones that no device has
+//! used, and turn one into a grant for the device that uses it.
 //!
 //! Each change holds the token store lock from the read to the write.
 //!
@@ -140,24 +140,15 @@ pub(super) fn create_invite(
     RouterResult::InviteCreated { invite_secret }
 }
 
-/// Remove every invite that waits, and give how many there were. The store is
-/// written only when there was one.
-///
-/// `read_current_time` and `now` are as in [`create_invite`].
-pub(super) fn cancel_invites(
-    token_store_path: Option<&Path>,
-    invite_run_clock: &InviteRunClock,
-    read_current_time: fn() -> SystemTime,
-    now: Instant,
-) -> RouterResult {
+/// Remove every invite that no device has used, those that ended included, and
+/// give how many there were. The store is written only when there was one.
+pub(super) fn cancel_invites(token_store_path: Option<&Path>) -> RouterResult {
     let (token_store_path, _store_lock_file, mut token_store) =
         match load_locked_token_store(token_store_path) {
             Ok(locked_token_store) => locked_token_store,
             Err(refusal_result) => return refusal_result,
         };
-    let current_time = read_current_time();
-    invite_run_clock.end_invites_past_run_time(&mut token_store, now, current_time);
-    let cancelled_invite_count = token_store.remove_waiting_invites(current_time);
+    let cancelled_invite_count = token_store.remove_unused_invites();
     if cancelled_invite_count > 0 {
         if let Err(token_store_write_error) =
             token_store.write_token_store_to_path(token_store_path)

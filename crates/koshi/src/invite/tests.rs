@@ -13,7 +13,7 @@ use koshi_ipc::invite_code::parse_invite_code;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
 
 use super::*;
-use crate::cli::{Cli, CliCommand};
+use crate::cli::{Cli, CliCommand, ShareCommand};
 use crate::output::RemoteListenNote;
 
 /// The parsed `invite` subcommand of `argv`: the name, the session, the
@@ -103,15 +103,46 @@ fn prepare_refused_invite(remote_ready: RemoteReady) -> String {
 }
 
 #[test]
-fn an_invite_with_no_argument_names_nothing_and_never_ends_the_access() {
+fn an_invite_with_no_argument_names_nothing_and_ends_the_access_after_24_hours() {
+    let one_day_expiry = Expiry::After(Duration::from_secs(86_400));
     assert_eq!(
         parse_invite_command(&["koshi", "invite"]),
-        (None, None, Expiry::Never, false)
+        (None, None, one_day_expiry, false)
     );
     assert_eq!(
         parse_invite_command(&["koshi", "invite", "--cancel"]),
-        (None, None, Expiry::Never, true)
+        (None, None, one_day_expiry, true)
     );
+    assert_eq!(
+        parse_invite_command(&["koshi", "invite", "--expires", "never"]),
+        (None, None, Expiry::Never, false)
+    );
+}
+
+#[test]
+fn an_invite_and_a_share_grant_give_the_same_access_for_the_same_flags() {
+    for flags in [
+        &[][..],
+        &["--session", "work"],
+        &["--expires", "7d"],
+        &["--expires", "never"],
+    ] {
+        let (invited_identity, invite_session, invite_expiry, _) =
+            parse_invite_command(&[&["koshi", "invite", "bob"], flags].concat());
+        let grant_cli = Cli::try_parse_from([&["koshi", "share", "grant", "bob"], flags].concat())
+            .expect("argv must parse");
+
+        assert_eq!(
+            grant_cli.command,
+            Some(CliCommand::Share {
+                command: ShareCommand::Grant {
+                    identity: invited_identity.expect("the invite has a name"),
+                    session_reference: invite_session,
+                    token_expiry: invite_expiry,
+                }
+            })
+        );
+    }
 }
 
 #[test]

@@ -1510,7 +1510,7 @@ Anyone with this code can run anything you can on desk.
 koshi-invite/1:Pw3…
 On the other machine, run `koshi join` and paste this code.
 It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
-The device then keeps access until `koshi share revoke` stops it. `koshi share list` names it.
+The device then keeps access for 1d, or until `koshi share revoke` stops it. `koshi share list` names it.
 ```
 
 The code is one long word on standard output. Every other line is on standard
@@ -1525,10 +1525,11 @@ sha256 of the secret, and never the secret.
 |---|---|
 | `NAME` | The name `koshi share list` shows for the device. Without it, koshi uses the host name of the device |
 | `--session <SESSION>` | The one session the device reaches. Without it, the device reaches every session on this machine |
-| `--expires <DURATION>` | How long the device keeps access, counted from the moment it joins. The values are those of `koshi share grant`. The default is `never` |
+| `--expires <DURATION>` | How long the device keeps access, counted from the moment it joins. The values and the default, `24h`, are those of `koshi share grant`. `never` keeps the access until `koshi share revoke` |
 
-If a grant that still works already has the name, the device gets a number, such
-as `laptop-2`. A host name keeps its ASCII letters, digits, `.`, `-` and `_`, up
+If a grant that still works already shows the name, the device gets a number, such
+as `laptop-2`. A long name is cut first, so that the name and its number fit in 32
+terminal cells. A host name keeps its ASCII letters, digits, `.`, `-` and `_`, up
 to 32 characters, and each run of other characters becomes one `-`.
 
 A code works once. It ends after 10 minutes by the clock of this machine, and
@@ -1537,7 +1538,8 @@ code still works after the router restarts. At most 16 codes wait at once. The
 next `koshi invite` is refused and names `koshi invite --cancel`.
 
 `koshi invite --cancel` cancels every code that no device has used, and prints how
-many there were, such as `2 invites were cancelled.` A device that joined keeps its
+many there were, such as `2 invites were cancelled.` The number includes the codes
+that ended unused in the last 24 hours. A device that joined keeps its
 access. `koshi share revoke <NAME>` stops it.
 
 `koshi invite` first opens the port remote clients connect to, as `koshi share
