@@ -339,7 +339,7 @@ fn describe_remote_listen_setting(remote_listen_setting: &RemoteListenSetting) -
 ///
 /// `router_config_file_path` is the file the router reads, and
 /// `config_file_path` is the file this koshi reads. `None` when either one is
-/// `None`, and when both paths lead to one file ([`is_one_config_file`]). Reads
+/// `None`, and when both paths count as one file ([`is_one_config_file`]). Reads
 /// neither file.
 pub(crate) fn describe_other_router_file(
     router_config_file_path: Option<&Path>,
@@ -364,8 +364,10 @@ pub(crate) fn describe_other_router_file(
 /// How long [`is_one_config_file`] waits for the file system.
 const PATH_LOOKUP_WAIT_DURATION: Duration = Duration::from_secs(1);
 
-/// Whether `first_path` and `second_path` lead to one file: both are equal, or
-/// `resolve_path` gives one path for both. Equal paths are not looked up.
+/// Whether `first_path` and `second_path` count as one file: both are equal, or
+/// `resolve_path` gives one path for both. Equal paths are not looked up. With
+/// [`resolve_real_config_path`], a symbolic link and its target count as one
+/// file, and two hard links to one file count as two files.
 ///
 /// `resolve_path` runs on a thread of its own. When it gives no answer within
 /// [`PATH_LOOKUP_WAIT_DURATION`], such as for a path on a network mount that

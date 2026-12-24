@@ -1350,7 +1350,9 @@ it reads the file of the environment that started it. Only the router's file
 gives the address of the port. A `remote-listen` line in the command's file does
 nothing. When the two files differ, `koshi share open` and `koshi share grant`
 name both on standard error, before the question and before the port's address.
-Two paths that lead to one file, such as a symbolic link, count as one file. When
+Two paths that lead to one file through a symbolic link count as one file. Two
+hard links to one file count as two files: when koshi saves `koshi.kdl`, it
+replaces the file under one name, and the other name keeps the old text. When
 the paths differ and the file system does not say within 1 second where they
 lead, they count as two files.
 Example, for a router that reads `/home/user/.config/koshi/koshi.kdl` and a

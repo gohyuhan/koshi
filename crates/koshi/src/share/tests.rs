@@ -1448,6 +1448,44 @@ fn a_symbolic_link_to_the_routers_file_or_folder_is_the_routers_file() {
 }
 
 #[test]
+fn two_hard_links_count_as_two_files_and_a_saved_address_reaches_only_one() {
+    let test_directory = TempDir::new().expect("a test directory");
+    let router_folder = test_directory.path().join("router");
+    let command_folder = test_directory.path().join("command");
+    for folder_path in [&router_folder, &command_folder] {
+        std::fs::create_dir(folder_path).expect("the folder is made");
+    }
+    let router_path = router_folder.join("koshi.kdl");
+    let command_path = command_folder.join("koshi.kdl");
+    std::fs::write(&router_path, "version 2\n").expect("the file is written");
+    std::fs::hard_link(&router_path, &command_path).expect("the hard link is made");
+
+    assert_eq!(
+        output::describe_other_router_file(Some(&router_path), Some(&command_path)),
+        Some(format!(
+            "the running router reads {}, not {}, and only the router's file sets the remote port",
+            router_path.display(),
+            command_path.display()
+        ))
+    );
+
+    let has_added_line = koshi_link::config::add_remote_listen_to_config(
+        &router_folder,
+        SocketAddr::from(([0, 0, 0, 0], 7654)),
+    )
+    .expect("the address is saved");
+    assert!(has_added_line);
+    assert_eq!(
+        std::fs::read_to_string(&router_path).expect("the router's file is read"),
+        "version 2\n\nremote-listen \"0.0.0.0:7654\"\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&command_path).expect("the command's file is read"),
+        "version 2\n"
+    );
+}
+
+#[test]
 fn the_router_is_on_the_named_address_by_what_it_listens_on_or_read_when_it_started() {
     let address_setting = build_address_setting("127.0.0.1:7654");
     for (remote_listen_setting, router_listen_text, is_listening, is_match) in [
