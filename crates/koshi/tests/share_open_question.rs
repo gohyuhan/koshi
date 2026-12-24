@@ -22,7 +22,7 @@ use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand
 use common::{
     build_short_test_directory, connect_to_router, resolve_config_directory_under_home,
     resolve_runtime_directory_under_home, run_koshi_under_home, send_router_request,
-    write_test_config, RouterStartedByClient,
+    start_router_process, write_test_config, RouterStartedByClient,
 };
 
 /// Held by the one test whose router can take or give up port 7654.
@@ -191,6 +191,45 @@ fn a_line_added_while_the_question_waits_decides_the_address() {
         std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
         config_text
     );
+}
+
+#[test]
+fn a_router_that_starts_after_the_yes_is_named_with_the_file_it_reads() {
+    let _default_port_guard = lock_default_port();
+    let router_home_directory = build_short_test_directory();
+    let command_home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(command_home_directory.path());
+    let router_config_file_path = resolve_config_file_path(router_home_directory.path());
+    let command_config_file_path = resolve_config_file_path(command_home_directory.path());
+    let first_router = start_router_process(router_home_directory.path(), &runtime_directory);
+    // Ends the router that the yes starts.
+    let _second_router = RouterStartedByClient {
+        runtime_directory: runtime_directory.clone(),
+    };
+
+    let mut share_open_command =
+        start_terminal_koshi_command(command_home_directory.path(), &["share", "open"], &[]);
+    share_open_command.wait_for_terminal_text(" on port 7654? [Y/n]");
+    share_open_command.wait_for_terminal_text(&format!(
+        "koshi: the running router reads {}, not {}, and only the router's file sets the remote \
+         port",
+        router_config_file_path.display(),
+        command_config_file_path.display()
+    ));
+    drop(first_router);
+    share_open_command.type_text("\r");
+    let exit_status = share_open_command.wait_for_exit();
+
+    share_open_command.wait_for_terminal_text(&format!(
+        "koshi: the running router now reads {}",
+        command_config_file_path.display()
+    ));
+    share_open_command.wait_for_terminal_text(&format!(
+        "in {}, so the port opens each time koshi starts.",
+        command_config_file_path.display()
+    ));
+    assert_eq!(exit_status.code(), Some(0));
+    assert!(!router_config_file_path.exists());
 }
 
 #[test]

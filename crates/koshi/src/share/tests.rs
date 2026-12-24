@@ -650,8 +650,8 @@ struct RemoteAccessExchange {
     asked_prompt_texts: Vec<String>,
     /// Every request the call sent.
     sent_requests: Vec<RouterRequestKind>,
-    /// What the call reported about another file of the router.
-    other_router_file_fact: Option<String>,
+    /// Every line the call reported about the file of the router.
+    router_file_facts: Vec<String>,
 }
 
 /// Run `resolve_remote_access_ready` on a machine that goes by `desk`, for a
@@ -664,12 +664,12 @@ fn exchange_remote_access(
 ) -> RemoteAccessExchange {
     let mut asked_prompt_texts = Vec::new();
     let mut sent_requests = Vec::new();
-    let mut other_router_file_fact = None;
+    let mut router_file_facts = Vec::new();
     let mut router_results = router_results.into_iter();
     let remote_ready = resolve_remote_access_ready(
         config_file_path,
         Some("desk".to_string()),
-        |reported_fact| other_router_file_fact = Some(reported_fact.to_string()),
+        |reported_fact| router_file_facts.push(reported_fact.to_string()),
         |prompt_text| {
             asked_prompt_texts.push(prompt_text.to_string());
             confirm_answer
@@ -684,7 +684,7 @@ fn exchange_remote_access(
         remote_ready,
         asked_prompt_texts,
         sent_requests,
-        other_router_file_fact,
+        router_file_facts,
     }
 }
 
@@ -1118,7 +1118,7 @@ fn a_port_of_a_router_that_reads_no_file_is_open_until_the_router_ends() {
         }],
     );
 
-    assert_eq!(exchange.other_router_file_fact, None);
+    assert_eq!(exchange.router_file_facts, Vec::<String>::new());
     let remote_ready = exchange.remote_ready.expect("the router answers");
     assert_eq!(
         remote_ready,
@@ -1203,11 +1203,11 @@ fn a_router_that_reads_another_file_is_reported_once_and_its_answer_stands() {
         );
 
         assert_eq!(
-            exchange.other_router_file_fact.as_deref(),
-            Some(
+            exchange.router_file_facts,
+            [
                 "the running router reads router-config/koshi.kdl, not koshi-config/koshi.kdl, \
                  and only the router's file sets the remote port"
-            )
+            ]
         );
         let remote_ready = exchange.remote_ready.expect("the router answers");
         match expected_remote_ready {
@@ -1228,6 +1228,122 @@ fn a_router_that_reads_another_file_is_reported_once_and_its_answer_stands() {
             }
         }
     }
+}
+
+#[test]
+fn a_router_that_started_while_the_question_waited_is_reported_with_its_own_file() {
+    let first_router_file_fact =
+        "the running router reads first-config/koshi.kdl, not koshi-config/koshi.kdl, and only \
+         the router's file sets the remote port";
+    let second_router_file_fact =
+        "the running router reads second-config/koshi.kdl, not koshi-config/koshi.kdl, and only \
+         the router's file sets the remote port";
+    let own_file_fact = "the running router now reads koshi-config/koshi.kdl";
+    for (first_file_text, second_file_text, expected_facts) in [
+        (
+            "first-config/koshi.kdl",
+            "koshi-config/koshi.kdl",
+            vec![first_router_file_fact, own_file_fact],
+        ),
+        (
+            "first-config/koshi.kdl",
+            "second-config/koshi.kdl",
+            vec![first_router_file_fact, second_router_file_fact],
+        ),
+        (
+            "koshi-config/koshi.kdl",
+            "second-config/koshi.kdl",
+            vec![second_router_file_fact],
+        ),
+        (
+            "koshi-config/koshi.kdl",
+            "koshi-config/koshi.kdl",
+            Vec::new(),
+        ),
+    ] {
+        let exchange = exchange_remote_access(
+            Some(Path::new("koshi-config/koshi.kdl")),
+            Some(true),
+            vec![
+                RouterResult::RemotePortQuestion {
+                    config_file_path: Some(PathBuf::from(first_file_text)),
+                },
+                build_open_result(
+                    "192.0.2.20:7654",
+                    Some(Path::new(second_file_text)),
+                    RemoteAddressSave::Saved,
+                ),
+            ],
+        );
+
+        assert_eq!(
+            exchange.router_file_facts, expected_facts,
+            "{first_file_text}, then {second_file_text}"
+        );
+        assert_eq!(
+            exchange.remote_ready.expect("the router answers"),
+            build_remote_ready_on(
+                "192.0.2.20:7654",
+                vec![RemoteListenNote::AddressSaved {
+                    config_file_path: PathBuf::from(second_file_text),
+                }]
+            )
+        );
+    }
+}
+
+#[test]
+fn a_refused_yes_keeps_what_was_said_about_the_routers_file() {
+    let exchange = exchange_remote_access(
+        Some(Path::new("koshi-config/koshi.kdl")),
+        Some(true),
+        vec![
+            RouterResult::RemotePortQuestion {
+                config_file_path: Some(PathBuf::from("router-config/koshi.kdl")),
+            },
+            RouterResult::Error(IpcErrorPayload {
+                code: IpcErrorCode::RequestFailed,
+                message: "the router is restarting".to_string(),
+            }),
+        ],
+    );
+
+    assert_eq!(exchange.router_file_facts.len(), 1);
+    assert!(matches!(
+        exchange.remote_ready,
+        Err(CliError::Runtime { detail }) if detail == "the router is restarting"
+    ));
+}
+
+#[test]
+fn a_path_lookup_that_does_not_return_does_not_hold_the_command() {
+    let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+    let release_receiver = std::sync::Mutex::new(release_receiver);
+    let is_one_file = output::is_one_config_file(
+        Path::new("router-config/koshi.kdl"),
+        Path::new("koshi-config/koshi.kdl"),
+        move |_| {
+            // Waits until the test ends, as a path on a stalled network mount.
+            let _ = release_receiver
+                .lock()
+                .expect("the lookup thread is the only user")
+                .recv();
+            PathBuf::from("one-file/koshi.kdl")
+        },
+    );
+
+    assert!(!is_one_file, "a path with no answer counts as another file");
+    drop(release_sender);
+}
+
+#[test]
+fn equal_paths_are_one_file_with_no_lookup() {
+    let config_file_path = Path::new("koshi-config/koshi.kdl");
+    assert!(output::is_one_config_file(
+        config_file_path,
+        config_file_path,
+        |looked_up_path| panic!("{} was looked up", looked_up_path.display()),
+    ));
 }
 
 #[test]

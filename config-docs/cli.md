@@ -1350,12 +1350,22 @@ it reads the file of the environment that started it. Only the router's file
 gives the address of the port. A `remote-listen` line in the command's file does
 nothing. When the two files differ, `koshi share open` and `koshi share grant`
 name both on standard error, before the question and before the port's address.
-Two paths that lead to one file, such as a symbolic link, count as one file.
+Two paths that lead to one file, such as a symbolic link, count as one file. When
+the paths differ and the file system does not say within 1 second where they
+lead, they count as two files.
 Example, for a router that reads `/home/user/.config/koshi/koshi.kdl` and a
 command that runs with `XDG_CONFIG_HOME=/home/user/work`:
 
 ```text
 koshi: the running router reads /home/user/.config/koshi/koshi.kdl, not /home/user/work/koshi/koshi.kdl, and only the router's file sets the remote port
+```
+
+A router with no session and no open port ends after 30 seconds, also while the
+question waits. Your yes then starts a new router, which reads the file of your
+command. If that is another file than the one koshi named, a second line says so:
+
+```text
+koshi: the running router now reads /home/user/work/koshi/koshi.kdl
 ```
 
 To change the port, edit `remote-listen` in the router's file, then run `koshi

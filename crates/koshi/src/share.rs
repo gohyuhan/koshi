@@ -13,7 +13,8 @@
 //! connections stay. With no address named and no port open, the step asks one
 //! question. On a yes the router opens the port and saves the address in its
 //! `koshi.kdl`. When this koshi reads another `koshi.kdl`, one line on standard
-//! error names both files first.
+//! error names both files first. A router that starts while the question waits
+//! and reads another file than the first one gets a line of its own.
 //!
 //! The token of a grant is minted before that step: a grant that fails opens
 //! no port. A granted token stands from the moment it is minted. Its secret is
@@ -148,7 +149,7 @@ pub fn run_share_command(
         resolve_remote_access_ready(
             config_file_path.as_deref(),
             get_local_hostname(),
-            |other_router_file_fact| eprintln!("koshi: {other_router_file_fact}"),
+            |router_file_fact| eprintln!("koshi: {router_file_fact}"),
             prompt::read_default_yes_answer,
             |router_request_kind| {
                 router_client::submit_router_request(&runtime_directory, router_request_kind)
@@ -418,10 +419,12 @@ fn write_share_grant<Writer: Write>(
 /// that request states.
 ///
 /// `config_file_path` is the `koshi.kdl` this koshi reads, and this function
-/// reads no text of it. When the answer names another file,
-/// `report_other_router_file` gets the text of
-/// [`output::describe_other_router_file`], once, before the question is asked
-/// and before this function returns.
+/// reads no text of it. When an answer names another file, `report_router_file`
+/// gets the text of [`output::describe_other_router_file`], before the question
+/// is asked. The answer to the yes can come from a router that started while the
+/// question waited. When it names a file that makes the reported text wrong,
+/// `report_router_file` gets the new text, or `the running router now reads
+/// <path>` for the file this koshi reads.
 ///
 /// A [`RouterResult::RemotePortQuestion`] is answered in this order:
 ///
@@ -446,7 +449,7 @@ fn write_share_grant<Writer: Write>(
 fn resolve_remote_access_ready(
     config_file_path: Option<&Path>,
     host_name: Option<String>,
-    report_other_router_file: impl FnOnce(&str),
+    mut report_router_file: impl FnMut(&str),
     confirm_open: impl FnOnce(&str) -> Option<bool>,
     mut request_router: impl FnMut(RouterRequestKind) -> Result<RouterResult, CliError>,
 ) -> Result<RemoteReady, CliError> {
@@ -457,8 +460,8 @@ fn resolve_remote_access_ready(
         find_router_config_file_path(&open_result),
         config_file_path,
     );
-    if let Some(other_router_file_fact) = other_router_file_fact {
-        report_other_router_file(&other_router_file_fact);
+    if let Some(other_router_file_fact) = &other_router_file_fact {
+        report_router_file(other_router_file_fact);
     }
     if let RouterResult::RemotePortQuestion {
         config_file_path: router_config_file_path,
@@ -483,6 +486,18 @@ fn resolve_remote_access_ready(
         open_result = request_router(RouterRequestKind::OpenConfiguredRemotePort {
             is_default_port_approved: true,
         })?;
+        let new_config_file_path = find_router_config_file_path(&open_result)
+            .filter(|new_path| Some(*new_path) != router_config_file_path.as_deref());
+        if let Some(new_config_file_path) = new_config_file_path {
+            match output::describe_other_router_file(Some(new_config_file_path), config_file_path) {
+                Some(new_router_file_fact) => report_router_file(&new_router_file_fact),
+                None if other_router_file_fact.is_some() => report_router_file(&format!(
+                    "the running router now reads {}",
+                    new_config_file_path.display()
+                )),
+                None => {}
+            }
+        }
     }
 
     let build_connect_target = |remote_port: RemotePort| ConnectTarget {

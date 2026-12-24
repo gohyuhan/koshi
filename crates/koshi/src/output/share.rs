@@ -6,6 +6,8 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use super::*;
 use koshi_core::client::sanitize_client_label;
@@ -337,17 +339,19 @@ fn describe_remote_listen_setting(remote_listen_setting: &RemoteListenSetting) -
 ///
 /// `router_config_file_path` is the file the router reads, and
 /// `config_file_path` is the file this koshi reads. `None` when either one is
-/// `None`, and when both paths lead to one file
-/// ([`resolve_real_config_path`]). Reads neither file.
+/// `None`, and when both paths lead to one file ([`is_one_config_file`]). Reads
+/// neither file.
 pub(crate) fn describe_other_router_file(
     router_config_file_path: Option<&Path>,
     config_file_path: Option<&Path>,
 ) -> Option<String> {
     let router_config_file_path = router_config_file_path?;
     let config_file_path = config_file_path?;
-    if resolve_real_config_path(router_config_file_path)
-        == resolve_real_config_path(config_file_path)
-    {
+    if is_one_config_file(
+        router_config_file_path,
+        config_file_path,
+        resolve_real_config_path,
+    ) {
         return None;
     }
     Some(format!(
@@ -355,6 +359,37 @@ pub(crate) fn describe_other_router_file(
         router_config_file_path.display(),
         config_file_path.display()
     ))
+}
+
+/// How long [`is_one_config_file`] waits for the file system.
+const PATH_LOOKUP_WAIT_DURATION: Duration = Duration::from_secs(1);
+
+/// Whether `first_path` and `second_path` lead to one file: both are equal, or
+/// `resolve_path` gives one path for both. Equal paths are not looked up.
+///
+/// `resolve_path` runs on a thread of its own. When it gives no answer within
+/// [`PATH_LOOKUP_WAIT_DURATION`], such as for a path on a network mount that
+/// stopped answering, two paths that are not equal count as two files.
+pub(crate) fn is_one_config_file(
+    first_path: &Path,
+    second_path: &Path,
+    resolve_path: impl Fn(&Path) -> PathBuf + Send + 'static,
+) -> bool {
+    if first_path == second_path {
+        return true;
+    }
+    let (lookup_sender, lookup_receiver) = mpsc::channel();
+    let first_path = first_path.to_path_buf();
+    let second_path = second_path.to_path_buf();
+    // A thread that cannot start drops the sender, which ends the wait.
+    let _ = std::thread::Builder::new()
+        .name("koshi-path-lookup".to_string())
+        .spawn(move || {
+            let _ = lookup_sender.send(resolve_path(&first_path) == resolve_path(&second_path));
+        });
+    lookup_receiver
+        .recv_timeout(PATH_LOOKUP_WAIT_DURATION)
+        .unwrap_or(false)
 }
 
 /// `config_file_path` with every symbolic link in it followed. For a file that
