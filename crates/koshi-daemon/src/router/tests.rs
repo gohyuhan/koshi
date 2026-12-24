@@ -7347,20 +7347,21 @@ fn read_time_sixty_days_back() -> SystemTime {
 fn a_grant_revoked_while_the_clock_was_ahead_stays_revoked_when_the_clock_is_corrected() {
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(runtime_directory.path());
-    let RouterResult::Granted {
-        connection_token, ..
-    } = grant_token(
-        runtime_directory.path(),
-        Some(&token_store_path),
-        &mut build_no_remote_state(),
-        "ada".to_string(),
-        TokenScope::HostWide,
-        Some(Duration::from_secs(86_400)),
-        read_time_sixty_days_back,
-    )
-    else {
-        panic!("the grant was refused");
-    };
+    for identity in ["ada", "grace"] {
+        let grant_result = grant_token(
+            runtime_directory.path(),
+            Some(&token_store_path),
+            &mut build_no_remote_state(),
+            identity.to_string(),
+            TokenScope::HostWide,
+            Some(Duration::from_secs(86_400)),
+            read_time_sixty_days_back,
+        );
+        assert!(
+            matches!(grant_result, RouterResult::Granted { .. }),
+            "the grant was refused: {grant_result:?}"
+        );
+    }
 
     let revoke_result = answer_token_request(
         Some(&token_store_path),
@@ -7375,10 +7376,9 @@ fn a_grant_revoked_while_the_clock_was_ahead_stays_revoked_when_the_clock_is_cor
         RouterResult::Revoked(vec![TokenScope::HostWide])
     );
     assert_eq!(
-        TokenStore::load_token_store_from_path(&token_store_path)
-            .expect("the store reads back")
-            .find_token_grant(&connection_token, read_time_sixty_days_back()),
-        None
+        TokenStore::load_token_store_from_path(&token_store_path).expect("the store reads back"),
+        TokenStore::new(),
+        "the file holds neither the revoked grant nor the other one that ran out 59 days ago"
     );
 }
 

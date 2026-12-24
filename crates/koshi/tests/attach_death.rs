@@ -50,7 +50,7 @@ use common::terminal_client::{start_terminal_koshi_command, APPLICATION_MODE_SET
 #[cfg(unix)]
 use common::{
     build_koshi_command_under_home, format_client_exit, read_client_output_text,
-    resolve_runtime_directory_under_home, wait_for_attached_client_count, wait_for_client_exit,
+    resolve_runtime_directory_under_home, wait_for_client_exit, wait_for_client_paint,
     write_test_config, RouterStartedByClient, RunningClient, POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 use common::{build_short_test_directory, start_session_server_under_home};
@@ -116,7 +116,7 @@ fn a_killed_session_server_ends_the_attaching_client_with_the_death_message() {
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
-    wait_for_attached_client_count(&runtime_directory, session_id, 1, &mut attaching_client);
+    wait_for_client_paint(&mut attaching_client);
 
     session_process.terminate_session_server();
 
@@ -153,7 +153,7 @@ fn an_attaching_client_comes_back_after_the_session_replaces_its_image() {
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
-    wait_for_attached_client_count(&runtime_directory, session_id, 1, &mut attaching_client);
+    wait_for_client_paint(&mut attaching_client);
     let attached_client_id = koshi_link::discovery::fetch_session_overview(
         &runtime_directory,
         None,
@@ -262,7 +262,7 @@ fn a_detach_ends_the_attaching_client_with_a_success() {
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
-    wait_for_attached_client_count(&runtime_directory, session_id, 1, &mut attaching_client);
+    wait_for_client_paint(&mut attaching_client);
 
     // The session keeps running, so the goodbye frame the server writes as it
     // closes the client's queue is the whole ending the client reads.

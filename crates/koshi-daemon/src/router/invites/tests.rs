@@ -2,8 +2,8 @@
 //! refusal, the limit counted in router run time, and the connection a replaced
 //! grant admitted.
 //!
-//! Each clock a test names is near the real one: the store drops an invite that
-//! ended 24 hours before the real time.
+//! A create and a redeem read the clock that the test gives, and drop each
+//! invite that ended 24 hours or longer before it. A cancel reads no clock.
 
 use std::sync::mpsc;
 

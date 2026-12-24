@@ -1240,9 +1240,9 @@ answers "who can get into this session". `koshi share list` with no `--session`
 lists every grant this machine has made.
 
 A grant that was revoked or ran out 30 days ago or longer no longer shows in
-`koshi share list`. The next `koshi share grant`, `koshi share revoke`, or
-admitted remote connection removes it from the store. A grant revoked on
-1 March shows until 31 March.
+`koshi share list`. The next `koshi share grant`, `koshi share revoke`, `koshi
+invite`, or admitted remote connection removes it from the store. A grant revoked
+on 1 March shows until 31 March.
 
 Two koshi programs never change the tokens at the same time. `koshi share
 grant` and `koshi share revoke` wait up to 5 seconds while another koshi

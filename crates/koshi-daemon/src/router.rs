@@ -4638,8 +4638,10 @@ fn grant_token(
 
 /// Stop the grants `identity` holds, narrowed to one scope when `scope` is
 /// given, and write the store back when this call stopped anything. A grant
-/// that ran out is stopped too, however long ago that was. The store lock is
-/// held from the read to the write ([`load_locked_token_store`]).
+/// that ran out is stopped too, however long ago that was. The written store
+/// holds no record whose retention is over ([`remove_ended_records`]). The
+/// store lock is held from the read to the write
+/// ([`load_locked_token_store`]).
 ///
 /// Every connection those grants admitted ends once the store is written. A
 /// connection that never attached ends with the rest. The revoked hashes are
@@ -4668,10 +4670,12 @@ fn revoke_token(
         })
         .map(|token_record| token_record.token_hash.clone())
         .collect();
-    let revoked_scopes = token_store.revoke_token_grants(identity, scope, SystemTime::now());
+    let current_time = SystemTime::now();
+    let revoked_scopes = token_store.revoke_token_grants(identity, scope, current_time);
     if revoked_scopes.is_empty() {
         return RouterResult::Revoked(revoked_scopes);
     }
+    remove_ended_records(&mut token_store, current_time);
     if let Err(token_store_write_error) = token_store.write_token_store_to_path(token_store_path) {
         return build_refused_result(token_store_write_error.to_string());
     }
