@@ -2,20 +2,34 @@
 //! machine, each frame names the inputs the pane took and settled, and every
 //! test reads the cursor's row as the viewer draws it, with `|` at the cursor.
 
+use std::sync::mpsc;
+use std::thread;
+
 use koshi_core::command::{CommandEnvelope, CommandSource, NewTabArgs, WriteToPaneArgs};
-use koshi_core::ids::{ClientId, CommandId};
+use koshi_core::ids::{ClientId, CommandId, SessionId};
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, KeyEventKind, NamedKey};
 use koshi_core::mouse::{MouseButton, MouseKind};
 use koshi_core::process::PtySize;
+use koshi_ipc::event::SessionEvent;
 use koshi_ipc::frame::FramePane;
+use koshi_ipc::protocol::{ConnectionToken, IpcRequest};
 use koshi_renderer::snapshot::PaneSnapshot;
+use koshi_runtime::runtime::event::RuntimeEvent;
 use koshi_runtime::runtime::painted_update::ReceivedPaneView;
 use koshi_terminal::engine::TerminalEngine;
 
 use super::*;
 use crate::attach::paint::build_render_snapshot;
-use crate::attach::tests::{build_plain_chord, build_test_painted_frame};
-use crate::tests::build_key_input_for_chord;
+use crate::attach::tests::{
+    build_input_incoming, build_key_inputs_for_text, build_local_echo_config_change,
+    build_plain_chord, build_remote_home, build_test_painted_frame, build_test_screen,
+    build_test_uplink, OLD_CONNECTION_TOKEN, TEXT_ONLY_ATTACH_SETTINGS,
+};
+use crate::attach::{
+    build_incoming_channel, run_attachment, AttachmentEnding, Incoming, INITIAL_CONNECTION_INDEX,
+};
+use crate::terminal::CellSizeQuery;
+use crate::tests::{build_key_input_for_chord, build_test_client};
 
 /// What a shell writes for its prompt: `$ `, then OSC 133 `B`.
 const PROMPT: &str = "$ \x1b]133;B\x07";
@@ -86,6 +100,15 @@ impl EchoScene {
         let mut echo_scene = Self::from_blank_pane(20);
         echo_scene.press(NamedKey::Enter);
         echo_scene.show_settled("\r\n$ ");
+        echo_scene
+    }
+
+    /// A viewer with `local-echo "auto"` that read a prompt and measured no
+    /// round trip, and sent nothing.
+    fn from_waiting_auto_viewer() -> Self {
+        let mut echo_scene = Self::from_blank_pane(20);
+        echo_scene.local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
+        echo_scene.show_output(PROMPT);
         echo_scene
     }
 
@@ -170,6 +193,14 @@ impl EchoScene {
     /// The pane writes `pane_output`, takes no new input, and the viewer reads
     /// the frame.
     fn show_output(&mut self, pane_output: &str) {
+        let received_painted_frame = self.build_received_frame(pane_output);
+        self.local_echo.take_frame_numbers(&received_painted_frame);
+        self.render_snapshot = build_render_snapshot(&received_painted_frame);
+        self.local_echo.take_render_snapshot(&self.render_snapshot);
+    }
+
+    /// The frame the session sends after the pane wrote `pane_output`.
+    fn build_received_frame(&mut self, pane_output: &str) -> ReceivedPaintedFrame {
         let _device_query_replies = self
             .terminal_engine
             .process_pty_output(pane_output.as_bytes());
@@ -198,7 +229,7 @@ impl EchoScene {
             prompt_input_sequence: NonZeroU64::new(self.taken_input_sequence)
                 .filter(|_| pane_output.contains("\x1b]133;B")),
         }];
-        let received_painted_frame = ReceivedPaintedFrame {
+        ReceivedPaintedFrame {
             update_sequence: 1,
             painted_frame: Arc::new(painted_frame),
             placement_preview: None,
@@ -217,10 +248,7 @@ impl EchoScene {
                     self.view_row_offset,
                 )),
             }],
-        };
-        self.local_echo.take_frame_numbers(&received_painted_frame);
-        self.render_snapshot = build_render_snapshot(&received_painted_frame);
-        self.local_echo.take_render_snapshot(&self.render_snapshot);
+        }
     }
 
     /// The snapshot the viewer paints: the last frame with the predicted echo
@@ -265,6 +293,7 @@ impl EchoScene {
         self.local_echo.take_round_trip_answer(
             request_id,
             self.current_time + Duration::from_millis(round_trip_ms),
+            Some(&self.render_snapshot),
         );
     }
 
@@ -328,6 +357,198 @@ fn the_first_glyph_after_an_attach_confirms_the_epoch_with_its_frame() {
     echo_scene.type_text("s");
 
     assert_eq!(echo_scene.read_painted_line(), "$ ls|");
+}
+
+#[test]
+fn the_first_glyph_after_the_round_trip_answer_confirms_the_epoch_with_its_frame() {
+    let mut echo_scene = EchoScene::from_waiting_auto_viewer();
+
+    echo_scene.measure_round_trip(50);
+    echo_scene.type_text("l");
+    assert!(echo_scene.is_frame_alone_painted());
+    echo_scene.show_taken("l");
+    echo_scene.type_text("s");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ ls|");
+}
+
+#[test]
+fn the_first_glyph_after_the_setting_turns_on_confirms_the_epoch_with_its_frame() {
+    let mut echo_scene = EchoScene::from_waiting_auto_viewer();
+
+    echo_scene
+        .local_echo
+        .set_local_echo_mode(LocalEchoMode::Always, Some(&echo_scene.render_snapshot));
+    echo_scene.type_text("l");
+    echo_scene.show_taken("l");
+    echo_scene.type_text("s");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ ls|");
+}
+
+#[test]
+fn an_input_before_the_round_trip_answer_holds_the_next_key_only_when_it_wrote_bytes() {
+    let read_line_after_two_keys = |build_request: fn(PaneId) -> IpcRequestKind| {
+        let mut echo_scene = EchoScene::from_waiting_auto_viewer();
+        echo_scene.send(build_request(echo_scene.pane_id));
+        echo_scene.measure_round_trip(50);
+        echo_scene.type_text("l");
+        echo_scene.show_taken("l");
+        echo_scene.type_text("s");
+        echo_scene.read_painted_line()
+    };
+    let no_byte_request_builders: [fn(PaneId) -> IpcRequestKind; 3] = [
+        |_| build_mouse_request(),
+        |_| build_command_request(),
+        |_| build_mouse_report_request(PaneId::new()),
+    ];
+    let byte_request_builders: [fn(PaneId) -> IpcRequestKind; 2] =
+        [build_mouse_report_request, build_write_command_request];
+
+    for build_request in no_byte_request_builders {
+        assert_eq!(read_line_after_two_keys(build_request), "$ ls|");
+    }
+    for build_request in byte_request_builders {
+        assert_eq!(read_line_after_two_keys(build_request), "$ l|");
+    }
+}
+
+#[test]
+fn a_frame_of_the_connection_before_gives_the_first_key_no_place() {
+    let mut echo_scene = EchoScene::from_waiting_auto_viewer();
+    echo_scene.local_echo.reset_connection();
+
+    echo_scene.measure_round_trip(50);
+    echo_scene.type_text("l");
+    echo_scene.show_taken("l");
+    echo_scene.type_text("s");
+
+    assert!(echo_scene.is_frame_alone_painted());
+}
+
+/// Run one attachment to another machine that starts with `local_echo_mode`:
+/// it reads a frame with a prompt, then the event `build_start_event` gives for
+/// the `request_id` of its first heartbeat, then types `l`, reads the frame that
+/// shows it, and types `s`. Returns what the last paint draws over the frame: the
+/// column and the character of each cell.
+fn run_attachment_that_types_two_keys(
+    local_echo_mode: LocalEchoMode,
+    build_start_event: impl FnOnce(u64) -> Incoming + Send + 'static,
+) -> Vec<(u16, char)> {
+    let mut echo_scene = EchoScene::from_blank_pane(20);
+    let pane_id = echo_scene.pane_id;
+    let prompt_frame = echo_scene.build_received_frame("$ ");
+    echo_scene.taken_input_sequence = 1;
+    let echo_frame = ReceivedPaintedFrame {
+        update_sequence: 2,
+        ..echo_scene.build_received_frame("l")
+    };
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let loop_incoming_sender = incoming_sender.clone();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let session_thread = thread::spawn(move || {
+        let send_incoming = |incoming_event| {
+            incoming_sender
+                .send(incoming_event)
+                .expect("the loop's channel takes it");
+        };
+        let send_frame = |received_painted_frame| {
+            send_incoming(Incoming::Painted {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                received_painted_frame: Box::new(received_painted_frame),
+            });
+        };
+        let send_key = |key_text| {
+            send_incoming(build_input_incoming(
+                RuntimeEvent::KeyInput {
+                    client_id: ClientId::new(),
+                    key_input: build_key_inputs_for_text(key_text)[0].clone(),
+                },
+                Instant::now(),
+            ));
+        };
+        let wait_for_request = |is_expected: fn(&IpcRequestKind) -> bool| loop {
+            let sent_request: IpcRequest = request_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the loop queues the request inside 10 seconds");
+            if is_expected(&sent_request.request_kind) {
+                return sent_request.request_id;
+            }
+        };
+        let is_heartbeat = |request_kind: &IpcRequestKind| {
+            matches!(
+                request_kind,
+                IpcRequestKind::Ping | IpcRequestKind::MeasureRoundTrip
+            )
+        };
+        let is_keyboard =
+            |request_kind: &IpcRequestKind| matches!(request_kind, IpcRequestKind::Keyboard { .. });
+        send_frame(prompt_frame);
+        let heartbeat_request_id = wait_for_request(is_heartbeat);
+        thread::sleep(PREDICTION_START_ROUND_TRIP_DURATION + Duration::from_millis(10));
+        send_incoming(build_start_event(heartbeat_request_id));
+        send_key("l");
+        wait_for_request(is_keyboard);
+        send_frame(echo_frame);
+        send_key("s");
+        wait_for_request(is_keyboard);
+        send_incoming(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+    });
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let mut screen = build_test_screen();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.remote_link_timeout_ms = 60_000;
+    uplink.local_echo = LocalEcho::new(true, local_echo_mode);
+
+    let attachment_ending = run_attachment(
+        &build_remote_home(),
+        SessionId::new(),
+        client_id,
+        ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        None,
+        &mut client,
+        &mut screen,
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut CellSizeQuery::from_current_measurement(None, false, false),
+        &mut Vec::new(),
+        loop_incoming_sender,
+        incoming_receiver,
+        None,
+    );
+
+    session_thread.join().expect("the session thread ends");
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    let shown_predicted_echo = screen
+        .shown_predicted_echo
+        .expect("the last paint draws typed text");
+    assert_eq!(shown_predicted_echo.pane_id, pane_id);
+    shown_predicted_echo
+        .echo_cell_by_column
+        .iter()
+        .map(|(&column_index, echo_cell)| (column_index, echo_cell.character))
+        .collect()
+}
+
+#[test]
+fn the_second_key_after_a_join_is_drawn_when_the_round_trip_answer_follows_the_first_frame() {
+    let drawn_characters =
+        run_attachment_that_types_two_keys(LocalEchoMode::Auto, |request_id| Incoming::Frame {
+            connection_index: INITIAL_CONNECTION_INDEX,
+            session_event_result: Ok(SessionEvent::RoundTripAnswer { request_id }),
+        });
+
+    assert_eq!(drawn_characters, vec![(2, 'l'), (3, 's')]);
+}
+
+#[test]
+fn the_second_key_after_the_setting_turns_on_is_drawn() {
+    let drawn_characters = run_attachment_that_types_two_keys(LocalEchoMode::Never, |_| {
+        build_local_echo_config_change(LocalEchoMode::Always)
+    });
+
+    assert_eq!(drawn_characters, vec![(2, 'l'), (3, 's')]);
 }
 
 #[test]
@@ -883,6 +1104,34 @@ fn backspace_and_left_stop_at_the_start_of_the_input_line() {
 }
 
 #[test]
+fn a_character_that_a_later_key_replaced_keeps_the_epoch() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("ab");
+    echo_scene.press(NamedKey::Backspace);
+    echo_scene.type_text("c");
+
+    echo_scene.show_settled("ab\x08 \x08c");
+    echo_scene.type_text("d");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ acd|");
+}
+
+#[test]
+fn a_key_in_a_cell_that_a_cleared_line_left_blank_has_a_place() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("ab");
+    echo_scene.show_settled("ab");
+    echo_scene.press_control('u');
+    echo_scene.show_settled("\x08\x08  \x08\x08");
+
+    echo_scene.type_text("x");
+    echo_scene.show_taken("x");
+    echo_scene.type_text("y");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ xy|");
+}
+
+#[test]
 fn a_prompt_drawn_again_with_text_after_it_is_no_line_start() {
     let mut echo_scene = EchoScene::from_marked_shell();
     echo_scene.type_text("ab");
@@ -1121,11 +1370,11 @@ fn the_heartbeat_measures_while_no_measurement_waits() {
 
     local_echo.record_request(&mut IpcRequestKind::MeasureRoundTrip, 9, sent_at);
     assert_eq!(local_echo.build_heartbeat_request(), IpcRequestKind::Ping);
-    local_echo.take_round_trip_answer(8, sent_at + Duration::from_millis(40));
+    local_echo.take_round_trip_answer(8, sent_at + Duration::from_millis(40), None);
     assert_eq!(local_echo.build_heartbeat_request(), IpcRequestKind::Ping);
     assert_eq!(local_echo.round_trip_duration, None);
 
-    local_echo.take_round_trip_answer(9, sent_at + Duration::from_millis(40));
+    local_echo.take_round_trip_answer(9, sent_at + Duration::from_millis(40), None);
     assert_eq!(
         local_echo.build_heartbeat_request(),
         IpcRequestKind::MeasureRoundTrip
@@ -1168,7 +1417,7 @@ fn never_takes_the_drawn_text_away_at_once() {
 
     echo_scene
         .local_echo
-        .set_local_echo_mode(LocalEchoMode::Never);
+        .set_local_echo_mode(LocalEchoMode::Never, None);
 
     assert!(echo_scene.is_frame_alone_painted());
 }

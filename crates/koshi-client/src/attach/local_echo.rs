@@ -17,8 +17,9 @@
 //!
 //! While the viewer predicts, each key that writes bytes to a pane, each paste
 //! and each mouse round carries an input number, counted from 1 on each
-//! connection. A submitted command, and an input sent while the viewer does not
-//! predict, takes a number and carries none.
+//! connection. A submitted command takes a number and carries none. So does an
+//! input sent while the viewer does not predict, when it can write bytes to the
+//! pane that takes the keys.
 //!
 //! # What is predicted
 //!
@@ -28,7 +29,8 @@
 //! to the pane that takes the keys, and a `WriteToPane` command have an unknown
 //! effect: the keys after one have no place until a frame shows a state in which
 //! every input the pane took is settled, that input included. The inputs sent
-//! before the viewer began to predict count as one such input.
+//! before the viewer began to predict count as one such input. With no such
+//! input, the first key has its place in the frame the viewer read last.
 //!
 //! Any other command and mouse round writes no bytes to that pane. The keys after
 //! it have places.
@@ -70,7 +72,7 @@
 //! own cursor. Example: `l` typed before a slow prompt is printed has its place
 //! at column 0, and after `$ ` in the frame that shows the prompt.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -119,8 +121,12 @@ pub(super) struct LocalEcho {
     /// and when it was sent.
     waiting_round_trip_request: Option<(u64, Instant)>,
     /// The number of the newest input on this connection, `0` before the first.
-    /// While the viewer does not predict, one request takes one number.
+    /// While the viewer does not predict, one request that can write bytes to
+    /// the pane that takes the keys takes one number.
     last_input_sequence: u64,
+    /// Where the keys go, as the newest frame of this connection names it, or
+    /// `None` before the first.
+    input_target: Option<InputTarget>,
     /// The predictions in the pane that takes the keys, or `None` while the
     /// viewer does not predict.
     pane_echo: Option<PaneEcho>,
@@ -135,16 +141,22 @@ impl LocalEcho {
             round_trip_duration: None,
             waiting_round_trip_request: None,
             last_input_sequence: 0,
+            input_target: None,
             pane_echo: None,
         };
-        local_echo.update_prediction_state();
+        local_echo.update_prediction_state(None);
         local_echo
     }
 
-    /// Follow the `local-echo` setting.
-    pub(super) fn set_local_echo_mode(&mut self, local_echo_mode: LocalEchoMode) {
+    /// Follow the `local-echo` setting. `newest_render_snapshot` is the newest
+    /// complete frame, or `None` before the first and while no link stands.
+    pub(super) fn set_local_echo_mode(
+        &mut self,
+        local_echo_mode: LocalEchoMode,
+        newest_render_snapshot: Option<&RenderSnapshot>,
+    ) {
         self.local_echo_mode = local_echo_mode;
-        self.update_prediction_state();
+        self.update_prediction_state(newest_render_snapshot);
     }
 
     /// Forget the numbers, the round trip and the predictions of the connection
@@ -153,8 +165,9 @@ impl LocalEcho {
         self.round_trip_duration = None;
         self.waiting_round_trip_request = None;
         self.last_input_sequence = 0;
+        self.input_target = None;
         self.pane_echo = None;
-        self.update_prediction_state();
+        self.update_prediction_state(None);
     }
 
     /// The request the next heartbeat sends: `MeasureRoundTrip` when the setting
@@ -173,7 +186,14 @@ impl LocalEcho {
 
     /// Take the answer to the round trip request `request_id`, read at
     /// `answered_at`. An answer to any other request changes nothing.
-    pub(super) fn take_round_trip_answer(&mut self, request_id: u64, answered_at: Instant) {
+    /// `newest_render_snapshot` is the newest complete frame, or `None` before
+    /// the first.
+    pub(super) fn take_round_trip_answer(
+        &mut self,
+        request_id: u64,
+        answered_at: Instant,
+        newest_render_snapshot: Option<&RenderSnapshot>,
+    ) {
         let Some((waiting_request_id, sent_at)) = self.waiting_round_trip_request else {
             return;
         };
@@ -182,13 +202,14 @@ impl LocalEcho {
         }
         self.waiting_round_trip_request = None;
         self.round_trip_duration = Some(answered_at.saturating_duration_since(sent_at));
-        self.update_prediction_state();
+        self.update_prediction_state(newest_render_snapshot);
     }
 
-    /// Start or stop predicting, as the setting and the round trip say. When an
-    /// input went up on this connection before the start, the first key waits
-    /// until the pane settled it.
-    fn update_prediction_state(&mut self) {
+    /// Start or stop predicting, as the setting and the round trip say. A start
+    /// reads `newest_render_snapshot` when it shows the pane that takes the keys
+    /// on this connection. When an input went up on this connection before the
+    /// start, the first key waits until the pane settled it.
+    fn update_prediction_state(&mut self, newest_render_snapshot: Option<&RenderSnapshot>) {
         let is_predicting = self.pane_echo.is_some();
         let should_predict = self.is_remote_session
             && match self.local_echo_mode {
@@ -213,6 +234,14 @@ impl LocalEcho {
                 Instant::now(),
             );
             self.pane_echo = Some(pane_echo);
+            let typed_pane_render_snapshot = newest_render_snapshot.filter(|render_snapshot| {
+                self.input_target.is_some_and(|input_target| {
+                    input_target.typed_pane_id == render_snapshot.client_snapshot.typed_pane_id
+                })
+            });
+            if let Some(render_snapshot) = typed_pane_render_snapshot {
+                self.take_render_snapshot(render_snapshot);
+            }
         }
     }
 
@@ -237,21 +266,20 @@ impl LocalEcho {
         if matches!(request_kind, IpcRequestKind::MeasureRoundTrip) {
             self.waiting_round_trip_request = Some((request_id, sent_at));
         }
-        let Some(pane_echo) = &self.pane_echo else {
-            if matches!(
-                request_kind,
-                IpcRequestKind::Keyboard { .. }
-                    | IpcRequestKind::Paste { .. }
-                    | IpcRequestKind::Mouse(_)
-                    | IpcRequestKind::SubmitCommand { .. }
-            ) {
+        if self.pane_echo.is_none() {
+            let can_write_bytes = match request_kind {
+                IpcRequestKind::Keyboard { .. } | IpcRequestKind::Paste { .. } => true,
+                IpcRequestKind::Mouse(mouse_actions) => self.has_typed_pane_report(mouse_actions),
+                IpcRequestKind::SubmitCommand {
+                    command_envelope, ..
+                } => matches!(command_envelope.command, Command::WriteToPane(_)),
+                _ => false,
+            };
+            if can_write_bytes {
                 self.last_input_sequence += 1;
             }
             return;
-        };
-        let typed_pane_id = pane_echo
-            .input_target
-            .and_then(|input_target| input_target.typed_pane_id);
+        }
         match request_kind {
             IpcRequestKind::Keyboard { key_inputs, .. } => {
                 for key_input in key_inputs {
@@ -266,11 +294,7 @@ impl LocalEcho {
             }
             IpcRequestKind::Mouse(mouse_actions) => {
                 let actions = std::mem::take(mouse_actions);
-                let has_typed_pane_report = actions.iter().any(|mouse_action| {
-                    find_reported_pane_id(mouse_action)
-                        .is_some_and(|pane_id| typed_pane_id.is_none_or(|typed| typed == pane_id))
-                });
-                let input_effect = if has_typed_pane_report {
+                let input_effect = if self.has_typed_pane_report(&actions) {
                     InputEffect::Unknown {
                         can_end_line: false,
                     }
@@ -295,6 +319,20 @@ impl LocalEcho {
         }
     }
 
+    /// Whether the program of the pane that takes the keys gets bytes from one of
+    /// `mouse_actions`. While no frame names that pane, every pane counts as it.
+    fn has_typed_pane_report(&self, mouse_actions: &[WireMouseAction]) -> bool {
+        let typed_pane_id = self
+            .input_target
+            .and_then(|input_target| input_target.typed_pane_id);
+        mouse_actions
+            .iter()
+            .filter_map(find_reported_pane_id)
+            .any(|reported_pane_id| {
+                typed_pane_id.is_none_or(|typed_pane_id| typed_pane_id == reported_pane_id)
+            })
+    }
+
     /// Number one input and give it to the pane's predictions.
     fn record_input(&mut self, input_effect: InputEffect, sent_at: Instant) -> NonZeroU64 {
         let input_sequence = self.assign_input_sequence();
@@ -304,21 +342,22 @@ impl LocalEcho {
         input_sequence
     }
 
-    /// Take the input numbers of a painted frame the viewer read, whether or
-    /// not it draws that frame. A frame that names another pane as the one that
-    /// takes the keys, or that counts a new dropped input request, drops every
-    /// prediction.
+    /// Take the input numbers of a painted frame the viewer read, and where that
+    /// frame says the keys go, whether or not the viewer draws it. A frame that
+    /// names another pane as the one that takes the keys, or that counts a new
+    /// dropped input request, drops every prediction.
     pub(super) fn take_frame_numbers(&mut self, received_painted_frame: &ReceivedPaintedFrame) {
-        let Some(pane_echo) = &mut self.pane_echo else {
-            return;
-        };
         let painted_frame = &received_painted_frame.painted_frame;
         let frame_client = &painted_frame.client_snapshot;
         let frame_input_target = InputTarget {
             typed_pane_id: frame_client.typed_pane_id,
             dropped_input_request_count: frame_client.dropped_input_request_count,
         };
-        match pane_echo.input_target {
+        let last_input_target = self.input_target.replace(frame_input_target);
+        let Some(pane_echo) = &mut self.pane_echo else {
+            return;
+        };
+        match last_input_target {
             Some(input_target) if input_target.typed_pane_id != frame_client.typed_pane_id => {
                 pane_echo.move_to_other_pane(self.last_input_sequence);
             }
@@ -327,7 +366,6 @@ impl LocalEcho {
             }
             _ => {}
         }
-        pane_echo.input_target = Some(frame_input_target);
         let Some(frame_pane) = painted_frame
             .pane_snapshots
             .iter()
@@ -373,29 +411,27 @@ impl LocalEcho {
     /// with no prediction to draw.
     pub(super) fn build_predicted_echo(&self, current_time: Instant) -> Option<PredictedEcho> {
         let pane_echo = self.pane_echo.as_ref()?;
-        let pane_id = pane_echo.input_target?.typed_pane_id?;
+        let pane_id = self.input_target?.typed_pane_id?;
         let mut predicted_echo: Option<PredictedEcho> = None;
         for (unsettled_input, prediction) in pane_echo.list_drawn_predictions() {
             let predicted_echo = predicted_echo.get_or_insert_with(|| PredictedEcho {
                 pane_id,
-                echo_cells: Vec::new(),
+                echo_cell_by_column: BTreeMap::new(),
                 cursor_cell: prediction.cursor_cell,
             });
             predicted_echo.cursor_cell = prediction.cursor_cell;
             let Some(predicted_glyph) = prediction.predicted_glyph else {
                 continue;
             };
-            let column_index = predicted_glyph.cell.column;
-            predicted_echo
-                .echo_cells
-                .retain(|echo_cell| echo_cell.column_index != column_index);
-            predicted_echo.echo_cells.push(EchoCell {
-                column_index,
+            let echo_cell = EchoCell {
                 character: predicted_glyph.character,
                 is_underlined: predicted_glyph.character != ' '
                     && self.compute_underline_wait(unsettled_input.sent_at, current_time)
                         == Duration::ZERO,
-            });
+            };
+            predicted_echo
+                .echo_cell_by_column
+                .insert(predicted_glyph.cell.column, echo_cell);
         }
         predicted_echo
     }
@@ -616,13 +652,13 @@ struct PredictionEpoch {
 
 /// The predictions in the pane that takes the keys.
 struct PaneEcho {
-    /// Where the keys go, or `None` before the first frame.
-    input_target: Option<InputTarget>,
     /// The pane's content, or `None` while no frame shows it.
     typed_pane_view: Option<TypedPaneView>,
     /// The inputs above `settled_input_sequence`, oldest first, at most
     /// [`MAX_UNSETTLED_INPUT_COUNT`].
     unsettled_inputs: VecDeque<UnsettledInput>,
+    /// The character that the newest prediction in each cell shows there.
+    predicted_character_by_cell: HashMap<Point, char>,
     /// The newest input the pane took, `0` before the first.
     taken_input_sequence: u64,
     /// The newest input the pane took at least 50 ms before a frame, `0` before
@@ -651,9 +687,9 @@ impl PaneEcho {
     /// confirmed. `last_input_sequence` is the newest input sent, `0` for none.
     fn new(last_input_sequence: u64) -> Self {
         PaneEcho {
-            input_target: None,
             typed_pane_view: None,
             unsettled_inputs: VecDeque::new(),
+            predicted_character_by_cell: HashMap::new(),
             taken_input_sequence: 0,
             settled_input_sequence: 0,
             settled_place: None,
@@ -687,6 +723,7 @@ impl PaneEcho {
     /// `last_input_sequence` is the newest input sent.
     fn drop_predictions(&mut self, last_input_sequence: u64) {
         self.begin_epoch(last_input_sequence);
+        self.predicted_character_by_cell.clear();
         for unsettled_input in &mut self.unsettled_inputs {
             unsettled_input.epoch_number = self.epoch.epoch_number;
             unsettled_input.prediction = None;
@@ -727,16 +764,14 @@ impl PaneEcho {
         let is_full = self.unsettled_inputs.len() == MAX_UNSETTLED_INPUT_COUNT;
         if is_full {
             self.unsettled_inputs.clear();
+            self.predicted_character_by_cell.clear();
         }
-        let has_place_before = self
-            .unsettled_inputs
-            .back()
-            .is_none_or(|unsettled_input| unsettled_input.prediction.is_some());
-        let prediction = if has_place_before && !is_full {
-            self.predict_input(input_effect, self.unsettled_inputs.len())
-        } else {
+        let prediction = if is_full {
             None
+        } else {
+            self.predict_input(input_effect, self.unsettled_inputs.back())
         };
+        self.note_predicted_character(prediction);
         self.unsettled_inputs.push_back(UnsettledInput {
             input_sequence,
             input_effect: if is_full {
@@ -752,25 +787,30 @@ impl PaneEcho {
         });
     }
 
-    /// What an input with `input_effect` shows after the first
-    /// `earlier_input_count` unsettled inputs, each of which has a place, or
-    /// `None` when its place is not known. The oldest unsettled input has one
-    /// only while every input the pane took is settled.
+    /// Keep the character `prediction` shows in its cell.
+    fn note_predicted_character(&mut self, prediction: Option<Prediction>) {
+        if let Some(predicted_glyph) = prediction.and_then(|prediction| prediction.predicted_glyph)
+        {
+            self.predicted_character_by_cell
+                .insert(predicted_glyph.cell, predicted_glyph.character);
+        }
+    }
+
+    /// What an input with `input_effect` shows after `previous_input`, the
+    /// unsettled input before it, or `None` when its place is not known. No
+    /// input after the new one has a place. An input with no `previous_input`
+    /// has a place only while every input the pane took is settled.
     fn predict_input(
         &self,
         input_effect: InputEffect,
-        earlier_input_count: usize,
+        previous_input: Option<&UnsettledInput>,
     ) -> Option<Prediction> {
         let typed_pane_view = self.typed_pane_view.as_ref()?;
         if typed_pane_view.terminal_grid_view.view_row_offset != 0 {
             return None;
         }
-        let start_cell = match earlier_input_count.checked_sub(1) {
-            Some(last_earlier_index) => {
-                self.unsettled_inputs[last_earlier_index]
-                    .prediction?
-                    .cursor_cell
-            }
+        let start_cell = match previous_input {
+            Some(previous_input) => previous_input.prediction?.cursor_cell,
             None if self.is_every_taken_input_settled() => typed_pane_view.find_cursor_cell()?,
             None => return None,
         };
@@ -779,13 +819,9 @@ impl PaneEcho {
                 column,
                 row: start_cell.row,
             };
-            self.unsettled_inputs
-                .iter()
-                .take(earlier_input_count)
-                .rev()
-                .filter_map(|unsettled_input| unsettled_input.prediction?.predicted_glyph)
-                .find(|predicted_glyph| predicted_glyph.cell == cell)
-                .map(|predicted_glyph| predicted_glyph.character)
+            self.predicted_character_by_cell
+                .get(&cell)
+                .copied()
                 .or_else(|| typed_pane_view.find_shown_character(cell))
         };
         let next_column = start_cell.column.checked_add(1)?;
@@ -1008,15 +1044,19 @@ impl PaneEcho {
         let is_settled = |unsettled_input: &UnsettledInput| {
             unsettled_input.input_sequence <= self.settled_input_sequence
         };
+        // The newest taken input that leaves the cursor where the frame shows it.
+        let cursor_input_index = cursor_cell.and_then(|cursor_cell| {
+            taken_inputs
+                .iter()
+                .rposition(|(_, prediction)| prediction.cursor_cell == cursor_cell)
+        });
         let mut confirmed_epoch_number = self.confirmed_epoch_number;
-        for (taken_index, (unsettled_input, prediction)) in taken_inputs.iter().enumerate() {
+        let mut later_glyph_cells = HashSet::new();
+        for (taken_index, (unsettled_input, prediction)) in taken_inputs.iter().enumerate().rev() {
             let Some(predicted_glyph) = prediction.predicted_glyph else {
                 continue;
             };
-            let is_replaced = taken_inputs[taken_index + 1..]
-                .iter()
-                .filter_map(|(_, later_prediction)| later_prediction.predicted_glyph)
-                .any(|later_glyph| later_glyph.cell == predicted_glyph.cell);
+            let is_replaced = !later_glyph_cells.insert(predicted_glyph.cell);
             if is_replaced {
                 continue;
             }
@@ -1025,9 +1065,8 @@ impl PaneEcho {
             if !is_shown && is_settled(unsettled_input) {
                 return None;
             }
-            let is_cursor_after_glyph = taken_inputs[taken_index..]
-                .iter()
-                .any(|(_, later_prediction)| Some(later_prediction.cursor_cell) == cursor_cell);
+            let is_cursor_after_glyph = cursor_input_index
+                .is_some_and(|cursor_input_index| cursor_input_index >= taken_index);
             if is_shown && is_cursor_after_glyph && predicted_glyph.can_confirm_epoch {
                 confirmed_epoch_number = confirmed_epoch_number.max(unsettled_input.epoch_number);
             }
@@ -1035,10 +1074,9 @@ impl PaneEcho {
         let last_settled_index = taken_inputs
             .iter()
             .rposition(|(unsettled_input, _)| is_settled(unsettled_input));
-        if let (Some(last_settled_index), Some(cursor_cell)) = (last_settled_index, cursor_cell) {
-            let is_cursor_predicted = taken_inputs[last_settled_index..]
-                .iter()
-                .any(|(_, prediction)| prediction.cursor_cell == cursor_cell);
+        if let (Some(last_settled_index), Some(_)) = (last_settled_index, cursor_cell) {
+            let is_cursor_predicted = cursor_input_index
+                .is_some_and(|cursor_input_index| cursor_input_index >= last_settled_index);
             if !is_cursor_predicted {
                 return None;
             }
@@ -1049,15 +1087,20 @@ impl PaneEcho {
     /// Predict the unsettled inputs that have no place, oldest first, up to the
     /// first one whose place stays unknown.
     fn predict_unplaced_inputs(&mut self) {
+        self.predicted_character_by_cell.clear();
         for input_index in 0..self.unsettled_inputs.len() {
-            if self.unsettled_inputs[input_index].prediction.is_some() {
-                continue;
+            if self.unsettled_inputs[input_index].prediction.is_none() {
+                let previous_input = input_index
+                    .checked_sub(1)
+                    .map(|previous_index| &self.unsettled_inputs[previous_index]);
+                let input_effect = self.unsettled_inputs[input_index].input_effect;
+                let prediction = self.predict_input(input_effect, previous_input);
+                if prediction.is_none() {
+                    return;
+                }
+                self.unsettled_inputs[input_index].prediction = prediction;
             }
-            let input_effect = self.unsettled_inputs[input_index].input_effect;
-            let Some(prediction) = self.predict_input(input_effect, input_index) else {
-                return;
-            };
-            self.unsettled_inputs[input_index].prediction = Some(prediction);
+            self.note_predicted_character(self.unsettled_inputs[input_index].prediction);
         }
     }
 
@@ -1101,8 +1144,8 @@ impl PaneEcho {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PredictedEcho {
     pane_id: PaneId,
-    /// Each predicted cell of the cursor's row once.
-    echo_cells: Vec<EchoCell>,
+    /// The predicted cells of the cursor's row.
+    echo_cell_by_column: BTreeMap<u16, EchoCell>,
     /// Where the cursor is after the last drawn key.
     cursor_cell: Point,
 }
@@ -1110,7 +1153,6 @@ pub(super) struct PredictedEcho {
 /// One predicted cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EchoCell {
-    column_index: u16,
     character: char,
     is_underlined: bool,
 }
@@ -1137,8 +1179,7 @@ impl PredictedEcho {
         let terminal_grid_view = pane_snapshot.terminal_grid_view.as_mut()?;
         let row_index = self.cursor_cell.row;
         let mut predicted_cells = Vec::new();
-        for echo_cell in &self.echo_cells {
-            let column_index = echo_cell.column_index;
+        for (&column_index, echo_cell) in &self.echo_cell_by_column {
             let Some(shown_cell) = terminal_grid_view.get_cell(row_index, column_index) else {
                 continue;
             };

@@ -779,7 +779,7 @@ fn build_local_home() -> Home {
 
 /// A session on another machine, reached through the saved server at
 /// `laptop.local:7654`.
-fn build_remote_home() -> Home {
+pub(super) fn build_remote_home() -> Home {
     Home::Remote {
         saved_server_handle: build_test_server_handle("laptop.local:7654"),
     }
@@ -1129,14 +1129,14 @@ fn the_restarting_frame_ends_the_stream_to_come_back_on_the_new_socket() {
 
 /// The attach settings of a terminal that shows no images, at the default
 /// frame rate.
-const TEXT_ONLY_ATTACH_SETTINGS: AttachSettings = AttachSettings {
+pub(super) const TEXT_ONLY_ATTACH_SETTINGS: AttachSettings = AttachSettings {
     graphics_support: terminal::GraphicsSupport::Unsupported,
     max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
 };
 
 /// The token a test's client attached under, which the wait watches for a
 /// change.
-const OLD_CONNECTION_TOKEN: &str = "the token this client attached under";
+pub(super) const OLD_CONNECTION_TOKEN: &str = "the token this client attached under";
 
 /// The token the image replacing the session mints when it binds again.
 const NEW_CONNECTION_TOKEN: &str = "the token the new image minted";
@@ -7759,7 +7759,7 @@ fn wait_for_draw_count(draw_count: &AtomicUsize, expected_draw_count: usize) -> 
 }
 
 /// A screen drawing into memory at [`TEST_VIEWPORT_SIZE`], 80 by 24 cells.
-fn build_test_screen() -> Screen<TestBackend> {
+pub(super) fn build_test_screen() -> Screen<TestBackend> {
     Screen::from_backend_and_viewport_size(
         TestBackend::new(
             TEST_VIEWPORT_SIZE.column_count,
@@ -15972,23 +15972,25 @@ fn start_test_attachment(
     )
 }
 
+/// The event of a `koshi.kdl` that sets `local-echo` to `local_echo_mode`.
+pub(super) fn build_local_echo_config_change(local_echo_mode: LocalEchoMode) -> Incoming {
+    Incoming::ConfigFilesRead(Box::new(viewer_config_watch::ConfigFilesRead {
+        viewer_config_reading: crate::tests::build_viewer_config_reading(
+            Some(PartialKoshiConfig {
+                local_echo: Some(local_echo_mode),
+                ..PartialKoshiConfig::default()
+            }),
+            None,
+            None,
+        ),
+        new_config_warnings: Vec::new(),
+    }))
+}
+
 /// `koshi.kdl` changes `local-echo` to `always`, a key is typed, `koshi.kdl`
 /// changes it to `never`, and a key is typed, all in one pass of the loop.
 #[test]
 fn a_local_echo_change_applies_before_the_next_key_of_the_same_pass() {
-    let build_config_change = |local_echo_mode| {
-        Incoming::ConfigFilesRead(Box::new(viewer_config_watch::ConfigFilesRead {
-            viewer_config_reading: crate::tests::build_viewer_config_reading(
-                Some(PartialKoshiConfig {
-                    local_echo: Some(local_echo_mode),
-                    ..PartialKoshiConfig::default()
-                }),
-                None,
-                None,
-            ),
-            new_config_warnings: Vec::new(),
-        }))
-    };
     let build_key_press = |character| {
         build_input_incoming(
             RuntimeEvent::KeyInput {
@@ -16003,9 +16005,9 @@ fn a_local_echo_change_applies_before_the_next_key_of_the_same_pass() {
         build_remote_home(),
         60_000,
         vec![
-            build_config_change(LocalEchoMode::Always),
+            build_local_echo_config_change(LocalEchoMode::Always),
             build_key_press('a'),
-            build_config_change(LocalEchoMode::Never),
+            build_local_echo_config_change(LocalEchoMode::Never),
             build_key_press('b'),
         ],
         Duration::ZERO,

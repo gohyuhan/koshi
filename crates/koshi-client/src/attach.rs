@@ -1318,6 +1318,15 @@ impl<B: Backend> Screen<B> {
         Some(mouse_frame)
     }
 
+    /// The newest complete frame, waiting or drawn, or `None` before the first.
+    /// After a link drops, it is the last frame drawn from the link before until
+    /// the next link's first frame.
+    fn find_newest_snapshot(&self) -> Option<&RenderSnapshot> {
+        self.pending_snapshot
+            .as_ref()
+            .or(self.last_snapshot.as_ref())
+    }
+
     /// Commit a pending frame or redraw the last frame when viewer paint, the
     /// placement display or `predicted_echo` changes, or while a placement
     /// preview, a committed placement or a floated pane slides. Enter or mouse
@@ -5113,9 +5122,11 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             uplink.note_pane_listening_ports_received(home, pane_listening_ports);
                         }
                         Ok(SessionEvent::RoundTripAnswer { request_id }) => {
-                            uplink
-                                .local_echo
-                                .take_round_trip_answer(request_id, Instant::now());
+                            uplink.local_echo.take_round_trip_answer(
+                                request_id,
+                                Instant::now(),
+                                screen.find_newest_snapshot(),
+                            );
                         }
                         // A pane of the session offers this viewer files.
                         Ok(SessionEvent::DownloadOffered {
@@ -5243,9 +5254,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
-                    uplink
-                        .local_echo
-                        .set_local_echo_mode(client.get_client_config().local_echo);
+                    uplink.local_echo.set_local_echo_mode(
+                        client.get_client_config().local_echo,
+                        screen.find_newest_snapshot(),
+                    );
                     let viewer_consent = compute_viewer_consent_for_home(
                         home,
                         &client.get_client_config().remote_servers,
@@ -6963,7 +6975,7 @@ fn run_without_link<B: Backend, W: Write>(
                 viewer_config_watch::apply_config_files_read(client, *config_files_read);
                 uplink
                     .local_echo
-                    .set_local_echo_mode(client.get_client_config().local_echo);
+                    .set_local_echo_mode(client.get_client_config().local_echo, None);
             }
             Incoming::RejoinAnswer(rejoin_answer) => match rejoin_answer {
                 RejoinAnswer::Joined(joined_session_guard) => {
