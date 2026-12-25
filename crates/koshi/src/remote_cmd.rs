@@ -146,13 +146,7 @@ fn edit_saved_server_from_prompts(
     let server_addresses = prompt_until_valid_answer(
         ADDRESSES_PROMPT_LABEL,
         &saved_server.server_addresses.to_string(),
-        |entered_addresses| {
-            parse_entered_addresses(
-                server_store,
-                entered_addresses,
-                &saved_server.server_addresses,
-            )
-        },
+        |entered_addresses| parse_entered_addresses(server_store, entered_addresses, &saved_server),
     )?;
 
     let server_check_outcome = if saved_server.pending_join.is_some() {
@@ -218,23 +212,21 @@ fn find_unchanged_saved_server(
 /// `replaced_server_reference` names.
 ///
 /// The replaced saved server leaves before the checks, so `saved_server` may keep
-/// its name and its addresses, also an address that another saved server holds
-/// too. A refusal leaves `server_store` as it was. The store is not written; the
-/// caller does that.
+/// its name and its addresses. A refusal leaves `server_store` as it was. The
+/// store is not written; the caller does that.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when `replaced_server_reference` names no saved
-/// server or more than one, and when another saved server answers to
-/// `saved_server`'s name or to one of its addresses.
+/// server or more than one, when another saved server answers to
+/// `saved_server`'s name, and when [`validate_saved_server_address_is_available`]
+/// refuses one of its addresses.
 fn replace_saved_server(
     server_store: &mut ServerStore,
     replaced_server_reference: &str,
     saved_server: &SavedServer,
 ) -> Result<(), CliError> {
     let mut updated_server_store = server_store.clone();
-    let kept_addresses = find_saved_server(server_store, replaced_server_reference)?
-        .server_addresses
-        .clone();
+    find_saved_server(server_store, replaced_server_reference)?;
     updated_server_store.forget_saved_server(replaced_server_reference);
     if let Some(server_name) = saved_server.server_name.as_deref() {
         validate_server_name_available(&updated_server_store, server_name)?;
@@ -243,7 +235,7 @@ fn replace_saved_server(
         validate_saved_server_address_is_available(
             &updated_server_store,
             server_address,
-            &kept_addresses,
+            saved_server,
         )?;
     }
     updated_server_store
@@ -350,16 +342,20 @@ fn validate_server_name_available(
     server_name: &str,
 ) -> Result<(), CliError> {
     validate_saved_server_name(server_name)?;
-    validate_saved_server_reference_is_available(
-        server_store,
-        server_name,
-        "run `koshi remote list` and pick another name",
-    )
+    match server_store.find_saved_server(server_name) {
+        SavedServerLookup::NotSaved => Ok(()),
+        SavedServerLookup::Saved(_) | SavedServerLookup::Ambiguous => Err(CliError::InvalidArgs {
+            detail: format!(
+                "{server_name} already answers for a saved server; run `koshi remote list` and \
+                 pick another name"
+            ),
+        }),
+    }
 }
 
 /// The addresses `entered_addresses` names, separated by commas, when this store
-/// can give every one of them to the saved server that holds `kept_addresses`
-/// now. Whitespace around an address is dropped.
+/// can give every one of them to `edited_server`. Whitespace around an address is
+/// dropped.
 ///
 /// Example — `192.0.2.20:7654, desk.local:7654` gives two addresses.
 ///
@@ -371,12 +367,12 @@ fn validate_server_name_available(
 fn parse_entered_addresses(
     server_store: &ServerStore,
     entered_addresses: &str,
-    kept_addresses: &ServerAddresses,
+    edited_server: &SavedServer,
 ) -> Result<ServerAddresses, CliError> {
     let mut server_addresses = Vec::new();
     for entered_address in entered_addresses.split(',') {
         let server_address = entered_address.trim();
-        validate_saved_server_address_is_available(server_store, server_address, kept_addresses)?;
+        validate_saved_server_address_is_available(server_store, server_address, edited_server)?;
         server_addresses.push(server_address.to_string());
     }
     ServerAddresses::try_from(server_addresses).map_err(|addresses_error| CliError::InvalidArgs {
@@ -384,49 +380,42 @@ fn parse_entered_addresses(
     })
 }
 
-/// `Ok(())` when `server_address` is an address this store can give to a saved
-/// server, and for each of `kept_addresses`, the addresses that server holds now.
+/// `Ok(())` when `server_address` is an address `edited_server` can have beside the
+/// saved servers in `server_store`, which does not hold `edited_server`.
+///
+/// Two machines on two networks can have the same address, so an address of a
+/// saved server with another certificate fingerprint passes. Example — with
+/// `home` at `192.0.2.20:7654`, `office`, another machine, can move there.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when `server_address` is not `host:port`, naming
-/// the shape and not `server_address`, and when another saved server already
-/// answers to it by its own name or one of its addresses.
+/// the shape and not `server_address`. The same error when it is the name of a
+/// saved server, and when a saved server with the fingerprint of
+/// `edited_server`, or with none, holds it.
 fn validate_saved_server_address_is_available(
     server_store: &ServerStore,
     server_address: &str,
-    kept_addresses: &ServerAddresses,
+    edited_server: &SavedServer,
 ) -> Result<(), CliError> {
     if !is_server_address(server_address) {
         return Err(CliError::InvalidArgs {
             detail: "an address is host:port, such as laptop.local:7654".to_string(),
         });
     }
-    if kept_addresses.has_address(server_address) {
-        return Ok(());
+    let is_address_taken = server_store.saved_servers.iter().any(|other_server| {
+        other_server.server_name.as_deref() == Some(server_address)
+            || (other_server.server_addresses.has_address(server_address)
+                && !other_server.is_other_machine(edited_server))
+    });
+    if is_address_taken {
+        return Err(CliError::InvalidArgs {
+            detail: format!(
+                "{server_address} already answers for a saved server; run `koshi remote edit \
+                 {server_address}` to change it"
+            ),
+        });
     }
-    validate_saved_server_reference_is_available(
-        server_store,
-        server_address,
-        &format!("run `koshi remote edit {server_address}` to change it"),
-    )
-}
-
-/// `Ok(())` when no saved server in `server_store` answers to `server_reference`.
-///
-/// # Errors
-/// [`CliError::InvalidArgs`] naming `server_reference` and ending in `remedy` when a
-/// saved server answers to it by its own name or one of its addresses.
-fn validate_saved_server_reference_is_available(
-    server_store: &ServerStore,
-    server_reference: &str,
-    remedy: &str,
-) -> Result<(), CliError> {
-    match server_store.find_saved_server(server_reference) {
-        SavedServerLookup::NotSaved => Ok(()),
-        SavedServerLookup::Saved(_) | SavedServerLookup::Ambiguous => Err(CliError::InvalidArgs {
-            detail: format!("{server_reference} already answers for a saved server; {remedy}"),
-        }),
-    }
+    Ok(())
 }
 
 /// The one saved server `server_reference` names.

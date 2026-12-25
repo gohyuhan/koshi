@@ -3347,11 +3347,16 @@ fn export_then_import_resumes_with_the_same_sha256() {
         .try_clone()
         .expect("clone the viewer program end");
     let pattern_to_router_for_writer = pattern_to_router.clone();
+    // Each writer sends its last MiB and its end after the cut, so the stream
+    // stays open until then.
+    let (viewer_cut_sender, viewer_cut_receiver) = std::sync::mpsc::channel::<()>();
+    let (router_cut_sender, router_cut_receiver) = std::sync::mpsc::channel::<()>();
     let viewer_writer = std::thread::spawn(move || {
         let mut writer = viewer_writer_program;
-        writer
-            .write_all(&pattern_to_router_for_writer)
-            .expect("write to the router");
+        let (first_bytes, last_bytes) = pattern_to_router_for_writer.split_at(3 * 1024 * 1024);
+        writer.write_all(first_bytes).expect("write to the router");
+        viewer_cut_receiver.recv().expect("the link is cut");
+        writer.write_all(last_bytes).expect("write to the router");
         writer.shutdown(Shutdown::Write).expect("end to the router");
     });
     let router_writer_program = router_program
@@ -3360,9 +3365,10 @@ fn export_then_import_resumes_with_the_same_sha256() {
     let pattern_to_viewer_for_writer = pattern_to_viewer.clone();
     let router_writer = std::thread::spawn(move || {
         let mut writer = router_writer_program;
-        writer
-            .write_all(&pattern_to_viewer_for_writer)
-            .expect("write to the viewer");
+        let (first_bytes, last_bytes) = pattern_to_viewer_for_writer.split_at(3 * 1024 * 1024);
+        writer.write_all(first_bytes).expect("write to the viewer");
+        router_cut_receiver.recv().expect("the link is cut");
+        writer.write_all(last_bytes).expect("write to the viewer");
         writer.shutdown(Shutdown::Write).expect("end to the viewer");
     });
 
@@ -3383,6 +3389,8 @@ fn export_then_import_resumes_with_the_same_sha256() {
     old_router_engine.pause_stream_socket_io();
     engine_pair.cut_link();
     engine_pair.wait_for_router_link_drop();
+    viewer_cut_sender.send(()).expect("the viewer writer waits");
+    router_cut_sender.send(()).expect("the router writer waits");
     let carried = old_router_engine
         .export_carried_connection(std::process::id())
         .expect("the paused router engine exports");

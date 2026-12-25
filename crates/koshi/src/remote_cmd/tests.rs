@@ -185,7 +185,9 @@ fn a_listing_says_which_server_has_not_answered_the_join() {
     waiting_server.last_used_at = None;
     waiting_server.pending_join = Some(PendingJoin {
         invite_secret: ConnectionToken::from_secret("c0de"),
+        earlier_invite_secrets: Vec::new(),
         granted_token: ConnectionToken::from_secret("f00d"),
+        invite_addresses: Vec::new(),
     });
 
     assert_eq!(
@@ -475,9 +477,12 @@ fn a_name_that_is_another_record_s_address_is_refused_for_its_shape() {
     );
 }
 
-/// The addresses of a server that is not in the store: `203.0.113.9:7654`.
-fn build_other_addresses() -> ServerAddresses {
-    ServerAddresses::from_single_address("203.0.113.9:7654".to_string())
+/// The records of [`build_two_saved_server_records`] when both are the machine
+/// with the certificate fingerprint of `work`.
+fn build_two_records_of_one_machine() -> Vec<SavedServer> {
+    let mut saved_servers = build_two_saved_server_records();
+    saved_servers[1].certificate_fingerprint = saved_servers[0].certificate_fingerprint.clone();
+    saved_servers
 }
 
 #[test]
@@ -495,7 +500,7 @@ fn an_address_that_is_not_host_port_is_refused_naming_the_shape_and_not_the_answ
             validate_saved_server_address_is_available(
                 &server_store,
                 invalid_address,
-                &build_other_addresses()
+                &build_new_saved_server_record()
             )
             .expect_err("that is not an address")
             .to_string(),
@@ -505,26 +510,45 @@ fn an_address_that_is_not_host_port_is_refused_naming_the_shape_and_not_the_answ
     validate_saved_server_address_is_available(
         &server_store,
         "desk.local:7654",
-        &build_other_addresses(),
+        &build_new_saved_server_record(),
     )
     .expect("no saved server answers to that address");
 }
 
 #[test]
-fn an_address_another_record_answers_to_is_refused_naming_the_edit_command() {
-    let server_store = build_server_store(build_two_saved_server_records());
+fn an_address_of_another_record_is_refused_unless_that_record_is_another_machine() {
+    let edited_server = build_new_saved_server_record();
+    for (other_fingerprint, other_name, is_refused) in [
+        (Some("bb".repeat(32)), None, false),
+        (Some("bb".repeat(32)), Some("192.0.2.9:7654"), true),
+        (edited_server.certificate_fingerprint.clone(), None, true),
+        (None, None, true),
+    ] {
+        let server_address = other_name.unwrap_or("192.0.2.4:7654");
+        let mut other_server = build_two_saved_server_records().remove(1);
+        other_server.certificate_fingerprint = other_fingerprint;
+        other_server.server_name = other_name.map(str::to_string);
 
-    assert_eq!(
-        validate_saved_server_address_is_available(
-            &server_store,
-            "192.0.2.4:7654",
-            &build_other_addresses()
-        )
-        .expect_err("another saved server holds that address")
-        .to_string(),
-        "invalid arguments: 192.0.2.4:7654 already answers for a saved server; \
-         run `koshi remote edit 192.0.2.4:7654` to change it"
-    );
+        let address_result = validate_saved_server_address_is_available(
+            &build_server_store(vec![other_server.clone()]),
+            server_address,
+            &edited_server,
+        );
+
+        let expected_result = if is_refused {
+            Err(format!(
+                "invalid arguments: {server_address} already answers for a saved server; run \
+                 `koshi remote edit {server_address}` to change it"
+            ))
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            address_result.map_err(|address_error| address_error.to_string()),
+            expected_result,
+            "beside {other_server:?}"
+        );
+    }
 }
 
 /// A saved server named `desk` at `desk.local:7654`, expecting the
@@ -632,7 +656,7 @@ fn a_replacement_refused_after_the_record_left_puts_every_saved_server_back() {
     let mut moved_saved_server = build_two_saved_server_records().remove(0);
     moved_saved_server.server_addresses =
         ServerAddresses::from_single_address("192.0.2.4:7654".to_string());
-    let mut server_store = build_server_store(build_two_saved_server_records());
+    let mut server_store = build_server_store(build_two_records_of_one_machine());
 
     assert_eq!(
         replace_saved_server(&mut server_store, "work", &moved_saved_server)
@@ -643,9 +667,26 @@ fn a_replacement_refused_after_the_record_left_puts_every_saved_server_back() {
     );
     assert_eq!(
         server_store.saved_servers,
-        build_two_saved_server_records(),
+        build_two_records_of_one_machine(),
         "work is still saved"
     );
+}
+
+/// `home` and `office` are two machines on two networks. `office` moves to the
+/// address of `home`.
+#[test]
+fn a_record_moves_to_the_address_of_another_machine_and_both_stay_saved() {
+    let mut saved_servers = build_two_saved_server_records();
+    let shared_addresses = saved_servers[1].server_addresses.clone();
+    let mut server_store = build_server_store(saved_servers.clone());
+    saved_servers[0].server_addresses = shared_addresses;
+    let moved_saved_server = saved_servers.remove(0);
+
+    replace_saved_server(&mut server_store, "work", &moved_saved_server)
+        .expect("another machine can have the same address");
+
+    saved_servers.push(moved_saved_server);
+    assert_eq!(server_store.saved_servers, saved_servers);
 }
 
 #[test]
@@ -815,7 +856,7 @@ fn a_replacement_whose_second_address_is_taken_is_refused_and_changes_nothing() 
         "192.0.2.4:7654".to_string(),
     ])
     .expect("two addresses");
-    let mut server_store = build_server_store(build_two_saved_server_records());
+    let mut server_store = build_server_store(build_two_records_of_one_machine());
 
     assert_eq!(
         replace_saved_server(&mut server_store, "work", &moved_saved_server)
@@ -826,7 +867,7 @@ fn a_replacement_whose_second_address_is_taken_is_refused_and_changes_nothing() 
     );
     assert_eq!(
         server_store.saved_servers,
-        build_two_saved_server_records(),
+        build_two_records_of_one_machine(),
         "work is still saved"
     );
 }

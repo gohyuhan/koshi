@@ -11,7 +11,9 @@ use super::*;
 fn build_waiting_server(certificate_fingerprint: Option<String>) -> (SavedServer, PendingJoin) {
     let pending_join = PendingJoin {
         invite_secret: ConnectionToken::from_secret("the one-time secret"),
+        earlier_invite_secrets: Vec::new(),
         granted_token: ConnectionToken::from_secret("the lasting secret"),
+        invite_addresses: Vec::new(),
     };
     let saved_server = SavedServer {
         server_name: Some("desk".to_string()),
@@ -68,9 +70,12 @@ fn each_refusal_of_a_join_names_the_cause_and_the_next_step() {
 fn a_join_no_address_answers_is_unanswered_and_can_be_sent_again() {
     let (saved_server, pending_join) = build_waiting_server(Some("ab".repeat(32)));
 
-    let Err(JoinRequestError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
+    let join_outcome = request_join(&saved_server, &pending_join, DIAL_TIMEOUT_DURATION);
+
+    assert_eq!(join_outcome.invite_answers, Vec::new());
+    let Some(JoinRequestError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
         detail,
-    }))) = request_join(&saved_server, &pending_join, DIAL_TIMEOUT_DURATION)
+    }))) = join_outcome.join_error
     else {
         panic!("a closed port answers no join");
     };
@@ -82,8 +87,11 @@ fn a_join_no_address_answers_is_unanswered_and_can_be_sent_again() {
 fn a_waiting_join_of_a_server_with_no_fingerprint_is_not_dialled() {
     let (saved_server, pending_join) = build_waiting_server(None);
 
-    let Err(JoinRequestError::Unanswered(DialError::Refused(CliError::InvalidArgs { detail }))) =
-        request_join(&saved_server, &pending_join, DIAL_TIMEOUT_DURATION)
+    let join_outcome = request_join(&saved_server, &pending_join, DIAL_TIMEOUT_DURATION);
+
+    assert_eq!(join_outcome.invite_answers, Vec::new());
+    let Some(JoinRequestError::Unanswered(DialError::Refused(CliError::InvalidArgs { detail }))) =
+        join_outcome.join_error
     else {
         panic!("a server with no fingerprint is not dialled");
     };

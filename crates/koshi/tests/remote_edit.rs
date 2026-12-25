@@ -296,7 +296,9 @@ fn remote_edit_of_a_server_whose_join_is_pending_changes_the_addresses_and_dials
     let pending_server = SavedServer {
         pending_join: Some(PendingJoin {
             invite_secret: ConnectionToken::from_secret("ab".repeat(32)),
+            earlier_invite_secrets: Vec::new(),
             granted_token: ConnectionToken::from_secret("cd".repeat(32)),
+            invite_addresses: Vec::new(),
         }),
         ..build_saved_server("work", "127.0.0.1:1".to_string(), Some("0".repeat(64)))
     };

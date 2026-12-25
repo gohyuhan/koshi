@@ -600,6 +600,122 @@ fn a_refused_new_code_leaves_the_saved_server_with_the_secret_it_had() {
     assert_eq!(load_saved_server(joining_home.path()), known_server);
 }
 
+/// The answer to a code that ended.
+const CODE_ENDED: RemoteServerFrame = RemoteServerFrame::InviteRefused {
+    invite_refusal: InviteRefusal::CodeEnded,
+};
+
+/// Save `work`, a server at `server_address` with an earlier secret, under
+/// `joining_home`, with one join pending for each code of `waiting_codes`. Gives
+/// `work` as it was before the joins, and the lasting secret the joins ask for.
+fn write_server_with_waiting_codes(
+    joining_home: &Path,
+    server_address: &str,
+    waiting_codes: &[&InviteCode],
+) -> (SavedServer, ConnectionToken) {
+    let known_server = build_saved_server(
+        "work",
+        server_address.to_string(),
+        Some(waiting_codes[0].certificate_fingerprint.clone()),
+    );
+    let mut server_store = ServerStore::new();
+    server_store.saved_servers = vec![known_server.clone()];
+    for waiting_code in waiting_codes {
+        server_store.save_pending_join(waiting_code, None, SystemTime::now());
+    }
+    let pending_join = server_store.saved_servers[0]
+        .pending_join
+        .clone()
+        .expect("the join is pending");
+    write_saved_server_store(joining_home, server_store.saved_servers);
+    (known_server, pending_join.granted_token)
+}
+
+#[test]
+fn a_refused_code_joins_with_an_earlier_code_that_still_waits() {
+    let (server_address, certificate_fingerprint) =
+        spawn_scripted_remote_server(vec![vec![CODE_ENDED], vec![INVITE_REDEEMED]].into_iter());
+    let first_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+    let second_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+    let joining_home = build_short_test_directory();
+    let (known_server, granted_token) =
+        write_server_with_waiting_codes(joining_home.path(), &server_address, &[&first_code]);
+
+    assert_eq!(
+        run_piped_join(joining_home.path(), &format_code(&second_code)),
+        build_joined_output("work")
+    );
+
+    let joined_server = load_saved_server(joining_home.path());
+    assert_ne!(granted_token, known_server.connection_token);
+    assert_eq!(joined_server.connection_token, granted_token);
+    assert_eq!(joined_server.pending_join, None);
+}
+
+#[test]
+fn a_connection_sends_every_waiting_code_until_the_server_takes_one() {
+    for listing_arguments in [
+        &["list-sessions", "--remote", "work"][..],
+        &["list-sessions"][..],
+    ] {
+        let (server_address, certificate_fingerprint) = spawn_scripted_remote_server(
+            vec![
+                vec![CODE_ENDED],
+                vec![INVITE_REDEEMED],
+                vec![
+                    WELCOME,
+                    RemoteServerFrame::Sessions {
+                        session_rows: Vec::new(),
+                    },
+                ],
+            ]
+            .into_iter(),
+        );
+        let first_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+        let second_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+        let joining_home = build_short_test_directory();
+        let (_, granted_token) = write_server_with_waiting_codes(
+            joining_home.path(),
+            &server_address,
+            &[&first_code, &second_code],
+        );
+
+        let listing_output = run_koshi_under_home(joining_home.path(), listing_arguments);
+
+        assert_eq!(listing_output.standard_error, "", "{listing_arguments:?}");
+        let joined_server = load_saved_server(joining_home.path());
+        assert_eq!(joined_server.connection_token, granted_token);
+        assert_eq!(joined_server.pending_join, None);
+    }
+}
+
+#[test]
+fn a_join_whose_every_code_is_refused_names_the_new_code_and_leaves_the_server_as_it_was() {
+    let (server_address, certificate_fingerprint) = spawn_scripted_remote_server(
+        vec![
+            vec![CODE_ENDED],
+            vec![RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::UnknownCode,
+            }],
+        ]
+        .into_iter(),
+    );
+    let first_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+    let second_code = build_stand_in_code(&server_address, &certificate_fingerprint);
+    let joining_home = build_short_test_directory();
+    let (known_server, _) =
+        write_server_with_waiting_codes(joining_home.path(), &server_address, &[&first_code]);
+
+    assert_eq!(
+        run_piped_join(joining_home.path(), &format_code(&second_code)),
+        build_failed_output(
+            "this code ended; run `koshi invite` on work again",
+            CliExitCode::RuntimeAction
+        )
+    );
+    assert_eq!(load_saved_server(joining_home.path()), known_server);
+}
+
 #[test]
 fn a_connection_whose_waiting_code_is_refused_uses_the_access_the_server_gave_before() {
     let (serving_machine, invite_code) = ServingMachine::start_with_invite();
@@ -657,28 +773,50 @@ fn a_second_machine_of_one_name_gets_a_number_and_a_line_says_so() {
     assert_eq!(saved_servers[1].server_name.as_deref(), Some("desk-2"));
 }
 
+/// The machine at `server_address` saved three times: `desk-home`, a server with
+/// no name at `192.0.2.30:7654`, and `desk-tailnet`, used last.
+fn build_three_records_of_one_machine(
+    server_address: &str,
+    certificate_fingerprint: &str,
+) -> Vec<SavedServer> {
+    let build_record = |server_name: &str, record_address: &str| {
+        build_saved_server(
+            server_name,
+            record_address.to_string(),
+            Some(certificate_fingerprint.to_string()),
+        )
+    };
+    vec![
+        build_record("desk-home", server_address),
+        SavedServer {
+            server_name: None,
+            ..build_record("", "192.0.2.30:7654")
+        },
+        SavedServer {
+            last_used_at: Some(SystemTime::UNIX_EPOCH),
+            ..build_record("desk-tailnet", "192.0.2.20:7654")
+        },
+    ]
+}
+
+/// The lines that name each server of [`build_three_records_of_one_machine`] that
+/// becomes part of `desk-tailnet`.
+const MERGING_LINES: &str =
+    "desk-home is the same machine as desk-tailnet. Once desk-tailnet lets \
+    this machine in, desk-home becomes part of desk-tailnet and is no longer saved. Use \
+    desk-tailnet in its place.\n\
+    192.0.2.30:7654 is the same machine as desk-tailnet. Once desk-tailnet lets this machine in, \
+    192.0.2.30:7654 becomes part of desk-tailnet and is no longer saved. Use desk-tailnet in its \
+    place.\n";
+
 #[test]
-fn two_records_of_one_machine_become_one_and_a_line_says_so() {
+fn records_of_one_machine_become_one_and_a_line_names_each_of_them() {
     let (server_address, certificate_fingerprint) =
         spawn_scripted_remote_server(vec![vec![INVITE_REDEEMED]].into_iter());
     let joining_home = build_short_test_directory();
     write_saved_server_store(
         joining_home.path(),
-        vec![
-            build_saved_server(
-                "desk-home",
-                server_address.clone(),
-                Some(certificate_fingerprint.clone()),
-            ),
-            SavedServer {
-                last_used_at: Some(SystemTime::UNIX_EPOCH),
-                ..build_saved_server(
-                    "desk-tailnet",
-                    "192.0.2.20:7654".to_string(),
-                    Some(certificate_fingerprint.clone()),
-                )
-            },
-        ],
+        build_three_records_of_one_machine(&server_address, &certificate_fingerprint),
     );
 
     let join_output = run_piped_join(
@@ -691,14 +829,70 @@ fn two_records_of_one_machine_become_one_and_a_line_says_so() {
 
     assert_eq!(
         join_output.standard_output,
-        "desk-home is the same machine, so it is now part of desk-tailnet.\n\
-         Saved desk-tailnet. Run `koshi join --remote desk-tailnet` to open its sessions.\n"
+        format!(
+            "{MERGING_LINES}Saved desk-tailnet. Run `koshi join --remote desk-tailnet` to open \
+             its sessions.\n"
+        )
     );
     assert_eq!(
         load_saved_server(joining_home.path())
             .server_addresses
             .list_addresses(),
-        [server_address, "192.0.2.20:7654".to_string()]
+        [
+            server_address,
+            "192.0.2.20:7654".to_string(),
+            "192.0.2.30:7654".to_string()
+        ]
+    );
+}
+
+#[test]
+fn a_join_with_no_answer_names_the_records_that_a_later_connection_merges() {
+    let (server_address, certificate_fingerprint) = spawn_scripted_remote_server(
+        vec![
+            Vec::new(),
+            vec![INVITE_REDEEMED],
+            vec![
+                WELCOME,
+                RemoteServerFrame::Sessions {
+                    session_rows: Vec::new(),
+                },
+            ],
+        ]
+        .into_iter(),
+    );
+    let joining_home = build_short_test_directory();
+    write_saved_server_store(
+        joining_home.path(),
+        build_three_records_of_one_machine(&server_address, &certificate_fingerprint),
+    );
+
+    let join_output = run_piped_join(
+        joining_home.path(),
+        &format_code(&build_stand_in_code(
+            &server_address,
+            &certificate_fingerprint,
+        )),
+    );
+
+    assert_eq!(
+        join_output.exit_code,
+        Some(CliExitCode::IpcUnavailable.get_exit_code()),
+        "{join_output:?}"
+    );
+    assert_eq!(join_output.standard_output, MERGING_LINES);
+    assert_eq!(load_saved_servers(joining_home.path()).len(), 3);
+
+    run_koshi_under_home(
+        joining_home.path(),
+        &["list-sessions", "--remote", "desk-tailnet"],
+    );
+
+    assert_eq!(
+        load_saved_server(joining_home.path())
+            .server_name
+            .as_deref(),
+        Some("desk-tailnet")
     );
 }
 

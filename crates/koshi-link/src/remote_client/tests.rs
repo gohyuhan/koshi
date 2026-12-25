@@ -18,7 +18,7 @@ use koshi_ipc::wire::MaybeKnown;
 use koshi_test_support::fixtures::PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT;
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 
-use koshi_ipc::remote_servers::SERVER_STORE_FORMAT;
+use koshi_ipc::remote_servers::{PendingJoin, SERVER_STORE_FORMAT};
 
 use super::*;
 
@@ -2870,7 +2870,9 @@ fn a_handle_does_not_take_another_machine_saved_at_the_address_of_its_server() {
 fn a_waiting_join_no_address_answers_fails_the_probe_and_changes_nothing() {
     let pending_join = PendingJoin {
         invite_secret: ConnectionToken::from_secret("the one-time secret"),
+        earlier_invite_secrets: Vec::new(),
         granted_token: ConnectionToken::from_secret("the lasting secret"),
+        invite_addresses: Vec::new(),
     };
     let closed_address = find_unassigned_loopback_address().to_string();
     let saved_server = SavedServer {

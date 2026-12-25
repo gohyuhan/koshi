@@ -297,8 +297,7 @@ pub const INVITE_CODE_FORMAT: Surface = Surface {
 /// holds the one `server_address`, which becomes the only entry of the list. It
 /// also holds `last_reached_address`, the address the last connection opened on,
 /// which a server of format 1 or 2 comes without.
-/// So does `pending_join`, the use of an invite code that the server has not
-/// answered yet.
+/// So does `pending_join`, the invite codes that the server has not answered yet.
 pub const SAVED_SERVER_FORMAT: Surface = Surface {
     surface_name: "saved server file format",
     minimum_version: 1,

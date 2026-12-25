@@ -28,7 +28,7 @@ use koshi_link::remote_client::{
     read_piped_invite_code, update_saved_server_store, DialError, PendingJoinError,
 };
 
-use crate::output::{self, JoinNameChanges, JoinNextStep};
+use crate::output::{self, JoinNextStep};
 
 #[cfg(test)]
 mod tests;
@@ -90,6 +90,11 @@ pub fn parse_previous_attach_arguments(
 /// standard output are terminals. Without them the server is saved, and one line
 /// names the command that opens its sessions.
 ///
+/// When this machine saved that machine more than once, one line for each other
+/// saved server is printed before the connection starts. It says that this saved
+/// server becomes part of the joined one, also when a later connection finishes
+/// the join.
+///
 /// # Errors
 /// [`CliError::InvalidArgs`] for a `typed_address` that is no address and for
 /// input that ends before a whole code. [`CliError::Runtime`] for a text that is
@@ -122,7 +127,7 @@ pub fn run_join_with_invite(
                 .to_string(),
         });
     }
-    let (joined_server, name_changes) = join_server(&invite_code, typed_address)?;
+    let (joined_server, held_server_name) = join_server(&invite_code, typed_address)?;
     let server_label = format_saved_server_label(&joined_server);
     let is_terminal_present = is_input_terminal && io::stdout().is_terminal();
     let join_next_step = if is_terminal_present {
@@ -132,7 +137,7 @@ pub fn run_join_with_invite(
     };
     print!(
         "{}",
-        output::render_joined_server(&server_label, &name_changes, join_next_step)
+        output::render_joined_server(&server_label, held_server_name.as_deref(), join_next_step)
     );
     if !is_terminal_present {
         return Ok(());
@@ -159,58 +164,64 @@ fn is_code_of_this_machine(invite_code: &InviteCode) -> bool {
         })
 }
 
-/// Save the server of `invite_code` and use the code there. Gives the server as
-/// it is saved then, and what the join changed about the saved names.
+/// Save the server of `invite_code`, print the saved servers that become part of
+/// it, and use the code there. Gives the server as it is saved then, and the name
+/// the code asked for when another saved server holds it.
 ///
 /// # Errors
 /// As [`run_join_with_invite`] states.
 fn join_server(
     invite_code: &InviteCode,
     typed_address: Option<&str>,
-) -> Result<(SavedServer, JoinNameChanges), CliError> {
-    let (pending_server, merged_server_names) = update_saved_server_store(|server_store| {
-        let mut merged_server_names = list_server_names(server_store);
+) -> Result<(SavedServer, Option<String>), CliError> {
+    let (pending_server, merging_server_labels) = update_saved_server_store(|server_store| {
         let pending_server =
             server_store.save_pending_join(invite_code, typed_address, SystemTime::now());
-        let kept_server_names = list_server_names(server_store);
-        merged_server_names.retain(|server_name| !kept_server_names.contains(server_name));
-        Ok((pending_server, merged_server_names))
+        let merging_server_labels = list_other_servers_of_machine(server_store, &pending_server);
+        Ok((pending_server, merging_server_labels))
     })?;
+    let pending_server_label = format_saved_server_label(&pending_server);
+    for merging_server_label in &merging_server_labels {
+        print!(
+            "{}",
+            output::render_merging_server(merging_server_label, &pending_server_label)
+        );
+    }
     let wanted_server_name = invite_code.get_server_name();
     let held_server_name = (pending_server.is_saved_by_pending_join()
         && pending_server.server_name.as_ref() != Some(&wanted_server_name))
     .then_some(wanted_server_name);
     let mut dial_progress_line = ProgressLine::from_stderr();
     dial_progress_line.show_text(&format_dial_stage_text(DialStage::Connecting {
-        server_label: &format_saved_server_label(&pending_server),
+        server_label: &pending_server_label,
     }));
     let join_result = complete_pending_join(&pending_server, None);
     drop(dial_progress_line);
     match join_result {
-        Ok(joined_server) => Ok((
-            joined_server,
-            JoinNameChanges {
-                held_server_name,
-                merged_server_names,
-            },
-        )),
+        Ok(joined_server) => Ok((joined_server, held_server_name)),
         Err(PendingJoinError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
             detail,
         }))) => Err(CliError::IpcUnavailable {
-            detail: output::render_unanswered_join(
-                &detail,
-                &format_saved_server_label(&pending_server),
-            ),
+            detail: output::render_unanswered_join(&detail, &pending_server_label),
         }),
         Err(pending_join_error) => Err(DialError::from(pending_join_error).into()),
     }
 }
 
-/// The name of each server of `server_store` that has one, in store order.
-fn list_server_names(server_store: &ServerStore) -> Vec<String> {
+/// The label ([`format_saved_server_label`]) of each other record of
+/// `server_store` with the certificate fingerprint of `saved_server`, in store
+/// order.
+fn list_other_servers_of_machine(
+    server_store: &ServerStore,
+    saved_server: &SavedServer,
+) -> Vec<String> {
     server_store
         .saved_servers
         .iter()
-        .filter_map(|saved_server| saved_server.server_name.clone())
+        .filter(|other_server| {
+            other_server.certificate_fingerprint == saved_server.certificate_fingerprint
+                && *other_server != saved_server
+        })
+        .map(format_saved_server_label)
         .collect()
 }

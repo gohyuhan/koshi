@@ -1468,9 +1468,18 @@ Saved desk. Run `koshi join --remote desk` to open its sessions.
 
 The server is saved under the host name in the code. If another saved server has
 that name, the new one gets a number, and a line says so: `Another saved server is
-named desk, so this one is desk-2.` A machine that is already saved keeps its name
-and gets the addresses of the code too. If one machine was saved twice, the two
-become one: `desk-home is the same machine, so it is now part of desk.`
+named desk, so this one is desk-2.` A machine that is already saved keeps its name.
+Once that machine lets this one in, the saved server gets the addresses of the code
+too, and every other saved server with the same certificate becomes part of it with
+its addresses, up to 16 in all. The other one is then no longer saved, and its name
+no longer works. koshi says so before it connects:
+
+```text
+desk-home is the same machine as desk. Once desk lets this machine in, desk-home becomes part of desk and is no longer saved. Use desk in its place.
+Saved desk. Run `koshi join --remote desk` to open its sessions.
+```
+
+A refused code changes no saved server.
 
 `--remote <ADDRESS>` beside `--invite` gives one more address where that machine
 answers, as `host:port`. Use it when none of the addresses in the code reaches the
@@ -1482,7 +1491,9 @@ No person sees or copies the secret. A device that
 joins again with a new code gets a new secret, and its earlier grant ends.
 
 If that machine does not answer, this one keeps the code. The next connection to
-the server finishes the join, and so does `koshi join --invite` with the same code:
+the server finishes the join, and so does `koshi join --invite` with the same code.
+With another code, this machine keeps both, up to 16, and joins with the first one
+that machine takes:
 
 ```text
 koshi: IPC unavailable: desk could not be reached: 192.0.2.20:7654 timed out; desk.local:7654 timed out. check that the machine is up and that both machines share a network, a VPN or Tailscale, or that one address is public. if that machine runs a firewall, allow koshi in it
@@ -1599,7 +1610,9 @@ updated work at 192.0.2.20:7654, 100.101.102.103:7654.
 With one address, the `answered` line is left out. A server whose join waits for
 its answer is not dialled, and the join still waits. An address given twice, a 17th
 address, and an address that is not `host:port` are refused, and the question is
-asked again.
+asked again. Two machines can have the same address on two networks, such as
+`192.168.1.10:7654` at home and at the office. An address of another saved server
+is refused only when that server has the same certificate or none.
 
 If the server does not pass the check, the last question is whether to save the
 change anyway:
@@ -1616,7 +1629,7 @@ Answering anything else prints `nothing was saved.` and writes nothing.
 An answer with the shape of a secret is never printed back. The shape of a secret
 is 64 lowercase hex characters, with or without spaces around them. Of the other
 refused answers, only three are printed back: a name with the `host:port` shape, a
-name or an address that another saved server already answers to, and an address
+name or an address that another saved server already holds, and an address
 given twice. A name with the shape of a secret is refused:
 
 ```text

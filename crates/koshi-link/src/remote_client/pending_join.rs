@@ -2,16 +2,17 @@
 //! one-time secret and the hash of the lasting secret this machine made, and
 //! the saved-server store gets the answer.
 //!
-//! The join stays pending in the store until an answer arrives. Every send of
-//! one join names the same lasting secret, and the server gives the same answer
-//! to each of them. A link that drops at any point leaves a join that the next
-//! connection to that server finishes.
+//! A code stays pending in the store until its answer arrives. Every code and
+//! every send of one join names the same lasting secret. A link that drops at
+//! any point leaves a join that the next connection to that server finishes. A
+//! refusal drops the one code it answers, and the other codes stay pending.
 
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_invites::InviteRefusal;
-use koshi_ipc::remote_servers::{JoinSettlement, PendingJoin, SavedServer};
+use koshi_ipc::remote_servers::{InviteAnswer, JoinSettlement, PendingJoin, SavedServer};
 use koshi_ipc::remote_tokens::hash_connection_token;
 use koshi_ipc::remote_wire::{
     self, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
@@ -53,35 +54,43 @@ impl From<PendingJoinError> for DialError {
     }
 }
 
-/// Why one send of a join settled nothing or was refused.
+/// Why the codes of a join gave this machine no secret.
 #[derive(Debug)]
 pub(super) enum JoinRequestError {
-    /// No answer arrived.
+    /// A code got no answer.
     Unanswered(DialError),
-    /// The server could not save the grant. The code still works.
-    NotSaved(CliError),
-    /// The code lets this machine in no more.
+    /// The server refused every code, or could not save the grant.
     Refused(CliError),
+}
+
+/// What sending the codes of a pending join gave.
+#[derive(Debug)]
+pub(super) struct JoinRequestOutcome {
+    /// The answer to each code the server answered, in the order they were sent.
+    pub(super) invite_answers: Vec<InviteAnswer>,
+    /// `None` when the server admits this machine.
+    pub(super) join_error: Option<JoinRequestError>,
 }
 
 /// Finish the join that is pending in `saved_server`, and give the saved server
 /// as the store holds it then. A server with no pending join comes back as it
 /// is, with nothing dialled.
 ///
-/// The answer goes to the store in one write
+/// The codes are sent one after another, the newest one first, until the server
+/// gives a grant. Their answers go to the store in one write
 /// ([`settle_pending_join`](koshi_ipc::remote_servers::ServerStore::settle_pending_join)).
-/// A refused join that saved the server removes the server.
+/// A join whose last code is refused removes the server it saved.
 ///
-/// The connection opens and answers within [`DIAL_TIMEOUT_DURATION`], and the
-/// store's lock is waited for within [`STORE_LOCK_TIMEOUT_DURATION`]. With a
-/// `deadline`, neither wait goes past it. An answer that does not reach the
-/// store leaves the join pending.
+/// All the codes are answered within [`DIAL_TIMEOUT_DURATION`], and the store's
+/// lock is waited for within [`STORE_LOCK_TIMEOUT_DURATION`]. With a `deadline`,
+/// neither wait goes past it. An answer that does not reach the store leaves its
+/// code pending.
 ///
 /// # Errors
-/// [`PendingJoinError::Unanswered`] when the dial gave no answer, or an answer
+/// [`PendingJoinError::Unanswered`] when a dial gave no answer, or an answer
 /// that is none to a join, and when the store could not be updated.
-/// [`PendingJoinError::Refused`] for a refusal of the code, and when the server
-/// could not save the grant.
+/// [`PendingJoinError::Refused`] for a refusal of every code, and when the
+/// server could not save the grant.
 pub fn complete_pending_join(
     saved_server: &SavedServer,
     deadline: Option<Instant>,
@@ -89,51 +98,65 @@ pub fn complete_pending_join(
     let Some(pending_join) = &saved_server.pending_join else {
         return Ok(saved_server.clone());
     };
-    let (join_settlement, join_refusal) = match request_join(
+    let JoinRequestOutcome {
+        invite_answers,
+        join_error,
+    } = request_join(
         saved_server,
         pending_join,
         compute_wait_until(deadline, DIAL_TIMEOUT_DURATION),
-    ) {
-        Ok(join_settlement) => (join_settlement, None),
-        Err(JoinRequestError::Refused(refusal)) => (JoinSettlement::Refused, Some(refusal)),
-        Err(JoinRequestError::Unanswered(dial_error)) => {
-            return Err(PendingJoinError::Unanswered(dial_error))
-        }
-        Err(JoinRequestError::NotSaved(refusal)) => {
-            return Err(PendingJoinError::Refused {
-                refusal,
-                earlier_server: (!saved_server.is_saved_by_pending_join())
-                    .then(|| Box::new(saved_server.clone())),
-            })
-        }
+    );
+    let settled_server = if invite_answers.is_empty() {
+        Some(saved_server.clone())
+    } else {
+        save_invite_answers(&pending_join.granted_token, invite_answers, deadline)
+            .map_err(|store_error| PendingJoinError::Unanswered(DialError::Refused(store_error)))?
     };
-    let settled_server = resolve_private_data_directory()
-        .and_then(|private_data_directory| {
-            update_saved_server_store_in_directory(
-                &private_data_directory,
-                compute_wait_until(deadline, STORE_LOCK_TIMEOUT_DURATION),
-                |saved_server_store| {
-                    Ok(saved_server_store.settle_pending_join(pending_join, join_settlement))
-                },
-            )
-        })
-        .map_err(|store_error| PendingJoinError::Unanswered(DialError::Refused(store_error)))?;
-    match (join_refusal, settled_server) {
-        (None, Some(settled_server)) => Ok(settled_server),
-        (None, None) => Err(PendingJoinError::Unanswered(DialError::Refused(
-            CliError::Runtime {
+    match join_error {
+        None => settled_server.ok_or_else(|| {
+            PendingJoinError::Unanswered(DialError::Refused(CliError::Runtime {
                 detail: format!(
                     "{} was forgotten or changed while it let this machine in; run `koshi invite` \
                      there again, then `koshi join --invite` here",
                     format_saved_server_label(saved_server)
                 ),
-            },
-        ))),
-        (Some(refusal), settled_server) => Err(PendingJoinError::Refused {
+            }))
+        }),
+        Some(JoinRequestError::Unanswered(dial_error)) => {
+            Err(PendingJoinError::Unanswered(dial_error))
+        }
+        Some(JoinRequestError::Refused(refusal)) => Err(PendingJoinError::Refused {
             refusal,
-            earlier_server: settled_server.map(Box::new),
+            earlier_server: settled_server
+                .filter(|settled_server| !settled_server.is_saved_by_pending_join())
+                .map(Box::new),
         }),
     }
+}
+
+/// Put `invite_answers`, the answers to the join that asks for `granted_token`,
+/// in the saved-server store in one write, and give the record as it is after
+/// the last one. The wait for the store's lock ends at `deadline`.
+///
+/// # Errors
+/// What [`update_saved_server_store_in_directory`] gives.
+fn save_invite_answers(
+    granted_token: &ConnectionToken,
+    invite_answers: Vec<InviteAnswer>,
+    deadline: Option<Instant>,
+) -> Result<Option<SavedServer>, CliError> {
+    update_saved_server_store_in_directory(
+        &resolve_private_data_directory()?,
+        compute_wait_until(deadline, STORE_LOCK_TIMEOUT_DURATION),
+        |saved_server_store| {
+            let mut settled_server = None;
+            for invite_answer in invite_answers {
+                settled_server =
+                    saved_server_store.settle_pending_join(granted_token, invite_answer);
+            }
+            Ok(settled_server)
+        },
+    )
 }
 
 /// How long a wait of at most `longest_wait_duration` can take from this moment
@@ -172,21 +195,93 @@ pub fn prepare_saved_server(
     }
 }
 
-/// Send `pending_join` to `saved_server` once and read the answer. Reads and
-/// writes no file.
+/// Send the codes of `pending_join` to `saved_server`, the newest one first, each
+/// on a connection of its own, until the server gives a grant. Reads and writes
+/// no file.
 ///
-/// `dial_timeout` bounds the connection.
+/// After a refused code, and after one whose earlier secret stands, the next code
+/// is sent. A code with no answer, and a grant the server could not save, end the
+/// sends.
 ///
-/// # Errors
-/// [`JoinRequestError`] as its variants state.
+/// `dial_timeout` bounds all the connections together.
+///
+/// The error for refused codes is the refusal of the newest one. There is no
+/// error when a code gave a grant, and when every code was answered and the
+/// earlier secret stands for one of them.
 pub(super) fn request_join(
     saved_server: &SavedServer,
     pending_join: &PendingJoin,
     dial_timeout: Duration,
-) -> Result<JoinSettlement, JoinRequestError> {
+) -> JoinRequestOutcome {
+    let dial_deadline = Instant::now() + dial_timeout;
+    let mut invite_answers = Vec::new();
+    let mut newest_refusal = None;
+    let mut has_standing_secret = false;
+    for invite_secret in pending_join.list_invite_secrets() {
+        let join_settlement = match send_invite_secret(
+            saved_server,
+            pending_join,
+            invite_secret,
+            dial_deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(join_settlement) => join_settlement,
+            Err(InviteRequestError::CodeRefused(refusal)) => {
+                newest_refusal.get_or_insert(refusal);
+                JoinSettlement::Refused
+            }
+            Err(InviteRequestError::JoinFailed(join_error)) => {
+                return JoinRequestOutcome {
+                    invite_answers,
+                    join_error: Some(join_error),
+                }
+            }
+        };
+        let is_granted = matches!(join_settlement, JoinSettlement::Granted { .. });
+        has_standing_secret |= join_settlement == JoinSettlement::EarlierSecretStands;
+        invite_answers.push(InviteAnswer {
+            invite_secret: invite_secret.clone(),
+            join_settlement,
+        });
+        if is_granted {
+            return JoinRequestOutcome {
+                invite_answers,
+                join_error: None,
+            };
+        }
+    }
+    JoinRequestOutcome {
+        invite_answers,
+        join_error: newest_refusal
+            .filter(|_| !has_standing_secret)
+            .map(JoinRequestError::Refused),
+    }
+}
+
+/// Why one send of one code gave this machine nothing.
+enum InviteRequestError {
+    /// The code lets this machine in no more.
+    CodeRefused(CliError),
+    /// The code can still work, and no other code is sent.
+    JoinFailed(JoinRequestError),
+}
+
+/// Send the code with `invite_secret` to `saved_server` once and read the answer.
+/// `dial_timeout` bounds the connection.
+///
+/// # Errors
+/// [`InviteRequestError`] as its variants state.
+fn send_invite_secret(
+    saved_server: &SavedServer,
+    pending_join: &PendingJoin,
+    invite_secret: &ConnectionToken,
+    dial_timeout: Duration,
+) -> Result<JoinSettlement, InviteRequestError> {
+    let build_unanswered_error = |dial_error: DialError| {
+        InviteRequestError::JoinFailed(JoinRequestError::Unanswered(dial_error))
+    };
     let server_label = format_saved_server_label(saved_server);
     let Some(certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref() else {
-        return Err(JoinRequestError::Unanswered(DialError::Refused(
+        return Err(build_unanswered_error(DialError::Refused(
             build_missing_fingerprint_error(&server_label),
         )));
     };
@@ -197,7 +292,7 @@ pub(super) fn request_join(
         &RemoteClientFrame::RedeemInvite {
             minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
             maximum_remote_version: REMOTE_PROTOCOL_VERSION,
-            invite_secret: pending_join.invite_secret.clone(),
+            invite_secret: invite_secret.clone(),
             device_name: get_local_hostname().unwrap_or_default(),
             granted_token_hash: hash_connection_token(&pending_join.granted_token),
             previous_token_hash: (!saved_server.is_saved_by_pending_join())
@@ -208,9 +303,7 @@ pub(super) fn request_join(
         None,
         || {},
     )
-    .map_err(|ipc_error| {
-        JoinRequestError::Unanswered(classify_dial_failure(ipc_error, &server_label))
-    })?;
+    .map_err(|ipc_error| build_unanswered_error(classify_dial_failure(ipc_error, &server_label)))?;
     match opened_connection.opening_answer {
         RemoteServerFrame::InviteRedeemed { .. } => Ok(JoinSettlement::Granted {
             reached_address: opened_connection.reached_address,
@@ -221,13 +314,12 @@ pub(super) fn request_join(
         } => Ok(JoinSettlement::EarlierSecretStands),
         RemoteServerFrame::InviteRefused {
             invite_refusal: InviteRefusal::JoinNotSaved,
-        } => Err(JoinRequestError::NotSaved(build_join_refusal(
-            &InviteRefusal::JoinNotSaved,
-            &server_label,
+        } => Err(InviteRequestError::JoinFailed(JoinRequestError::Refused(
+            build_join_refusal(&InviteRefusal::JoinNotSaved, &server_label),
         ))),
-        RemoteServerFrame::InviteRefused { invite_refusal } => Err(JoinRequestError::Refused(
-            build_join_refusal(&invite_refusal, &server_label),
-        )),
+        RemoteServerFrame::InviteRefused { invite_refusal } => Err(
+            InviteRequestError::CodeRefused(build_join_refusal(&invite_refusal, &server_label)),
+        ),
         unexpected_answer => {
             let dial_error = match validate_remote_server_answer(
                 &opened_connection.reached_address,
@@ -241,7 +333,7 @@ pub(super) fn request_join(
                     ),
                 }),
             };
-            Err(JoinRequestError::Unanswered(dial_error))
+            Err(build_unanswered_error(dial_error))
         }
     }
 }

@@ -896,7 +896,9 @@ fn a_call_ends_at_its_deadline_while_a_server_with_a_pending_join_does_not_answe
         ),
         pending_join: Some(PendingJoin {
             invite_secret: ConnectionToken::generate(),
+            earlier_invite_secrets: Vec::new(),
             granted_token: ConnectionToken::generate(),
+            invite_addresses: Vec::new(),
         }),
         ..make_saved_server(Some(TEST_FINGERPRINT.to_string()))
     };

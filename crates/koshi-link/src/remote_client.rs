@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 use fs4::{FileExt, TryLockError};
 
 use self::dial_stage::{format_dial_stage_text, DialStage};
-use self::pending_join::{request_join, JoinRequestError};
+use self::pending_join::{request_join, JoinRequestError, JoinRequestOutcome};
 use crate::progress_line::ProgressLine;
 
 use koshi_core::action::ActionReference;
@@ -54,7 +54,7 @@ use koshi_ipc::protocol::{
 };
 use koshi_ipc::remote_migration::migrate_saved_server_file;
 use koshi_ipc::remote_servers::{
-    resolve_server_store_lock_path, resolve_server_store_path, JoinSettlement, PendingJoin,
+    resolve_server_store_lock_path, resolve_server_store_path, InviteAnswer, JoinSettlement,
     SavedServer, SavedServerLookup, ServerAddresses, ServerStore,
 };
 use koshi_ipc::remote_wire::{
@@ -2402,7 +2402,7 @@ pub fn list_saved_server_session_rows() -> Vec<(String, RemoteSessionRow)> {
 /// cannot be read reads as no saved servers.
 ///
 /// What the answers change in the store ([`ReachStoreChange`]) is saved in one
-/// write, as [`update_store_without_waiting`] writes it. A join whose answer is
+/// write, as [`update_store_without_waiting`] writes it. A code whose answer is
 /// not saved stays pending.
 #[must_use]
 fn reach_all_saved_servers(reach_timeout: Duration) -> Vec<Reach> {
@@ -2476,12 +2476,12 @@ fn reach_all_saved_servers(reach_timeout: Duration) -> Vec<Reach> {
 /// What the answer of one saved server changes in the saved-server store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReachStoreChange {
-    /// The server answered the join that was pending in its record.
-    JoinSettled {
-        /// The join.
-        pending_join: PendingJoin,
-        /// The answer.
-        join_settlement: JoinSettlement,
+    /// The server answered one code of the join that was pending in its record.
+    InviteAnswered {
+        /// The lasting secret the join asks for.
+        granted_token: ConnectionToken,
+        /// The code and its answer.
+        invite_answer: InviteAnswer,
     },
     /// The server answered at another address than the one its dial started
     /// with.
@@ -2497,11 +2497,11 @@ impl ReachStoreChange {
     /// Put this change in `saved_server_store`, which is not written.
     fn apply_to_store(self, saved_server_store: &mut ServerStore) {
         match self {
-            ReachStoreChange::JoinSettled {
-                pending_join,
-                join_settlement,
+            ReachStoreChange::InviteAnswered {
+                granted_token,
+                invite_answer,
             } => {
-                saved_server_store.settle_pending_join(&pending_join, join_settlement);
+                saved_server_store.settle_pending_join(&granted_token, invite_answer);
             }
             ReachStoreChange::AddressReached {
                 certificate_fingerprint,
@@ -2557,9 +2557,9 @@ fn complete_reach_results(
 
 /// Ask one saved server for its sessions, presenting the secret its record
 /// holds as [`connect_remote_server`] does with the record's name, else its
-/// first address. A join that is pending in the record is sent first
-/// ([`request_join`]). When the join is refused, the server is asked with the
-/// secret of its earlier grant, if the record holds one.
+/// first address. The codes of a join that is pending in the record are sent
+/// first ([`request_join`]). When every code is refused, the server is asked with
+/// the secret of its earlier grant, if the record holds one.
 ///
 /// Gives the answer, and what it changes in the store. Writes no file.
 ///
@@ -2595,34 +2595,32 @@ fn probe_saved_server(
     if let Some(pending_join) = &saved_server_record.pending_join {
         let has_earlier_secret = !saved_server_record.is_saved_by_pending_join();
         let remaining_wait_duration = reach_deadline.saturating_duration_since(Instant::now());
-        let (join_settlement, join_refusal) =
-            match request_join(saved_server_record, pending_join, remaining_wait_duration) {
-                Ok(join_settlement) => (Some(join_settlement), None),
-                Err(JoinRequestError::Refused(refusal)) => {
-                    (Some(JoinSettlement::Refused), Some(refusal))
-                }
-                Err(JoinRequestError::NotSaved(refusal)) => (None, Some(refusal)),
-                Err(JoinRequestError::Unanswered(dial_error)) => {
-                    return (
-                        build_failed_reach(server_label, dial_error.into()),
-                        store_changes,
-                    )
-                }
-            };
-        if matches!(join_settlement, Some(JoinSettlement::Granted { .. })) {
+        let JoinRequestOutcome {
+            invite_answers,
+            join_error,
+        } = request_join(saved_server_record, pending_join, remaining_wait_duration);
+        let is_granted = invite_answers.iter().any(|invite_answer| {
+            matches!(
+                invite_answer.join_settlement,
+                JoinSettlement::Granted { .. }
+            )
+        });
+        if is_granted {
             connection_token = &pending_join.granted_token;
         }
-        store_changes.extend(join_settlement.map(|join_settlement| {
-            ReachStoreChange::JoinSettled {
-                pending_join: pending_join.clone(),
-                join_settlement,
+        store_changes.extend(invite_answers.into_iter().map(|invite_answer| {
+            ReachStoreChange::InviteAnswered {
+                granted_token: pending_join.granted_token.clone(),
+                invite_answer,
             }
         }));
-        if let Some(join_refusal) = join_refusal.filter(|_| !has_earlier_secret) {
-            return (
-                build_failed_reach(server_label, join_refusal),
-                store_changes,
-            );
+        let reach_error = match join_error {
+            Some(JoinRequestError::Unanswered(dial_error)) => Some(dial_error.into()),
+            Some(JoinRequestError::Refused(refusal)) if !has_earlier_secret => Some(refusal),
+            Some(JoinRequestError::Refused(_)) | None => None,
+        };
+        if let Some(reach_error) = reach_error {
+            return (build_failed_reach(server_label, reach_error), store_changes);
         }
     }
     let remaining_wait_duration = reach_deadline.saturating_duration_since(Instant::now());
