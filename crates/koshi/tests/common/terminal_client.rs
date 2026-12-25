@@ -16,7 +16,7 @@ use super::{
     WAIT_DURATION,
 };
 
-/// The bytes `koshi attach` writes to its terminal when it enters its modes.
+/// The bytes `koshi join` writes to its terminal when it enters its modes.
 pub const APPLICATION_MODE_SETUP_BYTES: &[u8] =
     b"\x1b[?1049h\x1b[?7l\x1b[>31u\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
 

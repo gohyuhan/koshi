@@ -403,7 +403,7 @@ fn the_overview_reports_where_each_client_connected_from() {
             .map(|client_record| client_record.origin)
     };
 
-    // `koshi share` reads this row and nothing else to decide whether the
+    // `koshi invite` reads this row and nothing else to decide whether the
     // client that typed it is on this machine.
     assert_eq!(
         find_client_origin(local_client_id),

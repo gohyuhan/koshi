@@ -16,6 +16,7 @@ koshi-ipc.workspace = true
 koshi-layout.workspace = true
 koshi-observability.workspace = true
 koshi-paths.workspace = true
+koshi-pty.workspace = true
 koshi-runtime.workspace = true
 koshi-storage.workspace = true
 notify = "9.0.0"
@@ -33,6 +34,9 @@ tempfile.workspace = true
 
 [target."cfg(unix)".dependencies]
 libc.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [lints]
 workspace = true

@@ -19,7 +19,7 @@
 //! The port is the port of every address. The code holds no end time: the
 //! server's clock decides when an invite ends.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -34,7 +34,7 @@ use crate::remote_servers::MAX_SERVER_ADDRESS_COUNT;
 use crate::transfer::parse_digest_hex;
 
 /// The text in front of the format number of every invite code.
-const INVITE_CODE_PREFIX: &str = "koshi-invite/";
+pub const INVITE_CODE_PREFIX: &str = "koshi-invite/";
 
 /// How many bytes of the sha256 end the payload of a code.
 const CHECKSUM_BYTE_COUNT: usize = 4;
@@ -139,6 +139,34 @@ impl InviteCode {
             INVITE_CODE_FORMAT.maximum_version,
             URL_SAFE_NO_PAD.encode(&payload_bytes)
         ))
+    }
+
+    /// The addresses of the server, each as `host:port`, in the order of the
+    /// code.
+    ///
+    /// Example: port 7654 with `192.0.2.20`, `2001:db8::20` and `desk.local`
+    /// gives `192.0.2.20:7654`, `[2001:db8::20]:7654` and `desk.local:7654`.
+    #[must_use]
+    pub fn list_server_addresses(&self) -> Vec<String> {
+        self.invite_addresses
+            .iter()
+            .map(|invite_address| match invite_address {
+                InviteAddress::IpAddress(ip_address) => {
+                    SocketAddr::new(*ip_address, self.port).to_string()
+                }
+                InviteAddress::HostName(host_name) => format!("{host_name}:{}", self.port),
+            })
+            .collect()
+    }
+
+    /// The name of the server: its host name, else its first address without
+    /// the port, such as `192.0.2.20`.
+    #[must_use]
+    pub fn get_server_name(&self) -> String {
+        match (&self.host_name, &self.invite_addresses[0]) {
+            (Some(host_name), _) | (None, InviteAddress::HostName(host_name)) => host_name.clone(),
+            (None, InviteAddress::IpAddress(ip_address)) => ip_address.to_string(),
+        }
     }
 
     /// Whether the port, the host name and the addresses keep the rules their

@@ -5,20 +5,20 @@
 //! ends:
 //!
 //! - A killed server writes no frame, and the read fails with `ipc peer
-//!   disconnected`. A `koshi attach` client prints `the session ended
+//!   disconnected`. A `koshi join` client prints `the session ended
 //!   unexpectedly` and exits with the runtime-action code.
 //! - A session that `koshi kill-session` ends writes [`SessionEvent::Quit`] on
 //!   every attached stream.
-//! - A `koshi detach --all` ends a `koshi attach` client with exit code `0`.
+//! - A `koshi detach --all` ends a `koshi join` client with exit code `0`.
 //! - With `auto-close-session #true`, the session server process ends when its
 //!   last client leaves. With the default, it keeps running.
-//! - A `koshi attach` client on a terminal ignores `SIGTSTP`, `SIGTTIN` and
+//! - A `koshi join` client on a terminal ignores `SIGTSTP`, `SIGTTIN` and
 //!   `SIGTTOU`. When it gets `SIGTERM`, it writes the terminal mode cleanup
 //!   last, then ends by `SIGTERM`.
 //!
 //! Each test serves its own temporary runtime directory, and starts every
 //! `koshi` process under its own temporary home. The tests that start `koshi
-//! attach` or write a `koshi.kdl` run on Unix only.
+//! join` or write a `koshi.kdl` run on Unix only.
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -56,18 +56,18 @@ use common::{
 use common::{build_short_test_directory, start_session_server_under_home};
 
 /// Start the `koshi` binary as a client attaching to `session_id`, the way a
-/// user types `koshi attach <id>`.
+/// user types `koshi join <id>`.
 #[cfg(unix)]
 fn start_attaching_client(home_directory: &Path, session_id: SessionId) -> RunningClient {
     let child_process = build_koshi_command_under_home(home_directory)
-        .arg("attach")
+        .arg("join")
         .arg(session_id.to_string())
         .spawn()
         .expect("the koshi binary starts");
     RunningClient { child_process }
 }
 
-/// The bytes `koshi attach` writes to its terminal when it leaves its modes.
+/// The bytes `koshi join` writes to its terminal when it leaves its modes.
 #[cfg(unix)]
 const APPLICATION_MODE_CLEANUP_BYTES: &[u8] =
     b"\x1b]72;t=A\x1b\\\x1b[>0s\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[<1u\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0 q";
@@ -130,7 +130,7 @@ fn a_killed_session_server_ends_the_attaching_client_with_the_death_message() {
         format!(
             "koshi: the session ended unexpectedly\n  \
              run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi attach {session_id}`\n"
+             reattach with `koshi join {session_id}`\n"
         )
     );
 }
@@ -368,7 +368,7 @@ fn a_kill_session_ends_every_attached_stream_with_the_quit_frame() {
 }
 
 /// The default leaves the session server running with nothing attached, which is
-/// what makes `koshi attach` able to rejoin it.
+/// what makes `koshi join` able to rejoin it.
 #[cfg(unix)]
 #[test]
 fn a_session_server_outlives_its_last_client_by_default() {
@@ -412,7 +412,7 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     wait_for_session_server(&runtime_directory, session_id);
     let mut terminal_attaching_client = start_terminal_koshi_command(
         home_directory.path(),
-        &["attach", &session_id.to_string()],
+        &["join", &session_id.to_string()],
         &[],
     );
     // The client starts its signal watch before it writes its terminal modes.

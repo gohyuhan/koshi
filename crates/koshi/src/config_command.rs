@@ -145,7 +145,7 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "koshi.kdl",
         "unset",
         "IP address and port the remote listener binds to, such as 192.0.2.20:7654. Setting \
-         it opens nothing; `koshi share open` opens the port, and moves an open port to a \
+         it opens nothing; `koshi invite` opens the port, and moves an open port to a \
          changed address. The router also reads it when it starts.",
     ),
     build_config_field_help(

@@ -916,10 +916,10 @@ fn the_overview_wire_shape_belongs_to_this_protocol_version() {
 
 #[test]
 fn the_plane_a_remote_client_reaches_names_no_token_verb() {
-    // `GrantToken`, `RevokeToken` and `ListTokens` are request kinds of the
+    // `CreateInvite`, `RevokeToken` and `ListTokens` are request kinds of the
     // router's plane and of no other. A remote client speaks the session
     // plane only.
-    for verb in ["GrantToken", "RevokeToken", "ListTokens"] {
+    for verb in ["CreateInvite", "RevokeToken", "ListTokens"] {
         assert!(
             RouterRequestKind::VARIANTS.contains(&verb),
             "{verb} is a control-plane verb"

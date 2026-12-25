@@ -37,7 +37,7 @@ applies at once, except these:
 - A pane started while `pane-clipboard-writes` did not allow writes runs the
   real clipboard tools until it ends. Its `OSC 52` copies follow the change at
   once.
-- The router reads `remote-listen` when it starts. `koshi share open` applies a
+- The router reads `remote-listen` when it starts. `koshi invite` applies a
   changed line to a running router.
 
 1. If a file is deleted, its built-in defaults apply.
@@ -585,8 +585,8 @@ file keeps its old list.
 in 30 seconds gets the same refusal. A late accepted answer ends its stream.
 
 The connection goes to the local socket only when the receiving terminal is a
-remote terminal with `allow-remote-actions #true` for that server and is
-sharing the variable: through `share-sockets`, a running
+remote terminal whose server is still saved, with `allow-remote-actions #true`
+for that server, and is sharing the variable: through `share-sockets`, a running
 `koshi forward ssh-agent` for `SSH_AUTH_SOCK`, or an answer to the viewer
 socket question. Otherwise the connection goes to the session's own socket.
 The viewer sends no key bytes and uses no signing operation itself. Every
@@ -1053,7 +1053,7 @@ Nothing crashes and nothing is lost; the command exits non-zero having done
 nothing.
 
 **0.7.0 marks no feature beta.** Every command in this release runs
-whether this setting is on or off. `koshi`, `koshi attach` and
+whether this setting is on or off. `koshi`, `koshi join` and
 `koshi --headless` were beta before 0.2.0 and are on for everyone since. The
 setting stays for the features that are marked beta next.
 
@@ -1074,7 +1074,7 @@ terminal keeps the text and image placeholders but sends no native image output.
 ## `remote-reconnect`
 
 Each terminal reads this for itself. It applies only to a terminal viewing a
-session on another machine, reached with `koshi attach --remote`.
+session on another machine, reached with `koshi join --remote`.
 
 A link drops when it breaks, or when no byte arrives over it for
 [`remote-link-timeout-ms`](#remote-link-timeout-ms).
@@ -1109,8 +1109,8 @@ remote list` shows it at that moment, and tries every address it holds then,
 with the secret and the fingerprint it holds then. When a laptop leaves the home
 network, a server saved with a home address and a VPN address is joined again
 through the VPN address, and the forwards of the terminal come back through it
-too. A `koshi remote edit` or `koshi remote
-set-secret` made while the terminal is attached takes effect at the next dial,
+too. A `koshi remote edit` or a `koshi join
+--invite` made while the terminal is attached takes effect at the next dial,
 and a message that names the saved server names it as it is saved at that
 moment: a server saved as `work` and renamed `lab` reads `lab`.
 
@@ -1137,17 +1137,17 @@ dialing.
 When the dialing stops, koshi puts your terminal back the way it found it.
 Then it prints the cause it stopped on, then `the session continues without
 you`, then the command that lists the session on that server and the command
-that joins it again — `koshi attach --remote <server> <session>`. `<server>` is
+that joins it again — `koshi join --remote <server> <session>`. `<server>` is
 the saved name of the server at that moment, else its first address. It exits with a non-zero status.
 
-A dialing that stops because no saved server is at those addresses any more
+A dialing that stops because the server is not saved at those addresses any more
 prints that cause, then names `koshi remote list` to find the name the server
-is saved under now, and `koshi share grant` on that machine to save it again:
+is saved under now, and `koshi invite` to save it again:
 
 ```text
-koshi: no saved server is at laptop.local:7654 any more: it was forgotten, or saved under another address
+koshi: the server at laptop.local:7654 is not saved any more: it was forgotten, saved under another address, or replaced by another machine
   the session continues without you
-  run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi attach --remote <server> session-<uuid>`; if it is not saved, run `koshi share grant` on that machine, then reattach with the command it prints, giving session-<uuid> as the session
+  run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`; if it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```
 
 Saved servers that cannot be read print `the saved servers could not be
@@ -1159,7 +1159,7 @@ commands, after `with the newer koshi,`:
 ```text
 koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3; use the newer koshi
   the session continues without you
-  with the newer koshi, run `koshi attach --remote laptop.local:7654` to see that server's sessions; if session session-<uuid> is among them, reattach with `koshi attach --remote laptop.local:7654 session-<uuid>`
+  with the newer koshi, run `koshi join --remote laptop.local:7654` to see that server's sessions; if session session-<uuid> is among them, reattach with `koshi join --remote laptop.local:7654 session-<uuid>`
 ```
 
 Off, a dropped link ends the terminal, printing how to attach again by hand.
@@ -1173,7 +1173,7 @@ A link to a session on this machine ends the terminal either way.
 ## `remote-link-timeout-ms`
 
 Each terminal reads this for itself. It applies only to a terminal viewing a
-session on another machine, reached with `koshi attach --remote`. A terminal
+session on another machine, reached with `koshi join --remote`. A terminal
 viewing a session on this machine sends no ping and has no time limit.
 
 The terminal sends the session a ping once every third of this time. The
@@ -1244,7 +1244,7 @@ wait.
 
 The value is an integer from `30` to `120`. A value outside that range is
 ignored with the warning `must be between 30 and 120`. A change applies at the
-next `koshi attach`, and when the session moves this terminal to another
+next `koshi join`, and when the session moves this terminal to another
 session. A link that drops and comes back keeps the value its attach read.
 
 | Key | Value / type | Default | Since |
@@ -1308,7 +1308,7 @@ still shows `MOVE FLOAT`.
 ## `auto-close-session`
 
 A terminal leaving a session normally leaves the session running with nothing
-attached to it, so `koshi attach` can rejoin it later. Turning this on ends the
+attached to it, so `koshi join` can rejoin it later. Turning this on ends the
 session once the last terminal leaves.
 
 Koshi counts the terminals after the one that left is gone. If any are still
@@ -1326,7 +1326,7 @@ attaches later cannot change it from its own file.
 
 Every way of leaving counts: the quit keybinding (`<leader>q` by default),
 `koshi detach`, closing the terminal, and moving the terminal to another
-session with `koshi attach <session>` from inside a pane. A terminal that moves
+session with `koshi join <session>` from inside a pane. A terminal that moves
 away has left, so a session it leaves empty ends. On Linux and macOS, a
 `SIGHUP`, `SIGTERM`, `SIGINT` or `SIGQUIT`, such as one that `kill` sends, is a
 leaving too, unless koshi ignores that signal, as `nohup` makes it ignore
@@ -1359,7 +1359,7 @@ come back is dropped, for example a terminal that runs koshi 0.4.0, which
 cannot attach to a newer session. A terminal on this machine that ends while
 it joins the restarted session, before it has sent anything there, has not
 left either. The session keeps running even when no terminal is left; rejoin
-it with `koshi attach <session>`.
+it with `koshi join <session>`.
 
 Quit leaves the session; it never ends one on its own. With this setting off,
 `<leader>q` detaches your terminal and the session keeps running. With it on,
@@ -1433,7 +1433,7 @@ While this is on, your `koshi` lists the other users' sessions with limits:
   as `1001/session-3f2a…`, reads that path only in the folders that user owns,
   and reads no file of yours.
 - A session id that two sockets advertise is reached through neither by its
-  id alone. `koshi attach <id>` is refused with `session <id> is advertised 2
+  id alone. `koshi join <id>` is refused with `session <id> is advertised 2
   times in the shared directory, by user ids 1001, 1002; koshi reaches none of
   them; name the owner to reach one, such as 1001/<id>`, and a listing counts
   that session among the sessions that did not answer. The example names the
@@ -1489,34 +1489,33 @@ This only says where the sockets go. Nobody else reaches them until
 
 `remote-listen "0.0.0.0:7654"` names the address the remote listener binds, and
 does nothing else: writing this line opens no port and makes this machine
-reachable by nobody. The port opens the first time you run `koshi share open`,
-`koshi share grant` or `koshi invite`, and on every start after that. When the file has no such
-line and no port is open, those commands ask before they open a port. The router
-then adds the line at the end of the file, after a blank line, as `koshi share
-grant` in `cli.md` shows. It never changes a line that is there.
+reachable by nobody. The port opens the first time you run `koshi invite`, and on
+every start after that. When the file has no such line and no port is open, that
+command asks before it opens a port. The router then adds the line at the end of
+the file, after a blank line, as [The remote port](cli.md#the-remote-port) shows. It
+never changes a line that is there.
 The value is an IP address and a port: IPv4 such as `192.0.2.20:7654`, or
 IPv6 in brackets such as `[::1]:7654`. A host name, such as
-`laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi share
-open`, `koshi share grant` and `koshi invite` then open and move nothing, and name
-that line until you fix or delete it. `0.0.0.0`
+`laptop.local:7654`, is ignored with a warning, and nothing binds. `koshi
+invite` then opens and moves nothing, and names that line until you fix or delete
+it. `0.0.0.0`
 and `[::]` accept connections on every IPv4 or IPv6 address of this machine.
-`koshi share grant` and `koshi share open` then name each of those addresses
-in their connect command, as `koshi share grant` in `cli.md` shows. `koshi
-invite` puts each of them in its code.
+`koshi invite` puts each of those addresses in its code. A loopback address, such
+as `127.0.0.1:7654`, gives no code: no other machine can connect to it.
 
 The router reads this line when it starts. To apply a line you add or change
-while the router runs, run `koshi share open`: the port opens on the new address
+while the router runs, run `koshi invite`: the port opens on the new address
 or moves to it, with no restart, and connections that are open stay open. If you
 remove the line, the port closes after `koshi restart-servers`, which restarts
 every session and the router with their panes kept. Until then the port stays
-open, and `koshi share open` does not write the line back. The router keeps
+open, and `koshi invite` does not write the line back. The router keeps
 running while the port is open, with no session running too. `koshi doctor` compares the
 address of the router with the line, and names the step when the two differ.
 
 The router reads the `koshi.kdl` of the environment that started it, and only
 that file gives the address of the port. When the `koshi` command you run reads
 another `koshi.kdl`, the `remote-listen` line of that file does nothing, and
-`koshi share open` names both files.
+`koshi invite` names both files.
 
 `allow-other-users` is a separate switch, about other users logged in to this
 same machine. Neither key turns the other on.

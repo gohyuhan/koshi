@@ -17,7 +17,8 @@ use koshi_ipc::forward_stream::{
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
-    resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
+    resolve_server_store_path, PendingInvite, PendingJoin, SavedServer, ServerAddresses,
+    ServerStore,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
 use koshi_ipc::tls::{
@@ -41,6 +42,7 @@ fn make_saved_server(certificate_fingerprint: Option<String>) -> SavedServer {
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 
@@ -375,6 +377,7 @@ fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
         certificate_fingerprint: Some(fake_desk.certificate_fingerprint.clone()),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 
@@ -878,6 +881,53 @@ fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
         folder.shared.ensure_live_connection(expired),
         Err(SessionFolderError::Unreachable)
     ));
+}
+
+#[test]
+fn a_call_ends_at_its_deadline_while_a_server_with_a_pending_join_does_not_answer() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    // The listener takes connections and never answers the TLS handshake.
+    let silent_listener = TcpListener::bind("127.0.0.1:0").expect("the silent server binds");
+    let waiting_server = SavedServer {
+        server_addresses: ServerAddresses::from_single_address(
+            silent_listener
+                .local_addr()
+                .expect("the silent server address reads")
+                .to_string(),
+        ),
+        pending_join: Some(PendingJoin {
+            newest_invite: PendingInvite {
+                invite_secret: ConnectionToken::generate(),
+                invite_addresses: Vec::new(),
+            },
+            earlier_invites: Vec::new(),
+            granted_token: ConnectionToken::generate(),
+        }),
+        ..make_saved_server(Some(TEST_FINGERPRINT.to_string()))
+    };
+    ServerStore {
+        saved_servers: vec![waiting_server.clone()],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&resolve_server_store_path(state_directory.path()))
+    .expect("the store is written");
+    let folder =
+        SessionFolder::open(state_directory.path(), &waiting_server).expect("the folder opens");
+    let started_at = Instant::now();
+    // One second of the wait window of the call is left.
+    let call_start = started_at + Duration::from_secs(1) - UNREACHABLE_READ_WAIT_DURATION;
+
+    assert!(matches!(
+        folder.shared.ensure_live_connection(call_start),
+        Err(SessionFolderError::Unreachable)
+    ));
+
+    let call_duration = started_at.elapsed();
+    assert!(
+        call_duration < Duration::from_secs(5),
+        "the call took {call_duration:?}"
+    );
+    folder.close();
 }
 
 #[test]

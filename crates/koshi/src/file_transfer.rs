@@ -230,7 +230,6 @@ fn open_download_name_lock_file() -> Result<NameLockFile, CliError> {
 /// names, into `destination_directory`, else `download-folder` of
 /// `app_config_layer`, else the download folder of the OS. A relative path
 /// starts at the home folder of the account that runs the server's sessions.
-/// `certificate_fingerprint_text` is the `--certificate-fingerprint` value.
 ///
 /// Each attempt dials the server, lists the sessions its token reaches, and
 /// opens a transfer connection to the first one.
@@ -255,7 +254,6 @@ fn open_download_name_lock_file() -> Result<NameLockFile, CliError> {
 /// error.
 pub fn run_remote_download(
     server_reference: &str,
-    certificate_fingerprint_text: Option<&str>,
     remote_paths: &[String],
     destination_directory: Option<&Path>,
     should_replace: bool,
@@ -283,19 +281,14 @@ pub fn run_remote_download(
     let mut progress_line = TransferProgressLine::for_standard_error();
     let mut redial_schedule: Option<RedialSchedule> = None;
     loop {
-        let (mut frame_reader, frame_writer) = match open_remote_attempt(
-            server_reference,
-            certificate_fingerprint_text,
-            "download",
-            link_timeout,
-            None,
-        ) {
-            Ok(transfer_halves) => transfer_halves,
-            Err(dial_error) => {
-                wait_after_dial_failure(&mut redial_schedule, "download", dial_error)?;
-                continue;
-            }
-        };
+        let (mut frame_reader, frame_writer) =
+            match open_remote_attempt(server_reference, "download", link_timeout, None) {
+                Ok(transfer_halves) => transfer_halves,
+                Err(dial_error) => {
+                    wait_after_dial_failure(&mut redial_schedule, "download", dial_error)?;
+                    continue;
+                }
+            };
         let mut attempt_progress = AttemptProgress::default();
         progress_line.restart_rate();
         let receive_result = receive_requested_download(
@@ -342,7 +335,6 @@ pub fn run_remote_download(
 
 /// Copy `local_paths`, files and folders of this machine, to the uploads
 /// folder of the server `server_reference` names.
-/// `certificate_fingerprint_text` is the `--certificate-fingerprint` value.
 ///
 /// The paths are walked once ([`build_transfer_inventory`]). Each attempt
 /// opens a transfer connection as [`run_remote_download`] does and sends the
@@ -365,7 +357,6 @@ pub fn run_remote_download(
 /// every byte again.
 pub fn run_remote_upload(
     server_reference: &str,
-    certificate_fingerprint_text: Option<&str>,
     local_paths: &[PathBuf],
     app_config_layer: Option<&PartialKoshiConfig>,
 ) -> Result<(), CliError> {
@@ -402,7 +393,6 @@ pub fn run_remote_upload(
     loop {
         let (mut frame_reader, frame_writer) = match open_remote_attempt(
             server_reference,
-            certificate_fingerprint_text,
             "upload",
             link_timeout,
             Some(&transfer_stop),
@@ -481,17 +471,14 @@ pub fn run_remote_upload(
 /// [`remote_client::open_remote_transfer`] give.
 fn open_remote_attempt(
     server_reference: &str,
-    certificate_fingerprint_text: Option<&str>,
     verb_name: &str,
     link_timeout: Duration,
     transfer_stop: Option<&TransferStop>,
 ) -> Result<(FrameReader, FrameWriter), DialError> {
     let resolved_server =
-        remote_client::resolve_server(server_reference, certificate_fingerprint_text)
-            .map_err(DialError::Refused)?;
+        remote_client::resolve_server(server_reference).map_err(DialError::Refused)?;
     let (mut remote_link, saved_server_record) = remote_client::connect_saved_server(
         &resolved_server,
-        None,
         Some(REPLY_TIMEOUT_DURATION),
         transfer_stop,
         None,

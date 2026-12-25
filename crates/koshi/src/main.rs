@@ -15,11 +15,11 @@ use koshi::file_transfer;
 use koshi::folder_cmd;
 use koshi::forward_cmd;
 use koshi::invite;
+use koshi::join;
 use koshi::keymap::{self, KeymapView};
 use koshi::output;
 use koshi::remote_cmd;
 use koshi::session_control;
-use koshi::share;
 use koshi::targeting::{self, Route};
 use koshi::updater;
 use koshi::version;
@@ -145,14 +145,14 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     // the socket is built after routing resolves the targets.
     let is_action_verb = cli.command.as_ref().is_some_and(CliCommand::is_action_verb);
 
-    // `--remote` runs with `attach`, with `list-sessions`, with `download`,
+    // `--remote` runs with `join`, with `list-sessions`, with `download`,
     // with `upload`, with `forward`, and with an action verb. Every other
     // verb, `--headless`, and a bare `koshi --remote <server>` are refused.
     if cli.remote_server_reference.is_some()
         && !is_action_verb
         && !matches!(
             cli.command,
-            Some(CliCommand::Attach { .. })
+            Some(CliCommand::Join { .. })
                 | Some(CliCommand::ListSessions { .. })
                 | Some(CliCommand::Download { .. })
                 | Some(CliCommand::Upload { .. })
@@ -160,8 +160,8 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         )
     {
         return Err(CliError::InvalidArgs {
-            detail: "--remote works with `attach`, `list-sessions`, `download`, `upload`, \
-                     `forward`, and the action verbs, such as `koshi attach --remote <server>`"
+            detail: "--remote works with `join`, `list-sessions`, `download`, `upload`, \
+                     `forward`, and the action verbs, such as `koshi join --remote <server>`"
                 .to_string(),
         });
     }
@@ -170,7 +170,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     // is refused with it, and so is any other text with a `/`.
     if cli.remote_server_reference.is_some() {
         let owned_session_id = match &cli.command {
-            Some(CliCommand::Attach {
+            Some(CliCommand::Join {
                 session_argument: Some(session_argument),
                 ..
             }) => parse_owned_session_id(session_argument)
@@ -224,30 +224,35 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         );
     }
 
-    if let Some(CliCommand::Share { command }) = &cli.command {
-        // Every share verb asks the router, which owns the token store, over
-        // this machine's own socket. A run outside every pane is never
-        // refused. A run in a pane is refused while anyone is attached to that
-        // pane's session from another machine.
-        return share::run_share_command(
-            command,
-            InSessionContext::from_env()?.as_ref(),
-            config_directory.as_deref(),
-        );
-    }
-
     if let Some(CliCommand::Invite {
         invited_identity,
         session_reference,
         grant_expiry,
         should_cancel,
+        should_list,
+        revoked_identity,
+        output_format,
     }) = &cli.command
     {
-        // An invite writes the token store through the router, under the same
-        // checks as a share verb.
+        // Every run asks the router, which owns the token store, over this
+        // machine's own socket.
         let in_session_context = InSessionContext::from_env()?;
         if *should_cancel {
             return invite::run_cancel_invites(in_session_context.as_ref());
+        }
+        if *should_list {
+            return invite::run_list_grants(
+                session_reference.as_ref(),
+                *output_format,
+                in_session_context.as_ref(),
+            );
+        }
+        if let Some(revoked_identity) = revoked_identity {
+            return invite::run_revoke_grants(
+                revoked_identity,
+                session_reference.as_ref(),
+                in_session_context.as_ref(),
+            );
         }
         return invite::run_create_invite(
             invited_identity.as_deref(),
@@ -258,9 +263,35 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         );
     }
 
+    if let Some(CliCommand::Join {
+        session_argument,
+        should_use_invite,
+    }) = &cli.command
+    {
+        // A code saves a server on this machine and connects to it. A pane
+        // identity on this machine is not read.
+        if let Some(session_argument) = session_argument {
+            join::refuse_code_on_command_line(session_argument, *should_use_invite)?;
+        }
+        if *should_use_invite {
+            return join::run_join_with_invite(
+                cli.remote_server_reference.as_deref(),
+                loaded_app_config,
+            );
+        }
+    }
+
+    if let Some(CliCommand::Attach { previous_arguments }) = &cli.command {
+        let session_id_text = join::parse_previous_attach_arguments(
+            previous_arguments,
+            cli.remote_server_reference.as_deref(),
+        )?;
+        return attach::attach_selected_session(Some(&session_id_text), loaded_app_config);
+    }
+
     if let Some(CliCommand::Remote { command }) = &cli.command {
         // Every remote verb reads or writes the saved-server store on this
-        // machine. It opens no connection and asks no running koshi.
+        // machine and asks no running koshi. `edit` dials the server once.
         return remote_cmd::run_remote_command(command);
     }
 
@@ -309,7 +340,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         return match cli.remote_server_reference.as_deref() {
             Some(server_reference) => file_transfer::run_remote_download(
                 server_reference,
-                cli.certificate_fingerprint_text.as_deref(),
                 paths,
                 destination_directory.as_deref(),
                 *should_replace,
@@ -333,7 +363,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         };
         return file_transfer::run_remote_upload(
             server_reference,
-            cli.certificate_fingerprint_text.as_deref(),
             local_paths,
             loaded_app_config.find_app_config_layer(),
         );
@@ -522,7 +551,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         return run_discovery(
             command,
             cli.remote_server_reference.as_deref(),
-            cli.certificate_fingerprint_text.as_deref(),
             loaded_app_config.find_app_config_layer(),
         );
     }
@@ -577,13 +605,12 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     // broken pane environment reports itself before any session is looked up.
     let in_session_context = InSessionContext::from_env()?;
 
-    // Attach is not an action verb: it dispatches here, outside the routing
+    // Join is not an action verb: it dispatches here, outside the routing
     // layer. Typed inside a pane it moves that pane's client to
     // the named session; typed outside one it joins that session in this
     // terminal.
-    if let Some(CliCommand::Attach {
-        session_argument,
-        save_as,
+    if let Some(CliCommand::Join {
+        session_argument, ..
     }) = &cli.command
     {
         // With `--remote` the session is resolved and joined on the named
@@ -591,8 +618,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         if let Some(server_reference) = &cli.remote_server_reference {
             return attach::attach_remote_session(
                 server_reference,
-                cli.certificate_fingerprint_text.as_deref(),
-                save_as.as_deref(),
                 session_argument.as_deref(),
                 loaded_app_config,
             );
@@ -715,7 +740,6 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     let command_result = match &cli.remote_server_reference {
         Some(server_reference) => targeting::submit_remote(
             server_reference,
-            cli.certificate_fingerprint_text.as_deref(),
             cli_command,
             new_pane_direction,
             actions_run_request,
@@ -812,8 +836,7 @@ fn render_command_result(
 /// `list-sessions` also lists the sessions on the saved servers: a bare one
 /// sweeps every saved server and appends each session that answered, named
 /// under its server in the `server` column; `--remote <server>` lists that one
-/// server's sessions alone, and `certificate_fingerprint_text` is the
-/// `--certificate-fingerprint` value a server not saved yet needs. A saved
+/// server's sessions alone. A saved
 /// server that refused, did not answer, or holds no certificate fingerprint is
 /// named on stderr and its sessions are left out;
 /// a refusal carries the sentence a dial to that server reports. Only a
@@ -827,23 +850,20 @@ fn render_command_result(
 fn run_discovery(
     command: &CliCommand,
     remote_server_reference: Option<&str>,
-    certificate_fingerprint_text: Option<&str>,
     app_config_layer: Option<&PartialKoshiConfig>,
 ) -> Result<(), CliError> {
     if let (CliCommand::ListSessions { output_format }, Some(remote_server_reference)) =
         (command, remote_server_reference)
     {
-        let saved_server_argument =
-            remote_client::resolve_server(remote_server_reference, certificate_fingerprint_text)?;
+        let saved_server = remote_client::resolve_server(remote_server_reference)?;
         let (mut remote_link, _) = remote_client::connect_saved_server(
-            &saved_server_argument,
-            None,
+            &saved_server,
             Some(remote_client::REPLY_TIMEOUT_DURATION),
             None,
             None,
         )?;
         let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
-        let server_label = saved_server_argument.format_server_label();
+        let server_label = remote_client::format_saved_server_label(&saved_server);
         let session_rows: Vec<SessionRow> = remote_session_rows
             .into_iter()
             .map(|remote_session_row| {

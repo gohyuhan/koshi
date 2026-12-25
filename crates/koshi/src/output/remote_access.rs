@@ -1,8 +1,7 @@
-//! Renderers for the `share` answers: the grant block printed once after a
-//! token is handed out, the block naming what a fresh grant or a `share open`
-//! can reach, the lines naming each grant a revoke stopped, the warning a
-//! `share revoke --session` asks before it stops anything, and the listing of
-//! every grant this machine has made.
+//! Renderers for the remote access of this machine: why the port is not open,
+//! the lines about the open port and `koshi.kdl`, the lines naming each grant a
+//! revoke stopped, the warning before a revoke that also reaches a host-wide
+//! grant, and the listing of every grant this machine has made.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,16 +9,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::*;
-use koshi_core::client::sanitize_client_label;
-use koshi_core::text::{is_shareable_host_name, sanitize_reported_text};
+use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses::HostAddress;
-use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::{TokenEntry, TokenScope};
 use koshi_ipc::router::{RemoteListenSetting, DEFAULT_REMOTE_LISTEN_PORT};
-use koshi_ipc::tls::format_certificate_fingerprint;
 
-/// What this machine's remote access leaves a fresh grant able to do, which
-/// decides the block a `share grant` and a `share open` close with.
+/// Whether another machine can connect to this one, once `koshi invite` asked
+/// for the port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteReady {
     /// The `koshi.kdl` the router reads names no listen address, no port is
@@ -44,13 +40,13 @@ pub enum RemoteReady {
     On {
         /// How to connect to the open port.
         connect_target: ConnectTarget,
-        /// What the block says about the port and `koshi.kdl`, one line each,
+        /// What there is to say about the port and `koshi.kdl`, one line each,
         /// in this order.
         remote_listen_notes: Vec<RemoteListenNote>,
     },
 }
 
-/// An open remote port, and what the commands that connect to it name.
+/// An open remote port, and what an invite code for it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectTarget {
     /// The IP address and port remote clients are served on.
@@ -64,16 +60,10 @@ pub struct ConnectTarget {
     pub host_addresses: Vec<HostAddress>,
     /// The name this machine goes by, as
     /// [`get_local_hostname`](koshi_pty::working_directory::get_local_hostname)
-    /// gives it, or `None` when the OS cannot say. Each connect command
-    /// offers it as `--save-as` when [`is_shareable_host_name`] accepts it
-    /// and it passes
-    /// [`validate_saved_server_name`](koshi_link::remote_client::validate_saved_server_name).
-    /// Example — `desk` gives `--save-as desk`; `localhost.localdomain`,
-    /// `-desk`, `my desk` and `desk$(id)` give no `--save-as`.
+    /// gives it, or `None` when the OS cannot say.
     pub host_name: Option<String>,
     /// The fingerprint of the certificate the remote listener presents,
-    /// as 64 lowercase hex characters. The connect commands print it as
-    /// `sha256:` followed by those characters.
+    /// as 64 lowercase hex characters.
     pub certificate_fingerprint: String,
 }
 
@@ -131,150 +121,40 @@ pub enum ConfigMismatch {
     },
 }
 
-/// Render the secret a `share grant` minted: the block printed once, holding
-/// the secret itself, then the line naming what the people attached to a
-/// session the grant reaches see a client of this grant called.
-///
-/// Carries no connect instructions; those are [`render_remote_ready`].
-///
-/// `has_replaced_grant` opens the block with the line naming the grant that stopped
-/// working.
-///
-/// The name is [`sanitize_client_label`] of `token_identity`: `bob` gives
-/// `Everyone attached to a session this grant reaches sees the name bob.`, and
-/// `"Bob\tSmith"` gives `... sees the name Bob Smith.`. An identity that leaves
-/// no shown character, such as `"   "` or `"\u{200B}"`, gives `Everyone attached to a session this grant
-/// reaches sees a generated name.`
-#[must_use]
-pub fn render_share_grant(
-    connection_token: &ConnectionToken,
-    token_identity: &str,
-    scope: &TokenScope,
-    has_replaced_grant: bool,
-) -> String {
-    let mut rendered_output = String::new();
-    if has_replaced_grant {
-        rendered_output.push_str(&format!(
-            "the token {token_identity} already held on {} stopped working.\n",
-            format_scope_cell(scope)
-        ));
-    }
-    rendered_output.push_str("anyone holding this token can run anything you can.\n");
-    rendered_output.push_str(connection_token.expose_secret());
-    rendered_output.push('\n');
-    let client_label = sanitize_client_label(token_identity);
-    if client_label.is_empty() {
-        rendered_output
-            .push_str("Everyone attached to a session this grant reaches sees a generated name.\n");
-    } else {
-        rendered_output.push_str(&format!(
-            "Everyone attached to a session this grant reaches sees the name {client_label}.\n"
-        ));
-    }
-    rendered_output
-}
-
-/// The sentence a grant's block ends with while the port is not open.
-const TOKEN_WAITS_FOR_PORT_SENTENCE: &str =
-    " This token cannot be used to connect until the port opens.";
-
-/// What a grant prints in place of the block of [`render_remote_ready`] when the
-/// router gave no answer that says whether the port is open. The reason is on
-/// standard error.
-pub const UNKNOWN_REMOTE_ACCESS_TEXT: &str =
-    "this machine's remote access could not be read, so whether this token can connect is \
-     unknown; check the reason printed above, then run `koshi share open`, which prints how to \
-     connect.\n";
-
-/// Render what a fresh grant, or a `share open`, can reach: the block that
-/// follows the secret, once this machine's remote access has answered for
-/// itself.
-///
-/// `token_identity` names the grant the block follows, or is `None` for the
-/// block `koshi share open` prints. One block per [`RemoteReady`] case.
-/// [`RemoteReady::On`] renders what `render_connect_commands` gives, then one
-/// line per note. The secret never appears in it.
-///
-/// [`RemoteReady::Blocked`] with a port still open names that port and renders
-/// its connect commands below the reason.
-///
-/// Example: [`RemoteReady::Blocked`] with remote access off, no port open, and
-/// the refusal `the remote listener could not open 192.0.2.20:7654: Address
-/// already in use`, after a grant to `alice`, renders `remote access stays off,
-/// and the port did not open: the remote listener could not open
-/// 192.0.2.20:7654: Address already in use. Run `koshi share open` once that is
-/// fixed. This token cannot be used to connect until the port opens.`
-#[must_use]
-pub fn render_remote_ready(token_identity: Option<&str>, remote_ready: &RemoteReady) -> String {
-    render_remote_ready_for_command("share open", token_identity, remote_ready)
-}
-
-/// [`render_remote_ready`], where `koshi <command_name>` is the command that
-/// opens a port that is closed or did not move.
-pub(crate) fn render_remote_ready_for_command(
-    command_name: &str,
-    token_identity: Option<&str>,
-    remote_ready: &RemoteReady,
-) -> String {
-    let token_sentence = match token_identity {
-        Some(_) => TOKEN_WAITS_FOR_PORT_SENTENCE,
-        None => "",
+/// The line for a router whose `koshi.kdl` names no listen address, with no
+/// terminal to ask in, without a last newline. `router_config_file_path` is
+/// that file, or `None` when the router reads none.
+pub(crate) fn render_missing_listen_address(router_config_file_path: Option<&Path>) -> String {
+    let config_file_description = match router_config_file_path {
+        Some(router_config_file_path) => router_config_file_path.display().to_string(),
+        None => "koshi.kdl".to_string(),
     };
-    match remote_ready {
-        RemoteReady::NoTerminal {
-            router_config_file_path,
-        } => {
-            let config_file_description = match router_config_file_path {
-                Some(router_config_file_path) => router_config_file_path.display().to_string(),
-                None => "koshi.kdl".to_string(),
-            };
-            format!(
-                "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
-                 `remote-listen \"0.0.0.0:{DEFAULT_REMOTE_LISTEN_PORT}\"` to \
-                 {config_file_description}, then run `koshi {command_name}`.{token_sentence}\n"
-            )
-        }
-        RemoteReady::Off => {
-            format!(
-                "the port stays closed. Run `koshi {command_name}` to open it.{token_sentence}\n"
-            )
-        }
-        RemoteReady::Blocked {
-            is_remote_access_enabled,
-            open_refusal,
-            connect_target,
-        } => {
-            let open_refusal = sanitize_reported_text(open_refusal);
-            let remote_access_state = if *is_remote_access_enabled {
-                "remote access is on"
-            } else {
-                "remote access stays off"
-            };
-            match connect_target {
-                Some(connect_target) => format!(
-                    "{remote_access_state}, and the port did not move: {open_refusal}. Run `koshi \
-                     {command_name}` once that is fixed.\nthe port is still open on {}.\n{}",
-                    connect_target.remote_listen_address,
-                    render_connect_commands(token_identity, connect_target)
-                ),
-                None => format!(
-                    "{remote_access_state}, and the port did not open: {open_refusal}. Run `koshi \
-                     {command_name}` once that is fixed.{token_sentence}\n"
-                ),
-            }
-        }
-        RemoteReady::On {
-            connect_target,
-            remote_listen_notes,
-        } => {
-            let mut rendered_output = render_connect_commands(token_identity, connect_target);
-            rendered_output.push_str(&render_remote_listen_notes(
-                remote_listen_notes,
-                connect_target.remote_listen_address,
-            ));
-            rendered_output
-        }
-    }
+    format!(
+        "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
+         `remote-listen \"0.0.0.0:{DEFAULT_REMOTE_LISTEN_PORT}\"` to {config_file_description}, \
+         then run `koshi invite`."
+    )
+}
+
+/// The line for a port that did not open while no port is open, without a last
+/// newline. `open_refusal` says why, with no closing period.
+///
+/// Example: remote access off and the refusal `the remote listener could not
+/// open 192.0.2.20:7654: Address already in use` give `remote access stays off,
+/// and the port did not open: the remote listener could not open
+/// 192.0.2.20:7654: Address already in use. Run \`koshi invite\` once that is
+/// fixed.`
+pub(crate) fn render_port_refusal(is_remote_access_enabled: bool, open_refusal: &str) -> String {
+    let remote_access_state = if is_remote_access_enabled {
+        "remote access is on"
+    } else {
+        "remote access stays off"
+    };
+    format!(
+        "{remote_access_state}, and the port did not open: {}. Run `koshi invite` once that is \
+         fixed.",
+        sanitize_reported_text(open_refusal)
+    )
 }
 
 /// One line per entry of `remote_listen_notes`, for a port open on
@@ -291,8 +171,8 @@ pub(crate) fn render_remote_listen_notes(
         .collect()
 }
 
-/// The line `remote_listen_note` prints below the connect commands of a port
-/// open on `remote_listen_address`.
+/// The line for `remote_listen_note`, for a port open on
+/// `remote_listen_address`.
 fn render_remote_listen_note(
     remote_listen_note: &RemoteListenNote,
     remote_listen_address: SocketAddr,
@@ -523,11 +403,11 @@ fn render_file_changed_fact(
 ///
 /// It is the text of [`render_file_changed_fact`], then one of these steps:
 ///
-/// - An address: `Run `koshi share open` to listen on that address`.
+/// - An address: `Run `koshi invite` to listen on that address`.
 /// - No `remote-listen` line: `Add `remote-listen "<remote_listen_address>"`
 ///   to that file to open the port each time koshi starts, or run `koshi
 ///   restart-servers` to close it`.
-/// - A setting that is not valid: `Run `koshi share open` once that is fixed`.
+/// - A setting that is not valid: `Run `koshi invite` once that is fixed`.
 fn render_file_changed_note(
     config_file_path: &Path,
     remote_listen_setting: &RemoteListenSetting,
@@ -535,15 +415,13 @@ fn render_file_changed_note(
 ) -> String {
     let change_step = match remote_listen_setting {
         RemoteListenSetting::Address(_) => {
-            "Run `koshi share open` to listen on that address".to_string()
+            "Run `koshi invite` to listen on that address".to_string()
         }
         RemoteListenSetting::Unset => format!(
             "Add `remote-listen \"{remote_listen_address}\"` to that file to open the port each \
              time koshi starts, or run `koshi restart-servers` to close it"
         ),
-        RemoteListenSetting::Invalid { .. } => {
-            "Run `koshi share open` once that is fixed".to_string()
-        }
+        RemoteListenSetting::Invalid { .. } => "Run `koshi invite` once that is fixed".to_string(),
     };
     format!(
         "{}. {change_step}.\n",
@@ -556,123 +434,10 @@ fn render_file_changed_note(
     )
 }
 
-/// The line naming where the secret goes after a grant, written after the
-/// connect commands of every block that names one.
-const REMOTE_SECRET_LINE: &str =
-    "set KOSHI_REMOTE_SECRET to the secret above, or paste it when asked.\n";
-
-/// The line naming where the secret goes after a `share open`, written after
-/// the connect commands of every block that names one.
-const GRANTED_SECRET_LINE: &str =
-    "set KOSHI_REMOTE_SECRET to the secret `koshi share grant` printed, or paste it when asked.\n";
-
-/// Render the commands that connect to `connect_target`. Each command carries
-/// `--certificate-fingerprint sha256:{certificate_fingerprint}`, and
-/// `--save-as {host_name}` when [`ConnectTarget`] states that it offers
-/// `host_name`.
-/// A `token_identity` of `None`, for `koshi share open`, makes the secret line
-/// name the secret `koshi share grant` printed in place of the secret above.
-/// An IPv4-mapped IPv6 address,
-/// such as `[::ffff:192.0.2.20]`, is read as its IPv4 form, `192.0.2.20`, and
-/// a command names that form.
-///
-/// - `0.0.0.0` or `[::]`: one command per entry of `host_addresses`, each
-///   ending in `# <interface name>`. No entry gives one command with
-///   `<this machine's address>` in place of the address.
-/// - A loopback address, such as `127.0.0.1:7654`: one command with it,
-///   under `connect from this machine:`, and a line saying that no other
-///   machine can connect to it and naming `0.0.0.0:<port>` as a
-///   `remote-listen` value that lets another machine connect after `koshi
-///   share open`.
-/// - Any other address, such as `192.0.2.20:7654`: one command with it, and
-///   a line saying this machine accepts connections on that address only.
-///
-/// Example: `0.0.0.0:7654`, `192.0.2.20` on `en0`, the host name `desk`, and
-/// the fingerprint `9c1e` give one line: two spaces, this command, three
-/// spaces, and `# en0`:
-///
-/// `koshi attach --remote 192.0.2.20:7654 --certificate-fingerprint sha256:9c1e --save-as desk [SESSION]`
-fn render_connect_commands(token_identity: Option<&str>, connect_target: &ConnectTarget) -> String {
-    let ConnectTarget {
-        remote_listen_address,
-        host_addresses,
-        host_name,
-        certificate_fingerprint,
-    } = connect_target;
-    let secret_line = match token_identity {
-        Some(_) => REMOTE_SECRET_LINE,
-        None => GRANTED_SECRET_LINE,
-    };
-    let connect_options = format!(
-        " --certificate-fingerprint {}{}",
-        format_certificate_fingerprint(certificate_fingerprint),
-        build_save_as_option(host_name.as_deref())
-    );
-    let listen_ip_address = remote_listen_address.ip().to_canonical();
-    let listen_port = remote_listen_address.port();
-    if !listen_ip_address.is_unspecified() {
-        let connect_command = format!(
-            "  koshi attach --remote {}{connect_options} [SESSION]\n",
-            SocketAddr::new(listen_ip_address, listen_port)
-        );
-        if listen_ip_address.is_loopback() {
-            return format!(
-                "connect from this machine:\n\
-                 {connect_command}\
-                 {secret_line}\
-                 the router listens on {remote_listen_address}, a loopback address, so no other \
-                 machine can connect to it. To let another machine connect, set remote-listen in \
-                 koshi.kdl to an address of this machine, such as 0.0.0.0:{listen_port}, then run \
-                 `koshi share open`.\n"
-            );
-        }
-        return format!(
-            "connect from another machine:\n\
-             {connect_command}\
-             {secret_line}\
-             this machine accepts connections on {listen_ip_address} only; the other machine \
-             must connect to that address.\n"
-        );
-    }
-    if host_addresses.is_empty() {
-        return format!(
-            "this machine has no network address right now. Connect from another machine with:\n  \
-             koshi attach --remote <this machine's address>:{listen_port}{connect_options} [SESSION]\n\
-             {secret_line}"
-        );
-    }
-    let mut rendered_output =
-        "connect from another machine, at the address of this one it can reach:\n".to_string();
-    for host_address in host_addresses {
-        let connect_address = SocketAddr::new(host_address.ip_address, listen_port);
-        rendered_output.push_str(&format!(
-            "  koshi attach --remote {connect_address}{connect_options} [SESSION]   # {}\n",
-            sanitize_reported_text(&host_address.interface_name)
-        ));
-    }
-    rendered_output.push_str(secret_line);
-    rendered_output
-}
-
-/// The ` --save-as <host_name>` the connect command carries, or an empty
-/// string when `host_name` is `None` or is not offered, as
-/// [`ConnectTarget`] states for its `host_name`.
-fn build_save_as_option(host_name: Option<&str>) -> String {
-    let Some(host_name) = host_name else {
-        return String::new();
-    };
-    if !is_shareable_host_name(host_name)
-        || koshi_link::remote_client::validate_saved_server_name(host_name).is_err()
-    {
-        return String::new();
-    }
-    format!(" --save-as {host_name}")
-}
-
-/// Render a `share revoke` answer: one line per grant that stopped working,
+/// Render a `koshi invite --revoke` answer: one line per grant that stopped working,
 /// or the one line saying the identity held none.
 #[must_use]
-pub fn render_share_revoke(scopes: &[TokenScope]) -> String {
+pub fn render_revoked_grants(scopes: &[TokenScope]) -> String {
     if scopes.is_empty() {
         return "this identity holds no grant.\n".to_string();
     }
@@ -686,7 +451,7 @@ pub fn render_share_revoke(scopes: &[TokenScope]) -> String {
     rendered_output
 }
 
-/// Render the warning a `share revoke --session` asks before it stops
+/// Render the warning `koshi invite --revoke --session` asks before it stops
 /// anything, when `token_identity` also holds a host-wide grant.
 ///
 /// `session_scope` is the session the revoke narrowed to. Names the wider grant that
@@ -714,20 +479,20 @@ pub fn render_revoke_host_wide_warning(token_identity: &str, session_scope: &Tok
     )
 }
 
-/// Render a `share list` answer.
+/// Render a `koshi invite --list` answer.
 #[must_use]
-pub fn render_share_list(token_entries: &[TokenEntry], output_format: OutputFormat) -> String {
+pub fn render_grant_list(token_entries: &[TokenEntry], output_format: OutputFormat) -> String {
     let grant_rows: Vec<GrantRow> = token_entries.iter().map(build_grant_row).collect();
     match output_format {
         OutputFormat::Json => render_json(&grant_rows),
         OutputFormat::Table => render_table(
-            SHARE_HEADERS,
-            grant_rows.iter().map(render_share_row_cells).collect(),
+            GRANT_HEADERS,
+            grant_rows.iter().map(render_grant_row_cells).collect(),
         ),
     }
 }
 
-/// One grant as both formats of `share list` print it.
+/// One grant as both formats of `koshi invite --list` print it.
 #[derive(Serialize)]
 struct GrantRow {
     /// Who the grant was handed to.
@@ -758,8 +523,8 @@ fn build_grant_row(token_entry: &TokenEntry) -> GrantRow {
     }
 }
 
-/// Column headers for [`GrantRow`] listings, matching [`render_share_row_cells`].
-const SHARE_HEADERS: &[&str] = &[
+/// Column headers for [`GrantRow`] listings, matching [`render_grant_row_cells`].
+const GRANT_HEADERS: &[&str] = &[
     "identity",
     "scope",
     "issued",
@@ -768,8 +533,8 @@ const SHARE_HEADERS: &[&str] = &[
     "revoked",
 ];
 
-/// One [`GrantRow`] as table cells, in [`SHARE_HEADERS`] order.
-fn render_share_row_cells(grant_row: &GrantRow) -> Vec<String> {
+/// One [`GrantRow`] as table cells, in [`GRANT_HEADERS`] order.
+fn render_grant_row_cells(grant_row: &GrantRow) -> Vec<String> {
     vec![
         sanitize_reported_text(&grant_row.identity),
         grant_row.scope.clone(),

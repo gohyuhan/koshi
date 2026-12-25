@@ -11,8 +11,8 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,38 +44,18 @@ use koshi_link::forward_client::{
     dial_forward_connection, ForwardConnection, ForwardDialError, ForwardReturnOutcome,
 };
 use koshi_link::remote_client::{attach_remote_session, RemoteLink, SavedServerHandle};
+use koshi_test_support::tcp_port::{find_unassigned_loopback_address, find_unassigned_port};
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    connect_to_router, copy_koshi_binary, create_session, resolve_data_directory_under_home,
-    resolve_runtime_directory_under_home, send_router_request, start_router_from_binary,
-    start_router_with_remote_access, write_saved_server_store, write_test_config, RunningRouter,
-    RunningSessions, WAIT_DURATION,
+    connect_to_router, copy_koshi_binary, create_session, grant_device_access,
+    resolve_data_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
+    start_router_from_binary, start_router_with_remote_access, write_saved_server_store,
+    write_test_config, RunningRouter, RunningSessions, WAIT_DURATION,
 };
 
 /// How long a dial in this test may take.
 const TEST_DIAL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
-
-/// A port from 20000 to 29999 that is free on each of `listen_addresses`. No
-/// two calls in this process give the same port.
-///
-/// The default range an operating system takes a port from for a bind to port
-/// `0` and for an outgoing connection starts at 32768 on Linux and at 49152 on
-/// macOS and Windows. No such bind or connection takes a port this function
-/// gives.
-fn find_unassigned_port(listen_addresses: &[IpAddr]) -> u16 {
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(20_000);
-    loop {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        assert!(port < 30_000, "no port from 20000 to 29999 is free");
-        let is_port_free = listen_addresses
-            .iter()
-            .all(|listen_address| TcpListener::bind((*listen_address, port)).is_ok());
-        if is_port_free {
-            return port;
-        }
-    }
-}
 
 /// The bytes the transfer moves each way through the echo server.
 const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
@@ -121,24 +101,9 @@ fn start_forward_test_session() -> ForwardTestSession {
     }
 }
 
-/// Ask the router for a whole-machine grant and hand back its secret.
-///
-/// # Panics
-/// When the router answers anything else than `Granted`.
+/// Let the device `viewer` in on the whole machine, and hand back its secret.
 fn grant_whole_machine_token(router_connection: &mut Connection) -> ConnectionToken {
-    match send_router_request(
-        router_connection,
-        RouterRequestKind::GrantToken {
-            identity: "viewer".to_string(),
-            scope: TokenScope::HostWide,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    }
+    grant_device_access(router_connection, "viewer", TokenScope::HostWide, None)
 }
 
 /// A connected TCP pair on the loopback interface.
@@ -768,6 +733,7 @@ fn build_test_carrier(
                 .path()
                 .join("viewer-data"),
             ServerAddresses::from_single_address(dial_address),
+            Some(test_session.certificate_fingerprint.clone()),
         ),
         test_session.certificate_fingerprint.clone(),
         test_session
@@ -804,6 +770,7 @@ fn build_two_address_carrier(
         SavedServerHandle::from_store_directory(
             viewer_data_directory.to_path_buf(),
             server_addresses,
+            Some(test_session.certificate_fingerprint.clone()),
         ),
         test_session.certificate_fingerprint.clone(),
         test_session
@@ -1359,7 +1326,7 @@ struct SpawnedAttachClient {
     terminate: Box<dyn FnOnce() + Send>,
 }
 
-/// Start `koshi attach --remote desk <session_id_text>` on a pseudo
+/// Start `koshi join --remote desk <session_id_text>` on a pseudo
 /// terminal under `home_directory`, on Unix through `openpty`.
 #[cfg(unix)]
 fn spawn_attach_client_on_pty(
@@ -1413,7 +1380,7 @@ fn spawn_attach_client_on_pty(
             .expect("the follower descriptor is duplicated")
     };
     let mut attach_child = build_koshi_command_under_home(home_directory)
-        .args(["attach", "--remote", "desk", session_id_text])
+        .args(["join", "--remote", "desk", session_id_text])
         .stdin(Stdio::from(clone_follower()))
         .stdout(Stdio::from(clone_follower()))
         .stderr(Stdio::from(clone_follower()))
@@ -1449,7 +1416,7 @@ fn spawn_attach_client_on_pty(
     }
 }
 
-/// Start `koshi attach --remote desk <session_id_text>` on a pseudo
+/// Start `koshi join --remote desk <session_id_text>` on a pseudo
 /// console under `home_directory`, on Windows through the portable
 /// PTY backend's ConPTY pane launch.
 #[cfg(windows)]
@@ -1530,7 +1497,7 @@ fn spawn_attach_client_on_pty(
         shell_kind: ShellKind::Other("koshi".to_string()),
         program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_koshi")),
         arguments: vec![
-            "attach".to_string(),
+            "join".to_string(),
             "--remote".to_string(),
             "desk".to_string(),
             session_id_text.to_string(),
@@ -1579,7 +1546,7 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
     );
     let listen_port = find_unassigned_port(&[Ipv4Addr::LOCALHOST.into()]);
 
-    // Start the real `koshi attach --remote desk` client on a pseudo
+    // Start the real `koshi join --remote desk` client on a pseudo
     // terminal, the way a person attaches from the laptop.
     let mut attach_client = spawn_attach_client_on_pty(
         viewer_home_directory.path(),
@@ -2320,7 +2287,7 @@ fn a_record_the_router_ends_stops_the_carriers_local_listener() {
         .start_forward(
             grant_credential(&granted_token),
             ForwardDirection::ViewerListen,
-            &loopback_listen_end(0),
+            &loopback_listen_end(find_unassigned_loopback_address().port()),
             &tcp_connect_end(echo_port),
         )
         .expect("the viewer listener starts");
@@ -2456,10 +2423,7 @@ fn start_forward_test_session_from_copied_binary() -> (ForwardTestSession, std::
     let binary_path = copy_koshi_binary(server_home_directory.path());
     let mut last_router_result = None;
     for _attempt_index in 0..8 {
-        let remote_listen_address = TcpListener::bind("127.0.0.1:0")
-            .expect("a free loopback port")
-            .local_addr()
-            .expect("the free port's address can be read");
+        let remote_listen_address = find_unassigned_loopback_address();
         write_test_config(
             server_home_directory.path(),
             &format!(
@@ -2700,9 +2664,7 @@ fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
-    let free_listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
-    let viewer_port = free_listener.local_addr().expect("the free port").port();
-    drop(free_listener);
+    let viewer_port = find_unassigned_loopback_address().port();
     let holding_carrier =
         build_test_carrier(&test_session, test_session.listener_address.to_string());
     let waiting_carrier =

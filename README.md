@@ -369,7 +369,7 @@ List and inspect commands accept `--format table` or `--format json`.
 | Command | Result |
 |---|---|
 | `koshi list-sessions` | List running sessions, here and on every saved server that answers |
-| `koshi attach [NAME_OR_ID]` | Attach this terminal to that session, or choose from the running ones, saved servers included |
+| `koshi join [NAME_OR_ID]` | Attach this terminal to that session, or choose from the running ones, saved servers included |
 | `koshi detach [CLIENT_OR_SESSION] [--all]` | Detach one terminal, or with `--all` every terminal of a session |
 | `koshi kill-session [NAME_OR_ID]` | End that session, or the only running session |
 | `koshi list-tabs [--session <NAME_OR_ID>]` | List tabs |
@@ -446,28 +446,26 @@ holding a `fail` row exits 1, and a run of only `ok` and `warn` rows exits 0.
 ### Sharing and remote access
 
 The global `--remote <SERVER>` flag runs one command against another machine.
-It works with `attach`, `list-sessions`, and the pane, tab and input commands.
-A server this machine has not saved also needs `--certificate-fingerprint`,
-which `koshi share grant` prints on that machine.
+It works with `join`, `list-sessions`, and the pane, tab and input commands.
+
+To let a device in, run `koshi invite` on the machine holding the sessions. Then
+run `koshi join --invite` on the device and paste the code.
 
 | Command | Result |
 |---|---|
-| `koshi share grant <IDENTITY> [--session <SESSION>] [--expires <DURATION>]` | Grant an identity a remote access token |
-| `koshi share open` | Open the port remote clients connect to, and print the commands that connect |
-| `koshi share revoke <IDENTITY> [--session <SESSION>]` | Revoke the tokens an identity holds |
-| `koshi share list [--session <SESSION>] [--format table\|json]` | List the tokens granted on this machine |
 | `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
 | `koshi invite --cancel` | Cancel every code that no device has used |
-| `koshi attach --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>] [--save-as <NAME>] [SESSION]` | Attach to a session on the machine `SERVER` names |
-| `koshi list-sessions --remote <SERVER> [--certificate-fingerprint <FINGERPRINT>]` | List the sessions on the machine `SERVER` names |
-| `koshi remote new` | Save a server, asking for its name, addresses, certificate fingerprint and secret |
-| `koshi remote edit <SERVER>` | Change one saved server's name, addresses, certificate fingerprint or secret |
+| `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
+| `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
+| `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
+| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names |
+| `koshi list-sessions --remote <SERVER>` | List the sessions on that server |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
+| `koshi remote edit <SERVER>` | Change one saved server's name or addresses |
 | `koshi remote forget <SERVER>` | Drop one saved server |
-| `koshi remote set-secret <SERVER>` | Replace the secret of one saved server |
 
-The `share` and `invite` commands run on the machine holding the sessions; the
-rest run on the machine connecting to it.
+`koshi invite` runs on the machine holding the sessions; the rest run on the
+machine connecting to it.
 
 An update keeps saved servers, certificates and grants; no re-enrollment is
 needed.
@@ -496,7 +494,7 @@ same restart and installs nothing, for example after a package manager
 upgrade. `koshi server-version` shows any session still on the old build.
 
 A client attached during the update reattaches by itself. An older client, or
-a client of another machine, prints the `koshi attach` command to run.
+a client of another machine, prints the `koshi join` command to run.
 Sessions from koshi 0.3.0 and newer move in place, and saved state converts by
 itself, also when an update skips a release.
 

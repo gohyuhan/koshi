@@ -98,8 +98,8 @@ pub struct InviteRedeemRequest {
 /// What a use of an invite did to the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InviteRedeemOutcome {
-    /// The device had used this invite before, and its grant still stands.
-    /// The store is unchanged.
+    /// A standing grant already holds the lasting secret of the device, and the
+    /// invite gives no new one. The store is unchanged.
     AlreadyRedeemed,
     /// The store holds the new grant, and the invite is marked used.
     Granted {
@@ -108,7 +108,9 @@ pub enum InviteRedeemOutcome {
     },
 }
 
-/// Why a device gets no grant for an invite.
+/// Why a device gets no grant for an invite. No standing grant holds the
+/// lasting secret the device made, except with
+/// [`JoinNotSaved`](Self::JoinNotSaved), which says nothing about it.
 ///
 /// Decoding rejects a variant this build does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +129,10 @@ pub enum InviteRefusal {
     /// This device used the invite, and its grant was revoked, replaced or ran
     /// out since.
     GrantEnded,
+    /// This device used the invite before, and the grant of that use stands. It
+    /// holds the hash the device sent as
+    /// [`previous_token_hash`](InviteRedeemRequest::previous_token_hash).
+    EarlierGrantStands,
     /// The grant could not be saved. The invite still waits.
     JoinNotSaved,
 }
@@ -200,9 +206,13 @@ impl TokenStore {
     /// holds `previous_token_hash` or `granted_token_hash` leaves the store
     /// first, and its name is free.
     ///
-    /// The device that used the invite can ask again with the same
-    /// `granted_token_hash`, also after the invite ended. The store is not
-    /// written; the caller does that.
+    /// An invite that is unknown, ended or used gives
+    /// [`InviteRedeemOutcome::AlreadyRedeemed`] while a standing grant holds
+    /// `granted_token_hash`, whichever invite made that grant. A device that
+    /// asks again with a new `granted_token_hash`, and with the hash of its use
+    /// of this invite as `previous_token_hash`, gets
+    /// [`InviteRefusal::EarlierGrantStands`]. The store is not written; the
+    /// caller does that.
     ///
     /// # Errors
     /// An [`InviteRefusal`], with the store unchanged.
@@ -213,21 +223,14 @@ impl TokenStore {
         redeem_request: &InviteRedeemRequest,
         current_time: SystemTime,
     ) -> Result<InviteRedeemOutcome, InviteRefusal> {
-        let presented_secret_hash = hash_connection_token(&redeem_request.invite_secret);
-        let mut matching_invite_index = None;
-        for (invite_index, invite_record) in self.invite_records.iter().enumerate() {
-            if is_token_hash_matching(&invite_record.secret_hash, &presented_secret_hash) {
-                matching_invite_index = Some(invite_index);
+        let invite_index = match self.find_waiting_invite_index(redeem_request, current_time) {
+            Ok(invite_index) => invite_index,
+            Err(_) if self.has_standing_grant(&redeem_request.granted_token_hash, current_time) => {
+                return Ok(InviteRedeemOutcome::AlreadyRedeemed)
             }
-        }
-        let invite_index = matching_invite_index.ok_or(InviteRefusal::UnknownCode)?;
+            Err(invite_refusal) => return Err(invite_refusal),
+        };
         let invite_record = &self.invite_records[invite_index];
-        if let Some(redemption) = &invite_record.redemption {
-            return self.repeat_redemption(redemption, redeem_request, current_time);
-        }
-        if !invite_record.is_waiting_at(current_time) {
-            return Err(InviteRefusal::CodeEnded);
-        }
         let grant_expires_at = match invite_record.grant_lifetime_duration {
             None => None,
             Some(grant_lifetime_duration) => Some(
@@ -262,26 +265,75 @@ impl TokenStore {
         })
     }
 
-    /// The answer to a use of an invite that `redemption` already used.
-    fn repeat_redemption(
+    /// Where in `invite_records` the invite that `redeem_request` names sits,
+    /// when a device can use it at `current_time`.
+    ///
+    /// # Errors
+    /// Why the invite gives no grant: every [`InviteRefusal`] except
+    /// [`InviteRefusal::JoinNotSaved`].
+    fn find_waiting_invite_index(
+        &self,
+        redeem_request: &InviteRedeemRequest,
+        current_time: SystemTime,
+    ) -> Result<usize, InviteRefusal> {
+        let presented_secret_hash = hash_connection_token(&redeem_request.invite_secret);
+        let mut matching_invite_index = None;
+        for (invite_index, invite_record) in self.invite_records.iter().enumerate() {
+            if is_token_hash_matching(&invite_record.secret_hash, &presented_secret_hash) {
+                matching_invite_index = Some(invite_index);
+            }
+        }
+        let invite_index = matching_invite_index.ok_or(InviteRefusal::UnknownCode)?;
+        let invite_record = &self.invite_records[invite_index];
+        if let Some(redemption) = &invite_record.redemption {
+            return Err(self.build_used_invite_refusal(redemption, redeem_request, current_time));
+        }
+        if !invite_record.is_waiting_at(current_time) {
+            return Err(InviteRefusal::CodeEnded);
+        }
+        Ok(invite_index)
+    }
+
+    /// Whether a grant that stands at `current_time` holds `token_hash`.
+    /// Compares the hash of every grant through its last byte.
+    fn has_standing_grant(&self, token_hash: &str, current_time: SystemTime) -> bool {
+        let mut has_matching_grant = false;
+        for token_record in &self.token_records {
+            if is_token_hash_matching(&token_record.token_hash, token_hash)
+                && token_record.is_active_at(current_time)
+            {
+                has_matching_grant = true;
+            }
+        }
+        has_matching_grant
+    }
+
+    /// Why an invite that `redemption` already used gives the device of
+    /// `redeem_request` no grant.
+    fn build_used_invite_refusal(
         &self,
         redemption: &InviteRedemption,
         redeem_request: &InviteRedeemRequest,
         current_time: SystemTime,
-    ) -> Result<InviteRedeemOutcome, InviteRefusal> {
-        if !is_token_hash_matching(&redemption.token_hash, &redeem_request.granted_token_hash) {
-            return Err(InviteRefusal::UsedByOtherDevice {
+    ) -> InviteRefusal {
+        let is_same_secret =
+            is_token_hash_matching(&redemption.token_hash, &redeem_request.granted_token_hash);
+        let is_earlier_secret =
+            redeem_request
+                .previous_token_hash
+                .as_deref()
+                .is_some_and(|previous_token_hash| {
+                    is_token_hash_matching(&redemption.token_hash, previous_token_hash)
+                });
+        if !is_same_secret && !is_earlier_secret {
+            return InviteRefusal::UsedByOtherDevice {
                 device_name: redemption.device_name.clone(),
-            });
+            };
         }
-        let has_standing_grant = self.token_records.iter().any(|token_record| {
-            token_record.token_hash == redemption.token_hash
-                && token_record.is_active_at(current_time)
-        });
-        if has_standing_grant {
-            Ok(InviteRedeemOutcome::AlreadyRedeemed)
+        if self.has_standing_grant(&redemption.token_hash, current_time) {
+            InviteRefusal::EarlierGrantStands
         } else {
-            Err(InviteRefusal::GrantEnded)
+            InviteRefusal::GrantEnded
         }
     }
 
@@ -337,7 +389,7 @@ impl TokenStore {
     }
 }
 
-/// `device_name` as a name a person can type after `koshi share revoke` with no
+/// `device_name` as a name a person can type after `koshi invite --revoke` with no
 /// quotes: ASCII letters, digits, `.`, `-` and `_`, with a letter or digit at
 /// both ends, and at most [`MAX_CLIENT_LABEL_CELL_COUNT`] characters. Each run
 /// of other characters becomes one `-`. A name with no letter and no digit

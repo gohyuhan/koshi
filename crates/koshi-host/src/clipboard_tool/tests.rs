@@ -48,6 +48,35 @@ fn a_tool_reads_its_whole_input_then_the_end_of_input() {
 }
 
 #[test]
+fn a_tool_that_exits_gives_its_output_while_another_program_holds_the_output_open() {
+    assert_eq!(
+        run_script("sleep 30 & printf abc", None, Duration::from_secs(20)),
+        Ok(b"abc".to_vec())
+    );
+}
+
+#[test]
+fn a_tool_that_closes_its_input_and_runs_on_fails_before_the_deadline() {
+    let tool_result = run_script(
+        "exec <&-; sleep 30",
+        Some(vec![b'a'; 1024 * 1024]),
+        Duration::from_secs(20),
+    );
+
+    // Linux gives `ECONNRESET` in place of `EPIPE` when the tool closes an
+    // input it did not read.
+    let write_errors = [libc::EPIPE, libc::ECONNRESET].map(|error_code| {
+        Err(ClipboardToolError::Failed {
+            error_detail: format!(
+                "sh input cannot be written: {}",
+                std::io::Error::from_raw_os_error(error_code)
+            ),
+        })
+    });
+    assert!(write_errors.contains(&tool_result), "got {tool_result:?}");
+}
+
+#[test]
 fn a_tool_that_closes_its_output_and_does_not_exit_is_killed_at_the_deadline() {
     let started_at = Instant::now();
 

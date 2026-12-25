@@ -132,6 +132,7 @@ fn saved_server_migration_preserves_secret_pin_and_timestamps() {
                 certificate_fingerprint: Some("cd".repeat(32)),
                 added_at,
                 last_used_at: Some(last_used_at),
+                pending_join: None,
             }],
         }
     );
@@ -176,6 +177,7 @@ fn a_format_2_store_becomes_format_3_with_one_address_per_server() {
                     certificate_fingerprint: Some("cd".repeat(32)),
                     added_at,
                     last_used_at: Some(last_used_at),
+                    pending_join: None,
                 },
                 SavedServer {
                     server_name: None,
@@ -187,6 +189,7 @@ fn a_format_2_store_becomes_format_3_with_one_address_per_server() {
                     certificate_fingerprint: None,
                     added_at,
                     last_used_at: None,
+                    pending_join: None,
                 },
             ],
         }

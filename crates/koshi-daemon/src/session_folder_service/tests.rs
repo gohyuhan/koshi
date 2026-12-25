@@ -27,6 +27,7 @@ fn build_saved_server(
         certificate_fingerprint: Some(certificate_fingerprint.to_string()),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
 }
 

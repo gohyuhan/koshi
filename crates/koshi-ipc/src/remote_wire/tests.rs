@@ -535,6 +535,12 @@ fn every_server_frame_travels_as_these_exact_bytes() {
         ),
         (
             RemoteServerFrame::InviteRefused {
+                invite_refusal: InviteRefusal::EarlierGrantStands,
+            },
+            r#"{"InviteRefused":{"invite_refusal":"EarlierGrantStands"}}"#,
+        ),
+        (
+            RemoteServerFrame::InviteRefused {
                 invite_refusal: InviteRefusal::JoinNotSaved,
             },
             r#"{"InviteRefused":{"invite_refusal":"JoinNotSaved"}}"#,

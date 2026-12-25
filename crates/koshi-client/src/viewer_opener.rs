@@ -353,12 +353,15 @@ fn build_viewer_path(mount_path: &Path, path_names: &[String]) -> PathBuf {
 fn resolve_viewer_session_folder_mount_path(
     saved_server_handle: &SavedServerHandle,
 ) -> Result<PathBuf, ViewerOpenRefusal> {
+    let saved_server = saved_server_handle
+        .refresh_saved_server()
+        .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)?;
     let runtime_directory = ipc_client::resolve_runtime_directory()
         .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)?;
     let router_result = submit_router_request(
         &runtime_directory,
         RouterRequestKind::OpenSessionFolder {
-            server_reference: saved_server_handle.refresh_server_reference(),
+            server_reference: saved_server.get_server_reference().to_string(),
         },
     )
     .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)?;

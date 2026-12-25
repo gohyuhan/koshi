@@ -210,6 +210,67 @@ fn a_device_that_asks_again_keeps_its_one_grant_also_after_the_invite_ended() {
 }
 
 #[test]
+fn a_code_that_gives_no_grant_keeps_the_grant_the_device_already_holds() {
+    let mut token_store = TokenStore::new();
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let ended_at = created_at + INVITE_LIFETIME_DURATION;
+    let ended_secret = add_test_invite(&mut token_store, None, None);
+    let used_secret = add_test_invite(&mut token_store, None, None);
+    let laptop_secret = add_test_invite(&mut token_store, None, None);
+    for (invite_secret, device_name, granted_secret_text) in [
+        (&used_secret, "phone", "phone-secret"),
+        (&laptop_secret, "laptop", "laptop-secret"),
+    ] {
+        token_store
+            .redeem_invite(
+                &build_redeem_request(invite_secret, device_name, granted_secret_text),
+                created_at,
+            )
+            .expect("the invite waits");
+    }
+    let refused_codes = [
+        (
+            ConnectionToken::from_secret("no invite has this secret"),
+            InviteRefusal::UnknownCode,
+        ),
+        (ended_secret, InviteRefusal::CodeEnded),
+        (
+            used_secret,
+            InviteRefusal::UsedByOtherDevice {
+                device_name: "phone".to_string(),
+            },
+        ),
+    ];
+
+    let unchanged_token_store = token_store.clone();
+    for (invite_secret, _) in &refused_codes {
+        assert_eq!(
+            token_store.redeem_invite(
+                &InviteRedeemRequest {
+                    previous_token_hash: Some(hash_secret_text("a replaced secret")),
+                    ..build_redeem_request(invite_secret, "laptop", "laptop-secret")
+                },
+                ended_at,
+            ),
+            Ok(InviteRedeemOutcome::AlreadyRedeemed)
+        );
+        assert_eq!(token_store, unchanged_token_store);
+    }
+
+    token_store.revoke_token_grants("laptop", None, created_at);
+    for (invite_secret, expected_refusal) in refused_codes {
+        assert_eq!(
+            token_store.redeem_invite(
+                &build_redeem_request(&invite_secret, "laptop", "laptop-secret"),
+                ended_at,
+            ),
+            Err(expected_refusal),
+            "a revoked grant admits nobody"
+        );
+    }
+}
+
+#[test]
 fn a_device_whose_grant_was_revoked_or_ran_out_gets_no_new_grant_from_the_used_invite() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
 
@@ -276,10 +337,42 @@ fn a_device_that_joins_again_with_a_new_invite_replaces_its_own_grant() {
 }
 
 #[test]
+fn a_device_that_asks_again_with_a_new_secret_keeps_the_grant_of_its_first_use_while_it_stands() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    let invite_secret = add_test_invite(&mut token_store, None, None);
+    token_store
+        .redeem_invite(
+            &build_redeem_request(&invite_secret, "laptop", "first-secret"),
+            created_at,
+        )
+        .expect("the invite waits");
+    let repeated_request = InviteRedeemRequest {
+        previous_token_hash: Some(hash_secret_text("first-secret")),
+        ..build_redeem_request(&invite_secret, "laptop", "second-secret")
+    };
+    let token_store_after_first_use = token_store.clone();
+
+    assert_eq!(
+        token_store.redeem_invite(&repeated_request, created_at),
+        Err(InviteRefusal::EarlierGrantStands)
+    );
+    assert_eq!(token_store, token_store_after_first_use);
+
+    token_store.revoke_token_grants("laptop", None, created_at);
+    let token_store_after_revoke = token_store.clone();
+    assert_eq!(
+        token_store.redeem_invite(&repeated_request, created_at),
+        Err(InviteRefusal::GrantEnded)
+    );
+    assert_eq!(token_store, token_store_after_revoke);
+}
+
+#[test]
 fn a_previous_grant_that_ended_is_dropped_and_not_reported_as_replaced() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     let mut token_store = TokenStore::new();
-    let (previous_token, _) = token_store.grant_token(
+    let previous_token = token_store.add_test_grant(
         "old-name".to_string(),
         TokenScope::HostWide,
         created_at,
@@ -304,7 +397,7 @@ fn a_previous_grant_that_ended_is_dropped_and_not_reported_as_replaced() {
 fn a_previous_hash_no_grant_holds_replaces_nothing() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     let mut token_store = TokenStore::new();
-    token_store.grant_token("laptop".to_string(), TokenScope::HostWide, created_at, None);
+    token_store.add_test_grant("laptop".to_string(), TokenScope::HostWide, created_at, None);
     let invite_secret = add_test_invite(&mut token_store, None, None);
 
     let redeem_outcome = token_store.redeem_invite(
@@ -324,14 +417,14 @@ fn a_name_that_a_standing_grant_has_gets_the_first_free_number() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     let mut token_store = TokenStore::new();
     let session_scope = TokenScope::Session(koshi_core::ids::SessionId::new());
-    token_store.grant_token("laptop".to_string(), session_scope, created_at, None);
-    token_store.grant_token(
+    token_store.add_test_grant("laptop".to_string(), session_scope, created_at, None);
+    token_store.add_test_grant(
         "laptop-2".to_string(),
         TokenScope::HostWide,
         created_at,
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "laptop-3".to_string(),
         TokenScope::HostWide,
         created_at,
@@ -437,7 +530,7 @@ fn a_name_that_a_standing_grant_shows_in_other_words_gets_a_number() {
         ("bob", Some(long_identity), "phone", long_identity),
     ] {
         let mut token_store = TokenStore::new();
-        token_store.grant_token(
+        token_store.add_test_grant(
             standing_identity.to_string(),
             TokenScope::HostWide,
             build_system_time_at_seconds(CREATED_AT_SECONDS),

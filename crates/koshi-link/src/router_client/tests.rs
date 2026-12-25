@@ -1613,9 +1613,13 @@ fn a_started_router_runs_the_router_subcommand_without_the_rejoin_variables() {
     assert_eq!(
         router_command.get_envs().collect::<Vec<_>>(),
         vec![
+            (
+                std::ffi::OsStr::new("KOSHI_REJOIN_CERTIFICATE_FINGERPRINT"),
+                None,
+            ),
             (std::ffi::OsStr::new("KOSHI_REJOIN_CLIENT_ID"), None),
             (std::ffi::OsStr::new("KOSHI_REJOIN_TOKEN"), None),
         ],
-        "the command removes both rejoin variables and sets none"
+        "the command removes every rejoin variable and sets none"
     );
 }

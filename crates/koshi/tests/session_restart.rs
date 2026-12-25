@@ -1367,7 +1367,7 @@ fn a_client_that_comes_back_keeps_its_id_its_focus_and_its_zoom() {
 
 #[test]
 fn a_second_caller_naming_a_client_already_streaming_is_given_a_client_of_its_own() {
-    // Two `koshi attach` runs come back for the same record: one that was slow
+    // Two `koshi join` runs come back for the same record: one that was slow
     // to notice the restart and one already back. The second caller gets a
     // client of its own, and the first keeps its stream.
     let test_home_directory = build_short_test_directory();
@@ -1561,14 +1561,14 @@ fn a_client_that_never_comes_back_is_detached_when_the_window_closes() {
 
 /// The terminal size the carried client reports in
 /// [`a_koshi_attach_naming_the_carried_client_in_its_environment_comes_back_as_that_client`]:
-/// 133 columns by 41 rows. The relaunched `koshi attach` reports another size.
+/// 133 columns by 41 rows. The relaunched `koshi join` reports another size.
 #[cfg(unix)]
 const CARRIED_CLIENT_VIEWPORT_SIZE: Size = Size {
     column_count: 133,
     row_count: 41,
 };
 
-/// A `koshi attach` started the way a client whose session restarted into
+/// A `koshi join` started the way a client whose session restarted into
 /// another build starts it, with `KOSHI_REJOIN_CLIENT_ID` and
 /// `KOSHI_REJOIN_TOKEN` naming the client the session carried across the swap,
 /// comes back as that client: the same id, the lock mode it held, and the
@@ -1629,7 +1629,7 @@ fn a_koshi_attach_naming_the_carried_client_in_its_environment_comes_back_as_tha
 
     let _relaunched_client = RunningClient {
         child_process: build_koshi_command_at(&binary_path, test_home_directory.path())
-            .arg("attach")
+            .arg("join")
             .arg(session_id.to_string())
             .env("KOSHI_REJOIN_CLIENT_ID", carried_client_id.to_string())
             .env("KOSHI_REJOIN_TOKEN", carried_resume_token.expose_secret())
@@ -1662,7 +1662,7 @@ fn a_koshi_attach_naming_the_carried_client_in_its_environment_comes_back_as_tha
     assert_eq!(claimed_client.lock_mode, LockMode::Locked);
 }
 
-/// The `koshi.kdl` of the tests that read a `koshi attach` warning from the
+/// The `koshi.kdl` of the tests that read a `koshi join` warning from the
 /// session log: logging on, at warning level.
 #[cfg(unix)]
 const WARNING_LOG_CONFIG_TEXT: &str =
@@ -1720,7 +1720,7 @@ fn wait_for_sole_session_client_id(runtime_directory: &Path, session_id: Session
     }
 }
 
-/// A `koshi attach` whose `KOSHI_REJOIN_CLIENT_ID` is not a client id writes
+/// A `koshi join` whose `KOSHI_REJOIN_CLIENT_ID` is not a client id writes
 /// the reason to the log of the session it joins, at warning level, and joins
 /// as a new client.
 #[cfg(unix)]
@@ -1741,7 +1741,7 @@ fn a_koshi_attach_whose_rejoin_variables_do_not_read_logs_the_error_and_joins_as
 
     let _attached_client = RunningClient {
         child_process: build_koshi_command_at(&binary_path, test_home_directory.path())
-            .arg("attach")
+            .arg("join")
             .arg(session_id.to_string())
             .env("KOSHI_REJOIN_CLIENT_ID", "pane-1")
             .env("KOSHI_REJOIN_TOKEN", "resume-token-secret")
@@ -1762,7 +1762,7 @@ fn a_koshi_attach_whose_rejoin_variables_do_not_read_logs_the_error_and_joins_as
     );
 }
 
-/// A `koshi attach` that claims a client the session does not hold joins as a
+/// A `koshi join` that claims a client the session does not hold joins as a
 /// new client, and writes the claimed id and the new id to the log of the
 /// session, at warning level.
 #[cfg(unix)]
@@ -1784,7 +1784,7 @@ fn a_koshi_attach_claiming_a_client_the_session_does_not_hold_logs_both_client_i
 
     let _attached_client = RunningClient {
         child_process: build_koshi_command_at(&binary_path, test_home_directory.path())
-            .arg("attach")
+            .arg("join")
             .arg(session_id.to_string())
             .env("KOSHI_REJOIN_CLIENT_ID", claimed_client_id.to_string())
             .env("KOSHI_REJOIN_TOKEN", "resume-token-secret")

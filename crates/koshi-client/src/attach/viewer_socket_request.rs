@@ -229,7 +229,8 @@ impl ViewerSocketRequests {
 
     /// Take the request `viewer_socket_request_id` for `variable_name` from
     /// `pane_id`, which arrived on `connection_index` of the attachment to
-    /// `home`.
+    /// `home`. The request is refused when the server of `home` is not found in
+    /// the saved-server store.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn take_viewer_socket_request(
         &mut self,
@@ -270,18 +271,16 @@ impl ViewerSocketRequests {
             send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
             return;
         };
-        let server_name = saved_server_handle
-            .refresh_saved_server()
-            .ok()
-            .and_then(|saved_server| saved_server.server_name);
-        let server_addresses = saved_server_handle.list_known_addresses();
+        let Ok(saved_server) = saved_server_handle.refresh_saved_server() else {
+            send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
+            return;
+        };
         let remote_server_config = find_remote_server_config(
             &client.get_client_config().remote_servers,
-            server_name.as_deref(),
-            &server_addresses,
+            saved_server.server_name.as_deref(),
+            &saved_server.server_addresses,
         );
-        let server_reference =
-            server_name.unwrap_or_else(|| server_addresses.get_first_address().to_string());
+        let server_reference = saved_server.get_server_reference().to_string();
         let is_listed_for_sharing = remote_server_config.is_some_and(|remote_server_config| {
             remote_server_config.share_sockets.contains(&variable_name)
         });

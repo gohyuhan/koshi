@@ -4,13 +4,13 @@
 //! a device does: over TLS, against the certificate the code names. The port is
 //! on every IPv4 address, and the device dials it on loopback.
 //!
-//! The port is a free one found by binding port `0` and releasing it. Another
-//! program can take it before the router binds it: a scene that meets the
-//! refusal naming its port tries a new one.
+//! No other test takes the port of a scene. Another program can take it before
+//! the router binds it: a scene that meets the refusal naming its port tries a
+//! new one.
 
 mod common;
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use koshi_ipc::remote_wire::{
     open_remote_connection, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
+use koshi_test_support::tcp_port::find_unassigned_port;
 use tempfile::TempDir;
 
 use common::{
@@ -55,10 +56,10 @@ impl InviteScene {
     /// Write a fresh test home that names a free port of `listen_ip_address`.
     fn with_free_port_on(listen_ip_address: Ipv4Addr) -> InviteScene {
         let test_home_directory = build_short_test_directory();
-        let remote_listen_address = TcpListener::bind((listen_ip_address, 0))
-            .expect("a free port")
-            .local_addr()
-            .expect("the free port's address can be read");
+        let remote_listen_address = SocketAddr::from((
+            listen_ip_address,
+            find_unassigned_port(&[listen_ip_address.into()]),
+        ));
         write_test_config(
             test_home_directory.path(),
             &format!("version 2\nremote-listen \"{remote_listen_address}\"\n"),
@@ -242,12 +243,12 @@ fn a_code_lets_one_device_in_until_a_revoke_also_across_a_restart() {
         WELCOME
     );
 
-    let list_output = scene.run_koshi(&["share", "list"]);
+    let list_output = scene.run_koshi(&["invite", "--list"]);
     assert!(
         list_output.standard_output.contains("laptop"),
         "{list_output:?}"
     );
-    let revoke_output = scene.run_koshi(&["share", "revoke", "laptop"]);
+    let revoke_output = scene.run_koshi(&["invite", "--revoke", "laptop"]);
     assert_eq!(revoke_output.exit_code, Some(0), "{revoke_output:?}");
 
     assert_eq!(
@@ -357,7 +358,7 @@ fn a_session_no_server_runs_opens_no_port_and_makes_no_code() {
             exit_code: Some(3),
         }
     );
-    std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, scene.remote_listen_address.port()))
+    TcpStream::connect((Ipv4Addr::LOCALHOST, scene.remote_listen_address.port()))
         .expect_err("the port stays closed");
 }
 

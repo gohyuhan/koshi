@@ -1,4 +1,4 @@
-//! The one question `koshi share open` asks on a machine whose `koshi.kdl`
+//! The one question `koshi invite` asks on a machine whose `koshi.kdl`
 //! names no remote listen address, answered on a pseudo terminal.
 //!
 //! The router takes port 7654, or a free one when another program holds it. Each
@@ -58,7 +58,7 @@ impl QuestionScene {
         let router = RouterStartedByClient {
             runtime_directory: runtime_directory.clone(),
         };
-        let list_output = run_koshi_under_home(test_home_directory.path(), &["share", "list"]);
+        let list_output = run_koshi_under_home(test_home_directory.path(), &["invite", "--list"]);
         assert_eq!(list_output.exit_code, Some(0), "{list_output:?}");
         QuestionScene {
             _router: router,
@@ -68,15 +68,15 @@ impl QuestionScene {
         }
     }
 
-    /// Start `koshi share open` on a terminal and wait for its question.
-    fn start_share_open_until_question(&self) -> TerminalKoshiCommand {
-        let share_open_command =
-            start_terminal_koshi_command(self.test_home_directory.path(), &["share", "open"], &[]);
-        share_open_command.wait_for_terminal_text(" on port 7654? [Y/n]");
-        assert!(share_open_command
+    /// Start `koshi invite` on a terminal and wait for its question.
+    fn start_invite_until_question(&self) -> TerminalKoshiCommand {
+        let invite_command =
+            start_terminal_koshi_command(self.test_home_directory.path(), &["invite"], &[]);
+        invite_command.wait_for_terminal_text(" on port 7654? [Y/n]");
+        assert!(invite_command
             .read_terminal_text()
             .contains("Let other machines connect to "));
-        share_open_command
+        invite_command
     }
 
     /// The address the `koshi.kdl` names.
@@ -120,12 +120,12 @@ fn enter_opens_the_port_saves_the_line_and_the_port_answers_after_a_restart() {
     let _default_port_guard = lock_default_port();
     let scene = QuestionScene::with_router_running();
 
-    let mut share_open_command = scene.start_share_open_until_question();
-    share_open_command.type_text("\r");
-    let exit_status = share_open_command.wait_for_exit();
+    let mut invite_command = scene.start_invite_until_question();
+    invite_command.type_text("\r");
+    let exit_status = invite_command.wait_for_exit();
 
     let saved_address = scene.read_saved_address();
-    share_open_command.wait_for_terminal_text(&format!(
+    invite_command.wait_for_terminal_text(&format!(
         "saved `remote-listen \"{saved_address}\"` in {}, so the port opens each time koshi \
              starts.",
         scene.config_file_path.display()
@@ -158,12 +158,12 @@ fn a_no_and_a_line_of_spaces_open_nothing_and_write_nothing() {
     let scene = QuestionScene::with_router_running();
 
     for typed_answer in ["n\r", "  \r"] {
-        let mut share_open_command = scene.start_share_open_until_question();
-        share_open_command.type_text(typed_answer);
-        let exit_status = share_open_command.wait_for_exit();
+        let mut invite_command = scene.start_invite_until_question();
+        invite_command.type_text(typed_answer);
+        let exit_status = invite_command.wait_for_exit();
 
-        share_open_command.wait_for_terminal_text(
-            "koshi: the port stays closed. Run `koshi share open` to open it.",
+        invite_command.wait_for_terminal_text(
+            "koshi: the port stays closed. Run `koshi invite` to open it. No code was made.",
         );
         assert_eq!(exit_status.code(), Some(1), "after {typed_answer:?}");
         assert_eq!(read_served_address(&scene.runtime_directory), None);
@@ -177,15 +177,18 @@ fn a_line_added_while_the_question_waits_decides_the_address() {
     let scene = QuestionScene::with_router_running();
     let config_text = "version 2\nremote-listen \"127.0.0.1:0\"\n";
 
-    let mut share_open_command = scene.start_share_open_until_question();
+    let mut invite_command = scene.start_invite_until_question();
     write_test_config(scene.test_home_directory.path(), config_text);
-    share_open_command.type_text("\r");
-    let exit_status = share_open_command.wait_for_exit();
+    invite_command.type_text("\r");
+    let exit_status = invite_command.wait_for_exit();
 
-    share_open_command.wait_for_terminal_text("connect from this machine:");
-    assert_eq!(exit_status.code(), Some(0));
     let served_address =
         read_served_address(&scene.runtime_directory).expect("the named address is open");
+    invite_command.wait_for_terminal_text(&format!(
+        "koshi: the router listens on {served_address}, a loopback address, so no other machine \
+         can use a code."
+    ));
+    assert_eq!(exit_status.code(), Some(1));
     assert_eq!(served_address.ip(), Ipv4Addr::LOCALHOST);
     assert_eq!(
         std::fs::read_to_string(&scene.config_file_path).expect("the koshi.kdl reads"),
@@ -207,24 +210,24 @@ fn a_router_that_starts_after_the_yes_is_named_with_the_file_it_reads() {
         runtime_directory: runtime_directory.clone(),
     };
 
-    let mut share_open_command =
-        start_terminal_koshi_command(command_home_directory.path(), &["share", "open"], &[]);
-    share_open_command.wait_for_terminal_text(" on port 7654? [Y/n]");
-    share_open_command.wait_for_terminal_text(&format!(
+    let mut invite_command =
+        start_terminal_koshi_command(command_home_directory.path(), &["invite"], &[]);
+    invite_command.wait_for_terminal_text(" on port 7654? [Y/n]");
+    invite_command.wait_for_terminal_text(&format!(
         "koshi: the running router reads {}, not {}, and only the router's file sets the remote \
          port",
         router_config_file_path.display(),
         command_config_file_path.display()
     ));
     drop(first_router);
-    share_open_command.type_text("\r");
-    let exit_status = share_open_command.wait_for_exit();
+    invite_command.type_text("\r");
+    let exit_status = invite_command.wait_for_exit();
 
-    share_open_command.wait_for_terminal_text(&format!(
+    invite_command.wait_for_terminal_text(&format!(
         "koshi: the running router now reads {}",
         command_config_file_path.display()
     ));
-    share_open_command.wait_for_terminal_text(&format!(
+    invite_command.wait_for_terminal_text(&format!(
         "in {}, so the port opens each time koshi starts.",
         command_config_file_path.display()
     ));
@@ -237,8 +240,8 @@ fn two_commands_answered_at_once_share_one_port_and_one_line() {
     let _default_port_guard = lock_default_port();
     let scene = QuestionScene::with_router_running();
 
-    let mut first_command = scene.start_share_open_until_question();
-    let mut second_command = scene.start_share_open_until_question();
+    let mut first_command = scene.start_invite_until_question();
+    let mut second_command = scene.start_invite_until_question();
     first_command.type_text("\r");
     second_command.type_text("\r");
     let first_exit_status = first_command.wait_for_exit();
@@ -350,16 +353,16 @@ fn a_koshi_kdl_that_cannot_be_written_leaves_the_port_open_until_the_router_ends
     let scene = QuestionScene::with_router_running();
     let _unwritable_config_file = UnwritableConfigFile::create_at(&scene.config_file_path);
 
-    let mut share_open_command = scene.start_share_open_until_question();
-    share_open_command.type_text("\r");
-    let exit_status = share_open_command.wait_for_exit();
+    let mut invite_command = scene.start_invite_until_question();
+    invite_command.type_text("\r");
+    let exit_status = invite_command.wait_for_exit();
     let served_address = read_served_address(&scene.runtime_directory).expect("the port is open");
 
-    share_open_command.wait_for_terminal_text(&format!(
+    invite_command.wait_for_terminal_text(&format!(
         "the port is open until the router ends, because {} was not changed: ",
         scene.config_file_path.display()
     ));
-    share_open_command.wait_for_terminal_text(&format!(
+    invite_command.wait_for_terminal_text(&format!(
         "add `remote-listen \"{served_address}\"` to that file."
     ));
     assert_eq!(exit_status.code(), Some(0));

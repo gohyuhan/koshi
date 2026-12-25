@@ -1,12 +1,13 @@
-//! The client record a `koshi attach` started by another koshi build asks its
+//! The client record a `koshi join` started by another koshi build asks its
 //! session to hand back.
 //!
 //! A client whose session restarted into a build that refuses its protocol
-//! version runs `koshi attach <session id>` from the path it was started from.
+//! version runs `koshi join <session id>` from the path it was started from.
 //! A client of a session on another machine that is too old for that machine, or
-//! for the saved servers, runs `koshi attach --remote <addresses> <session id>`
+//! for the saved servers, runs `koshi join --remote <addresses> <session id>`
 //! from that path once it holds another program file. `<addresses>` is every
-//! address of the saved server, separated by commas. The client sets
+//! address of the saved server, separated by commas, and
+//! [`REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME`] names its certificate. The client sets
 //! [`REJOIN_CLIENT_ID_VARIABLE_NAME`] and [`REJOIN_TOKEN_VARIABLE_NAME`]
 //! on that command, and the command reads them once with
 //! [`RejoinClaim::from_env`]. A koshi build that does not know the variables
@@ -28,6 +29,12 @@ pub const REJOIN_CLIENT_ID_VARIABLE_NAME: &str = "KOSHI_REJOIN_CLIENT_ID";
 /// The environment variable that holds the resume token the last attach of
 /// that client minted: `KOSHI_REJOIN_TOKEN`.
 pub const REJOIN_TOKEN_VARIABLE_NAME: &str = "KOSHI_REJOIN_TOKEN";
+
+/// The environment variable that holds the certificate fingerprint of the server
+/// that the client comes back to, as 64 lowercase hex characters:
+/// `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT`. Unset for a session on this machine.
+pub const REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME: &str =
+    "KOSHI_REJOIN_CERTIFICATE_FINGERPRINT";
 
 /// A client record to ask a session for, and the resume token that proves the
 /// claim. The session hands the record back when it still holds it, the tab
@@ -95,4 +102,11 @@ impl RejoinClaim {
             resume_token: ConnectionToken::from_secret(resume_token_text),
         }))
     }
+}
+
+/// The certificate fingerprint of the server that this terminal comes back to,
+/// from `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT`, or `None` when it is unset.
+#[must_use]
+pub fn read_rejoin_certificate_fingerprint() -> Option<String> {
+    read_environment_variable(REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME)
 }

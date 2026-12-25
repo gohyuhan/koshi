@@ -4,7 +4,10 @@ Notable user-facing changes are recorded here.
 
 ## v0.8.0
 
-- `koshi invite` prints one code that lets one device in. The code works once, for 10 minutes, and `koshi invite --cancel` cancels the codes that no device has used. The device keeps access for 24 hours, or for as long as `--expires` says, and `koshi share revoke` ends it at once.
+- `koshi invite` prints one code that lets one device in. The code works once, for 10 minutes, and `koshi invite --cancel` cancels the codes that no device has used. The device keeps access for 24 hours, or for as long as `--expires` says, and `koshi invite --revoke` ends it at once.
+- `koshi join --invite` takes that code on the other machine, saves the server under its host name, and opens its sessions. Nobody copies an address, a certificate fingerprint or a secret.
+- **`koshi join` replaces `koshi attach`.** It takes the same session and the same `--remote`.
+- **`koshi invite` replaces `koshi share`.** `koshi invite --list` and `koshi invite --revoke` replace `koshi share list` and `koshi share revoke`. `koshi share grant`, `koshi share open`, `koshi remote new`, `koshi remote set-secret`, `KOSHI_REMOTE_SECRET`, `--certificate-fingerprint` and `--save-as` are gone. Access that you gave before stays, and saved servers keep working.
 - A saved server holds up to 16 addresses, such as a home address and a VPN address. Each connection tries them until one answers, and an attached terminal reconnects through whichever address works.
 - A terminal attached to another machine continues in the new koshi after an update, as the same client, when the old one can no longer connect.
 - **Before you update from v0.7.0:** close the terminals that are attached to another machine. The update converts the saved servers, and a v0.7.0 terminal that is still open cannot reconnect after its connection drops. The session keeps running: attach again once both machines run v0.8.0.

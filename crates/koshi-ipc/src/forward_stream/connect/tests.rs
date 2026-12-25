@@ -4,6 +4,8 @@
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
+
 use super::*;
 
 /// How long a silent first address may stall the connect before the
@@ -37,9 +39,7 @@ fn a_connect_end_whose_first_address_stays_silent_connects_to_the_next_one_promp
 
 #[test]
 fn a_connect_end_no_address_answers_is_refused_promptly() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
-    let refused_port = listener.local_addr().expect("the free port").port();
-    drop(listener);
+    let refused_port = find_unassigned_loopback_address().port();
     let connect_result = connect_forward_end(&ForwardConnectEnd::Tcp {
         host: "127.0.0.1".to_string(),
         port: refused_port,

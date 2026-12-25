@@ -1,10 +1,15 @@
-//! The `koshi invite` command: print one code that lets one device in, and
-//! cancel the codes that no device has used.
+//! The `koshi invite` command: print one code that lets one device in, cancel
+//! the codes that no device has used, list the grants this machine has made, and
+//! stop the grants of one name.
 //!
-//! The command first makes this machine reachable, as `koshi share open` does.
-//! It then asks the router for an invite and puts its one-time secret, the
-//! certificate fingerprint of the open port and the addresses of this machine in
-//! the code ([`InviteCode`](koshi_ipc::invite_code::InviteCode)). When the port
+//! A run outside every pane is never refused, the revoke that cuts a live
+//! connection included. A run in a pane is refused while any client is attached
+//! to that pane's session from another machine.
+//!
+//! A run that prints a code first opens the port that other machines connect to,
+//! after one question when `koshi.kdl` names no address. It then asks the router for
+//! an invite and puts its one-time secret, the certificate fingerprint of the open
+//! port and the addresses of this machine in the code ([`InviteCode`](koshi_ipc::invite_code::InviteCode)). When the port
 //! does not open, or no address reaches this machine from another one, no invite
 //! is made.
 //!
@@ -24,9 +29,9 @@ use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::{ipc_client, router_client};
 
-use crate::cli::{Expiry, SessionReference};
+use crate::cli::{Expiry, OutputFormat, SessionReference};
 use crate::output::{self, ConnectTarget, RemoteReady};
-use crate::share;
+use crate::{prompt, remote_access};
 
 #[cfg(test)]
 mod tests;
@@ -38,9 +43,6 @@ struct PreparedInvite {
     invite_code_text: String,
     /// The host name in the code, or `None` when it holds none.
     host_name: Option<String>,
-    /// What the person has to know about the port and the addresses, one line
-    /// each. Empty when there is nothing.
-    port_notes: String,
 }
 
 /// The addresses a code holds.
@@ -56,13 +58,14 @@ struct ListedInviteAddresses {
 ///
 /// `invited_identity` names the grant the invite turns into; `None` takes the
 /// name of the device. `session_reference` narrows the grant to one session.
-/// `grant_expiry` counts from the use of the invite. `in_session_context` and
-/// `config_directory` are as in
-/// [`run_share_command`](crate::share::run_share_command).
+/// `grant_expiry` counts from the use of the invite. `in_session_context` is the
+/// pane this koshi runs in, or `None` outside every pane. `config_directory` holds
+/// the `koshi.kdl` this koshi reads, or `None` when there is none.
 ///
 /// # Errors
-/// The refusals of `koshi share grant` for a watched pane and for a session that
-/// is not found. [`CliError::Runtime`] when the port stays closed, when no other
+/// [`CliError::CommandRejected`] in a pane that someone on another machine sees,
+/// and [`CliError::SessionNotFound`] for a session that is not running.
+/// [`CliError::Runtime`] when the port stays closed, when no other
 /// machine can reach it, when the router refuses the invite, and when the code
 /// cannot be printed.
 pub fn run_create_invite(
@@ -73,22 +76,22 @@ pub fn run_create_invite(
     config_directory: Option<&Path>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    share::refuse_in_watched_pane("invite", in_session_context, &runtime_directory)?;
-    let token_scope = share::resolve_token_scope(&runtime_directory, session_reference)?
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?
         .unwrap_or(TokenScope::HostWide);
-    let remote_ready = share::open_remote_access(&runtime_directory, config_directory)?;
+    let remote_ready = remote_access::open_remote_access(&runtime_directory, config_directory)?;
     let prepared_invite = prepare_invite(
         invited_identity,
         token_scope,
         grant_expiry,
         remote_ready,
+        |port_notes| eprint!("{port_notes}"),
         |router_request_kind| {
             router_client::submit_router_request(&runtime_directory, router_request_kind)
         },
     )?;
     eprint!(
-        "{}{}",
-        prepared_invite.port_notes,
+        "{}",
         output::render_invite_warning(prepared_invite.host_name.as_deref())
     );
     let mut code_writer = io::stdout();
@@ -109,11 +112,11 @@ pub fn run_create_invite(
 /// Cancel every invite that no device has used, and print how many there were.
 ///
 /// # Errors
-/// The refusal of `koshi share grant` for a watched pane, and
-/// [`CliError::Runtime`] with the router's refusal.
+/// [`CliError::CommandRejected`] in a pane that someone on another machine sees,
+/// and [`CliError::Runtime`] with the router's refusal.
 pub fn run_cancel_invites(in_session_context: Option<&InSessionContext>) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    share::refuse_in_watched_pane("invite", in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
     match router_client::submit_router_request(
         &runtime_directory,
         RouterRequestKind::CancelInvites,
@@ -127,16 +130,80 @@ pub fn run_cancel_invites(in_session_context: Option<&InSessionContext>) -> Resu
             );
             Ok(())
         }
-        unexpected_router_result => Err(share::build_router_refusal(&unexpected_router_result)),
+        unexpected_router_result => Err(remote_access::build_router_refusal(
+            &unexpected_router_result,
+        )),
     }
+}
+
+/// Print every grant this machine has made, or, with `session_reference`, the
+/// ones that reach that session, a host-wide grant included.
+///
+/// # Errors
+/// [`CliError::CommandRejected`] in a pane that someone on another machine sees,
+/// [`CliError::SessionNotFound`] for a session that is not running, and
+/// [`CliError::Runtime`] with the router's refusal.
+pub fn run_list_grants(
+    session_reference: Option<&SessionReference>,
+    output_format: OutputFormat,
+    in_session_context: Option<&InSessionContext>,
+) -> Result<(), CliError> {
+    let runtime_directory = ipc_client::resolve_runtime_directory()?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?;
+    match router_client::submit_router_request(
+        &runtime_directory,
+        RouterRequestKind::ListTokens { scope: token_scope },
+    )? {
+        RouterResult::Tokens(token_entries) => {
+            print!(
+                "{}",
+                output::render_grant_list(&token_entries, output_format)
+            );
+            Ok(())
+        }
+        unexpected_router_result => Err(remote_access::build_router_refusal(
+            &unexpected_router_result,
+        )),
+    }
+}
+
+/// Stop the grants of `revoked_identity`, or, with `session_reference`, the one
+/// on that session, and print what stopped.
+///
+/// A name that also holds a host-wide grant, with `session_reference` given, is
+/// asked about first: a yes stops both grants, and a no stops neither.
+///
+/// # Errors
+/// [`CliError::CommandRejected`] in a pane that someone on another machine sees,
+/// [`CliError::SessionNotFound`] for a session that is not running, and
+/// [`CliError::Runtime`] with the router's refusal.
+pub fn run_revoke_grants(
+    revoked_identity: &str,
+    session_reference: Option<&SessionReference>,
+    in_session_context: Option<&InSessionContext>,
+) -> Result<(), CliError> {
+    let runtime_directory = ipc_client::resolve_runtime_directory()?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?;
+    remote_access::revoke_grants(
+        revoked_identity,
+        token_scope.as_ref(),
+        prompt::read_yes_answer,
+        |router_request_kind| {
+            router_client::submit_router_request(&runtime_directory, router_request_kind)
+        },
+    )
 }
 
 /// Ask the router for an invite and build its code, for the port that
 /// `remote_ready` describes. A port that stayed open on another address than
 /// `koshi.kdl` names is used, and a note says so.
 ///
-/// `request_router` carries one control-plane request to the router and hands
-/// back its answer. It is not called when no code can be made.
+/// `report_port_notes` gets what the person has to know about the open port and
+/// the addresses, in whole lines. The notes about the port arrive also when no
+/// code can be made. `request_router` carries one control-plane request to the
+/// router and hands back its answer. It is not called when no code can be made.
 ///
 /// # Errors
 /// As [`run_create_invite`] states.
@@ -145,44 +212,53 @@ fn prepare_invite(
     token_scope: TokenScope,
     grant_expiry: Expiry,
     remote_ready: RemoteReady,
+    mut report_port_notes: impl FnMut(&str),
     request_router: impl FnOnce(RouterRequestKind) -> Result<RouterResult, CliError>,
 ) -> Result<PreparedInvite, CliError> {
-    let (connect_target, mut port_notes) = match remote_ready {
+    let connect_target = match remote_ready {
         RemoteReady::On {
             connect_target,
             remote_listen_notes,
         } => {
-            let port_notes = output::render_remote_listen_notes(
+            report_port_notes(&output::render_remote_listen_notes(
                 &remote_listen_notes,
                 connect_target.remote_listen_address,
-            );
-            (connect_target, port_notes)
+            ));
+            connect_target
         }
         RemoteReady::Blocked {
             open_refusal,
             connect_target: Some(connect_target),
             ..
         } => {
-            let port_notes = format!(
-                "the port did not move: {}. This code uses the port that is still open on {}.\n",
+            report_port_notes(&format!(
+                "the port did not move: {}. It is still open on {}.\n",
                 sanitize_reported_text(&open_refusal),
                 connect_target.remote_listen_address
-            );
-            (connect_target, port_notes)
+            ));
+            connect_target
         }
         RemoteReady::Blocked {
+            is_remote_access_enabled,
+            open_refusal,
             connect_target: None,
-            ..
+        } => {
+            return Err(build_closed_port_error(&output::render_port_refusal(
+                is_remote_access_enabled,
+                &open_refusal,
+            )))
         }
-        | RemoteReady::NoTerminal { .. }
-        | RemoteReady::Off => {
-            return Err(CliError::Runtime {
-                detail: format!(
-                    "{} No code was made.",
-                    output::render_remote_ready_for_command("invite", None, &remote_ready)
-                        .trim_end()
-                ),
-            })
+        RemoteReady::NoTerminal {
+            router_config_file_path,
+        } => {
+            return Err(build_closed_port_error(
+                &output::render_missing_listen_address(router_config_file_path.as_deref()),
+            ))
+        }
+        RemoteReady::Off => {
+            return Err(build_closed_port_error(
+                "the port stays closed. Run `koshi invite` to open it.",
+            ))
         }
     };
     let host_name = connect_target
@@ -194,7 +270,7 @@ fn prepare_invite(
         left_out_address_count,
     } = list_invite_addresses(&connect_target, host_name.as_deref())?;
     if left_out_address_count > 0 {
-        port_notes.push_str(&format!(
+        report_port_notes(&format!(
             "the code has no room for {} of this machine. If the other machine cannot connect, set \
              remote-listen in koshi.kdl to the address it can reach, then run `koshi invite` \
              again.\n",
@@ -217,7 +293,9 @@ fn prepare_invite(
     let invite_secret = match request_router(router_request_kind)? {
         RouterResult::InviteCreated { invite_secret } => invite_secret,
         unexpected_router_result => {
-            return Err(share::build_router_refusal(&unexpected_router_result))
+            return Err(remote_access::build_router_refusal(
+                &unexpected_router_result,
+            ))
         }
     };
     let invite_code_text = InviteCode {
@@ -234,8 +312,15 @@ fn prepare_invite(
     Ok(PreparedInvite {
         invite_code_text,
         host_name,
-        port_notes,
     })
+}
+
+/// The failure of an invite whose port is not open. `closed_port_reason` says
+/// why in whole sentences.
+fn build_closed_port_error(closed_port_reason: &str) -> CliError {
+    CliError::Runtime {
+        detail: format!("{closed_port_reason} No code was made."),
+    }
 }
 
 /// The addresses another machine reaches `connect_target` at, at most

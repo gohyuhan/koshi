@@ -98,15 +98,13 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
             "koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi \
-             remote edit desk` and give the fingerprint `koshi share grant` printed on that \
-             machine\n\
+             invite` on that machine, then `koshi join --invite` on this one\n\
              koshi: gate: the server {refusing_server_address} did not admit the connection: \
              the token expired, was revoked, or was never granted on that machine, that machine \
              already serves as many remote connections as it admits, or it runs koshi 0.3.0 or \
-             0.4.0, which cannot read this koshi's request. `koshi share list` on that machine \
-             shows when each grant expires or was revoked. to replace the token, run `koshi \
-             share grant` there, then store the new secret with `koshi remote set-secret gate`. \
-             if that machine runs koshi 0.3.0 or 0.4.0, update koshi there; its sessions are not \
+             0.4.0, which cannot read this koshi's request. `koshi invite --list` on that \
+             machine shows when each grant expires or was revoked. to get access again, run \
+             `koshi invite` there, then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi there; its sessions are not \
              listed\n\
              koshi: lab: IPC unavailable: the connection to {closing_server_address} closed \
              during the TLS handshake. a koshi server closes a connection this way when it \
@@ -117,8 +115,8 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
              koshi: mill: IPC unavailable: the certificate {reinstalled_server_address} presented \
              is not the expected one: expected sha256:{saved_certificate_fingerprint}, presented \
              sha256:{reinstalled_server_certificate_fingerprint}. the secret was not sent. if that \
-             machine's certificate changed on purpose, `koshi share open` there prints the new \
-             fingerprint: give it with `koshi remote edit mill`; its sessions are not listed\n\
+             machine was installed again, run `koshi remote forget mill` here and `koshi invite` \
+             there, then `koshi join --invite` here; its sessions are not listed\n\
              koshi: slow did not answer; its sessions are not listed\n"
         )
     );
@@ -267,8 +265,8 @@ fn list_sessions_asks_the_first_16_saved_servers_and_names_how_many_are_saved() 
     for server_number in 1..=16 {
         expected_error_output.push_str(&format!(
             "koshi: server-{server_number:02} holds no certificate fingerprint, so it is not \
-             dialled; run `koshi remote edit server-{server_number:02}` and give the fingerprint \
-             `koshi share grant` printed on that machine\n"
+             dialled; run `koshi invite` on that machine, then `koshi join --invite` on this \
+             one\n"
         ));
     }
     assert_eq!(
@@ -325,7 +323,8 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
       "{answering_server_address}"
     ],
     "certificate_fingerprint": "sha256:{answering_server_certificate_fingerprint}",
-    "last_used_at": null
+    "last_used_at": null,
+    "is_join_pending": false
   }}
 ]
 "#
@@ -394,7 +393,8 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
       "127.0.0.1:1"
     ],
     "certificate_fingerprint": null,
-    "last_used_at": null
+    "last_used_at": null,
+    "is_join_pending": false
   }},
   {{
     "server_name": null,
@@ -402,7 +402,8 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
       "127.0.0.1:2"
     ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
-    "last_used_at": null
+    "last_used_at": null,
+    "is_join_pending": false
   }},
   {{
     "server_name": "work",
@@ -410,7 +411,8 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
       "127.0.0.1:3"
     ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
-    "last_used_at": null
+    "last_used_at": null,
+    "is_join_pending": false
   }}
 ]
 "#
@@ -440,41 +442,27 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
     let secret_shaped_server_stderr = "koshi: invalid arguments: no saved server is named by \
                                        the 64 hex characters given, the shape of a secret, and \
                                        a secret is never given here; run `koshi remote list`\n";
-    let refused_argument_cases: [(Vec<&str>, Option<&str>, &str); 4] = [
+    let refused_argument_cases: [(Vec<&str>, &str); 3] = [
         (
-            vec!["attach", "--remote", "127.0.0.1:1"],
-            None,
+            vec!["join", "--remote", "127.0.0.1:1"],
             "koshi: invalid arguments: 127.0.0.1:1 holds no certificate fingerprint, so it is \
-             not dialled; run `koshi remote edit 127.0.0.1:1` and give the fingerprint `koshi \
-             share grant` printed on that machine\n",
-        ),
-        (
-            vec!["attach", "--remote", "127.0.0.1:2"],
-            Some("another-secret"),
-            "koshi: invalid arguments: 127.0.0.1:2 holds a saved secret, and \
-             KOSHI_REMOTE_SECRET gives one that no saved server holds; run `koshi remote \
-             set-secret 127.0.0.1:2` to replace the saved secret with it, or unset \
-             KOSHI_REMOTE_SECRET to dial with the saved one\n",
+             not dialled; run `koshi invite` on that machine, then `koshi join --invite` on this \
+             one\n",
         ),
         (
             vec!["remote", "edit", &secret_text],
-            None,
             secret_shaped_server_stderr,
         ),
         (
-            vec!["attach", "--remote", &secret_text],
-            None,
+            vec!["join", "--remote", &secret_text],
             secret_shaped_server_stderr,
         ),
     ];
-    for (command_arguments, environment_secret, expected_stderr) in refused_argument_cases {
-        let mut koshi_command = build_koshi_command_under_home(home_directory.path());
-        koshi_command.args(&command_arguments);
-        if let Some(environment_secret) = environment_secret {
-            koshi_command.env("KOSHI_REMOTE_SECRET", environment_secret);
-        }
-
-        let refused_output = koshi_command.output().expect("the koshi binary runs");
+    for (command_arguments, expected_stderr) in refused_argument_cases {
+        let refused_output = build_koshi_command_under_home(home_directory.path())
+            .args(&command_arguments)
+            .output()
+            .expect("the koshi binary runs");
 
         let refused_stderr = String::from_utf8_lossy(&refused_output.stderr);
         assert_eq!(refused_stderr, expected_stderr, "{command_arguments:?}");

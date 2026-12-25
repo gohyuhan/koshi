@@ -14,13 +14,35 @@ fn build_system_time_at_seconds(seconds_since_epoch: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds_since_epoch)
 }
 
+impl TokenStore {
+    /// Give `identity` a grant on `scope` in place of the one it holds there,
+    /// and hand back its secret.
+    pub(crate) fn add_test_grant(
+        &mut self,
+        identity: String,
+        scope: TokenScope,
+        issued_at: SystemTime,
+        expires_at: Option<SystemTime>,
+    ) -> ConnectionToken {
+        let connection_token = ConnectionToken::generate();
+        self.replace_token_record(
+            identity,
+            scope,
+            hash_connection_token(&connection_token),
+            issued_at,
+            expires_at,
+        );
+        connection_token
+    }
+}
+
 /// A store holding one grant to `ada`, and the secret that grant handed out.
 fn build_granted_token_store(
     scope: TokenScope,
     expires_at: Option<SystemTime>,
 ) -> (TokenStore, ConnectionToken) {
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
+    let connection_token = token_store.add_test_grant(
         "ada".to_string(),
         scope,
         build_system_time_at_seconds(100),
@@ -70,13 +92,13 @@ fn a_written_store_reads_back_identical_including_its_format_number() {
     let test_directory = TempDir::new().expect("create test directory");
     let token_store_path = resolve_token_store_path(test_directory.path());
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         Some(build_system_time_at_seconds(900)),
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "zoe".to_string(),
         TokenScope::Session(SessionId::new()),
         build_system_time_at_seconds(200),
@@ -100,7 +122,7 @@ fn the_file_on_disk_holds_the_hash_and_not_the_secret() {
     let test_directory = TempDir::new().expect("create test directory");
     let token_store_path = resolve_token_store_path(test_directory.path());
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
+    let connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -177,7 +199,7 @@ fn a_written_store_reads_back_on_windows() {
     let test_directory = TempDir::new().expect("create test directory");
     let token_store_path = resolve_token_store_path(test_directory.path());
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -591,22 +613,20 @@ fn refusing_leaves_the_last_used_time_unset() {
 #[test]
 fn a_second_grant_on_the_same_identity_and_scope_replaces_the_first() {
     let mut token_store = TokenStore::new();
-    let (first_connection_token, has_replaced_first_grant) = token_store.grant_token(
+    let first_connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
 
-    let (second_connection_token, has_replaced_second_grant) = token_store.grant_token(
+    let second_connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(200),
         None,
     );
 
-    assert!(!has_replaced_first_grant);
-    assert!(has_replaced_second_grant);
     assert_eq!(token_store.token_records.len(), 1);
     assert_eq!(
         token_store.token_records[0].token_hash,
@@ -628,21 +648,20 @@ fn a_second_grant_on_the_same_identity_and_scope_replaces_the_first() {
 fn a_grant_on_a_different_scope_for_the_same_identity_keeps_both() {
     let session_id = SessionId::new();
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
 
-    let (_, has_replaced_grant) = token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(session_id),
         build_system_time_at_seconds(200),
         None,
     );
 
-    assert!(!has_replaced_grant);
     assert_eq!(token_store.token_records.len(), 2);
     assert_eq!(token_store.token_records[0].scope, TokenScope::HostWide);
     assert_eq!(
@@ -655,13 +674,13 @@ fn a_grant_on_a_different_scope_for_the_same_identity_keeps_both() {
 fn entries_drop_the_hash_and_narrow_to_one_scope() {
     let session_id = SessionId::new();
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "zoe".to_string(),
         TokenScope::Session(session_id),
         build_system_time_at_seconds(100),
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(200),
@@ -705,13 +724,13 @@ fn entries_drop_the_hash_and_narrow_to_one_scope() {
 fn a_bare_revoke_stops_every_scope_that_identity_holds() {
     let session_id = SessionId::new();
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(session_id),
         build_system_time_at_seconds(100),
@@ -737,13 +756,13 @@ fn a_bare_revoke_stops_every_scope_that_identity_holds() {
 fn a_scoped_revoke_stops_one_grant_and_leaves_the_other_standing() {
     let session_id = SessionId::new();
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
-    let (scoped_connection_token, _) = token_store.grant_token(
+    let scoped_connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(session_id),
         build_system_time_at_seconds(100),
@@ -775,7 +794,7 @@ fn a_scoped_revoke_stops_one_grant_and_leaves_the_other_standing() {
 #[test]
 fn revoking_an_identity_holding_nothing_stops_nothing() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -791,87 +810,9 @@ fn revoking_an_identity_holding_nothing_stops_nothing() {
 }
 
 #[test]
-fn granting_after_a_revoke_reports_that_nothing_standing_stopped() {
-    // Ada's grant was revoked before the new grant was made. The new grant
-    // reports that nothing standing stopped.
-    let mut token_store = TokenStore::new();
-    token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(100),
-        None,
-    );
-    token_store.revoke_token_grants("ada", None, build_system_time_at_seconds(200));
-
-    let (_, has_replaced_grant) = token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(300),
-        None,
-    );
-
-    assert!(!has_replaced_grant);
-    assert_eq!(token_store.token_records.len(), 1);
-    assert_eq!(
-        token_store.token_records[0].issued_at,
-        build_system_time_at_seconds(300)
-    );
-    assert_eq!(token_store.token_records[0].revoked_at, None);
-}
-
-#[test]
-fn granting_after_an_expiry_reports_that_nothing_standing_stopped() {
-    // The old grant ran out before this one was made. Nothing that still
-    // worked stopped working.
-    let mut token_store = TokenStore::new();
-    token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(100),
-        Some(build_system_time_at_seconds(200)),
-    );
-
-    let (_, has_replaced_grant) = token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(300),
-        None,
-    );
-
-    assert!(!has_replaced_grant);
-    assert_eq!(token_store.token_records.len(), 1);
-    assert_eq!(token_store.token_records[0].expires_at, None);
-}
-
-#[test]
-fn granting_over_a_standing_grant_reports_that_it_stopped() {
-    let mut token_store = TokenStore::new();
-    token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(100),
-        None,
-    );
-
-    let (_, has_replaced_grant) = token_store.grant_token(
-        "ada".to_string(),
-        TokenScope::HostWide,
-        build_system_time_at_seconds(300),
-        None,
-    );
-
-    assert!(has_replaced_grant);
-    assert_eq!(token_store.token_records.len(), 1);
-    assert_eq!(
-        token_store.token_records[0].issued_at,
-        build_system_time_at_seconds(300)
-    );
-}
-
-#[test]
 fn revoking_an_already_stopped_grant_keeps_the_first_time() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -925,7 +866,7 @@ fn a_grant_stops_working_at_the_moment_it_expires_and_not_a_moment_before() {
 #[test]
 fn a_grant_made_with_an_expiry_already_past_never_admits() {
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
+    let connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(500),
@@ -946,7 +887,7 @@ fn a_grant_whose_expiry_is_the_moment_it_was_made_never_admits() {
     // A zero-length expiry lands the expiry on the issue time. A grant stops
     // working at its expiry, and this one never works at all.
     let mut token_store = TokenStore::new();
-    let (connection_token, _) = token_store.grant_token(
+    let connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(500),
@@ -1072,14 +1013,13 @@ fn a_grant_over_a_hand_written_pair_on_one_key_leaves_exactly_one_record() {
         });
     }
 
-    let (_, has_replaced_grant) = token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(300),
         None,
     );
 
-    assert!(has_replaced_grant);
     assert_eq!(token_store.token_records.len(), 1);
     assert_eq!(
         token_store.token_records[0].issued_at,
@@ -1090,7 +1030,7 @@ fn a_grant_over_a_hand_written_pair_on_one_key_leaves_exactly_one_record() {
 #[test]
 fn every_grant_being_revoked_still_lists_all_of_them() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -1399,19 +1339,19 @@ fn one_identity_holding_several_scopes_lists_host_wide_first_then_sessions_by_id
     let first_session_id = SessionId::from_uuid(uuid::Uuid::from_u128(1));
     let second_session_id = SessionId::from_uuid(uuid::Uuid::from_u128(2));
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(second_session_id),
         build_system_time_at_seconds(100),
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(first_session_id),
         build_system_time_at_seconds(200),
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(300),
@@ -1635,13 +1575,13 @@ fn a_scoped_revoke_naming_a_scope_the_identity_does_not_hold_stops_nothing() {
 #[test]
 fn a_bare_revoke_leaves_another_identitys_grants_standing() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
-    let (bob_connection_token, _) = token_store.grant_token(
+    let bob_connection_token = token_store.add_test_grant(
         "bob".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
@@ -1669,7 +1609,7 @@ fn a_bare_revoke_leaves_another_identitys_grants_standing() {
 #[test]
 fn narrowing_to_a_scope_no_grant_reaches_lists_nothing() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "zoe".to_string(),
         TokenScope::Session(SessionId::from_uuid(uuid::Uuid::from_u128(1))),
         build_system_time_at_seconds(100),
@@ -1691,13 +1631,13 @@ fn narrowing_to_a_scope_no_grant_reaches_lists_nothing() {
 #[test]
 fn an_uppercase_identity_lists_before_a_lowercase_one() {
     let mut token_store = TokenStore::new();
-    token_store.grant_token(
+    token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(100),
         None,
     );
-    token_store.grant_token(
+    token_store.add_test_grant(
         "Bob".to_string(),
         TokenScope::HostWide,
         build_system_time_at_seconds(200),
@@ -1718,14 +1658,13 @@ fn a_fresh_grant_is_recorded_with_the_times_it_was_given_and_no_other() {
     let session_id = SessionId::from_uuid(uuid::Uuid::from_u128(1));
     let mut token_store = TokenStore::new();
 
-    let (connection_token, has_replaced_grant) = token_store.grant_token(
+    let connection_token = token_store.add_test_grant(
         "ada".to_string(),
         TokenScope::Session(session_id),
         build_system_time_at_seconds(100),
         Some(build_system_time_at_seconds(900)),
     );
 
-    assert!(!has_replaced_grant);
     assert_eq!(token_store.token_records.len(), 1);
     assert_eq!(
         token_store.token_records[0].token_hash,

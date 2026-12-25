@@ -24,7 +24,7 @@ use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::forward_client::{format_forward_register_refusal, RegisteredForward};
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
-use koshi_link::remote_client::{self, SavedServerHandle, ServerReference};
+use koshi_link::remote_client::{self, SavedServerHandle};
 use koshi_link::router_client::submit_router_request;
 
 use crate::cli::{parse_pane_id, ForwardCommand, SessionReference};
@@ -750,19 +750,12 @@ fn list_pane_ports_in_pane(
 }
 
 /// The saved server `server_reference_text` names, without requiring a
-/// certificate fingerprint.
+/// certificate fingerprint. A join that is pending in it is finished first.
 fn resolve_saved_server_for_forward(
     server_reference_text: &str,
 ) -> Result<koshi_ipc::remote_servers::SavedServer, CliError> {
-    match remote_client::resolve_server(server_reference_text, None)? {
-        ServerReference::Saved(saved_server) => Ok(saved_server),
-        ServerReference::New { .. } => Err(CliError::InvalidArgs {
-            detail: format!(
-                "koshi forward needs a saved server; save {server_reference_text} with \
-                 koshi remote new first"
-            ),
-        }),
-    }
+    let saved_server = remote_client::resolve_server(server_reference_text)?;
+    Ok(remote_client::prepare_saved_server(&saved_server, None)?)
 }
 
 /// Hold the ssh agent share marker of `saved_server` open until Ctrl+C.
@@ -813,13 +806,9 @@ fn run_viewer_forward_command(
     let saved_server = resolve_saved_server_for_forward(server_reference_text)?;
     let server_label = remote_client::format_saved_server_label(&saved_server);
     let Some(certificate_fingerprint) = saved_server.certificate_fingerprint.clone() else {
-        return Err(CliError::InvalidArgs {
-            detail: format!(
-                "{} holds no certificate fingerprint, so it is not dialled; \
-                 run `koshi remote edit {}` and give it one",
-                server_label, server_reference_text
-            ),
-        });
+        return Err(remote_client::build_missing_fingerprint_error(
+            &server_label,
+        ));
     };
     let port_lock_directory =
         koshi_link::forward_client::port_lock::resolve_forward_port_lock_directory().ok_or_else(
@@ -828,7 +817,10 @@ fn run_viewer_forward_command(
             },
         )?;
     let mut forward_carrier = AttachedForwardCarrier::new(
-        SavedServerHandle::from_user_store(saved_server.server_addresses.clone())?,
+        SavedServerHandle::from_user_store(
+            saved_server.server_addresses.clone(),
+            saved_server.certificate_fingerprint.clone(),
+        )?,
         certificate_fingerprint,
         port_lock_directory,
     );
@@ -1022,10 +1014,8 @@ fn list_pane_ports_in_viewer_shell(
     server_label: &str,
     session_reference: Option<&SessionReference>,
 ) -> Result<Vec<u16>, CliError> {
-    let server_reference = ServerReference::Saved(saved_server.clone());
     let (mut remote_link, _saved_server) = remote_client::connect_saved_server(
-        &server_reference,
-        None,
+        saved_server,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
         None,
         None,

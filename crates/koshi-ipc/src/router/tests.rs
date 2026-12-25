@@ -123,28 +123,6 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
     );
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
-            request_id: 6,
-            request_kind: RouterRequestKind::GrantToken {
-                identity: "build-box".to_string(),
-                scope: TokenScope::HostWide,
-                expires_in: Some(Duration::from_secs(3600)),
-            },
-        }),
-        r#"{"request_id":6,"request_kind":{"GrantToken":{"identity":"build-box","scope":"HostWide","expires_in":{"secs":3600,"nanos":0}}}}"#
-    );
-    assert_eq!(
-        serialize_test_wire_message(&RouterRequest {
-            request_id: 6,
-            request_kind: RouterRequestKind::GrantToken {
-                identity: "build-box".to_string(),
-                scope: TokenScope::Session(SessionId::from_uuid(build_fixed_test_uuid())),
-                expires_in: None,
-            },
-        }),
-        r#"{"request_id":6,"request_kind":{"GrantToken":{"identity":"build-box","scope":{"Session":"00000000-0000-0000-0000-000000000001"},"expires_in":null}}}"#
-    );
-    assert_eq!(
-        serialize_test_wire_message(&RouterRequest {
             request_id: 7,
             request_kind: RouterRequestKind::RevokeToken {
                 identity: "build-box".to_string(),
@@ -213,16 +191,6 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
             answer_result: RouterResult::Restarting,
         }),
         r#"{"request_id":5,"answer_result":"Restarting"}"#
-    );
-    assert_eq!(
-        serialize_test_wire_message(&RouterResponse {
-            request_id: Some(6),
-            answer_result: RouterResult::Granted {
-                connection_token: build_test_connection_token(),
-                has_replaced_active_grant: true,
-            },
-        }),
-        r#"{"request_id":6,"answer_result":{"Granted":{"connection_token":"k7QxSecret","has_replaced_active_grant":true}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterResponse {
@@ -601,15 +569,6 @@ fn every_request_kind_names_itself_without_its_payload() {
         "Restart"
     );
     assert_eq!(
-        RouterRequestKind::GrantToken {
-            identity: "build-box".to_string(),
-            scope: TokenScope::HostWide,
-            expires_in: None,
-        }
-        .get_request_kind_name(),
-        "GrantToken"
-    );
-    assert_eq!(
         RouterRequestKind::RevokeToken {
             identity: "build-box".to_string(),
             scope: None,
@@ -661,11 +620,6 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             session_selector: SessionSelector::SessionName("quiet-lake".to_string()),
         },
         RouterRequestKind::Restart,
-        RouterRequestKind::GrantToken {
-            identity: "build-box".to_string(),
-            scope: TokenScope::HostWide,
-            expires_in: None,
-        },
         RouterRequestKind::RevokeToken {
             identity: "build-box".to_string(),
             scope: None,
@@ -701,13 +655,6 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         ),
         (RouterResult::Found(build_test_session_address()), "Found"),
         (RouterResult::Restarting, "Restarting"),
-        (
-            RouterResult::Granted {
-                connection_token: build_test_connection_token(),
-                has_replaced_active_grant: true,
-            },
-            "Granted",
-        ),
         (RouterResult::Revoked(vec![TokenScope::HostWide]), "Revoked"),
         (
             RouterResult::Tokens(vec![build_test_token_entry()]),
@@ -937,18 +884,17 @@ fn a_ready_line_carrying_a_field_this_build_does_not_know_still_reads() {
 }
 
 #[test]
-fn printing_a_granted_answer_reveals_no_secret() {
+fn printing_an_invite_answer_reveals_no_secret() {
     let printed = format!(
         "{:?}",
-        RouterResult::Granted {
-            connection_token: build_test_connection_token(),
-            has_replaced_active_grant: false,
+        RouterResult::InviteCreated {
+            invite_secret: build_test_connection_token(),
         }
     );
 
     assert_eq!(
         printed,
-        "Granted { connection_token: ConnectionToken(***), has_replaced_active_grant: false }"
+        "InviteCreated { invite_secret: ConnectionToken(***) }"
     );
 }
 
@@ -1368,14 +1314,6 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
             "AttachLookup",
         ),
         (RouterRequestKind::Restart, "Restart"),
-        (
-            RouterRequestKind::GrantToken {
-                identity: "build-box".to_string(),
-                scope: TokenScope::HostWide,
-                expires_in: None,
-            },
-            "GrantToken",
-        ),
         (
             RouterRequestKind::RevokeToken {
                 identity: "build-box".to_string(),

@@ -1,9 +1,6 @@
 //! Tests for the dialling side: which strings count as an address, which saved
-//! names and certificate fingerprints are refused, which of the three lookup
-//! answers leads to a dial and with which fingerprint, which saved server is
-//! refused before any dial, which value of `KOSHI_REMOTE_SECRET` a saved
-//! server refuses, how a saved server with no name takes a name,
-//! which answer to a Hello reads as a refusal a repeat dial cannot change, what
+//! names are refused, what a lookup that finds no single saved server says,
+//! which saved server is refused before any dial, which answer to a Hello reads as a refusal a repeat dial cannot change, what
 //! an open link makes of each frame a server can answer a listing with, what
 //! one sweep of the saved servers reports, how the lock that guards a
 //! change to the saved-server store behaves, which saved names a store
@@ -19,8 +16,9 @@ use koshi_ipc::error::ServerAddressFailure;
 use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, ProcessImageId};
 use koshi_ipc::wire::MaybeKnown;
 use koshi_test_support::fixtures::PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT;
+use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 
-use koshi_ipc::remote_servers::SERVER_STORE_FORMAT;
+use koshi_ipc::remote_servers::{PendingInvite, PendingJoin, SERVER_STORE_FORMAT};
 
 use super::*;
 
@@ -165,20 +163,6 @@ fn the_dial_timeout_is_ten_seconds_and_the_reply_timeout_twenty() {
     assert_eq!(REPLY_TIMEOUT_DURATION, Duration::from_secs(20));
 }
 
-/// The refusal of a certificate fingerprint that is not `sha256:` followed by
-/// 64 lowercase hex characters.
-const FINGERPRINT_SHAPE_DETAIL: &str = "a certificate fingerprint is sha256: followed by 64 \
-                                        lowercase hex characters, as `koshi share grant` prints \
-                                        it on the machine that serves";
-
-/// The refusal of 64 lowercase hex characters given as a certificate
-/// fingerprint with no `sha256:` in front.
-const SECRET_SHAPED_FINGERPRINT_DETAIL: &str = "a certificate fingerprint is sha256: followed by \
-                                                64 lowercase hex characters, as `koshi share \
-                                                grant` prints it on the machine that serves. 64 \
-                                                hex characters alone is the shape of a secret, \
-                                                and a secret is never given here";
-
 /// The address list that holds `server_address` alone.
 fn build_single_address(server_address: &str) -> ServerAddresses {
     ServerAddresses::from_single_address(server_address.to_string())
@@ -194,96 +178,8 @@ fn build_saved_server() -> SavedServer {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        pending_join: None,
     }
-}
-
-#[test]
-fn a_saved_server_resolves_to_its_own_record_and_the_fingerprint_it_holds() {
-    let saved_server = build_saved_server();
-    let resolved_server_reference =
-        resolve_server_reference(SavedServerLookup::Saved(&saved_server), "work", None)
-            .expect("a saved server resolves");
-    assert_eq!(
-        resolved_server_reference,
-        ServerReference::Saved(saved_server)
-    );
-}
-
-#[test]
-fn a_fingerprint_given_for_a_saved_server_that_equals_the_one_it_holds_resolves_to_its_record() {
-    let saved_server = build_saved_server();
-
-    let resolved_server_reference = resolve_server_reference(
-        SavedServerLookup::Saved(&saved_server),
-        "work",
-        Some(&format!("sha256:{}", "aa".repeat(32))),
-    )
-    .expect("a fingerprint equal to the saved one is taken");
-
-    assert_eq!(
-        resolved_server_reference,
-        ServerReference::Saved(saved_server)
-    );
-}
-
-#[test]
-fn a_fingerprint_given_for_a_saved_server_that_differs_from_the_one_it_holds_is_refused() {
-    let saved_server = build_saved_server();
-    let refused_fingerprint_cases = [
-        (
-            format!("sha256:{}", "bb".repeat(32)),
-            format!(
-                "work expects the certificate fingerprint sha256:{}, and \
-                 --certificate-fingerprint gives sha256:{}; run `koshi remote edit work` to \
-                 change the fingerprint it expects",
-                "aa".repeat(32),
-                "bb".repeat(32)
-            ),
-        ),
-        (
-            format!("sha256:{}", "AA".repeat(32)),
-            FINGERPRINT_SHAPE_DETAIL.to_string(),
-        ),
-        (
-            "aa".repeat(32),
-            SECRET_SHAPED_FINGERPRINT_DETAIL.to_string(),
-        ),
-    ];
-
-    for (given_certificate_fingerprint, expected_detail) in refused_fingerprint_cases {
-        let refusal = resolve_server_reference(
-            SavedServerLookup::Saved(&saved_server),
-            "work",
-            Some(&given_certificate_fingerprint),
-        )
-        .expect_err("a fingerprint other than the saved one is refused");
-
-        let CliError::InvalidArgs { detail } = refusal else {
-            panic!("a fingerprint that cannot be used is a bad argument");
-        };
-        assert_eq!(detail, expected_detail, "{given_certificate_fingerprint}");
-    }
-}
-
-#[test]
-fn a_fingerprint_given_for_a_saved_server_holding_none_resolves_to_its_record() {
-    // The dial refuses a saved server that holds no fingerprint.
-    let saved_server = SavedServer {
-        certificate_fingerprint: None,
-        ..build_saved_server()
-    };
-
-    let resolved_server_reference = resolve_server_reference(
-        SavedServerLookup::Saved(&saved_server),
-        "work",
-        Some(&format!("sha256:{}", "aa".repeat(32))),
-    )
-    .expect("a saved server holding no fingerprint resolves");
-
-    assert_eq!(
-        resolved_server_reference,
-        ServerReference::Saved(saved_server)
-    );
 }
 
 /// A saved server named `desk` at `desk.local:7655`, holding a secret of its
@@ -297,262 +193,35 @@ fn build_second_saved_server() -> SavedServer {
 }
 
 #[test]
-fn an_unset_or_empty_secret_variable_passes_for_a_saved_server() {
-    let saved_server = build_saved_server();
-    let saved_servers = vec![saved_server.clone()];
-
-    for environment_secret in [None, Some(OsStr::new("")), Some(OsStr::new(" \t "))] {
-        assert_eq!(
-            validate_environment_secret(&saved_servers, &saved_server, environment_secret)
-                .map_err(|refusal| refusal.to_string()),
-            Ok(()),
-            "{environment_secret:?}"
-        );
-    }
-}
-
-#[test]
-fn a_secret_variable_holding_a_secret_any_saved_server_holds_passes_for_a_saved_server() {
-    let saved_server = build_saved_server();
-    let second_saved_server = build_second_saved_server();
-    let saved_servers = vec![saved_server.clone(), second_saved_server.clone()];
-    let held_secret_texts = [
-        saved_server.connection_token.expose_secret().to_string(),
-        format!(" {}\n", saved_server.connection_token.expose_secret()),
-        second_saved_server
-            .connection_token
-            .expose_secret()
-            .to_string(),
-    ];
-
-    for held_secret_text in held_secret_texts {
-        assert_eq!(
-            validate_environment_secret(
-                &saved_servers,
-                &saved_server,
-                Some(OsStr::new(&held_secret_text))
-            )
-            .map_err(|refusal| refusal.to_string()),
-            Ok(()),
-            "{held_secret_text:?}"
-        );
-    }
-}
-
-#[test]
-fn a_secret_variable_holding_a_secret_no_saved_server_holds_is_refused_naming_set_secret() {
-    let named_saved_server = build_saved_server();
-    let unnamed_saved_server = SavedServer {
-        server_name: None,
-        ..build_second_saved_server()
-    };
-    let saved_servers = vec![named_saved_server.clone(), unnamed_saved_server.clone()];
-    let refused_server_cases = [
-        (
-            named_saved_server,
-            "work holds a saved secret, and KOSHI_REMOTE_SECRET gives one that no saved server \
-             holds; run `koshi remote set-secret work` to replace the saved secret with it, or \
-             unset KOSHI_REMOTE_SECRET to dial with the saved one",
-        ),
-        (
-            unnamed_saved_server,
-            "desk.local:7655 holds a saved secret, and KOSHI_REMOTE_SECRET gives one that no \
-             saved server holds; run `koshi remote set-secret desk.local:7655` to replace the \
-             saved secret with it, or unset KOSHI_REMOTE_SECRET to dial with the saved one",
-        ),
-    ];
-
-    for (dialled_saved_server, expected_detail) in refused_server_cases {
-        let refusal = validate_environment_secret(
-            &saved_servers,
-            &dialled_saved_server,
-            Some(OsStr::new("unsaved-secret")),
-        )
-        .expect_err("a secret no saved server holds is refused");
-
-        let CliError::InvalidArgs { detail } = refusal else {
-            panic!("a secret the dial would not present is a bad argument");
-        };
-        assert_eq!(detail, expected_detail);
-    }
-}
-
-#[test]
-fn a_secret_variable_that_is_not_utf8_is_refused() {
-    #[cfg(unix)]
-    let environment_secret = {
-        use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(b"\xff").to_os_string()
-    };
-    #[cfg(windows)]
-    let environment_secret = {
-        use std::os::windows::ffi::OsStringExt;
-        std::ffi::OsString::from_wide(&[0xD800])
-    };
-    let saved_server = build_saved_server();
-
-    let refusal = validate_environment_secret(
-        std::slice::from_ref(&saved_server),
-        &saved_server,
-        Some(&environment_secret),
-    )
-    .expect_err("a value that is not UTF-8 is no saved secret");
-
-    let CliError::InvalidArgs { detail } = refusal else {
-        panic!("a secret the dial would not present is a bad argument");
-    };
-    assert_eq!(
-        detail,
-        "work holds a saved secret, and KOSHI_REMOTE_SECRET gives one that no saved server \
-         holds; run `koshi remote set-secret work` to replace the saved secret with it, or \
-         unset KOSHI_REMOTE_SECRET to dial with the saved one"
-    );
-}
-
-#[test]
-fn an_ambiguous_selector_is_refused_and_never_dialled_as_a_new_server() {
-    // An ambiguous selector is refused even when it has the shape of an
-    // address and a fingerprint comes with it.
-    let refusal = resolve_server_reference(
-        SavedServerLookup::Ambiguous,
-        "laptop.local:7654",
-        Some(&format!("sha256:{}", "ab".repeat(32))),
-    )
-    .expect_err("an ambiguous selector is refused");
+fn a_selector_that_two_saved_servers_answer_to_is_refused() {
+    let refusal = build_ambiguous_saved_server_error("laptop.local:7654");
     let CliError::InvalidArgs { detail } = refusal else {
         panic!("an ambiguous selector is a bad argument");
     };
     assert_eq!(
         detail,
-        "laptop.local:7654 is the name of one saved server and the address of another; \
+        "more than one saved server answers to laptop.local:7654; \
          run `koshi remote list` and name the one you mean"
     );
 }
 
 #[test]
-fn an_address_nothing_is_saved_under_is_the_one_new_server_case() {
-    let resolved_server_reference = resolve_server_reference(
-        SavedServerLookup::NotSaved,
-        "laptop.local:7654",
-        Some(&format!("sha256:{}", "ab".repeat(32))),
-    )
-    .expect("an address with nothing saved is a new server");
-    assert_eq!(
-        resolved_server_reference,
-        ServerReference::New {
-            server_address: "laptop.local:7654".to_string(),
-            certificate_fingerprint: "ab".repeat(32),
-        }
-    );
-}
-
-#[test]
-fn an_address_nothing_is_saved_under_and_no_fingerprint_is_refused_before_any_dial() {
-    let refusal = resolve_server_reference(SavedServerLookup::NotSaved, "laptop.local:7654", None)
-        .expect_err("a new server with no fingerprint is refused");
+fn an_address_nothing_is_saved_under_is_refused_naming_the_invite() {
+    let refusal = build_saved_server_not_found_error("laptop.local:7654");
 
     let CliError::InvalidArgs { detail } = refusal else {
-        panic!("a missing fingerprint is a bad argument, not a runtime failure");
+        panic!("an address that is not saved is a bad argument, not a runtime failure");
     };
     assert_eq!(
         detail,
-        "laptop.local:7654 is not saved, so the fingerprint of its certificate is needed: add \
-         `--certificate-fingerprint <FINGERPRINT>` with the fingerprint `koshi share grant` \
-         printed on that machine"
+        "laptop.local:7654 is not saved; run `koshi invite` on that machine, then `koshi join \
+         --invite` on this one"
     );
-}
-
-#[test]
-fn an_address_nothing_is_saved_under_and_a_malformed_fingerprint_is_refused_without_repeating_it() {
-    let secret_text = ConnectionToken::generate().expose_secret().to_string();
-    let refused_fingerprint_cases = [
-        (
-            format!("sha256:{}", "AB".repeat(32)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (secret_text, SECRET_SHAPED_FINGERPRINT_DETAIL),
-    ];
-
-    for (given_certificate_fingerprint, expected_detail) in refused_fingerprint_cases {
-        let refusal = resolve_server_reference(
-            SavedServerLookup::NotSaved,
-            "laptop.local:7654",
-            Some(&given_certificate_fingerprint),
-        )
-        .expect_err("a malformed fingerprint is refused");
-
-        let CliError::InvalidArgs { detail } = refusal else {
-            panic!("a malformed fingerprint is a bad argument, not a runtime failure");
-        };
-        assert_eq!(detail, expected_detail);
-    }
-}
-
-#[test]
-fn a_fingerprint_is_sha256_followed_by_sixty_four_lowercase_hex_characters_and_nothing_else() {
-    for accepted_fingerprint in ["0123456789abcdef".repeat(4), "f".repeat(64)] {
-        assert_eq!(
-            parse_certificate_fingerprint(&format!("sha256:{accepted_fingerprint}"))
-                .expect("sha256: and 64 lowercase hex characters is a fingerprint"),
-            accepted_fingerprint
-        );
-    }
-    let refused_fingerprint_cases = [
-        (String::new(), FINGERPRINT_SHAPE_DETAIL),
-        ("sha256:".to_string(), FINGERPRINT_SHAPE_DETAIL),
-        (
-            format!("sha256:{}", "a".repeat(63)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("sha256:{}", "a".repeat(65)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("sha256:{}", "A".repeat(64)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("sha256:{}", "g".repeat(64)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("sha256:{} ", "a".repeat(63)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("SHA256:{}", "a".repeat(64)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        (
-            format!("sha256: {}", "a".repeat(64)),
-            FINGERPRINT_SHAPE_DETAIL,
-        ),
-        ("A".repeat(64), FINGERPRINT_SHAPE_DETAIL),
-        ("a".repeat(64), SECRET_SHAPED_FINGERPRINT_DETAIL),
-        (
-            "0123456789abcdef".repeat(4),
-            SECRET_SHAPED_FINGERPRINT_DETAIL,
-        ),
-        (
-            format!(" {}\n", "a".repeat(64)),
-            SECRET_SHAPED_FINGERPRINT_DETAIL,
-        ),
-    ];
-    for (refused_fingerprint, expected_detail) in refused_fingerprint_cases {
-        let Err(CliError::InvalidArgs { detail }) =
-            parse_certificate_fingerprint(&refused_fingerprint)
-        else {
-            panic!("{refused_fingerprint:?} is not a fingerprint");
-        };
-        assert_eq!(detail, expected_detail, "{refused_fingerprint:?}");
-    }
 }
 
 #[test]
 fn a_plain_word_nothing_is_saved_under_is_refused_rather_than_dialled() {
-    let refusal = resolve_server_reference(SavedServerLookup::NotSaved, "work", None)
-        .expect_err("a name with nothing saved is refused");
+    let refusal = build_saved_server_not_found_error("work");
 
     let CliError::InvalidArgs { detail } = refusal else {
         panic!("a selector that names nothing is a bad argument, not a runtime failure");
@@ -566,42 +235,33 @@ fn a_plain_word_nothing_is_saved_under_is_refused_rather_than_dialled() {
 #[test]
 fn a_secret_shaped_word_nothing_is_saved_under_is_refused_without_repeating_it() {
     for secret_shaped_selector in build_secret_shaped_texts() {
-        for certificate_fingerprint_text in [None, Some(format!("sha256:{}", "ab".repeat(32)))] {
-            let refusal = resolve_server_reference(
-                SavedServerLookup::NotSaved,
-                &secret_shaped_selector,
-                certificate_fingerprint_text.as_deref(),
-            )
-            .expect_err("a secret names no saved server");
+        let refusal = build_saved_server_not_found_error(&secret_shaped_selector);
 
-            let CliError::InvalidArgs { detail } = refusal else {
-                panic!("a selector that names nothing is a bad argument, not a runtime failure");
-            };
-            assert_eq!(
-                detail,
-                "no saved server is named by the 64 hex characters given, the shape of a \
-                 secret, and a secret is never given here; run `koshi remote list`",
-                "{secret_shaped_selector:?}"
-            );
-            assert!(!detail.contains(secret_shaped_selector.trim()));
-        }
+        let CliError::InvalidArgs { detail } = refusal else {
+            panic!("a selector that names nothing is a bad argument, not a runtime failure");
+        };
+        assert_eq!(
+            detail,
+            "no saved server is named by the 64 hex characters given, the shape of a secret, and a \
+             secret is never given here; run `koshi remote list`",
+            "{secret_shaped_selector:?}"
+        );
+        assert!(!detail.contains(secret_shaped_selector.trim()));
     }
 }
 
 #[test]
 fn a_secret_shaped_word_more_than_one_saved_server_answers_to_is_refused_without_repeating_it() {
     for secret_shaped_selector in build_secret_shaped_texts() {
-        let refusal =
-            resolve_server_reference(SavedServerLookup::Ambiguous, &secret_shaped_selector, None)
-                .expect_err("an ambiguous selector is refused");
+        let refusal = build_ambiguous_saved_server_error(&secret_shaped_selector);
 
         let CliError::InvalidArgs { detail } = refusal else {
             panic!("an ambiguous selector is a bad argument");
         };
         assert_eq!(
             detail,
-            "the 64 hex characters given are the name of one saved server and the address of \
-             another; run `koshi remote list` and name the one you mean",
+            "more than one saved server answers to the 64 hex characters given; run `koshi remote \
+             list` and name the one you mean",
             "{secret_shaped_selector:?}"
         );
         assert!(!detail.contains(secret_shaped_selector.trim()));
@@ -610,209 +270,12 @@ fn a_secret_shaped_word_more_than_one_saved_server_answers_to_is_refused_without
 
 #[test]
 fn a_selector_with_nothing_in_it_names_no_saved_server() {
-    let refusal = resolve_server_reference(SavedServerLookup::NotSaved, "", None)
-        .expect_err("an empty selector names nothing");
+    let refusal = build_saved_server_not_found_error("");
 
     let CliError::InvalidArgs { detail } = refusal else {
         panic!("a selector that names nothing is a bad argument, not a runtime failure");
     };
     assert_eq!(detail, "no saved server is named ; run `koshi remote list`");
-}
-
-#[test]
-fn naming_a_saved_server_that_holds_another_name_is_refused_before_any_dial() {
-    let saved_server = build_saved_server();
-
-    let refusal = connect_saved_server(
-        &ServerReference::Saved(saved_server),
-        Some("home"),
-        None,
-        None,
-        None,
-    )
-    .expect_err("another name for a saved server that holds one is refused");
-
-    let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
-        panic!("a name that cannot be given is a bad argument, not a runtime failure");
-    };
-    assert_eq!(
-        detail,
-        "desk.local:7654 is already saved as work; run `koshi remote edit work` to rename it \
-         to home"
-    );
-}
-
-#[test]
-fn a_secret_given_as_the_saved_name_is_refused_before_any_branch_and_never_repeated() {
-    for secret_shaped_name in build_secret_shaped_texts() {
-        // An address nothing listens on: a dial there ends unreachable, so the
-        // exact refusal below proves no dial was made.
-        let unreachable_saved_server = SavedServer {
-            server_addresses: build_single_address("127.0.0.1:1"),
-            ..build_saved_server()
-        };
-        let server_references = [
-            ServerReference::Saved(unreachable_saved_server.clone()),
-            ServerReference::Saved(SavedServer {
-                server_name: None,
-                ..unreachable_saved_server.clone()
-            }),
-            ServerReference::Saved(SavedServer {
-                server_name: Some(secret_shaped_name.clone()),
-                ..unreachable_saved_server
-            }),
-            ServerReference::New {
-                server_address: "127.0.0.1:1".to_string(),
-                certificate_fingerprint: "ab".repeat(32),
-            },
-        ];
-
-        for server_reference in server_references {
-            let refusal = connect_saved_server(
-                &server_reference,
-                Some(&secret_shaped_name),
-                None,
-                None,
-                None,
-            )
-            .expect_err("a name with the shape of a secret is refused");
-
-            let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
-                panic!("a name that cannot be given is a bad argument, not a runtime failure");
-            };
-            assert_eq!(
-                detail, SECRET_SHAPED_NAME_DETAIL,
-                "{server_reference:?} {secret_shaped_name:?}"
-            );
-            assert!(!detail.contains(secret_shaped_name.trim()));
-        }
-    }
-}
-
-/// A store holding the server `build_saved_server` builds, with no name, and
-/// after it a server named `home` at `laptop.local:7654`.
-fn build_store_with_unnamed_saved_server() -> ServerStore {
-    ServerStore {
-        saved_servers: vec![
-            SavedServer {
-                server_name: None,
-                ..build_saved_server()
-            },
-            SavedServer {
-                server_name: Some("home".to_string()),
-                server_addresses: build_single_address("laptop.local:7654"),
-                ..build_saved_server()
-            },
-        ],
-        ..ServerStore::new()
-    }
-}
-
-#[test]
-fn naming_a_saved_server_with_no_name_keeps_what_the_store_holds_and_moves_it_to_the_end() {
-    let mut server_store = build_store_with_unnamed_saved_server();
-    let stored_unnamed_server = server_store.saved_servers[0].clone();
-    let stored_home_server = server_store.saved_servers[1].clone();
-    let connection_opened_at = SystemTime::UNIX_EPOCH + Duration::from_secs(5000);
-
-    let named_saved_server = name_saved_server(
-        &mut server_store,
-        "desk.local:7654",
-        "work",
-        connection_opened_at,
-    )
-    .expect("a saved server with no name takes a free name");
-
-    let expected_named_server = SavedServer {
-        server_name: Some("work".to_string()),
-        last_reached_address: Some("desk.local:7654".to_string()),
-        last_used_at: Some(connection_opened_at),
-        ..stored_unnamed_server
-    };
-    assert_eq!(named_saved_server, expected_named_server);
-    assert_eq!(
-        server_store.saved_servers,
-        vec![stored_home_server, expected_named_server]
-    );
-}
-
-#[test]
-fn naming_a_saved_server_that_already_holds_that_name_stamps_its_last_use() {
-    let mut server_store = build_store_with_unnamed_saved_server();
-    server_store.saved_servers[0].server_name = Some("work".to_string());
-    let stored_named_server = server_store.saved_servers[0].clone();
-    let connection_opened_at = SystemTime::UNIX_EPOCH + Duration::from_secs(5000);
-
-    let named_saved_server = name_saved_server(
-        &mut server_store,
-        "desk.local:7654",
-        "work",
-        connection_opened_at,
-    )
-    .expect("a saved server keeps the name it already holds");
-
-    assert_eq!(
-        named_saved_server,
-        SavedServer {
-            last_reached_address: Some("desk.local:7654".to_string()),
-            last_used_at: Some(connection_opened_at),
-            ..stored_named_server
-        }
-    );
-}
-
-#[test]
-fn naming_a_saved_server_another_koshi_renamed_or_forgot_meanwhile_is_refused() {
-    let mut renamed_server_store = build_store_with_unnamed_saved_server();
-    renamed_server_store.saved_servers[0].server_name = Some("office".to_string());
-    let mut forgotten_server_store = build_store_with_unnamed_saved_server();
-    forgotten_server_store.saved_servers.remove(0);
-
-    for mut changed_server_store in [renamed_server_store, forgotten_server_store] {
-        let server_store_before = changed_server_store.clone();
-
-        let refusal = name_saved_server(
-            &mut changed_server_store,
-            "desk.local:7654",
-            "work",
-            SystemTime::UNIX_EPOCH,
-        )
-        .expect_err("a saved server that changed meanwhile is not named");
-
-        let CliError::InvalidArgs { detail } = refusal else {
-            panic!("a changed saved server is a bad argument, not a runtime failure");
-        };
-        assert_eq!(
-            detail,
-            "desk.local:7654 changed while this connection opened, so it was not named work; \
-             run the command again"
-        );
-        assert_eq!(changed_server_store, server_store_before);
-    }
-}
-
-#[test]
-fn naming_a_saved_server_with_a_name_another_saved_server_holds_is_refused() {
-    let mut server_store = build_store_with_unnamed_saved_server();
-    let server_store_before = server_store.clone();
-
-    let refusal = name_saved_server(
-        &mut server_store,
-        "desk.local:7654",
-        "home",
-        SystemTime::UNIX_EPOCH,
-    )
-    .expect_err("a name another saved server holds is refused");
-
-    let CliError::InvalidArgs { detail } = refusal else {
-        panic!("a taken name is a bad argument, not a runtime failure");
-    };
-    assert_eq!(
-        detail,
-        "the name home already belongs to laptop.local:7654; run `koshi remote forget home` \
-         first, or pick another name"
-    );
-    assert_eq!(server_store, server_store_before);
 }
 
 #[test]
@@ -840,14 +303,12 @@ fn a_welcome_naming_a_remote_protocol_version_this_build_speaks_opens_the_connec
         let server_frame = RemoteServerFrame::Welcome {
             remote_protocol_version,
         };
-        validate_remote_server_answer("desk.local:7654", None, &server_frame).unwrap_or_else(
-            |_| {
-                panic!(
+        validate_remote_server_answer("desk.local:7654", &server_frame).unwrap_or_else(|_| {
+            panic!(
                 "remote protocol version {remote_protocol_version} is inside the range this build \
                  speaks"
             )
-            },
-        );
+        });
     }
 }
 
@@ -857,7 +318,7 @@ fn a_welcome_naming_a_remote_protocol_version_this_build_does_not_speak_is_refus
         remote_protocol_version: REMOTE_PROTOCOL_VERSION + 1,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("the remote protocol version is too new");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -879,7 +340,7 @@ fn a_welcome_naming_a_remote_protocol_version_older_than_this_build_speaks_is_re
         remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION - 1,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("the remote protocol version is too old");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -901,7 +362,7 @@ fn a_session_listing_where_a_welcome_belongs_is_refused() {
         session_rows: Vec::new(),
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a listing is not a welcome");
 
     // Every refusal `validate_remote_server_answer` builds carries
@@ -916,30 +377,6 @@ fn a_session_listing_where_a_welcome_belongs_is_refused() {
 }
 
 #[test]
-fn a_saved_server_is_named_by_its_name_and_a_new_one_by_its_address() {
-    assert_eq!(
-        ServerReference::Saved(build_saved_server()).format_server_label(),
-        "work"
-    );
-
-    let mut unnamed_saved_server = build_saved_server();
-    unnamed_saved_server.server_name = None;
-    assert_eq!(
-        ServerReference::Saved(unnamed_saved_server).format_server_label(),
-        "desk.local:7654"
-    );
-
-    assert_eq!(
-        ServerReference::New {
-            server_address: "laptop.local:7654".to_string(),
-            certificate_fingerprint: "ab".repeat(32),
-        }
-        .format_server_label(),
-        "laptop.local:7654"
-    );
-}
-
-#[test]
 fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     let mut saved_server = build_saved_server();
     saved_server.certificate_fingerprint = None;
@@ -947,22 +384,16 @@ fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     // exact refusal below proves no dial was made.
     saved_server.server_addresses = build_single_address("127.0.0.1:1");
 
-    let refusal = connect_saved_server(
-        &ServerReference::Saved(saved_server),
-        None,
-        None,
-        None,
-        None,
-    )
-    .expect_err("a saved server with no fingerprint is refused");
+    let refusal = connect_saved_server(&saved_server, None, None, None)
+        .expect_err("a saved server with no fingerprint is refused");
 
     let DialError::Refused(CliError::InvalidArgs { detail }) = refusal else {
         panic!("a saved server with no fingerprint is a bad argument, not an unreachable one");
     };
     assert_eq!(
         detail,
-        "work holds no certificate fingerprint, so it is not dialled; run `koshi remote edit \
-         work` and give the fingerprint `koshi share grant` printed on that machine"
+        "work holds no certificate fingerprint, so it is not dialled; run `koshi invite` on \
+         that machine, then `koshi join --invite` on this one"
     );
 }
 
@@ -974,7 +405,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -984,10 +415,9 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
         detail,
         "the server desk.local:7654 did not admit the connection: the token expired, was \
          revoked, or was never granted on that machine, or that machine already serves as many \
-         remote connections as it admits. `koshi share list` on that machine shows when each \
-         grant expires or was revoked. to replace the token, run `koshi share grant` there, \
-         then store the new secret with `koshi remote set-secret` for a saved server, or give \
-         it when the next dial asks"
+         remote connections as it admits. `koshi invite --list` on that machine shows when each \
+         grant expires or was revoked. to get access again, run `koshi invite` there, \
+         then `koshi join --invite` on this machine"
     );
 }
 
@@ -999,7 +429,7 @@ fn a_version_refusal_from_an_older_server_names_the_step_on_that_machine() {
         server_remote_protocol_versions: Some((2, 2)),
     };
     let Err(DialError::Refused(CliError::OutdatedServer { detail })) =
-        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+        validate_remote_server_answer("desk.local:7654", &server_frame)
     else {
         panic!("a version refusal is refused");
     };
@@ -1022,7 +452,7 @@ fn a_version_refusal_from_a_newer_server_names_the_step_on_this_machine() {
         server_remote_protocol_versions: Some((5, 5)),
     };
     let Err(DialError::Refused(CliError::OutdatedKoshi { detail })) =
-        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+        validate_remote_server_answer("desk.local:7654", &server_frame)
     else {
         panic!("a version refusal is refused");
     };
@@ -1045,7 +475,7 @@ fn a_version_refusal_without_the_server_range_names_an_older_release_and_the_ste
         server_remote_protocol_versions: None,
     };
     let Err(DialError::Refused(CliError::OutdatedServer { detail })) =
-        validate_remote_server_answer("desk.local:7654", None, &server_frame)
+        validate_remote_server_answer("desk.local:7654", &server_frame)
     else {
         panic!("a refusal is refused");
     };
@@ -1061,30 +491,6 @@ fn a_version_refusal_without_the_server_range_names_an_older_release_and_the_ste
 }
 
 #[test]
-fn a_refusal_naming_the_settled_version_to_a_saved_server_names_set_secret_with_its_label() {
-    let server_frame = RemoteServerFrame::Refused {
-        message: remote_wire::REMOTE_REFUSED.to_string(),
-        remote_protocol_version: Some(2),
-        server_remote_protocol_versions: None,
-    };
-
-    let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
-        .expect_err("a refusal is not a welcome");
-
-    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
-        panic!("a server that answered gives every dial after it the same answer");
-    };
-    assert_eq!(
-        detail,
-        "the server desk.local:7654 did not admit the connection: the token expired, was \
-         revoked, or was never granted on that machine, or that machine already serves as many \
-         remote connections as it admits. `koshi share list` on that machine shows when each \
-         grant expires or was revoked. to replace the token, run `koshi share grant` there, \
-         then store the new secret with `koshi remote set-secret work`"
-    );
-}
-
-#[test]
 fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     let server_frame = RemoteServerFrame::Refused {
         message: remote_wire::REMOTE_REFUSED.to_string(),
@@ -1092,7 +498,7 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -1103,36 +509,10 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
         "the server desk.local:7654 did not admit the connection: the token expired, was \
          revoked, or was never granted on that machine, that machine already serves as many \
          remote connections as it admits, or it runs koshi 0.3.0 or 0.4.0, which cannot read \
-         this koshi's request. `koshi share list` on that machine shows when each grant \
-         expires or was revoked. to replace the token, run `koshi share grant` there, then \
-         store the new secret with `koshi remote set-secret` for a saved server, or give it \
-         when the next dial asks. if that machine runs koshi 0.3.0 or 0.4.0, update koshi there"
-    );
-}
-
-#[test]
-fn a_refusal_naming_no_version_to_a_saved_server_names_set_secret_with_its_label() {
-    let server_frame = RemoteServerFrame::Refused {
-        message: remote_wire::REMOTE_REFUSED.to_string(),
-        remote_protocol_version: None,
-        server_remote_protocol_versions: None,
-    };
-
-    let refusal = validate_remote_server_answer("desk.local:7654", Some("work"), &server_frame)
-        .expect_err("a refusal is not a welcome");
-
-    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
-        panic!("a server that answered gives every dial after it the same answer");
-    };
-    assert_eq!(
-        detail,
-        "the server desk.local:7654 did not admit the connection: the token expired, was \
-         revoked, or was never granted on that machine, that machine already serves as many \
-         remote connections as it admits, or it runs koshi 0.3.0 or 0.4.0, which cannot read \
-         this koshi's request. `koshi share list` on that machine shows when each grant \
-         expires or was revoked. to replace the token, run `koshi share grant` there, then \
-         store the new secret with `koshi remote set-secret work`. if that machine runs koshi \
-         0.3.0 or 0.4.0, update koshi there"
+         this koshi's request. `koshi invite --list` on that machine shows when each grant \
+         expires or was revoked. to get access again, run `koshi invite` there, \
+         then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi \
+         there"
     );
 }
 
@@ -1144,7 +524,7 @@ fn any_other_refusal_keeps_the_servers_own_sentence_and_names_the_server() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -1154,39 +534,9 @@ fn any_other_refusal_keeps_the_servers_own_sentence_and_names_the_server() {
 }
 
 #[test]
-fn a_certificate_that_is_not_the_expected_one_carries_an_ipc_failure_and_never_a_runtime_one() {
-    // A certificate failure exits with `CliExitCode::IpcUnavailable`; every
-    // refusal `validate_remote_server_answer` builds carries `CliError::Runtime`.
-    let certificate_mismatch_error = classify_dial_failure(
-        IpcError::CertificateMismatch {
-            server_address: "desk.local:7654".to_string(),
-            expected_certificate_fingerprint: "aa".repeat(32),
-            presented_certificate_fingerprint: "bb".repeat(32),
-            saved_server_label: None,
-        },
-        None,
-    );
-
-    let DialError::Refused(CliError::IpcUnavailable { detail }) = certificate_mismatch_error else {
-        panic!("a certificate that is not the expected one is an IPC failure the dial refuses");
-    };
-    assert_eq!(
-        detail,
-        format!(
-            "the certificate desk.local:7654 presented is not the expected one: expected \
-             sha256:{}, presented sha256:{}. the secret was not sent. if that machine's certificate changed on \
-             purpose, `koshi share open` there prints the new fingerprint: give it with \
-             --certificate-fingerprint, or with `koshi remote edit` for a saved server",
-            "aa".repeat(32),
-            "bb".repeat(32)
-        )
-    );
-}
-
-#[test]
-fn a_certificate_that_is_not_the_expected_one_on_a_saved_server_names_the_edit_of_it() {
+fn a_certificate_that_is_not_the_expected_one_is_refused_naming_how_to_join_again() {
     // The TLS layer names no saved server; the dial of a saved record names
-    // it.
+    // it. A certificate failure exits with `CliExitCode::IpcUnavailable`.
     let certificate_mismatch_error = classify_dial_failure(
         IpcError::CertificateMismatch {
             server_address: "desk.local:7654".to_string(),
@@ -1194,7 +544,7 @@ fn a_certificate_that_is_not_the_expected_one_on_a_saved_server_names_the_edit_o
             presented_certificate_fingerprint: "bb".repeat(32),
             saved_server_label: None,
         },
-        Some("work"),
+        "work",
     );
 
     let DialError::Refused(CliError::IpcUnavailable { detail }) = certificate_mismatch_error else {
@@ -1204,9 +554,9 @@ fn a_certificate_that_is_not_the_expected_one_on_a_saved_server_names_the_edit_o
         detail,
         format!(
             "the certificate desk.local:7654 presented is not the expected one: expected \
-             sha256:{}, presented sha256:{}. the secret was not sent. if that machine's certificate changed on \
-             purpose, `koshi share open` there prints the new fingerprint: give it with `koshi \
-             remote edit work`",
+             sha256:{}, presented sha256:{}. the secret was not sent. if that machine was installed again, \
+             run `koshi remote forget work` here and `koshi invite` there, then `koshi join \
+             --invite` here",
             "aa".repeat(32),
             "bb".repeat(32)
         )
@@ -1219,7 +569,7 @@ fn a_connection_closed_during_the_handshake_is_unreachable_so_a_redial_dials_aga
         IpcError::TlsHandshakeClosed {
             server_address: "desk.local:7654".to_string(),
         },
-        Some("work"),
+        "work",
     );
 
     let DialError::Unreachable(CliError::IpcUnavailable { detail }) = handshake_closed_error else {
@@ -1323,7 +673,6 @@ fn read_hidden_terminal_line_reports_an_entry_that_ended_before_anything_was_typ
 fn a_server_not_heard_from_comes_back_unanswered() {
     let received_reaches = vec![Reach::Reached {
         server_label: "desk".to_string(),
-        newly_reached_address: None,
         session_rows: Vec::new(),
     }];
     let requested_server_labels = vec!["desk".to_string(), "work".to_string()];
@@ -1333,7 +682,6 @@ fn a_server_not_heard_from_comes_back_unanswered() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Unanswered {
@@ -1352,7 +700,6 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
-            newly_reached_address: None,
             session_rows: Vec::new(),
         },
     ];
@@ -1363,7 +710,6 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Failed {
@@ -1630,40 +976,37 @@ fn a_record_with_no_certificate_fingerprint_is_unchecked_and_is_not_dialled() {
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now()),
-        Reach::Unchecked {
-            server_label: "work".to_string(),
-        }
+        (
+            Reach::Unchecked {
+                server_label: "work".to_string(),
+            },
+            Vec::new()
+        )
     );
 }
 
 /// The time a sweep test gives a dial that fails before it: 10 seconds.
 const PROBE_DEADLINE_DURATION: Duration = Duration::from_secs(10);
 
-/// A loopback address that nothing listens on.
-fn build_closed_loopback_address() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-    listener
-        .local_addr()
-        .expect("read the bound address")
-        .to_string()
-}
-
 #[test]
 fn a_saved_server_that_refuses_the_connection_fails_with_the_dials_own_message() {
     let mut saved_server = build_saved_server();
-    let closed_address = build_closed_loopback_address();
+    let closed_address = find_unassigned_loopback_address().to_string();
     saved_server.server_addresses = build_single_address(&closed_address);
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now() + PROBE_DEADLINE_DURATION),
-        Reach::Failed {
-            server_label: "work".to_string(),
-            failure_message: format!(
-                "IPC unavailable: {closed_address} refused the connection: nothing is \
+        (
+            Reach::Failed {
+                server_label: "work".to_string(),
+                failure_message: format!(
+                    "IPC unavailable: {closed_address} refused the connection: nothing is \
                  listening on that port. if remote access is not enabled on that machine, run \
-                 `koshi share open` there to open the port"
-            ),
-        }
+                 `koshi invite` there to open the port"
+                ),
+            },
+            Vec::new()
+        )
     );
 }
 
@@ -1674,12 +1017,15 @@ fn a_saved_server_whose_address_cannot_be_looked_up_fails_with_the_dials_own_mes
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now() + PROBE_DEADLINE_DURATION),
-        Reach::Failed {
-            server_label: "work".to_string(),
-            failure_message: "IPC unavailable: ipc transport error: 127.0.0.1:seven could not \
+        (
+            Reach::Failed {
+                server_label: "work".to_string(),
+                failure_message: "IPC unavailable: ipc transport error: 127.0.0.1:seven could not \
                               be looked up: invalid port value"
-                .to_string(),
-        }
+                    .to_string(),
+            },
+            Vec::new()
+        )
     );
 }
 
@@ -1699,15 +1045,18 @@ fn a_saved_server_that_closes_during_the_handshake_fails_with_the_dials_own_mess
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now() + PROBE_DEADLINE_DURATION),
-        Reach::Failed {
-            server_label: "work".to_string(),
-            failure_message: format!(
-                "IPC unavailable: {}",
-                IpcError::TlsHandshakeClosed {
-                    server_address: listening_address,
-                }
-            ),
-        }
+        (
+            Reach::Failed {
+                server_label: "work".to_string(),
+                failure_message: format!(
+                    "IPC unavailable: {}",
+                    IpcError::TlsHandshakeClosed {
+                        server_address: listening_address,
+                    }
+                ),
+            },
+            Vec::new()
+        )
     );
     let _ = closing_thread.join();
 }
@@ -1726,9 +1075,12 @@ fn a_saved_server_that_answers_nothing_by_the_deadline_is_unanswered() {
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now() + Duration::from_millis(200)),
-        Reach::Unanswered {
-            server_label: "work".to_string(),
-        }
+        (
+            Reach::Unanswered {
+                server_label: "work".to_string(),
+            },
+            Vec::new()
+        )
     );
 }
 
@@ -1741,7 +1093,6 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
-            newly_reached_address: None,
             session_rows: Vec::new(),
         },
     ];
@@ -1754,7 +1105,6 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                newly_reached_address: None,
                 session_rows: Vec::new(),
             },
             Reach::Unchecked {
@@ -1971,7 +1321,7 @@ fn a_refused_dial_loses_what_a_terminal_would_act_on() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -1988,7 +1338,7 @@ fn a_refusal_longer_than_the_cap_is_cut_to_it() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", None, &server_frame)
+    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -2479,6 +1829,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: None,
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
                     last_used_at: None,
+                    pending_join: None,
                 },
                 SavedServer {
                     server_name: None,
@@ -2488,6 +1839,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: Some("ab".repeat(32)),
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
                     last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
+                    pending_join: None,
                 },
                 SavedServer {
                     server_name: Some("work".to_string()),
@@ -2497,6 +1849,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: Some("cd".repeat(32)),
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
                     last_used_at: None,
+                    pending_join: None,
                 },
             ],
             ..ServerStore::new()
@@ -2562,6 +1915,7 @@ fn a_format_1_store_naming_a_server_with_a_secret_loads_with_the_name_dropped() 
             certificate_fingerprint: None,
             added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
             last_used_at: None,
+            pending_join: None,
         }],
         ..ServerStore::new()
     };
@@ -2824,6 +2178,7 @@ fn a_handle_follows_a_server_whose_every_address_changes_one_edit_at_a_time() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_single_address("192.0.2.20:7654"),
+        None,
     );
     let cloned_handle = saved_server_handle.clone();
 
@@ -2852,6 +2207,7 @@ fn a_handle_lists_the_addresses_the_store_holds_now_in_dial_order() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_single_address("192.0.2.20:7654"),
+        None,
     );
     write_saved_servers(
         data_directory.path(),
@@ -2875,6 +2231,7 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         known_addresses.clone(),
+        None,
     );
 
     let lookup_error = saved_server_handle
@@ -2883,8 +2240,8 @@ fn a_handle_of_a_forgotten_server_says_so_and_keeps_the_addresses_it_knew() {
 
     assert_eq!(
         lookup_error.to_string(),
-        "no saved server is at 192.0.2.20:7654, desk.local:7654 any more: it was forgotten, or \
-         saved under another address"
+        "the server at 192.0.2.20:7654, desk.local:7654 is not saved any more: it was forgotten, \
+         saved under another address, or replaced by another machine"
     );
     assert_eq!(saved_server_handle.list_known_addresses(), known_addresses);
     assert_eq!(
@@ -2909,7 +2266,8 @@ fn a_handle_whose_addresses_belong_to_two_servers_names_neither() {
     assert_eq!(
         SavedServerHandle::from_store_directory(
             data_directory.path().to_path_buf(),
-            known_addresses.clone()
+            known_addresses.clone(),
+            None,
         )
         .refresh_saved_server(),
         Err(SavedServerAtAddressError::SavedMoreThanOnce {
@@ -2925,6 +2283,7 @@ fn a_lookup_holds_the_known_addresses_from_before_it_reads_the_store() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_single_address("desk.local:7654"),
+        None,
     );
     let cloned_handle = saved_server_handle.clone();
     // A store of the previous release is read under the store lock, so the
@@ -2934,7 +2293,7 @@ fn a_lookup_holds_the_known_addresses_from_before_it_reads_the_store() {
             .expect("the lock");
 
     let reading_lookup = std::thread::spawn(move || cloned_handle.refresh_saved_server());
-    while saved_server_handle.known_addresses.try_lock().is_ok() {
+    while saved_server_handle.known_server.try_lock().is_ok() {
         assert!(
             !reading_lookup.is_finished(),
             "the lookup read the store without holding the known addresses"
@@ -2964,7 +2323,11 @@ fn write_two_address_server(private_data_directory: &Path) -> SavedServerHandle 
             ..build_saved_server()
         }],
     );
-    SavedServerHandle::from_store_directory(private_data_directory.to_path_buf(), server_addresses)
+    SavedServerHandle::from_store_directory(
+        private_data_directory.to_path_buf(),
+        server_addresses,
+        None,
+    )
 }
 
 #[test]
@@ -3024,6 +2387,7 @@ fn a_reached_address_of_a_forgotten_server_writes_no_store() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         build_server_addresses(&["192.0.2.20:7654", "100.101.102.103:7654"]),
+        None,
     );
 
     saved_server_handle.save_reached_address(
@@ -3066,6 +2430,7 @@ fn a_store_from_a_newer_koshi_is_its_own_lookup_error_and_waits_for_no_lock() {
     let saved_server_handle = SavedServerHandle::from_store_directory(
         data_directory.path().to_path_buf(),
         known_addresses.clone(),
+        None,
     );
 
     let lookup_error = saved_server_handle
@@ -3112,8 +2477,8 @@ fn every_other_lookup_error_is_a_runtime_error_with_its_message() {
             SavedServerAtAddressError::NotSaved {
                 server_addresses: build_single_address("desk.local:7654"),
             },
-            "no saved server is at desk.local:7654 any more: it was forgotten, or saved under \
-             another address",
+            "the server at desk.local:7654 is not saved any more: it was forgotten, saved under \
+             another address, or replaced by another machine",
         ),
         (
             SavedServerAtAddressError::SavedMoreThanOnce {
@@ -3148,6 +2513,7 @@ fn a_store_that_cannot_be_read_is_not_a_forgotten_server() {
         SavedServerHandle::from_store_directory(
             data_directory.path().to_path_buf(),
             build_single_address("desk.local:7654"),
+            None,
         )
         .refresh_saved_server(),
         Err(SavedServerAtAddressError::StoreUnreadable {
@@ -3236,12 +2602,12 @@ fn build_two_address_failure(is_second_address_silent: bool) -> IpcError {
 #[test]
 fn another_certificate_at_every_address_is_refused_and_at_one_address_is_dialled_again() {
     let another_certificate = format!("presented another certificate, sha256:{}", "bb".repeat(32));
-    let fingerprint_step = "an address with another certificate got no secret. if that machine's \
-                            certificate changed on purpose, `koshi share open` there prints the \
-                            new fingerprint: give it with `koshi remote edit work`";
+    let fingerprint_step = "an address with another certificate got no secret. if that machine \
+                            was installed again, run `koshi remote forget work` here and `koshi \
+                            invite` there, then `koshi join --invite` here";
 
     let DialError::Refused(CliError::IpcUnavailable { detail }) =
-        classify_dial_failure(build_two_address_failure(false), Some("work"))
+        classify_dial_failure(build_two_address_failure(false), "work")
     else {
         panic!("another certificate at every address ends the dialling");
     };
@@ -3254,7 +2620,7 @@ fn another_certificate_at_every_address_is_refused_and_at_one_address_is_dialled
     );
 
     let DialError::Unreachable(CliError::IpcUnavailable { detail }) =
-        classify_dial_failure(build_two_address_failure(true), Some("work"))
+        classify_dial_failure(build_two_address_failure(true), "work")
     else {
         panic!("a silent address can answer the next dial");
     };
@@ -3263,14 +2629,15 @@ fn another_certificate_at_every_address_is_refused_and_at_one_address_is_dialled
         format!(
             "work could not be reached: desk.local:7654 {another_certificate}; desk.local:7655 timed \
              out. check that the machine is up and that both machines share a network, a VPN or \
-             Tailscale, or that one address is public. {fingerprint_step}"
+             Tailscale, or that one address is public. if that machine runs a firewall, allow \
+             koshi in it. {fingerprint_step}"
         )
     );
 }
 
 #[test]
 fn a_saved_server_that_answers_at_no_address_fails_naming_each_one() {
-    let first_address = build_closed_loopback_address();
+    let first_address = find_unassigned_loopback_address().to_string();
     let saved_server = SavedServer {
         server_addresses: build_server_addresses(&[&first_address, "127.0.0.1:seven"]),
         ..build_saved_server()
@@ -3278,15 +2645,256 @@ fn a_saved_server_that_answers_at_no_address_fails_naming_each_one() {
 
     assert_eq!(
         probe_saved_server(&saved_server, Instant::now() + PROBE_DEADLINE_DURATION),
+        (
         Reach::Failed {
             server_label: "work".to_string(),
             failure_message: format!(
                 "IPC unavailable: work could not be reached: {first_address} refused the connection; \
                  127.0.0.1:seven could not be looked up: invalid port value. check that the \
                  machine is up and that both machines share a network, a VPN or Tailscale, or \
-                 that one address is public. run `koshi share open` on that machine if remote \
+                 that one address is public. run `koshi invite` on that machine if remote \
                  access is not enabled there"
             ),
-        }
+        },
+        Vec::new()
+        )
     );
+}
+
+/// The text of the code of the machine `desk` at `192.0.2.20:7654`.
+fn build_invite_code_text() -> String {
+    InviteCode {
+        certificate_fingerprint: "ab".repeat(32),
+        invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
+        port: 7654,
+        host_name: Some("desk".to_string()),
+        invite_addresses: vec![koshi_ipc::invite_code::InviteAddress::IpAddress(
+            "192.0.2.20".parse().expect("an address literal"),
+        )],
+    }
+    .format_invite_code()
+    .expect("the code is written")
+}
+
+/// What [`read_invite_code_lines`] gives for `entered_lines`, and each question
+/// it asked. A read past the last line is the end of the input.
+fn read_entered_lines(entered_lines: &[&str]) -> (Result<InviteCode, CliError>, Vec<String>) {
+    let mut remaining_lines = entered_lines.iter();
+    let mut asked_questions = Vec::new();
+    let code_reading = read_invite_code_lines(
+        || {
+            remaining_lines
+                .next()
+                .map(|entered_line| (*entered_line).to_string())
+                .ok_or_else(build_input_ended_error)
+        },
+        |question| asked_questions.push(question.to_string()),
+    );
+    (code_reading, asked_questions)
+}
+
+#[test]
+fn a_typed_code_is_read_from_one_line_from_pieces_and_from_a_second_paste() {
+    let code_text = build_invite_code_text();
+    let expected_code = parse_invite_code(&code_text).expect("the code reads");
+    let (first_part, last_part) = code_text.split_at(60);
+    let (short_part, _) = code_text.split_at(5);
+    let quoted_code_text = format!("  {code_text} \r");
+    let spaced_first_part = format!("{first_part}  ");
+
+    for (entered_lines, question_count) in [
+        (vec![code_text.as_str()], 0),
+        (vec![quoted_code_text.as_str()], 0),
+        (vec![first_part, last_part], 1),
+        (vec![spaced_first_part.as_str(), "", last_part], 2),
+        (vec![first_part, code_text.as_str()], 1),
+        (vec!["hello", code_text.as_str()], 1),
+        (vec!["", code_text.as_str()], 1),
+        (vec![short_part, &code_text[5..]], 1),
+    ] {
+        let (code_reading, asked_questions) = read_entered_lines(&entered_lines);
+
+        assert_eq!(
+            code_reading.expect("the lines hold a whole code"),
+            expected_code,
+            "for {entered_lines:?}"
+        );
+        assert_eq!(
+            asked_questions,
+            vec![
+                "This is not a whole koshi invite code. Paste the rest of it, or the whole code \
+                 again: ";
+                question_count
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_typed_code_of_another_format_ends_the_questions() {
+    let (code_reading, asked_questions) = read_entered_lines(&["koshi-invite/2:AAAA"]);
+
+    assert_eq!(
+        code_reading.expect_err("format 2 is not read").to_string(),
+        "this code has format 2, and this koshi reads format 1; install the same koshi version \
+         on both machines"
+    );
+    assert_eq!(asked_questions, Vec::<String>::new());
+}
+
+#[test]
+fn an_input_that_ends_inside_a_code_is_an_error() {
+    let code_text = build_invite_code_text();
+
+    let (code_reading, _) = read_entered_lines(&[&code_text[..60]]);
+
+    assert_eq!(
+        code_reading.expect_err("the code is not whole").to_string(),
+        "invalid arguments: the input ended before the answer arrived"
+    );
+}
+
+#[test]
+fn a_piped_code_is_read_whole_over_several_lines_and_within_64_kib() {
+    let code_text = build_invite_code_text();
+    let expected_code = parse_invite_code(&code_text).expect("the code reads");
+    let wrapped_code_text = format!("\n  {}\r\n  {}\n", &code_text[..60], &code_text[60..]);
+    assert_eq!(
+        read_piped_invite_code(wrapped_code_text.as_bytes()).expect("the input holds a code"),
+        expected_code
+    );
+
+    let endless_input = io::repeat(b'A');
+    for refused_reading in [
+        read_piped_invite_code(&code_text.as_bytes()[..60]),
+        read_piped_invite_code(&b""[..]),
+        read_piped_invite_code(&[0xff, 0xfe][..]),
+        read_piped_invite_code(endless_input),
+    ] {
+        assert_eq!(
+            refused_reading
+                .expect_err("the input holds no whole code")
+                .to_string(),
+            "this is not a whole koshi invite code; copy it again"
+        );
+    }
+}
+
+#[test]
+fn a_handle_follows_the_server_with_its_fingerprint_among_servers_at_one_address() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let shared_addresses = build_single_address("192.0.2.20:7654");
+    let first_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: shared_addresses.clone(),
+        certificate_fingerprint: Some("ab".repeat(32)),
+        ..build_saved_server()
+    };
+    let second_server = SavedServer {
+        server_name: Some("desk-2".to_string()),
+        certificate_fingerprint: Some("cd".repeat(32)),
+        ..first_server.clone()
+    };
+    write_saved_servers(
+        data_directory.path(),
+        vec![first_server.clone(), second_server.clone()],
+    );
+    let build_handle = |certificate_fingerprint: Option<String>| {
+        SavedServerHandle::from_store_directory(
+            data_directory.path().to_path_buf(),
+            shared_addresses.clone(),
+            certificate_fingerprint,
+        )
+    };
+
+    assert_eq!(
+        build_handle(Some("ab".repeat(32))).refresh_saved_server(),
+        Ok(first_server)
+    );
+    assert_eq!(
+        build_handle(Some("cd".repeat(32))).refresh_saved_server(),
+        Ok(second_server)
+    );
+    assert_eq!(
+        build_handle(None).refresh_saved_server(),
+        Err(SavedServerAtAddressError::SavedMoreThanOnce {
+            server_addresses: shared_addresses.clone()
+        })
+    );
+    assert_eq!(
+        build_handle(Some("ef".repeat(32))).refresh_saved_server(),
+        Err(SavedServerAtAddressError::NotSaved {
+            server_addresses: shared_addresses.clone()
+        })
+    );
+}
+
+#[test]
+fn a_handle_does_not_take_another_machine_saved_at_the_address_of_its_server() {
+    let data_directory = tempfile::tempdir().expect("a temp directory");
+    let shared_addresses = build_single_address("192.0.2.20:7654");
+    let first_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: shared_addresses.clone(),
+        certificate_fingerprint: Some("ab".repeat(32)),
+        ..build_saved_server()
+    };
+    let other_machine = SavedServer {
+        server_name: Some("lab".to_string()),
+        certificate_fingerprint: Some("cd".repeat(32)),
+        ..first_server.clone()
+    };
+    let saved_server_handle = SavedServerHandle::from_store_directory(
+        data_directory.path().to_path_buf(),
+        shared_addresses.clone(),
+        Some("ab".repeat(32)),
+    );
+
+    write_saved_servers(data_directory.path(), vec![other_machine]);
+    assert_eq!(
+        saved_server_handle.refresh_saved_server(),
+        Err(SavedServerAtAddressError::NotSaved {
+            server_addresses: shared_addresses
+        })
+    );
+    assert_eq!(
+        saved_server_handle.find_known_certificate_fingerprint(),
+        Some("ab".repeat(32))
+    );
+
+    write_saved_servers(data_directory.path(), vec![first_server.clone()]);
+    assert_eq!(saved_server_handle.refresh_saved_server(), Ok(first_server));
+}
+
+#[test]
+fn a_waiting_join_no_address_answers_fails_the_probe_and_changes_nothing() {
+    let pending_join = PendingJoin {
+        newest_invite: PendingInvite {
+            invite_secret: ConnectionToken::from_secret("the one-time secret"),
+            invite_addresses: Vec::new(),
+        },
+        earlier_invites: Vec::new(),
+        granted_token: ConnectionToken::from_secret("the lasting secret"),
+    };
+    let closed_address = find_unassigned_loopback_address().to_string();
+    let saved_server = SavedServer {
+        server_addresses: build_single_address(&closed_address),
+        pending_join: Some(pending_join),
+        ..build_saved_server()
+    };
+
+    let (reach, store_changes) =
+        probe_saved_server(&saved_server, Instant::now() + PROBE_DEADLINE_DURATION);
+
+    let Reach::Failed {
+        failure_message, ..
+    } = reach
+    else {
+        panic!("a closed port fails the probe: {reach:?}");
+    };
+    assert!(
+        failure_message.contains(&closed_address),
+        "{failure_message}"
+    );
+    assert_eq!(store_changes, Vec::new());
 }

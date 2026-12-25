@@ -883,11 +883,6 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             session_selector: crate::router::SessionSelector::SessionName("quiet-lake".to_string()),
         },
         RouterRequestKind::Restart,
-        RouterRequestKind::GrantToken {
-            identity: String::new(),
-            scope: crate::remote_tokens::TokenScope::HostWide,
-            expires_in: None,
-        },
         RouterRequestKind::RevokeToken {
             identity: String::new(),
             scope: None,
@@ -931,10 +926,6 @@ fn sample_router_results() -> Vec<RouterResult> {
         RouterResult::Created(session_address.clone()),
         RouterResult::Found(session_address),
         RouterResult::Restarting,
-        RouterResult::Granted {
-            connection_token: ConnectionToken::from_secret("t"),
-            has_replaced_active_grant: false,
-        },
         RouterResult::Revoked(Vec::new()),
         RouterResult::Tokens(Vec::new()),
         RouterResult::InviteCreated {

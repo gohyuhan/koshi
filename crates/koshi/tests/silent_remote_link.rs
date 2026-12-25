@@ -2,15 +2,14 @@
 //! byte arrives over the link, and nothing closes it.
 //!
 //! A router runs as its own process, serves remote clients on a loopback port,
-//! and starts one session. A `koshi attach --remote` client reaches that port
+//! and starts one session. A `koshi join --remote` client reaches that port
 //! through a relay in this process. The test home's `koshi.kdl` sets
 //! `remote-link-timeout-ms 1000` and `remote-reconnect #false`. Once the client
 //! is attached, the relay keeps both of its connections open and drops every
 //! byte it reads from either one, as a network that loses every packet does.
 //! Then the router ends its connection to the client, the session removes the
 //! client and keeps running, and the client ends with the message of a link
-//! that broke. The client's first connection saved the server under the
-//! address it dialled, with the certificate fingerprint it was given.
+//! that broke.
 //!
 //! Every wait is bounded by [`WAIT_DURATION`](common::WAIT_DURATION).
 
@@ -25,20 +24,20 @@ use std::thread;
 
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
+use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_tokens::TokenScope;
-use koshi_ipc::router::{RouterRequestKind, RouterResult};
 
 use common::{
-    build_koshi_command_under_home, build_short_test_directory, create_session,
-    list_saved_server_records, resolve_runtime_directory_under_home, send_router_request,
-    start_router_with_remote_access, wait_for_attached_client_count, wait_for_client_exit,
-    RunningClient, RunningSessions,
+    build_koshi_command_under_home, build_saved_server, build_short_test_directory, create_session,
+    grant_device_access, resolve_runtime_directory_under_home, start_router_with_remote_access,
+    wait_for_attached_client_count, wait_for_client_exit, write_saved_server_store, RunningClient,
+    RunningSessions,
 };
 
 /// The most bytes one read of a relay pump takes: 16 KiB.
 const RELAY_READ_BYTE_COUNT: usize = 16 * 1024;
 
-/// A relay between `koshi attach --remote` and the router's remote listener.
+/// A relay between `koshi join --remote` and the router's remote listener.
 ///
 /// Each connection the relay accepts gets its own connection to the listener,
 /// and one pump thread per direction. Until [`SilentRelay::drop_every_byte`],
@@ -176,25 +175,12 @@ fn pump_relayed_bytes(
     }
 }
 
-/// Start `koshi attach --remote <relay_address> --certificate-fingerprint
-/// sha256:<certificate_fingerprint> <session_id>` under `home_directory`, with
-/// `remote_secret` in `KOSHI_REMOTE_SECRET`. A thread reads the client's
-/// standard output to its end and drops it.
-fn start_remote_client(
-    home_directory: &Path,
-    relay_address: SocketAddr,
-    certificate_fingerprint: &str,
-    session_id: SessionId,
-    remote_secret: &str,
-) -> RunningClient {
+/// Start `koshi join --remote desk <session_id>` under `home_directory`. A thread
+/// reads the client's standard output to its end and drops it.
+fn start_remote_client(home_directory: &Path, session_id: SessionId) -> RunningClient {
     let mut child_process = build_koshi_command_under_home(home_directory)
-        .arg("attach")
-        .arg("--remote")
-        .arg(relay_address.to_string())
-        .arg("--certificate-fingerprint")
-        .arg(format!("sha256:{certificate_fingerprint}"))
+        .args(["join", "--remote", "desk"])
         .arg(session_id.to_string())
-        .env("KOSHI_REMOTE_SECRET", remote_secret)
         .spawn()
         .expect("the koshi binary starts");
     let mut client_output_stream = child_process
@@ -223,28 +209,21 @@ fn a_silent_link_ends_the_remote_viewer_and_its_session_removes_it() {
         session_addresses: vec![created_session.clone()],
     };
     let session_id = created_session.session_id;
-    let connection_token = match send_router_request(
-        &mut router_connection,
-        RouterRequestKind::GrantToken {
-            identity: "viewer".to_string(),
-            scope: TokenScope::HostWide,
-            expires_in: None,
-        },
-    ) {
-        RouterResult::Granted {
-            connection_token, ..
-        } => connection_token,
-        unexpected_result => panic!("the grant was answered with {unexpected_result:?}"),
-    };
+    let connection_token =
+        grant_device_access(&mut router_connection, "viewer", TokenScope::HostWide, None);
     let silent_relay = start_silent_relay(listener_address);
-    let relay_address = silent_relay.relay_address;
-    let mut remote_client = start_remote_client(
+    write_saved_server_store(
         home_directory.path(),
-        relay_address,
-        &certificate_fingerprint,
-        session_id,
-        connection_token.expose_secret(),
+        vec![SavedServer {
+            connection_token,
+            ..build_saved_server(
+                "desk",
+                silent_relay.relay_address.to_string(),
+                Some(certificate_fingerprint),
+            )
+        }],
     );
+    let mut remote_client = start_remote_client(home_directory.path(), session_id);
     wait_for_attached_client_count(&runtime_directory, session_id, 1, &mut remote_client);
 
     silent_relay.drop_every_byte();
@@ -264,20 +243,9 @@ fn a_silent_link_ends_the_remote_viewer_and_its_session_removes_it() {
         client_error_text,
         format!(
             "koshi: the session ended unexpectedly\n  \
-             run `koshi attach --remote {relay_address}` to see that server's sessions; \
+             run `koshi join --remote desk` to see that server's sessions; \
              if session {session_id} is among them, reattach with \
-             `koshi attach --remote {relay_address} {session_id}`\n"
+             `koshi join --remote desk {session_id}`\n"
         )
-    );
-
-    // The first connection saved the server under the address it dialled,
-    // holding the fingerprint it was given.
-    assert_eq!(
-        list_saved_server_records(home_directory.path()),
-        vec![(
-            None,
-            relay_address.to_string(),
-            Some(certificate_fingerprint)
-        )]
     );
 }

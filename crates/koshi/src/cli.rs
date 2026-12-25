@@ -3,7 +3,7 @@
 //!
 //! A bare `koshi` launches the interactive app: it spawns a new session and
 //! attaches this terminal to it. The root `--headless` flag spawns the session
-//! and attaches nothing. Every verb is a subcommand, `attach` and `detach`
+//! and attaches nothing. Every verb is a subcommand, `join` and `detach`
 //! included. The root `--remote` flag reaches every subcommand and names the
 //! machine that invocation runs against. Parsing yields typed values only; no
 //! command here talks to a runtime.
@@ -81,20 +81,6 @@ pub struct Cli {
         display_order = 997
     )]
     pub remote_server_reference: Option<String>,
-
-    /// The fingerprint of the certificate the server `--remote` names must
-    /// present: `sha256:` followed by 64 lowercase hex characters, as `koshi
-    /// share grant` prints it on that machine. Needed for a server this
-    /// machine has not saved. A server it has saved takes the fingerprint it
-    /// holds, and refuses any other.
-    #[arg(
-        long = "certificate-fingerprint",
-        global = true,
-        requires = "remote_server_reference",
-        value_name = "FINGERPRINT",
-        display_order = 998
-    )]
-    pub certificate_fingerprint_text: Option<String>,
 
     /// The verb to run; absent on the bare interactive launch.
     #[command(subcommand)]
@@ -189,8 +175,7 @@ pub fn parse_session_reference(session_argument: &str) -> Result<SessionReferenc
     })
 }
 
-/// How long a grant works when `--expires` is not given: `24h`, for
-/// `koshi share grant` and for `koshi invite`.
+/// How long a device keeps access when `koshi invite` gets no `--expires`.
 const DEFAULT_GRANT_EXPIRY_ARGUMENT: &str = "24h";
 
 /// How long a granted token works, counted from the moment the grant is made.
@@ -440,7 +425,7 @@ pub struct NewPaneFlags {
 
 /// The `koshi` subcommand tree.
 ///
-/// Lifecycle commands (`list-sessions`, `kill-session`, `attach`, `detach`,
+/// Lifecycle commands (`list-sessions`, `kill-session`, `join`, `detach`,
 /// `doctor`) run outside any session, except a bare `detach`, which names this
 /// pane's own client. Action subcommands carry their typed arguments and map
 /// to core commands via [`CliCommand::build_action_command`]. The discovery queries
@@ -448,9 +433,9 @@ pub struct NewPaneFlags {
 /// arguments; their answers are rendered by [`crate::output`]. `actions`
 /// introspects the action registry through its `list`/`explain` subcommands,
 /// and `keys` introspects the keymap through its own subcommand tree.
-/// `config` validates and migrates files locally. `share` and `invite` reach the
-/// router over the control plane; the router is the only writer of the remote
-/// access token store. `remote` reads and writes the servers this machine has saved,
+/// `config` validates and migrates files locally. `invite` reaches the router over
+/// the control plane; the router is the only writer of the remote access token
+/// store. `remote` reads and writes the servers this machine has saved,
 /// and reaches no network. `version` prints this program's own build, and
 /// `server-version` asks each running koshi server for the build it runs; both
 /// carry `--format` and render through [`crate::output`].
@@ -473,16 +458,32 @@ pub enum CliCommand {
         #[arg(value_parser = parse_session_reference, value_name = "SESSION")]
         session_reference: Option<SessionReference>,
     },
-    /// Attach this terminal to a running session as a second window onto it.
-    Attach {
-        /// Session to attach to, by id or name; without one, pick from the
-        /// sessions running for this user and on the saved servers.
+    /// Join a running session in this terminal, as a second window onto it. With
+    /// `--invite`, first take the code that `koshi invite` printed on another
+    /// machine and save that machine.
+    Join {
+        /// Session to join, by id or name; without one, pick from the sessions
+        /// running for this user and on the saved servers.
         #[arg(value_name = "SESSION")]
         session_argument: Option<String>,
-        /// Name to save the server under: `--remote NAME` then reaches it. A
-        /// saved server that has another name refuses this flag.
-        #[arg(long, requires = "remote_server_reference", value_name = "NAME")]
-        save_as: Option<String>,
+        /// Take an invite code: ask for it, or read it from standard input.
+        /// `--remote HOST:PORT` adds an address where the machine of the code
+        /// answers.
+        #[arg(long = "invite")]
+        should_use_invite: bool,
+    },
+    /// The command that a terminal of koshi 0.6 or 0.7 runs to come back after
+    /// its session restarted into this build: `attach session-<uuid>`. Every
+    /// other use is refused and names `koshi join`.
+    #[command(hide = true)]
+    Attach {
+        /// The words after `attach`.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGUMENTS"
+        )]
+        previous_arguments: Vec<String>,
     },
     /// Detach one client, or with `--all` every client of a session. The
     /// session keeps running and its panes are untouched.
@@ -904,23 +905,21 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Grant, revoke and list remote access tokens, and open the port remote
-    /// clients connect to.
-    Share {
-        /// What to do with the tokens.
-        #[command(subcommand)]
-        command: ShareCommand,
-    },
-    /// Print one code that lets one device in. The code works once, for 10
-    /// minutes. On the other machine, `koshi join` takes it. Opens the port
-    /// remote clients connect to, as `koshi share open` does.
+    /// Let one device in: print one code that works once, for 10 minutes. On the
+    /// other machine, `koshi join --invite` takes it. Opens the port remote clients
+    /// connect to, on the address koshi.kdl names. With no address named and no
+    /// port open, asks once, then saves the address in koshi.kdl. `--list`
+    /// shows who has access, and `--revoke` stops it.
     Invite {
-        /// The name `koshi share list` shows for the device. Without it, the
-        /// device is named after its host name.
+        /// The name `--list` shows for the device, and `--revoke` takes.
+        /// Without it, the device is named after its host name.
         #[arg(value_name = "NAME", value_parser = parse_invited_identity)]
         invited_identity: Option<String>,
         /// The one session the device reaches, by id or name. Without this
-        /// flag it reaches every session on this machine.
+        /// flag it reaches every session on this machine. A device that reaches
+        /// one session cannot run `koshi download --remote` or `koshi upload
+        /// --remote`. With `--list`, only the grants that reach this session.
+        /// With `--revoke`, only the grant on this session.
         #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
         session_reference: Option<SessionReference>,
         /// How long the device keeps access after it joins: a length such as
@@ -938,9 +937,41 @@ pub enum CliCommand {
             conflicts_with_all = ["invited_identity", "session_reference", "grant_expiry"]
         )]
         should_cancel: bool,
+        /// List every grant this machine has made, and make no code.
+        #[arg(
+            long = "list",
+            conflicts_with_all = ["invited_identity", "grant_expiry", "should_cancel"]
+        )]
+        should_list: bool,
+        /// Stop the access that NAME has, and make no code.
+        #[arg(
+            long = "revoke",
+            value_name = "NAME",
+            conflicts_with_all = [
+                "invited_identity",
+                "grant_expiry",
+                "should_cancel",
+                "should_list"
+            ]
+        )]
+        revoked_identity: Option<String>,
+        /// Output format of `--list`.
+        #[arg(
+            long = "format",
+            value_enum,
+            value_name = "FORMAT",
+            default_value = "table",
+            requires = "should_list",
+            conflicts_with_all = [
+                "invited_identity",
+                "grant_expiry",
+                "should_cancel",
+                "revoked_identity"
+            ]
+        )]
+        output_format: OutputFormat,
     },
-    /// Save, change, list, forget and re-secret the servers this machine has
-    /// saved.
+    /// Change, list and forget the servers this machine has saved.
     Remote {
         /// What to do with the saved servers.
         #[command(subcommand)]
@@ -1224,77 +1255,12 @@ pub enum ConfigCommand {
     Migrate,
 }
 
-/// The `koshi share` subcommands: the remote access tokens this machine has
-/// granted, and the port remote clients connect to. Every verb asks the
-/// router, which owns the token store and the port.
-#[derive(Debug, PartialEq, Eq, Subcommand)]
-pub enum ShareCommand {
-    /// Hand one identity a fresh token, print it once, then open the port as
-    /// `share open` does.
-    Grant {
-        /// Who the token is handed to, in the words you type here.
-        #[arg(value_name = "IDENTITY")]
-        identity: String,
-        /// The one session the token reaches, by id or name. Without this
-        /// flag the token reaches every session on this machine. A token for
-        /// one session cannot run `koshi download --remote` or `koshi upload
-        /// --remote`.
-        #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
-        session_reference: Option<SessionReference>,
-        /// How long the token works: a length such as `30s`, `15m`, `24h` or
-        /// `7d`, at most `36500d`, or the word `never`.
-        #[arg(
-            long = "expires",
-            value_parser = parse_expiry,
-            value_name = "DURATION",
-            default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
-        )]
-        token_expiry: Expiry,
-    },
-    /// Open the port remote clients connect to, on the address koshi.kdl names,
-    /// and print the commands that connect. With no address named and no port
-    /// open, asks once, then saves the address it opened in koshi.kdl. Mints no
-    /// token.
-    Open,
-    /// Stop the tokens one identity holds.
-    Revoke {
-        /// Whose tokens stop working.
-        #[arg(value_name = "IDENTITY")]
-        identity: String,
-        /// The one grant that stops working, named by the session it reaches,
-        /// by id or name. Without this flag every grant that identity holds
-        /// stops working.
-        #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
-        session_reference: Option<SessionReference>,
-    },
-    /// List the grants this machine has made.
-    List {
-        /// List only the grants that reach this one session, by id or name.
-        /// A grant that reaches every session on this machine is listed here
-        /// too.
-        #[arg(long = "session", value_parser = parse_session_reference, value_name = "SESSION")]
-        session_reference: Option<SessionReference>,
-        /// Output format.
-        #[arg(
-            long = "format",
-            value_enum,
-            value_name = "FORMAT",
-            default_value = "table"
-        )]
-        output_format: OutputFormat,
-    },
-}
-
 /// The `koshi remote` subcommands: the servers this machine has saved. Every
 /// verb reads or writes that store; none of them prints a saved secret.
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum RemoteCommand {
-    /// Save a server this machine can dial, asking for its name, its address,
-    /// the fingerprint of its certificate and its secret in turn.
-    New,
-    /// Change what one saved server holds, asking for its name, its address,
-    /// the fingerprint of its certificate and its secret in turn, with the
-    /// current value kept on an empty answer.
+    /// Change the name and the addresses of one saved server, asking for each
+    /// in turn, with the current value kept on an empty answer.
     Edit {
         /// Server to change, by the name it was saved under or its address.
         #[arg(value_name = "SERVER")]
@@ -1314,14 +1280,6 @@ pub enum RemoteCommand {
     /// Drop one saved server, so nothing on this machine holds its secret.
     Forget {
         /// Server to drop, by the name it was saved under or its address.
-        #[arg(value_name = "SERVER")]
-        server_reference: String,
-    },
-    /// Replace the secret of one saved server, after the machine serving it
-    /// granted a fresh one.
-    SetSecret {
-        /// Server whose secret is replaced, by the name it was saved under or
-        /// its address.
         #[arg(value_name = "SERVER")]
         server_reference: String,
     },
@@ -1658,8 +1616,8 @@ impl CliCommand {
             | CliCommand::Detach { .. }
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
-            | CliCommand::Share { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
@@ -1705,11 +1663,11 @@ impl CliCommand {
     ///
     /// `None` for `actions run`, which [`build_actions_run_request`] builds,
     /// and for the verbs that are not actions — the lifecycle commands
-    /// (`list-sessions`, `kill-session`, `attach`, `detach`, `doctor`), the
+    /// (`list-sessions`, `kill-session`, `join`, `detach`, `doctor`), the
     /// read-only discovery and local queries (`inspect`, the `list-*` verbs,
     /// `actions list`, `actions explain`, `keys`, `config`, and the `debug`
     /// dumps), `update`,
-    /// `restart-servers`, `version`, `server-version`, `share`, `invite`, `remote`, and the
+    /// `restart-servers`, `version`, `server-version`, `invite`, `remote`, and the
     /// hidden `serve-router`, `serve-session`, `serve-pty-supervisor` and
     /// `resume-support`.
     #[must_use]
@@ -2077,8 +2035,8 @@ impl CliCommand {
             | CliCommand::Detach { .. }
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
-            | CliCommand::Share { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }
@@ -2318,8 +2276,8 @@ impl CliCommand {
             | CliCommand::Detach { .. }
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
-            | CliCommand::Share { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
             | CliCommand::Folder { .. }

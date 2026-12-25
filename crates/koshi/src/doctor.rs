@@ -32,7 +32,7 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
-use crate::share::is_router_on_named_address;
+use crate::remote_access::is_router_on_named_address;
 use koshi_ipc::router::RemoteListenSetting;
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
@@ -961,7 +961,7 @@ fn check_remote_access(doctor_context: &DoctorContext) -> DoctorOutcome {
 /// A [`DoctorContext::other_router_file_fact`] is the end of the reason. A row
 /// that has no help of its own is then `warn`, with the help `to change the
 /// remote port, edit `remote-listen` in <the router's file>, then run: koshi
-/// share open`.
+/// invite`.
 fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
     let listener_outcome = check_remote_listen_address(doctor_context);
     let (
@@ -979,7 +979,7 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
     };
     let listener_help = listener_outcome.help.unwrap_or_else(|| {
         format!(
-            "to change the remote port, edit `remote-listen` in {}, then run: koshi share open",
+            "to change the remote port, edit `remote-listen` in {}, then run: koshi invite",
             router_config_file_path.display()
         )
     });
@@ -1024,12 +1024,12 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
             ConfigMismatch::FileChanged {
                 remote_listen_setting: RemoteListenSetting::Address(_),
                 ..
-            } => "run: koshi share open".to_string(),
+            } => "run: koshi invite".to_string(),
             ConfigMismatch::FileChanged {
                 config_file_path,
                 remote_listen_setting: RemoteListenSetting::Invalid { .. },
             } => format!(
-                "fix the problem in {}, then run: koshi share open",
+                "fix the problem in {}, then run: koshi invite",
                 config_file_path.display()
             ),
             ConfigMismatch::FileChanged {
@@ -1050,7 +1050,7 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
     let Some(remote_listen_address) = remote_access_status.remote_listen_address else {
         return DoctorOutcome::build_success_outcome(
             "the router read no remote listen address when it started, so nothing is listening; \
-             `koshi share open` opens a port"
+             `koshi invite` opens a port"
                 .to_string(),
         );
     };
@@ -1068,11 +1068,11 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
                 "remote access is on, and nothing is listening on {remote_listen_address}: the \
                  router could not open it when it started"
             ),
-            "run: koshi share open",
+            "run: koshi invite",
         );
     }
     DoctorOutcome::build_success_outcome(format!(
-        "remote access is off, so nothing is listening; `koshi share open` opens \
+        "remote access is off, so nothing is listening; `koshi invite` opens \
          {remote_listen_address}"
     ))
 }
