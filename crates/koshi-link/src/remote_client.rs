@@ -37,6 +37,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fs4::{FileExt, TryLockError};
 
+#[cfg(windows)]
+use self::console_key_reader::ConsoleKeyReader;
 use self::dial_stage::{format_dial_stage_text, DialStage};
 use self::pending_join::{request_join, JoinRequestError, JoinRequestOutcome};
 use crate::progress_line::ProgressLine;
@@ -1000,11 +1002,15 @@ const MAX_PIPED_CODE_BYTE_COUNT: u64 = 64 * 1024;
 /// interrupted with `0x03`, and for a code of another format.
 pub fn prompt_invite_code(prompt: &str) -> Result<InviteCode, CliError> {
     let is_raw_mode_on = crossterm::terminal::enable_raw_mode().is_ok();
+    #[cfg(unix)]
+    let mut hidden_input = io::stdin();
+    #[cfg(windows)]
+    let mut hidden_input = ConsoleKeyReader::from_standard_input();
     eprint!("{prompt}");
     let code_reading = read_invite_code_lines(
         || {
             if is_raw_mode_on {
-                read_hidden_terminal_line(&mut io::stdin().lock()).map_err(build_prompt_error)
+                read_hidden_terminal_line(&mut hidden_input).map_err(build_prompt_error)
             } else {
                 read_terminal_line()
             }
@@ -2670,6 +2676,8 @@ fn format_unexpected_remote_answer(server_address: &str, remote_frame_name: &str
     format!("{server_address} answered with an unexpected {remote_frame_name} reply")
 }
 
+#[cfg(windows)]
+mod console_key_reader;
 pub mod dial_stage;
 mod pending_join;
 
