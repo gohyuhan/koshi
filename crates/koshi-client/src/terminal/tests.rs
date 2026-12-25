@@ -80,7 +80,7 @@ fn paint_frame_with_solved_chips<B: Backend, W: Write>(
         writer,
         paint_driver,
         client,
-        displayed_snapshot,
+        displayed_snapshot.clone(),
         committed_regions,
         frame_paint,
         image_mode,
@@ -5442,7 +5442,7 @@ type FrameInputsChange = (&'static str, fn(&mut FrameInputs));
 fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differs() {
     let (server, client_id, _) = build_test_server_with_pane();
     let frame_inputs = FrameInputs {
-        render_snapshot: build_render_snapshot(&server, client_id),
+        render_snapshot: Arc::new(build_render_snapshot(&server, client_id)),
         committed_regions: build_committed_regions(TEST_VIEWPORT_SIZE),
         theme: Theme::default(),
         keymap_hints: KeymapHints::default(),
@@ -5574,7 +5574,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         .collect();
     let committed_regions = build_committed_regions(TEST_VIEWPORT_SIZE);
     let frame_inputs = FrameInputs {
-        render_snapshot,
+        render_snapshot: Arc::new(render_snapshot),
         committed_regions,
         theme: Theme::default(),
         keymap_hints: KeymapHints::default(),

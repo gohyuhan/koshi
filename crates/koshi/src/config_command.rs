@@ -235,6 +235,13 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "Dial a session on another machine again when the link drops.",
     ),
     build_config_field_help(
+        "koshi.local-echo",
+        "koshi.kdl",
+        "\"auto\"",
+        "Draw typed text before a session on another machine answers. \"auto\" draws it on a \
+         slow link, and \"always\" and \"never\" fix the choice.",
+    ),
+    build_config_field_help(
         "koshi.remote-link-timeout-ms",
         "koshi.kdl",
         "30000",

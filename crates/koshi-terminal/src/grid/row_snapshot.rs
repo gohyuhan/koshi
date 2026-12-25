@@ -361,6 +361,22 @@ impl RowSnapshot {
         ))
     }
 
+    /// The snapshot of this row with each cell of `replacement_cells` at its
+    /// column. The row keeps its column count, its row end, its prompt mark and
+    /// every other cell. A column past the row's last cell changes nothing.
+    ///
+    /// Example — a row of `ab` with `c` at column 1 holds `ac`.
+    #[must_use]
+    pub fn rebuild_with_cells(&self, replacement_cells: &[(u16, Cell)]) -> Self {
+        let mut row_cells = self.decode_row_cells();
+        for (column_index, replacement_cell) in replacement_cells {
+            if let Some(row_cell) = row_cells.get_mut(usize::from(*column_index)) {
+                *row_cell = replacement_cell.clone();
+            }
+        }
+        Self::from_row_cells(&row_cells, self.row_metadata, Vec::new())
+    }
+
     /// The row in the row encoding.
     #[must_use]
     pub fn get_encoded_row_bytes(&self) -> &[u8] {

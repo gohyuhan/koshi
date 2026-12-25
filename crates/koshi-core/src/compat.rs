@@ -83,6 +83,8 @@ pub struct Surface {
 ///   copy for the client's clipboard as its pane, targets and bytes. 6
 ///   carries it as the `OSC 52` sequence in `HostWrite` and
 ///   `HostWritePart`, and 7 has no `HostWritePart`.
+/// - The `MeasureRoundTrip` request asks for one `RoundTripAnswer` event. 6
+///   has no such request or event.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A

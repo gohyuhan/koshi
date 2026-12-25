@@ -60,7 +60,9 @@ impl Server {
     /// `reference_read_instant` was read at `reference_read_at` minus `d`.
     ///
     /// - `CommandStarted` records its read instant as the pane's command
-    ///   start and gives [`Event::PaneCommandStarted`].
+    ///   start, drops the prompt value no client read
+    ///   (`Server::clear_prompt_input_sequence`) and gives
+    ///   [`Event::PaneCommandStarted`].
     /// - `CommandFinished` takes the command start and gives
     ///   [`Event::PaneCommandFinished`], then raises
     ///   [`AttentionReason::CommandFinished`] with the whole seconds from that
@@ -123,6 +125,7 @@ impl Server {
                     self.record_prompt_input_sequence(pane_id, read_instant);
                 }
                 ProgramFact::CommandStarted => {
+                    self.clear_prompt_input_sequence(pane_id);
                     self.command_started_at_by_pane_id
                         .insert(pane_id, read_instant);
                     emitted_events.push(Event::PaneCommandStarted(PaneCommandStarted { pane_id }));

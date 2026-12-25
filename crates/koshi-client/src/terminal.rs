@@ -1858,7 +1858,7 @@ pub(crate) fn post_config_findings(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrameInputs {
     /// The frame in the pane layout shown to the user.
-    render_snapshot: RenderSnapshot,
+    render_snapshot: Arc<RenderSnapshot>,
     /// The region solve the frame is drawn with.
     committed_regions: CommittedRegions,
     /// The colors of koshi's chrome.
@@ -2022,7 +2022,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     writer: &mut W,
     paint_driver: &mut PaintDriver<B>,
     client: &Client,
-    displayed_snapshot: &RenderSnapshot,
+    displayed_snapshot: RenderSnapshot,
     committed_regions: &CommittedRegions,
     frame_paint: &ViewerPaint,
     image_mode: ImageRenderMode,
@@ -2035,9 +2035,10 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     placement_display_tab_snapshot: Option<&PlacementTabSnapshot>,
     client_chip_groups: &PaintedClientChipGroups,
 ) -> Result<(), PaintError<B::Error>> {
-    let window_title_text = build_window_title(displayed_snapshot);
+    let displayed_snapshot = Arc::new(displayed_snapshot);
+    let window_title_text = build_window_title(&displayed_snapshot);
     let is_window_title_changed = window_title_text != *last_window_title;
-    let cursor_style = get_cursor_style(displayed_snapshot);
+    let cursor_style = get_cursor_style(&displayed_snapshot);
     let is_cursor_style_changed = cursor_style != *last_cursor_style;
     let keymap_hints = client.keymap_catalog.build_frame_hints(
         frame_paint.lock_mode,
@@ -2050,7 +2051,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     let terminal_size = client.get_viewport_size();
     let render_area = Rect::new(0, 0, terminal_size.column_count, terminal_size.row_count);
     let frame_geometry = build_frame_geometry_with_client_chip_groups(
-        displayed_snapshot,
+        &displayed_snapshot,
         committed_regions,
         &frame_paint.chrome,
         render_area,
@@ -2114,7 +2115,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
         Vec::new()
     };
     let frame_inputs = FrameInputs {
-        render_snapshot: displayed_snapshot.clone(),
+        render_snapshot: Arc::clone(&displayed_snapshot),
         committed_regions: committed_regions.clone(),
         theme: *client.get_theme(),
         keymap_hints: keymap_hints.clone(),

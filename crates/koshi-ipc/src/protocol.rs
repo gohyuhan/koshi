@@ -734,6 +734,13 @@ pub enum IpcRequestKind {
     /// [`Commit`](Self::Commit): then the session reads the `Ping` and drops
     /// it.
     Ping,
+    /// An attached client asks how long a round trip to the session takes. The
+    /// session answers with one
+    /// [`SessionEvent::RoundTripAnswer`](crate::event::SessionEvent::RoundTripAnswer)
+    /// that carries this request's `request_id`. A request that arrives before
+    /// the session wrote the answer to an earlier one takes its place. On a
+    /// connection with no attached client, it closes the connection.
+    MeasureRoundTrip,
     /// The attached client read the [`IpcResult::Attached`] answer to its
     /// `Attach`. The client sends it as its first request after that answer,
     /// on every attach. The session then stops taking the `resume_token` the
@@ -1294,6 +1301,7 @@ impl IpcRequestKind {
             IpcRequestKind::Restart => "Restart",
             IpcRequestKind::Leaving { .. } => "Leaving",
             IpcRequestKind::Ping => "Ping",
+            IpcRequestKind::MeasureRoundTrip => "MeasureRoundTrip",
             IpcRequestKind::AttachAnswerReceived => "AttachAnswerReceived",
             IpcRequestKind::PaintedUpdate { .. } => "PaintedUpdate",
             IpcRequestKind::ClipboardCopyPart { .. } => "ClipboardCopyPart",
@@ -1956,6 +1964,7 @@ impl WireVariants for IpcRequestKind {
         "Restart",
         "Leaving",
         "Ping",
+        "MeasureRoundTrip",
         "AttachAnswerReceived",
         "PaintedUpdate",
         "ClipboardCopyPart",

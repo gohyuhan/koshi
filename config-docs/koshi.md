@@ -20,7 +20,7 @@ launch.
 
 Settings use blocks. `theme`, `image-support`, `reduced-motion`,
 `stay-in-pane-placement-mode-after-placement`, `allow-beta-features`, `allow-other-users`,
-`remote-listen`, `remote-reconnect`, `remote-link-timeout-ms`,
+`remote-listen`, `remote-reconnect`, `local-echo`, `remote-link-timeout-ms`,
 `max-frames-per-second`, `shared-sessions-dir`, `auto-close-session`,
 `open-url-schemes` and `viewer-socket-variables` are top-level.
 
@@ -1170,13 +1170,57 @@ A link to a session on this machine ends the terminal either way.
 |---|---|---|---|
 | `remote-reconnect` | boolean — dial a session on another machine again when the link drops | `#true` | ≥ 0.3.0 |
 
+## `local-echo`
+
+Each terminal reads this for itself. It applies only to a terminal viewing a
+session on another machine, reached with `koshi join --remote`.
+
+With it, the terminal draws the text you type before the session's answer
+arrives. It draws characters one cell wide, Backspace, and the Left and Right
+arrows. Every other key, a paste, and a mouse action shows with the session's
+answer. The session's answer always replaces what the terminal drew.
+
+- `"auto"` draws once a measured round trip to the session is over 30 ms, and
+  stops once one is under 20 ms.
+- `"always"` draws at every round trip.
+- `"never"` draws nothing before the session's answer.
+
+The terminal draws your text only after the program in the pane showed that it
+echoes typed text. A shell that prints `OSC 133 ; B` after its prompt shows that
+with the prompt. In any other program, the first character you type after
+Enter, Tab, Escape, a paste or a click waits for the session's answer, and the
+characters after it do not. So does the first character after the terminal
+joins, after your keys go to another pane, and after the program itself moves
+the cursor or changes the text before it. A password prompt echoes nothing, so
+a password after `sudo true` is not drawn.
+
+One case stays: a program that hides typed text with no key from you before it.
+Example: a program reads `y` with one key, shows it, and asks for a password at
+once. What you type before its question reaches you shows on your screen alone,
+for at most one round trip and 50 ms. No other terminal, copy or scrollback
+holds it. `"never"` turns that off too.
+
+A drawn character is underlined once it waits 80 ms for the session's answer,
+or at once when the round trip is over 80 ms. The underline goes away with the
+answer. Text that you type in the middle of a line shows with the session's
+answer.
+
+Example: on a link with a 180 ms round trip, `l` typed after `$ ` shows at once,
+underlined, and loses the underline when the session's answer arrives.
+
+| Key | Value / type | Default | Since |
+|---|---|---|---|
+| `local-echo` | `"auto"`, `"always"` or `"never"` — when the terminal draws typed text before a session on another machine answers | `"auto"` | ≥ 0.8.0 |
+
 ## `remote-link-timeout-ms`
 
 Each terminal reads this for itself. It applies only to a terminal viewing a
 session on another machine, reached with `koshi join --remote`. A terminal
 viewing a session on this machine sends no ping and has no time limit.
 
-The terminal sends the session a ping once every third of this time. The
+The terminal sends the session a ping once every third of this time. With
+[`local-echo`](#local-echo) not `never`, the same message also measures the
+round trip. The
 session sends the terminal a pong whenever it has sent the terminal nothing
 for a third of this time. A link over which no byte reaches the terminal for
 this long has dropped: with `remote-reconnect` on, the terminal dials again,
@@ -1546,6 +1590,7 @@ image-support #true
 reduced-motion #false
 stay-in-pane-placement-mode-after-placement #true
 remote-reconnect #true
+local-echo "auto"
 remote-link-timeout-ms 30000
 max-frames-per-second 60
 

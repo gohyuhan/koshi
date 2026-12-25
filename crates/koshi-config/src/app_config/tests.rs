@@ -997,6 +997,37 @@ fn a_non_boolean_remote_reconnect_is_skipped_with_a_warning() {
 }
 
 #[test]
+fn local_echo_defaults_to_auto_and_takes_each_mode() {
+    assert_eq!(parse_config("").local_echo, None);
+    assert_eq!(ClientConfig::default().local_echo, LocalEchoMode::Auto);
+    for (mode_text, local_echo_mode) in [
+        ("auto", LocalEchoMode::Auto),
+        ("always", LocalEchoMode::Always),
+        ("never", LocalEchoMode::Never),
+    ] {
+        assert_eq!(
+            parse_config(&format!("local-echo \"{mode_text}\"")).local_echo,
+            Some(local_echo_mode)
+        );
+    }
+}
+
+#[test]
+fn a_local_echo_that_names_no_mode_is_skipped_with_a_warning() {
+    for local_echo_line in ["local-echo \"on\"", "local-echo \"Auto\""] {
+        let (app_config_layer, parse_warnings) = parse_with_warnings(local_echo_line);
+        assert_eq!(app_config_layer.local_echo, None);
+        assert_eq!(
+            parse_warnings,
+            vec![
+                "line 2, column 1: ignored `local-echo`: expected \"auto\", \"always\", or \"never\""
+                    .to_string()
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_repeated_remote_reconnect_line_keeps_the_first_and_warns() {
     let (app_config_layer, parse_warnings) =
         parse_with_warnings("remote-reconnect #false\nremote-reconnect #true");

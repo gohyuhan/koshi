@@ -5,7 +5,8 @@
 //! before the frame was built, and the input that was newest when the shell
 //! last entered its prompt (`OSC 133 B`). The frame carries the first two
 //! values while an input it names is unsettled. The frame carries the prompt
-//! value once in the first frame the writing thread takes after each `B`.
+//! value once in the first frame the writing thread takes after each `B`. A
+//! command that the shell starts (`OSC 133 C`) before that frame drops the value.
 //!
 //! Example: a subscriber sends keys numbered 7 and 8. The pane took both. The
 //! next frame says `taken_input_sequence = 8`; 50 milliseconds later, one more
@@ -138,6 +139,13 @@ impl InputSequenceView {
             queued_frame_number: None,
         });
         true
+    }
+
+    /// Drop the prompt value of `pane_id` that no taken frame carried.
+    pub(crate) fn clear_prompt_input(&mut self, pane_id: PaneId) {
+        if let Some(pane_sequence_state) = self.pane_by_id.get_mut(&pane_id) {
+            pane_sequence_state.pending_prompt = None;
+        }
     }
 
     /// Remove input state for a pane that no longer exists.
@@ -457,6 +465,15 @@ impl crate::server::Server {
             {
                 frame_subscription.frame_pace.mark_view_changed();
             }
+        }
+    }
+
+    /// Record that pane `pane_id`'s shell left its input prompt to run a command.
+    pub(crate) fn clear_prompt_input_sequence(&mut self, pane_id: PaneId) {
+        for frame_subscription in &mut self.subscriptions {
+            frame_subscription
+                .input_sequence_view
+                .clear_prompt_input(pane_id);
         }
     }
 

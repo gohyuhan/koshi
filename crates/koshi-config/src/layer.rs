@@ -33,10 +33,10 @@ use koshi_core::log::{LogFormat, LogLevel};
 use crate::key::Leader;
 use crate::types::{
     AttentionConfig, ClientConfig, ColorPalette, CopyConfig, FileTransferConfig, KeybindingsConfig,
-    LayoutDefaults, LoggingConfig, ModeBindings, ModeName, MouseConfig, NotificationConfig,
-    PaneClipboardWriteConfig, PaneConfig, RemoteServerConfig, RgbColor, ScrollbackLimits,
-    ScrollbackView, ServerConfig, TerminalConfig, ThemeConfig, ToastPosition, UpdateConfig,
-    WheelScroll,
+    LayoutDefaults, LocalEchoMode, LoggingConfig, ModeBindings, ModeName, MouseConfig,
+    NotificationConfig, PaneClipboardWriteConfig, PaneConfig, RemoteServerConfig, RgbColor,
+    ScrollbackLimits, ScrollbackView, ServerConfig, TerminalConfig, ThemeConfig, ToastPosition,
+    UpdateConfig, WheelScroll,
 };
 
 /// Folds `config_layers` onto `base_server_config` in order and returns the
@@ -300,6 +300,8 @@ pub struct PartialKoshiConfig {
     pub should_stay_in_pane_placement_mode_after_placement: Option<bool>,
     /// Remote-reconnect override.
     pub should_reconnect_remote_session: Option<bool>,
+    /// Local-echo override.
+    pub local_echo: Option<LocalEchoMode>,
     /// Remote link timeout override, in milliseconds.
     pub remote_link_timeout_ms: Option<u32>,
     /// Frame rate cap override, in frames a second.
@@ -434,6 +436,7 @@ impl PartialKoshiConfig {
             &mut client_config.should_reconnect_remote_session,
             self.should_reconnect_remote_session,
         );
+        merge_override_field(&mut client_config.local_echo, self.local_echo);
         merge_override_field(
             &mut client_config.remote_link_timeout_ms,
             self.remote_link_timeout_ms,

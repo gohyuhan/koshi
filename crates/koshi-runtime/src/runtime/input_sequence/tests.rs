@@ -57,6 +57,33 @@ fn prompt_names_newest_input_taken_before_prompt_read() {
 }
 
 #[test]
+fn a_command_that_starts_before_a_frame_carries_the_prompt_drops_the_prompt() {
+    let pane_id = PaneId::new();
+    let other_pane_id = PaneId::new();
+    let taken_at = Instant::now();
+    let mut view = InputSequenceView::default();
+    for (prompt_pane_id, input_sequence) in [(pane_id, 3), (other_pane_id, 4)] {
+        view.record_input_taken(prompt_pane_id, sequence(input_sequence), taken_at);
+        assert!(view.record_prompt_input(prompt_pane_id, taken_at));
+    }
+
+    view.clear_prompt_input(pane_id);
+
+    let list_prompt_values = |view: &InputSequenceView| {
+        [pane_id, other_pane_id].map(|prompt_pane_id| {
+            view.prompt_input_sequence_for_next_frame(&view.pane_by_id[&prompt_pane_id])
+        })
+    };
+    assert_eq!(list_prompt_values(&view), [None, Some(sequence(4))]);
+
+    assert!(view.record_prompt_input(pane_id, taken_at));
+    assert_eq!(
+        list_prompt_values(&view),
+        [Some(sequence(3)), Some(sequence(4))]
+    );
+}
+
+#[test]
 fn held_prompt_finds_settled_input_taken_before_its_read_after_retention() {
     let pane_id = PaneId::new();
     let taken_at = Instant::now();

@@ -806,6 +806,7 @@ fn sample_events() -> Vec<SessionEvent> {
             help: None,
         },
         SessionEvent::Pong,
+        SessionEvent::RoundTripAnswer { request_id: 9 },
         SessionEvent::ClientActionRequested {
             client_action_request_id: 1,
             action_reference: koshi_core::action::ActionReference::from_core_action_name(

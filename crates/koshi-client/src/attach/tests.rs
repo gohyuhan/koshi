@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,8 +38,10 @@ use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Size as RatatuiSize};
 
-use koshi_config::layer::PartialKeybindingsConfig;
-use koshi_config::types::{KeybindingsConfig, ModeBindings, ModeName, ToastPosition};
+use koshi_config::layer::{PartialKeybindingsConfig, PartialKoshiConfig};
+use koshi_config::types::{
+    KeybindingsConfig, LocalEchoMode, ModeBindings, ModeName, ToastPosition,
+};
 use koshi_core::action::ClientActionKind;
 use koshi_core::attention::{AttentionReasonKind, HeldPane};
 use koshi_core::client::ClientOrigin;
@@ -246,7 +248,7 @@ pub(super) fn build_input_incoming(runtime_event: RuntimeEvent, read_at: Instant
 
 /// The smallest frame a session can paint: one empty tab, no panes, the client
 /// unlocked.
-fn build_test_painted_frame() -> PaintedFrame {
+pub(super) fn build_test_painted_frame() -> PaintedFrame {
     build_test_painted_frame_with_lock_mode(LockMode::Normal)
 }
 
@@ -777,7 +779,7 @@ fn build_local_home() -> Home {
 
 /// A session on another machine, reached through the saved server at
 /// `laptop.local:7654`.
-fn build_remote_home() -> Home {
+pub(super) fn build_remote_home() -> Home {
     Home::Remote {
         saved_server_handle: build_test_server_handle("laptop.local:7654"),
     }
@@ -1127,14 +1129,14 @@ fn the_restarting_frame_ends_the_stream_to_come_back_on_the_new_socket() {
 
 /// The attach settings of a terminal that shows no images, at the default
 /// frame rate.
-const TEXT_ONLY_ATTACH_SETTINGS: AttachSettings = AttachSettings {
+pub(super) const TEXT_ONLY_ATTACH_SETTINGS: AttachSettings = AttachSettings {
     graphics_support: terminal::GraphicsSupport::Unsupported,
     max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
 };
 
 /// The token a test's client attached under, which the wait watches for a
 /// change.
-const OLD_CONNECTION_TOKEN: &str = "the token this client attached under";
+pub(super) const OLD_CONNECTION_TOKEN: &str = "the token this client attached under";
 
 /// The token the image replacing the session mints when it binds again.
 const NEW_CONNECTION_TOKEN: &str = "the token the new image minted";
@@ -4133,6 +4135,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
+        local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
     }
 }
 
@@ -4171,6 +4174,7 @@ fn build_test_control_socket() -> TestControlSocket {
             transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
             incoming_sender: build_incoming_channel().0,
             is_automatic_forwarding_on: false,
+            local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
         },
     }
 }
@@ -4212,6 +4216,37 @@ fn a_new_connection_starts_from_what_its_attach_named() {
                 is_viewer_local_input_mode_on: true,
             },
         }]
+    );
+}
+
+/// A connection that ended with a round trip request unanswered: the next one
+/// measures its own round trip.
+#[test]
+fn a_new_connection_measures_its_own_round_trip() {
+    let (old_request_sender, _old_request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(old_request_sender);
+    uplink.local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
+    uplink.send_request(IpcRequestKind::MeasureRoundTrip);
+    assert_eq!(
+        uplink.local_echo.build_heartbeat_request(),
+        IpcRequestKind::Ping
+    );
+    let (request_sender, _request_receiver) = mpsc::channel();
+
+    uplink.start_connection(
+        UplinkWriter::from_request_sender(request_sender),
+        None,
+        false,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            should_show_system_notifications: false,
+        },
+    );
+
+    assert_eq!(
+        uplink.local_echo.build_heartbeat_request(),
+        IpcRequestKind::MeasureRoundTrip
     );
 }
 
@@ -7724,7 +7759,7 @@ fn wait_for_draw_count(draw_count: &AtomicUsize, expected_draw_count: usize) -> 
 }
 
 /// A screen drawing into memory at [`TEST_VIEWPORT_SIZE`], 80 by 24 cells.
-fn build_test_screen() -> Screen<TestBackend> {
+pub(super) fn build_test_screen() -> Screen<TestBackend> {
     Screen::from_backend_and_viewport_size(
         TestBackend::new(
             TEST_VIEWPORT_SIZE.column_count,
@@ -13790,6 +13825,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
+        local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
     };
     let quit_started_at = Instant::now();
 
@@ -15901,10 +15937,14 @@ fn start_test_attachment(
     let (attachment_ending_sender, attachment_ending_receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut client = build_test_client();
-        client.client_config.remote_link_timeout_ms = remote_link_timeout_ms;
         let client_id = client.get_client_id();
         let mut screen = build_test_screen();
         let mut uplink = build_test_uplink(request_sender);
+        uplink.remote_link_timeout_ms = remote_link_timeout_ms;
+        uplink.local_echo = LocalEcho::new(
+            matches!(home, Home::Remote { .. }),
+            client.get_client_config().local_echo,
+        );
         let mut cell_size_query =
             terminal::CellSizeQuery::from_current_measurement(None, false, false);
         let attachment_ending = run_attachment(
@@ -15932,6 +15972,59 @@ fn start_test_attachment(
     )
 }
 
+/// The event of a `koshi.kdl` that sets `local-echo` to `local_echo_mode`.
+pub(super) fn build_local_echo_config_change(local_echo_mode: LocalEchoMode) -> Incoming {
+    Incoming::ConfigFilesRead(Box::new(viewer_config_watch::ConfigFilesRead {
+        viewer_config_reading: crate::tests::build_viewer_config_reading(
+            Some(PartialKoshiConfig {
+                local_echo: Some(local_echo_mode),
+                ..PartialKoshiConfig::default()
+            }),
+            None,
+            None,
+        ),
+        new_config_warnings: Vec::new(),
+    }))
+}
+
+/// `koshi.kdl` changes `local-echo` to `always`, a key is typed, `koshi.kdl`
+/// changes it to `never`, and a key is typed, all in one pass of the loop.
+#[test]
+fn a_local_echo_change_applies_before_the_next_key_of_the_same_pass() {
+    let build_key_press = |character| {
+        build_input_incoming(
+            RuntimeEvent::KeyInput {
+                client_id: ClientId::new(),
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+            },
+            Instant::now(),
+        )
+    };
+
+    let (_, sent_request_kinds) = run_attachment_until_the_terminal_goes(
+        build_remote_home(),
+        60_000,
+        vec![
+            build_local_echo_config_change(LocalEchoMode::Always),
+            build_key_press('a'),
+            build_local_echo_config_change(LocalEchoMode::Never),
+            build_key_press('b'),
+        ],
+        Duration::ZERO,
+    );
+
+    let input_sequences: Vec<Option<NonZeroU64>> = sent_request_kinds
+        .into_iter()
+        .filter_map(|request_kind| match request_kind {
+            IpcRequestKind::Keyboard { key_inputs, .. } => Some(key_inputs),
+            _ => None,
+        })
+        .flatten()
+        .map(|key_input| key_input.input_sequence)
+        .collect();
+    assert_eq!(input_sequences, vec![NonZeroU64::new(1), None]);
+}
+
 #[test]
 fn a_remote_link_sends_its_first_ping_as_soon_as_the_attachment_starts() {
     // A 60-second link timeout pings every 20 seconds after the first ping.
@@ -15950,7 +16043,7 @@ fn a_remote_link_sends_its_first_ping_as_soon_as_the_attachment_starts() {
         first_request,
         IpcRequest {
             request_id: FIRST_POST_ATTACH_REQUEST_ID,
-            request_kind: IpcRequestKind::Ping,
+            request_kind: IpcRequestKind::MeasureRoundTrip,
         }
     );
     assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
@@ -15985,15 +16078,78 @@ fn a_remote_link_pings_on_its_cadence_and_its_last_request_says_the_viewer_does_
             is_returning: false
         }
     );
+    let (first_request_kind, later_request_kinds) = earlier_request_kinds
+        .split_first()
+        .expect("the first pass sends a heartbeat");
+    assert_eq!(*first_request_kind, IpcRequestKind::MeasureRoundTrip);
     assert!(
-        !earlier_request_kinds.is_empty(),
-        "a 10 ms cadence pings at least once in 300 ms"
+        !later_request_kinds.is_empty(),
+        "a 10 ms cadence pings again within 300 ms"
     );
     assert!(
-        earlier_request_kinds
+        later_request_kinds
             .iter()
             .all(|request_kind| *request_kind == IpcRequestKind::Ping),
-        "every request before the last is a ping, got {earlier_request_kinds:?}"
+        "every heartbeat that waits for a round trip answer is a ping, got {later_request_kinds:?}"
+    );
+}
+
+#[test]
+fn a_slow_round_trip_answer_numbers_the_keys_that_follow_it() {
+    let (incoming_sender, request_receiver, attachment_ending_receiver) =
+        start_test_attachment(build_remote_home(), 60_000, Vec::new());
+    let receive_request = || {
+        request_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the loop queues a request inside 10 seconds")
+    };
+    let build_key_request_kind = |input_sequence| IpcRequestKind::Keyboard {
+        key_inputs: vec![KeyInput {
+            input_sequence,
+            ..build_key_inputs_for_text("a")[0].clone()
+        }],
+        painted_input_pane_moved_by_others_count: 0,
+    };
+    let send_key = || {
+        incoming_sender
+            .send(build_input_incoming(
+                RuntimeEvent::KeyInput {
+                    client_id: ClientId::new(),
+                    key_input: build_key_inputs_for_text("a")[0].clone(),
+                },
+                Instant::now(),
+            ))
+            .expect("the loop's channel takes it");
+    };
+    let round_trip_request = receive_request();
+    assert_eq!(
+        round_trip_request.request_kind,
+        IpcRequestKind::MeasureRoundTrip
+    );
+    send_key();
+    assert_eq!(receive_request().request_kind, build_key_request_kind(None));
+
+    thread::sleep(Duration::from_millis(40));
+    incoming_sender
+        .send(Incoming::Frame {
+            connection_index: 0,
+            session_event_result: Ok(SessionEvent::RoundTripAnswer {
+                request_id: round_trip_request.request_id,
+            }),
+        })
+        .expect("the loop's channel takes it");
+    send_key();
+
+    assert_eq!(
+        receive_request().request_kind,
+        build_key_request_kind(NonZeroU64::new(2))
+    );
+    let _ = incoming_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+    assert_eq!(
+        attachment_ending_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the attachment ended"),
+        AttachmentEnding::TerminalGone
     );
 }
 

@@ -20,7 +20,7 @@ use super::{build_koshi_child_environment, TerminalOutput, WAIT_DURATION};
 
 /// The size of the console: wide enough that no line a `koshi` command prints
 /// wraps.
-const CONSOLE_SIZE: PtySize = PtySize {
+pub const TERMINAL_SIZE: PtySize = PtySize {
     column_count: 1000,
     row_count: 24,
 };
@@ -49,7 +49,7 @@ impl PtySink for ConsoleRecorder {
 pub struct TerminalKoshiCommand {
     pty_backend: PortablePtyBackend,
     pane_id: PaneId,
-    terminal_output: Arc<TerminalOutput>,
+    pub terminal_output: Arc<TerminalOutput>,
     /// Gives how the command ended, once it has.
     exit_status_receiver: Receiver<PaneExitStatus>,
 }
@@ -209,7 +209,7 @@ pub fn start_terminal_koshi_command(
                     .collect(),
                 shell_kind: ShellKind::Other("koshi".to_string()),
             },
-            CONSOLE_SIZE,
+            TERMINAL_SIZE,
         )
         .expect("the koshi binary starts");
     TerminalKoshiCommand {

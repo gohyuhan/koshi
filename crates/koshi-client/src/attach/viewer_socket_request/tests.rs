@@ -478,17 +478,19 @@ fn a_listed_share_socket_relays_bytes_in_both_directions() {
     assert!(viewer_socket_requests
         .active_by_request_id
         .contains_key(&21));
-    let (received_bytes, end_byte_count) = local_reader_thread
-        .join()
-        .expect("the local reader thread finished");
-    assert_eq!(received_bytes, b"from the session");
-    assert_eq!(end_byte_count, 0);
+    // The attach loop takes this event and drops the stream, which closes the
+    // socket.
     deliver_local_socket_writer_finished(
         &mut viewer_socket_requests,
         &mut uplink,
         &incoming_receiver,
     );
     assert!(viewer_socket_requests.active_by_request_id.is_empty());
+    let (received_bytes, end_byte_count) = local_reader_thread
+        .join()
+        .expect("the local reader thread finished");
+    assert_eq!(received_bytes, b"from the session");
+    assert_eq!(end_byte_count, 0);
 }
 
 #[test]

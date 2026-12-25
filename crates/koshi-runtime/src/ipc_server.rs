@@ -1620,8 +1620,9 @@ fn serve_connection(
             // A keyboard event, a resize, a cell size, a paste, a mouse round,
             // a placement preview target, a local input mode report, a
             // consent change, a terminal focus report, a placement confirm, a
-            // ping, an attach answer receipt, a paint report, a viewer action
-            // answer, a forward start answer and a download decline belong on
+            // ping, a round trip request, an attach answer receipt, a paint
+            // report, a viewer action answer, a forward start answer and a
+            // download decline belong on
             // an attached client's connection, which the `Attach` arm above
             // hands to `stream_events`. On this control path they name no
             // client and close the connection.
@@ -1637,6 +1638,7 @@ fn serve_connection(
             | IpcRequestKind::TerminalFocus { .. }
             | IpcRequestKind::ConfirmPanePlacement { .. }
             | IpcRequestKind::Ping
+            | IpcRequestKind::MeasureRoundTrip
             | IpcRequestKind::AttachAnswerReceived
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
@@ -2158,9 +2160,11 @@ fn serve_connection(
 /// viewport holds more
 /// than [`MAX_VIEWPORT_CELL_COUNT`] cells is read and dropped, and the client
 /// keeps the viewport it had. A `Ping` is read and dropped: nothing crosses for
-/// it, and nothing answers it. A `PaintedUpdate` reaches the writing thread as
+/// it, and nothing answers it. A `MeasureRoundTrip` reaches the writing thread,
+/// which writes one [`SessionEvent::RoundTripAnswer`] carrying its
+/// `request_id` before the next delivery. A `PaintedUpdate` reaches the writing thread as
 /// the client's paint report
-/// ([`PaintReporter`](crate::runtime::delivery_queue::PaintReporter)), and
+/// ([`ReadingThreadReporter`](crate::runtime::delivery_queue::ReadingThreadReporter)), and
 /// nothing answers it. A request of any other kind, end of stream, a transport
 /// fault, an oversize frame, or a dispatcher that is gone all end the reading
 /// loop. Each read of the client's next bytes waits with no limit.
@@ -2321,7 +2325,7 @@ fn stream_events(
     let writer_intake = Arc::clone(&served_connection.intake);
     let connection_number = served_connection.connection_number;
     let writer_inbox_sender = inbox_sender.clone();
-    let paint_reporter = deliveries.create_paint_reporter();
+    let reading_thread_reporter = deliveries.create_reading_thread_reporter();
     ending_notice.record_writer_started();
     std::thread::spawn(move || {
         let mut image_cache = ConnectionImageCache::new();
@@ -2402,6 +2406,15 @@ fn stream_events(
                             %paint_report_error,
                             "paint report refused"
                         );
+                        break true;
+                    }
+                    continue;
+                }
+                PacedReceive::RoundTripRequested(request_id) => {
+                    if frame_writer
+                        .send(&SessionEvent::RoundTripAnswer { request_id })
+                        .is_err()
+                    {
                         break true;
                     }
                     continue;
@@ -2797,6 +2810,10 @@ fn stream_events(
                 receive_failure,
             },
             IpcRequestKind::Ping => continue,
+            IpcRequestKind::MeasureRoundTrip => {
+                reading_thread_reporter.report_round_trip_request(incoming_request.request_id);
+                continue;
+            }
             IpcRequestKind::ViewerSocketAnswer {
                 viewer_socket_request_id,
                 is_accepted,
@@ -2810,7 +2827,7 @@ fn stream_events(
                 RuntimeEvent::ClientAttachAnswerReceived { client_id }
             }
             IpcRequestKind::PaintedUpdate { update_sequence } => {
-                paint_reporter.report_painted_update(PaintedUpdateReport {
+                reading_thread_reporter.report_painted_update(PaintedUpdateReport {
                     update_sequence,
                     reported_at: Instant::now(),
                 });

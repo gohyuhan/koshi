@@ -123,6 +123,7 @@ fn list_test_events() -> Vec<SessionEvent> {
             help: Some("the pane is at its minimum width".to_string()),
         },
         SessionEvent::Pong,
+        SessionEvent::RoundTripAnswer { request_id: 9 },
         SessionEvent::ClientActionRequested {
             client_action_request_id: 1,
             action_reference: ActionReference::from_core_action_name("toggle-notification-center")
@@ -461,6 +462,7 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 "help": "the pane is at its minimum width"
             } }),
             json!("Pong"),
+            json!({ "RoundTripAnswer": { "request_id": 9 } }),
             json!({ "ClientActionRequested": {
                 "client_action_request_id": 1,
                 "action_reference": "core:toggle-notification-center"

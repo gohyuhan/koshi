@@ -300,6 +300,9 @@ pub struct ClientConfig {
     /// dropped link, with the message that names how to attach again by hand. A
     /// link to a session on this machine ends the viewer either way.
     pub should_reconnect_remote_session: bool,
+    /// When this viewer draws typed text before the session's frame arrives.
+    /// It applies to a session on another machine alone.
+    pub local_echo: LocalEchoMode,
     /// The longest a viewer's link to a session on another machine may carry
     /// no byte, in milliseconds, at least `1000`. The viewer sends the session
     /// a ping every third of this time, and the session sends the viewer a
@@ -352,6 +355,7 @@ impl Default for ClientConfig {
             should_reduce_motion: false,
             should_stay_in_pane_placement_mode_after_placement: true,
             should_reconnect_remote_session: true,
+            local_echo: LocalEchoMode::Auto,
             remote_link_timeout_ms: 30_000,
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             file_transfer: FileTransferConfig::default(),
@@ -359,6 +363,19 @@ impl Default for ClientConfig {
             open_url_schemes: Vec::new(),
         }
     }
+}
+
+/// When a viewer of a session on another machine draws typed text before the
+/// session's frame arrives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalEchoMode {
+    /// `auto`: from a measured round trip over 30 ms until one under 20 ms.
+    #[default]
+    Auto,
+    /// `always`: at every round trip.
+    Always,
+    /// `never`: at no round trip.
+    Never,
 }
 
 /// Whether `name` names an environment variable that can carry a viewer

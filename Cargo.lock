@@ -1112,6 +1112,7 @@ dependencies = [
  "koshi-pty",
  "koshi-runtime",
  "koshi-storage",
+ "koshi-terminal",
  "koshi-test-support",
  "libc",
  "rcgen",
