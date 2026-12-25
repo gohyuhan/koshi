@@ -1227,7 +1227,7 @@ fn update_app_config_file(
 
 /// The line break of `config_text`: `\r\n` when the text holds one, and
 /// `\n` otherwise.
-fn find_config_line_break(config_text: &str) -> &'static str {
+fn resolve_config_line_break(config_text: &str) -> &'static str {
     if config_text.contains("\r\n") {
         "\r\n"
     } else {
@@ -1236,14 +1236,14 @@ fn find_config_line_break(config_text: &str) -> &'static str {
 }
 
 /// `config_text` with a blank line, `added_node_text` and a line break after it,
-/// in the line break of `config_text` ([`find_config_line_break`]).
+/// in the line break of `config_text` ([`resolve_config_line_break`]).
 /// An empty `config_text` gets no blank line. The blank line ends a last line
 /// that a `\` continues, so `added_node_text` is always a node of its own.
 ///
 /// Example: `version 2\n` and `remote-listen "0.0.0.0:7654"` give
 /// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
 fn append_config_node(config_text: &str, added_node_text: &str) -> String {
-    let line_break = find_config_line_break(config_text);
+    let line_break = resolve_config_line_break(config_text);
     let separator = if config_text.is_empty() {
         String::new()
     } else if config_text.ends_with('\n') {
@@ -1376,7 +1376,7 @@ fn add_open_url_scheme_to_config_text(
     }
     let mut updated_config_text = config_text.to_string();
     updated_config_text.insert_str(
-        find_node_entries_end_offset(schemes_node),
+        compute_node_entries_end_offset(schemes_node),
         &added_argument_text,
     );
     Ok(Some(updated_config_text))
@@ -1467,7 +1467,7 @@ fn add_share_socket_to_config_text(
     }
     let mut updated_config_text = config_text.to_string();
     updated_config_text.insert_str(
-        find_node_entries_end_offset(share_sockets_node),
+        compute_node_entries_end_offset(share_sockets_node),
         &format!(" \"{}\"", escape_kdl_string(variable_name)),
     );
     Ok(Some(updated_config_text))
@@ -1606,7 +1606,7 @@ fn set_remote_server_boolean_key_in_config_text(
             continue;
         }
         updated_config_text.replace_range(
-            key_node.name().span().offset()..find_node_entries_end_offset(key_node),
+            key_node.name().span().offset()..compute_node_entries_end_offset(key_node),
             &key_text,
         );
         has_changed = true;
@@ -1645,7 +1645,7 @@ fn append_remote_server_block(
     server_reference: &str,
     child_text: &str,
 ) -> String {
-    let line_break = find_config_line_break(config_text);
+    let line_break = resolve_config_line_break(config_text);
     append_config_node(
         config_text,
         &format!(
@@ -1671,12 +1671,12 @@ fn add_remote_server_block_child(
     block_node_index: usize,
     child_text: &str,
 ) -> Result<String, ()> {
-    let line_break = find_config_line_break(config_text);
+    let line_break = resolve_config_line_break(config_text);
     let block_node = config_document.nodes().get(block_node_index).ok_or(())?;
     let Some(block_children) = block_node.children() else {
         let mut updated_config_text = config_text.to_string();
         updated_config_text.insert_str(
-            find_node_entries_end_offset(block_node),
+            compute_node_entries_end_offset(block_node),
             &format!(" {{{line_break}    {child_text}{line_break}}}"),
         );
         return Ok(updated_config_text);
@@ -1715,7 +1715,7 @@ fn add_remote_server_block_child(
 
 /// The byte offset right after the last entry of `config_node`, or right after
 /// its name when it has no entry.
-fn find_node_entries_end_offset(config_node: &kdl::KdlNode) -> usize {
+fn compute_node_entries_end_offset(config_node: &kdl::KdlNode) -> usize {
     let last_span = config_node
         .entries()
         .last()

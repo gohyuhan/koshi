@@ -712,7 +712,9 @@ and the center consumes every key it does not bind. No key reaches a pane.
 
 - Up (`core:select-newer-notification`) and Down
   (`core:select-older-notification`) select the next card in that direction.
-  The center then scrolls the fewest rows that show the whole card.
+  The center then scrolls the fewest rows that show the whole card. While no
+  card is selected, both keys select the card that the center selects when it
+  opens.
 - `x` (`core:dismiss-selected-notification`) and a click on a card's `✕`
   remove that notification. If the removed card was selected, the next older
   card is selected, or the next newer card when no older card is left.
@@ -722,6 +724,12 @@ and the center consumes every key it does not bind. No key reaches a pane.
   last answer, such as `Deny` or `Decline`. A click on an answer gives that
   answer. Only an answer removes the card: `x` does nothing on it. `y` and
   `n` do nothing on a card that asks nothing.
+- After an answer, the center selects the next card only when that card asks
+  nothing, and else no card. The same holds for a question that ends with no
+  answer: the sender stops a download, or another terminal saves the answer.
+  A question that arrives while the center is open is not selected. Example: a
+  selected download offer stands above `Let desk act on this machine?`. The
+  first `y` saves the download, and a second `y` answers nothing.
 - A card that asks about a download, `desk sends report.pdf (2.1 MB) to
   /home/user/Downloads`, names the folder the files save to. With no
   download folder known, it reads `desk sends report.pdf (2.1 MB), and no

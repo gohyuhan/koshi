@@ -188,7 +188,7 @@ fn cut_client_label(label: &str, max_cell_count: usize, max_byte_count: usize) -
 /// A client with no base label, or with a base label that is empty, takes a
 /// generated `C-<adjective>-<noun>` that is not held ([`generate_name`]). A
 /// base label that is not held is the label. A held base label gets a number
-/// ([`find_free_client_label`]).
+/// ([`resolve_free_client_label`]).
 ///
 /// - remote `"bob"`, nothing held → `bob`; `bob` held → `bob-2`; `bob` and
 ///   `bob-2` held → `bob-3`
@@ -217,7 +217,7 @@ pub fn resolve_client_label(
     if base_label.is_empty() {
         return generate_name(NameKind::Client, is_label_held);
     }
-    find_free_client_label(&base_label, is_label_held)
+    resolve_free_client_label(&base_label, is_label_held)
 }
 
 /// `base_label` when `is_label_held` reports it as not held, else the first of
@@ -231,7 +231,7 @@ pub fn resolve_client_label(
 /// - `"bob"`, nothing held → `bob`; `bob` and `bob-2` held → `bob-3`
 /// - 32 `a`, held → 30 `a` then `-2`
 #[must_use]
-pub fn find_free_client_label(base_label: &str, is_label_held: impl Fn(&str) -> bool) -> String {
+pub fn resolve_free_client_label(base_label: &str, is_label_held: impl Fn(&str) -> bool) -> String {
     if !is_label_held(base_label) {
         return base_label.to_owned();
     }

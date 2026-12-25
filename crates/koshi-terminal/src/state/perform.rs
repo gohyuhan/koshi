@@ -62,7 +62,7 @@ use crate::state::{
     ShellIntegrationState, TerminalState,
 };
 
-use self::motion::{find_next_tab_stop, find_previous_tab_stop};
+use self::motion::{compute_next_tab_stop, compute_previous_tab_stop};
 use self::notification::{
     apply_osc99_sequence, parse_osc777_notification, parse_osc9_notification,
 };
@@ -267,8 +267,11 @@ impl vte::Perform for TerminalState {
                     .column
                     .max(minimum_column_index)
                     .min(maximum_column_index);
-                let next_column_index =
-                    find_next_tab_stop(&self.tab_stops, cursor_column_index, maximum_column_index);
+                let next_column_index = compute_next_tab_stop(
+                    &self.tab_stops,
+                    cursor_column_index,
+                    maximum_column_index,
+                );
                 self.get_active_cursor_mut().column = next_column_index;
                 self.clear_wrap_latch();
             }
@@ -510,7 +513,7 @@ impl vte::Perform for TerminalState {
                     if cursor_column_index >= maximum_column_index {
                         break;
                     }
-                    cursor_column_index = find_next_tab_stop(
+                    cursor_column_index = compute_next_tab_stop(
                         &self.tab_stops,
                         cursor_column_index,
                         maximum_column_index,
@@ -533,7 +536,7 @@ impl vte::Perform for TerminalState {
                         break;
                     }
                     cursor_column_index =
-                        find_previous_tab_stop(&self.tab_stops, cursor_column_index)
+                        compute_previous_tab_stop(&self.tab_stops, cursor_column_index)
                             .max(minimum_column_index)
                             .min(maximum_column_index);
                 }

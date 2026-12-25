@@ -62,7 +62,7 @@ pub struct FramePace {
 impl FramePace {
     /// A pace whose frames go at most once per `frame_interval`, owed its
     /// first frame, which may go at once. `frame_interval` is at least 1 ns:
-    /// [`find_grid_frame_time`](Self::find_grid_frame_time) divides by it.
+    /// [`compute_grid_frame_time`](Self::compute_grid_frame_time) divides by it.
     pub fn with_frame_interval(frame_interval: Duration) -> Self {
         FramePace {
             frame_interval,
@@ -119,7 +119,7 @@ impl FramePace {
     /// Example — a 16666667 ns interval with the next frame allowed at 100 ms:
     /// `90 ms` gives 100 ms, `105 ms` gives 116666667 ns, and `120 ms` gives
     /// 133333334 ns.
-    pub fn find_grid_frame_time(&self, earliest_time: Instant) -> Instant {
+    pub fn compute_grid_frame_time(&self, earliest_time: Instant) -> Instant {
         if self.is_next_frame_immediate {
             return earliest_time;
         }

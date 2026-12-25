@@ -78,8 +78,8 @@ const MIN_ATTENTION_BELL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) struct NotificationCenterState {
     /// The body row drawn on the center's first body row, counted from `0`.
     scroll_row_offset: usize,
-    /// The entry whose card the center's keys act on, or `None` while the
-    /// history holds no entry.
+    /// The entry whose card the center's keys act on, or `None` while no card
+    /// is selected.
     selected_notification_id: Option<NotificationId>,
     /// Where the center's slide stands.
     slide: NotificationCenterSlide,
@@ -386,9 +386,9 @@ impl NotificationHistory {
             .is_some_and(|center_state| !center_state.slide.is_closing)
     }
 
-    /// Open the center, scrolled to its top. It selects the newest entry that
-    /// asks a question ([`is_question_entry`]), or the newest entry when none
-    /// asks one. Every entry counts as read, and every toast preview goes
+    /// Open the center, scrolled to its top, with the entry
+    /// [`find_opening_notification_id`](Self::find_opening_notification_id)
+    /// gives selected. Every entry counts as read, and every toast preview goes
     /// ([`NotificationToastQueue::clear_previews`]). Does nothing while the
     /// center is open.
     ///
@@ -406,23 +406,30 @@ impl NotificationHistory {
         } else {
             start_hidden_per_mille
         };
-        let newest_question_id = self
-            .list_merged_entries()
-            .filter(|merged_entry| is_question_entry(merged_entry))
-            .last()
-            .map(|question_entry| question_entry.notification_id);
         self.notification_center = Some(NotificationCenterState {
             scroll_row_offset: 0,
-            selected_notification_id: newest_question_id.or_else(|| {
-                self.merged_entries
-                    .find_newest_center_entry()
-                    .map(|newest_entry| newest_entry.get_notification_entry().notification_id)
-            }),
+            selected_notification_id: self.find_opening_notification_id(),
             slide: NotificationCenterSlide::from_start(false, slide_start_hidden_per_mille),
         });
         self.unread_entry_count = 0;
         self.notification_toast.clear_previews();
         self.revision += 1;
+    }
+
+    /// The entry that an opening center selects, and that a step selects while
+    /// the open center selects none: the newest entry that asks a question
+    /// ([`is_question_entry`]), or the newest entry when none asks one. `None`
+    /// while the history holds no entry.
+    fn find_opening_notification_id(&self) -> Option<NotificationId> {
+        self.list_merged_entries()
+            .filter(|merged_entry| is_question_entry(merged_entry))
+            .last()
+            .or_else(|| {
+                self.merged_entries
+                    .find_newest_center_entry()
+                    .map(NotificationCenterEntry::get_notification_entry)
+            })
+            .map(|opening_entry| opening_entry.notification_id)
     }
 
     /// Close the center. Its entries stay. With `should_reduce_motion`, the
@@ -466,10 +473,13 @@ impl NotificationHistory {
     }
 
     /// Select the card one entry newer than the selected one with
-    /// `is_selecting_newer`, and one entry older otherwise. Returns the newly
-    /// selected entry's id, or `None` when the selection did not move: the
-    /// center is not open, it selects no entry, or the selected entry is the
-    /// newest or the oldest in that direction.
+    /// `is_selecting_newer`, and one entry older otherwise. While the center
+    /// selects no entry, a step in either direction selects the entry
+    /// [`find_opening_notification_id`](Self::find_opening_notification_id)
+    /// gives. Returns the newly selected entry's id, or `None` when the
+    /// selection did not move: the center is not open, the history holds no
+    /// entry, or the selected entry is the newest or the oldest in that
+    /// direction.
     ///
     /// With entries `a`, `b` and `c`, oldest first, and `b` selected, a newer
     /// step selects `c`, and a newer step from `c` gives `None`.
@@ -477,18 +487,22 @@ impl NotificationHistory {
         &mut self,
         is_selecting_newer: bool,
     ) -> Option<NotificationId> {
-        let selected_notification_id = self.find_open_center_state()?.selected_notification_id?;
-        let selected_entry_index = self.find_merged_entry_index(selected_notification_id)?;
-        let next_entry_index = if is_selecting_newer {
-            selected_entry_index + 1
-        } else {
-            selected_entry_index.checked_sub(1)?
+        let next_notification_id = match self.find_open_center_state()?.selected_notification_id {
+            Some(selected_notification_id) => {
+                let selected_entry_index =
+                    self.find_merged_entry_index(selected_notification_id)?;
+                let next_entry_index = if is_selecting_newer {
+                    selected_entry_index + 1
+                } else {
+                    selected_entry_index.checked_sub(1)?
+                };
+                self.merged_entries
+                    .find_center_entry_at(next_entry_index)?
+                    .get_notification_entry()
+                    .notification_id
+            }
+            None => self.find_opening_notification_id()?,
         };
-        let next_notification_id = self
-            .merged_entries
-            .find_center_entry_at(next_entry_index)?
-            .get_notification_entry()
-            .notification_id;
         self.set_selected_notification_id(Some(next_notification_id));
         Some(next_notification_id)
     }
@@ -508,16 +522,20 @@ impl NotificationHistory {
     /// carries the entry again adds it only as a newer arrival, such as a
     /// repeat. A selected entry moves the selection to the next older entry,
     /// else the next newer one
-    /// ([`remove_merged_entry_at`](Self::remove_merged_entry_at)). Does
-    /// nothing when the history holds no such entry.
+    /// ([`remove_merged_entry_at`](Self::remove_merged_entry_at)). When the
+    /// removed entry and that next entry both ask a question, the center
+    /// selects no entry. Does nothing when the history holds no such entry.
     ///
     /// Example: with entries `a`, `b` and `c`, oldest first, and `b`
-    /// selected, dismissing `b` leaves `a` and `c` with `a` selected.
+    /// selected, dismissing `b` leaves `a` and `c` with `a` selected. When `a`
+    /// and `b` both ask a question, no entry is selected.
     pub(crate) fn dismiss_merged_entry(&mut self, notification_id: NotificationId) {
         let Some(merged_entry_index) = self.find_merged_entry_index(notification_id) else {
             return;
         };
-        self.remove_merged_entry_at(merged_entry_index);
+        let is_question =
+            is_question_entry(self.merged_entries[merged_entry_index].get_notification_entry());
+        self.remove_merged_entry_at(merged_entry_index, !is_question);
         self.notification_toast.remove_previews(notification_id);
     }
 
@@ -1270,18 +1288,15 @@ impl NotificationHistory {
     }
 
     /// Remove the entry that asks about the open request
-    /// `open_on_viewer_request_id`
-    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
-    /// when no entry asks about it.
+    /// `open_on_viewer_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_open_request_entry(&mut self, open_on_viewer_request_id: u64) {
         self.remove_question_entry(|merged_entry| {
             find_subject_open_request_id(merged_entry) == Some(open_on_viewer_request_id)
         });
     }
 
-    /// Remove the entry that asks about the download offer `download_id`
-    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
-    /// when no entry asks about it.
+    /// Remove the entry that asks about the download offer `download_id`. Does
+    /// nothing when no entry asks about it.
     pub(crate) fn remove_download_offer_entry(&mut self, download_id: TransferId) {
         self.remove_question_entry(|merged_entry| {
             find_subject_download_id(merged_entry) == Some(download_id)
@@ -1357,7 +1372,7 @@ impl NotificationHistory {
             .and_then(|center_state| center_state.selected_notification_id);
         let arrived_notification_id = arrived_entry.notification_id;
         if let Some(held_entry_index) = held_entry_index {
-            self.remove_merged_entry_at(held_entry_index);
+            self.remove_merged_entry_at(held_entry_index, false);
         }
         self.push_merged_entry(arrived_entry, should_show_toasts, is_history);
         if selected_notification_id == Some(arrived_notification_id) {
@@ -1368,7 +1383,8 @@ impl NotificationHistory {
     /// Add `arrived_entry` at the newest place, as an unread entry while the
     /// center is not open, or at the oldest place when `is_history` without
     /// changing the unread count. An open center that selects no entry selects
-    /// `arrived_entry`.
+    /// an `arrived_entry` that asks no question. A question that arrives is
+    /// never selected.
     ///
     /// In a history of a local session, a session `arrived_entry` from koshi
     /// first removes every entry of the viewer's own queue from koshi with its
@@ -1407,7 +1423,7 @@ impl NotificationHistory {
                 ) && is_core_notice(merged_entry, arrived_entry.severity, &arrived_entry.text)
                 {
                     replaced_ids.push(merged_entry.notification_id);
-                    self.remove_merged_entry_at(merged_entry_index);
+                    self.remove_merged_entry_at(merged_entry_index, false);
                 } else {
                     merged_entry_index += 1;
                 }
@@ -1450,10 +1466,12 @@ impl NotificationHistory {
         if !is_center_open {
             self.unread_entry_count += 1;
         }
-        if let Some(center_state) = self.find_open_center_state() {
-            center_state
-                .selected_notification_id
-                .get_or_insert(arrived_entry.notification_id);
+        if !is_question_entry(&arrived_entry) {
+            if let Some(center_state) = self.find_open_center_state() {
+                center_state
+                    .selected_notification_id
+                    .get_or_insert(arrived_entry.notification_id);
+            }
         }
         self.merged_entries.add_newest_center_entry(
             NotificationCenterEntry::from_notification_entry(arrived_entry),
@@ -1483,7 +1501,7 @@ impl NotificationHistory {
         else {
             return false;
         };
-        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
+        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index, false) else {
             return false;
         };
         self.dropped_entry_count += 1;
@@ -1495,13 +1513,20 @@ impl NotificationHistory {
     /// Remove the entry at `merged_entry_index` and return it, or `None` past
     /// the newest entry. An unread entry takes 1 from the unread count. A
     /// selected entry moves the center's selection to the entry older than
-    /// it, else to the entry newer than it, else to no entry.
+    /// it, else to the entry newer than it, else to no entry. When that entry
+    /// asks a question and `can_select_question` is `false`, the center
+    /// selects no entry.
+    ///
+    /// Example: the center lists the question `Let desk act on this machine?`
+    /// and a newer, selected download offer. The sender stops the offer, and
+    /// the center then selects no card: `y` answers nothing.
     ///
     /// A caller that adds the same entry back at once keeps the selection
     /// itself ([`take_arrival`](Self::take_arrival)).
     fn remove_merged_entry_at(
         &mut self,
         merged_entry_index: usize,
+        can_select_question: bool,
     ) -> Option<NotificationCenterEntry> {
         let first_unread_index =
             self.merged_entries.count_center_entries() - self.unread_entry_count;
@@ -1523,10 +1548,10 @@ impl NotificationHistory {
                         .then_some(merged_entry_index)
                 })
                 .map(|next_entry_index| {
-                    self.merged_entries[next_entry_index]
-                        .get_notification_entry()
-                        .notification_id
-                });
+                    self.merged_entries[next_entry_index].get_notification_entry()
+                })
+                .filter(|next_entry| can_select_question || !is_question_entry(next_entry))
+                .map(|next_entry| next_entry.notification_id);
             self.set_selected_notification_id(next_selected_notification_id);
         }
         self.revision += 1;

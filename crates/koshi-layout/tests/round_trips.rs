@@ -43,7 +43,7 @@ fn a_template_instantiates_solves_and_yields_content_rects() {
     let template = build_test_template();
     assert_eq!(template.list_leaf_templates().len(), 3);
     // The root is directional, so the first visible leaf is the first one.
-    assert_eq!(template.find_first_visible_leaf_index(), 0);
+    assert_eq!(template.compute_first_visible_leaf_index(), 0);
 
     let pane_ids: Vec<PaneId> = (0..3).map(|_| PaneId::new()).collect();
     let layout_tree = template

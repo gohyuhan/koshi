@@ -3292,10 +3292,10 @@ impl Uplink {
     ///   [`RejectReason::InvalidState`] `core:new-tab builds a session
     ///   command; a viewer runs only viewer-local actions`;
     /// - an action that reads or writes files on this machine, or answers a
-    ///   question ([`Client::find_requested_client_action_fit`]):
+    ///   question ([`Client::resolve_requested_client_action_fit`]):
     ///   [`RejectReason::Unauthorized`] with the fit's sentence;
     /// - an action that does not apply in the viewer's mode
-    ///   ([`Client::find_requested_client_action_fit`]):
+    ///   ([`Client::resolve_requested_client_action_fit`]):
     ///   [`RejectReason::InvalidState`] with the fit's sentence.
     fn run_requested_client_action(
         &mut self,
@@ -3321,7 +3321,7 @@ impl Uplink {
                 })
             }
         };
-        match client.find_requested_client_action_fit(client_action_kind, action_reference) {
+        match client.resolve_requested_client_action_fit(client_action_kind, action_reference) {
             RequestedClientActionFit::Runs => {
                 let fired_action = FiredAction {
                     action_reference: action_reference.clone(),

@@ -71,7 +71,7 @@ use crate::{
 pub(crate) mod tests;
 
 /// What the viewer does with a viewer-local action that `koshi actions run`
-/// asked it to run ([`Client::find_requested_client_action_fit`]).
+/// asked it to run ([`Client::resolve_requested_client_action_fit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestedClientActionFit {
     /// The viewer runs the action as its key would
@@ -131,7 +131,7 @@ const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 7] = [
 /// applies in that mode, and each close or cancel action ends its mode.
 /// Example: `core:select-pane-target-left` applies in `pane-placement`.
 #[must_use]
-pub(crate) fn find_requested_client_action_modes(
+pub(crate) fn resolve_requested_client_action_modes(
     client_action_kind: ClientActionKind,
 ) -> RequestedClientActionModes {
     use RequestedClientActionModes::{Ends, RunsIn};
@@ -438,7 +438,7 @@ impl Client {
 
     /// What this viewer does with `client_action_kind`, the viewer-local
     /// action `action_reference` names, when `koshi actions run` asks it to
-    /// run the action ([`find_requested_client_action_modes`]):
+    /// run the action ([`resolve_requested_client_action_modes`]):
     ///
     /// - an action that reads or writes files on this machine
     ///   ([`ClientActionKind::is_file_moving_action`]) is refused in every
@@ -464,7 +464,7 @@ impl Client {
     ///   as `core:select-pane-target-left runs only in pane-placement mode;
     ///   the client is in normal mode`.
     #[must_use]
-    pub(crate) fn find_requested_client_action_fit(
+    pub(crate) fn resolve_requested_client_action_fit(
         &self,
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
@@ -491,7 +491,7 @@ impl Client {
             self.get_input_mode_under_keybinding_hint_popup()
         };
         let running_modes: Vec<LockMode> =
-            match find_requested_client_action_modes(client_action_kind) {
+            match resolve_requested_client_action_modes(client_action_kind) {
                 RequestedClientActionModes::RunsIn(lock_modes) => lock_modes.to_vec(),
                 RequestedClientActionModes::Ends(lock_mode)
                     if !self.is_input_mode_on(lock_mode) =>
@@ -1599,7 +1599,7 @@ impl Client {
             Some(open_key_sequence) => open_key_sequence.sequence.list_chords()[0],
             None => chord,
         };
-        let active_input_mode = self.find_key_resolution_mode(first_chord);
+        let active_input_mode = self.resolve_key_sequence_mode(first_chord);
 
         // In locked base mode the unlock chord fires before the keymap is
         // read. While placement mode owns the keyboard, this check is skipped
@@ -1738,7 +1738,7 @@ impl Client {
     /// sequence resolves in the stored base mode. Example: on the question card,
     /// `Enter` resolves in `file-upload-question`, and `<C-t>` resolves in
     /// `normal`, where it fires `core:new-tab`.
-    pub(crate) fn find_key_resolution_mode(&self, first_chord: KeyChord) -> LockMode {
+    pub(crate) fn resolve_key_sequence_mode(&self, first_chord: KeyChord) -> LockMode {
         let active_input_mode = self.get_active_input_mode();
         if !matches!(
             active_input_mode,
@@ -1807,7 +1807,7 @@ impl Client {
         });
         let fired_bound_action = due_key_sequence.and_then(|due_key_sequence| {
             let key_resolution_mode =
-                self.find_key_resolution_mode(due_key_sequence.sequence.list_chords()[0]);
+                self.resolve_key_sequence_mode(due_key_sequence.sequence.list_chords()[0]);
             let bound_action = self
                 .keymap_catalog
                 .match_sequence(key_resolution_mode, &due_key_sequence.sequence)

@@ -181,7 +181,7 @@ impl RefusingServerBuild {
 /// [`resolve_program_path`](koshi_host::program_path::resolve_program_path)
 /// gives. A path it cannot give compares as [`ProgramFileMatch::Undetermined`].
 #[must_use]
-pub fn find_refusing_server_build(
+pub fn resolve_refusing_server_build(
     program_file_path: &Path,
     refused_process_id: u32,
 ) -> RefusingServerBuild {

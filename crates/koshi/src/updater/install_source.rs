@@ -57,7 +57,7 @@ pub(super) enum ReleaseInstall {
 /// Example: `/opt/homebrew/bin/koshi`, a link to
 /// `/opt/homebrew/Cellar/koshi/0.5.0/bin/koshi`, gives Homebrew with
 /// `/opt/homebrew/bin/brew` and the formula `koshi`.
-pub(super) fn find_install_source(program_path: &Path, is_release_build: bool) -> InstallSource {
+pub(super) fn resolve_install_source(program_path: &Path, is_release_build: bool) -> InstallSource {
     if !is_release_build {
         return InstallSource::SourceBuild;
     }
@@ -74,7 +74,7 @@ pub(super) fn find_install_source(program_path: &Path, is_release_build: bool) -
 }
 
 /// The Homebrew keg the program file at `program_file_path` sits in, as
-/// [`find_install_source`] states, or `None` when it sits in none.
+/// [`resolve_install_source`] states, or `None` when it sits in none.
 fn find_homebrew_install(program_file_path: &Path) -> Option<ReleaseInstall> {
     let bin_directory = program_file_path.parent()?;
     let keg_directory = bin_directory.parent()?;
@@ -96,7 +96,7 @@ fn find_homebrew_install(program_file_path: &Path) -> Option<ReleaseInstall> {
 }
 
 /// Whether the program file at `program_file_path` sits in a Scoop app
-/// folder, as [`find_install_source`] states.
+/// folder, as [`resolve_install_source`] states.
 fn is_scoop_install(program_file_path: &Path) -> bool {
     let Some(version_directory) = program_file_path.parent() else {
         return false;

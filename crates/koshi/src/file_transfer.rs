@@ -116,7 +116,7 @@ pub fn run_pane_download(
                 for source_path in &source_paths {
                     println!(
                         "{} is already on this machine: {source_path}",
-                        find_path_name(source_path)
+                        resolve_path_name(source_path)
                     );
                 }
                 return Ok(());
@@ -374,7 +374,7 @@ pub fn run_remote_upload(
     let upload_subject = format_transfer_subject(
         &local_paths
             .iter()
-            .map(|local_path| find_path_name(&local_path.to_string_lossy()))
+            .map(|local_path| resolve_path_name(&local_path.to_string_lossy()))
             .collect::<Vec<String>>(),
     );
     let upload_id = generate_transfer_id()?;
@@ -617,12 +617,12 @@ fn resolve_source_paths(local_paths: &[String]) -> Result<Vec<String>, CliError>
 
 /// The last component of each of `paths`.
 fn list_path_names(paths: &[String]) -> Vec<String> {
-    paths.iter().map(|path| find_path_name(path)).collect()
+    paths.iter().map(|path| resolve_path_name(path)).collect()
 }
 
 /// The last component of `path`, or `path` itself when it has none:
 /// `/home/user/report.pdf` gives `report.pdf`, and `/` gives `/`.
-fn find_path_name(path: &str) -> String {
+fn resolve_path_name(path: &str) -> String {
     Path::new(path).file_name().map_or_else(
         || path.to_string(),
         |path_name| path_name.to_string_lossy().into_owned(),

@@ -260,7 +260,7 @@ fn a_program_is_found_with_an_extension_appended_in_the_first_folder_that_holds_
         std::env::join_paths([empty_folder.path(), program_folder.path()]).expect("join folders");
 
     assert_eq!(
-        find_program_path(
+        resolve_program_file_path(
             OsStr::new("tool"),
             Some(&path_value),
             Some(OsStr::new(".COM;.EXE"))
@@ -276,7 +276,7 @@ fn an_extension_is_appended_to_a_name_that_already_holds_a_dot() {
     std::fs::write(program_folder.path().join("python3.11.EXE"), b"").expect("write a program");
 
     assert_eq!(
-        find_program_path(
+        resolve_program_file_path(
             OsStr::new("python3.11"),
             Some(program_folder.path().as_os_str()),
             Some(OsStr::new(".EXE"))
@@ -292,7 +292,7 @@ fn a_folder_that_carries_the_program_name_is_not_a_match() {
     std::fs::write(program_folder.path().join("tool.EXE"), b"").expect("write the program");
 
     assert_eq!(
-        find_program_path(
+        resolve_program_file_path(
             OsStr::new("tool"),
             Some(program_folder.path().as_os_str()),
             None
@@ -309,7 +309,7 @@ fn empty_folders_and_empty_extensions_leave_the_search_going() {
     path_value.push(program_folder.path());
 
     assert_eq!(
-        find_program_path(
+        resolve_program_file_path(
             OsStr::new("tool"),
             Some(&path_value),
             Some(OsStr::new(";;.EXE"))
@@ -327,7 +327,7 @@ fn an_empty_folder_never_finds_a_program_in_the_working_folder() {
     path_value.push(program_folder.path());
 
     assert_eq!(
-        find_program_path(OsStr::new("Cargo.toml"), Some(&path_value), None),
+        resolve_program_file_path(OsStr::new("Cargo.toml"), Some(&path_value), None),
         program_folder.path().join("Cargo.toml"),
     );
 }
@@ -337,7 +337,7 @@ fn a_program_no_folder_holds_and_a_program_with_no_path_come_back_as_given() {
     let empty_folder = tempfile::tempdir().expect("create a folder");
 
     assert_eq!(
-        find_program_path(
+        resolve_program_file_path(
             OsStr::new("missing-tool"),
             Some(empty_folder.path().as_os_str()),
             None
@@ -345,7 +345,7 @@ fn a_program_no_folder_holds_and_a_program_with_no_path_come_back_as_given() {
         PathBuf::from("missing-tool"),
     );
     assert_eq!(
-        find_program_path(OsStr::new("missing-tool"), None, None),
+        resolve_program_file_path(OsStr::new("missing-tool"), None, None),
         PathBuf::from("missing-tool"),
     );
 }

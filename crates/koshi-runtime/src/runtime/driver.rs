@@ -791,7 +791,7 @@ impl Server {
     /// 3. For each pane with a running image animation that the client of a
     ///    subscriber that can take a frame shows, the first time on one of
     ///    those subscribers' frame grids
-    ///    (`FramePace::find_grid_frame_time`)
+    ///    (`FramePace::compute_grid_frame_time`)
     ///    at or after both its next animation frame and `current_time`. An
     ///    animation whose clock has not started is due at once. An animation
     ///    that no such client shows sets no wait.
@@ -881,7 +881,7 @@ impl Server {
                 .map(|frame_subscription| {
                     frame_subscription
                         .frame_pace
-                        .find_grid_frame_time(animation_deadline.max(current_time))
+                        .compute_grid_frame_time(animation_deadline.max(current_time))
                 })
                 .min();
             let Some(wakeup_at) = grid_wakeup_at else {

@@ -54,7 +54,12 @@
 //! - by a prompt: its `prompt_input_sequence` is at or past the input that began
 //!   the epoch, and the shell was at its prompt when that input was sent.
 //!   Example: `sudo x` and Enter typed while `sleep 5` runs begin an epoch that
-//!   the prompt after `sleep` does not confirm.
+//!   the prompt after `sleep` does not confirm. A prompt confirms only the keys
+//!   the pane took after it: a key the pane took before the prompt, in an epoch
+//!   not confirmed until then, is never drawn, and the keys after it have no
+//!   place until every input the pane took is settled. Example: a shell shortcut
+//!   reads the hidden line `hunter2` and Enter, and the shell prints its prompt.
+//!   `hunter2` is not drawn.
 //!
 //! A frame refutes a prediction when its input is settled and its cell shows
 //! something else, or the cursor is at none of the places the predictions from
@@ -1105,14 +1110,31 @@ impl PaneEcho {
     }
 
     /// Read the prompt the frame names, and confirm the epoch when the prompt
-    /// can. When the newest input that could end a line is the last one the pane
-    /// took, and it is settled, the cursor is where the input line starts.
+    /// can. Then each input the pane took before that prompt, in an epoch not
+    /// confirmed until then, becomes an input of unknown effect. It and every
+    /// input after it lose their places. When the newest input that could end a
+    /// line is the last one the pane took, and it is settled, the cursor is where
+    /// the input line starts.
     fn read_prompt(&mut self) {
         if let Some(prompt_input_sequence) = self.unread_prompt_input_sequence.take() {
             self.prompt_input_sequence = Some(prompt_input_sequence);
             if self.epoch.can_prompt_confirm
                 && prompt_input_sequence >= self.epoch.start_input_sequence
             {
+                let mut has_unknown_place = false;
+                for unsettled_input in &mut self.unsettled_inputs {
+                    if unsettled_input.input_sequence <= prompt_input_sequence
+                        && unsettled_input.epoch_number > self.confirmed_epoch_number
+                    {
+                        unsettled_input.input_effect = InputEffect::Unknown {
+                            can_end_line: false,
+                        };
+                        has_unknown_place = true;
+                    }
+                    if has_unknown_place {
+                        unsettled_input.prediction = None;
+                    }
+                }
                 self.confirmed_epoch_number = self.epoch.epoch_number;
             }
         }

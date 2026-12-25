@@ -71,7 +71,7 @@ fn find_first_brace_past_depth_limit(source_text: &str) -> Option<usize> {
                 block_comment_depth = 1;
                 byte_index += 2;
             }
-            b'#' | b'"' => byte_index = find_string_end_offset(source_bytes, byte_index),
+            b'#' | b'"' => byte_index = compute_string_end_offset(source_bytes, byte_index),
             b'{' => {
                 depth += 1;
                 if depth > MAX_BLOCK_DEPTH {
@@ -102,7 +102,7 @@ fn find_first_brace_past_depth_limit(source_text: &str) -> Option<usize> {
 /// - `##"a"#b"## rest` from offset 0 → 10
 /// - `"""`, a newline, `a " b`, a newline, `""" rest` from offset 0 → 13
 /// - `#true` from offset 0 → 1
-fn find_string_end_offset(source_bytes: &[u8], start_byte_index: usize) -> usize {
+fn compute_string_end_offset(source_bytes: &[u8], start_byte_index: usize) -> usize {
     let mut byte_index = start_byte_index;
     while source_bytes.get(byte_index) == Some(&b'#') {
         byte_index += 1;

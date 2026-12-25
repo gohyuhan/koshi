@@ -2382,10 +2382,13 @@ fn post_test_remote_action_request(client: &mut Client) {
     client.post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH);
 }
 
-/// One kind of question: how it is posted, and what its answers queue.
+/// One kind of question: how it is posted and withdrawn, and what its answers
+/// queue.
 struct TestQuestion {
     /// Posts the question to a client.
     post_question: fn(&mut Client),
+    /// Removes the question with no answer.
+    withdraw_question: fn(&mut Client),
     /// What the first answer queues.
     accepted_answers: QueuedTestAnswers,
     /// What the last answer queues.
@@ -2397,6 +2400,9 @@ fn list_test_questions() -> Vec<TestQuestion> {
     vec![
         TestQuestion {
             post_question: post_test_download_offer,
+            withdraw_question: |client| {
+                client.remove_download_offer_notification(TransferId::from_bytes([1; 32]));
+            },
             accepted_answers: QueuedTestAnswers {
                 download_answers: vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Save)],
                 ..QueuedTestAnswers::default()
@@ -2408,6 +2414,7 @@ fn list_test_questions() -> Vec<TestQuestion> {
         },
         TestQuestion {
             post_question: post_test_open_request,
+            withdraw_question: |client| client.remove_open_request_notification(7),
             accepted_answers: QueuedTestAnswers {
                 viewer_open_answers: vec![(7, ViewerOpenAnswer::Open)],
                 ..QueuedTestAnswers::default()
@@ -2419,6 +2426,9 @@ fn list_test_questions() -> Vec<TestQuestion> {
         },
         TestQuestion {
             post_question: post_test_viewer_socket_request,
+            withdraw_question: |client| {
+                client.remove_viewer_socket_request_notification(7);
+            },
             accepted_answers: QueuedTestAnswers {
                 viewer_socket_answers: vec![(7, ViewerSocketAnswer::AllowOnce)],
                 ..QueuedTestAnswers::default()
@@ -2430,6 +2440,9 @@ fn list_test_questions() -> Vec<TestQuestion> {
         },
         TestQuestion {
             post_question: post_test_clipboard_read_request,
+            withdraw_question: |client| {
+                client.remove_clipboard_read_request_notification(7);
+            },
             accepted_answers: QueuedTestAnswers {
                 clipboard_read_answers: vec![(7, ClipboardReadAnswer::AllowOnce)],
                 ..QueuedTestAnswers::default()
@@ -2441,6 +2454,7 @@ fn list_test_questions() -> Vec<TestQuestion> {
         },
         TestQuestion {
             post_question: post_test_remote_action_request,
+            withdraw_question: Client::remove_remote_action_request_notification,
             accepted_answers: QueuedTestAnswers {
                 remote_action_answer: Some(true),
                 ..QueuedTestAnswers::default()
@@ -2459,6 +2473,7 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
         post_question,
         accepted_answers,
         declined_answers,
+        ..
     } in list_test_questions()
     {
         for (client_action_kind, expected_answers) in [
@@ -2475,6 +2490,112 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
             assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
         }
     }
+}
+
+#[test]
+fn a_withdrawn_question_of_every_kind_leaves_the_next_question_unselected_and_unanswered() {
+    let mut older_questions = list_test_questions();
+    older_questions.rotate_left(1);
+    for (withdrawn_question, older_question) in
+        list_test_questions().into_iter().zip(older_questions)
+    {
+        let (mut client, mouse_frame) = build_center_client();
+        (older_question.post_question)(&mut client);
+        let older_question_texts = list_merged_entry_texts(&client);
+        (withdrawn_question.post_question)(&mut client);
+        open_center(&mut client, &mouse_frame);
+        assert_eq!(
+            find_selected_text(&client),
+            list_merged_entry_texts(&client).pop()
+        );
+
+        (withdrawn_question.withdraw_question)(&mut client);
+        for client_action_kind in [
+            ClientActionKind::AcceptSelectedQuestion,
+            ClientActionKind::DeclineSelectedQuestion,
+            ClientActionKind::SaveSelectedDownload,
+            ClientActionKind::DeclineSelectedDownload,
+            ClientActionKind::DismissSelectedNotification,
+        ] {
+            client.apply_client_action(client_action_kind, Some(&mouse_frame));
+        }
+
+        assert_eq!(find_selected_text(&client), None);
+        assert_eq!(
+            take_queued_test_answers(&mut client),
+            QueuedTestAnswers::default()
+        );
+        assert_eq!(list_merged_entry_texts(&client), older_question_texts);
+
+        client.apply_client_action(
+            ClientActionKind::SelectOlderNotification,
+            Some(&mouse_frame),
+        );
+        client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+        assert_eq!(
+            take_queued_test_answers(&mut client),
+            older_question.accepted_answers
+        );
+        assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselected() {
+    for (client_action_kind, expected_download_answer) in [
+        (
+            ClientActionKind::AcceptSelectedQuestion,
+            DownloadAnswer::Save,
+        ),
+        (
+            ClientActionKind::DeclineSelectedQuestion,
+            DownloadAnswer::Decline,
+        ),
+        (ClientActionKind::SaveSelectedDownload, DownloadAnswer::Save),
+        (
+            ClientActionKind::DeclineSelectedDownload,
+            DownloadAnswer::Decline,
+        ),
+    ] {
+        let (mut client, mouse_frame) = build_center_client();
+        post_test_remote_action_request(&mut client);
+        client.post_download_offer_notification(
+            "older offer",
+            TransferId::from_bytes([2; 32]),
+            SystemTime::UNIX_EPOCH,
+        );
+        post_test_download_offer(&mut client);
+        open_center(&mut client, &mouse_frame);
+
+        client.apply_client_action(client_action_kind, Some(&mouse_frame));
+        client.apply_client_action(client_action_kind, Some(&mouse_frame));
+
+        assert_eq!(find_selected_text(&client), None);
+        assert_eq!(
+            take_queued_test_answers(&mut client),
+            QueuedTestAnswers {
+                download_answers: vec![(TransferId::from_bytes([1; 32]), expected_download_answer)],
+                ..QueuedTestAnswers::default()
+            }
+        );
+        assert_eq!(
+            list_merged_entry_texts(&client),
+            vec![REMOTE_ACTION_QUESTION_TEXT, "older offer"]
+        );
+    }
+}
+
+#[test]
+fn an_answered_question_selects_the_next_older_plain_card() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    post_test_open_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+
+    client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+    assert_eq!(find_selected_text(&client), Some("entry 0".to_string()));
 }
 
 #[test]

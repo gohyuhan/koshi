@@ -209,7 +209,7 @@ fn single_leaf_template_instantiates_to_bare_pane() {
 #[test]
 fn first_visible_leaf_of_a_leaf_is_zero() {
     assert_eq!(
-        build_default_shell_template_leaf().find_first_visible_leaf_index(),
+        build_default_shell_template_leaf().compute_first_visible_leaf_index(),
         0
     );
 }
@@ -217,7 +217,7 @@ fn first_visible_leaf_of_a_leaf_is_zero() {
 #[test]
 fn first_visible_leaf_of_a_directional_split_is_its_first_leaf() {
     assert_eq!(
-        build_nested_layout_template().find_first_visible_leaf_index(),
+        build_nested_layout_template().compute_first_visible_leaf_index(),
         0
     );
 }
@@ -232,7 +232,7 @@ fn first_visible_leaf_ignores_active_on_a_directional_split() {
         ],
         1,
     );
-    assert_eq!(root_template.find_first_visible_leaf_index(), 0);
+    assert_eq!(root_template.compute_first_visible_leaf_index(), 0);
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn first_visible_leaf_skips_collapsed_stack_members() {
         vec![stack_template, build_default_shell_template_leaf()],
         0,
     );
-    assert_eq!(root_template.find_first_visible_leaf_index(), 1);
+    assert_eq!(root_template.compute_first_visible_leaf_index(), 1);
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn first_visible_leaf_counts_every_leaf_of_earlier_stack_members() {
         ],
         1,
     );
-    assert_eq!(stack_template.find_first_visible_leaf_index(), 2);
+    assert_eq!(stack_template.compute_first_visible_leaf_index(), 2);
 }
 
 #[test]
@@ -296,13 +296,13 @@ fn first_visible_leaf_descends_into_a_nested_stack() {
         vec![build_default_shell_template_leaf(), inner_stack_template],
         1,
     );
-    assert_eq!(outer_stack_template.find_first_visible_leaf_index(), 2);
+    assert_eq!(outer_stack_template.compute_first_visible_leaf_index(), 2);
 }
 
 #[test]
 fn first_visible_leaf_of_an_empty_split_is_zero() {
     assert_eq!(
-        build_empty_template_split().find_first_visible_leaf_index(),
+        build_empty_template_split().compute_first_visible_leaf_index(),
         0
     );
 }
@@ -320,7 +320,7 @@ fn first_visible_leaf_with_out_of_range_active_names_the_last_member() {
         ],
         9,
     );
-    assert_eq!(stack_template.find_first_visible_leaf_index(), 1);
+    assert_eq!(stack_template.compute_first_visible_leaf_index(), 1);
 }
 
 #[test]

@@ -608,7 +608,7 @@ fn koshi_actions_run_toggles_in_every_mode_scrolls_only_in_the_popup_and_close_h
     let mouse_frame = build_one_pane_frame();
     let mut client = build_client_viewing(&mouse_frame);
     let fit = |client: &Client, client_action_kind, action_name| {
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             client_action_kind,
             &ActionReference::from_core_action_name(action_name).expect("valid core action name"),
         )
@@ -671,7 +671,7 @@ fn koshi_actions_run_over_the_popup_checks_any_other_action_against_the_mode_und
     let mouse_frame = build_one_pane_frame();
     let client = build_client_with_open_popup(&mouse_frame);
     let fit = |client_action_kind, action_name| {
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             client_action_kind,
             &ActionReference::from_core_action_name(action_name).expect("valid core action name"),
         )

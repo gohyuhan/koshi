@@ -633,7 +633,7 @@ pub struct NotificationCenter {
     /// fourth row.
     pub scroll_row_offset: usize,
     /// The entry whose card the center's keys act on, drawn with the hover
-    /// border. `None` while the center lists no entry.
+    /// border. `None` while no card is selected.
     pub selected_notification_id: Option<NotificationId>,
     /// How much of the center's width lies past the pane area's right edge,
     /// in thousandths: `0` in place, `1000` fully past the edge, and `500`

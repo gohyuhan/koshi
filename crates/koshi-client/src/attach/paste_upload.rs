@@ -59,9 +59,9 @@ use koshi_runtime::transfer_inventory::{
 use koshi_runtime::transfer_sender::TransferSendError;
 
 use crate::paste_classifier::{
-    find_pasted_paths, find_path_os_family, format_quoted_path,
-    has_windows_shell_expanded_character, is_paste_the_clipboard_text,
-    rewrite_paste_with_remote_paths, PastedPath, WordQuoting,
+    find_pasted_paths, format_quoted_path, has_windows_shell_expanded_character,
+    is_paste_the_clipboard_text, resolve_path_os_family, rewrite_paste_with_remote_paths,
+    PastedPath, WordQuoting,
 };
 use crate::{Client, FileUploadAction};
 use koshi_host::clipboard_reader::{read_clipboard_png, read_clipboard_text};
@@ -1353,11 +1353,11 @@ impl Uplink {
                 format_quoted_path(
                     &remote_paths[0],
                     WordQuoting::Bare,
-                    find_path_os_family(&remote_paths[0]),
+                    resolve_path_os_family(&remote_paths[0]),
                 )
             }
         };
-        let shown_remote_path = sanitize_reported_text(&find_shown_remote_path(&remote_paths));
+        let shown_remote_path = sanitize_reported_text(&resolve_shown_remote_path(&remote_paths));
         let painted_input_pane_moved_by_others_count = upload_flow
             .paste_source
             .get_painted_input_pane_moved_by_others_count();
@@ -1551,14 +1551,14 @@ fn count_top_level_entries(upload_inventory: &TransferInventory) -> usize {
 /// The path a notice names for `remote_paths`: the one path, or the folder
 /// that holds the first of several, cut at its last separator.
 /// `["/u/s/a.png", "/u/s/b.png"]` gives `/u/s`.
-fn find_shown_remote_path(remote_paths: &[String]) -> String {
+fn resolve_shown_remote_path(remote_paths: &[String]) -> String {
     let [first_remote_path, other_remote_paths @ ..] = remote_paths else {
         return String::new();
     };
     if other_remote_paths.is_empty() {
         return first_remote_path.clone();
     }
-    let separators: &[char] = match find_path_os_family(first_remote_path) {
+    let separators: &[char] = match resolve_path_os_family(first_remote_path) {
         OsFamily::Posix => &['/'],
         OsFamily::Windows => &['\\', '/'],
     };

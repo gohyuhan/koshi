@@ -170,16 +170,16 @@ fn a_paste_equal_to_the_clipboard_text_up_to_line_ends_and_trailing_blanks_is_th
 }
 
 #[test]
-fn find_path_os_family_reads_a_drive_or_a_share_as_windows() {
+fn resolve_path_os_family_reads_a_drive_or_a_share_as_windows() {
     assert_eq!(
-        find_path_os_family("C:\\Users\\user\\a.png"),
+        resolve_path_os_family("C:\\Users\\user\\a.png"),
         OsFamily::Windows
     );
     assert_eq!(
-        find_path_os_family("\\\\server\\share\\a.png"),
+        resolve_path_os_family("\\\\server\\share\\a.png"),
         OsFamily::Windows
     );
-    assert_eq!(find_path_os_family("/home/user/a.png"), OsFamily::Posix);
+    assert_eq!(resolve_path_os_family("/home/user/a.png"), OsFamily::Posix);
 }
 
 #[test]

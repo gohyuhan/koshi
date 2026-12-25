@@ -29,7 +29,7 @@ fn a_build_without_the_release_marker_is_a_source_build_wherever_it_sits() {
     write_empty_file(install_root_path.join("Cellar/koshi/0.5.0/INSTALL_RECEIPT.json"));
 
     assert_eq!(
-        find_install_source(&program_path, false),
+        resolve_install_source(&program_path, false),
         InstallSource::SourceBuild
     );
 }
@@ -41,7 +41,7 @@ fn a_release_binary_in_a_homebrew_keg_is_homebrew_with_the_brew_beside_the_cella
     write_empty_file(install_root_path.join("Cellar/koshi/0.5.0/INSTALL_RECEIPT.json"));
 
     assert_eq!(
-        find_install_source(&program_path, true),
+        resolve_install_source(&program_path, true),
         InstallSource::Release(ReleaseInstall::Homebrew {
             brew_path: install_root_path.join("bin/brew"),
             formula_name: "koshi".to_string(),
@@ -60,7 +60,7 @@ fn a_homebrew_link_to_a_keg_is_homebrew() {
     std::os::unix::fs::symlink(&keg_program_path, &link_path).expect("the link is made");
 
     assert_eq!(
-        find_install_source(&link_path, true),
+        resolve_install_source(&link_path, true),
         InstallSource::Release(ReleaseInstall::Homebrew {
             brew_path: install_root_path.join("bin/brew"),
             formula_name: "koshi".to_string(),
@@ -76,7 +76,7 @@ fn a_release_binary_from_a_pinned_formula_names_that_formula() {
     write_empty_file(install_root_path.join("Cellar/koshi@0.5.0/0.5.0/INSTALL_RECEIPT.json"));
 
     assert_eq!(
-        find_install_source(&program_path, true),
+        resolve_install_source(&program_path, true),
         InstallSource::Release(ReleaseInstall::Homebrew {
             brew_path: install_root_path.join("bin/brew"),
             formula_name: "koshi@0.5.0".to_string(),
@@ -90,7 +90,7 @@ fn a_cellar_shaped_folder_without_a_homebrew_receipt_is_standalone() {
     let program_path = write_empty_file(install_root_path.join("Cellar/koshi/0.5.0/bin/koshi"));
 
     assert_eq!(
-        find_install_source(&program_path, true),
+        resolve_install_source(&program_path, true),
         InstallSource::Release(ReleaseInstall::Standalone)
     );
 }
@@ -107,8 +107,8 @@ fn a_release_binary_in_a_scoop_app_folder_is_scoop_under_either_receipt_name() {
 
     assert_eq!(
         [
-            find_install_source(&current_receipt_program_path, true),
-            find_install_source(&older_receipt_program_path, true),
+            resolve_install_source(&current_receipt_program_path, true),
+            resolve_install_source(&older_receipt_program_path, true),
         ],
         [
             InstallSource::Release(ReleaseInstall::Scoop),
@@ -123,7 +123,7 @@ fn a_scoop_shaped_folder_without_a_scoop_receipt_is_standalone() {
     let program_path = write_empty_file(install_root_path.join("scoop/apps/koshi/0.5.0/koshi.exe"));
 
     assert_eq!(
-        find_install_source(&program_path, true),
+        resolve_install_source(&program_path, true),
         InstallSource::Release(ReleaseInstall::Standalone)
     );
 }
@@ -135,8 +135,8 @@ fn a_release_binary_placed_by_the_install_script_or_by_hand_is_standalone() {
 
     assert_eq!(
         [
-            find_install_source(&program_path, true),
-            find_install_source(&install_root_path.join("missing/koshi"), true),
+            resolve_install_source(&program_path, true),
+            resolve_install_source(&install_root_path.join("missing/koshi"), true),
         ],
         [
             InstallSource::Release(ReleaseInstall::Standalone),
