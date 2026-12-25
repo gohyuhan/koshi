@@ -670,7 +670,10 @@ pub struct NotificationToast {
     /// The corner of the pane area the toast sits in.
     pub toast_position: ToastPosition,
     /// The rows of text under the toast's header row, from `0` to
-    /// [`MAX_TOAST_TEXT_ROW_COUNT`](crate::notification::MAX_TOAST_TEXT_ROW_COUNT).
+    /// [`MAX_QUESTION_TOAST_TEXT_ROW_COUNT`](crate::notification::MAX_QUESTION_TOAST_TEXT_ROW_COUNT)
+    /// for a question and to
+    /// [`MAX_TOAST_TEXT_ROW_COUNT`](crate::notification::MAX_TOAST_TEXT_ROW_COUNT)
+    /// otherwise.
     pub text_row_count: u16,
     /// How much of the toast's width lies past its side edge, in thousandths:
     /// `0` in place, `1000` fully past the edge, and `500` half past it.

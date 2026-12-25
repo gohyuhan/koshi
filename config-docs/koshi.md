@@ -464,9 +464,44 @@ same server is ignored with a warning. An unknown key in a block is ignored
 with a warning. A change applies at once to each server this terminal
 connects to next, and to each connection this terminal already holds.
 
+### The question at the first join
+
+A join to a saved server asks one question when the server's block holds no
+valid `allow-remote-actions`: `Let desk act on this machine? It can open links
+and files, forward its ports, show notifications, and ask for your clipboard
+and ssh agent. Change it later in koshi.kdl.` The question shows as a
+toast and as a card in the
+[notification center](keybinding.md#notification-center). To answer, click
+`Allow` or `Deny`, or press `<A-n>` and then `y` or `n`.
+
+| Answer | What koshi writes into the block |
+|---|---|
+| `Allow` | `allow-remote-actions #true` and `auto-forward-ports #true` |
+| `Deny` | `allow-remote-actions #false` |
+| no answer | nothing; the next join asks again |
+
+- Koshi adds a missing block or a missing `koshi.kdl`. Every other line of the
+  file stays.
+- Until an answer is in the file, and after `Deny`, the server may do none of
+  these on this machine.
+- After `Allow`, a program that reads the clipboard or uses the ssh agent still
+  asks. A read of the text that the session itself copied last does not ask. The
+  ssh agent does not ask when `share-sockets` lists it, or while
+  `koshi forward ssh-agent` runs for the server.
+- A desktop notification also needs `system-notifications #true`.
+- An answer that another terminal or an editor writes into the file removes the
+  question.
+- If koshi cannot write the file, a warning states the reason, such as
+  `allow-remote-actions was not saved: config failed:
+  /home/user/.config/koshi/koshi.kdl is not KDL; add allow-remote-actions by
+  hand; koshi asks again at the next join`.
+- A join with a secret that opens one session only does not ask. To allow such
+  a server, write the block by hand.
+- A join whose standard input is not a terminal does not ask.
+
 | Key | Value / type | Default | Since |
 |---|---|---|---|
-| `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | `#false` | ≥ 0.8.0 |
+| `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | asked at the first join; off until answered | ≥ 0.8.0 |
 | `auto-forward-ports` | boolean — forward a port a pane program of this server listens on to this machine | `#false` | ≥ 0.8.0 |
 | `share-sockets` | strings — environment variables whose local sockets this terminal shares with the server, such as `SSH_AUTH_SOCK` | none | ≥ 0.8.0 |
 | `session-folder-idle-minutes` | integer, `1` to `10080` — minutes without an attached terminal before the session folder unmounts | `10` | ≥ 0.8.0 |

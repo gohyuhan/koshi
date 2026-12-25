@@ -81,8 +81,9 @@ pub(crate) enum RequestedClientActionFit {
     /// answers that it ran.
     HasItsResult,
     /// The action reads or writes files on the viewer's machine
-    /// ([`ClientActionKind::is_file_moving_action`]), and the viewer refuses
-    /// it from every request.
+    /// ([`ClientActionKind::is_file_moving_action`]), or answers a question
+    /// of any kind ([`ClientActionKind::is_question_answer_action`]), and the
+    /// viewer refuses it from every request.
     RunsOnlyFromOwnInput {
         /// The sentence the refusal carries, such as
         /// `core:upload-clipboard-image reads or writes files on this machine;
@@ -172,7 +173,9 @@ pub(crate) fn find_requested_client_action_modes(
         | ClientActionKind::SelectOlderNotification
         | ClientActionKind::DismissSelectedNotification
         | ClientActionKind::SaveSelectedDownload
-        | ClientActionKind::DeclineSelectedDownload => RunsIn(&[LockMode::NotificationCenter]),
+        | ClientActionKind::DeclineSelectedDownload
+        | ClientActionKind::AcceptSelectedQuestion
+        | ClientActionKind::DeclineSelectedQuestion => RunsIn(&[LockMode::NotificationCenter]),
         ClientActionKind::CloseNotificationCenter => Ends(LockMode::NotificationCenter),
         ClientActionKind::ToggleKeybindingHintPopup => RunsIn(&LockMode::ALL),
         ClientActionKind::ScrollKeybindingHintPopup(_) => RunsIn(&[LockMode::KeybindingHintPopup]),
@@ -441,6 +444,11 @@ impl Client {
     ///   ([`ClientActionKind::is_file_moving_action`]) is refused in every
     ///   mode: `core:upload-clipboard-image reads or writes files on this
     ///   machine; it runs only from this terminal's own keys`;
+    /// - an action that answers a question of any kind
+    ///   ([`ClientActionKind::is_question_answer_action`]) is refused in
+    ///   every mode: `core:accept-selected-question answers a question for the
+    ///   person at this terminal; it runs only from this terminal's own
+    ///   keys`;
     /// - an action that runs in listed modes runs when one of them owns the
     ///   keyboard: the mode that owns it with the keybinding hint popup
     ///   closed for an action that is no popup action
@@ -466,6 +474,14 @@ impl Client {
                 refusal_help: format!(
                     "{action_reference} reads or writes files on this machine; it runs only \
                      from this terminal's own keys"
+                ),
+            };
+        }
+        if client_action_kind.is_question_answer_action() {
+            return RequestedClientActionFit::RunsOnlyFromOwnInput {
+                refusal_help: format!(
+                    "{action_reference} answers a question for the person at this terminal; it \
+                     runs only from this terminal's own keys"
                 ),
             };
         }
@@ -678,6 +694,8 @@ impl Client {
                 | ClientActionKind::DismissSelectedNotification
                 | ClientActionKind::SaveSelectedDownload
                 | ClientActionKind::DeclineSelectedDownload
+                | ClientActionKind::AcceptSelectedQuestion
+                | ClientActionKind::DeclineSelectedQuestion
         );
         let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
@@ -793,6 +811,14 @@ impl Client {
             }
             ClientActionKind::DeclineSelectedDownload => {
                 self.answer_selected_download(DownloadAnswer::Decline, mouse_frame);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::AcceptSelectedQuestion => {
+                self.answer_selected_question(true, mouse_frame);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::DeclineSelectedQuestion => {
+                self.answer_selected_question(false, mouse_frame);
                 PlacementInputAction::Consumed
             }
             ClientActionKind::ToggleKeybindingHintPopup => {

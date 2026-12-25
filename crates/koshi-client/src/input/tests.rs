@@ -4346,6 +4346,49 @@ fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
 }
 
 #[test]
+fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
+    let mut client = build_test_client();
+    let question_answer_actions = [
+        (
+            ClientActionKind::AcceptSelectedQuestion,
+            "accept-selected-question",
+        ),
+        (
+            ClientActionKind::DeclineSelectedQuestion,
+            "decline-selected-question",
+        ),
+    ];
+
+    for lock_mode in [
+        LockMode::Normal,
+        LockMode::Locked,
+        LockMode::NotificationCenter,
+    ] {
+        if lock_mode == LockMode::NotificationCenter {
+            client.notification_history.open_notification_center(true);
+        } else {
+            client.set_lock_mode(lock_mode);
+        }
+        assert_eq!(client.get_active_input_mode(), lock_mode);
+        for (client_action_kind, action_name) in question_answer_actions {
+            assert_eq!(
+                client.find_requested_client_action_fit(
+                    client_action_kind,
+                    &build_action_reference(action_name),
+                ),
+                RequestedClientActionFit::RunsOnlyFromOwnInput {
+                    refusal_help: format!(
+                        "core:{action_name} answers a question for the person at this terminal; \
+                         it runs only from this terminal's own keys"
+                    ),
+                },
+                "{action_name} in {lock_mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_mode_opening_action_asked_for_in_locked_mode_runs() {
     let mut client = build_test_client();
     client.set_lock_mode(LockMode::Locked);

@@ -803,6 +803,69 @@ fn a_received_text_loses_refused_characters_and_is_cut_to_its_bound() {
 }
 
 #[test]
+fn a_session_entry_that_asks_a_question_is_held_with_no_subject() {
+    let client_subject = NotificationSubject::Client(ClientId::new());
+    let received_subjects = [
+        Some(NotificationSubject::DownloadOffer {
+            download_id_bytes: [1; 32],
+        }),
+        Some(NotificationSubject::OpenRequest {
+            open_on_viewer_request_id: 1,
+            can_trust_url_scheme: true,
+        }),
+        Some(NotificationSubject::ViewerSocketRequest {
+            viewer_socket_request_id: 1,
+            server_reference: "desk".to_string(),
+        }),
+        Some(NotificationSubject::ClipboardReadRequest {
+            clipboard_read_request_id: 1,
+        }),
+        Some(NotificationSubject::RemoteActionRequest),
+        Some(client_subject.clone()),
+    ];
+    let expected_subjects = vec![None, None, None, None, None, Some(client_subject)];
+    let list_held_subjects = |notification_history: &NotificationHistory| {
+        notification_history
+            .list_merged_entries()
+            .map(|merged_entry| merged_entry.subject.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // The entries arrive in the session's queue.
+    let mut queue_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    for (subject_index, subject) in received_subjects.iter().enumerate() {
+        post_to_session_about_subject(
+            &mut session_queue,
+            &format!("entry {subject_index}"),
+            subject.clone(),
+        );
+    }
+    queue_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the queue");
+    assert_eq!(list_held_subjects(&queue_history), expected_subjects);
+
+    // The entries arrive one post at a time.
+    let mut post_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    post_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the queue");
+    for (subject_index, subject) in received_subjects.into_iter().enumerate() {
+        let (revision, posted_entry) = post_to_session_about_subject(
+            &mut session_queue,
+            &format!("entry {subject_index}"),
+            subject,
+        );
+        post_history
+            .take_session_post(revision, posted_entry, &|_| false, true)
+            .expect("take the post");
+    }
+    assert_eq!(list_held_subjects(&post_history), expected_subjects);
+}
+
+#[test]
 fn a_new_client_id_starts_a_new_own_queue_and_keeps_every_entry_held() {
     let first_client_id = ClientId::new();
     let second_client_id = ClientId::new();

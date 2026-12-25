@@ -397,8 +397,9 @@ pub struct RemoteServerConfig {
     /// The saved server the block names: its name, or its address when it has no name.
     pub server_reference: String,
     /// Whether a program in a pane of that server may act on this machine:
-    /// the `allow-remote-actions` key. `false` by default.
-    pub can_server_act_on_viewer: bool,
+    /// the `allow-remote-actions` key. `None` when the block holds no valid
+    /// value for it. Only `Some(true)` allows it.
+    pub can_server_act_on_viewer: Option<bool>,
     /// Whether a port a pane program of that server listens on is
     /// forwarded to this machine by itself: the `auto-forward-ports` key.
     /// It acts only with `can_server_act_on_viewer`. `false` by default.
@@ -421,7 +422,7 @@ impl RemoteServerConfig {
     pub fn default_for_reference(server_reference: &str) -> Self {
         Self {
             server_reference: server_reference.to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
             share_sockets: Vec::new(),
@@ -1163,6 +1164,14 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<Del>"),
             build_bound_action("decline-selected-download"),
+        ),
+        (
+            parse_default_key_sequence("y"),
+            build_bound_action("accept-selected-question"),
+        ),
+        (
+            parse_default_key_sequence("n"),
+            build_bound_action("decline-selected-question"),
         ),
         (
             parse_default_key_sequence("c"),

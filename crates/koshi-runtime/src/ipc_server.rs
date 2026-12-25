@@ -1579,6 +1579,7 @@ fn serve_connection(
                         held_panes: accepted_client.held_panes,
                         resume_token: Some(accepted_client.resume_token),
                         pane_area: accepted_client.pane_area,
+                        client_origin: handshake.get_client_origin(),
                     },
                 };
                 if connection.send(&attached_response).is_err() {

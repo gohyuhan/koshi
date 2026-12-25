@@ -257,6 +257,8 @@ mode "notification-center" {
     bind "x" "core:dismiss-selected-notification"
     bind "<CR>" "core:save-selected-download"
     bind "<Del>" "core:decline-selected-download"
+    bind "y" "core:accept-selected-question"
+    bind "n" "core:decline-selected-question"
     bind "c" "core:clear-notifications"
     bind "<Esc>" "core:close-notification-center"
     bind "<A-n>" "core:toggle-notification-center"
@@ -701,8 +703,9 @@ pane closes. When this client held more
 notifications than it keeps, the text under the last card reads
 `3 older notifications were dropped`.
 
-The center opens with the newest card selected, and the selected card draws
-its border in the hover color. While the center is open, the tabline shows
+The center opens with the newest card that asks a question selected and in
+view. When no card asks one, it opens with the newest card selected. The
+selected card draws its border in the hover color. While the center is open, the tabline shows
 the tag `NOTIFICATIONS`, and the button shows in reverse video. The
 `notification-center` keymap has priority over the normal or locked keymap,
 and the center consumes every key it does not bind. No key reaches a pane.
@@ -713,15 +716,26 @@ and the center consumes every key it does not bind. No key reaches a pane.
 - `x` (`core:dismiss-selected-notification`) and a click on a card's `✕`
   remove that notification. If the removed card was selected, the next older
   card is selected, or the next newer card when no older card is left.
+- A card that asks a question holds its answers in its top border and has no
+  `✕`. `y` (`core:accept-selected-question`) gives the first answer, such as
+  `Allow`, `Open` or `Save`. `n` (`core:decline-selected-question`) gives the
+  last answer, such as `Deny` or `Decline`. A click on an answer gives that
+  answer. Only an answer removes the card: `x` does nothing on it. `y` and
+  `n` do nothing on a card that asks nothing.
 - A card that asks about a download, `desk sends report.pdf (2.1 MB) to
   /home/user/Downloads`, names the folder the files save to. With no
   download folder known, it reads `desk sends report.pdf (2.1 MB), and no
-  download folder is known: set download-folder in koshi.kdl`. The card holds `Save` and `Decline` in its top border and has no
-  `✕`. Enter (`core:save-selected-download`) and a click on `Save` save the
+  download folder is known: set download-folder in koshi.kdl`. Its answers
+  are `Save` and `Decline`.
+  Enter (`core:save-selected-download`) and a click on `Save` save the
   files to this client's download folder. Delete
   (`core:decline-selected-download`) and a click on `Decline` decline them.
-  Only an answer removes the card: `x` does nothing on it. Enter and Delete
-  on any other card do nothing.
+  Enter and Delete on any other card do nothing.
+- A card that asks whether a server may act on this machine, `Let desk act
+  on this machine? It can open links and files, forward its ports, show
+  notifications, and ask for your clipboard and ssh agent. Change it later in
+  koshi.kdl.`, has the answers `Allow` and `Deny`. It shows at the first join
+  to a saved server ([koshi.md](koshi.md#the-question-at-the-first-join)).
 - A click on a card's `↗` closes the center and takes this client to the
   card's pane: onto the pane's tab, with the pane focused. A card that shows
   `pane closed` has no `↗`.
@@ -731,8 +745,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   and a click on the close button `✕` close the center. Every notification
   stays.
 - `c` (`core:clear-notifications`) and a click on `Clear all` remove every
-  notification but the cards that ask about a download, and close the
-  center. A notification that arrives after the clear stays in the center.
+  notification but the cards that ask a question, and close the center. A
+  notification that arrives after the clear stays in the center.
 - A click outside the center closes it. The same click then acts as it does
   with no center open.
 
@@ -764,14 +778,14 @@ about a pane that the session holds shows ` ↗ ` left of ` ✕ `. A click on
 when the tray is open. The click does nothing while pane placement, the move
 chooser or floating pane move mode is on, while a placement waits for the
 session's answer, and while the link to the session is lost. A click on ` ↗ ` that lands this client's input on a waiting pane
-ends the wait, as any other click does. A toast that asks about a download
-shows ` Save` and ` Decline` left of ` ✕ `. A click on either answers the
-download and removes its notification. A click on ` ✕ ` hides the toast, and
-the question stays in the center. A click anywhere else on a toast opens the
-center with that toast's notification selected. A click on the toast that
-counts notifications opens the center with the newest one selected. The toast
-takes no key, so a key typed for the pane never answers it. A question stays in the center until it is
-answered or its sender stops. The center holds 256 notifications, and a full
+ends the wait, as any other click does. A toast that asks a question shows
+its answers left of ` ✕ `, such as ` Save` and ` Decline` for a download. A
+click on an answer gives it and removes the notification. A click on ` ✕ `
+hides the toast, and the question stays in the center. A click anywhere else
+on a toast opens the center with that toast's notification selected. A click
+on the toast that counts notifications opens the center as `<A-n>` does. The
+toast takes no key, so a key typed for the pane never answers it. A question
+stays in the center until it is answered, its sender stops, or `koshi.kdl` answers it. The center holds 256 notifications, and a full
 center removes its oldest notification that asks no question. While 256
 questions wait, a new download or open request is declined with `256 questions
 wait in this terminal`, and any other new notification only adds 1 to the
@@ -780,8 +794,8 @@ center removes every toast. A notification that arrives while the center is
 open shows no toast.
 
 The toast is as wide as the center, and shows at most 2 rows of text under
-its header. A pane area too short for every row keeps the rows that fit, and
-the last row then ends in `…`. The toast's time stops while the pane area has
+its header, or at most 12 rows for a question. A pane area too short for
+every row keeps the rows that fit, and the last row then ends in `…`. The toast's time stops while the pane area has
 no room for a box 10 columns wide that holds the toast's border, its header
 and the first row of its text: 4 rows tall. It also stops after a terminal
 resize, until a frame of the new size shows. The `notifications`

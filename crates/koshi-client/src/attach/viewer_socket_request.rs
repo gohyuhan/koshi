@@ -43,8 +43,8 @@ use koshi_ipc::transport::{Connection, ConnectionCloser};
 use koshi_ipc::viewer_socket_stream::{ViewerSocketFrame, MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT};
 
 use super::{
-    find_remote_server_config, Home, Incoming, Uplink, ViewerSocketByteBudget,
-    ViewerSocketBytePermit, ViewerSocketStreamCancellation,
+    find_remote_server_config, resolve_config_server_reference, Home, Incoming, Uplink,
+    ViewerSocketByteBudget, ViewerSocketBytePermit, ViewerSocketStreamCancellation,
 };
 use crate::{Client, ViewerSocketAnswer};
 
@@ -285,10 +285,8 @@ impl ViewerSocketRequests {
             remote_server_config.share_sockets.contains(&variable_name)
         });
         // An answer that is saved goes into the block that names this server.
-        let config_server_reference = remote_server_config.map_or_else(
-            || server_reference.clone(),
-            |remote_server_config| remote_server_config.server_reference.clone(),
-        );
+        let config_server_reference =
+            resolve_config_server_reference(remote_server_config, &saved_server);
         let is_forward_ssh_agent_running = variable_name == "SSH_AUTH_SOCK"
             && self
                 .runtime_directory

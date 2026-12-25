@@ -2457,7 +2457,7 @@ fn a_remote_server_section_records_its_server_and_key() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: true,
+            can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2467,7 +2467,24 @@ fn a_remote_server_section_records_its_server_and_key() {
 }
 
 #[test]
-fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
+fn a_false_allow_remote_actions_records_a_refusal() {
+    let (app_config_layer, parse_warnings) =
+        parse_with_warnings("remote-server \"desk\" {\n    allow-remote-actions #false\n}");
+    assert_eq!(
+        app_config_layer.remote_servers,
+        Some(vec![RemoteServerConfig {
+            server_reference: "desk".to_string(),
+            can_server_act_on_viewer: Some(false),
+            should_auto_forward_ports: false,
+            session_folder_idle_minutes: 10,
+            share_sockets: Vec::new(),
+        }])
+    );
+    assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn two_remote_server_sections_record_in_file_order_and_an_empty_block_holds_no_answer() {
     let (app_config_layer, parse_warnings) = parse_with_warnings(
         "remote-server \"desk\" {\n    allow-remote-actions #true\n}\nremote-server \"laptop\" {\n}",
     );
@@ -2476,14 +2493,14 @@ fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
         Some(vec![
             RemoteServerConfig {
                 server_reference: "desk".to_string(),
-                can_server_act_on_viewer: true,
+                can_server_act_on_viewer: Some(true),
                 should_auto_forward_ports: false,
                 session_folder_idle_minutes: 10,
                 share_sockets: Vec::new(),
             },
             RemoteServerConfig {
                 server_reference: "laptop".to_string(),
-                can_server_act_on_viewer: false,
+                can_server_act_on_viewer: None,
                 should_auto_forward_ports: false,
                 session_folder_idle_minutes: 10,
                 share_sockets: Vec::new(),
@@ -2494,14 +2511,14 @@ fn two_remote_server_sections_record_in_file_order_with_the_default_off() {
 }
 
 #[test]
-fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_off() {
+fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_holds_no_answer() {
     let (app_config_layer, parse_warnings) =
         parse_with_warnings("remote-server \"desk\" {\n    allow-remote-action #true\n}");
     assert_eq!(
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2518,14 +2535,14 @@ fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_records_of
 }
 
 #[test]
-fn a_non_boolean_allow_remote_actions_warns_and_the_block_records_off() {
+fn a_non_boolean_allow_remote_actions_warns_and_the_block_holds_no_answer() {
     let (app_config_layer, parse_warnings) =
         parse_with_warnings("remote-server \"desk\" {\n    allow-remote-actions \"yes\"\n}");
     assert_eq!(
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2549,7 +2566,7 @@ fn an_auto_forward_ports_true_records_on() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2566,7 +2583,7 @@ fn a_non_boolean_auto_forward_ports_warns_and_the_block_records_off() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2590,7 +2607,7 @@ fn an_absent_auto_forward_ports_records_off() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: true,
+            can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2607,7 +2624,7 @@ fn a_session_folder_idle_minutes_in_range_records_its_value() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 30,
             share_sockets: Vec::new(),
@@ -2624,7 +2641,7 @@ fn a_session_folder_idle_minutes_out_of_range_warns_and_records_the_default() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: false,
+            can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
@@ -2679,7 +2696,7 @@ fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
         app_config_layer.remote_servers,
         Some(vec![RemoteServerConfig {
             server_reference: "desk".to_string(),
-            can_server_act_on_viewer: true,
+            can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),

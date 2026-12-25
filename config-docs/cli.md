@@ -1133,6 +1133,12 @@ to it runs it:
   `command not permitted`, then `core:upload-clipboard-image reads or writes
   files on this machine; it runs only from this terminal's own keys`, and
   exits 1.
+- `core:accept-selected-question` and `core:decline-selected-question` answer
+  a question for the person at the client. The client refuses them from
+  `actions run` in every mode: `koshi actions run accept-selected-question`
+  prints `command not permitted`, then `core:accept-selected-question answers a
+  question for the person at this terminal; it runs only from this terminal's
+  own keys`, and exits 1.
 - An action whose command needs arguments exits 2 and names the verb that
   takes them: `koshi actions run focus-tab` prints `koshi: invalid arguments:
   core:focus-tab takes arguments; run koshi focus-tab`.
@@ -1536,6 +1542,16 @@ the TCP connection and the TLS handshake run, `authenticating…` while the
 server checks the secret, and `attaching…` while the session joins this
 terminal. Each text replaces the one before it, and the line is erased when
 the attach ends.
+
+The first join to a saved server shows a notification with `Allow` and `Deny`:
+
+```text
+Let work act on this machine? It can open links and files, forward its ports, show notifications, and ask for your clipboard and ssh agent. Change it later in koshi.kdl.
+```
+
+The session is usable while the question waits. The answer goes into
+`koshi.kdl` on this machine
+([koshi.md](koshi.md#the-question-at-the-first-join)).
 
 A server that is not saved is refused, and nothing is dialled:
 

@@ -23,6 +23,7 @@ use std::time::SystemTime;
 use crate::transfer::{DownloadRefusal, TransferEntry, TransferFailure, TransferId, UploadRefusal};
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
+use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, MoveFloatingPaneArgs,
     TiledPlacementTarget,
@@ -437,7 +438,7 @@ pub enum IpcRequestKind {
         /// records it only from a Hello that presented the session owner's
         /// token ([`Handshake`](crate::handshake::Handshake)): it gives every
         /// client attached on this connection the origin
-        /// [`ClientOrigin::Remote`](koshi_core::client::ClientOrigin::Remote)
+        /// [`ClientOrigin::Remote`]
         /// and the label
         /// [`resolve_client_label`](koshi_core::client::resolve_client_label)
         /// makes from `granted_identity`.
@@ -1458,6 +1459,10 @@ pub enum IpcResult {
         /// The pane region the server holds for this client, exactly as the
         /// attach reported it.
         pane_area: Option<PaneArea>,
+        /// Where the server says this client connected from, and for a client
+        /// on another machine whether its grant reaches the whole machine. An
+        /// answer without it fails to decode.
+        client_origin: ClientOrigin,
     },
     /// What dispatching the submitted command produced.
     CommandResult(CommandResult),

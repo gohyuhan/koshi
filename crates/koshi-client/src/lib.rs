@@ -593,6 +593,9 @@ pub struct Client {
     /// last took them, oldest first: the request number and the answer.
     queued_viewer_socket_answers: Vec<(u64, ViewerSocketAnswer)>,
     queued_clipboard_read_answers: Vec<(u64, ClipboardReadAnswer)>,
+    /// The answer to the question whether the server of this attachment may
+    /// act on this machine, given since the attach loop last took it.
+    answered_can_server_act_on_viewer: Option<bool>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -668,6 +671,7 @@ impl Client {
             queued_viewer_open_answers: Vec::new(),
             queued_viewer_socket_answers: Vec::new(),
             queued_clipboard_read_answers: Vec::new(),
+            answered_can_server_act_on_viewer: None,
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,

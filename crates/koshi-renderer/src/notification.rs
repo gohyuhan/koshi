@@ -38,7 +38,8 @@
 //! question's answers, such as ` Save` and ` Decline` for a download offer.
 //! Its first body row holds
 //! the entry's header, and up to [`MAX_TOAST_TEXT_ROW_COUNT`] rows of its
-//! text sit under that row:
+//! text sit under that row, or up to [`MAX_QUESTION_TOAST_TEXT_ROW_COUNT`]
+//! rows for a question:
 //!
 //! ```text
 //! ┌─────────────────────── ✕ ─┐
@@ -95,8 +96,12 @@ const MINIMUM_NOTIFICATION_CENTER_SIZE: Size = Size {
 /// The narrowest box the toast is drawn in: 10 columns.
 const MINIMUM_NOTIFICATION_TOAST_COLUMN_COUNT: u16 = 10;
 
-/// The most text rows a toast holds under its header row: 2.
+/// The most text rows a toast that asks no question holds under its header
+/// row: 2.
 pub const MAX_TOAST_TEXT_ROW_COUNT: u16 = 2;
+
+/// The most text rows a question's toast holds under its header row: 12.
+pub const MAX_QUESTION_TOAST_TEXT_ROW_COUNT: u16 = 12;
 
 /// The rows of a toast that hold no text: its top border, its header row and
 /// its bottom border.
@@ -164,11 +169,16 @@ pub enum QuestionAnswer {
     DenyShareSocket,
     /// ` Deny`: refuse the clipboard read request.
     DenyClipboardRead,
+    /// ` Allow`: let the server of the attachment act on this machine.
+    AllowRemoteActions,
+    /// ` Deny`: keep the server of the attachment from acting on this
+    /// machine.
+    DenyRemoteActions,
 }
 
 impl QuestionAnswer {
     /// The text of the answer's control, one blank column first: ` Save`,
-    /// ` Decline`, ` Open`, ` Always` or ` Deny`.
+    /// ` Decline`, ` Open`, ` Always`, ` Allow once`, ` Allow` or ` Deny`.
     #[must_use]
     pub fn get_control_text(self) -> &'static str {
         match self {
@@ -181,6 +191,8 @@ impl QuestionAnswer {
             QuestionAnswer::AlwaysShareSocket => " Always",
             QuestionAnswer::DenyShareSocket => " Deny",
             QuestionAnswer::DenyClipboardRead => " Deny",
+            QuestionAnswer::AllowRemoteActions => " Allow",
+            QuestionAnswer::DenyRemoteActions => " Deny",
         }
     }
 }
@@ -202,6 +214,8 @@ pub enum QuestionKind {
     },
     /// A clipboard read request.
     ClipboardRead,
+    /// Whether the server of the attachment may act on this machine.
+    RemoteActions,
 }
 
 impl QuestionKind {
@@ -250,6 +264,9 @@ impl QuestionKind {
     /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`. A viewer socket
     /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
     /// A clipboard read request offers `AllowOnce` and `DenyClipboardRead`.
+    /// `RemoteActions` offers `AllowRemoteActions` and `DenyRemoteActions`.
+    /// The first answer accepts what the question asks, and the last one
+    /// refuses it.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
@@ -271,6 +288,10 @@ impl QuestionKind {
             QuestionKind::ClipboardRead => {
                 &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyClipboardRead]
             }
+            QuestionKind::RemoteActions => &[
+                QuestionAnswer::AllowRemoteActions,
+                QuestionAnswer::DenyRemoteActions,
+            ],
         }
     }
 
@@ -852,7 +873,7 @@ pub(crate) fn wrap_word_rows_up_to<'word>(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToastTextRows {
     /// The first rows [`wrap_text_rows`] gives in the toast's body columns,
-    /// top first: at most [`MAX_TOAST_TEXT_ROW_COUNT`].
+    /// top first: at most the row limit asked for.
     pub text_rows: Vec<String>,
     /// Whether the text wraps to more rows than `text_rows` holds. The toast
     /// then ends its last row in `…`.
@@ -861,16 +882,17 @@ pub struct ToastTextRows {
 
 impl ToastTextRows {
     /// The rows `text` takes under the header row of a toast
-    /// `toast_column_count` columns wide. The wrap reads `text` only up to
-    /// the end of the row after the last row the toast holds.
+    /// `toast_column_count` columns wide that holds at most
+    /// `max_text_row_count` of them. The wrap reads `text` only up to the end
+    /// of the row after the last row the toast holds.
     ///
-    /// Example: in a `14`-column toast, `pane …a1b2 killed by signal 9` gives
-    /// `pane …a1b2`, `killed by` and more rows, and `pane …a1b2 exited 2`
-    /// gives `pane …a1b2`, `exited 2` and no more row.
+    /// Example: in a `14`-column toast that holds `2` rows, `pane …a1b2 killed
+    /// by signal 9` gives `pane …a1b2`, `killed by` and more rows, and `pane
+    /// …a1b2 exited 2` gives `pane …a1b2`, `exited 2` and no more row.
     #[must_use]
-    pub fn from_text(text: &str, toast_column_count: u16) -> Self {
+    pub fn from_text(text: &str, toast_column_count: u16, max_text_row_count: u16) -> Self {
         let body_column_count = toast_column_count.saturating_sub(2 * BODY_SIDE_COLUMN_COUNT);
-        let shown_row_count = usize::from(MAX_TOAST_TEXT_ROW_COUNT);
+        let shown_row_count = usize::from(max_text_row_count);
         let mut text_rows = wrap_text_rows_up_to(text, body_column_count, shown_row_count + 1);
         let has_more_rows = text_rows.len() > shown_row_count;
         text_rows.truncate(shown_row_count);
@@ -881,20 +903,24 @@ impl ToastTextRows {
     }
 }
 
-/// The text, toast width and rows of the last ask of a [`ToastTextRowCache`].
+/// The text, toast width, row limit and rows of the last ask of a
+/// [`ToastTextRowCache`].
 #[derive(Debug, Clone, Default)]
 struct CachedToastTextRows {
     /// The text asked for.
     text: String,
     /// The toast width asked for, in columns.
     toast_column_count: u16,
-    /// The rows of `text` in a toast `toast_column_count` columns wide.
+    /// The most text rows asked for.
+    max_text_row_count: u16,
+    /// The rows of `text` in a toast `toast_column_count` columns wide that
+    /// holds at most `max_text_row_count` of them.
     toast_text_rows: ToastTextRows,
 }
 
 /// The rows of the last toast text asked for, kept for the next ask with the
-/// same text and toast width. A new cache holds the rows of an empty text,
-/// which takes no row.
+/// same text, toast width and row limit. A new cache holds the rows of an
+/// empty text, which takes no row.
 #[derive(Debug, Clone, Default)]
 pub struct ToastTextRowCache {
     /// The last ask and its rows.
@@ -903,9 +929,9 @@ pub struct ToastTextRowCache {
 
 impl ToastTextRowCache {
     /// The rows `text` takes under the header row of a toast
-    /// `toast_column_count` columns wide ([`ToastTextRows::from_text`]). The
-    /// text is wrapped only when the last ask had another text or another
-    /// width.
+    /// `toast_column_count` columns wide that holds at most
+    /// `max_text_row_count` of them ([`ToastTextRows::from_text`]). The text is
+    /// wrapped only when the last ask had another text, width or row limit.
     ///
     /// Example: a toast that slides for one second asks 20 times for the same
     /// text at the same width, and the text is wrapped once.
@@ -914,17 +940,24 @@ impl ToastTextRowCache {
         &self,
         text: &str,
         toast_column_count: u16,
+        max_text_row_count: u16,
     ) -> Ref<'_, ToastTextRows> {
         let is_cached = {
             let cached_text_rows = self.cached_text_rows.borrow();
             cached_text_rows.toast_column_count == toast_column_count
+                && cached_text_rows.max_text_row_count == max_text_row_count
                 && cached_text_rows.text == text
         };
         if !is_cached {
             *self.cached_text_rows.borrow_mut() = CachedToastTextRows {
                 text: text.to_owned(),
                 toast_column_count,
-                toast_text_rows: ToastTextRows::from_text(text, toast_column_count),
+                max_text_row_count,
+                toast_text_rows: ToastTextRows::from_text(
+                    text,
+                    toast_column_count,
+                    max_text_row_count,
+                ),
             };
         }
         Ref::map(self.cached_text_rows.borrow(), |cached_text_rows| {
@@ -1003,8 +1036,8 @@ impl NotificationCenterEntry {
 
     /// What the card's top border holds left of its dismiss button: the focus
     /// button for the pane the entry is about while the session holds it,
-    /// `pane closed` once it is gone, the answer buttons of a download offer
-    /// or an open request, and `None` for every other entry.
+    /// `pane closed` once it is gone, the answer buttons of an entry that asks
+    /// a question ([`find_question_kind`]), and `None` for every other entry.
     #[must_use]
     pub fn find_card_control(&self) -> Option<CardControl> {
         let notification_subject = self.notification_entry.subject.as_ref()?;
@@ -1016,7 +1049,8 @@ impl NotificationCenterEntry {
             NotificationSubject::DownloadOffer { .. }
             | NotificationSubject::OpenRequest { .. }
             | NotificationSubject::ViewerSocketRequest { .. }
-            | NotificationSubject::ClipboardReadRequest { .. } => {
+            | NotificationSubject::ClipboardReadRequest { .. }
+            | NotificationSubject::RemoteActionRequest => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -1484,12 +1518,16 @@ pub struct NotificationToastView<'a> {
 impl NotificationToastView<'_> {
     /// The rows the toast's text ([`NotificationToastContent::format_text`])
     /// takes under its header row in a toast `toast_column_count` columns
-    /// wide, through the toast's cache
-    /// ([`ToastTextRowCache::compute_toast_text_rows`]).
+    /// wide, up to its row limit
+    /// ([`NotificationToastContent::get_max_text_row_count`]), through the
+    /// toast's cache ([`ToastTextRowCache::compute_toast_text_rows`]).
     #[must_use]
     pub fn compute_toast_text_rows(&self, toast_column_count: u16) -> Ref<'_, ToastTextRows> {
-        self.toast_text_row_cache
-            .compute_toast_text_rows(&self.toast_content.format_text(), toast_column_count)
+        self.toast_text_row_cache.compute_toast_text_rows(
+            &self.toast_content.format_text(),
+            toast_column_count,
+            self.toast_content.get_max_text_row_count(),
+        )
     }
 }
 
@@ -1532,6 +1570,27 @@ impl NotificationToastContent<'_> {
             NotificationToastContent::Summary {
                 notification_count, ..
             } => Cow::Owned(format_toast_summary_text(*notification_count)),
+        }
+    }
+
+    /// The most rows of the toast's text it shows:
+    /// [`MAX_QUESTION_TOAST_TEXT_ROW_COUNT`] for an entry that asks a question
+    /// ([`find_question_kind`]), and [`MAX_TOAST_TEXT_ROW_COUNT`] otherwise.
+    #[must_use]
+    pub fn get_max_text_row_count(&self) -> u16 {
+        match self {
+            NotificationToastContent::Entry(toast_entry)
+                if toast_entry
+                    .subject
+                    .as_ref()
+                    .and_then(find_question_kind)
+                    .is_some() =>
+            {
+                MAX_QUESTION_TOAST_TEXT_ROW_COUNT
+            }
+            NotificationToastContent::Entry(_) | NotificationToastContent::Summary { .. } => {
+                MAX_TOAST_TEXT_ROW_COUNT
+            }
         }
     }
 
@@ -1870,8 +1929,10 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 
 /// The question an entry about `notification_subject` asks: `Download` for a
 /// download offer, `OpenOrTrustScheme` for an open request that can trust its
-/// URL scheme, `Open` for every other open request, and `None` for an entry
-/// that asks nothing.
+/// URL scheme, `Open` for every other open request, `ViewerSocket` for a
+/// viewer socket request, `ClipboardRead` for a clipboard read request,
+/// `RemoteActions` for the question whether the server may act on this
+/// machine, and `None` for an entry that asks nothing.
 #[must_use]
 pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<QuestionKind> {
     match notification_subject {
@@ -1890,6 +1951,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
             server_reference: server_reference.clone(),
         }),
         NotificationSubject::ClipboardReadRequest { .. } => Some(QuestionKind::ClipboardRead),
+        NotificationSubject::RemoteActionRequest => Some(QuestionKind::RemoteActions),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }

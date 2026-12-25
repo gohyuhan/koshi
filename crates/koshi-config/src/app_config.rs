@@ -1126,7 +1126,9 @@ fn parse_file_transfer_config(
 ///
 /// `remote-server "desk" { allow-remote-actions #true }` appends
 /// `RemoteServerConfig { server_reference: "desk", can_server_act_on_viewer:
-/// true, should_auto_forward_ports: false, session_folder_idle_minutes: 10 }`.
+/// Some(true), should_auto_forward_ports: false, session_folder_idle_minutes:
+/// 10, share_sockets: [] }`. A block with no valid `allow-remote-actions` gives
+/// `can_server_act_on_viewer: None`.
 /// `remote-server { allow-remote-actions #true }` records
 /// ``ignored `remote-server`: expected a string``.
 fn parse_remote_server_config(
@@ -1238,7 +1240,7 @@ fn parse_remote_server_config(
         .get_or_insert_with(Vec::new)
         .push(RemoteServerConfig {
             server_reference,
-            can_server_act_on_viewer: can_server_act_on_viewer.unwrap_or(false),
+            can_server_act_on_viewer,
             should_auto_forward_ports: should_auto_forward_ports.unwrap_or(false),
             session_folder_idle_minutes: session_folder_idle_minutes
                 .unwrap_or(DEFAULT_SESSION_FOLDER_IDLE_MINUTES),

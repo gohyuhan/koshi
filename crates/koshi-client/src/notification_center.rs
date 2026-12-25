@@ -25,7 +25,7 @@ use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
     find_notification_card_at, find_notification_card_row_range, CardButton,
-    NotificationCenterLayout, QuestionAnswer, ToastControl,
+    NotificationCenterLayout, QuestionAnswer, QuestionKind, ToastControl,
 };
 use koshi_renderer::snapshot::{
     CommittedRegions, DrawnNotifications, FrameLayout, LinkStatus, MouseFrame, NotificationButton,
@@ -169,10 +169,13 @@ impl Client {
         }
     }
 
-    /// Open the center on the right side of the pane area, scrolled to its
-    /// top with its newest card selected and holding the viewer's keys. It
-    /// slides in, or shows at once with `reduced-motion`. Every entry counts
-    /// as read and every toast preview goes. Drops an open key sequence.
+    /// Open the center on the right side of the pane area, holding the
+    /// viewer's keys. The newest card that asks a question is selected and in
+    /// view, or the newest card when none asks one
+    /// ([`NotificationHistory::open_notification_center`](crate::notification_history::NotificationHistory::open_notification_center)).
+    /// The center slides in, or shows at once with `reduced-motion`. Every
+    /// entry counts as read and every toast preview goes. Drops an open key
+    /// sequence.
     ///
     /// Opens nothing while another local submode is on
     /// ([`find_viewer_local_input_mode`](Self::find_viewer_local_input_mode)),
@@ -204,6 +207,7 @@ impl Client {
         self.notification_history
             .open_notification_center(self.client_config.should_reduce_motion);
         self.pending_key_sequence = None;
+        self.reveal_selected_notification(Some(mouse_frame));
     }
 
     /// Close the open center and drop an open key sequence. The entries
@@ -220,8 +224,8 @@ impl Client {
     /// Remove every entry from the open center and close it
     /// ([`NotificationHistory::clear_merged_entries`](crate::notification_history::NotificationHistory::clear_merged_entries),
     /// [`close_notification_center`](Self::close_notification_center)). An
-    /// entry that asks about a download offer stays until the offer is
-    /// answered. Does nothing while the center is closed or slides out.
+    /// entry that asks a question stays until the question is answered or
+    /// withdrawn. Does nothing while the center is closed or slides out.
     pub(crate) fn clear_notifications(&mut self) {
         if self.notification_history.is_notification_center_open() {
             self.notification_history.clear_merged_entries();
@@ -234,7 +238,7 @@ impl Client {
     /// last painted, lays out the center
     /// ([`reveal_notification_card`](Self::reveal_notification_card)). Does
     /// nothing while the center is not open, selects no card, or selects a
-    /// card that asks about a download offer: only its answer removes it.
+    /// card that asks a question.
     pub(crate) fn dismiss_selected_notification(&mut self, mouse_frame: Option<&MouseFrame>) {
         let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
         else {
@@ -242,7 +246,7 @@ impl Client {
         };
         if self
             .notification_history
-            .find_entry_download_id(selected_notification_id)
+            .find_entry_question_kind(selected_notification_id)
             .is_some()
         {
             return;
@@ -275,12 +279,48 @@ impl Client {
         self.reveal_selected_notification(mouse_frame);
     }
 
+    /// Give the first answer of the question the selected card of the open
+    /// center asks with `is_accepting`, and its last answer otherwise
+    /// ([`QuestionKind::list_answers`]), remove the card's entry, and bring the
+    /// card selected next into view as `mouse_frame`, the frame this viewer
+    /// last painted, lays out the center. Does nothing while the center is
+    /// not open, selects no card, or selects a card that asks nothing.
+    ///
+    /// Example: on a card with `Open`, `Always` and `Deny`, `y` gives `Open`
+    /// and `n` gives `Deny`.
+    pub(crate) fn answer_selected_question(
+        &mut self,
+        is_accepting: bool,
+        mouse_frame: Option<&MouseFrame>,
+    ) {
+        let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
+        else {
+            return;
+        };
+        let Some(question_kind) = self
+            .notification_history
+            .find_entry_question_kind(selected_notification_id)
+        else {
+            return;
+        };
+        let question_answers = question_kind.list_answers();
+        let chosen_answer = if is_accepting {
+            question_answers.first()
+        } else {
+            question_answers.last()
+        };
+        if let Some(chosen_answer) = chosen_answer {
+            self.answer_question_entry(selected_notification_id, *chosen_answer);
+            self.reveal_selected_notification(mouse_frame);
+        }
+    }
+
     /// Take the download answers queued since the last take, oldest first.
     pub(crate) fn take_download_answers(&mut self) -> Vec<(TransferId, DownloadAnswer)> {
         std::mem::take(&mut self.queued_download_answers)
     }
 
-    /// Whether the history can take one more question about a download offer
+    /// Whether the history can take one more question
     /// ([`NotificationHistory::has_room_for_question`](crate::notification_history::NotificationHistory::has_room_for_question)).
     #[must_use]
     pub(crate) fn has_room_for_question(&self) -> bool {
@@ -407,6 +447,44 @@ impl Client {
         std::mem::take(&mut self.queued_clipboard_read_answers)
     }
 
+    /// Post the question whether the server `server_reference` may act on
+    /// this machine, arriving at `created_at`. The entry queues a toast
+    /// preview while toasts are on and the center is closed.
+    ///
+    /// Example: `desk` posts `Let desk act on this machine? It can open links and
+    /// files, forward its ports, show notifications, and ask for your clipboard
+    /// and ssh agent. Change it later in koshi.kdl.`
+    pub(crate) fn post_remote_action_request_notification(
+        &mut self,
+        server_reference: &str,
+        created_at: SystemTime,
+    ) {
+        let text = format!(
+            "Let {server_reference} act on this machine? It can open links and files, forward its \
+             ports, show notifications, and ask for your clipboard and ssh agent. Change it later \
+             in koshi.kdl."
+        );
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_remote_action_request_entry(
+            &text,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks whether the server may act on this machine.
+    pub(crate) fn remove_remote_action_request_notification(&mut self) {
+        self.notification_history
+            .remove_remote_action_request_entry();
+    }
+
+    /// Take the answer to the question whether the server may act on this
+    /// machine: `Some(true)` for `Allow`, `Some(false)` for `Deny`, and
+    /// `None` when no answer was given since the last take.
+    pub(crate) fn take_remote_action_answer(&mut self) -> Option<bool> {
+        self.answered_can_server_act_on_viewer.take()
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
@@ -414,8 +492,9 @@ impl Client {
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
     /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
     /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
-    /// a clipboard read answer. An answer that the entry's question does not
-    /// offer does nothing.
+    /// a clipboard read answer. `AllowRemoteActions` and `DenyRemoteActions`
+    /// answer whether the server may act on this machine. An answer that the
+    /// entry's question does not offer does nothing.
     fn answer_question_entry(
         &mut self,
         notification_id: NotificationId,
@@ -466,6 +545,14 @@ impl Client {
                 self.answer_clipboard_read_entry(notification_id, ClipboardReadAnswer::Deny);
                 return;
             }
+            QuestionAnswer::AllowRemoteActions => {
+                self.answer_remote_action_entry(notification_id, true);
+                return;
+            }
+            QuestionAnswer::DenyRemoteActions => {
+                self.answer_remote_action_entry(notification_id, false);
+                return;
+            }
         };
         let Some(open_on_viewer_request_id) = self
             .notification_history
@@ -475,6 +562,27 @@ impl Client {
         };
         self.queued_viewer_open_answers
             .push((open_on_viewer_request_id, viewer_open_answer));
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
+    }
+
+    /// Record `can_server_act_on_viewer` as the answer to the question whether
+    /// the server may act on this machine, and remove the entry
+    /// `notification_id` that asks it. Does nothing for an entry about
+    /// anything else.
+    fn answer_remote_action_entry(
+        &mut self,
+        notification_id: NotificationId,
+        can_server_act_on_viewer: bool,
+    ) {
+        if self
+            .notification_history
+            .find_entry_question_kind(notification_id)
+            != Some(QuestionKind::RemoteActions)
+        {
+            return;
+        }
+        self.answered_can_server_act_on_viewer = Some(can_server_act_on_viewer);
         self.notification_history
             .dismiss_merged_entry(notification_id);
     }
@@ -713,7 +821,8 @@ impl Client {
     ///   ([`open_notification_center`](Self::open_notification_center)) with
     ///   the toast's entry selected and in view
     ///   ([`reveal_notification_card`](Self::reveal_notification_card)). A
-    ///   summary toast opens the center with its newest entry selected.
+    ///   summary toast names no entry, and the center then selects a card as
+    ///   any other open does.
     /// - On ` ✕ `, the toast withdraws, and its entry stays in the center.
     /// - On ` ↗ `, the press returns a `FocusPane` for the pane the toast's
     ///   entry is about and this viewer
@@ -815,11 +924,11 @@ impl Client {
     ///   ([`clear_notifications`](Self::clear_notifications)).
     /// - A left press on a card's dismiss button removes that card's entry
     ///   ([`NotificationHistory::dismiss_merged_entry`](crate::notification_history::NotificationHistory::dismiss_merged_entry)),
-    ///   a left press on `Save` or `Decline` of a download offer's card
-    ///   answers the offer and removes the entry, a left press on a card's
-    ///   focus button `↗` closes the center and
-    ///   returns a `FocusPane` for the card's pane and this viewer, and a left
-    ///   press elsewhere on a card selects it. The card is the one
+    ///   a left press on an answer of a question's card, such as `Save` or
+    ///   `Deny`, gives that answer and removes the entry, a left press on a
+    ///   card's focus button `↗` closes the center and returns a `FocusPane`
+    ///   for the card's pane and this viewer, and a left press elsewhere on a
+    ///   card selects it. The card is the one
     ///   `mouse_frame` drew under the press
     ///   ([`handle_notification_card_press`](Self::handle_notification_card_press)).
     /// - A wheel tick over the center scrolls it by `mouse.scroll-lines`
@@ -895,11 +1004,11 @@ impl Client {
     /// under it ([`DrawnNotifications::center_card_rows`]), and return the
     /// actions to send:
     ///
-    /// - A press on that card's dismiss button removes its entry. A download
-    ///   offer's card has none.
-    /// - A press on `Save` or `Decline` of a download offer's card queues
-    ///   that answer for the offer and removes its entry
-    ///   ([`answer_download_entry`](Self::answer_download_entry)).
+    /// - A press on that card's dismiss button removes its entry. A question's
+    ///   card has none.
+    /// - A press on an answer of a question's card, such as `Save` or `Deny`,
+    ///   gives that answer and removes its entry
+    ///   ([`answer_question_entry`](Self::answer_question_entry)).
     /// - A press on that card's focus button `↗` closes the center and
     ///   returns a `FocusPane` for the pane the card's entry is about and
     ///   this viewer, while the session still holds that pane

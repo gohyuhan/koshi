@@ -1013,6 +1013,18 @@ fn core_action_seed_order_kind_scope_and_targets_are_stable() {
             vec![ClientTarget],
         ),
         (
+            "core:accept-selected-question".to_string(),
+            ClientActionKind::AcceptSelectedQuestion,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
+            "core:decline-selected-question".to_string(),
+            ClientActionKind::DeclineSelectedQuestion,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
             "core:upload-pasted-files".to_string(),
             ClientActionKind::UploadPastedFiles,
             Client,
@@ -1357,6 +1369,7 @@ fn core_action_seed_name_snapshot_is_stable() {
     core_action_names.sort();
 
     let expected_core_action_names = vec![
+        "core:accept-selected-question",
         "core:activate-selected-tray-tile",
         "core:begin-floating-pane-move",
         "core:begin-pane-placement",
@@ -1377,6 +1390,7 @@ fn core_action_seed_name_snapshot_is_stable() {
         "core:confirm-pane-placement",
         "core:cycle-pane-placement-span",
         "core:decline-selected-download",
+        "core:decline-selected-question",
         "core:dismiss-selected-notification",
         "core:dock-floating-pane",
         "core:dock-pane",

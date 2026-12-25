@@ -2146,6 +2146,213 @@ fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
     );
 }
 
+/// Each row holds a `koshi.kdl` text, the answer saved for `desk`, and the
+/// text the file holds after it. Saving the same answer again changes nothing.
+#[test]
+fn saving_a_remote_action_answer_edits_only_the_lines_of_its_server() {
+    for (config_text, can_server_act_on_viewer, expected_config_text) in [
+        // No block.
+        (
+            "version 2\n",
+            true,
+            "version 2\n\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+        ),
+        (
+            "version 2\n",
+            false,
+            "version 2\n\nremote-server \"desk\" {\n    allow-remote-actions #false\n}\n",
+        ),
+        // A block with no braces, with empty braces, and on one line.
+        (
+            "version 2\nremote-server \"desk\"\n",
+            true,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" {\n}\n",
+            true,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" {}\n",
+            true,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" { share-sockets \"SSH_AUTH_SOCK\" }\n",
+            true,
+            "version 2\nremote-server \"desk\" { share-sockets \"SSH_AUTH_SOCK\" \n    \
+             allow-remote-actions #true\n    auto-forward-ports #true\n}\n",
+        ),
+        // Comments, other keys and another server stay.
+        (
+            "version 2 // two\n\nremote-server \"lab\" {\n    allow-remote-actions #false\n}\n\n\
+             /* mine */ remote-server \"desk\" {\n    // sockets\n    share-sockets \"DISPLAY\"\n}\n\
+             reduced-motion #true\n",
+            true,
+            "version 2 // two\n\nremote-server \"lab\" {\n    allow-remote-actions #false\n}\n\n\
+             /* mine */ remote-server \"desk\" {\n    // sockets\n    share-sockets \"DISPLAY\"\n    \
+             allow-remote-actions #true\n    auto-forward-ports #true\n}\n\
+             reduced-motion #true\n",
+        ),
+        // A held key takes the new value in its place.
+        (
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions \"yes\" // why\n}\n",
+            false,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #false // why\n}\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" {\n    auto-forward-ports #false\n}\n",
+            true,
+            "version 2\nremote-server \"desk\" {\n    auto-forward-ports #true\n    \
+             allow-remote-actions #true\n}\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             allow-remote-actions #true\n}\n",
+            false,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #false\n    \
+             allow-remote-actions #false\n}\n",
+        ),
+        // Deny leaves the port forwards line.
+        (
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+            false,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #false\n    \
+             auto-forward-ports #true\n}\n",
+        ),
+        // A block name with spaces around it names the same server.
+        (
+            "version 2\nremote-server \" desk \" {\n}\n",
+            false,
+            "version 2\nremote-server \" desk \" {\n    allow-remote-actions #false\n}\n",
+        ),
+        // The line break of the file is kept.
+        (
+            "version 2\r\nremote-server \"desk\" {\r\n}\r\n",
+            true,
+            "version 2\r\nremote-server \"desk\" {\r\n    allow-remote-actions #true\r\n    \
+             auto-forward-ports #true\r\n}\r\n",
+        ),
+        (
+            "version 2\r\n",
+            false,
+            "version 2\r\n\r\nremote-server \"desk\" {\r\n    allow-remote-actions #false\r\n}\r\n",
+        ),
+        // A closing brace in a comment or in disabled children is not the
+        // closing brace of the block.
+        (
+            "version 2\nremote-server \"desk\" {\n} /* } */\n",
+            false,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #false\n} /* } */\n",
+        ),
+        (
+            "version 2\nremote-server \"desk\" {\n} /- {\n}\n",
+            false,
+            "version 2\nremote-server \"desk\" {\n    allow-remote-actions #false\n} /- {\n}\n",
+        ),
+        // A block with two arguments names no server.
+        (
+            "version 2\nremote-server \"desk\" \"x\" {\n}\n",
+            false,
+            "version 2\nremote-server \"desk\" \"x\" {\n}\n\nremote-server \"desk\" {\n    \
+             allow-remote-actions #false\n}\n",
+        ),
+    ] {
+        let config_directory = tempfile::tempdir().expect("a test directory");
+        let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+        fs::write(&config_path, config_text).expect("the file is written");
+
+        for save_count in 1..=2 {
+            save_remote_action_answer_to_config(
+                config_directory.path(),
+                "desk",
+                can_server_act_on_viewer,
+            )
+            .unwrap_or_else(|save_error| panic!("from {config_text:?}: {save_error}"));
+            assert_eq!(
+                fs::read_to_string(&config_path).expect("the file reads"),
+                expected_config_text,
+                "save {save_count} of {can_server_act_on_viewer} from {config_text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn saving_a_remote_action_answer_writes_a_missing_folder_and_escapes_the_name() {
+    let parent_directory = tempfile::tempdir().expect("a test directory");
+    let config_directory = parent_directory.path().join("koshi");
+
+    for save_count in 1..=2 {
+        save_remote_action_answer_to_config(&config_directory, "de\"s\\k", true)
+            .expect("the answer is saved");
+        assert_eq!(
+            fs::read_to_string(config_directory.join(APP_CONFIG_FILE_NAME))
+                .expect("the file reads"),
+            "version 2\n\nremote-server \"de\\\"s\\\\k\" {\n    allow-remote-actions #true\n    \
+             auto-forward-ports #true\n}\n",
+            "save {save_count}"
+        );
+    }
+}
+
+#[test]
+fn saving_a_remote_action_answer_to_a_file_that_is_not_kdl_changes_nothing() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\npane {\n").expect("the file is written");
+
+    let save_error = save_remote_action_answer_to_config(config_directory.path(), "desk", true)
+        .expect_err("the file is not KDL");
+
+    assert_eq!(
+        save_error.to_string(),
+        CliError::Config {
+            detail: format!(
+                "{} is not KDL; add allow-remote-actions by hand",
+                config_path.display()
+            ),
+        }
+        .to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\npane {\n"
+    );
+}
+
+#[test]
+fn adding_a_share_socket_edits_a_block_with_no_braces_and_a_name_with_spaces() {
+    for (config_text, expected_config_text) in [
+        (
+            "version 2\nremote-server \"desk\"\n",
+            "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n",
+        ),
+        (
+            "version 2\nremote-server \" desk \" {\n}\n",
+            "version 2\nremote-server \" desk \" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n",
+        ),
+    ] {
+        let config_directory = tempfile::tempdir().expect("a test directory");
+        let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+        fs::write(&config_path, config_text).expect("the file is written");
+
+        add_share_socket_to_config(config_directory.path(), "desk", "SSH_AUTH_SOCK")
+            .unwrap_or_else(|add_error| panic!("from {config_text:?}: {add_error}"));
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("the file reads"),
+            expected_config_text,
+            "from {config_text:?}"
+        );
+    }
+}
+
 /// `address_text`, such as `192.0.2.20:7654`, as an address.
 fn parse_listen_address(address_text: &str) -> SocketAddr {
     address_text.parse().expect("an address literal")

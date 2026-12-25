@@ -114,6 +114,10 @@ pub enum NotificationSubject {
         /// The number the session gave the request.
         clipboard_read_request_id: u64,
     },
+    /// The question whether the server of this viewer's attachment may act on
+    /// the viewer's machine, not answered yet. Only a viewer's own queue holds
+    /// it.
+    RemoteActionRequest,
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -172,16 +176,17 @@ pub struct NotificationEntry {
     pub repeat_count: u32,
     /// What the entry reports on: `Client` for a join or leave notice,
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
-    /// download this viewer has not answered, `OpenRequest` for an open
-    /// request this viewer has not answered, and `None` for every other
-    /// entry.
+    /// download this viewer has not answered, `OpenRequest`,
+    /// `ViewerSocketRequest`, `ClipboardReadRequest` or
+    /// `RemoteActionRequest` for another question this viewer has not
+    /// answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
 
 impl NotificationEntry {
     /// The pane the entry is about: the `pane_id` of a
-    /// [`NotificationSubject::Pane`] subject, or `None` for an entry about a
-    /// client and an entry with no subject.
+    /// [`NotificationSubject::Pane`] subject, or `None` for an entry about
+    /// anything else and an entry with no subject.
     #[must_use]
     pub fn find_subject_pane_id(&self) -> Option<PaneId> {
         match self.subject {
@@ -191,7 +196,8 @@ impl NotificationEntry {
                 | NotificationSubject::DownloadOffer { .. }
                 | NotificationSubject::OpenRequest { .. }
                 | NotificationSubject::ViewerSocketRequest { .. }
-                | NotificationSubject::ClipboardReadRequest { .. },
+                | NotificationSubject::ClipboardReadRequest { .. }
+                | NotificationSubject::RemoteActionRequest,
             )
             | None => None,
         }
