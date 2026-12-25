@@ -202,40 +202,48 @@ pub struct SavedServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingJoin {
-    /// The one-time secret of the invite code used last.
-    pub invite_secret: ConnectionToken,
-    /// The one-time secrets of the codes used before it that have no answer,
-    /// the newest one first: at most [`MAX_PENDING_INVITE_COUNT`] less one.
-    pub earlier_invite_secrets: Vec<ConnectionToken>,
+    /// The invite code used last.
+    pub newest_invite: PendingInvite,
+    /// The codes used before it that have no answer, the newest one first: at
+    /// most [`MAX_PENDING_INVITE_COUNT`] less one.
+    pub earlier_invites: Vec<PendingInvite>,
     /// The lasting secret this machine made for the join. The server gets its
     /// hash. Every send of this join names the same one.
     pub granted_token: ConnectionToken,
-    /// The addresses, each as `host:port`, that the record gets once the server
-    /// lets this machine in. A dial tries them before that too. Empty for a code
-    /// that saved a new server, whose record holds the addresses of the code.
+}
+
+/// One invite code of a [`PendingJoin`].
+///
+/// Decoding rejects any field it does not know; a misspelled field name is an
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingInvite {
+    /// The one-time secret of the code.
+    pub invite_secret: ConnectionToken,
+    /// The addresses, each as `host:port`, that this code brings to the record:
+    /// at most [`MAX_SERVER_ADDRESS_COUNT`]. A dial tries them while the code is
+    /// pending. The record gets them once the server lets this machine in, and a
+    /// refusal of the code drops them. Empty for a code that saved a new server,
+    /// whose record holds the addresses of the code.
     pub invite_addresses: Vec<String>,
 }
 
 impl PendingJoin {
     /// The one-time secret of every code with no answer, the newest one first.
     pub fn list_invite_secrets(&self) -> impl Iterator<Item = &ConnectionToken> {
-        std::iter::once(&self.invite_secret).chain(&self.earlier_invite_secrets)
+        self.list_invites()
+            .map(|pending_invite| &pending_invite.invite_secret)
     }
 
-    /// Drop the code with `answered_invite_secret`, and give whether a code is
-    /// left. When it is the only code, nothing is dropped. A code that is not
-    /// here drops nothing.
-    fn remove_invite_secret(&mut self, answered_invite_secret: &ConnectionToken) -> bool {
-        if self.invite_secret != *answered_invite_secret {
-            self.earlier_invite_secrets
-                .retain(|invite_secret| invite_secret != answered_invite_secret);
-            return true;
-        }
-        if self.earlier_invite_secrets.is_empty() {
-            return false;
-        }
-        self.invite_secret = self.earlier_invite_secrets.remove(0);
-        true
+    /// Every code with no answer, the newest one first.
+    fn list_invites(&self) -> impl Iterator<Item = &PendingInvite> {
+        std::iter::once(&self.newest_invite).chain(&self.earlier_invites)
+    }
+
+    /// Every code with no answer, the newest one first, taken out of the join.
+    fn into_invites(self) -> impl Iterator<Item = PendingInvite> {
+        std::iter::once(self.newest_invite).chain(self.earlier_invites)
     }
 }
 
@@ -244,6 +252,8 @@ impl PendingJoin {
 pub struct InviteAnswer {
     /// The one-time secret of the code.
     pub invite_secret: ConnectionToken,
+    /// The address the answer came from, one of the addresses that were dialled.
+    pub reached_address: String,
     /// What the server answered.
     pub join_settlement: JoinSettlement,
 }
@@ -253,9 +263,7 @@ pub struct InviteAnswer {
 pub enum JoinSettlement {
     /// The server admits `granted_token`.
     Granted {
-        /// The address that answered, one of the addresses of the server.
-        reached_address: String,
-        /// When it answered.
+        /// When the server answered.
         granted_at: SystemTime,
     },
     /// This machine used the code before, and the server still admits the
@@ -276,40 +284,59 @@ impl SavedServer {
             .is_some_and(|pending_join| pending_join.granted_token == self.connection_token)
     }
 
-    /// The addresses in the order a dial tries them: `last_reached_address`
-    /// first while `server_addresses` holds it, then the `invite_addresses` of a
-    /// pending join, then the others as the user gave them. At most
-    /// [`MAX_SERVER_ADDRESS_COUNT`].
+    /// The addresses in the order a dial tries them, each one once:
+    /// `last_reached_address` first while `server_addresses` holds it, then the
+    /// `invite_addresses` of every code of a pending join, the newest code first,
+    /// then the others as the user gave them. None is left out, so a server with
+    /// a pending join can give more than [`MAX_SERVER_ADDRESS_COUNT`].
     ///
     /// Example — `192.0.2.20:7654` and `100.101.102.103:7654`, last reached at
     /// the second one, gives `100.101.102.103:7654`, then `192.0.2.20:7654`.
     #[must_use]
     pub fn list_addresses_in_dial_order(&self) -> Vec<String> {
-        let held_reached_address = self
-            .last_reached_address
-            .iter()
-            .filter(|reached_address| self.server_addresses.has_address(reached_address));
         let invite_addresses = self
             .pending_join
             .iter()
-            .flat_map(|pending_join| &pending_join.invite_addresses);
-        merge_addresses(
-            held_reached_address
+            .flat_map(PendingJoin::list_invites)
+            .flat_map(|pending_invite| &pending_invite.invite_addresses);
+        list_different_addresses(
+            self.find_held_reached_address()
+                .into_iter()
                 .chain(invite_addresses)
                 .chain(self.server_addresses.list_addresses()),
         )
     }
 
-    /// Drop the code with `answered_invite_secret` from the pending join. No join is
-    /// pending once its last code is dropped.
-    fn drop_answered_invite(&mut self, answered_invite_secret: &ConnectionToken) {
-        let is_code_left = self
-            .pending_join
-            .as_mut()
-            .is_some_and(|pending_join| pending_join.remove_invite_secret(answered_invite_secret));
-        if !is_code_left {
-            self.pending_join = None;
+    /// `last_reached_address` while `server_addresses` holds it.
+    fn find_held_reached_address(&self) -> Option<&String> {
+        self.last_reached_address
+            .as_ref()
+            .filter(|reached_address| self.server_addresses.has_address(reached_address))
+    }
+
+    /// Take the code with `invite_secret` out of the pending join, and give the
+    /// addresses it brought. No join is pending once its last code is out. A code
+    /// that is not pending takes nothing out and gives no address.
+    fn remove_pending_invite(&mut self, invite_secret: &ConnectionToken) -> Vec<String> {
+        let Some(pending_join) = self.pending_join.take() else {
+            return Vec::new();
+        };
+        let granted_token = pending_join.granted_token.clone();
+        let (removed_invites, mut waiting_invites): (Vec<PendingInvite>, Vec<PendingInvite>) =
+            pending_join
+                .into_invites()
+                .partition(|pending_invite| pending_invite.invite_secret == *invite_secret);
+        if !waiting_invites.is_empty() {
+            self.pending_join = Some(PendingJoin {
+                newest_invite: waiting_invites.remove(0),
+                earlier_invites: waiting_invites,
+                granted_token,
+            });
         }
+        removed_invites
+            .into_iter()
+            .flat_map(|removed_invite| removed_invite.invite_addresses)
+            .collect()
     }
 
     /// Whether this server presents `certificate_fingerprint` and holds
@@ -520,10 +547,11 @@ impl ServerStore {
     /// every other record stays as it is, until the server answers
     /// ([`settle_pending_join`](Self::settle_pending_join)). `typed_address`, an
     /// address of the server as `host:port`, and the addresses of the code wait in
-    /// `invite_addresses`. A join that is pending in the record already keeps its
-    /// `granted_token`, and its codes and its addresses come behind the new ones,
-    /// cut to [`MAX_PENDING_INVITE_COUNT`] codes and [`MAX_SERVER_ADDRESS_COUNT`]
-    /// addresses.
+    /// the `invite_addresses` of the code. A join that is pending in the record
+    /// already keeps its `granted_token`, and its codes come behind the new one, cut
+    /// to [`MAX_PENDING_INVITE_COUNT`] codes. Each code keeps its own addresses. A
+    /// code that is pending already becomes the newest one, and the addresses it had
+    /// come behind the ones given now.
     ///
     /// With no such record, a new one is added at `current_time`. Its name is the
     /// host name of the code, else the host part of its first address. When
@@ -579,21 +607,16 @@ impl ServerStore {
                 saved_server
             }
             None => {
-                let granted_token = ConnectionToken::generate();
+                let pending_join = build_next_pending_join(None, &invite_code.invite_secret, &[]);
                 SavedServer {
                     server_name: Some(self.find_free_server_name(&invite_code.get_server_name())),
                     server_addresses: ServerAddresses(merge_addresses(invite_addresses.iter())),
                     last_reached_address: None,
-                    connection_token: granted_token.clone(),
+                    connection_token: pending_join.granted_token.clone(),
                     certificate_fingerprint: Some(invite_code.certificate_fingerprint.clone()),
                     added_at: current_time,
                     last_used_at: None,
-                    pending_join: Some(PendingJoin {
-                        invite_secret: invite_code.invite_secret.clone(),
-                        earlier_invite_secrets: Vec::new(),
-                        granted_token,
-                        invite_addresses: Vec::new(),
-                    }),
+                    pending_join: Some(pending_join),
                 }
             }
         };
@@ -630,15 +653,24 @@ impl ServerStore {
     ///   is pending any more.
     /// - [`JoinSettlement::EarlierSecretStands`]: the record keeps its secret,
     ///   and the code is dropped.
-    /// - [`JoinSettlement::Refused`]: the code is dropped. A record that the join
-    ///   saved leaves the store with its last code. Every other record keeps its
-    ///   secret and its addresses.
+    /// - [`JoinSettlement::Refused`]: the code is dropped with its addresses. When
+    ///   the answer came from one of them, that address goes to the newest code that
+    ///   is still pending. A record that the join saved leaves the store with its
+    ///   last code. Every other record keeps its secret and its addresses.
     ///
-    /// After the first two, the record holds the addresses
-    /// [`SavedServer::list_addresses_in_dial_order`] gives, then the ones of every
-    /// other record with its certificate fingerprint, cut to
-    /// [`MAX_SERVER_ADDRESS_COUNT`]. Those other records leave the store, and the
-    /// record moves to the end.
+    /// After the first two, the record holds these addresses, cut to
+    /// [`MAX_SERVER_ADDRESS_COUNT`]:
+    ///
+    /// 1. its last reached address,
+    /// 2. the addresses of the answered code,
+    /// 3. its other addresses,
+    /// 4. the addresses of every other record with its certificate fingerprint,
+    /// 5. after a grant, the addresses of the codes that were still pending.
+    ///
+    /// The address the answer came from is always one of them, in the last place
+    /// when the cut leaves it out. It is not added when neither the record nor a
+    /// code that is pending holds it any more. The other records with the
+    /// certificate fingerprint leave the store, and the record moves to the end.
     ///
     /// A record that already holds `granted_token` with no join pending was
     /// settled by another koshi: it is given as it is. `None` when the store
@@ -675,10 +707,19 @@ impl ServerStore {
         }
         let saved_server = &mut self.saved_servers[saved_server_index];
         let is_saved_by_join = saved_server.is_saved_by_pending_join();
-        saved_server.drop_answered_invite(&invite_answer.invite_secret);
-        if is_saved_by_join && saved_server.pending_join.is_none() {
-            self.saved_servers.remove(saved_server_index);
-            return None;
+        let refused_addresses = saved_server.remove_pending_invite(&invite_answer.invite_secret);
+        match &mut saved_server.pending_join {
+            Some(pending_join) if refused_addresses.contains(&invite_answer.reached_address) => {
+                let waiting_addresses = &mut pending_join.newest_invite.invite_addresses;
+                *waiting_addresses = merge_addresses(
+                    std::iter::once(&invite_answer.reached_address).chain(&*waiting_addresses),
+                );
+            }
+            None if is_saved_by_join => {
+                self.saved_servers.remove(saved_server_index);
+                return None;
+            }
+            _ => {}
         }
         Some(saved_server.clone())
     }
@@ -694,7 +735,18 @@ impl ServerStore {
         invite_answer: InviteAnswer,
     ) -> SavedServer {
         let mut admitted_server = self.saved_servers.remove(saved_server_index);
-        let mut machine_addresses = admitted_server.list_addresses_in_dial_order();
+        let reached_address = invite_answer.reached_address;
+        let is_reached_address_held = admitted_server
+            .list_addresses_in_dial_order()
+            .contains(&reached_address);
+        let mut machine_addresses: Vec<String> = admitted_server
+            .find_held_reached_address()
+            .cloned()
+            .into_iter()
+            .collect();
+        machine_addresses
+            .extend(admitted_server.remove_pending_invite(&invite_answer.invite_secret));
+        machine_addresses.extend_from_slice(admitted_server.server_addresses.list_addresses());
         self.saved_servers.retain(|other_server| {
             let is_same_machine =
                 other_server.certificate_fingerprint == admitted_server.certificate_fingerprint;
@@ -703,21 +755,59 @@ impl ServerStore {
             }
             !is_same_machine
         });
-        admitted_server.server_addresses =
-            ServerAddresses(merge_addresses(machine_addresses.iter()));
-        admitted_server.drop_answered_invite(&invite_answer.invite_secret);
-        if let JoinSettlement::Granted {
-            reached_address,
-            granted_at,
-        } = invite_answer.join_settlement
-        {
-            admitted_server.pending_join = None;
+        if let JoinSettlement::Granted { granted_at } = invite_answer.join_settlement {
+            let waiting_invites = admitted_server
+                .pending_join
+                .take()
+                .into_iter()
+                .flat_map(PendingJoin::into_invites);
+            machine_addresses
+                .extend(waiting_invites.flat_map(|pending_invite| pending_invite.invite_addresses));
             admitted_server.connection_token = granted_token.clone();
-            admitted_server.last_reached_address = Some(reached_address);
+            admitted_server.last_reached_address = Some(reached_address.clone());
             admitted_server.last_used_at = Some(granted_at);
         }
+        let mut server_addresses = merge_addresses(machine_addresses.iter());
+        if is_reached_address_held && !server_addresses.contains(&reached_address) {
+            server_addresses.truncate(MAX_SERVER_ADDRESS_COUNT - 1);
+            server_addresses.push(reached_address);
+        }
+        admitted_server.server_addresses = ServerAddresses(server_addresses);
         self.saved_servers.push(admitted_server.clone());
         admitted_server
+    }
+
+    /// Drop the addresses that `previous_server` holds and `updated_server` does not
+    /// from every pending code of the server with the certificate fingerprint of
+    /// `updated_server`. The codes stay pending.
+    ///
+    /// Example — a code with `192.0.2.20:7654` and `desk.local:7654` is pending.
+    /// The user replaces `192.0.2.20:7654` with `100.101.102.103:7654`. The code
+    /// then holds `desk.local:7654` alone.
+    ///
+    /// The store is not written; the caller does that.
+    pub fn remove_replaced_invite_addresses(
+        &mut self,
+        previous_server: &SavedServer,
+        updated_server: &SavedServer,
+    ) {
+        let pending_joins = self
+            .saved_servers
+            .iter_mut()
+            .filter(|saved_server| {
+                saved_server.certificate_fingerprint == updated_server.certificate_fingerprint
+            })
+            .filter_map(|saved_server| saved_server.pending_join.as_mut());
+        for pending_join in pending_joins {
+            for pending_invite in std::iter::once(&mut pending_join.newest_invite)
+                .chain(&mut pending_join.earlier_invites)
+            {
+                pending_invite.invite_addresses.retain(|invite_address| {
+                    !previous_server.server_addresses.has_address(invite_address)
+                        || updated_server.server_addresses.has_address(invite_address)
+                });
+            }
+        }
     }
 
     /// Drop the saved server `server_reference` names, returning its record.
@@ -865,50 +955,53 @@ impl std::fmt::Display for ServerNameTakenError {
 /// The first [`MAX_SERVER_ADDRESS_COUNT`] different addresses of
 /// `server_addresses`.
 fn merge_addresses<'a>(server_addresses: impl Iterator<Item = &'a String>) -> Vec<String> {
-    let mut merged_addresses: Vec<String> = Vec::new();
-    for server_address in server_addresses {
-        if merged_addresses.len() < MAX_SERVER_ADDRESS_COUNT
-            && !merged_addresses.contains(server_address)
-        {
-            merged_addresses.push(server_address.clone());
-        }
-    }
+    let mut merged_addresses = list_different_addresses(server_addresses);
+    merged_addresses.truncate(MAX_SERVER_ADDRESS_COUNT);
     merged_addresses
 }
 
+/// The addresses of `server_addresses` in their order, each one once.
+fn list_different_addresses<'a>(server_addresses: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut different_addresses: Vec<String> = Vec::new();
+    for server_address in server_addresses {
+        if !different_addresses.contains(server_address) {
+            different_addresses.push(server_address.clone());
+        }
+    }
+    different_addresses
+}
+
 /// The join of a saved server after one more code, with `invite_secret` and
-/// `invite_addresses`, is used there. The codes and the addresses of
-/// `previous_join`, the join that is pending in the record, come behind the new
-/// ones, and its `granted_token` stays. With no `previous_join`, `granted_token`
-/// is new.
+/// `invite_addresses`, is used there. The other codes of `previous_join`, the join
+/// that is pending in the record, come behind the new one with their addresses, and
+/// its `granted_token` stays. When the code is in `previous_join` too, the addresses
+/// it had there come behind `invite_addresses`. With no `previous_join`,
+/// `granted_token` is new.
 fn build_next_pending_join(
     previous_join: Option<PendingJoin>,
     invite_secret: &ConnectionToken,
     invite_addresses: &[String],
 ) -> PendingJoin {
-    let Some(previous_join) = previous_join else {
-        return PendingJoin {
-            invite_secret: invite_secret.clone(),
-            earlier_invite_secrets: Vec::new(),
-            granted_token: ConnectionToken::generate(),
-            invite_addresses: merge_addresses(invite_addresses.iter()),
-        };
+    let granted_token = match &previous_join {
+        Some(previous_join) => previous_join.granted_token.clone(),
+        None => ConnectionToken::generate(),
     };
-    let earlier_invite_secrets = previous_join
-        .list_invite_secrets()
-        .filter(|earlier_invite_secret| *earlier_invite_secret != invite_secret)
-        .take(MAX_PENDING_INVITE_COUNT - 1)
-        .cloned()
-        .collect();
+    let (same_invites, mut earlier_invites): (Vec<PendingInvite>, Vec<PendingInvite>) =
+        previous_join
+            .into_iter()
+            .flat_map(PendingJoin::into_invites)
+            .partition(|pending_invite| pending_invite.invite_secret == *invite_secret);
+    earlier_invites.truncate(MAX_PENDING_INVITE_COUNT - 1);
+    let same_invite_addresses = same_invites
+        .iter()
+        .flat_map(|same_invite| &same_invite.invite_addresses);
     PendingJoin {
-        invite_secret: invite_secret.clone(),
-        earlier_invite_secrets,
-        invite_addresses: merge_addresses(
-            invite_addresses
-                .iter()
-                .chain(&previous_join.invite_addresses),
-        ),
-        granted_token: previous_join.granted_token,
+        newest_invite: PendingInvite {
+            invite_secret: invite_secret.clone(),
+            invite_addresses: merge_addresses(invite_addresses.iter().chain(same_invite_addresses)),
+        },
+        earlier_invites,
+        granted_token,
     }
 }
 

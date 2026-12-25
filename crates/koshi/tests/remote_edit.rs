@@ -22,7 +22,8 @@ use common::{
 use koshi_core::command::CliExitCode;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
-    resolve_server_store_path, PendingJoin, SavedServer, ServerAddresses, ServerStore,
+    resolve_server_store_path, PendingInvite, PendingJoin, SavedServer, ServerAddresses,
+    ServerStore,
 };
 use koshi_ipc::remote_wire::{RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
 
@@ -293,16 +294,27 @@ fn remote_edit_names_every_address_that_failed_and_saves_only_after_a_yes() {
 #[test]
 fn remote_edit_of_a_server_whose_join_is_pending_changes_the_addresses_and_dials_nothing() {
     let home_directory = build_short_test_directory();
-    let pending_server = SavedServer {
+    let build_pending_server = |server_address: &str, invite_addresses: &[&str]| SavedServer {
         pending_join: Some(PendingJoin {
-            invite_secret: ConnectionToken::from_secret("ab".repeat(32)),
-            earlier_invite_secrets: Vec::new(),
+            newest_invite: PendingInvite {
+                invite_secret: ConnectionToken::from_secret("ab".repeat(32)),
+                invite_addresses: invite_addresses
+                    .iter()
+                    .map(|invite_address| (*invite_address).to_string())
+                    .collect(),
+            },
+            earlier_invites: Vec::new(),
             granted_token: ConnectionToken::from_secret("cd".repeat(32)),
-            invite_addresses: Vec::new(),
         }),
-        ..build_saved_server("work", "127.0.0.1:1".to_string(), Some("0".repeat(64)))
+        ..build_saved_server("work", server_address.to_string(), Some("0".repeat(64)))
     };
-    write_saved_server_store(home_directory.path(), vec![pending_server.clone()]);
+    write_saved_server_store(
+        home_directory.path(),
+        vec![build_pending_server(
+            "127.0.0.1:1",
+            &["127.0.0.1:1", "127.0.0.1:3"],
+        )],
+    );
 
     let edit_output = run_edit_with_answers(home_directory.path(), "work", "\n127.0.0.1:2\n");
 
@@ -319,10 +331,8 @@ fn remote_edit_of_a_server_whose_join_is_pending_changes_the_addresses_and_dials
     );
     assert_eq!(
         load_saved_servers(home_directory.path()),
-        vec![SavedServer {
-            server_addresses: ServerAddresses::from_single_address("127.0.0.1:2".to_string()),
-            ..pending_server
-        }]
+        vec![build_pending_server("127.0.0.1:2", &["127.0.0.1:3"])],
+        "the code loses the replaced address and keeps the other one"
     );
 }
 

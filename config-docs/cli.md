@@ -1479,7 +1479,10 @@ desk-home is the same machine as desk. Once desk lets this machine in, desk-home
 Saved desk. Run `koshi join --remote desk` to open its sessions.
 ```
 
-A refused code changes no saved server.
+A refused code changes no saved server. Each code keeps its own addresses until
+that machine answers it. When it refuses one code and takes another, the saved
+server gets no address that only the refused code has, except the one where that
+machine answered.
 
 `--remote <ADDRESS>` beside `--invite` gives one more address where that machine
 answers, as `host:port`. Use it when none of the addresses in the code reaches the
@@ -1608,11 +1611,13 @@ updated work at 192.0.2.20:7654, 100.101.102.103:7654.
 ```
 
 With one address, the `answered` line is left out. A server whose join waits for
-its answer is not dialled, and the join still waits. An address given twice, a 17th
-address, and an address that is not `host:port` are refused, and the question is
-asked again. Two machines can have the same address on two networks, such as
-`192.168.1.10:7654` at home and at the office. An address of another saved server
-is refused only when that server has the same certificate or none.
+its answer is not dialled, and the join still waits. An address that the answer
+leaves out leaves its waiting codes too, so the join does not bring it back. An
+address given twice, a 17th address, and an address that is not `host:port` are
+refused, and the question is asked again. Two machines can have the same address on
+two networks, such as `192.168.1.10:7654` at home and at the office. An address of
+another saved server is refused only when that server has the same certificate or
+none.
 
 If the server does not pass the check, the last question is whether to save the
 change anyway:

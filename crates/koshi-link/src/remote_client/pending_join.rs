@@ -218,16 +218,23 @@ pub(super) fn request_join(
     let mut newest_refusal = None;
     let mut has_standing_secret = false;
     for invite_secret in pending_join.list_invite_secrets() {
-        let join_settlement = match send_invite_secret(
+        let invite_answer = match send_invite_secret(
             saved_server,
             pending_join,
             invite_secret,
             dial_deadline.saturating_duration_since(Instant::now()),
         ) {
-            Ok(join_settlement) => join_settlement,
-            Err(InviteRequestError::CodeRefused(refusal)) => {
+            Ok(invite_answer) => invite_answer,
+            Err(InviteRequestError::CodeRefused {
+                reached_address,
+                refusal,
+            }) => {
                 newest_refusal.get_or_insert(refusal);
-                JoinSettlement::Refused
+                InviteAnswer {
+                    invite_secret: invite_secret.clone(),
+                    reached_address,
+                    join_settlement: JoinSettlement::Refused,
+                }
             }
             Err(InviteRequestError::JoinFailed(join_error)) => {
                 return JoinRequestOutcome {
@@ -236,12 +243,12 @@ pub(super) fn request_join(
                 }
             }
         };
-        let is_granted = matches!(join_settlement, JoinSettlement::Granted { .. });
-        has_standing_secret |= join_settlement == JoinSettlement::EarlierSecretStands;
-        invite_answers.push(InviteAnswer {
-            invite_secret: invite_secret.clone(),
-            join_settlement,
-        });
+        let is_granted = matches!(
+            invite_answer.join_settlement,
+            JoinSettlement::Granted { .. }
+        );
+        has_standing_secret |= invite_answer.join_settlement == JoinSettlement::EarlierSecretStands;
+        invite_answers.push(invite_answer);
         if is_granted {
             return JoinRequestOutcome {
                 invite_answers,
@@ -260,7 +267,12 @@ pub(super) fn request_join(
 /// Why one send of one code gave this machine nothing.
 enum InviteRequestError {
     /// The code lets this machine in no more.
-    CodeRefused(CliError),
+    CodeRefused {
+        /// The address the refusal came from.
+        reached_address: String,
+        /// What a person reads for it.
+        refusal: CliError,
+    },
     /// The code can still work, and no other code is sent.
     JoinFailed(JoinRequestError),
 }
@@ -275,7 +287,7 @@ fn send_invite_secret(
     pending_join: &PendingJoin,
     invite_secret: &ConnectionToken,
     dial_timeout: Duration,
-) -> Result<JoinSettlement, InviteRequestError> {
+) -> Result<InviteAnswer, InviteRequestError> {
     let build_unanswered_error = |dial_error: DialError| {
         InviteRequestError::JoinFailed(JoinRequestError::Unanswered(dial_error))
     };
@@ -304,38 +316,43 @@ fn send_invite_secret(
         || {},
     )
     .map_err(|ipc_error| build_unanswered_error(classify_dial_failure(ipc_error, &server_label)))?;
-    match opened_connection.opening_answer {
-        RemoteServerFrame::InviteRedeemed { .. } => Ok(JoinSettlement::Granted {
-            reached_address: opened_connection.reached_address,
+    let reached_address = opened_connection.reached_address;
+    let join_settlement = match opened_connection.opening_answer {
+        RemoteServerFrame::InviteRedeemed { .. } => JoinSettlement::Granted {
             granted_at: SystemTime::now(),
-        }),
+        },
         RemoteServerFrame::InviteRefused {
             invite_refusal: InviteRefusal::EarlierGrantStands,
-        } => Ok(JoinSettlement::EarlierSecretStands),
+        } => JoinSettlement::EarlierSecretStands,
         RemoteServerFrame::InviteRefused {
             invite_refusal: InviteRefusal::JoinNotSaved,
-        } => Err(InviteRequestError::JoinFailed(JoinRequestError::Refused(
-            build_join_refusal(&InviteRefusal::JoinNotSaved, &server_label),
-        ))),
-        RemoteServerFrame::InviteRefused { invite_refusal } => Err(
-            InviteRequestError::CodeRefused(build_join_refusal(&invite_refusal, &server_label)),
-        ),
-        unexpected_answer => {
-            let dial_error = match validate_remote_server_answer(
-                &opened_connection.reached_address,
-                &unexpected_answer,
-            ) {
-                Err(dial_error) => dial_error,
-                Ok(()) => DialError::Refused(CliError::Runtime {
-                    detail: format_unexpected_remote_answer(
-                        &opened_connection.reached_address,
-                        "Welcome",
-                    ),
-                }),
-            };
-            Err(build_unanswered_error(dial_error))
+        } => {
+            return Err(InviteRequestError::JoinFailed(JoinRequestError::Refused(
+                build_join_refusal(&InviteRefusal::JoinNotSaved, &server_label),
+            )))
         }
-    }
+        RemoteServerFrame::InviteRefused { invite_refusal } => {
+            return Err(InviteRequestError::CodeRefused {
+                reached_address,
+                refusal: build_join_refusal(&invite_refusal, &server_label),
+            })
+        }
+        unexpected_answer => {
+            let dial_error =
+                match validate_remote_server_answer(&reached_address, &unexpected_answer) {
+                    Err(dial_error) => dial_error,
+                    Ok(()) => DialError::Refused(CliError::Runtime {
+                        detail: format_unexpected_remote_answer(&reached_address, "Welcome"),
+                    }),
+                };
+            return Err(build_unanswered_error(dial_error));
+        }
+    };
+    Ok(InviteAnswer {
+        invite_secret: invite_secret.clone(),
+        reached_address,
+        join_settlement,
+    })
 }
 
 /// What a person reads for `invite_refusal` from the server `server_label`.

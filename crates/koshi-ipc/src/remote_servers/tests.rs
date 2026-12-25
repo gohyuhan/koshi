@@ -1179,6 +1179,17 @@ fn build_invite_code(
     }
 }
 
+/// The code with `invite_secret` that brings `invite_addresses`.
+fn build_pending_invite(invite_secret: &str, invite_addresses: &[&str]) -> PendingInvite {
+    PendingInvite {
+        invite_secret: ConnectionToken::from_secret(invite_secret),
+        invite_addresses: invite_addresses
+            .iter()
+            .map(|invite_address| (*invite_address).to_string())
+            .collect(),
+    }
+}
+
 /// The join that is pending in `saved_server`.
 fn get_pending_join(saved_server: &SavedServer) -> PendingJoin {
     saved_server
@@ -1187,27 +1198,28 @@ fn get_pending_join(saved_server: &SavedServer) -> PendingJoin {
         .expect("a join is pending in the record")
 }
 
-/// Apply `join_settlement` as the answer to the code used last in the pending
-/// join of `waiting_server`.
+/// Apply `join_settlement`, which came from `reached_address`, as the answer to the
+/// code used last in the pending join of `waiting_server`.
 fn settle_newest_code(
     store: &mut ServerStore,
     waiting_server: &SavedServer,
+    reached_address: &str,
     join_settlement: JoinSettlement,
 ) -> Option<SavedServer> {
     let pending_join = get_pending_join(waiting_server);
     store.settle_pending_join(
         &pending_join.granted_token,
         InviteAnswer {
-            invite_secret: pending_join.invite_secret,
+            invite_secret: pending_join.newest_invite.invite_secret,
+            reached_address: reached_address.to_string(),
             join_settlement,
         },
     )
 }
 
-/// A grant that `reached_address` answered 701 seconds after the epoch.
-fn build_grant_from(reached_address: &str) -> JoinSettlement {
+/// A grant given 701 seconds after the epoch.
+fn build_grant() -> JoinSettlement {
     JoinSettlement::Granted {
-        reached_address: reached_address.to_string(),
         granted_at: build_timestamp(701),
     }
 }
@@ -1243,10 +1255,9 @@ fn a_join_of_an_unknown_machine_saves_a_new_server_that_waits_for_its_answer() {
             added_at: build_timestamp(700),
             last_used_at: None,
             pending_join: Some(PendingJoin {
-                invite_secret: ConnectionToken::from_secret("code"),
-                earlier_invite_secrets: Vec::new(),
+                newest_invite: build_pending_invite("code", &[]),
+                earlier_invites: Vec::new(),
                 granted_token,
-                invite_addresses: Vec::new(),
             }),
         }
     );
@@ -1277,13 +1288,12 @@ fn a_join_of_a_saved_machine_adds_the_addresses_of_the_code_once_it_is_granted()
         saved_server,
         SavedServer {
             pending_join: Some(PendingJoin {
-                invite_secret: ConnectionToken::from_secret("code"),
-                earlier_invite_secrets: Vec::new(),
+                newest_invite: build_pending_invite(
+                    "code",
+                    &["192.0.2.20:7654", "192.0.2.99:7654"]
+                ),
+                earlier_invites: Vec::new(),
                 granted_token: pending_join.granted_token.clone(),
-                invite_addresses: vec![
-                    "192.0.2.20:7654".to_string(),
-                    "192.0.2.99:7654".to_string(),
-                ],
             }),
             ..known_server.clone()
         }
@@ -1295,11 +1305,8 @@ fn a_join_of_a_saved_machine_adds_the_addresses_of_the_code_once_it_is_granted()
         ["old.local:7654", "192.0.2.20:7654", "192.0.2.99:7654"]
     );
 
-    let settled_server = settle_newest_code(
-        &mut store,
-        &saved_server,
-        build_grant_from("192.0.2.20:7654"),
-    );
+    let settled_server =
+        settle_newest_code(&mut store, &saved_server, "192.0.2.20:7654", build_grant());
 
     let expected_server = SavedServer {
         server_addresses: build_server_addresses(&[
@@ -1400,10 +1407,7 @@ fn build_store_with_three_records_of_one_machine() -> ServerStore {
 
 #[test]
 fn a_granted_join_makes_the_records_of_one_machine_one_record_with_every_address() {
-    for join_settlement in [
-        build_grant_from("192.0.2.20:7654"),
-        JoinSettlement::EarlierSecretStands,
-    ] {
+    for join_settlement in [build_grant(), JoinSettlement::EarlierSecretStands] {
         let mut store = build_store_with_three_records_of_one_machine();
         let other_machine = store.saved_servers[3].clone();
         let waiting_server = store.save_pending_join(
@@ -1412,8 +1416,13 @@ fn a_granted_join_makes_the_records_of_one_machine_one_record_with_every_address
             build_timestamp(1_000),
         );
 
-        let settled_server = settle_newest_code(&mut store, &waiting_server, join_settlement)
-            .expect("the record is still saved");
+        let settled_server = settle_newest_code(
+            &mut store,
+            &waiting_server,
+            "192.0.2.20:7654",
+            join_settlement,
+        )
+        .expect("the record is still saved");
 
         assert_eq!(settled_server.server_name.as_deref(), Some("desk-tailnet"));
         assert_eq!(
@@ -1446,7 +1455,12 @@ fn a_refused_join_leaves_every_record_of_the_machine_with_its_secret_and_its_add
         build_timestamp(1_000),
     );
 
-    settle_newest_code(&mut store, &waiting_server, JoinSettlement::Refused);
+    settle_newest_code(
+        &mut store,
+        &waiting_server,
+        "laptop.local:7654",
+        JoinSettlement::Refused,
+    );
 
     assert_eq!(store.saved_servers, expected_servers);
 }
@@ -1500,16 +1514,19 @@ fn a_granted_join_cuts_the_address_list_to_sixteen_and_drops_the_oldest_ones() {
         "198.51.100.1:7654".to_string(),
         "198.51.100.2:7654".to_string(),
     ];
-    expected_addresses.extend_from_slice(&old_addresses[..13]);
+    expected_addresses.extend_from_slice(&old_addresses[..15]);
     assert_eq!(
         waiting_server.list_addresses_in_dial_order(),
-        expected_addresses
+        expected_addresses,
+        "a dial of a pending join tries every address"
     );
+    expected_addresses.truncate(16);
 
     let settled_server = settle_newest_code(
         &mut store,
         &waiting_server,
-        build_grant_from("198.51.100.1:7654"),
+        "198.51.100.1:7654",
+        build_grant(),
     )
     .expect("the record is still saved");
 
@@ -1535,7 +1552,8 @@ fn a_join_does_not_bring_back_an_address_the_user_removed() {
     let settled_server = settle_newest_code(
         &mut store,
         &waiting_server,
-        build_grant_from("192.0.2.20:7654"),
+        "192.0.2.20:7654",
+        build_grant(),
     )
     .expect("the record is still saved");
 
@@ -1564,10 +1582,9 @@ fn a_new_code_for_a_waiting_join_keeps_its_lasting_secret_and_its_earlier_code()
         assert_eq!(
             get_pending_join(&saved_server),
             PendingJoin {
-                invite_secret: ConnectionToken::from_secret("second code"),
-                earlier_invite_secrets: vec![ConnectionToken::from_secret("first code")],
+                newest_invite: build_pending_invite("second code", &["192.0.2.30:7654"]),
+                earlier_invites: vec![build_pending_invite("first code", &[])],
                 granted_token: first_join.granted_token.clone(),
-                invite_addresses: vec!["192.0.2.30:7654".to_string()],
             }
         );
         assert!(saved_server.is_saved_by_pending_join());
@@ -1629,9 +1646,13 @@ fn a_refused_code_leaves_the_grant_of_another_code_that_is_still_sent() {
             build_timestamp(700),
         );
 
-        let refused_server =
-            settle_newest_code(&mut store, &second_waiting_server, JoinSettlement::Refused)
-                .expect("the first code is still pending");
+        let refused_server = settle_newest_code(
+            &mut store,
+            &second_waiting_server,
+            "laptop.local:7654",
+            JoinSettlement::Refused,
+        )
+        .expect("the first code is still pending");
         assert_eq!(
             get_pending_join(&refused_server)
                 .list_invite_secrets()
@@ -1645,7 +1666,8 @@ fn a_refused_code_leaves_the_grant_of_another_code_that_is_still_sent() {
         let settled_server = settle_newest_code(
             &mut store,
             &first_waiting_server,
-            build_grant_from("192.0.2.20:7654"),
+            "192.0.2.20:7654",
+            build_grant(),
         )
         .expect("the record is still saved");
 
@@ -1672,7 +1694,12 @@ fn the_refusal_of_an_earlier_code_keeps_the_code_used_last() {
         build_timestamp(700),
     );
 
-    settle_newest_code(&mut store, &first_waiting_server, JoinSettlement::Refused);
+    settle_newest_code(
+        &mut store,
+        &first_waiting_server,
+        "laptop.local:7654",
+        JoinSettlement::Refused,
+    );
 
     assert_eq!(
         get_pending_join(&store.saved_servers[0])
@@ -1737,7 +1764,8 @@ fn a_granted_join_puts_its_secret_and_the_address_that_answered_in_the_record() 
         let settled_server = settle_newest_code(
             &mut store,
             &waiting_server,
-            build_grant_from("desk.local:7654"),
+            "desk.local:7654",
+            build_grant(),
         );
 
         let expected_server = SavedServer {
@@ -1752,7 +1780,12 @@ fn a_granted_join_puts_its_secret_and_the_address_that_answered_in_the_record() 
         assert_eq!(store.saved_servers, vec![expected_server.clone()]);
 
         assert_eq!(
-            settle_newest_code(&mut store, &waiting_server, JoinSettlement::Refused),
+            settle_newest_code(
+                &mut store,
+                &waiting_server,
+                "laptop.local:7654",
+                JoinSettlement::Refused
+            ),
             Some(expected_server.clone()),
             "another koshi settled this join"
         );
@@ -1772,6 +1805,7 @@ fn a_join_whose_earlier_secret_stands_leaves_the_record_as_it_was_before_the_joi
     let settled_server = settle_newest_code(
         &mut store,
         &waiting_server,
+        "laptop.local:7654",
         JoinSettlement::EarlierSecretStands,
     );
 
@@ -1786,7 +1820,12 @@ fn a_refused_join_removes_the_server_it_saved_and_keeps_a_server_with_an_earlier
     let mut empty_store = ServerStore::new();
     let new_server = empty_store.save_pending_join(&invite_code, None, build_timestamp(700));
     assert_eq!(
-        settle_newest_code(&mut empty_store, &new_server, JoinSettlement::Refused),
+        settle_newest_code(
+            &mut empty_store,
+            &new_server,
+            "laptop.local:7654",
+            JoinSettlement::Refused
+        ),
         None
     );
     assert_eq!(empty_store.saved_servers, Vec::new());
@@ -1795,7 +1834,12 @@ fn a_refused_join_removes_the_server_it_saved_and_keeps_a_server_with_an_earlier
     let known_server = known_store.save_pending_join(&invite_code, None, build_timestamp(700));
     let expected_server = build_saved_server(Some("work"), "laptop.local:7654");
     assert_eq!(
-        settle_newest_code(&mut known_store, &known_server, JoinSettlement::Refused),
+        settle_newest_code(
+            &mut known_store,
+            &known_server,
+            "laptop.local:7654",
+            JoinSettlement::Refused
+        ),
         Some(expected_server.clone())
     );
     assert_eq!(known_store.saved_servers, vec![expected_server]);
@@ -1815,7 +1859,8 @@ fn the_answer_to_a_join_that_left_the_store_changes_nothing() {
         settle_newest_code(
             &mut store,
             &waiting_server,
-            build_grant_from("192.0.2.20:7654"),
+            "192.0.2.20:7654",
+            build_grant(),
         ),
         None
     );
@@ -1844,4 +1889,322 @@ fn a_waiting_join_reads_back_from_the_file_and_prints_no_secret() {
     let granted_token = get_pending_join(&waiting_server).granted_token;
     assert!(!described_server.contains("the one-time secret"));
     assert!(!described_server.contains(granted_token.expose_secret()));
+}
+
+/// The addresses `192.0.2.0:7654` to `192.0.2.15:7654`.
+fn list_sixteen_addresses() -> Vec<String> {
+    (0..16)
+        .map(|address_number| format!("192.0.2.{address_number}:7654"))
+        .collect()
+}
+
+/// A code with the sixteen addresses of [`list_sixteen_addresses`].
+fn build_sixteen_address_code(invite_secret: &str) -> InviteCode {
+    let invite_hosts: Vec<String> = (0..16)
+        .map(|address_number| format!("192.0.2.{address_number}"))
+        .collect();
+    let invite_hosts: Vec<&str> = invite_hosts.iter().map(String::as_str).collect();
+    build_invite_code(None, &invite_hosts, invite_secret)
+}
+
+#[test]
+fn a_refused_code_takes_its_addresses_away_and_the_other_code_keeps_its_own() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![build_saved_server(Some("desk"), "old.local:7654")];
+    let first_waiting_server = store.save_pending_join(
+        &build_invite_code(None, &["100.101.102.103"], "first code"),
+        None,
+        build_timestamp(700),
+    );
+    let second_waiting_server = store.save_pending_join(
+        &build_sixteen_address_code("second code"),
+        None,
+        build_timestamp(700),
+    );
+    let mut expected_dial_addresses = list_sixteen_addresses();
+    expected_dial_addresses.push("100.101.102.103:7654".to_string());
+    expected_dial_addresses.push("old.local:7654".to_string());
+    assert_eq!(
+        second_waiting_server.list_addresses_in_dial_order(),
+        expected_dial_addresses
+    );
+
+    settle_newest_code(
+        &mut store,
+        &second_waiting_server,
+        "old.local:7654",
+        JoinSettlement::Refused,
+    );
+    let settled_server = settle_newest_code(
+        &mut store,
+        &first_waiting_server,
+        "old.local:7654",
+        build_grant(),
+    )
+    .expect("the record is still saved");
+
+    assert_eq!(
+        settled_server.server_addresses.list_addresses(),
+        ["100.101.102.103:7654", "old.local:7654"]
+    );
+}
+
+/// Only the refused code has `desk.local:7654`, and the machine answers there.
+#[test]
+fn the_address_that_refused_a_code_stays_with_the_code_that_still_waits() {
+    for (first_settlement, expected_addresses) in [
+        (
+            build_grant(),
+            vec!["desk.local:7654", "192.0.2.30:7654", "192.0.2.99:7654"],
+        ),
+        (JoinSettlement::Refused, vec!["192.0.2.99:7654"]),
+    ] {
+        let mut store = ServerStore::new();
+        store.saved_servers = vec![build_saved_server(Some("desk"), "192.0.2.99:7654")];
+        let first_waiting_server = store.save_pending_join(
+            &build_invite_code(None, &["192.0.2.30"], "first code"),
+            None,
+            build_timestamp(700),
+        );
+        let second_waiting_server = store.save_pending_join(
+            &build_invite_code(None, &["192.0.2.40", "desk.local"], "second code"),
+            None,
+            build_timestamp(700),
+        );
+
+        let refused_server = settle_newest_code(
+            &mut store,
+            &second_waiting_server,
+            "desk.local:7654",
+            JoinSettlement::Refused,
+        )
+        .expect("the first code is still pending");
+        assert_eq!(
+            get_pending_join(&refused_server).newest_invite,
+            build_pending_invite("first code", &["desk.local:7654", "192.0.2.30:7654"])
+        );
+        let settled_server = settle_newest_code(
+            &mut store,
+            &first_waiting_server,
+            "desk.local:7654",
+            first_settlement,
+        )
+        .expect("the record is still saved");
+
+        assert_eq!(
+            settled_server.server_addresses.list_addresses(),
+            expected_addresses
+        );
+        assert_eq!(settled_server.pending_join, None);
+    }
+}
+
+#[test]
+fn a_grant_puts_the_addresses_of_the_codes_that_still_waited_last() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![build_saved_server(Some("desk"), "old.local:7654")];
+    let first_waiting_server = store.save_pending_join(
+        &build_invite_code(None, &["100.101.102.103"], "first code"),
+        None,
+        build_timestamp(700),
+    );
+    store.save_pending_join(
+        &build_sixteen_address_code("second code"),
+        None,
+        build_timestamp(700),
+    );
+
+    let settled_server = settle_newest_code(
+        &mut store,
+        &first_waiting_server,
+        "old.local:7654",
+        build_grant(),
+    )
+    .expect("the record is still saved");
+
+    let mut expected_addresses = vec![
+        "100.101.102.103:7654".to_string(),
+        "old.local:7654".to_string(),
+    ];
+    expected_addresses.extend_from_slice(&list_sixteen_addresses()[..14]);
+    assert_eq!(
+        settled_server.server_addresses.list_addresses(),
+        expected_addresses
+    );
+    assert_eq!(settled_server.pending_join, None);
+}
+
+#[test]
+fn the_cut_to_sixteen_addresses_keeps_the_one_the_grant_came_from() {
+    let mut store = ServerStore::new();
+    store.saved_servers.push(SavedServer {
+        server_addresses: ServerAddresses::try_from(list_sixteen_addresses())
+            .expect("sixteen addresses are allowed"),
+        ..build_saved_server(Some("desk"), "192.0.2.0:7654")
+    });
+    let waiting_server = store.save_pending_join(
+        &build_invite_code(None, &["198.51.100.1", "198.51.100.2"], "code"),
+        None,
+        build_timestamp(700),
+    );
+
+    let settled_server = settle_newest_code(
+        &mut store,
+        &waiting_server,
+        "192.0.2.15:7654",
+        build_grant(),
+    )
+    .expect("the record is still saved");
+
+    let mut expected_addresses = vec![
+        "198.51.100.1:7654".to_string(),
+        "198.51.100.2:7654".to_string(),
+    ];
+    expected_addresses.extend_from_slice(&list_sixteen_addresses()[..13]);
+    expected_addresses.push("192.0.2.15:7654".to_string());
+    assert_eq!(
+        settled_server.server_addresses.list_addresses(),
+        expected_addresses
+    );
+}
+
+#[test]
+fn a_code_whose_earlier_secret_stands_leaves_the_addresses_of_the_other_code_pending() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![build_saved_server(Some("desk"), "old.local:7654")];
+    store.save_pending_join(
+        &build_invite_code(None, &["192.0.2.30", "192.0.2.31"], "first code"),
+        None,
+        build_timestamp(700),
+    );
+    let second_waiting_server = store.save_pending_join(
+        &build_invite_code(None, &["192.0.2.40"], "second code"),
+        None,
+        build_timestamp(700),
+    );
+
+    let settled_server = settle_newest_code(
+        &mut store,
+        &second_waiting_server,
+        "192.0.2.31:7654",
+        JoinSettlement::EarlierSecretStands,
+    )
+    .expect("the record is still saved");
+
+    assert_eq!(
+        settled_server.server_addresses.list_addresses(),
+        ["192.0.2.40:7654", "old.local:7654", "192.0.2.31:7654"]
+    );
+    assert_eq!(
+        get_pending_join(&settled_server).newest_invite,
+        build_pending_invite("first code", &["192.0.2.30:7654", "192.0.2.31:7654"])
+    );
+}
+
+#[test]
+fn a_code_used_again_keeps_the_address_typed_with_it_before() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![build_saved_server(Some("desk"), "old.local:7654")];
+    let invite_code = build_invite_code(None, &["192.0.2.20"], "code");
+    store.save_pending_join(
+        &invite_code,
+        Some("desk.example.com:7654"),
+        build_timestamp(700),
+    );
+
+    let waiting_server = store.save_pending_join(&invite_code, None, build_timestamp(800));
+
+    let pending_join = get_pending_join(&waiting_server);
+    assert_eq!(
+        pending_join.newest_invite,
+        build_pending_invite("code", &["192.0.2.20:7654", "desk.example.com:7654"])
+    );
+    assert_eq!(pending_join.earlier_invites, Vec::new());
+}
+
+/// The user replaces `192.0.2.20:7654` in one of two records of one machine. The
+/// other record has the pending codes.
+#[test]
+fn a_replaced_address_leaves_every_code_of_its_machine_and_a_grant_from_it_does_not_save_it() {
+    let mut store = ServerStore::new();
+    let previous_server = build_server_at(Some("home"), &["192.0.2.20:7654", "home.local:7654"]);
+    store.saved_servers = vec![
+        previous_server.clone(),
+        SavedServer {
+            last_used_at: Some(build_timestamp(400)),
+            ..build_saved_server(Some("desk"), "old.local:7654")
+        },
+    ];
+    for invite_secret in ["first code", "second code"] {
+        store.save_pending_join(
+            &build_invite_code(
+                None,
+                &["192.0.2.20", "home.local", "192.0.2.30"],
+                invite_secret,
+            ),
+            None,
+            build_timestamp(700),
+        );
+    }
+    let updated_server =
+        build_server_at(Some("home"), &["100.101.102.103:7654", "home.local:7654"]);
+    store.saved_servers[0] = updated_server.clone();
+
+    store.remove_replaced_invite_addresses(&previous_server, &updated_server);
+
+    let waiting_server = store.saved_servers[1].clone();
+    let pending_join = get_pending_join(&waiting_server);
+    let kept_addresses = ["home.local:7654", "192.0.2.30:7654"];
+    assert_eq!(
+        pending_join.newest_invite,
+        build_pending_invite("second code", &kept_addresses)
+    );
+    assert_eq!(
+        pending_join.earlier_invites,
+        [build_pending_invite("first code", &kept_addresses)]
+    );
+    let settled_server = settle_newest_code(
+        &mut store,
+        &waiting_server,
+        "192.0.2.20:7654",
+        build_grant(),
+    )
+    .expect("the record is still saved");
+    let expected_addresses = [
+        "home.local:7654",
+        "192.0.2.30:7654",
+        "old.local:7654",
+        "100.101.102.103:7654",
+    ];
+    assert_eq!(
+        settled_server.server_addresses.list_addresses(),
+        expected_addresses
+    );
+    assert_eq!(
+        settled_server.list_addresses_in_dial_order(),
+        expected_addresses
+    );
+    assert_eq!(store.saved_servers, vec![settled_server]);
+}
+
+#[test]
+fn a_replaced_address_stays_in_a_code_of_another_machine() {
+    let mut store = ServerStore::new();
+    store.saved_servers = vec![build_saved_server(Some("desk"), "old.local:7654")];
+    let waiting_server = store.save_pending_join(
+        &build_invite_code(None, &["192.0.2.20"], "code"),
+        None,
+        build_timestamp(700),
+    );
+    let build_other_machine = |server_address: &str| SavedServer {
+        certificate_fingerprint: Some("cd".repeat(32)),
+        ..build_saved_server(Some("office"), server_address)
+    };
+
+    store.remove_replaced_invite_addresses(
+        &build_other_machine("192.0.2.20:7654"),
+        &build_other_machine("192.0.2.21:7654"),
+    );
+
+    assert_eq!(store.saved_servers, vec![waiting_server]);
 }

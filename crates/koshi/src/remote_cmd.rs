@@ -106,7 +106,8 @@ pub fn run_remote_command(command: &RemoteCommand) -> Result<(), CliError> {
 /// and addresses are free to keep. It goes back once every answer has settled,
 /// and nothing is written before that.
 ///
-/// A server whose join is pending is not checked, and the join stays pending.
+/// A server whose join is pending is not checked, and the join stays pending. An
+/// address that the answer leaves out is no address of its codes any more.
 ///
 /// The saved server on disk must still hold the name, the addresses, the secret
 /// and the fingerprint it held when the questions opened, or nothing is written.
@@ -212,8 +213,10 @@ fn find_unchanged_saved_server(
 /// `replaced_server_reference` names.
 ///
 /// The replaced saved server leaves before the checks, so `saved_server` may keep
-/// its name and its addresses. A refusal leaves `server_store` as it was. The
-/// store is not written; the caller does that.
+/// its name and its addresses. An address that only the replaced saved server
+/// holds leaves the pending invite codes of that machine too
+/// ([`ServerStore::remove_replaced_invite_addresses`]). A refusal leaves
+/// `server_store` as it was. The store is not written; the caller does that.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when `replaced_server_reference` names no saved
@@ -226,7 +229,7 @@ fn replace_saved_server(
     saved_server: &SavedServer,
 ) -> Result<(), CliError> {
     let mut updated_server_store = server_store.clone();
-    find_saved_server(server_store, replaced_server_reference)?;
+    let replaced_server = find_saved_server(server_store, replaced_server_reference)?;
     updated_server_store.forget_saved_server(replaced_server_reference);
     if let Some(server_name) = saved_server.server_name.as_deref() {
         validate_server_name_available(&updated_server_store, server_name)?;
@@ -243,6 +246,7 @@ fn replace_saved_server(
         .map_err(|taken| CliError::InvalidArgs {
             detail: taken.to_string(),
         })?;
+    updated_server_store.remove_replaced_invite_addresses(replaced_server, saved_server);
     *server_store = updated_server_store;
     Ok(())
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::{PendingJoin, SavedServer, ServerAddresses};
+use koshi_ipc::remote_servers::{PendingInvite, PendingJoin, SavedServer, ServerAddresses};
 
 use crate::cli::{Cli, CliCommand, OutputFormat};
 
@@ -184,10 +184,12 @@ fn a_listing_says_which_server_has_not_answered_the_join() {
     let mut waiting_server = build_two_saved_server_records().remove(0);
     waiting_server.last_used_at = None;
     waiting_server.pending_join = Some(PendingJoin {
-        invite_secret: ConnectionToken::from_secret("c0de"),
-        earlier_invite_secrets: Vec::new(),
+        newest_invite: PendingInvite {
+            invite_secret: ConnectionToken::from_secret("c0de"),
+            invite_addresses: Vec::new(),
+        },
+        earlier_invites: Vec::new(),
         granted_token: ConnectionToken::from_secret("f00d"),
-        invite_addresses: Vec::new(),
     });
 
     assert_eq!(

@@ -653,6 +653,41 @@ fn a_refused_code_joins_with_an_earlier_code_that_still_waits() {
 }
 
 #[test]
+fn a_join_saves_the_address_that_answered_when_only_a_refused_code_has_it() {
+    let (server_address, certificate_fingerprint) =
+        spawn_scripted_remote_server(vec![vec![CODE_ENDED], vec![INVITE_REDEEMED]].into_iter());
+    let closed_port = find_unassigned_port(&[Ipv4Addr::LOCALHOST.into()]);
+    let closed_address = format!("{}:{closed_port}", Ipv4Addr::LOCALHOST);
+    let joining_home = build_short_test_directory();
+    write_server_with_waiting_codes(
+        joining_home.path(),
+        &closed_address,
+        &[&build_stand_in_code(
+            &closed_address,
+            &certificate_fingerprint,
+        )],
+    );
+
+    assert_eq!(
+        run_piped_join(
+            joining_home.path(),
+            &format_code(&build_stand_in_code(
+                &server_address,
+                &certificate_fingerprint
+            ))
+        ),
+        build_joined_output("work")
+    );
+
+    assert_eq!(
+        load_saved_server(joining_home.path())
+            .server_addresses
+            .list_addresses(),
+        [server_address, closed_address]
+    );
+}
+
+#[test]
 fn a_connection_sends_every_waiting_code_until_the_server_takes_one() {
     for listing_arguments in [
         &["list-sessions", "--remote", "work"][..],

@@ -2,7 +2,7 @@
 //! that no server answers.
 
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::ServerAddresses;
+use koshi_ipc::remote_servers::{PendingInvite, ServerAddresses};
 
 use super::*;
 
@@ -10,10 +10,12 @@ use super::*;
 /// saved as `desk`.
 fn build_waiting_server(certificate_fingerprint: Option<String>) -> (SavedServer, PendingJoin) {
     let pending_join = PendingJoin {
-        invite_secret: ConnectionToken::from_secret("the one-time secret"),
-        earlier_invite_secrets: Vec::new(),
+        newest_invite: PendingInvite {
+            invite_secret: ConnectionToken::from_secret("the one-time secret"),
+            invite_addresses: Vec::new(),
+        },
+        earlier_invites: Vec::new(),
         granted_token: ConnectionToken::from_secret("the lasting secret"),
-        invite_addresses: Vec::new(),
     };
     let saved_server = SavedServer {
         server_name: Some("desk".to_string()),

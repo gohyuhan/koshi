@@ -17,7 +17,8 @@ use koshi_ipc::forward_stream::{
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
-    resolve_server_store_path, PendingJoin, SavedServer, ServerAddresses, ServerStore,
+    resolve_server_store_path, PendingInvite, PendingJoin, SavedServer, ServerAddresses,
+    ServerStore,
 };
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
 use koshi_ipc::tls::{
@@ -895,10 +896,12 @@ fn a_call_ends_at_its_deadline_while_a_server_with_a_pending_join_does_not_answe
                 .to_string(),
         ),
         pending_join: Some(PendingJoin {
-            invite_secret: ConnectionToken::generate(),
-            earlier_invite_secrets: Vec::new(),
+            newest_invite: PendingInvite {
+                invite_secret: ConnectionToken::generate(),
+                invite_addresses: Vec::new(),
+            },
+            earlier_invites: Vec::new(),
             granted_token: ConnectionToken::generate(),
-            invite_addresses: Vec::new(),
         }),
         ..make_saved_server(Some(TEST_FINGERPRINT.to_string()))
     };
