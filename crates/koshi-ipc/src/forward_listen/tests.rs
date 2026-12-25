@@ -2,7 +2,7 @@
 //! taken ports, and Unix socket modes.
 
 use std::io::Read;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -622,17 +622,20 @@ fn is_ipv6_loopback_available() -> bool {
 
 #[test]
 fn a_wildcard_listeners_threads_end_on_stop_and_the_port_binds_again() {
-    let listen_port = find_unassigned_port(&[Ipv4Addr::UNSPECIFIED.into()]);
+    let mut wildcard_addresses = vec![IpAddr::from(Ipv4Addr::UNSPECIFIED)];
+    if is_ipv6_loopback_available() {
+        wildcard_addresses.push(Ipv6Addr::UNSPECIFIED.into());
+    }
+    let listen_port = find_unassigned_port(&wildcard_addresses);
     let listen_end = ForwardListenEnd::Tcp {
         bind_address: Some("*".to_string()),
         port: listen_port,
     };
     let bound_listener = bind_forward_listen_end(&listen_end).expect("bind the wildcard");
     let accept_sources = bound_listener.into_accept_sources();
-    let expected_family_count = if is_ipv6_loopback_available() { 2 } else { 1 };
     assert_eq!(
         accept_sources.len(),
-        expected_family_count,
+        wildcard_addresses.len(),
         "a wildcard binds one socket per available family"
     );
     let signal = ForwardListenerSignal::new();

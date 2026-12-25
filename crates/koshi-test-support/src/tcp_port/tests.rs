@@ -33,6 +33,30 @@ fn a_port_with_a_listener_is_not_free() {
     assert!(!is_port_free(Ipv4Addr::LOCALHOST.into(), held_port));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_port_with_a_listener_on_one_address_is_not_free_at_every_address() {
+    // Linux gives the machine every address of 127.0.0.0/8. Other systems give
+    // it 127.0.0.1 only.
+    let held_address = if cfg!(target_os = "linux") {
+        Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let held_listener =
+        TcpListener::bind((held_address, 0)).expect("the operating system gives a port");
+    let held_port = held_listener
+        .local_addr()
+        .expect("the listener has an address")
+        .port();
+
+    assert!(!is_port_free(Ipv4Addr::UNSPECIFIED.into(), held_port));
+    assert_eq!(
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, held_port)).is_ok(),
+        !cfg!(target_os = "linux")
+    );
+}
+
 /// A program that starts gets a copy of every open socket of this process until its
 /// own code runs.
 #[cfg(unix)]

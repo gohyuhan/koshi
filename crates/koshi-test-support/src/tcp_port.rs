@@ -4,7 +4,7 @@
 use std::net::TcpListener;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use std::{io::ErrorKind, net::TcpStream, time::Duration};
 
 /// The first port [`find_unassigned_port`] can give.
@@ -14,8 +14,8 @@ const FIRST_UNASSIGNED_PORT: u16 = 20_000;
 const UNASSIGNED_PORT_COUNT: u16 = 10_000;
 
 /// A port from 20000 to 29999 that is free on each of `listen_addresses`. No
-/// two calls in this process give the same port. On Unix this function opens no
-/// socket on the port.
+/// two calls in this process give the same port. On Unix this function never
+/// listens on the port.
 ///
 /// The default range an operating system takes a port from for a bind to port
 /// `0` and for an outgoing connection starts at 32768 on Linux and at 49152 on
@@ -47,15 +47,41 @@ pub fn find_unassigned_port(listen_addresses: &[IpAddr]) -> u16 {
     }
 }
 
+/// Whether a socket with `SO_REUSEADDR` binds to `port` at `listen_address`. It
+/// does not listen, and closes at once. `0.0.0.0` and `::` stand for every
+/// address of this machine: with a listener on `127.0.0.2:20000`, port 20000 is
+/// free at `127.0.0.1` and not free at `0.0.0.0`.
+#[cfg(target_os = "linux")]
+fn is_port_free(listen_address: IpAddr, port: u16) -> bool {
+    use rustix::net::{bind, socket_with, sockopt, AddressFamily, SocketFlags, SocketType};
+
+    let address_family = match listen_address {
+        IpAddr::V4(_) => AddressFamily::INET,
+        IpAddr::V6(_) => AddressFamily::INET6,
+    };
+    socket_with(
+        address_family,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .and_then(|probe_socket| {
+        sockopt::set_socket_reuseaddr(&probe_socket, true)?;
+        bind(&probe_socket, &SocketAddr::new(listen_address, port))
+    })
+    .is_ok()
+}
+
 /// How long [`is_port_free`] waits for an answer to its connection.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 const CONNECT_WAIT_DURATION: Duration = Duration::from_millis(250);
 
 /// Whether nothing answers a connection to `port` at `listen_address`, an address
 /// of this machine: the connection is refused, or a firewall drops it and
 /// [`CONNECT_WAIT_DURATION`] ends. `0.0.0.0` and `::` stand for the loopback
-/// address.
-#[cfg(unix)]
+/// address. A listener on one other address does not stop a bind to `0.0.0.0`
+/// or `::` on these systems.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn is_port_free(listen_address: IpAddr, port: u16) -> bool {
     let connect_result = TcpStream::connect_timeout(
         &SocketAddr::new(listen_address, port),

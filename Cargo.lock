@@ -1518,6 +1518,7 @@ dependencies = [
  "koshi-ipc",
  "koshi-pty",
  "libc",
+ "rustix",
  "serde_json",
  "tempfile",
  "uuid",
