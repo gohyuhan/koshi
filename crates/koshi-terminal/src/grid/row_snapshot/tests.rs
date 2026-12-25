@@ -645,3 +645,22 @@ fn a_row_snapshot_stays_at_its_size() {
     // struct stays at 72 bytes.
     assert_eq!(std::mem::size_of::<RowSnapshot>(), 72);
 }
+
+#[test]
+fn a_row_rebuilt_with_cells_changes_those_cells_alone() {
+    let row_cells = vec![
+        Cell::from_character('a', 1, Style::default()),
+        Cell::from_character('b', 1, Style::default()),
+        build_fragment_cell(9),
+    ];
+    let row_snapshot = RowSnapshot::from_row_cells(&row_cells, SOFT_ROW_METADATA, Vec::new());
+    let replacement_cell = Cell::from_character('c', 1, Style::default());
+
+    let rebuilt_row =
+        row_snapshot.rebuild_with_cells(&[(1, replacement_cell.clone()), (3, Cell::build_blank())]);
+
+    let expected_cells = vec![row_cells[0].clone(), replacement_cell, row_cells[2].clone()];
+    assert_eq!(rebuilt_row.decode_row_cells(), expected_cells);
+    assert_eq!(rebuilt_row.get_row_metadata(), SOFT_ROW_METADATA);
+    assert_eq!(rebuilt_row.list_image_cells().len(), 1);
+}

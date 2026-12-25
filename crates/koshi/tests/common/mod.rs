@@ -5,6 +5,8 @@
 //! a test pane runs.
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
+//! [`link_relay`] delays, holds or drops the bytes between a viewer and the
+//! router's remote port.
 //! `terminal_client` runs a `koshi` command on a pseudo terminal.
 //! [`RouterStartedByClient`] ends a router that such a command started.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
@@ -22,6 +24,7 @@
 #![allow(dead_code)]
 
 pub mod in_process_session;
+pub mod link_relay;
 pub mod session_connection;
 #[cfg(unix)]
 pub mod terminal_client;
@@ -40,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use koshi::session_end::list_pane_holder_records;
 use koshi_core::ids::SessionId;
-use koshi_core::process::{ShellKind, SpawnSpec};
+use koshi_core::process::{PtySize, ShellKind, SpawnSpec};
 use koshi_host::process_tree;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
@@ -58,6 +61,7 @@ use koshi_ipc::router::{
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fixtures::start_program_process;
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1048,6 +1052,13 @@ impl TerminalOutput {
             .lock()
             .expect("the terminal output lock")
             .clone()
+    }
+
+    /// The screen of a terminal of `terminal_size` that read every byte.
+    pub fn build_terminal_screen(&self, terminal_size: PtySize) -> TerminalEngine {
+        let mut terminal_engine = TerminalEngine::from_pty_size(terminal_size);
+        let _device_query_replies = terminal_engine.process_pty_output(&self.read_output_bytes());
+        terminal_engine
     }
 
     /// Wait until the bytes satisfy `is_expected_output`, for [`WAIT_DURATION`] at

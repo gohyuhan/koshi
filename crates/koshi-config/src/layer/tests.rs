@@ -938,6 +938,26 @@ fn max_frames_per_second_folds_onto_the_viewer_side_only() {
 }
 
 #[test]
+fn local_echo_folds_onto_the_viewer_side_only() {
+    let config_layer = PartialKoshiConfig {
+        local_echo: Some(LocalEchoMode::Never),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        merge_client(ClientConfig::default(), vec![config_layer.clone()]),
+        ClientConfig {
+            local_echo: LocalEchoMode::Never,
+            ..ClientConfig::default()
+        }
+    );
+    assert_eq!(
+        merge_server(ServerConfig::default(), vec![config_layer]),
+        ServerConfig::default()
+    );
+}
+
+#[test]
 fn remote_reconnect_folds_onto_the_viewer_side_only() {
     // The built-in default: with no `koshi.kdl`, a viewer reconnects by
     // itself.

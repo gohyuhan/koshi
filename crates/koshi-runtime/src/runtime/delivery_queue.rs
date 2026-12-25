@@ -19,9 +19,10 @@
 //! [`DeliveryReceiver`] is the writing thread's end, and it takes deliveries
 //! from the head, oldest first. [`DeliveryReceiver::recv_paced`] holds a
 //! frame at the head while the writing thread may send no frame, and gives
-//! back each paint report as it arrives. [`PaintReporter`] is the end of the
-//! connection's reading thread: it records the last painted update the
-//! client reported.
+//! back each paint report and each round trip request as it arrives.
+//! [`ReadingThreadReporter`] is the end of the connection's reading thread: it
+//! records the last painted update the client reported, and the last round
+//! trip request it sent.
 //!
 //! [`DeliverySender::request_frame_taken_notice`] asks the writing thread to
 //! say when it took the frame with a given frame number, and
@@ -53,6 +54,7 @@ pub fn create_delivery_queue(capacity: usize) -> (DeliverySender, DeliveryReceiv
             is_sender_closed: false,
             is_receiver_closed: false,
             painted_update_report: None,
+            round_trip_request_id: None,
             queued_frame_count: 0,
             taken_frame_count: 0,
             frame_taken_notice_frame_number: None,
@@ -84,6 +86,9 @@ pub enum PacedReceive {
     Delivery(Delivery),
     /// The client reported a paint. The report is taken.
     PaintedUpdateReported(PaintedUpdateReport),
+    /// The client asked for a round trip answer in the request with this
+    /// `request_id`. The request is taken.
+    RoundTripRequested(u64),
     /// The session is ending: the ending notice is raised.
     SessionEnding,
     /// The deadline passed first.
@@ -97,7 +102,8 @@ pub enum PacedReceive {
 struct SharedDeliveryQueue {
     queue_state: Mutex<DeliveryQueueState>,
     /// Notified on each change a waiting receiver acts on: a delivery put on
-    /// the queue, a paint report, the sender's drop, and a wake.
+    /// the queue, a paint report, a round trip request, the sender's drop, and
+    /// a wake.
     queue_changed: Condvar,
 }
 
@@ -114,6 +120,9 @@ struct DeliveryQueueState {
     is_receiver_closed: bool,
     /// The newest paint report the receiver has not taken.
     painted_update_report: Option<PaintedUpdateReport>,
+    /// The `request_id` of the newest round trip request the receiver has not
+    /// taken.
+    round_trip_request_id: Option<u64>,
     /// How many frames and resync snapshots were put on the queue at a place
     /// of their own: the frame number of the newest one.
     queued_frame_count: u64,
@@ -305,10 +314,10 @@ impl DeliveryReceiver {
     }
 
     /// The reporter that the connection's reading thread records paint
-    /// reports with.
+    /// reports and round trip requests with.
     #[must_use]
-    pub fn create_paint_reporter(&self) -> PaintReporter {
-        PaintReporter {
+    pub fn create_reading_thread_reporter(&self) -> ReadingThreadReporter {
+        ReadingThreadReporter {
             shared_queue: Arc::clone(&self.shared_queue),
         }
     }
@@ -317,17 +326,18 @@ impl DeliveryReceiver {
     /// or with no end when `deadline` is `None`. In this order:
     ///
     /// 1. a paint report that waits: it is taken;
-    /// 2. a raised `ending_notice`;
-    /// 3. the delivery at the head: a frame or a resync snapshot is taken only
+    /// 2. a round trip request that waits: it is taken;
+    /// 3. a raised `ending_notice`;
+    /// 4. the delivery at the head: a frame or a resync snapshot is taken only
     ///    while `is_frame_allowed` is `true` or the sender is gone, and every
     ///    other delivery is taken at once. A frame that waits holds every
     ///    delivery behind it;
-    /// 4. an empty queue whose sender is gone;
-    /// 5. the deadline.
+    /// 5. an empty queue whose sender is gone;
+    /// 6. the deadline.
     ///
-    /// A delivery put on the queue, a paint report, the sender's drop and
-    /// [`DeliverySender::wake_receiver`] end the wait, and the list is read
-    /// again. A replaced frame does not end the wait.
+    /// A delivery put on the queue, a paint report, a round trip request, the
+    /// sender's drop and [`DeliverySender::wake_receiver`] end the wait, and the
+    /// list is read again. A replaced frame does not end the wait.
     pub fn recv_paced(
         &self,
         deadline: Option<Instant>,
@@ -338,6 +348,9 @@ impl DeliveryReceiver {
         loop {
             if let Some(painted_update_report) = queue_state.painted_update_report.take() {
                 return PacedReceive::PaintedUpdateReported(painted_update_report);
+            }
+            if let Some(request_id) = queue_state.round_trip_request_id.take() {
+                return PacedReceive::RoundTripRequested(request_id);
             }
             if ending_notice.get_session_ending().is_some() {
                 return PacedReceive::SessionEnding;
@@ -384,13 +397,13 @@ impl Drop for DeliveryReceiver {
 }
 
 /// The reading thread's end of a delivery queue: it records the client's
-/// paint reports for the writing thread.
+/// paint reports and round trip requests for the writing thread.
 #[derive(Debug, Clone)]
-pub struct PaintReporter {
+pub struct ReadingThreadReporter {
     shared_queue: Arc<SharedDeliveryQueue>,
 }
 
-impl PaintReporter {
+impl ReadingThreadReporter {
     /// Record `painted_update_report`, and wake the writing thread. A report
     /// that waits keeps its place when it names a higher update.
     ///
@@ -407,6 +420,14 @@ impl PaintReporter {
         if is_newest_report {
             queue_state.painted_update_report = Some(painted_update_report);
         }
+        self.shared_queue.queue_changed.notify_all();
+    }
+
+    /// Record the round trip request `request_id`, and wake the writing
+    /// thread. It takes the place of a request that waits.
+    pub fn report_round_trip_request(&self, request_id: u64) {
+        let mut queue_state = self.shared_queue.lock_queue_state();
+        queue_state.round_trip_request_id = Some(request_id);
         self.shared_queue.queue_changed.notify_all();
     }
 }

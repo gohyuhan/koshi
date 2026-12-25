@@ -52,8 +52,11 @@
 //! `remote-link-timeout-ms` while it waits for the session's answer to its
 //! `Attach`. Once joined, it sends `AttachAnswerReceived` at once, and its
 //! next request goes up at once too: a `Ping` on the first link, the size
-//! report on each link it gets back. A `Ping` then
-//! follows every third of `remote-link-timeout-ms` after the last one. The
+//! report on each link it gets back, followed by a `Ping`. A `Ping` then
+//! follows every third of `remote-link-timeout-ms` after the last one. While
+//! `local-echo` is not `never` and no answer is waited for, that `Ping` is a
+//! `MeasureRoundTrip`, and the time until its answer is the round trip that
+//! `local-echo "auto"` reads. The
 //! session writes a `Pong` whenever it has written the viewer nothing for a
 //! third of `remote-link-timeout-ms`. A viewer that reads nothing on the link
 //! for `remote-link-timeout-ms` counts the link as dropped. A write to the
@@ -261,6 +264,7 @@ use koshi_link::remote_client::{
 };
 use koshi_link::router_client::{self, submit_router_request};
 use koshi_link::talk;
+use local_echo::{LocalEcho, PredictedEcho};
 use pane_download::{EndedDownloadAttempt, PaneDownload};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
@@ -268,6 +272,7 @@ mod automatic_forward;
 mod clipboard_copy;
 mod clipboard_read_request;
 mod forward_worker;
+mod local_echo;
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
 pub mod paint;
@@ -987,6 +992,11 @@ struct Screen<B: Backend> {
     native_retry_at: Option<Instant>,
     /// The cell dimensions reported by the outer terminal.
     cell_size: Option<PixelCellSize>,
+    /// What the next paint draws over the session's frame for keys the session
+    /// has not answered, or `None` with no such key to draw.
+    predicted_echo: Option<PredictedEcho>,
+    /// The `predicted_echo` of the last successful paint.
+    shown_predicted_echo: Option<PredictedEcho>,
 }
 
 impl<B: Backend> Screen<B> {
@@ -1030,6 +1040,8 @@ impl<B: Backend> Screen<B> {
             native_retry_delay: FIRST_IMAGE_OUTPUT_RETRY_DELAY_DURATION,
             native_retry_at: None,
             cell_size,
+            predicted_echo: None,
+            shown_predicted_echo: None,
         }
     }
 
@@ -1212,11 +1224,15 @@ impl<B: Backend> Screen<B> {
         );
         self.frame_output
             .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
+        let echoed_snapshot = self
+            .predicted_echo
+            .as_ref()
+            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot));
         match terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,
             client,
-            displayed_snapshot,
+            echoed_snapshot.as_ref().unwrap_or(displayed_snapshot),
             &committed_regions,
             &frame_paint,
             self.graphics_support.get_image_render_mode(),
@@ -1286,6 +1302,7 @@ impl<B: Backend> Screen<B> {
             drawn_notifications,
             pointer_hover_chip_groups.mouse_frame_client_chip_groups,
         );
+        self.shown_predicted_echo.clone_from(&self.predicted_echo);
         client.record_painted_input_view(
             PaintedInputView {
                 typed_pane_id: snapshot.client_snapshot.typed_pane_id,
@@ -1300,12 +1317,12 @@ impl<B: Backend> Screen<B> {
         Some(mouse_frame)
     }
 
-    /// Commit a pending frame or redraw the last frame when viewer paint or the
-    /// placement display changes, or while a placement preview, a committed
-    /// placement or a floated pane slides. Enter or mouse release changes the
-    /// in-pane message to `Placing this pane…` until the session rejects the
-    /// placement, or a painted frame names it as the client's last applied
-    /// placement.
+    /// Commit a pending frame or redraw the last frame when viewer paint, the
+    /// placement display or `predicted_echo` changes, or while a placement
+    /// preview, a committed placement or a floated pane slides. Enter or mouse
+    /// release changes the in-pane message to `Placing this pane…` until the
+    /// session rejects the placement, or a painted frame names it as the
+    /// client's last applied placement.
     ///
     /// `active_tab_id` is `Some` after the first frame has been drawn. A viewer
     /// with no changed local state, and no finished image request since its
@@ -1402,6 +1419,7 @@ impl<B: Backend> Screen<B> {
             && self.shown_placement_display == placement_display
             && is_committed_tab_shown
             && self.shown_animated_floating_pane_slots == animated_floating_pane_slots
+            && self.shown_predicted_echo == self.predicted_echo
             && !self.image_output_state.has_unselected_results()
         {
             return None;
@@ -1433,11 +1451,15 @@ impl<B: Backend> Screen<B> {
         );
         self.frame_output
             .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
+        let echoed_snapshot = self
+            .predicted_echo
+            .as_ref()
+            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot));
         if !is_frame_committed(terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,
             client,
-            displayed_snapshot,
+            echoed_snapshot.as_ref().unwrap_or(displayed_snapshot),
             &self.committed_regions,
             &viewer_paint,
             self.graphics_support.get_image_render_mode(),
@@ -1459,6 +1481,7 @@ impl<B: Backend> Screen<B> {
             client.pointer_hover = shown_pointer_hover;
             return None;
         }
+        self.shown_predicted_echo.clone_from(&self.predicted_echo);
         let painted_viewer_chrome = viewer_paint.chrome.clone();
         self.shown_viewer_paint = Some(viewer_paint);
         self.shown_placement_display = placement_display;
@@ -2554,6 +2577,9 @@ struct Uplink {
     /// Whether the forward worker may hold automatic forwards: a port set
     /// went to it after its last `StopAutomaticForwards` job.
     is_automatic_forwarding_on: bool,
+    /// The numbers of the inputs sent, and the typed text drawn before the
+    /// session's frame arrives.
+    local_echo: LocalEcho,
 }
 
 /// One item the writer thread writes: a numbered JSON request, or one viewer
@@ -2687,15 +2713,18 @@ impl UplinkWriter {
 impl Uplink {
     /// Queue one request for the writer thread, numbering it, and give back the
     /// `request_id` it carried. The queue takes it whatever the socket is
-    /// doing, so this never waits.
+    /// doing, so this never waits. `local_echo` numbers and predicts the inputs
+    /// the request carries first ([`LocalEcho::record_request`]).
     ///
     /// A request over the frame cap is dropped by the writer and never
     /// answered. A queue nobody takes from is a writer thread that has ended,
     /// which only a broken connection does; the reading half meets that same
     /// connection and reports it. With the queue closed, the request is
     /// dropped and the number is still taken.
-    fn send_request(&mut self, request_kind: IpcRequestKind) -> u64 {
+    fn send_request(&mut self, mut request_kind: IpcRequestKind) -> u64 {
         let request_id = self.next_request_id;
+        self.local_echo
+            .record_request(&mut request_kind, request_id, Instant::now());
         let ipc_request = IpcRequest {
             request_id,
             request_kind,
@@ -2808,6 +2837,7 @@ impl Uplink {
         self.is_sent_viewer_local_input_mode_on = is_sent_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
+        self.local_echo.reset_connection();
     }
 
     /// Note the session name `mouse_frame` names, when it differs from the
@@ -4306,6 +4336,7 @@ fn attach_once(
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: incoming_sender.clone(),
         is_automatic_forwarding_on: false,
+        local_echo: LocalEcho::new(matches!(home, Home::Remote { .. })),
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(
@@ -4459,9 +4490,10 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// group of events already queued, at most
 /// [`MAX_INCOMING_EVENT_COUNT_PER_PASS`], then once every heartbeat interval of
 /// `remote-link-timeout-ms` ([`compute_heartbeat_interval`]) after the last
-/// one, on the link it holds then. A `Ping` that falls due while the loop
-/// holds no link goes up on the link it gets back, after that link's size
-/// report. Example: `30000` sends one at the start, then one every 10 seconds.
+/// one, on the link it holds then. Each link the loop gets back carries one
+/// right after its size report. [`LocalEcho::build_heartbeat_request`] says
+/// when that `Ping` is a `MeasureRoundTrip`. Example: `30000` sends one at the
+/// start, then one every 10 seconds.
 ///
 /// A loop that ends as [`AttachmentEnding::TerminalGone`],
 /// [`AttachmentEnding::SwitchSession`] or
@@ -4619,6 +4651,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
 
     let attachment_ending = loop {
         write_host_reply_bytes(uplink, terminal_writer);
+        uplink
+            .local_echo
+            .set_local_echo_mode(client.get_client_config().local_echo);
         let current_time = Instant::now();
         let next_wakeup_duration = select_earliest_duration(
             select_earliest_duration(
@@ -4647,7 +4682,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         client.compute_next_placement_tab_hover_wakeup(current_time),
                         client.compute_next_notification_wakeup(current_time),
                     ),
-                    client.compute_next_reconnected_tag_wakeup(current_time),
+                    select_earliest_duration(
+                        client.compute_next_reconnected_tag_wakeup(current_time),
+                        uplink.local_echo.compute_next_wakeup(current_time),
+                    ),
                 ),
                 select_earliest_duration(
                     screen.compute_next_image_wakeup_at(current_time),
@@ -4716,6 +4754,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     ..
                 } => {
                     let update_sequence = received_painted_frame.update_sequence;
+                    uplink
+                        .local_echo
+                        .take_frame_numbers(&received_painted_frame);
                     let adopted_render_snapshot =
                         match image_cache.adopt_painted_frame(received_painted_frame) {
                             Ok(adopted_render_snapshot) => adopted_render_snapshot,
@@ -4737,7 +4778,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             if *connection_index == current_connection_index
                     );
                     if let Some(render_snapshot) = adopted_render_snapshot {
+                        uplink.local_echo.take_render_snapshot(&render_snapshot);
                         if !is_replaced_by_next_update {
+                            screen.predicted_echo =
+                                uplink.local_echo.build_predicted_echo(Instant::now());
                             draw_completed_painted_frame(
                                 screen,
                                 client,
@@ -4752,6 +4796,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     image_chunk_frame, ..
                 } => match image_cache.accept_image_chunk(&image_chunk_frame) {
                     Ok(Some(render_snapshot)) => {
+                        uplink.local_echo.take_render_snapshot(&render_snapshot);
+                        screen.predicted_echo =
+                            uplink.local_echo.build_predicted_echo(Instant::now());
                         draw_completed_painted_frame(
                             screen,
                             client,
@@ -5063,6 +5110,11 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         }) => {
                             uplink.note_pane_listening_ports_received(home, pane_listening_ports);
                         }
+                        Ok(SessionEvent::RoundTripAnswer { request_id }) => {
+                            uplink
+                                .local_echo
+                                .take_round_trip_answer(request_id, Instant::now());
+                        }
                         // A pane of the session offers this viewer files.
                         Ok(SessionEvent::DownloadOffered {
                             download_id,
@@ -5259,6 +5311,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             // ended and was never on the screen: the next connection's first
             // frame takes its place.
             screen.pending_snapshot = None;
+            screen.predicted_echo = None;
             let (link_recovery, attempt_rejoin): (
                 LinkRecovery,
                 Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
@@ -5461,6 +5514,8 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             // answer to a border move written on the old one can arrive. The
             // next move asks for its whole distance from the drag anchor.
             sent_border_moves.clear();
+            // The next pass sends the new link's first `Ping`.
+            next_ping_at = next_ping_at.map(|_| Instant::now());
             screen.reset_connection();
             screen.set_held_image_byte_count(image_cache.compute_held_image_byte_count());
             if let Err(io_error) = screen.update_shift_mouse_capture(client, terminal_writer) {
@@ -5474,7 +5529,8 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         clipboard_read_requests.expire_clipboard_reads(uplink, client, current_time);
         viewer_socket_requests.expire_ended_forward_ssh_agent_streams(uplink, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
-            uplink.send_request(IpcRequestKind::Ping);
+            let heartbeat_request = uplink.local_echo.build_heartbeat_request();
+            uplink.send_request(heartbeat_request);
             next_ping_at = Some(current_time + ping_interval);
         }
         uplink.expire_paste_upload_timers(client, current_time);
@@ -5498,6 +5554,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         // Every pass ends here, whether or not it drew a frame: the events it
         // handled may have moved the viewer after that frame was drawn.
         screen.set_cell_size(cell_size_query.get_current_cell_size());
+        screen.predicted_echo = uplink.local_echo.build_predicted_echo(Instant::now());
         if let Some(mouse_frame) = screen.refresh_at(
             client,
             last_mouse_frame

@@ -7864,34 +7864,80 @@ fn a_ping_on_an_attached_stream_crosses_nothing_and_gets_no_answer() {
 }
 
 #[test]
-fn a_ping_on_a_connection_with_no_attached_client_closes_it_with_no_answer() {
+fn a_round_trip_request_on_an_attached_stream_is_answered_with_its_number() {
     let client_id = ClientId::new();
-    let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
-        start_attachable_test_server("ping-control", client_id);
-    let mut connection = connect_greeted_connection(&runtime_directory, session_id);
+    let session_id = SessionId::new();
+    let runtime_directory = build_test_runtime_directory("round-trip");
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    let (dispatcher_thread, delivery_sender, forwarded_runtime_events) =
+        spawn_forwarding_frame_dispatcher(inbox_receiver, client_id, session_id);
+    let ipc_server = IpcServer::start(
+        &runtime_directory,
+        session_id,
+        inbox_sender,
+        Arc::default(),
+        None,
+        None,
+        None,
+    )
+    .expect("start serving");
+    let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
+    receive_attach_answer_receipt(&forwarded_runtime_events, client_id);
 
-    connection
-        .send(&IpcRequest {
-            request_id: 2,
-            request_kind: IpcRequestKind::Ping,
-        })
-        .expect("send the ping");
-    assert!(
-        matches!(
-            connection.recv::<IpcResponse>(),
-            Err(IpcError::Disconnected)
-        ),
-        "a ping with no attached client closes the connection unanswered",
-    );
-    assert_eq!(
-        received_runtime_events
-            .recv_timeout(Duration::from_millis(300))
-            .unwrap_err(),
-        mpsc::RecvTimeoutError::Timeout,
-    );
+    for request_id in [5, 6] {
+        connection
+            .send(&IpcRequest {
+                request_id,
+                request_kind: IpcRequestKind::MeasureRoundTrip,
+            })
+            .expect("send the round trip request");
+        assert_eq!(
+            connection.recv::<SessionEvent>().expect("the client reads"),
+            SessionEvent::RoundTripAnswer { request_id }
+        );
+    }
 
+    drop(delivery_sender);
     drop(connection);
-    stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+    ipc_server.shutdown();
+    dispatcher_thread.join().expect("dispatcher exits");
+    delete_test_directory(&runtime_directory);
+}
+
+#[test]
+fn a_heartbeat_on_a_connection_with_no_attached_client_closes_it_with_no_answer() {
+    for (directory_label, request_kind) in [
+        ("ping-control", IpcRequestKind::Ping),
+        ("round-trip-control", IpcRequestKind::MeasureRoundTrip),
+    ] {
+        let client_id = ClientId::new();
+        let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
+            start_attachable_test_server(directory_label, client_id);
+        let mut connection = connect_greeted_connection(&runtime_directory, session_id);
+
+        connection
+            .send(&IpcRequest {
+                request_id: 2,
+                request_kind,
+            })
+            .expect("send the heartbeat");
+        assert!(
+            matches!(
+                connection.recv::<IpcResponse>(),
+                Err(IpcError::Disconnected)
+            ),
+            "a heartbeat with no attached client closes the connection unanswered",
+        );
+        assert_eq!(
+            received_runtime_events
+                .recv_timeout(Duration::from_millis(300))
+                .unwrap_err(),
+            mpsc::RecvTimeoutError::Timeout,
+        );
+
+        drop(connection);
+        stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+    }
 }
 
 #[test]

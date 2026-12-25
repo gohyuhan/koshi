@@ -59,6 +59,9 @@
 //! asks the client to open ordered viewer targets and answer.
 //! [`ClipboardReadRequested`](crate::event::SessionEvent::ClipboardReadRequested)
 //! asks the client to read its clipboard and answer.
+//! [`RoundTripAnswer`](crate::event::SessionEvent::RoundTripAnswer) answers one
+//! [`IpcRequestKind::MeasureRoundTrip`](crate::protocol::IpcRequestKind::MeasureRoundTrip)
+//! request of the client.
 
 use std::time::SystemTime;
 
@@ -315,6 +318,12 @@ pub enum SessionEvent {
     /// a `link_timeout_ms` whenever the session has written that client
     /// nothing for a third of it. Carries nothing.
     Pong,
+    /// The answer to the client's
+    /// [`MeasureRoundTrip`](crate::protocol::IpcRequestKind::MeasureRoundTrip).
+    RoundTripAnswer {
+        /// The `request_id` of the answered request.
+        request_id: u64,
+    },
     /// Run `action_reference`, a viewer-local action, as this client's key
     /// would run it in the client's current mode, then send one
     /// [`ClientActionAnswer`](crate::protocol::IpcRequestKind::ClientActionAnswer)
@@ -439,6 +448,7 @@ impl SessionEvent {
             SessionEvent::SwitchTo { .. } => "SwitchTo",
             SessionEvent::CommandRejected { .. } => "CommandRejected",
             SessionEvent::Pong => "Pong",
+            SessionEvent::RoundTripAnswer { .. } => "RoundTripAnswer",
             SessionEvent::ClientActionRequested { .. } => "ClientActionRequested",
             SessionEvent::DownloadOffered { .. } => "DownloadOffered",
             SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
@@ -474,6 +484,7 @@ impl WireVariants for SessionEvent {
         "SwitchTo",
         "CommandRejected",
         "Pong",
+        "RoundTripAnswer",
         "ClientActionRequested",
         "DownloadOffered",
         "DownloadOfferWithdrawn",

@@ -11,9 +11,17 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
+use koshi_core::process::PtySize;
+
 use super::{
     build_koshi_command_under_home, RunningClient, TerminalOutput, POLL_INTERVAL_DURATION,
     WAIT_DURATION,
+};
+
+/// The size of the pseudo terminal.
+pub const TERMINAL_SIZE: PtySize = PtySize {
+    column_count: 80,
+    row_count: 24,
 };
 
 /// The bytes `koshi join` writes to its terminal when it enters its modes.
@@ -83,9 +91,9 @@ fn decode_terminal_text(output_bytes: &[u8]) -> String {
     String::from_utf8_lossy(output_bytes).into_owned()
 }
 
-/// Start `koshi <arguments>` on a pseudo terminal of 24 rows and 80 columns, the
-/// way a user types it in a terminal window. The client runs in a process group of its own, and
-/// this test process is in another group of the same session.
+/// Start `koshi <arguments>` on a pseudo terminal of [`TERMINAL_SIZE`], the way a
+/// user types it in a terminal window. The client runs in a process group of its
+/// own, and this test process is in another group of the same session.
 ///
 /// The client's environment has no `SSH_CONNECTION` and no `SSH_TTY`, and then
 /// each of `environment_variables`.
@@ -97,8 +105,8 @@ pub fn start_terminal_koshi_command(
     let mut leader_descriptor: libc::c_int = -1;
     let mut follower_descriptor: libc::c_int = -1;
     let mut terminal_window_size = libc::winsize {
-        ws_row: 24,
-        ws_col: 80,
+        ws_row: TERMINAL_SIZE.row_count,
+        ws_col: TERMINAL_SIZE.column_count,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };

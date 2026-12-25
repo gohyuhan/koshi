@@ -9,6 +9,7 @@ Notable user-facing changes are recorded here.
 - **`koshi join` replaces `koshi attach`.** It takes the same session and the same `--remote`.
 - **`koshi invite` replaces `koshi share`.** `koshi invite --list` and `koshi invite --revoke` replace `koshi share list` and `koshi share revoke`. `koshi share grant`, `koshi share open`, `koshi remote new`, `koshi remote set-secret`, `KOSHI_REMOTE_SECRET`, `--certificate-fingerprint` and `--save-as` are gone. Access that you gave before stays, and saved servers keep working.
 - A saved server holds up to 16 addresses, such as a home address and a VPN address. Each connection tries them until one answers, and an attached terminal reconnects through whichever address works.
+- Typed text shows at once on a slow link to another machine, before the session answers. It is underlined while it waits, and a password typed at a prompt that hides it is not drawn. `local-echo` in `koshi.kdl` turns it off or keeps it always on.
 - A terminal attached to another machine continues in the new koshi after an update, as the same client, when the old one can no longer connect.
 - **Before you update from v0.7.0:** close the terminals that are attached to another machine. The update converts the saved servers, and a v0.7.0 terminal that is still open cannot reconnect after its connection drops. The session keeps running: attach again once both machines run v0.8.0.
 

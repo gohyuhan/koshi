@@ -17,7 +17,7 @@ use koshi_config::layer::{
 use koshi_config::parser::parse_kdl;
 use koshi_config::profile::parse_profile;
 use koshi_config::theme::parse_theme;
-use koshi_config::types::{RgbColor, ToastPosition, WheelScroll};
+use koshi_config::types::{LocalEchoMode, RgbColor, ToastPosition, WheelScroll};
 use koshi_core::geometry::Direction;
 use koshi_core::key::{BindingModifierFlags, ExtendedKeysMode, Key, KeyChord};
 use koshi_core::log::{LogFormat, LogLevel};
@@ -217,6 +217,7 @@ image-support #false
 reduced-motion #true
 stay-in-pane-placement-mode-after-placement #false
 remote-reconnect #false
+local-echo "always"
 remote-link-timeout-ms 45000
 max-frames-per-second 120
 open-url-schemes "zoommtg"
@@ -344,6 +345,7 @@ update {
                 should_reduce_motion: Some(true),
                 should_stay_in_pane_placement_mode_after_placement: Some(false),
                 should_reconnect_remote_session: Some(false),
+                local_echo: Some(LocalEchoMode::Always),
                 remote_link_timeout_ms: Some(45000),
                 max_frames_per_second: Some(120),
                 should_allow_beta_features: Some(true),

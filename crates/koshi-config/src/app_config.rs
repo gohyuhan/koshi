@@ -63,11 +63,11 @@ use crate::parser::{
     parse_supported_schema_version, set_parsed_field, ParseProblems,
 };
 use crate::types::{
-    RemoteServerConfig, ToastPosition, WheelScroll, DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
-    HIGHEST_MAX_LOG_FILE_SIZE_IN_MB, HIGHEST_SESSION_FOLDER_IDLE_MINUTES,
-    HIGHEST_TOAST_DURATION_MS, HIGHEST_UPLOAD_CLEANUP_DAYS, LOWEST_MAX_LOG_FILE_SIZE_IN_MB,
-    LOWEST_SESSION_FOLDER_IDLE_MINUTES, LOWEST_TOAST_DURATION_MS, LOWEST_UPLOAD_CLEANUP_DAYS,
-    SCHEMA_VERSION,
+    LocalEchoMode, RemoteServerConfig, ToastPosition, WheelScroll,
+    DEFAULT_SESSION_FOLDER_IDLE_MINUTES, HIGHEST_MAX_LOG_FILE_SIZE_IN_MB,
+    HIGHEST_SESSION_FOLDER_IDLE_MINUTES, HIGHEST_TOAST_DURATION_MS, HIGHEST_UPLOAD_CLEANUP_DAYS,
+    LOWEST_MAX_LOG_FILE_SIZE_IN_MB, LOWEST_SESSION_FOLDER_IDLE_MINUTES, LOWEST_TOAST_DURATION_MS,
+    LOWEST_UPLOAD_CLEANUP_DAYS, SCHEMA_VERSION,
 };
 
 /// The top-level node names. Each may appear at most once, except
@@ -89,6 +89,7 @@ const APP_CONFIG_SECTION_NAMES: &[&str] = &[
     "reduced-motion",
     "stay-in-pane-placement-mode-after-placement",
     "remote-reconnect",
+    "local-echo",
     "remote-link-timeout-ms",
     "max-frames-per-second",
     "allow-beta-features",
@@ -271,6 +272,12 @@ pub(crate) fn parse_app_config_from_document(
             "remote-reconnect" => set_top_level_field(
                 &mut partial_koshi_config.should_reconnect_remote_session,
                 parse_boolean_kdl_value(config_node),
+                config_node,
+                &mut parse_problems,
+            ),
+            "local-echo" => set_top_level_field(
+                &mut partial_koshi_config.local_echo,
+                parse_local_echo_mode(config_node),
                 config_node,
                 &mut parse_problems,
             ),
@@ -846,6 +853,17 @@ fn parse_toast_position(field_node: &KdlNode) -> Result<ToastPosition, String> {
         _ => {
             Err(r#"expected "top-right", "top-left", "bottom-right", or "bottom-left""#.to_string())
         }
+    }
+}
+
+/// Reads the node's single value as a [`LocalEchoMode`]: `"auto"`, `"always"`
+/// or `"never"`.
+fn parse_local_echo_mode(field_node: &KdlNode) -> Result<LocalEchoMode, String> {
+    match parse_string_kdl_value(field_node)? {
+        "auto" => Ok(LocalEchoMode::Auto),
+        "always" => Ok(LocalEchoMode::Always),
+        "never" => Ok(LocalEchoMode::Never),
+        _ => Err(r#"expected "auto", "always", or "never""#.to_string()),
     }
 }
 

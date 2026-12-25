@@ -370,6 +370,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::Restart,
         IpcRequestKind::Leaving { is_returning: true },
         IpcRequestKind::Ping,
+        IpcRequestKind::MeasureRoundTrip,
         IpcRequestKind::AttachAnswerReceived,
         IpcRequestKind::PaintedUpdate { update_sequence: 7 },
         IpcRequestKind::ClipboardCopyPart {
