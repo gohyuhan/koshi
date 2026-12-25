@@ -1224,15 +1224,16 @@ impl<B: Backend> Screen<B> {
         );
         self.frame_output
             .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
-        let echoed_snapshot = self
+        let painted_snapshot = self
             .predicted_echo
             .as_ref()
-            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot));
+            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot))
+            .unwrap_or_else(|| displayed_snapshot.clone());
         match terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,
             client,
-            echoed_snapshot.as_ref().unwrap_or(displayed_snapshot),
+            painted_snapshot,
             &committed_regions,
             &frame_paint,
             self.graphics_support.get_image_render_mode(),
@@ -1451,15 +1452,16 @@ impl<B: Backend> Screen<B> {
         );
         self.frame_output
             .set_hyperlink_uri_by_written_id(build_hyperlink_uri_by_written_id(displayed_snapshot));
-        let echoed_snapshot = self
+        let painted_snapshot = self
             .predicted_echo
             .as_ref()
-            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot));
+            .and_then(|predicted_echo| predicted_echo.build_echoed_snapshot(displayed_snapshot))
+            .unwrap_or_else(|| displayed_snapshot.clone());
         if !is_frame_committed(terminal::paint_frame_with_writer(
             &mut self.frame_output,
             &mut self.paint_driver,
             client,
-            echoed_snapshot.as_ref().unwrap_or(displayed_snapshot),
+            painted_snapshot,
             &self.committed_regions,
             &viewer_paint,
             self.graphics_support.get_image_render_mode(),
@@ -4336,7 +4338,10 @@ fn attach_once(
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: incoming_sender.clone(),
         is_automatic_forwarding_on: false,
-        local_echo: LocalEcho::new(matches!(home, Home::Remote { .. })),
+        local_echo: LocalEcho::new(
+            matches!(home, Home::Remote { .. }),
+            client.get_client_config().local_echo,
+        ),
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     uplink.send_viewer_consent(compute_viewer_consent_for_home(
@@ -4651,9 +4656,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
 
     let attachment_ending = loop {
         write_host_reply_bytes(uplink, terminal_writer);
-        uplink
-            .local_echo
-            .set_local_echo_mode(client.get_client_config().local_echo);
         let current_time = Instant::now();
         let next_wakeup_duration = select_earliest_duration(
             select_earliest_duration(
@@ -5241,6 +5243,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 }
                 Incoming::ConfigFilesRead(config_files_read) => {
                     viewer_config_watch::apply_config_files_read(client, *config_files_read);
+                    uplink
+                        .local_echo
+                        .set_local_echo_mode(client.get_client_config().local_echo);
                     let viewer_consent = compute_viewer_consent_for_home(
                         home,
                         &client.get_client_config().remote_servers,
@@ -6956,6 +6961,9 @@ fn run_without_link<B: Backend, W: Write>(
             }
             Incoming::ConfigFilesRead(config_files_read) => {
                 viewer_config_watch::apply_config_files_read(client, *config_files_read);
+                uplink
+                    .local_echo
+                    .set_local_echo_mode(client.get_client_config().local_echo);
             }
             Incoming::RejoinAnswer(rejoin_answer) => match rejoin_answer {
                 RejoinAnswer::Joined(joined_session_guard) => {

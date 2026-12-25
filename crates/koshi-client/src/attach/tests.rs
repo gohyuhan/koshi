@@ -38,8 +38,10 @@ use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Size as RatatuiSize};
 
-use koshi_config::layer::PartialKeybindingsConfig;
-use koshi_config::types::{KeybindingsConfig, ModeBindings, ModeName, ToastPosition};
+use koshi_config::layer::{PartialKeybindingsConfig, PartialKoshiConfig};
+use koshi_config::types::{
+    KeybindingsConfig, LocalEchoMode, ModeBindings, ModeName, ToastPosition,
+};
 use koshi_core::action::ClientActionKind;
 use koshi_core::attention::{AttentionReasonKind, HeldPane};
 use koshi_core::client::ClientOrigin;
@@ -4133,7 +4135,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
-        local_echo: LocalEcho::new(false),
+        local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
     }
 }
 
@@ -4172,7 +4174,7 @@ fn build_test_control_socket() -> TestControlSocket {
             transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
             incoming_sender: build_incoming_channel().0,
             is_automatic_forwarding_on: false,
-            local_echo: LocalEcho::new(false),
+            local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
         },
     }
 }
@@ -4223,7 +4225,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
 fn a_new_connection_measures_its_own_round_trip() {
     let (old_request_sender, _old_request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(old_request_sender);
-    uplink.local_echo = LocalEcho::new(true);
+    uplink.local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
     uplink.send_request(IpcRequestKind::MeasureRoundTrip);
     assert_eq!(
         uplink.local_echo.build_heartbeat_request(),
@@ -13823,7 +13825,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
-        local_echo: LocalEcho::new(false),
+        local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
     };
     let quit_started_at = Instant::now();
 
@@ -15939,7 +15941,10 @@ fn start_test_attachment(
         let mut screen = build_test_screen();
         let mut uplink = build_test_uplink(request_sender);
         uplink.remote_link_timeout_ms = remote_link_timeout_ms;
-        uplink.local_echo = LocalEcho::new(matches!(home, Home::Remote { .. }));
+        uplink.local_echo = LocalEcho::new(
+            matches!(home, Home::Remote { .. }),
+            client.get_client_config().local_echo,
+        );
         let mut cell_size_query =
             terminal::CellSizeQuery::from_current_measurement(None, false, false);
         let attachment_ending = run_attachment(
@@ -15965,6 +15970,57 @@ fn start_test_attachment(
         request_receiver,
         attachment_ending_receiver,
     )
+}
+
+/// `koshi.kdl` changes `local-echo` to `always`, a key is typed, `koshi.kdl`
+/// changes it to `never`, and a key is typed, all in one pass of the loop.
+#[test]
+fn a_local_echo_change_applies_before_the_next_key_of_the_same_pass() {
+    let build_config_change = |local_echo_mode| {
+        Incoming::ConfigFilesRead(Box::new(viewer_config_watch::ConfigFilesRead {
+            viewer_config_reading: crate::tests::build_viewer_config_reading(
+                Some(PartialKoshiConfig {
+                    local_echo: Some(local_echo_mode),
+                    ..PartialKoshiConfig::default()
+                }),
+                None,
+                None,
+            ),
+            new_config_warnings: Vec::new(),
+        }))
+    };
+    let build_key_press = |character| {
+        build_input_incoming(
+            RuntimeEvent::KeyInput {
+                client_id: ClientId::new(),
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+            },
+            Instant::now(),
+        )
+    };
+
+    let (_, sent_request_kinds) = run_attachment_until_the_terminal_goes(
+        build_remote_home(),
+        60_000,
+        vec![
+            build_config_change(LocalEchoMode::Always),
+            build_key_press('a'),
+            build_config_change(LocalEchoMode::Never),
+            build_key_press('b'),
+        ],
+        Duration::ZERO,
+    );
+
+    let input_sequences: Vec<Option<NonZeroU64>> = sent_request_kinds
+        .into_iter()
+        .filter_map(|request_kind| match request_kind {
+            IpcRequestKind::Keyboard { key_inputs, .. } => Some(key_inputs),
+            _ => None,
+        })
+        .flatten()
+        .map(|key_input| key_input.input_sequence)
+        .collect();
+    assert_eq!(input_sequences, vec![NonZeroU64::new(1), None]);
 }
 
 #[test]

@@ -45,9 +45,11 @@ use koshi_layout::tree::LayoutNode;
 use koshi_pane::pane::state::PaneRecord;
 use koshi_renderer::snapshot::{Delivery, PaneInputSequences};
 use koshi_session::client::{ClientOrigin, ClientRegistry, FloatingPaneView};
+use koshi_terminal::engine::TimedProgramFact;
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord,
 };
+use koshi_terminal::state::ProgramFact;
 use koshi_test_support::fake_pty::FakePtyBackend;
 
 use super::*;
@@ -182,6 +184,64 @@ fn a_taken_frame_clears_the_prompt_input_sequence_it_reported() {
             prompt_input_sequence: None,
         })
     );
+}
+
+/// One read of the shell's output holds `OSC 133 B` and `OSC 133 C`, in both
+/// orders.
+#[test]
+fn a_command_started_after_the_prompt_takes_the_prompt_out_of_the_next_frame() {
+    let input_sequence = NonZeroU64::new(7).expect("nonzero");
+    for (program_facts, prompt_input_sequence) in [
+        (
+            [ProgramFact::PromptInput, ProgramFact::CommandStarted],
+            None,
+        ),
+        (
+            [ProgramFact::CommandStarted, ProgramFact::PromptInput],
+            Some(input_sequence),
+        ),
+    ] {
+        let (mut server, client_id) = boot_server();
+        let pane_id = *server.live_pane_ids.iter().next().expect("one pane");
+        let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
+        server.handle_attach_answer_received(client_id);
+        let read_instant = Instant::now();
+        server.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], read_instant);
+
+        server.apply_program_facts(
+            pane_id,
+            program_facts
+                .into_iter()
+                .map(|program_fact| TimedProgramFact {
+                    program_fact,
+                    read_instant,
+                })
+                .collect(),
+            SystemTime::now(),
+            read_instant,
+        );
+        server.push_frames(read_instant);
+
+        let frame = delivery_receiver
+            .try_iter()
+            .find_map(|delivery| match delivery {
+                Delivery::Frame(frame) => Some(frame),
+                _ => None,
+            })
+            .expect("a frame");
+        assert_eq!(
+            frame
+                .pane_snapshots
+                .iter()
+                .find(|pane| pane.pane_id == pane_id)
+                .and_then(|pane| pane.input_sequences),
+            Some(PaneInputSequences {
+                taken_input_sequence: Some(input_sequence),
+                settled_input_sequence: None,
+                prompt_input_sequence,
+            })
+        );
+    }
 }
 
 #[test]

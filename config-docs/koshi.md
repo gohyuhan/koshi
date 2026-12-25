@@ -1189,8 +1189,10 @@ The terminal draws your text only after the program in the pane showed that it
 echoes typed text. A shell that prints `OSC 133 ; B` after its prompt shows that
 with the prompt. In any other program, the first character you type after
 Enter, Tab, Escape, a paste or a click waits for the session's answer, and the
-characters after it do not. A password prompt echoes nothing, so a password
-after `sudo true` is not drawn.
+characters after it do not. So does the first character after the terminal
+joins, after your keys go to another pane, and after the program itself moves
+the cursor or changes the text before it. A password prompt echoes nothing, so
+a password after `sudo true` is not drawn.
 
 One case stays: a program that hides typed text with no key from you before it.
 Example: a program reads `y` with one key, shows it, and asks for a password at

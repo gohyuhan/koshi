@@ -2,12 +2,12 @@
 //! machine, each frame names the inputs the pane took and settled, and every
 //! test reads the cursor's row as the viewer draws it, with `|` at the cursor.
 
-use koshi_core::command::{Command, CommandEnvelope, CommandSource, NewTabArgs};
+use koshi_core::command::{CommandEnvelope, CommandSource, NewTabArgs, WriteToPaneArgs};
 use koshi_core::ids::{ClientId, CommandId};
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, KeyEventKind, NamedKey};
+use koshi_core::mouse::{MouseButton, MouseKind};
 use koshi_core::process::PtySize;
 use koshi_ipc::frame::FramePane;
-use koshi_ipc::protocol::WireMouseAction;
 use koshi_renderer::snapshot::PaneSnapshot;
 use koshi_runtime::runtime::painted_update::ReceivedPaneView;
 use koshi_terminal::engine::TerminalEngine;
@@ -43,10 +43,8 @@ impl EchoScene {
     /// `column_count` columns and 4 rows, and read its first frame.
     fn from_blank_pane(column_count: u16) -> Self {
         let pane_id = PaneId::new();
-        let mut local_echo = LocalEcho::new(true);
-        local_echo.set_local_echo_mode(LocalEchoMode::Always);
         let mut echo_scene = EchoScene {
-            local_echo,
+            local_echo: LocalEcho::new(true, LocalEchoMode::Always),
             terminal_engine: TerminalEngine::from_pty_size(PtySize {
                 column_count,
                 row_count: 4,
@@ -155,6 +153,18 @@ impl EchoScene {
         self.settled_input_sequence = self.local_echo.last_input_sequence - untaken_input_count;
         self.taken_input_sequence = self.settled_input_sequence;
         self.show_output(pane_output);
+    }
+
+    /// The keys go to a new blank pane from the next frame on.
+    fn move_keys_to_new_pane(&mut self) {
+        self.pane_id = PaneId::new();
+        self.typed_pane_id = Some(self.pane_id);
+        self.terminal_engine = TerminalEngine::from_pty_size(PtySize {
+            column_count: 20,
+            row_count: 4,
+        });
+        self.taken_input_sequence = 0;
+        self.settled_input_sequence = 0;
     }
 
     /// The pane writes `pane_output`, takes no new input, and the viewer reads
@@ -308,6 +318,53 @@ fn without_marks_the_first_glyph_waits_for_its_frame_and_the_next_does_not() {
 }
 
 #[test]
+fn the_first_glyph_after_an_attach_confirms_the_epoch_with_its_frame() {
+    let mut echo_scene = EchoScene::from_blank_pane(20);
+    echo_scene.show_output(PROMPT);
+
+    echo_scene.type_text("l");
+    assert!(echo_scene.is_frame_alone_painted());
+    echo_scene.show_taken("l");
+    echo_scene.type_text("s");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ ls|");
+}
+
+#[test]
+fn a_prompt_after_an_attach_confirms_no_line_that_was_sent_before_it() {
+    let mut echo_scene = EchoScene::from_blank_pane(20);
+    echo_scene.type_text("sudo x");
+    echo_scene.press(NamedKey::Enter);
+
+    echo_scene.show_settled(&format!("sudo x\r\n{PROMPT}"));
+    echo_scene.type_text("p");
+
+    assert!(echo_scene.is_frame_alone_painted());
+}
+
+#[test]
+fn a_key_after_one_with_no_number_confirms_nothing_before_it_settles() {
+    let mut echo_scene = EchoScene::from_blank_pane(20);
+    echo_scene.local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
+    echo_scene.show_output("$ ");
+    echo_scene.type_text("a");
+    echo_scene.measure_round_trip(31);
+    echo_scene.show_output("a");
+
+    echo_scene.type_text("b");
+    echo_scene.show_taken("b");
+    echo_scene.type_text("c");
+    assert!(echo_scene.is_frame_alone_painted());
+
+    echo_scene.show_settled("c");
+    echo_scene.type_text("d");
+    assert!(echo_scene.is_frame_alone_painted());
+    echo_scene.show_taken("d");
+    echo_scene.type_text("e");
+    assert_eq!(echo_scene.read_painted_line(), "$ abcde|");
+}
+
+#[test]
 fn a_password_after_sudo_is_never_drawn() {
     let mut echo_scene = EchoScene::from_marked_shell();
     echo_scene.type_text("sudo true");
@@ -435,9 +492,21 @@ fn a_drawn_key_moves_with_a_prompt_that_other_output_pushed_down() {
     let mut echo_scene = EchoScene::from_marked_shell();
     echo_scene.type_text("a");
 
-    echo_scene.show_output("\r\n[1] done\r\n$ ");
+    echo_scene.show_output(&format!("\r\n[1] done\r\n{PROMPT}"));
 
     assert_eq!(echo_scene.read_painted_line(), "$ a|");
+}
+
+#[test]
+fn output_that_leaves_the_input_line_keeps_the_drawing() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("a");
+    echo_scene.show_settled("a");
+
+    echo_scene.show_output("\x1b7\x1b[H12:01\x1b8");
+    echo_scene.type_text("b");
+
+    assert_eq!(echo_scene.read_painted_line(), "$ ab|");
 }
 
 #[test]
@@ -531,6 +600,94 @@ fn text_a_program_hides_with_no_input_before_it_is_drawn_until_a_settled_frame()
 }
 
 #[test]
+fn text_typed_at_a_question_printed_after_the_last_key_settled_is_never_drawn() {
+    let mut echo_scene = EchoScene::from_unmarked_shell();
+    echo_scene.type_text("y");
+    echo_scene.show_taken("y");
+    echo_scene.show_settled("");
+    echo_scene.show_output("\r\nPassword:");
+
+    for password_character in ["h", "u", "n"] {
+        echo_scene.type_text(password_character);
+        assert!(echo_scene.is_frame_alone_painted());
+    }
+    echo_scene.show_settled("");
+    echo_scene.type_text("ter2");
+    assert!(echo_scene.is_frame_alone_painted());
+
+    echo_scene.press(NamedKey::Enter);
+    echo_scene.show_settled("\r\n$ ");
+    echo_scene.type_text("l");
+    echo_scene.show_taken("l");
+    echo_scene.type_text("s");
+    assert_eq!(echo_scene.read_painted_line(), "$ ls|");
+}
+
+#[test]
+fn a_question_that_leaves_the_cursor_in_the_same_cell_hides_the_text_after_it() {
+    let mut echo_scene = EchoScene::from_unmarked_shell();
+    echo_scene.show_output("\r\n\r\nPass? ");
+    echo_scene.type_text("y");
+    echo_scene.show_taken("y");
+    echo_scene.show_settled("");
+    let cursor_snapshot = echo_scene.render_snapshot.pane_snapshots[0].cursor_snapshot;
+
+    echo_scene.show_output("\r\nSecret:");
+    echo_scene.type_text("p");
+
+    assert_eq!(
+        echo_scene.render_snapshot.pane_snapshots[0].cursor_snapshot,
+        cursor_snapshot
+    );
+    assert!(echo_scene.is_frame_alone_painted());
+    assert_eq!(echo_scene.read_painted_line(), "Secret:|");
+}
+
+#[test]
+fn a_question_clears_the_text_typed_before_it_arrived() {
+    let mut echo_scene = EchoScene::from_unmarked_shell();
+    echo_scene.type_text("y");
+    echo_scene.show_taken("y");
+    echo_scene.show_settled("");
+    echo_scene.type_text("pw");
+    assert_eq!(echo_scene.read_painted_line(), "$ ypw|");
+
+    echo_scene.show_output("\r\nPassword:");
+
+    assert!(echo_scene.is_frame_alone_painted());
+    assert_eq!(echo_scene.read_painted_line(), "Password:|");
+}
+
+#[test]
+fn a_glyph_with_the_cursor_at_a_question_confirms_no_epoch() {
+    let mut echo_scene = EchoScene::from_unmarked_shell();
+    echo_scene.type_text("ypw");
+
+    echo_scene.taken_input_sequence = echo_scene.local_echo.last_input_sequence - 2;
+    echo_scene.show_output("y\r\nPassword:");
+
+    assert!(echo_scene.is_frame_alone_painted());
+}
+
+#[test]
+fn a_cursor_hidden_in_the_frame_that_settles_a_key_is_checked_when_it_shows_again() {
+    for (pane_output, painted_line) in [
+        ("\x1b[?25h", "$ yz|"),
+        ("\r\nPassword:\x1b[?25h", "Password:|"),
+    ] {
+        let mut echo_scene = EchoScene::from_unmarked_shell();
+        echo_scene.type_text("y");
+        echo_scene.show_taken("y");
+        echo_scene.show_settled("\x1b[?25l");
+
+        echo_scene.show_output(pane_output);
+        echo_scene.type_text("z");
+
+        assert_eq!(echo_scene.read_painted_line(), painted_line);
+    }
+}
+
+#[test]
 fn a_resized_or_scrolled_pane_is_drawn_as_the_frame_shows_it() {
     let mut echo_scene = EchoScene::from_marked_shell();
     echo_scene.type_text("a");
@@ -561,6 +718,55 @@ fn keys_that_go_to_another_pane_drop_every_prediction() {
     assert!(echo_scene.is_frame_alone_painted());
 
     echo_scene.type_text("b");
+    assert!(echo_scene.is_frame_alone_painted());
+}
+
+#[test]
+fn the_first_glyph_in_another_pane_confirms_the_epoch_with_its_frame() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("a");
+    echo_scene.show_taken("a");
+    echo_scene.send(build_command_request());
+    echo_scene.move_keys_to_new_pane();
+    echo_scene.show_output("> ");
+    assert!(echo_scene.is_frame_alone_painted());
+
+    echo_scene.type_text("b");
+    assert!(echo_scene.is_frame_alone_painted());
+    echo_scene.show_taken("b");
+    echo_scene.type_text("c");
+
+    assert_eq!(echo_scene.read_painted_line(), "> bc|");
+}
+
+#[test]
+fn keys_sent_before_the_frame_of_another_pane_get_their_place_in_that_pane() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.send(build_command_request());
+    echo_scene.type_text("bc");
+    assert!(echo_scene.is_frame_alone_painted());
+    echo_scene.move_keys_to_new_pane();
+    echo_scene.show_output("> ");
+    assert!(echo_scene.is_frame_alone_painted());
+
+    echo_scene.show_settled_before(1, "b");
+
+    assert_eq!(echo_scene.read_painted_line(), "> bc|");
+}
+
+#[test]
+fn a_click_that_another_pane_took_waits_until_that_pane_settled_it() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.move_keys_to_new_pane();
+    let click = build_mouse_report_request(echo_scene.pane_id);
+    echo_scene.send(click);
+    echo_scene.show_taken("> ");
+
+    echo_scene.type_text("b");
+    echo_scene.taken_input_sequence = echo_scene.local_echo.last_input_sequence;
+    echo_scene.show_output("b");
+    echo_scene.type_text("c");
+
     assert!(echo_scene.is_frame_alone_painted());
 }
 
@@ -739,6 +945,42 @@ fn a_paste_a_mouse_round_and_a_command_each_stop_the_drawing() {
 }
 
 #[test]
+fn a_key_after_an_input_that_writes_no_bytes_confirms_the_epoch_with_its_frame() {
+    let other_pane_report = build_mouse_report_request(PaneId::new());
+    for request_kind in [
+        build_mouse_request(),
+        build_command_request(),
+        other_pane_report,
+    ] {
+        let mut echo_scene = EchoScene::from_marked_shell();
+        echo_scene.send(request_kind);
+
+        echo_scene.type_text("a");
+        assert!(echo_scene.is_frame_alone_painted());
+        echo_scene.show_taken("a");
+        echo_scene.type_text("b");
+
+        assert_eq!(echo_scene.read_painted_line(), "$ ab|");
+    }
+}
+
+#[test]
+fn a_key_after_bytes_of_a_command_or_a_mouse_report_confirms_nothing_before_it_settles() {
+    let request_builders: [fn(PaneId) -> IpcRequestKind; 2] =
+        [build_write_command_request, build_mouse_report_request];
+    for build_request in request_builders {
+        let mut echo_scene = EchoScene::from_marked_shell();
+        echo_scene.send(build_request(echo_scene.pane_id));
+
+        echo_scene.type_text("s");
+        echo_scene.show_taken("s");
+        echo_scene.type_text("e");
+
+        assert!(echo_scene.is_frame_alone_painted());
+    }
+}
+
+#[test]
 fn a_pane_keeps_256_unsettled_inputs_and_predicts_again_once_they_settle() {
     let mut echo_scene = EchoScene::from_blank_pane(400);
     for _ in 0..2 {
@@ -796,14 +1038,14 @@ fn a_round_trip_over_80_ms_underlines_at_once() {
 #[test]
 fn auto_starts_over_30_ms_and_stops_under_20_ms() {
     let mut echo_scene = EchoScene::from_blank_pane(20);
-    echo_scene.local_echo = LocalEcho::new(true);
+    echo_scene.local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
     let mut list_sent_numbers = |round_trip_ms: u64| {
         echo_scene.measure_round_trip(round_trip_ms);
         echo_scene.send_key_inputs(vec![build_key_input_for_chord(build_plain_chord('a'))])
     };
 
     assert_eq!(list_sent_numbers(30), vec![None]);
-    // The number 1 stands for the unknown state before the first prediction.
+    // The key before took the number 1 and carried none.
     assert_eq!(list_sent_numbers(31), vec![Some(2)]);
     assert_eq!(list_sent_numbers(20), vec![Some(3)]);
     assert_eq!(list_sent_numbers(19), vec![None]);
@@ -817,8 +1059,7 @@ fn a_viewer_that_does_not_predict_changes_no_request() {
         (false, LocalEchoMode::Always),
     ] {
         let mut echo_scene = EchoScene::from_blank_pane(20);
-        echo_scene.local_echo = LocalEcho::new(is_remote_session);
-        echo_scene.local_echo.set_local_echo_mode(local_echo_mode);
+        echo_scene.local_echo = LocalEcho::new(is_remote_session, local_echo_mode);
         let keyboard = IpcRequestKind::Keyboard {
             key_inputs: vec![build_key_input_for_chord(build_plain_chord('a'))],
             painted_input_pane_moved_by_others_count: 0,
@@ -840,7 +1081,7 @@ fn every_input_that_writes_bytes_takes_the_next_number() {
 
     assert_eq!(
         echo_scene.send_key_inputs(vec![key_press.clone(), key_release, key_press.clone()]),
-        vec![Some(2), None, Some(3)]
+        vec![Some(1), None, Some(2)]
     );
     assert_eq!(
         echo_scene.send(IpcRequestKind::Paste {
@@ -851,7 +1092,7 @@ fn every_input_that_writes_bytes_takes_the_next_number() {
         IpcRequestKind::Paste {
             pasted_text: String::from("cd"),
             painted_input_pane_moved_by_others_count: 7,
-            input_sequence: NonZeroU64::new(4),
+            input_sequence: NonZeroU64::new(3),
         }
     );
     let IpcRequestKind::Mouse(actions) = build_mouse_request() else {
@@ -861,17 +1102,17 @@ fn every_input_that_writes_bytes_takes_the_next_number() {
         echo_scene.send(IpcRequestKind::Mouse(actions.clone())),
         IpcRequestKind::NumberedMouse {
             actions,
-            input_sequence: NonZeroU64::new(5).expect("5 is not 0"),
+            input_sequence: NonZeroU64::new(4).expect("4 is not 0"),
         }
     );
     let command_request = build_command_request();
     assert_eq!(echo_scene.send(command_request.clone()), command_request);
-    assert_eq!(echo_scene.send_key_inputs(vec![key_press]), vec![Some(7)]);
+    assert_eq!(echo_scene.send_key_inputs(vec![key_press]), vec![Some(6)]);
 }
 
 #[test]
 fn the_heartbeat_measures_while_no_measurement_waits() {
-    let mut local_echo = LocalEcho::new(true);
+    let mut local_echo = LocalEcho::new(true, LocalEchoMode::Auto);
     let sent_at = Instant::now();
     assert_eq!(
         local_echo.build_heartbeat_request(),
@@ -897,13 +1138,14 @@ fn the_heartbeat_measures_while_no_measurement_waits() {
 
 #[test]
 fn never_and_a_session_on_this_machine_keep_the_plain_ping() {
-    let mut never_echo = LocalEcho::new(true);
-    never_echo.set_local_echo_mode(LocalEchoMode::Never);
-    assert_eq!(never_echo.build_heartbeat_request(), IpcRequestKind::Ping);
-    assert_eq!(
-        LocalEcho::new(false).build_heartbeat_request(),
-        IpcRequestKind::Ping
-    );
+    for (is_remote_session, local_echo_mode) in
+        [(true, LocalEchoMode::Never), (false, LocalEchoMode::Always)]
+    {
+        assert_eq!(
+            LocalEcho::new(is_remote_session, local_echo_mode).build_heartbeat_request(),
+            IpcRequestKind::Ping
+        );
+    }
 }
 
 #[test]
@@ -915,7 +1157,20 @@ fn a_new_connection_counts_from_the_start_and_draws_nothing_old() {
 
     assert!(echo_scene.is_frame_alone_painted());
     let key_press = build_key_input_for_chord(build_plain_chord('a'));
-    assert_eq!(echo_scene.send_key_inputs(vec![key_press]), vec![Some(2)]);
+    assert_eq!(echo_scene.send_key_inputs(vec![key_press]), vec![Some(1)]);
+}
+
+#[test]
+fn never_takes_the_drawn_text_away_at_once() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("ab");
+    assert_eq!(echo_scene.read_painted_line(), "$ ab|");
+
+    echo_scene
+        .local_echo
+        .set_local_echo_mode(LocalEchoMode::Never);
+
+    assert!(echo_scene.is_frame_alone_painted());
 }
 
 #[test]
@@ -958,14 +1213,36 @@ fn build_mouse_request() -> IpcRequestKind {
     }])
 }
 
+/// A left click that the program in `pane_id` gets as a mouse report.
+fn build_mouse_report_request(pane_id: PaneId) -> IpcRequestKind {
+    IpcRequestKind::Mouse(vec![WireMouseAction::Forward {
+        pane_id,
+        mouse_kind: MouseKind::Press(MouseButton::Left),
+        modifier_flags: BindingModifierFlags::NONE,
+        pane_local_cell: Point { column: 0, row: 0 },
+    }])
+}
+
+/// A command that writes `sudo x` and Enter to `pane_id`.
+fn build_write_command_request(pane_id: PaneId) -> IpcRequestKind {
+    build_key_binding_request(Command::WriteToPane(WriteToPaneArgs {
+        pane_id: Some(pane_id),
+        pane_input_bytes: b"sudo x\r".to_vec(),
+    }))
+}
+
 fn build_command_request() -> IpcRequestKind {
+    build_key_binding_request(Command::NewTab(NewTabArgs::default()))
+}
+
+fn build_key_binding_request(command: Command) -> IpcRequestKind {
     IpcRequestKind::SubmitCommand {
         command_envelope: Box::new(CommandEnvelope::from_parts(
             CommandId::new(),
             CommandSource::KeyBinding {
                 client_id: ClientId::new(),
             },
-            Command::NewTab(NewTabArgs::default()),
+            command,
         )),
         fired_action: None,
     }
