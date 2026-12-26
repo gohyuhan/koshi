@@ -200,18 +200,25 @@ fn a_tool_that_prints_while_it_reads_its_input_gives_its_whole_output() {
 #[cfg(unix)]
 #[test]
 fn a_tool_that_exited_before_the_first_read_gives_its_whole_output() {
-    // More than two reads of the output, and less than a pipe holds.
-    let mut tool_process = Command::new("head")
-        .args(["-c", "40000", "/dev/zero"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("head starts");
-    tool_process.wait().expect("head exits");
+    use std::io::{Seek, Write};
+
+    let mut tool_process = Command::new("true").spawn().expect("true starts");
+    tool_process.wait().expect("true exits");
+    // A file stands in for the output that a pipe still holds. It takes more
+    // than two reads.
+    let mut output_file = tempfile::tempfile().expect("a test file");
+    output_file
+        .write_all(&[0; 40000])
+        .expect("the output is written");
+    output_file
+        .rewind()
+        .expect("the file is read from its start");
+    tool_process.stdout = Some(std::os::fd::OwnedFd::from(output_file).into());
 
     assert_eq!(
         platform::exchange_with_tool(
             &mut tool_process,
-            "head",
+            "true",
             Vec::new(),
             40000,
             Instant::now() + Duration::from_secs(20),
