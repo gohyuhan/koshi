@@ -59,10 +59,10 @@ fn build_runtime_with_host_client() -> (Server, ClientId, PaneId) {
 }
 
 /// Attach a terminal of `client_origin` labelled `client_label` to the
-/// session of `reference_client_id`, subscribed and past its attach answer.
+/// session of `reference_client_id`, subscribed and before its attach answer.
 /// A terminal on another machine gets the test grant ([`build_test_grant`])
 /// and no transfer ticket. Returns its id and its queue.
-fn attach_test_client(
+fn attach_test_client_before_its_answer(
     runtime: &mut Server,
     reference_client_id: ClientId,
     client_origin: ClientOrigin,
@@ -102,6 +102,22 @@ fn attach_test_client(
         );
     }
     let (delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
+    (client_id, delivery_receiver)
+}
+
+/// [`attach_test_client_before_its_answer`], past its attach answer.
+fn attach_test_client(
+    runtime: &mut Server,
+    reference_client_id: ClientId,
+    client_origin: ClientOrigin,
+    client_label: &str,
+) -> (ClientId, DeliveryReceiver) {
+    let (client_id, delivery_receiver) = attach_test_client_before_its_answer(
+        runtime,
+        reference_client_id,
+        client_origin,
+        client_label,
+    );
     runtime.handle_attach_answer_received(client_id);
     (client_id, delivery_receiver)
 }
@@ -610,6 +626,44 @@ fn a_terminal_whose_queue_is_full_reads_the_offer_and_its_withdrawal_in_its_resy
     while laptop_queue.try_recv().is_ok() {}
     runtime.resync_lagged(Instant::now());
     assert_eq!(take_resync_offers(&laptop_queue), Vec::new());
+}
+
+#[test]
+fn a_terminal_that_did_not_read_its_attach_answer_yet_reads_the_offer_in_its_resync() {
+    let (mut runtime, host_client_id, pane_id) = build_runtime_with_host_client();
+    let (laptop_client_id, laptop_queue) = attach_test_client_before_its_answer(
+        &mut runtime,
+        host_client_id,
+        WHOLE_MACHINE_REMOTE,
+        "alice (laptop)",
+    );
+
+    let offer_caller = offer_report(
+        &mut runtime,
+        build_download_id(1),
+        pane_id,
+        Some(laptop_client_id),
+        7,
+    );
+    assert_eq!(
+        offer_caller.take_answer(),
+        build_offered_answer("alice (laptop)")
+    );
+    runtime.resync_lagged(Instant::now());
+    assert!(
+        laptop_queue.try_recv().is_err(),
+        "nothing goes out before the attach answer"
+    );
+    runtime.handle_attach_answer_received(laptop_client_id);
+    runtime.resync_lagged(Instant::now());
+
+    assert_eq!(
+        take_resync_offers(&laptop_queue),
+        vec![DownloadOfferDelivery {
+            download_id_bytes: build_download_id(1).get_bytes(),
+            offer_summary: build_report_summary(),
+        }]
+    );
 }
 
 #[test]

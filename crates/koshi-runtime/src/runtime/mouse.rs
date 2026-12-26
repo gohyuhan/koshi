@@ -316,10 +316,11 @@ impl Server {
             }
             _ => {}
         }
-        if !self.write_mouse_report(pane_id, mouse_kind, modifier_flags, pane_local_cell) {
+        let Some(taken_at) =
+            self.write_mouse_report(pane_id, mouse_kind, modifier_flags, pane_local_cell)
+        else {
             return;
-        }
-        let taken_at = Instant::now();
+        };
         self.record_client_input_in_pane(client_id, pane_id);
         if let Some(input_sequence) = input_sequence {
             self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
@@ -389,7 +390,7 @@ impl Server {
     /// with no modifier held, in the order of `released_mouse_buttons`.
     fn write_mouse_releases(&self, released_mouse_buttons: Vec<HeldMouseButton>) {
         for released_mouse_button in released_mouse_buttons {
-            self.write_mouse_report(
+            let _ = self.write_mouse_report(
                 released_mouse_button.pane_id,
                 MouseKind::Release(released_mouse_button.button),
                 BindingModifierFlags::NONE,
@@ -418,7 +419,7 @@ impl Server {
     /// Write the mouse report for a `mouse_kind` event with `modifier_flags`
     /// held at `pane_local_cell` to the program in `pane_id`, reading the
     /// pane's mode as [`forward_mouse_to_pane_with_input_sequence`](Self::forward_mouse_to_pane_with_input_sequence)
-    /// states. Returns whether the pane took the bytes: `false` for a pane that
+    /// states. Returns the instant the pane took the bytes: `None` for a pane that
     /// is gone, a mode that does not report `mouse_kind`, or a refused write.
     fn write_mouse_report(
         &self,
@@ -426,8 +427,8 @@ impl Server {
         mouse_kind: MouseKind,
         modifier_flags: BindingModifierFlags,
         pane_local_cell: Point,
-    ) -> bool {
-        let Some((mouse_tracking, mouse_encoding, (row_count, column_count))) = self
+    ) -> Option<Instant> {
+        let (mouse_tracking, mouse_encoding, (row_count, column_count)) = self
             .terminal_engine_by_pane_id
             .get(&pane_id)
             .map(|terminal_engine| {
@@ -437,12 +438,9 @@ impl Server {
                     terminal_state.get_mouse_encoding(),
                     terminal_state.get_active_grid().get_grid_dimensions(),
                 )
-            })
-        else {
-            return false;
-        };
+            })?;
         if !is_mouse_kind_reported(mouse_tracking, mouse_kind) {
-            return false;
+            return None;
         }
         // A mouse report addresses the program's own grid, whose top-left
         // content cell is `(1, 1)`.
@@ -454,19 +452,15 @@ impl Server {
             .row
             .min(row_count.saturating_sub(1))
             .saturating_add(1);
-        let Some(mouse_report_bytes) = encode_mouse(
+        let mouse_report_bytes = encode_mouse(
             mouse_kind,
             modifier_flags,
             column_number,
             row_number,
             mouse_tracking,
             mouse_encoding,
-        ) else {
-            return false;
-        };
-        self.get_pty_backend()
-            .write_pane_input(pane_id, &mouse_report_bytes)
-            .is_ok()
+        )?;
+        self.write_timed_pane_input(pane_id, &mouse_report_bytes)
     }
 
     /// Send `arrow_count` cursor arrow keys to `pane_id` for a wheel tick of
@@ -528,13 +522,10 @@ impl Server {
             return;
         }
         let arrow_key_bytes_to_write = arrow_key_bytes.repeat(arrow_count);
-        if !arrow_key_bytes_to_write.is_empty()
-            && self
-                .get_pty_backend()
-                .write_pane_input(pane_id, &arrow_key_bytes_to_write)
-                .is_ok()
-        {
-            let taken_at = Instant::now();
+        if arrow_key_bytes_to_write.is_empty() {
+            return;
+        }
+        if let Some(taken_at) = self.write_timed_pane_input(pane_id, &arrow_key_bytes_to_write) {
             self.record_client_input_in_pane(client_id, pane_id);
             if let Some(input_sequence) = input_sequence {
                 self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);

@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::runtime::event::{RuntimeEvent, SessionEnding};
-use std::collections::btree_map;
+use std::collections::{btree_map, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -31,6 +31,9 @@ use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 /// The longest time a clipboard read waits for the receiving terminal's answer.
 const REMOTE_CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(100);
 
+/// The most file checks that run at once for one client.
+const MAX_RUNNING_FILE_CHECK_COUNT: usize = 4;
+
 #[derive(Debug, Default)]
 pub(crate) struct WaitingViewerRequests {
     next_open_on_viewer_request_id: u64,
@@ -39,8 +42,27 @@ pub(crate) struct WaitingViewerRequests {
     clipboard_read_by_request_id: BTreeMap<u64, WaitingClipboardRead>,
     /// The number the next file check takes.
     next_file_check_number: u64,
-    /// The file check that runs for a client's link lookup, by its number.
-    running_file_check_number_by_client_id: BTreeMap<ClientId, u64>,
+    /// The file checks for each client's link lookups. A client with none has no
+    /// entry.
+    file_checks_by_client_id: BTreeMap<ClientId, ClientFileChecks>,
+}
+
+/// The file checks for one client's link lookups.
+#[derive(Debug, Default)]
+struct ClientFileChecks {
+    /// The numbers of the checks that run, at most
+    /// [`MAX_RUNNING_FILE_CHECK_COUNT`].
+    running_file_check_numbers: BTreeSet<u64>,
+    /// The newest lookup that waits until one of them ends.
+    waiting_link_lookup: Option<WaitingLinkLookup>,
+}
+
+/// A link lookup whose file check has not started.
+#[derive(Debug)]
+struct WaitingLinkLookup {
+    /// The `request_id` the answer carries.
+    request_id: u64,
+    possible_file_link: PossibleFileLink,
 }
 
 #[derive(Debug)]
@@ -585,7 +607,7 @@ impl Server {
 
     pub(crate) fn note_viewer_request_client_departed(&mut self, client_id: ClientId) {
         self.waiting_viewer_requests
-            .running_file_check_number_by_client_id
+            .file_checks_by_client_id
             .remove(&client_id);
         let departed_open_requests: Vec<WaitingOpenOnViewer> = self
             .waiting_viewer_requests
@@ -662,9 +684,8 @@ impl Server {
     /// answers its request `request_id`. `line_index` is an absolute row.
     ///
     /// Text that may name a file is answered after a thread of its own looked
-    /// for the file, and this call returns before that. While such a look for
-    /// `client_id` still runs, a text that may name a file is answered as one
-    /// that names no file.
+    /// for the file ([`start_file_check`](Self::start_file_check)), and this call
+    /// returns before that.
     pub(crate) fn answer_find_pane_link(
         &mut self,
         client_id: ClientId,
@@ -673,21 +694,20 @@ impl Server {
         line_index: u64,
         column_index: u16,
     ) {
-        let pane_link = match self.find_link_target(client_id, pane_id, line_index, column_index) {
-            LinkTarget::Settled(pane_link) => pane_link,
-            LinkTarget::PossibleFile(possible_file_link) => {
-                match self.start_file_check(client_id, request_id, possible_file_link) {
-                    Ok(()) => return,
-                    Err(link_without_file) => link_without_file,
-                }
+        match self.find_link_target(client_id, pane_id, line_index, column_index) {
+            LinkTarget::Settled(pane_link) => {
+                self.send_pane_link(client_id, request_id, pane_link);
             }
-        };
-        self.send_pane_link(client_id, request_id, pane_link);
+            LinkTarget::PossibleFile(possible_file_link) => {
+                self.start_file_check(client_id, request_id, possible_file_link);
+            }
+        }
     }
 
     /// Send `pane_link`, what the file check `file_check_number` found, as
-    /// the answer to request `request_id` of `client_id`. A check that is not
-    /// the one running for that client sends nothing: the client left since.
+    /// the answer to request `request_id` of `client_id`, then start the check of
+    /// the lookup that waits. A check that does not run for that client sends
+    /// nothing: the client left since.
     pub(crate) fn answer_finished_file_check(
         &mut self,
         client_id: ClientId,
@@ -695,14 +715,28 @@ impl Server {
         file_check_number: u64,
         pane_link: PaneLink,
     ) {
-        let running_file_checks = &mut self
-            .waiting_viewer_requests
-            .running_file_check_number_by_client_id;
-        if running_file_checks.get(&client_id) != Some(&file_check_number) {
+        let file_checks_by_client_id = &mut self.waiting_viewer_requests.file_checks_by_client_id;
+        let Some(client_file_checks) = file_checks_by_client_id.get_mut(&client_id) else {
+            return;
+        };
+        if !client_file_checks
+            .running_file_check_numbers
+            .remove(&file_check_number)
+        {
             return;
         }
-        running_file_checks.remove(&client_id);
+        let waiting_link_lookup = client_file_checks.waiting_link_lookup.take();
+        if client_file_checks.running_file_check_numbers.is_empty() {
+            file_checks_by_client_id.remove(&client_id);
+        }
         self.send_pane_link(client_id, request_id, pane_link);
+        if let Some(WaitingLinkLookup {
+            request_id,
+            possible_file_link,
+        }) = waiting_link_lookup
+        {
+            self.start_file_check(client_id, request_id, possible_file_link);
+        }
     }
 
     /// Put the answer to `client_id`'s link lookup `request_id` on its event
@@ -801,28 +835,50 @@ impl Server {
     /// that exists. When none exists, and when the session folder cannot name the
     /// first one, it reports the link without a file.
     ///
-    /// # Errors
-    /// The link without a file, while a check for `client_id` still runs, and
-    /// when no thread can start.
+    /// While [`MAX_RUNNING_FILE_CHECK_COUNT`] checks run for `client_id`, the
+    /// lookup waits until one of them ends, in place of the one that waited
+    /// before. That one is answered with its link without a file, and so is a
+    /// lookup for which no thread can start.
     fn start_file_check(
         &mut self,
         client_id: ClientId,
         request_id: u64,
         possible_file_link: PossibleFileLink,
-    ) -> Result<(), PaneLink> {
+    ) {
+        let waiting_viewer_requests = &mut self.waiting_viewer_requests;
+        let running_file_check_count = waiting_viewer_requests
+            .file_checks_by_client_id
+            .get(&client_id)
+            .map_or(0, |client_file_checks| {
+                client_file_checks.running_file_check_numbers.len()
+            });
+        if running_file_check_count == MAX_RUNNING_FILE_CHECK_COUNT {
+            let replaced_link_lookup = waiting_viewer_requests
+                .file_checks_by_client_id
+                .entry(client_id)
+                .or_default()
+                .waiting_link_lookup
+                .replace(WaitingLinkLookup {
+                    request_id,
+                    possible_file_link,
+                });
+            if let Some(replaced_link_lookup) = replaced_link_lookup {
+                self.send_pane_link(
+                    client_id,
+                    replaced_link_lookup.request_id,
+                    replaced_link_lookup.possible_file_link.link_without_file,
+                );
+            }
+            return;
+        }
         let PossibleFileLink {
             possible_files,
             link_without_file,
         } = possible_file_link;
-        let waiting_viewer_requests = &mut self.waiting_viewer_requests;
-        let running_file_checks =
-            &mut waiting_viewer_requests.running_file_check_number_by_client_id;
         let Some(inbox_sender) = self.runtime_inbox_sender.clone() else {
-            return Err(link_without_file);
+            self.send_pane_link(client_id, request_id, link_without_file);
+            return;
         };
-        if running_file_checks.contains_key(&client_id) {
-            return Err(link_without_file);
-        }
         let file_check_number = waiting_viewer_requests.next_file_check_number;
         waiting_viewer_requests.next_file_check_number += 1;
         let link_after_check = link_without_file.clone();
@@ -846,10 +902,15 @@ impl Server {
             });
         if let Err(spawn_error) = spawn_result {
             tracing::warn!(%spawn_error, "could not start a thread that looks for a linked file");
-            return Err(link_without_file);
+            self.send_pane_link(client_id, request_id, link_without_file);
+            return;
         }
-        running_file_checks.insert(client_id, file_check_number);
-        Ok(())
+        waiting_viewer_requests
+            .file_checks_by_client_id
+            .entry(client_id)
+            .or_default()
+            .running_file_check_numbers
+            .insert(file_check_number);
     }
 }
 
@@ -862,6 +923,7 @@ enum LinkTarget {
 }
 
 /// Text of a pane that may name a file of this machine.
+#[derive(Debug)]
 struct PossibleFileLink {
     /// The files it may name, the most likely first.
     possible_files: Vec<PossibleFile>,
@@ -870,6 +932,7 @@ struct PossibleFileLink {
 }
 
 /// One file that text of a pane may name.
+#[derive(Debug)]
 struct PossibleFile {
     /// Where the file would be.
     file_path: PathBuf,

@@ -410,6 +410,21 @@ fn prune_settled_input_history(
 }
 
 impl crate::server::Server {
+    /// Write `input_bytes` to `pane_id`, and return the instant the pane took
+    /// them, or `None` when the pane refuses them. Everything the program prints
+    /// in answer is read at or after that instant.
+    pub(crate) fn write_timed_pane_input(
+        &self,
+        pane_id: PaneId,
+        input_bytes: &[u8],
+    ) -> Option<Instant> {
+        let taken_at = Instant::now();
+        self.get_pty_backend()
+            .write_pane_input(pane_id, input_bytes)
+            .ok()?;
+        Some(taken_at)
+    }
+
     /// Record numbered inputs `client_id`'s pane took, in send order, at
     /// `taken_at`, for the subscriber that views `client_id`.
     pub(crate) fn record_numbered_inputs_taken(

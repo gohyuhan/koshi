@@ -6,7 +6,6 @@ use super::*;
 use koshi_core::client::compute_client_number;
 use koshi_ipc::protocol::FiredAction;
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 /// The least exit code, read as an unsigned 32-bit number, that is a Windows
 /// NTSTATUS of error severity: `0xC0000000`, whose top two bits, the severity
@@ -2862,16 +2861,14 @@ impl Server {
             command_source,
             acting_session,
         )?;
-        if self
-            .get_pty_backend()
-            .write_pane_input(pane_target.pane_id, &command_args.pane_input_bytes)
-            .is_err()
-        {
+        let Some(taken_at) =
+            self.write_timed_pane_input(pane_target.pane_id, &command_args.pane_input_bytes)
+        else {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 "pane is not accepting input",
             ));
-        }
+        };
         // Bytes that reach the child count as input from the acting client —
         // the client whose focus picked the pane, else the issuing client —
         // the same as if typed there: the client's highlight drops and its
@@ -2886,7 +2883,7 @@ impl Server {
                     *client_id,
                     pane_target.pane_id,
                     [input_sequence],
-                    Instant::now(),
+                    taken_at,
                 );
             }
             if let CommandSource::KeyBinding { client_id } | CommandSource::Mouse { client_id } =

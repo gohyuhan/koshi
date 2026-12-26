@@ -657,26 +657,41 @@ impl PaneLinkTest {
     /// Look up the cell at `line_index`/`column_index`, with no wait for a file
     /// check.
     fn send_lookup(&mut self, line_index: u64, column_index: u16) {
+        self.send_numbered_lookup(LINK_REQUEST_ID, line_index, column_index);
+    }
+
+    /// [`send_lookup`](Self::send_lookup) as the request `request_id`.
+    fn send_numbered_lookup(&mut self, request_id: u64, line_index: u64, column_index: u16) {
         self.runtime.answer_find_pane_link(
             self.client_id,
-            LINK_REQUEST_ID,
+            request_id,
             self.pane_id,
             line_index,
             column_index,
         );
     }
 
-    /// Take the report of the one running file check.
+    /// Take the report of the file check that ends next.
     fn finish_file_check(&mut self) {
+        let file_check_report = self.receive_file_check_report();
+        self.take_file_check_report(file_check_report);
+    }
+
+    /// Wait for the report of the file check that ends next.
+    fn receive_file_check_report(&self) -> RuntimeEvent {
+        self.inbox_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the file check reports")
+    }
+
+    /// Give `file_check_report` to the session.
+    fn take_file_check_report(&mut self, file_check_report: RuntimeEvent) {
         let RuntimeEvent::PaneLinkFileCheckFinished {
             client_id,
             request_id,
             file_check_number,
             pane_link,
-        } = self
-            .inbox_receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the file check reports")
+        } = file_check_report
         else {
             panic!("a file check reports with PaneLinkFileCheckFinished");
         };
@@ -690,6 +705,14 @@ impl PaneLinkTest {
 
     /// The link in the answer that waits on the client's queue.
     fn expect_answer(&self) -> PaneLink {
+        let (request_id, pane_link) = self.expect_numbered_answer();
+        assert_eq!(request_id, LINK_REQUEST_ID);
+        pane_link
+    }
+
+    /// The `request_id` and the link of the answer that waits on the client's
+    /// queue.
+    fn expect_numbered_answer(&self) -> (u64, PaneLink) {
         let Delivery::PaneLinkFound {
             request_id,
             pane_link,
@@ -697,8 +720,7 @@ impl PaneLinkTest {
         else {
             panic!("a link lookup is answered with PaneLinkFound");
         };
-        assert_eq!(request_id, LINK_REQUEST_ID);
-        pane_link
+        (request_id, pane_link)
     }
 
     /// The answer for the cell at `line_index`/`column_index`, after the file
@@ -708,7 +730,7 @@ impl PaneLinkTest {
         let is_check_running = self
             .runtime
             .waiting_viewer_requests
-            .running_file_check_number_by_client_id
+            .file_checks_by_client_id
             .contains_key(&self.client_id);
         if is_check_running {
             self.finish_file_check();
@@ -954,26 +976,79 @@ fn a_one_session_guest_and_a_pane_that_is_gone_get_no_link() {
 }
 
 #[test]
-fn a_lookup_during_a_running_file_check_is_answered_at_once_as_no_file() {
+fn each_lookup_during_a_running_file_check_finds_its_own_file() {
     let project_folder = build_project_folder();
-    let source_path = project_folder.path().join("src/main.rs");
     let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("src/main.rs");
+    let source_link = build_session_path(
+        &project_folder.path().join("src/main.rs"),
+        None,
+        "src/main.rs",
+    );
 
-    pane_link_test.send_lookup(0, 0);
-    pane_link_test.send_lookup(0, 0);
-    assert_eq!(pane_link_test.expect_answer(), PaneLink::NoLink);
+    for request_id in 1..=2 {
+        pane_link_test.send_numbered_lookup(request_id, 0, 0);
+    }
     pane_link_test.finish_file_check();
-    assert_eq!(
-        pane_link_test.expect_answer(),
-        build_session_path(&source_path, None, "src/main.rs")
+    pane_link_test.finish_file_check();
+
+    let mut answers = [
+        pane_link_test.expect_numbered_answer(),
+        pane_link_test.expect_numbered_answer(),
+    ];
+    answers.sort_by_key(|(request_id, _)| *request_id);
+    assert_eq!(answers, [(1, source_link.clone()), (2, source_link)]);
+}
+
+#[test]
+fn the_newest_lookup_waits_while_the_most_file_checks_run() {
+    let project_folder = build_project_folder();
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/main.rs");
+    let source_link = build_session_path(
+        &project_folder.path().join("src/main.rs"),
+        None,
+        "src/main.rs",
     );
+
+    for request_id in 1..=6 {
+        pane_link_test.send_numbered_lookup(request_id, 0, 0);
+    }
     assert_eq!(
-        pane_link_test.find_link_at(0, 0),
-        build_session_path(&source_path, None, "src/main.rs"),
-        "the next lookup starts a check again"
+        pane_link_test.expect_numbered_answer(),
+        (5, PaneLink::NoLink),
+        "the sixth lookup takes the place of the fifth"
     );
+    let mut answered_request_ids = Vec::new();
+    // Four checks report. The session has taken no report yet, so none started
+    // for the sixth lookup.
+    let file_check_reports: Vec<RuntimeEvent> = (0..4)
+        .map(|_| pane_link_test.receive_file_check_report())
+        .collect();
+    assert_eq!(
+        pane_link_test.inbox_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+    for file_check_report in file_check_reports {
+        pane_link_test.take_file_check_report(file_check_report);
+        let (request_id, pane_link) = pane_link_test.expect_numbered_answer();
+        assert_eq!(pane_link, source_link);
+        answered_request_ids.push(request_id);
+    }
+    pane_link_test.finish_file_check();
+    let (request_id, pane_link) = pane_link_test.expect_numbered_answer();
+    assert_eq!(pane_link, source_link);
+    answered_request_ids.push(request_id);
+
+    answered_request_ids[..4].sort_unstable();
+    assert_eq!(answered_request_ids, [1, 2, 3, 4, 6]);
+    assert!(pane_link_test
+        .runtime
+        .waiting_viewer_requests
+        .file_checks_by_client_id
+        .is_empty());
 }
 
 #[test]
@@ -991,6 +1066,38 @@ fn a_file_check_of_a_client_that_left_answers_nobody() {
 
     assert_eq!(
         pane_link_test.delivery_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_lookup_that_waits_ends_when_its_client_leaves() {
+    let project_folder = build_project_folder();
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/main.rs");
+
+    for request_id in 1..=5 {
+        pane_link_test.send_numbered_lookup(request_id, 0, 0);
+    }
+    pane_link_test
+        .runtime
+        .note_viewer_request_client_departed(pane_link_test.client_id);
+    for _ in 0..4 {
+        pane_link_test.finish_file_check();
+    }
+
+    assert_eq!(
+        pane_link_test.delivery_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+    assert!(pane_link_test
+        .runtime
+        .waiting_viewer_requests
+        .file_checks_by_client_id
+        .is_empty());
+    assert_eq!(
+        pane_link_test.inbox_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty)
     );
 }
