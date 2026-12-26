@@ -1,8 +1,8 @@
-//! Tests of the ports a test names before anything listens on them.
+//! Tests of the ports a test names before anything listens on them, and of the
+//! ports a listener gave back.
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 
 use super::*;
 
@@ -87,6 +87,51 @@ fn a_port_is_closed_and_binds_while_other_programs_start() {
     });
 
     assert_eq!(unusable_ports, Vec::<u16>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_released_address_binds_while_other_programs_start() {
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    let should_stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !should_stop.load(Ordering::Relaxed) {
+                    Command::new("true").status().expect("the program runs");
+                }
+            });
+        }
+        for _ in 0..200 {
+            let released_address = find_unassigned_loopback_address();
+            drop(TcpListener::bind(released_address).expect("the port is free"));
+
+            let tcp_listener = bind_released_address(released_address);
+
+            assert_eq!(
+                tcp_listener
+                    .local_addr()
+                    .expect("the listener has an address"),
+                released_address
+            );
+        }
+        should_stop.store(true, Ordering::Relaxed);
+    });
+}
+
+#[test]
+#[should_panic(expected = "was not given back")]
+fn a_held_address_is_not_given_back() {
+    let held_listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the operating system gives a port");
+
+    bind_released_address(
+        held_listener
+            .local_addr()
+            .expect("the listener has an address"),
+    );
 }
 
 #[test]

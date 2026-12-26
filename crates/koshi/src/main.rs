@@ -228,6 +228,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         invited_identity,
         session_reference,
         grant_expiry,
+        tailscale_device_word,
         should_cancel,
         should_list,
         revoked_identity,
@@ -252,6 +253,16 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                 revoked_identity,
                 session_reference.as_ref(),
                 in_session_context.as_ref(),
+            );
+        }
+        if let Some(tailscale_device_word) = tailscale_device_word {
+            return invite::run_create_tailscale_invite(
+                tailscale_device_word,
+                invited_identity.as_deref(),
+                session_reference.as_ref(),
+                *grant_expiry,
+                in_session_context.as_ref(),
+                config_directory.as_deref(),
             );
         }
         return invite::run_create_invite(

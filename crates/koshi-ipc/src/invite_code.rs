@@ -16,6 +16,8 @@
 //! | per address | `4` and 4 bytes, `6` and 16 bytes, or `0`, one length byte and a host name |
 //! | 4 | the first 4 bytes of the sha256 of every byte before them |
 //!
+//! A message between two machines carries a code as that text too.
+//!
 //! The port is the port of every address. The code holds no end time: the
 //! server's clock decides when an invite ends.
 
@@ -23,6 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use koshi_core::compat::INVITE_CODE_FORMAT;
@@ -187,6 +190,28 @@ impl InviteCode {
                     is_valid_address
                         && !self.invite_addresses[..address_index].contains(invite_address)
                 })
+    }
+}
+
+impl Serialize for InviteCode {
+    /// The text of [`InviteCode::format_invite_code`]. An error when a field
+    /// breaks a rule it states.
+    fn serialize<CodeSerializer: Serializer>(
+        &self,
+        code_serializer: CodeSerializer,
+    ) -> Result<CodeSerializer::Ok, CodeSerializer::Error> {
+        let invite_code_text = self.format_invite_code().map_err(ser::Error::custom)?;
+        code_serializer.serialize_str(&invite_code_text)
+    }
+}
+
+impl<'de> Deserialize<'de> for InviteCode {
+    /// Reads the text as [`parse_invite_code`] does. An error for every text
+    /// that function refuses.
+    fn deserialize<CodeDeserializer: Deserializer<'de>>(
+        code_deserializer: CodeDeserializer,
+    ) -> Result<InviteCode, CodeDeserializer::Error> {
+        parse_invite_code(&String::deserialize(code_deserializer)?).map_err(de::Error::custom)
     }
 }
 

@@ -15,16 +15,23 @@
 //!
 //! The code goes to standard output, and every other line to standard error:
 //! `koshi invite | pbcopy` copies the code alone.
+//!
+//! `koshi invite --tailscale` makes an invite for one Tailscale device and prints
+//! no code: the device collects the invite over the network. The router finds the
+//! device before the port opens, and the port must be open on a Tailscale address
+//! of this machine.
 
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use koshi_core::text::{format_counted_noun, is_shareable_host_name, sanitize_reported_text};
-use koshi_ipc::invite_code::{InviteAddress, InviteCode};
-use koshi_ipc::remote_servers::MAX_SERVER_ADDRESS_COUNT;
+use koshi_ipc::invite_addresses::{list_invite_addresses, ListedInviteAddresses};
+use koshi_ipc::invite_code::InviteCode;
+use koshi_ipc::remote_invites::clean_device_name;
 use koshi_ipc::remote_tokens::TokenScope;
-use koshi_ipc::router::{RouterRequestKind, RouterResult};
+use koshi_ipc::router::{InvitedTailscaleDevice, RouterRequestKind, RouterResult};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::{ipc_client, router_client};
@@ -43,15 +50,6 @@ struct PreparedInvite {
     invite_code_text: String,
     /// The host name in the code, or `None` when it holds none.
     host_name: Option<String>,
-}
-
-/// The addresses a code holds.
-#[derive(Debug, PartialEq, Eq)]
-struct ListedInviteAddresses {
-    /// The addresses, each one once.
-    invite_addresses: Vec<InviteAddress>,
-    /// How many addresses of this machine did not fit.
-    left_out_address_count: usize,
 }
 
 /// Make one invite and print its code.
@@ -105,6 +103,66 @@ pub fn run_create_invite(
     eprint!(
         "{}",
         output::render_invite_steps(session_reference, grant_expiry)
+    );
+    Ok(())
+}
+
+/// Make one invite for the Tailscale device `device_word` names, and print what to
+/// run on that device. No code is made.
+///
+/// `device_word` is a machine name, a whole DNS name or a Tailscale address.
+/// `invited_identity` names the grant the invite turns into; `None` takes the
+/// name of the device. The other parameters are as in [`run_create_invite`].
+///
+/// # Errors
+/// As [`run_create_invite`], and [`CliError::Runtime`] when the router finds no
+/// device that may be used, before the port opens, and when the port is not open
+/// on a Tailscale address of this machine.
+pub fn run_create_tailscale_invite(
+    device_word: &str,
+    invited_identity: Option<&str>,
+    session_reference: Option<&SessionReference>,
+    grant_expiry: Expiry,
+    in_session_context: Option<&InSessionContext>,
+    config_directory: Option<&Path>,
+) -> Result<(), CliError> {
+    let runtime_directory = ipc_client::resolve_runtime_directory()?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?
+        .unwrap_or(TokenScope::HostWide);
+    let invited_device = match router_client::submit_router_request(
+        &runtime_directory,
+        RouterRequestKind::FindTailscaleDevice {
+            device_word: device_word.to_string(),
+        },
+    )? {
+        RouterResult::TailscaleDeviceFound(invited_device) => invited_device,
+        unexpected_router_result => {
+            return Err(remote_access::build_router_refusal(
+                &unexpected_router_result,
+            ))
+        }
+    };
+    let remote_ready = remote_access::open_remote_access(&runtime_directory, config_directory)?;
+    let connect_target = prepare_tailscale_invite(
+        invited_identity,
+        token_scope,
+        grant_expiry,
+        &invited_device,
+        remote_ready,
+        |port_notes| eprint!("{port_notes}"),
+        |router_request_kind| {
+            router_client::submit_router_request(&runtime_directory, router_request_kind)
+        },
+    )?;
+    print!(
+        "{}",
+        output::render_tailscale_invite(
+            &invited_device,
+            &connect_target,
+            session_reference,
+            grant_expiry
+        )
     );
     Ok(())
 }
@@ -215,52 +273,7 @@ fn prepare_invite(
     mut report_port_notes: impl FnMut(&str),
     request_router: impl FnOnce(RouterRequestKind) -> Result<RouterResult, CliError>,
 ) -> Result<PreparedInvite, CliError> {
-    let connect_target = match remote_ready {
-        RemoteReady::On {
-            connect_target,
-            remote_listen_notes,
-        } => {
-            report_port_notes(&output::render_remote_listen_notes(
-                &remote_listen_notes,
-                connect_target.remote_listen_address,
-            ));
-            connect_target
-        }
-        RemoteReady::Blocked {
-            open_refusal,
-            connect_target: Some(connect_target),
-            ..
-        } => {
-            report_port_notes(&format!(
-                "the port did not move: {}. It is still open on {}.\n",
-                sanitize_reported_text(&open_refusal),
-                connect_target.remote_listen_address
-            ));
-            connect_target
-        }
-        RemoteReady::Blocked {
-            is_remote_access_enabled,
-            open_refusal,
-            connect_target: None,
-        } => {
-            return Err(build_closed_port_error(&output::render_port_refusal(
-                is_remote_access_enabled,
-                &open_refusal,
-            )))
-        }
-        RemoteReady::NoTerminal {
-            router_config_file_path,
-        } => {
-            return Err(build_closed_port_error(
-                &output::render_missing_listen_address(router_config_file_path.as_deref()),
-            ))
-        }
-        RemoteReady::Off => {
-            return Err(build_closed_port_error(
-                "the port stays closed. Run `koshi invite` to open it.",
-            ))
-        }
-    };
+    let connect_target = resolve_connect_target(remote_ready, &mut report_port_notes)?;
     let host_name = connect_target
         .host_name
         .clone()
@@ -268,7 +281,14 @@ fn prepare_invite(
     let ListedInviteAddresses {
         invite_addresses,
         left_out_address_count,
-    } = list_invite_addresses(&connect_target, host_name.as_deref())?;
+    } = list_invite_addresses(
+        connect_target.remote_listen_address,
+        &connect_target.host_addresses,
+        host_name.as_deref(),
+    )
+    .map_err(|address_error| CliError::Runtime {
+        detail: address_error.to_string(),
+    })?;
     if left_out_address_count > 0 {
         report_port_notes(&format!(
             "the code has no room for {} of this machine. If the other machine cannot connect, set \
@@ -285,10 +305,8 @@ fn prepare_invite(
     let router_request_kind = RouterRequestKind::CreateInvite {
         invited_identity: invited_identity.map(str::to_string),
         scope: token_scope,
-        expires_in: match grant_expiry {
-            Expiry::After(expiration_duration) => Some(expiration_duration),
-            Expiry::Never => None,
-        },
+        expires_in: get_grant_lifetime_duration(grant_expiry),
+        tailscale_node_id: None,
     };
     let invite_secret = match request_router(router_request_kind)? {
         RouterResult::InviteCreated { invite_secret } => invite_secret,
@@ -315,83 +333,146 @@ fn prepare_invite(
     })
 }
 
+/// Ask the router for an invite for `invited_device`, for the port that
+/// `remote_ready` describes, and give that port. The parameters are as in
+/// [`prepare_invite`].
+///
+/// Without `invited_identity`, the grant takes the name of the device, as
+/// [`clean_device_name`] gives it.
+///
+/// # Errors
+/// As [`run_create_tailscale_invite`] states.
+fn prepare_tailscale_invite(
+    invited_identity: Option<&str>,
+    token_scope: TokenScope,
+    grant_expiry: Expiry,
+    invited_device: &InvitedTailscaleDevice,
+    remote_ready: RemoteReady,
+    mut report_port_notes: impl FnMut(&str),
+    request_router: impl FnOnce(RouterRequestKind) -> Result<RouterResult, CliError>,
+) -> Result<ConnectTarget, CliError> {
+    let connect_target = resolve_connect_target(remote_ready, &mut report_port_notes)?;
+    refuse_port_outside_tailscale(connect_target.remote_listen_address, invited_device)?;
+    let router_request_kind = RouterRequestKind::CreateInvite {
+        invited_identity: Some(invited_identity.map_or_else(
+            || clean_device_name(&invited_device.device_name),
+            str::to_string,
+        )),
+        scope: token_scope,
+        expires_in: get_grant_lifetime_duration(grant_expiry),
+        tailscale_node_id: Some(invited_device.tailscale_node_id.clone()),
+    };
+    match request_router(router_request_kind)? {
+        // The device gets a new secret when it collects the invite.
+        RouterResult::InviteCreated { .. } => Ok(connect_target),
+        unexpected_router_result => Err(remote_access::build_router_refusal(
+            &unexpected_router_result,
+        )),
+    }
+}
+
+/// Refuse a port that `invited_device` cannot reach through Tailscale: it is open
+/// neither on a Tailscale address of this machine, nor on every address of a
+/// family in which this machine has a Tailscale address.
+///
+/// # Errors
+/// [`CliError::Runtime`] naming the `remote-listen` values that work.
+fn refuse_port_outside_tailscale(
+    remote_listen_address: SocketAddr,
+    invited_device: &InvitedTailscaleDevice,
+) -> Result<(), CliError> {
+    let listen_ip_address = remote_listen_address.ip().to_canonical();
+    let is_open_on_tailscale =
+        invited_device
+            .server_ip_addresses
+            .iter()
+            .any(|tailscale_ip_address| {
+                *tailscale_ip_address == listen_ip_address
+                    || (listen_ip_address.is_unspecified()
+                        && tailscale_ip_address.is_ipv4() == listen_ip_address.is_ipv4())
+            });
+    if is_open_on_tailscale {
+        return Ok(());
+    }
+    let port = remote_listen_address.port();
+    let named_addresses: String = invited_device
+        .server_ip_addresses
+        .iter()
+        .map(|tailscale_ip_address| format!("{} or ", SocketAddr::new(*tailscale_ip_address, port)))
+        .collect();
+    Err(CliError::Runtime {
+        detail: format!(
+            "the router listens on {remote_listen_address}, which is not a Tailscale address of \
+             this machine. Set remote-listen in koshi.kdl to {named_addresses}0.0.0.0:{port}, then \
+             run this command again"
+        ),
+    })
+}
+
+/// How long a grant with `grant_expiry` works, or `None` when it never ends.
+fn get_grant_lifetime_duration(grant_expiry: Expiry) -> Option<Duration> {
+    match grant_expiry {
+        Expiry::After(expiration_duration) => Some(expiration_duration),
+        Expiry::Never => None,
+    }
+}
+
+/// The open port that `remote_ready` describes, one that stayed open on another
+/// address than `koshi.kdl` names included. `report_port_notes` gets what the
+/// person has to know about it, in whole lines.
+///
+/// # Errors
+/// [`CliError::Runtime`] when no port is open.
+fn resolve_connect_target(
+    remote_ready: RemoteReady,
+    report_port_notes: &mut impl FnMut(&str),
+) -> Result<ConnectTarget, CliError> {
+    match remote_ready {
+        RemoteReady::On {
+            connect_target,
+            remote_listen_notes,
+        } => {
+            report_port_notes(&output::render_remote_listen_notes(
+                &remote_listen_notes,
+                connect_target.remote_listen_address,
+            ));
+            Ok(connect_target)
+        }
+        RemoteReady::Blocked {
+            open_refusal,
+            connect_target: Some(connect_target),
+            ..
+        } => {
+            report_port_notes(&format!(
+                "the port did not move: {}. It is still open on {}.\n",
+                sanitize_reported_text(&open_refusal),
+                connect_target.remote_listen_address
+            ));
+            Ok(connect_target)
+        }
+        RemoteReady::Blocked {
+            is_remote_access_enabled,
+            open_refusal,
+            connect_target: None,
+        } => Err(build_closed_port_error(&output::render_port_refusal(
+            is_remote_access_enabled,
+            &open_refusal,
+        ))),
+        RemoteReady::NoTerminal {
+            router_config_file_path,
+        } => Err(build_closed_port_error(
+            &output::render_missing_listen_address(router_config_file_path.as_deref()),
+        )),
+        RemoteReady::Off => Err(build_closed_port_error(
+            "the port stays closed. Run `koshi invite` to open it.",
+        )),
+    }
+}
+
 /// The failure of an invite whose port is not open. `closed_port_reason` says
 /// why in whole sentences.
 fn build_closed_port_error(closed_port_reason: &str) -> CliError {
     CliError::Runtime {
-        detail: format!("{closed_port_reason} No code was made."),
+        detail: format!("{closed_port_reason} No invite was made."),
     }
-}
-
-/// The addresses another machine reaches `connect_target` at, at most
-/// [`MAX_SERVER_ADDRESS_COUNT`] of them.
-///
-/// A port on one address gives that address. A port on every address gives the
-/// addresses of this machine, then the mDNS name `<host>.local`, where `<host>`
-/// is the first dot-separated part of `host_name`. The name keeps its place
-/// when this machine has more addresses than fit.
-///
-/// Example: `0.0.0.0:7654` on `desk.lan` with `192.0.2.20` and
-/// `100.101.102.103` gives those two, then `desk.local`.
-///
-/// # Errors
-/// [`CliError::Runtime`] for a loopback address, for an IPv6 link-local
-/// address, and for a port on every address of a machine that has none.
-fn list_invite_addresses(
-    connect_target: &ConnectTarget,
-    host_name: Option<&str>,
-) -> Result<ListedInviteAddresses, CliError> {
-    let remote_listen_address = connect_target.remote_listen_address;
-    let listen_ip_address = remote_listen_address.ip().to_canonical();
-    let is_ipv6_link_local = matches!(
-        listen_ip_address,
-        IpAddr::V6(ipv6_address) if ipv6_address.is_unicast_link_local()
-    );
-    if listen_ip_address.is_loopback() || is_ipv6_link_local {
-        let address_kind = if is_ipv6_link_local {
-            "an IPv6 link-local address"
-        } else {
-            "a loopback address"
-        };
-        return Err(CliError::Runtime {
-            detail: format!(
-                "the router listens on {remote_listen_address}, {address_kind}, so no other \
-                 machine can use a code. Set remote-listen in koshi.kdl to an address of this \
-                 machine, such as 0.0.0.0:{}, then run `koshi invite` again",
-                remote_listen_address.port()
-            ),
-        });
-    }
-    if !listen_ip_address.is_unspecified() {
-        return Ok(ListedInviteAddresses {
-            invite_addresses: vec![InviteAddress::IpAddress(listen_ip_address)],
-            left_out_address_count: 0,
-        });
-    }
-    if connect_target.host_addresses.is_empty() {
-        return Err(CliError::Runtime {
-            detail: "this machine has no network address right now, so no other machine can use a \
-                     code. Connect it to a network, then run `koshi invite` again"
-                .to_string(),
-        });
-    }
-    let local_host_name = host_name
-        .and_then(|host_name| host_name.split('.').next())
-        .map(|host_label| format!("{host_label}.local"))
-        .filter(|local_host_name| is_shareable_host_name(local_host_name));
-    let max_ip_address_count = MAX_SERVER_ADDRESS_COUNT - usize::from(local_host_name.is_some());
-    let mut invite_addresses: Vec<InviteAddress> = Vec::new();
-    for host_address in &connect_target.host_addresses {
-        let invite_address = InviteAddress::IpAddress(host_address.ip_address);
-        if !invite_addresses.contains(&invite_address) {
-            invite_addresses.push(invite_address);
-        }
-    }
-    let left_out_address_count = invite_addresses.len().saturating_sub(max_ip_address_count);
-    invite_addresses.truncate(max_ip_address_count);
-    invite_addresses.extend(local_host_name.map(InviteAddress::HostName));
-    Ok(ListedInviteAddresses {
-        invite_addresses,
-        left_out_address_count,
-    })
 }

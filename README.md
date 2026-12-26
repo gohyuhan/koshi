@@ -454,7 +454,8 @@ run `koshi join --invite` on the device and paste the code.
 | Command | Result |
 |---|---|
 | `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
-| `koshi invite --cancel` | Cancel every code that no device has used |
+| `koshi invite [NAME] --tailscale <DEVICE> [--session <SESSION>] [--expires <DURATION>]` | Let one device of your tailnet in, with no code |
+| `koshi invite --cancel` | Cancel every invite that no device has used |
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
 | `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
 | `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |

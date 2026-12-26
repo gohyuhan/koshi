@@ -39,6 +39,14 @@
 //! not, and the connection closes after that one answer. The connection is
 //! never registered.
 //!
+//! A Tailscale device that an invite names, and that has no code, opens with
+//! [`CollectInvite`](koshi_ipc::remote_wire::RemoteClientFrame::CollectInvite).
+//! The connection's thread asks the Tailscale of this machine which device holds
+//! the address the connection comes from, and only while an invite for a
+//! Tailscale device is in the store. That device gets the code of its invite, or
+//! the reason it gets none, and the connection closes. The connection is never
+//! registered.
+//!
 //! Every refusal closes the connection. An admitted caller whose attach
 //! arrives while the router is about to restart into a new build is refused
 //! with [`ROUTER_RESTARTING_MESSAGE`](koshi_ipc::router::ROUTER_RESTARTING_MESSAGE),
@@ -48,7 +56,9 @@
 //! A caller that opens with the Hello of koshi 0.3.0 or 0.4.0 gets the
 //! refusal naming both version ranges, and no secret is read from it. An
 //! invite that gives no grant is answered with
-//! [`InviteRefused`](koshi_ipc::remote_wire::RemoteServerFrame::InviteRefused).
+//! [`InviteRefused`](koshi_ipc::remote_wire::RemoteServerFrame::InviteRefused),
+//! and a Tailscale device that gets no code with
+//! [`CollectRefused`](koshi_ipc::remote_wire::RemoteServerFrame::CollectRefused).
 //! Every other refusal but the one naming both version ranges is
 //! [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED). The refusal
 //! of a secret also carries the remote protocol version settled from the
@@ -87,16 +97,18 @@ use serde::Deserialize;
 
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
+use koshi_host::tailscale_status::read_tailscale_status;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
 use koshi_ipc::forward_listen::{StoppableTcpListener, TcpAcceptStop};
 use koshi_ipc::forward_stream::{
     ForwardControlAnswer, ForwardControlAskRequest, ForwardLinkEndReason, ForwardRegisterRefusal,
     ForwardStreamEngine,
 };
+use koshi_ipc::invite_code::InviteCode;
 use koshi_ipc::protocol::{
     compute_agreed_protocol_version, ConnectionToken, IpcRequest, IpcRequestKind, RemoteCaller,
 };
-use koshi_ipc::remote_invites::{InviteRedeemRequest, InviteRefusal};
+use koshi_ipc::remote_invites::{CollectRefusal, InviteRedeemRequest, InviteRefusal};
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
@@ -106,7 +118,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
     SESSION_NOT_ANSWERING_MESSAGE,
 };
-use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
+use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
 use koshi_ipc::transport::{
     is_peer_gone_error, Connection, Deadlined, RawReader, RawWriter, ReadCloser,
@@ -117,6 +129,7 @@ use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_runtime::executable_watch::ExecutableWatch;
 
 use crate::router::{check_router_executable_file, RouterEvent};
+use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id};
 
 /// How long the connection's thread spends on the TLS handshake, on reading
 /// the frame the caller opens with, and on writing every refusal it answers
@@ -230,6 +243,23 @@ pub(crate) enum AdmissionAsk {
         redeem_request: InviteRedeemRequest,
         /// Where the answer goes: the grant stands, or why it does not.
         response_sender: Sender<Result<(), InviteRefusal>>,
+    },
+    /// Whether an invite for a Tailscale device waits or was used.
+    CheckTailscaleInvites {
+        /// Where the answer goes.
+        response_sender: Sender<Result<bool, CollectRefusal>>,
+    },
+    /// Give the invite of one Tailscale device a new one-time secret. The
+    /// connection is not registered.
+    CollectInvite {
+        /// The node id of the device the connection comes from.
+        tailscale_node_id: String,
+        /// The sha256 of the lasting secret the device holds on this machine,
+        /// or `None` when it holds none.
+        previous_token_hash: Option<String>,
+        /// Where the answer goes: the new secret and the port it is used at, or
+        /// why there is none.
+        response_sender: Sender<Result<(ConnectionToken, RemotePort), CollectRefusal>>,
     },
     /// A forward connection ended. The listener hands its engine to the
     /// router, which holds it away when `should_keep_away` holds.
@@ -1168,6 +1198,25 @@ fn serve_remote_connection(
             );
             return;
         }
+        RemoteClientFrameRead::Frame(RemoteClientFrame::CollectInvite {
+            minimum_remote_version,
+            maximum_remote_version,
+            previous_token_hash,
+        }) => {
+            serve_collect_invite(
+                writer,
+                &control_stream,
+                CollectInviteOpening {
+                    remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+                    previous_token_hash,
+                    admission_deadline,
+                },
+                dispatcher_events_sender,
+                admission_slot,
+                counted_attempt,
+            );
+            return;
+        }
         RemoteClientFrameRead::PreviousReleaseHello {
             minimum_remote_version,
             maximum_remote_version,
@@ -1856,6 +1905,147 @@ fn serve_redeem_invite(
     }
 }
 
+/// What a [`RemoteClientFrame::CollectInvite`] named, and when its admission
+/// window ends.
+struct CollectInviteOpening {
+    /// The remote protocol range the caller speaks, as `(minimum, maximum)`.
+    remote_protocol_versions: (u32, u32),
+    /// The sha256 of the lasting secret the device holds on this machine, or
+    /// `None` when it holds none.
+    previous_token_hash: Option<String>,
+    /// When the admission window of this connection ends.
+    admission_deadline: Instant,
+}
+
+/// Serve a connection that opened with a
+/// [`RemoteClientFrame::CollectInvite`]: check its remote protocol range, find
+/// the invite of the Tailscale device it comes from ([`collect_invite_code`]), and
+/// answer `InviteCollected` or `CollectRefused`. The connection closes after the
+/// answer.
+///
+/// A range that does not overlap gets the refusal naming both ranges. A hash
+/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`]. A collected
+/// invite takes this connection out of the count of its address, and a refused
+/// one stays counted as a failed attempt.
+fn serve_collect_invite(
+    mut writer: TlsWriter,
+    control_stream: &TcpStream,
+    collect_invite_opening: CollectInviteOpening,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+    admission_slot: AdmissionSlot,
+    counted_attempt: CountedAttempt,
+) {
+    let CollectInviteOpening {
+        remote_protocol_versions: (minimum_remote_version, maximum_remote_version),
+        previous_token_hash,
+        admission_deadline,
+    } = collect_invite_opening;
+    let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
+        minimum_remote_version,
+        maximum_remote_version,
+        MIN_REMOTE_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+    ) else {
+        send_version_refusal(
+            &mut writer,
+            minimum_remote_version,
+            maximum_remote_version,
+            admission_deadline,
+        );
+        return;
+    };
+    let has_valid_hash = previous_token_hash
+        .as_deref()
+        .is_none_or(is_token_hash_text);
+    let collect_answer = if has_valid_hash {
+        collect_invite_code(
+            control_stream,
+            previous_token_hash,
+            dispatcher_events_sender,
+        )
+    } else {
+        None
+    };
+    match collect_answer {
+        Some(Ok(invite_code)) => {
+            drop(admission_slot);
+            counted_attempt.record_admission();
+            writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
+            let _ = send_remote_frame(
+                &mut writer,
+                &RemoteServerFrame::InviteCollected { invite_code },
+            );
+        }
+        Some(Err(collect_refusal)) => {
+            writer.set_deadline(Some(compute_refusal_deadline(admission_deadline)));
+            let _ = send_remote_frame(
+                &mut writer,
+                &RemoteServerFrame::CollectRefused { collect_refusal },
+            );
+        }
+        None => send_refusal_message(
+            &mut writer,
+            REMOTE_REFUSED,
+            Some(agreed_remote_protocol_version),
+            compute_refusal_deadline(admission_deadline),
+        ),
+    }
+}
+
+/// The code of the invite that waits for the Tailscale device at the other end of
+/// `control_stream`, or `None` when the dispatcher is gone.
+///
+/// 1. With no invite for a Tailscale device in the store, the answer is
+///    [`CollectRefusal::NoInvite`], and Tailscale is not asked.
+/// 2. This thread reads the status of Tailscale and finds the device
+///    ([`find_calling_node_id`]).
+/// 3. The dispatcher gives the invite of that device a new secret.
+/// 4. This thread builds the code ([`build_collected_invite_code`]).
+///
+/// # Errors
+/// The [`CollectRefusal`] of the step that failed. A code that cannot be built,
+/// and a socket whose addresses cannot be read, are
+/// [`CollectRefusal::CodeNotMade`].
+fn collect_invite_code(
+    control_stream: &TcpStream,
+    previous_token_hash: Option<String>,
+    dispatcher_events_sender: &Sender<RouterEvent>,
+) -> Option<Result<InviteCode, CollectRefusal>> {
+    match ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::CheckTailscaleInvites { response_sender }
+    })? {
+        Ok(true) => {}
+        Ok(false) => return Some(Err(CollectRefusal::NoInvite)),
+        Err(collect_refusal) => return Some(Err(collect_refusal)),
+    }
+    let (Ok(local_address), Ok(remote_address)) =
+        (control_stream.local_addr(), control_stream.peer_addr())
+    else {
+        return Some(Err(CollectRefusal::CodeNotMade));
+    };
+    let tailscale_node_id = match find_calling_node_id(
+        read_tailscale_status(),
+        local_address.ip(),
+        remote_address.ip(),
+    ) {
+        Ok(tailscale_node_id) => tailscale_node_id,
+        Err(collect_refusal) => return Some(Err(collect_refusal)),
+    };
+    let collect_answer = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::CollectInvite {
+            tailscale_node_id,
+            previous_token_hash,
+            response_sender,
+        }
+    })?;
+    Some(collect_answer.and_then(|(invite_secret, remote_port)| {
+        build_collected_invite_code(invite_secret, remote_port).map_err(|address_error| {
+            tracing::warn!(%address_error, "a Tailscale device could not collect its invite");
+            CollectRefusal::CodeNotMade
+        })
+    }))
+}
+
 /// End one file service connection: close its engine, which closes every
 /// call stream socket so each running call handler returns, then report the
 /// end to the dispatcher.
@@ -2125,7 +2315,8 @@ fn process_admitted_remote_frames(
             | RemoteClientFrame::TransferHello { .. }
             | RemoteClientFrame::ForwardHello { .. }
             | RemoteClientFrame::FileServiceHello { .. }
-            | RemoteClientFrame::RedeemInvite { .. } => {
+            | RemoteClientFrame::RedeemInvite { .. }
+            | RemoteClientFrame::CollectInvite { .. } => {
                 send_refusal(writer);
                 return AdmittedFramesEnd::Refused;
             }

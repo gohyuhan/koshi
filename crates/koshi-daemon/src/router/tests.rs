@@ -50,7 +50,7 @@ use koshi_test_support::fixtures::{
     write_printing_program, write_viewer_tool_directory, NO_SUCH_PROCESS_ID,
 };
 use koshi_test_support::tcp_link::build_tcp_link_halves;
-use koshi_test_support::tcp_port::find_unassigned_loopback_address;
+use koshi_test_support::tcp_port::{bind_released_address, find_unassigned_loopback_address};
 
 #[test]
 fn unreadable_existing_certificate_is_kept_for_recovery() {
@@ -6921,6 +6921,7 @@ fn build_invite_request(invited_identity: &str) -> RouterRequestKind {
         invited_identity: Some(invited_identity.to_string()),
         scope: TokenScope::HostWide,
         expires_in: None,
+        tailscale_node_id: None,
     }
 }
 
@@ -7429,7 +7430,7 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 
 /// Open the real remote listener on a loopback port, trying up to
 /// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports, and hand it back.
-fn open_test_remote_listener(
+pub(super) fn open_test_remote_listener(
     certificate_file: &CertificateFile,
     router_events_sender: &Sender<RouterEvent>,
 ) -> ServingRemoteListener {
@@ -8971,7 +8972,7 @@ fn opening_another_address_moves_the_listener_and_keeps_an_accepted_connection()
         first_port.certificate_fingerprint
     );
     assert_serves(&remote_state, Some(&second_port));
-    TcpListener::bind(first_address).expect("the first port is free once the answer is given");
+    bind_released_address(first_address);
     // A closed connection reads its end at once.
     accepted_stream
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -9157,7 +9158,7 @@ fn the_default_port_opens_or_a_free_port_does_while_another_socket_holds_it() {
     TcpStream::connect(serving_listener.listen_address).expect("the free port answers");
     let free_address = serving_listener.listen_address;
     drop(serving_listener);
-    TcpListener::bind(free_address).expect("the drop gave the port back");
+    bind_released_address(free_address);
 }
 
 /// Write `config_text` as the `koshi.kdl` in `config_directory`, and hand back

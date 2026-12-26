@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use koshi_test_support::tcp_port::{find_unassigned_loopback_address, find_unassigned_port};
+use koshi_test_support::tcp_port::{
+    bind_released_address, find_unassigned_loopback_address, find_unassigned_port,
+};
 
 use super::*;
 
@@ -913,5 +915,5 @@ fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
         accept_thread.join().expect("the accept thread ends"),
         (true, true)
     );
-    TcpListener::bind(listen_address).expect("the port is free once the listener is dropped");
+    bind_released_address(listen_address);
 }

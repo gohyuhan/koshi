@@ -127,6 +127,7 @@ use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::text::sanitize_reported_text;
+use koshi_host::tailscale_status::read_tailscale_status;
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, is_refusal_from_live_session,
     is_replacing_its_image, remove_viewer_tool_directories, resolve_resume_file_path, EndpointFile,
@@ -136,6 +137,7 @@ use koshi_ipc::error::{IpcError, RemoteFile};
 use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 use koshi_ipc::plane::{self, RequestDisposition};
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, RemoteCaller};
+use koshi_ipc::remote_invites::InviteRequest;
 use koshi_ipc::remote_migration::migrate_remote_listener_files;
 use koshi_ipc::remote_state::{
     is_remote_access_enabled, CertificateFile, RemoteAccessRecord, CERTIFICATE_FILE_FORMAT,
@@ -169,6 +171,7 @@ use koshi_link::remote_client::{acquire_store_lock, STORE_LOCK_TIMEOUT_DURATION}
 use koshi_link::router_client::{ROUTER_SUBCOMMAND, RUNTIME_DIRECTORY_FLAG, WAIT_FOR_LOCK_FLAG};
 use koshi_observability::logging::{initialize_tracing, LogFileOwner};
 use koshi_observability::repeated_warning::WarningRateLimiter;
+use koshi_pty::working_directory::get_local_hostname;
 use koshi_runtime::executable_watch::ExecutableWatch;
 use koshi_runtime::server::is_binary_runnable;
 
@@ -188,6 +191,7 @@ use crate::remote_listener::{
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
 use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
+use crate::tailscale_invite::find_invited_device;
 use crate::upload_cleanup::UploadCleaner;
 
 mod invites;
@@ -2881,9 +2885,10 @@ fn serve_router_connection(
 /// Every read and write of `koshi.kdl` runs here, on the thread of the
 /// connection that asks, and the dispatcher serves other requests meanwhile. An
 /// `OpenConfiguredRemotePort` goes through
-/// [`RouterConfigAccess::serve_open_remote_port`]. An `AttachLookup` reads the
-/// shared directory first, on Unix. Every other request goes to the dispatcher
-/// as it is.
+/// [`RouterConfigAccess::serve_open_remote_port`]. A `FindTailscaleDevice` reads
+/// the status of Tailscale here too, and asks the dispatcher nothing. An
+/// `AttachLookup` reads the shared directory first, on Unix. Every other request
+/// goes to the dispatcher as it is.
 fn answer_connection_request(
     router_events_sender: &Sender<RouterEvent>,
     admitted_connection: &AdmittedRouterConnection,
@@ -2905,6 +2910,18 @@ fn answer_connection_request(
                 },
             )
         });
+    }
+    if let RouterRequestKind::FindTailscaleDevice { device_word } = &request_kind {
+        return Some(
+            match find_invited_device(
+                read_tailscale_status(),
+                device_word,
+                get_local_hostname().as_deref(),
+            ) {
+                Ok(invited_device) => RouterResult::TailscaleDeviceFound(Box::new(invited_device)),
+                Err(device_refusal) => build_refused_result(device_refusal),
+            },
+        );
     }
     let is_shared_directory_needed =
         cfg!(unix) && matches!(request_kind, RouterRequestKind::AttachLookup { .. });
@@ -3395,6 +3412,9 @@ fn serve_router_request(
         RouterRequestKind::OpenConfiguredRemotePort { .. } => {
             unreachable!("an open is sent as RouterEvent::OpenRemotePort")
         }
+        RouterRequestKind::FindTailscaleDevice { .. } => {
+            unreachable!("the connection thread finds the device")
+        }
         RouterRequestKind::CreateSession { .. } | RouterRequestKind::AttachLookup { .. }
             if router_sessions.is_restart_pending =>
         {
@@ -3463,12 +3483,16 @@ fn serve_router_request(
             invited_identity,
             scope,
             expires_in,
+            tailscale_node_id,
         } => invites::create_invite(
             token_store_path,
             &mut remote_state.invite_run_clock,
-            invited_identity,
-            scope,
-            expires_in,
+            InviteRequest {
+                invited_identity,
+                scope,
+                grant_lifetime_duration: expires_in,
+                tailscale_node_id,
+            },
             SystemTime::now,
             Instant::now(),
         ),
@@ -3757,6 +3781,26 @@ fn serve_remote_admission(
                 token_store_path,
                 remote_state,
                 &redeem_request,
+                SystemTime::now,
+                Instant::now(),
+            ));
+        }
+        AdmissionAsk::CheckTailscaleInvites { response_sender } => {
+            let _ = response_sender.send(invites::has_tailscale_invite(
+                token_store_path,
+                SystemTime::now,
+            ));
+        }
+        AdmissionAsk::CollectInvite {
+            tailscale_node_id,
+            previous_token_hash,
+            response_sender,
+        } => {
+            let _ = response_sender.send(invites::collect_invite(
+                token_store_path,
+                remote_state,
+                &tailscale_node_id,
+                previous_token_hash.as_deref(),
                 SystemTime::now,
                 Instant::now(),
             ));

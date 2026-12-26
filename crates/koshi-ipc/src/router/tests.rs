@@ -489,7 +489,26 @@ fn build_create_invite_request() -> RouterRequestKind {
         invited_identity: Some("bob".to_string()),
         scope: TokenScope::HostWide,
         expires_in: Some(Duration::from_secs(3_600)),
+        tailscale_node_id: None,
     }
+}
+
+/// The request for the device that `laptop` names.
+fn build_find_tailscale_device_request() -> RouterRequestKind {
+    RouterRequestKind::FindTailscaleDevice {
+        device_word: "laptop".to_string(),
+    }
+}
+
+/// The answer to [`build_find_tailscale_device_request`] on the machine `desk`.
+fn build_tailscale_device_found() -> RouterResult {
+    RouterResult::TailscaleDeviceFound(Box::new(InvitedTailscaleDevice {
+        tailscale_node_id: "nLaptop".to_string(),
+        device_name: "laptop".to_string(),
+        owner_login_name: Some("bob@example.com".to_string()),
+        server_name: "desk".to_string(),
+        server_ip_addresses: vec!["100.101.102.103".parse().expect("an address literal")],
+    }))
 }
 
 #[test]
@@ -504,8 +523,22 @@ fn the_invite_requests_and_answers_travel_as_these_exact_bytes() {
                 invited_identity: None,
                 scope: TokenScope::HostWide,
                 expires_in: None,
+                tailscale_node_id: None,
             },
             r#"{"CreateInvite":{"invited_identity":null,"scope":"HostWide","expires_in":null}}"#,
+        ),
+        (
+            RouterRequestKind::CreateInvite {
+                invited_identity: Some("laptop".to_string()),
+                scope: TokenScope::HostWide,
+                expires_in: None,
+                tailscale_node_id: Some("nLaptop".to_string()),
+            },
+            r#"{"CreateInvite":{"invited_identity":"laptop","scope":"HostWide","expires_in":null,"tailscale_node_id":"nLaptop"}}"#,
+        ),
+        (
+            build_find_tailscale_device_request(),
+            r#"{"FindTailscaleDevice":{"device_word":"laptop"}}"#,
         ),
         (RouterRequestKind::CancelInvites, r#""CancelInvites""#),
     ] {
@@ -521,6 +554,10 @@ fn the_invite_requests_and_answers_travel_as_these_exact_bytes() {
                 invite_secret: ConnectionToken::from_secret("k7QxSecret"),
             },
             r#"{"InviteCreated":{"invite_secret":"k7QxSecret"}}"#,
+        ),
+        (
+            build_tailscale_device_found(),
+            r#"{"TailscaleDeviceFound":{"tailscale_node_id":"nLaptop","device_name":"laptop","owner_login_name":"bob@example.com","server_name":"desk","server_ip_addresses":["100.101.102.103"]}}"#,
         ),
         (
             RouterResult::InvitesCancelled {
@@ -585,6 +622,10 @@ fn every_request_kind_names_itself_without_its_payload() {
         "CreateInvite"
     );
     assert_eq!(
+        build_find_tailscale_device_request().get_request_kind_name(),
+        "FindTailscaleDevice"
+    );
+    assert_eq!(
         RouterRequestKind::CancelInvites.get_request_kind_name(),
         "CancelInvites"
     );
@@ -626,6 +667,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         },
         RouterRequestKind::ListTokens { scope: None },
         build_create_invite_request(),
+        build_find_tailscale_device_request(),
         RouterRequestKind::CancelInvites,
         RouterRequestKind::RemoteStatus,
         RouterRequestKind::OpenConfiguredRemotePort {
@@ -666,6 +708,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             },
             "InviteCreated",
         ),
+        (build_tailscale_device_found(), "TailscaleDeviceFound"),
         (
             RouterResult::InvitesCancelled {
                 cancelled_invite_count: 2,
@@ -1323,6 +1366,7 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
         ),
         (RouterRequestKind::ListTokens { scope: None }, "ListTokens"),
         (build_create_invite_request(), "CreateInvite"),
+        (build_find_tailscale_device_request(), "FindTailscaleDevice"),
         (RouterRequestKind::CancelInvites, "CancelInvites"),
         (RouterRequestKind::RemoteStatus, "RemoteStatus"),
         (

@@ -565,9 +565,33 @@ fn a_program_that_prints_a_status_gives_that_status() {
 #[test]
 fn a_machine_with_no_tailscale_program_is_not_installed() {
     assert_eq!(
-        read_status_of_first_program(&["koshi-no-such-tailscale", "koshi-no-second-tailscale"]),
+        read_status_in_turn(
+            &Mutex::new(()),
+            &["koshi-no-such-tailscale", "koshi-no-second-tailscale"],
+            Instant::now() + Duration::from_secs(20),
+        ),
         Err(TailscaleStatusError::NotInstalled)
     );
+}
+
+#[test]
+fn a_read_that_waited_until_its_deadline_for_another_read_runs_no_program() {
+    let status_read_turn = Mutex::new(());
+    let other_read_guard = status_read_turn.lock().expect("a free turn");
+    let deadline = Instant::now() + Duration::from_millis(200);
+    std::thread::scope(|scope| {
+        // A read that reaches the program gives `NotInstalled`.
+        let waiting_read = scope.spawn(|| {
+            read_status_in_turn(&status_read_turn, &["koshi-no-such-tailscale"], deadline)
+        });
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        drop(other_read_guard);
+
+        assert_eq!(
+            waiting_read.join().expect("the read ends"),
+            Err(TailscaleStatusError::TimedOut)
+        );
+    });
 }
 
 #[cfg(unix)]
@@ -575,7 +599,11 @@ fn a_machine_with_no_tailscale_program_is_not_installed() {
 fn a_program_that_exists_is_tried_after_one_that_does_not() {
     // `false` exits with 1 for every argument.
     assert_eq!(
-        read_status_of_first_program(&["koshi-no-such-tailscale", "false"]),
+        read_status_in_turn(
+            &Mutex::new(()),
+            &["koshi-no-such-tailscale", "false"],
+            Instant::now() + Duration::from_secs(20),
+        ),
         Err(TailscaleStatusError::Failed {
             error_detail: "tailscale ended with exit status: 1".to_string()
         })

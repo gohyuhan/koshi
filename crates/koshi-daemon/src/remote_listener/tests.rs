@@ -1662,7 +1662,8 @@ mod admission_answers {
     /// [`AdmissionAsk::Admit`] with: a host-wide scope numbered 7 when it is
     /// true, and a refusal when it is false. An [`AdmissionAsk::RedeemInvite`]
     /// gets a grant when it is true, and [`InviteRefusal::UnknownCode`] when it
-    /// is false. Every listing is empty and every locate is refused.
+    /// is false. No invite for a Tailscale device waits. Every listing is empty
+    /// and every locate is refused.
     fn spawn_test_admission_dispatcher(should_admit_connection: bool) -> Sender<RouterEvent> {
         let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
         std::thread::spawn(move || {
@@ -1699,6 +1700,14 @@ mod admission_answers {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
+                        let _ = response_sender.send(Ok(false));
+                    }
+                    AdmissionAsk::CollectInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
                     AdmissionAsk::RedeemInvite {
                         response_sender, ..
@@ -1975,6 +1984,14 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
+                        let _ = response_sender.send(Ok(false));
+                    }
+                    AdmissionAsk::CollectInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
+                    }
                     AdmissionAsk::RedeemInvite {
                         response_sender, ..
                     } => {
@@ -2772,6 +2789,115 @@ mod admission_answers {
         assert_eq!(server_address, refusing_listener.remote_listen_address);
     }
 
+    /// The collect of an invite naming the remote protocol version
+    /// `remote_protocol_version` only, with the hash `previous_token_hash`.
+    fn build_collect_invite(
+        remote_protocol_version: u32,
+        previous_token_hash: Option<&str>,
+    ) -> RemoteClientFrame {
+        RemoteClientFrame::CollectInvite {
+            minimum_remote_version: remote_protocol_version,
+            maximum_remote_version: remote_protocol_version,
+            previous_token_hash: previous_token_hash.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_collect_with_no_invite_for_a_tailscale_device_gets_no_invite_and_the_connection_closes() {
+        for previous_token_hash in [None, Some(TEST_TOKEN_HASH)] {
+            let test_remote_listener = start_test_remote_listener(true);
+            let mut collect_connection = remote_wire::open_remote_connection(
+                std::slice::from_ref(&test_remote_listener.remote_listen_address),
+                &test_remote_listener.certificate_fingerprint,
+                &build_collect_invite(REMOTE_PROTOCOL_VERSION, previous_token_hash),
+                REMOTE_DIAL_TIMEOUT_DURATION,
+                None,
+                None,
+                || {},
+            )
+            .expect("the listener answers the opening frame");
+
+            assert_eq!(
+                collect_connection.opening_answer,
+                RemoteServerFrame::CollectRefused {
+                    collect_refusal: CollectRefusal::NoInvite,
+                }
+            );
+            collect_connection
+                .frame_reader
+                .recv::<RemoteServerFrame>()
+                .expect_err("the connection closes after the answer");
+        }
+    }
+
+    #[test]
+    fn a_collect_with_a_hash_that_is_no_hash_gets_the_refusal_an_unknown_secret_gets() {
+        for previous_token_hash in ["", "ab12", &TEST_TOKEN_HASH.to_uppercase()] {
+            assert_eq!(
+                request_test_remote_listener(
+                    &start_test_remote_listener(true),
+                    &build_collect_invite(REMOTE_PROTOCOL_VERSION, Some(previous_token_hash)),
+                ),
+                RemoteServerFrame::Refused {
+                    message: REMOTE_REFUSED.to_string(),
+                    remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+                    server_remote_protocol_versions: None,
+                },
+                "{previous_token_hash:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collect_speaking_no_remote_protocol_version_this_build_speaks_is_told_both_ranges() {
+        assert_eq!(
+            request_test_remote_listener(
+                &start_test_remote_listener(true),
+                &build_collect_invite(REMOTE_PROTOCOL_VERSION + 1, None),
+            ),
+            RemoteServerFrame::Refused {
+                message: format_version_refusal(
+                    REMOTE_PROTOCOL_VERSION + 1,
+                    REMOTE_PROTOCOL_VERSION + 1,
+                ),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn refused_collects_use_up_their_address_limit() {
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        let collect_invite_frame = build_collect_invite(REMOTE_PROTOCOL_VERSION, None);
+        for dial_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
+            assert_eq!(
+                request_test_remote_listener(&test_remote_listener, &collect_invite_frame),
+                RemoteServerFrame::CollectRefused {
+                    collect_refusal: CollectRefusal::NoInvite,
+                },
+                "dial {dial_index} is answered"
+            );
+        }
+        let dropped_dial_error = remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
+            &test_remote_listener.certificate_fingerprint,
+            &collect_invite_frame,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect_err("the dial past the limit gets no answer");
+        let IpcError::TlsHandshakeClosed { server_address } = dropped_dial_error else {
+            panic!("the dial past the limit is closed in its handshake: {dropped_dial_error:?}");
+        };
+        assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
     #[test]
     fn callers_refused_admission_use_up_their_address_limit() {
         let test_remote_listener = start_test_remote_accept_loop(false);
@@ -3377,6 +3503,14 @@ mod bridge_round_trip {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
+                        let _ = response_sender.send(Ok(false));
+                    }
+                    AdmissionAsk::CollectInvite {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
                     AdmissionAsk::RedeemInvite {
                         response_sender, ..

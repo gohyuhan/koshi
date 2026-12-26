@@ -123,7 +123,8 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// the `RequestFailed` code, and its sentence names the koshi that router runs.
 ///
 /// Version 4 adds the `CreateInvite` and `CancelInvites` requests and their
-/// `InviteCreated` and `InvitesCancelled` answers.
+/// `InviteCreated` and `InvitesCancelled` answers, and the
+/// `FindTailscaleDevice` request and its `TailscaleDeviceFound` answer.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -169,8 +170,9 @@ pub const SUPERVISOR_PROTOCOL: Surface = Surface {
 /// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. This build writes 3.
 /// Formats 1 and 2 are converted before the token store is opened.
 ///
-/// Format 3 adds `invite_records`, the invites `koshi invite` made. A store of
-/// format 1 or 2 becomes one with no invite.
+/// Format 3 adds `invite_records`, the invites `koshi invite` made. An invite
+/// for a Tailscale device holds `tailscale_node_id`. A store of format 1 or 2
+/// becomes one with no invite.
 pub const TOKEN_STORE_FORMAT: Surface = Surface {
     surface_name: "token store format",
     minimum_version: 1,
@@ -210,6 +212,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   hash of the secret it held before, when it held one.
 /// - `InviteRedeemed` and `InviteRefused` answer a `RedeemInvite`: the
 ///   grant stands, or the reason it does not. The connection then closes.
+/// - `CollectInvite` opens a connection that asks for the invite of the
+///   Tailscale device it comes from: it names the remote protocol versions and
+///   the hash of the secret the device holds, when it holds one.
+/// - `InviteCollected` and `CollectRefused` answer a `CollectInvite`: an
+///   invite code, or the reason there is none. The connection then closes.
 /// - A stream open the other side has not answered stays across a dropped
 ///   link. A return opens it when the other side lists it as open, and
 ///   sends its open again when its id is above the highest id the other

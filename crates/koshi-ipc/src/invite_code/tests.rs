@@ -360,6 +360,43 @@ fn the_debug_text_of_a_code_does_not_show_the_secret() {
     assert!(!format!("{:?}", build_test_invite_code()).contains(&"cd".repeat(32)));
 }
 
+#[test]
+fn a_code_in_a_message_is_its_text_and_a_text_that_is_no_code_is_refused() {
+    let code_json = format!("\"{TEST_INVITE_CODE_TEXT}\"");
+    assert_eq!(
+        serde_json::to_string(&build_test_invite_code()).expect("the code encodes"),
+        code_json
+    );
+    assert_eq!(
+        serde_json::from_str::<InviteCode>(&code_json).expect("the code reads back"),
+        build_test_invite_code()
+    );
+
+    let cut_code_text = &TEST_INVITE_CODE_TEXT[..TEST_INVITE_CODE_TEXT.len() - 1];
+    let parse_error = parse_invite_code(cut_code_text).expect_err("the code is cut");
+    assert_eq!(
+        serde_json::from_value::<InviteCode>(serde_json::json!(cut_code_text))
+            .expect_err("the code is cut")
+            .to_string(),
+        parse_error.to_string()
+    );
+}
+
+#[test]
+fn a_code_that_breaks_a_field_rule_does_not_encode() {
+    let mut invite_code = build_test_invite_code();
+    invite_code.invite_addresses.clear();
+    let format_error = invite_code
+        .format_invite_code()
+        .expect_err("a code needs an address");
+    assert_eq!(
+        serde_json::to_string(&invite_code)
+            .expect_err("a code needs an address")
+            .to_string(),
+        format_error.to_string()
+    );
+}
+
 proptest! {
     #[test]
     fn any_text_after_the_prefix_reads_or_is_refused_without_panicking(

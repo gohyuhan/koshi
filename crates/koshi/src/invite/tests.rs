@@ -1,6 +1,6 @@
-//! Tests for `koshi invite`: how its arguments parse, the addresses a code
-//! holds for each listen address, what the router is asked, and every case that
-//! makes no code.
+//! Tests for `koshi invite`: how its arguments parse, what the router is
+//! asked, what an invite for a Tailscale device prints, and every case that makes
+//! no invite.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use koshi_core::ids::SessionId;
 use koshi_host::host_addresses::HostAddress;
-use koshi_ipc::invite_code::parse_invite_code;
+use koshi_ipc::invite_code::{parse_invite_code, InviteAddress};
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload};
 
 use super::*;
@@ -33,6 +33,7 @@ fn build_bare_invite() -> CliCommand {
         should_cancel: false,
         should_list: false,
         revoked_identity: None,
+        tailscale_device_word: None,
         output_format: OutputFormat::Table,
     }
 }
@@ -155,6 +156,7 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             should_cancel: true,
             should_list: false,
             revoked_identity: None,
+            tailscale_device_word: None,
             output_format: OutputFormat::Table,
         }
     );
@@ -175,6 +177,7 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             should_cancel: false,
             should_list: true,
             revoked_identity: None,
+            tailscale_device_word: None,
             output_format: OutputFormat::Json,
         }
     );
@@ -187,6 +190,34 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             should_cancel: false,
             should_list: false,
             revoked_identity: Some("laptop".to_string()),
+            tailscale_device_word: None,
+            output_format: OutputFormat::Table,
+        }
+    );
+}
+
+#[test]
+fn an_invite_for_a_tailscale_device_takes_a_name_a_session_and_an_expiry() {
+    assert_eq!(
+        parse_command(&[
+            "koshi",
+            "invite",
+            "bob",
+            "--tailscale",
+            "laptop",
+            "--session",
+            "work",
+            "--expires",
+            "never",
+        ]),
+        CliCommand::Invite {
+            invited_identity: Some("bob".to_string()),
+            session_reference: Some(SessionReference::SessionName("work".to_string())),
+            grant_expiry: Expiry::Never,
+            should_cancel: false,
+            should_list: false,
+            revoked_identity: None,
+            tailscale_device_word: Some("laptop".to_string()),
             output_format: OutputFormat::Table,
         }
     );
@@ -195,6 +226,44 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
 #[test]
 fn arguments_that_do_not_go_together_and_a_blank_name_are_usage_errors() {
     for (argv, expected_error_kind) in [
+        (
+            vec!["koshi", "invite", "--tailscale", "laptop", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--tailscale", "laptop", "--list"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec![
+                "koshi",
+                "invite",
+                "--tailscale",
+                "laptop",
+                "--revoke",
+                "bob",
+            ],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec![
+                "koshi",
+                "invite",
+                "--tailscale",
+                "laptop",
+                "--format",
+                "json",
+            ],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--tailscale"],
+            clap::error::ErrorKind::InvalidValue,
+        ),
+        (
+            vec!["koshi", "invite", "--tailscale", ""],
+            clap::error::ErrorKind::InvalidValue,
+        ),
         (
             vec!["koshi", "invite", "bob", "--cancel"],
             clap::error::ErrorKind::ArgumentConflict,
@@ -283,98 +352,6 @@ fn arguments_that_do_not_go_together_and_a_blank_name_are_usage_errors() {
 }
 
 #[test]
-fn a_port_on_every_address_gives_each_address_once_and_the_local_name() {
-    for listen_address in ["0.0.0.0:7654", "[::]:7654", "[::ffff:0.0.0.0]:7654"] {
-        assert_eq!(
-            list_invite_addresses(
-                &build_connect_target(
-                    listen_address,
-                    None,
-                    &["192.0.2.20", "100.101.102.103", "192.0.2.20"],
-                ),
-                Some("desk.lan"),
-            )
-            .expect("the port is reachable"),
-            ListedInviteAddresses {
-                invite_addresses: vec![
-                    build_ip_address("192.0.2.20"),
-                    build_ip_address("100.101.102.103"),
-                    InviteAddress::HostName("desk.local".to_string()),
-                ],
-                left_out_address_count: 0,
-            },
-            "for {listen_address}"
-        );
-    }
-}
-
-#[test]
-fn a_machine_with_no_name_or_too_long_a_label_gives_its_addresses_alone() {
-    let connect_target = build_connect_target("0.0.0.0:7654", None, &["192.0.2.20"]);
-    let too_long_label = "a".repeat(250);
-
-    for host_name in [None, Some(too_long_label.as_str())] {
-        assert_eq!(
-            list_invite_addresses(&connect_target, host_name)
-                .expect("the port is reachable")
-                .invite_addresses,
-            vec![build_ip_address("192.0.2.20")]
-        );
-    }
-}
-
-#[test]
-fn a_port_on_one_address_gives_that_address_alone() {
-    for (listen_address, expected_address) in [
-        ("192.0.2.20:7654", "192.0.2.20"),
-        ("[2001:db8::20]:7654", "2001:db8::20"),
-        ("[::ffff:192.0.2.20]:7654", "192.0.2.20"),
-    ] {
-        assert_eq!(
-            list_invite_addresses(
-                &build_connect_target(listen_address, None, &[]),
-                Some("desk"),
-            )
-            .expect("the port is reachable"),
-            ListedInviteAddresses {
-                invite_addresses: vec![build_ip_address(expected_address)],
-                left_out_address_count: 0,
-            }
-        );
-    }
-}
-
-#[test]
-fn more_addresses_than_a_code_holds_keep_the_first_ones_and_the_local_name() {
-    let host_address_texts: Vec<String> = (1..=20)
-        .map(|last_octet| format!("192.0.2.{last_octet}"))
-        .collect();
-    let host_address_texts: Vec<&str> = host_address_texts.iter().map(String::as_str).collect();
-    let connect_target = build_connect_target("0.0.0.0:7654", None, &host_address_texts);
-
-    let named_addresses =
-        list_invite_addresses(&connect_target, Some("desk")).expect("the port is reachable");
-    assert_eq!(named_addresses.invite_addresses.len(), 16);
-    assert_eq!(
-        named_addresses.invite_addresses[14],
-        build_ip_address("192.0.2.15")
-    );
-    assert_eq!(
-        named_addresses.invite_addresses[15],
-        InviteAddress::HostName("desk.local".to_string())
-    );
-    assert_eq!(named_addresses.left_out_address_count, 5);
-
-    let unnamed_addresses =
-        list_invite_addresses(&connect_target, None).expect("the port is reachable");
-    assert_eq!(
-        unnamed_addresses.invite_addresses.last(),
-        Some(&build_ip_address("192.0.2.16"))
-    );
-    assert_eq!(unnamed_addresses.left_out_address_count, 4);
-}
-
-#[test]
 fn a_port_no_other_machine_reaches_makes_no_code_and_asks_the_router_nothing() {
     for (listen_address, address_kind) in [
         ("127.0.0.1:7654", "a loopback address"),
@@ -408,7 +385,7 @@ fn a_port_no_other_machine_reaches_makes_no_code_and_asks_the_router_nothing() {
 fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
     assert_eq!(
         prepare_refused_invite(RemoteReady::Off),
-        "the port stays closed. Run `koshi invite` to open it. No code was made."
+        "the port stays closed. Run `koshi invite` to open it. No invite was made."
     );
     assert_eq!(
         prepare_refused_invite(RemoteReady::NoTerminal {
@@ -416,7 +393,7 @@ fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
         }),
         "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
          `remote-listen \"0.0.0.0:7654\"` to /home/user/koshi.kdl, then run `koshi invite`. No \
-         code was made."
+         invite was made."
     );
     assert_eq!(
         prepare_refused_invite(RemoteReady::Blocked {
@@ -425,7 +402,7 @@ fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
             connect_target: None,
         }),
         "remote access stays off, and the port did not open: the port is in use. Run `koshi \
-         invite` once that is fixed. No code was made."
+         invite` once that is fixed. No invite was made."
     );
     assert_eq!(
         prepare_refused_invite(RemoteReady::Blocked {
@@ -434,14 +411,14 @@ fn a_port_that_did_not_open_makes_no_code_and_names_koshi_invite() {
             connect_target: None,
         }),
         "remote access is on, and the port did not open: the port is[2J in use. Run `koshi \
-         invite` once that is fixed. No code was made."
+         invite` once that is fixed. No invite was made."
     );
     assert_eq!(
         prepare_refused_invite(RemoteReady::NoTerminal {
             router_config_file_path: None,
         }),
         "koshi.kdl names no remote listen address, and there is no terminal to ask in. Add \
-         `remote-listen \"0.0.0.0:7654\"` to koshi.kdl, then run `koshi invite`. No code was \
+         `remote-listen \"0.0.0.0:7654\"` to koshi.kdl, then run `koshi invite`. No invite was \
          made."
     );
 }
@@ -471,6 +448,7 @@ fn the_router_is_asked_for_what_was_typed_and_the_code_holds_what_the_port_serve
                     invited_identity: Some("bob".to_string()),
                     scope: session_scope,
                     expires_in: Some(Duration::from_secs(3_600)),
+                    tailscale_node_id: None,
                 }
             );
             Ok(build_invite_created())
@@ -524,6 +502,7 @@ fn a_port_that_did_not_move_gives_a_code_for_the_port_that_is_open() {
                     invited_identity: None,
                     scope: TokenScope::HostWide,
                     expires_in: None,
+                    tailscale_node_id: None,
                 }
             );
             Ok(build_invite_created())
@@ -675,4 +654,178 @@ fn a_cancel_says_how_many_invites_waited() {
             expected_line
         );
     }
+}
+
+/// The `laptop` of bob, on a tailnet where this machine is `desk` at
+/// `100.101.102.103` and `fd7a:115c:a1e0::1`.
+fn build_invited_device() -> InvitedTailscaleDevice {
+    InvitedTailscaleDevice {
+        tailscale_node_id: "nLaptop".to_string(),
+        device_name: "laptop".to_string(),
+        owner_login_name: Some("bob@example.com".to_string()),
+        server_name: "desk".to_string(),
+        server_ip_addresses: vec![
+            "100.101.102.103".parse().expect("an address literal"),
+            "fd7a:115c:a1e0::1".parse().expect("an address literal"),
+        ],
+    }
+}
+
+/// [`prepare_tailscale_invite`] for the whole machine with no end, on the open
+/// port `remote_listen_address`. Gives its result and what the router was asked.
+fn prepare_device_invite(
+    invited_identity: Option<&str>,
+    invited_device: &InvitedTailscaleDevice,
+    remote_listen_address: &str,
+    router_result: RouterResult,
+) -> (Result<ConnectTarget, CliError>, Option<RouterRequestKind>) {
+    let mut asked_request_kind = None;
+    let prepare_result = prepare_tailscale_invite(
+        invited_identity,
+        TokenScope::HostWide,
+        Expiry::Never,
+        invited_device,
+        RemoteReady::On {
+            connect_target: build_connect_target(remote_listen_address, Some("desk"), &[]),
+            remote_listen_notes: Vec::new(),
+        },
+        |_| {},
+        |router_request_kind| {
+            asked_request_kind = Some(router_request_kind);
+            Ok(router_result)
+        },
+    );
+    (prepare_result, asked_request_kind)
+}
+
+#[test]
+fn an_invite_for_a_tailscale_device_names_its_node_and_takes_its_name() {
+    let mut spaced_device = build_invited_device();
+    spaced_device.device_name = "Bob's laptop".to_string();
+    for (invited_identity, invited_device, expected_identity) in [
+        (None, build_invited_device(), "laptop"),
+        (None, spaced_device, "Bob-s-laptop"),
+        (Some("Bob at work"), build_invited_device(), "Bob at work"),
+    ] {
+        let (prepare_result, asked_request_kind) = prepare_device_invite(
+            invited_identity,
+            &invited_device,
+            "0.0.0.0:7654",
+            build_invite_created(),
+        );
+
+        assert_eq!(
+            prepare_result
+                .expect("the invite is made")
+                .remote_listen_address,
+            parse_listen_address("0.0.0.0:7654")
+        );
+        assert_eq!(
+            asked_request_kind,
+            Some(RouterRequestKind::CreateInvite {
+                invited_identity: Some(expected_identity.to_string()),
+                scope: TokenScope::HostWide,
+                expires_in: None,
+                tailscale_node_id: Some("nLaptop".to_string()),
+            })
+        );
+    }
+}
+
+#[test]
+fn a_port_the_device_reaches_through_tailscale_gets_an_invite_and_every_other_does_not() {
+    for remote_listen_address in [
+        "0.0.0.0:7654",
+        "[::]:7654",
+        "[::ffff:0.0.0.0]:7654",
+        "100.101.102.103:7654",
+        "[::ffff:100.101.102.103]:7654",
+        "[fd7a:115c:a1e0::1]:7654",
+    ] {
+        prepare_device_invite(
+            None,
+            &build_invited_device(),
+            remote_listen_address,
+            build_invite_created(),
+        )
+        .0
+        .unwrap_or_else(|cli_error| panic!("{remote_listen_address}: {cli_error}"));
+    }
+    for remote_listen_address in ["127.0.0.1:7655", "192.0.2.20:7655", "[2001:db8::20]:7655"] {
+        let (prepare_result, asked_request_kind) = prepare_device_invite(
+            None,
+            &build_invited_device(),
+            remote_listen_address,
+            build_invite_created(),
+        );
+        assert_eq!(
+            get_runtime_detail(prepare_result.expect_err("the device cannot connect")),
+            format!(
+                "the router listens on {remote_listen_address}, which is not a Tailscale address \
+                 of this machine. Set remote-listen in koshi.kdl to 100.101.102.103:7655 or \
+                 [fd7a:115c:a1e0::1]:7655 or 0.0.0.0:7655, then run this command again"
+            )
+        );
+        assert_eq!(asked_request_kind, None);
+    }
+
+    let mut ipv4_device = build_invited_device();
+    ipv4_device.server_ip_addresses.truncate(1);
+    prepare_device_invite(None, &ipv4_device, "[::]:7654", build_invite_created())
+        .0
+        .expect_err("the IPv6 port has no Tailscale address");
+}
+
+#[test]
+fn a_router_that_refuses_an_invite_for_a_tailscale_device_is_quoted() {
+    let (prepare_result, _) = prepare_device_invite(
+        None,
+        &build_invited_device(),
+        "0.0.0.0:7654",
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::RequestFailed,
+            message: "16 invites wait for a device".to_string(),
+        }),
+    );
+
+    assert_eq!(
+        get_runtime_detail(prepare_result.expect_err("the router refused")),
+        "16 invites wait for a device"
+    );
+}
+
+#[test]
+fn the_lines_of_a_tailscale_invite_name_the_device_the_command_and_the_access() {
+    assert_eq!(
+        output::render_tailscale_invite(
+            &build_invited_device(),
+            &build_connect_target("0.0.0.0:7654", Some("desk"), &[]),
+            None,
+            Expiry::After(Duration::from_secs(86_400)),
+        ),
+        "This invite is for laptop, a device of bob@example.com. It can run anything you can on \
+         desk.\n\
+         On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with \
+         `koshi invite --cancel`.\n\
+         The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi \
+         invite --list` names it.\n"
+    );
+
+    let mut unowned_device = build_invited_device();
+    unowned_device.owner_login_name = None;
+    unowned_device.server_name = "desk.example-tailnet.ts.net".to_string();
+    assert_eq!(
+        output::render_tailscale_invite(
+            &unowned_device,
+            &build_connect_target("0.0.0.0:7655", None, &[]),
+            Some(&SessionReference::SessionName("work".to_string())),
+            Expiry::Never,
+        ),
+        "This invite is for laptop. It can run anything you can on this machine.\n\
+         On laptop, run `koshi join --remote desk.example-tailnet.ts.net:7655` within 10 \
+         minutes. Cancel the invite with `koshi invite --cancel`.\n\
+         It reaches session work only.\n\
+         The device then keeps access until `koshi invite --revoke` stops it. `koshi invite \
+         --list` names it.\n"
+    );
 }

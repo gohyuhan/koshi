@@ -14,6 +14,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use koshi_core::text::{is_shareable_host_name, sanitize_reported_text};
@@ -36,6 +37,9 @@ const TAILSCALE_PROGRAMS: &[&str] = &[
 /// How long one read of the status takes at most.
 const STATUS_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(5);
 
+/// Held while a read of the status runs. A process runs one at a time.
+static STATUS_READ_TURN: Mutex<()> = Mutex::new(());
+
 /// The longest status that is read, in bytes: 64 MiB.
 const MAX_STATUS_BYTE_COUNT: u64 = 64 * 1024 * 1024;
 
@@ -50,7 +54,8 @@ pub enum TailscaleStatusError {
     /// Tailscale is not connected to its tailnet. It is stopped, it starts, or
     /// it waits for a login.
     NotRunning,
-    /// The program did not finish within 5 seconds, and was stopped.
+    /// The program did not finish within 5 seconds, and was stopped, or another
+    /// read took those 5 seconds, and the program was not run.
     TimedOut,
     /// The program printed more than 64 MiB, and was stopped.
     OutputTooLarge,
@@ -272,7 +277,10 @@ impl TailscaleStatus {
 }
 
 /// Read the status of the Tailscale on this machine, with one run of
-/// `tailscale status --json`. The call blocks for up to 5 seconds.
+/// `tailscale status --json`.
+///
+/// One read runs at a time in this process, and the wait for the read before it
+/// counts in the 5 seconds of a call. The status is never older than the call.
 ///
 /// The program is `tailscale` on `PATH`. On macOS, when there is none, it is
 /// `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
@@ -280,19 +288,32 @@ impl TailscaleStatus {
 /// # Errors
 /// Each [`TailscaleStatusError`] states its condition.
 pub fn read_tailscale_status() -> Result<TailscaleStatus, TailscaleStatusError> {
-    read_status_of_first_program(TAILSCALE_PROGRAMS)
+    read_status_in_turn(
+        &STATUS_READ_TURN,
+        TAILSCALE_PROGRAMS,
+        Instant::now() + STATUS_READ_TIMEOUT_DURATION,
+    )
 }
 
-/// Read the status from the first of `program_names` that exists. All of them
-/// together have [`STATUS_READ_TIMEOUT_DURATION`].
+/// Take `status_read_turn`, then read the status from the first of
+/// `program_names` that exists. The wait and all the programs together have
+/// until `deadline`.
 ///
 /// # Errors
-/// [`TailscaleStatusError::NotInstalled`] when none exists, and what
-/// [`read_status_of_command`] gives.
-fn read_status_of_first_program(
+/// [`TailscaleStatusError::TimedOut`] with no program run when the wait ends at
+/// `deadline` or after it, [`TailscaleStatusError::NotInstalled`] when no program exists, and
+/// what [`read_status_of_command`] gives.
+fn read_status_in_turn(
+    status_read_turn: &Mutex<()>,
     program_names: &[&str],
+    deadline: Instant,
 ) -> Result<TailscaleStatus, TailscaleStatusError> {
-    let deadline = Instant::now() + STATUS_READ_TIMEOUT_DURATION;
+    let _status_read_turn = status_read_turn
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if Instant::now() >= deadline {
+        return Err(TailscaleStatusError::TimedOut);
+    }
     for program_name in program_names {
         let status_result = read_status_of_command(build_status_command(program_name), deadline);
         if status_result != Err(TailscaleStatusError::NotInstalled) {
@@ -406,10 +427,13 @@ where
 /// does not know are ignored. A device with an empty `ID` is left out.
 ///
 /// # Errors
-/// [`TailscaleStatusError::Unreadable`] when the output is no
-/// [`StatusDocument`], and [`TailscaleStatusError::NotRunning`] when its
-/// `BackendState` is not `Running`.
-fn parse_tailscale_status(status_bytes: &[u8]) -> Result<TailscaleStatus, TailscaleStatusError> {
+/// [`TailscaleStatusError::Unreadable`] when the output is cut, or a field that
+/// koshi needs is absent or has another type, and
+/// [`TailscaleStatusError::NotRunning`] when its `BackendState` is not
+/// `Running`.
+pub fn parse_tailscale_status(
+    status_bytes: &[u8],
+) -> Result<TailscaleStatus, TailscaleStatusError> {
     let status_document: StatusDocument =
         serde_json::from_slice(status_bytes).map_err(|_| TailscaleStatusError::Unreadable {
             tailscale_version: serde_json::from_slice::<VersionDocument>(status_bytes)

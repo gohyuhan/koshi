@@ -1,6 +1,6 @@
 //! Tests for the invites in the token store: what a device gets for each state
-//! an invite can be in, the name of the grant it gets, the grant it replaces,
-//! how long a record stays, and the stored shape.
+//! an invite can be in, the name of the grant it gets, the grant it replaces, what
+//! a Tailscale device collects, how long a record stays, and the stored shape.
 
 use super::*;
 use crate::remote_tokens::AdmittedGrant;
@@ -23,9 +23,33 @@ fn add_test_invite(
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     token_store
         .add_invite(
-            invited_identity.map(str::to_string),
-            TokenScope::HostWide,
-            grant_lifetime_duration,
+            InviteRequest {
+                invited_identity: invited_identity.map(str::to_string),
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration,
+                tailscale_node_id: None,
+            },
+            created_at,
+            created_at + INVITE_LIFETIME_DURATION,
+        )
+        .expect("the store has room for the invite")
+}
+
+/// Add one invite for the Tailscale device `tailscale_node_id`, made at
+/// `created_at`, that waits 10 minutes.
+fn add_tailscale_invite(
+    token_store: &mut TokenStore,
+    tailscale_node_id: &str,
+    created_at: SystemTime,
+) -> ConnectionToken {
+    token_store
+        .add_invite(
+            InviteRequest {
+                invited_identity: Some("laptop".to_string()),
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: Some(tailscale_node_id.to_string()),
+            },
             created_at,
             created_at + INVITE_LIFETIME_DURATION,
         )
@@ -101,6 +125,7 @@ fn a_waiting_invite_gives_the_device_a_grant_for_its_own_secret() {
             invited_identity: None,
             scope: TokenScope::HostWide,
             grant_lifetime_duration: Some(Duration::from_secs(3_600)),
+            tailscale_node_id: None,
             expires_at: build_system_time_at_seconds(CREATED_AT_SECONDS + 600),
             redemption: Some(InviteRedemption {
                 device_name: "laptop".to_string(),
@@ -118,9 +143,12 @@ fn a_session_invite_gives_a_grant_for_that_session_only() {
     let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
     let invite_secret = token_store
         .add_invite(
-            Some("bob".to_string()),
-            session_scope.clone(),
-            None,
+            InviteRequest {
+                invited_identity: Some("bob".to_string()),
+                scope: session_scope.clone(),
+                grant_lifetime_duration: None,
+                tailscale_node_id: None,
+            },
             created_at,
             created_at + INVITE_LIFETIME_DURATION,
         )
@@ -577,9 +605,12 @@ fn a_seventeenth_waiting_invite_is_not_added_and_an_ended_one_frees_its_place() 
 
     let add_invite_at = |token_store: &mut TokenStore, current_time: SystemTime| {
         token_store.add_invite(
-            None,
-            TokenScope::HostWide,
-            None,
+            InviteRequest {
+                invited_identity: None,
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: None,
+            },
             current_time,
             current_time + INVITE_LIFETIME_DURATION,
         )
@@ -589,6 +620,209 @@ fn a_seventeenth_waiting_invite_is_not_added_and_an_ended_one_frees_its_place() 
     assert_eq!(token_store.invite_records.len(), 16);
     assert!(add_invite_at(&mut token_store, created_at + INVITE_LIFETIME_DURATION).is_some());
     assert_eq!(token_store.invite_records.len(), 17);
+}
+
+#[test]
+fn a_second_invite_for_a_tailscale_device_replaces_its_waiting_one_only() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    let code_secret = add_test_invite(&mut token_store, None, None);
+    let phone_secret = add_tailscale_invite(&mut token_store, "nPhone", created_at);
+    let first_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    let second_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+
+    assert_eq!(
+        token_store
+            .invite_records
+            .iter()
+            .map(|invite_record| invite_record.secret_hash.clone())
+            .collect::<Vec<_>>(),
+        [&code_secret, &phone_secret, &second_secret].map(hash_connection_token)
+    );
+    assert_eq!(
+        token_store.redeem_invite(
+            &build_redeem_request(&first_secret, "laptop", "laptop-secret"),
+            created_at,
+        ),
+        Err(InviteRefusal::UnknownCode)
+    );
+}
+
+#[test]
+fn a_new_invite_for_a_tailscale_device_keeps_its_used_one() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    let used_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    token_store
+        .redeem_invite(
+            &build_redeem_request(&used_secret, "laptop", "laptop-secret"),
+            created_at,
+        )
+        .expect("the invite waits");
+
+    let waiting_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+
+    assert_eq!(
+        token_store
+            .invite_records
+            .iter()
+            .map(|invite_record| invite_record.secret_hash.clone())
+            .collect::<Vec<_>>(),
+        [&used_secret, &waiting_secret].map(hash_connection_token)
+    );
+}
+
+#[test]
+fn an_invite_that_replaces_one_of_sixteen_is_added_and_another_one_is_not() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    for device_index in 0..16 {
+        add_tailscale_invite(&mut token_store, &format!("n{device_index}"), created_at);
+    }
+
+    add_tailscale_invite(&mut token_store, "n0", created_at);
+    assert_eq!(token_store.invite_records.len(), 16);
+
+    let full_token_store = token_store.clone();
+    let invite_secret = token_store.add_invite(
+        InviteRequest {
+            invited_identity: None,
+            scope: TokenScope::HostWide,
+            grant_lifetime_duration: None,
+            tailscale_node_id: Some("n16".to_string()),
+        },
+        created_at,
+        created_at + INVITE_LIFETIME_DURATION,
+    );
+    assert_eq!(invite_secret, None);
+    assert_eq!(token_store, full_token_store);
+}
+
+#[test]
+fn each_collect_gives_a_new_secret_and_ends_the_one_before_it() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    let created_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    let expected_expires_at = created_at + INVITE_LIFETIME_DURATION;
+
+    let first_collect = token_store
+        .renew_tailscale_invite("nLaptop", None, created_at)
+        .expect("the invite waits");
+    let second_collect = token_store
+        .renew_tailscale_invite("nLaptop", None, created_at + Duration::from_secs(300))
+        .expect("the invite waits");
+
+    assert_eq!(
+        first_collect.replaced_secret_hash,
+        hash_connection_token(&created_secret)
+    );
+    assert_eq!(
+        second_collect.replaced_secret_hash,
+        hash_connection_token(&first_collect.invite_secret)
+    );
+    assert_eq!(token_store.invite_records.len(), 1);
+    assert_eq!(
+        token_store.invite_records[0].expires_at,
+        expected_expires_at
+    );
+    for ended_secret in [&created_secret, &first_collect.invite_secret] {
+        assert_eq!(
+            token_store.redeem_invite(
+                &build_redeem_request(ended_secret, "laptop", "laptop-secret"),
+                created_at,
+            ),
+            Err(InviteRefusal::UnknownCode)
+        );
+    }
+    assert_eq!(
+        token_store.redeem_invite(
+            &build_redeem_request(&second_collect.invite_secret, "laptop", "laptop-secret"),
+            created_at,
+        ),
+        Ok(build_granted_outcome())
+    );
+}
+
+#[test]
+fn a_device_with_no_waiting_invite_collects_none() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    add_test_invite(&mut token_store, None, None);
+    add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    let unchanged_token_store = token_store.clone();
+
+    for (tailscale_node_id, current_time) in [
+        ("nPhone", created_at),
+        ("", created_at),
+        ("nLaptop", created_at + INVITE_LIFETIME_DURATION),
+    ] {
+        assert_eq!(
+            token_store.renew_tailscale_invite(tailscale_node_id, None, current_time),
+            Err(CollectRefusal::NoInvite),
+            "{tailscale_node_id:?} at {current_time:?}"
+        );
+    }
+    assert_eq!(token_store, unchanged_token_store);
+}
+
+#[test]
+fn a_used_invite_is_named_to_its_device_unless_the_device_holds_the_secret_of_that_use() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let mut token_store = TokenStore::new();
+    for secret_text in ["first-secret", "second-secret"] {
+        let invite_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+        token_store
+            .redeem_invite(
+                &build_redeem_request(&invite_secret, "laptop", secret_text),
+                created_at,
+            )
+            .expect("the invite waits");
+    }
+    let first_secret_hash = hash_secret_text("first-secret");
+    let second_secret_hash = hash_secret_text("second-secret");
+
+    for (previous_token_hash, expected_refusal) in [
+        (None, CollectRefusal::InviteUsed),
+        (Some(first_secret_hash.as_str()), CollectRefusal::InviteUsed),
+        (Some(second_secret_hash.as_str()), CollectRefusal::NoInvite),
+    ] {
+        assert_eq!(
+            token_store.renew_tailscale_invite("nLaptop", previous_token_hash, created_at),
+            Err(expected_refusal),
+            "{previous_token_hash:?}"
+        );
+    }
+    assert_eq!(
+        token_store.renew_tailscale_invite("nPhone", None, created_at),
+        Err(CollectRefusal::NoInvite)
+    );
+
+    add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    token_store
+        .renew_tailscale_invite("nLaptop", None, created_at)
+        .expect("a waiting invite comes before a used one");
+}
+
+#[test]
+fn a_store_has_a_tailscale_invite_while_one_waits_or_a_used_one_stays() {
+    let created_at = build_system_time_at_seconds(CREATED_AT_SECONDS);
+    let ended_at = created_at + INVITE_LIFETIME_DURATION;
+    let mut token_store = TokenStore::new();
+    assert!(!token_store.has_tailscale_invite(created_at));
+    add_test_invite(&mut token_store, None, None);
+    assert!(!token_store.has_tailscale_invite(created_at));
+
+    let invite_secret = add_tailscale_invite(&mut token_store, "nLaptop", created_at);
+    assert!(token_store.has_tailscale_invite(created_at));
+    assert!(!token_store.has_tailscale_invite(ended_at));
+
+    token_store
+        .redeem_invite(
+            &build_redeem_request(&invite_secret, "laptop", "laptop-secret"),
+            created_at,
+        )
+        .expect("the invite waits");
+    assert!(token_store.has_tailscale_invite(ended_at));
 }
 
 #[test]
@@ -606,9 +840,12 @@ fn a_cancel_removes_the_waiting_and_the_ended_invites_and_keeps_the_used() {
     let cancelled_at = created_at + INVITE_LIFETIME_DURATION;
     let waiting_secret = token_store
         .add_invite(
-            None,
-            TokenScope::HostWide,
-            None,
+            InviteRequest {
+                invited_identity: None,
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: None,
+            },
             cancelled_at,
             cancelled_at + INVITE_LIFETIME_DURATION,
         )
@@ -712,11 +949,12 @@ fn an_invite_is_stored_as_these_exact_bytes() {
         invited_identity: Some("bob".to_string()),
         scope: TokenScope::HostWide,
         grant_lifetime_duration: Some(Duration::from_secs(3_600)),
+        tailscale_node_id: Some("nLaptop".to_string()),
         expires_at: build_system_time_at_seconds(1_600),
         redemption: None,
     };
     let waiting_record_json = format!(
-        r#"{{"secret_hash":"{}","invited_identity":"bob","scope":"HostWide","grant_lifetime_duration":{{"secs":3600,"nanos":0}},"expires_at":{{"secs_since_epoch":1600,"nanos_since_epoch":0}},"redemption":null}}"#,
+        r#"{{"secret_hash":"{}","invited_identity":"bob","scope":"HostWide","grant_lifetime_duration":{{"secs":3600,"nanos":0}},"tailscale_node_id":"nLaptop","expires_at":{{"secs_since_epoch":1600,"nanos_since_epoch":0}},"redemption":null}}"#,
         "ab".repeat(32)
     );
     assert_eq!(

@@ -1,8 +1,8 @@
 //! Tests for the remote access of this machine: how an expiry argument parses,
 //! what a listing and a revoke render to, how the port opens and what is said
 //! about it, the refusal inside a pane someone watches from another machine, the
-//! revoke that narrows to one session, the host addresses each listen address
-//! lists, and the sessions a `--session` flag can name.
+//! revoke that narrows to one session, and the sessions a `--session` flag can
+//! name.
 
 use super::*;
 
@@ -1767,87 +1767,6 @@ fn a_reply_the_request_cannot_produce_is_reported_by_its_wire_name() {
     assert_eq!(
         router_error.to_string(),
         "IPC unavailable: the router answered with an unexpected Restarting reply"
-    );
-}
-
-/// A [`HostAddress`] on `interface_name` for the address `ip_address_text`.
-fn build_host_address(ip_address_text: &str, interface_name: &str) -> HostAddress {
-    HostAddress {
-        ip_address: ip_address_text.parse().expect("an address literal"),
-        interface_name: interface_name.to_string(),
-    }
-}
-
-#[test]
-fn list_host_addresses_for_listen_address_reads_nothing_for_one_address() {
-    for remote_listen_address in [
-        "192.0.2.20:7654",
-        "[2001:db8::20]:7654",
-        "127.0.0.1:7654",
-        "[::ffff:192.0.2.20]:7654",
-        "[::ffff:127.0.0.1]:7654",
-    ] {
-        assert_eq!(
-            list_host_addresses_for_listen_address(
-                parse_listen_address(remote_listen_address),
-                || panic!("one address lists no machine address"),
-            ),
-            Vec::new(),
-            "{remote_listen_address}"
-        );
-    }
-}
-
-#[test]
-fn list_host_addresses_for_listen_address_keeps_the_family_of_the_listen_address_in_order() {
-    let list_machine_addresses = || {
-        vec![
-            build_host_address("2001:db8::20", "en0"),
-            build_host_address("192.0.2.20", "en0"),
-            build_host_address("2001:db8::5", "utun3"),
-            build_host_address("198.51.100.2", "utun3"),
-        ]
-    };
-
-    assert_eq!(
-        list_host_addresses_for_listen_address(
-            parse_listen_address("0.0.0.0:7654"),
-            list_machine_addresses
-        ),
-        vec![
-            build_host_address("192.0.2.20", "en0"),
-            build_host_address("198.51.100.2", "utun3"),
-        ]
-    );
-    assert_eq!(
-        list_host_addresses_for_listen_address(
-            parse_listen_address("[::]:7654"),
-            list_machine_addresses
-        ),
-        vec![
-            build_host_address("2001:db8::20", "en0"),
-            build_host_address("2001:db8::5", "utun3"),
-        ]
-    );
-}
-
-#[test]
-fn list_host_addresses_for_listen_address_reads_the_ipv4_addresses_for_ipv4_mapped_every_address() {
-    assert_eq!(
-        list_host_addresses_for_listen_address(
-            parse_listen_address("[::ffff:0.0.0.0]:7654"),
-            || {
-                vec![
-                    build_host_address("2001:db8::20", "en0"),
-                    build_host_address("192.0.2.20", "en0"),
-                    build_host_address("198.51.100.2", "utun3"),
-                ]
-            }
-        ),
-        vec![
-            build_host_address("192.0.2.20", "en0"),
-            build_host_address("198.51.100.2", "utun3"),
-        ]
     );
 }
 

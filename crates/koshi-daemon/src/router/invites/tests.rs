@@ -1,24 +1,25 @@
 //! Tests for the router's half of an invite: what reaches the store, each
-//! refusal, the limit counted in router run time, and the connection a replaced
-//! grant admitted.
+//! refusal, the limit counted in router run time, what a Tailscale device
+//! collects, and the connection a replaced grant admitted.
 //!
-//! A create and a redeem read the clock that the test gives, and drop each
+//! A create, a collect and a redeem read the clock that the test gives, and drop each
 //! invite that ended 24 hours or longer before it. A cancel reads no clock.
 
 use std::sync::mpsc;
+use std::time::Duration;
 
 use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
 use koshi_ipc::remote_invites::InviteRecord;
-use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant};
+use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant, TokenScope};
 use koshi_test_support::fixtures::{build_accepted_hello_result, build_test_runtime_directory};
 use tempfile::TempDir;
 
 use super::super::tests::{
     advertise_listening_session, build_latest_clock_second, build_loopback_connection_pair,
-    build_no_remote_state,
+    build_no_remote_state, open_test_remote_listener,
 };
-use super::super::{AdmittedRemoteConnection, RemoteConnectionRole};
+use super::super::{load_or_create_certificate, AdmittedRemoteConnection, RemoteConnectionRole};
 use super::*;
 
 /// The token store of one test, and the remote state of the router that owns it.
@@ -53,9 +54,12 @@ impl InviteRouter {
         create_invite(
             Some(&resolve_token_store_path(self.test_directory.path())),
             &mut self.remote_state.invite_run_clock,
-            None,
-            TokenScope::HostWide,
-            None,
+            InviteRequest {
+                invited_identity: None,
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: None,
+            },
             read_current_time,
             now,
         )
@@ -71,6 +75,57 @@ impl InviteRouter {
                 panic!("the invite was refused: {unexpected_router_result:?}")
             }
         }
+    }
+
+    /// Make one invite for the Tailscale device `nLaptop` at the router start, by
+    /// the real clock, and give its secret.
+    fn create_tailscale_invite(&mut self) -> ConnectionToken {
+        let create_result = create_invite(
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &mut self.remote_state.invite_run_clock,
+            InviteRequest {
+                invited_identity: Some("laptop".to_string()),
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: Some("nLaptop".to_string()),
+            },
+            SystemTime::now,
+            self.started_at,
+        );
+        match create_result {
+            RouterResult::InviteCreated { invite_secret } => invite_secret,
+            unexpected_router_result => {
+                panic!("the invite was refused: {unexpected_router_result:?}")
+            }
+        }
+    }
+
+    /// Open the remote port on a free port of `127.0.0.1`, and give it.
+    fn open_port(&mut self) -> RemotePort {
+        let (certificate_file, _) = load_or_create_certificate(self.test_directory.path())
+            .expect("the certificate is made");
+        let serving_listener = open_test_remote_listener(&certificate_file, &mpsc::channel().0);
+        let remote_port = build_remote_port(&serving_listener);
+        self.remote_state.serving_remote_listener = Some(serving_listener);
+        remote_port
+    }
+
+    /// Collect the invite of the Tailscale device `tailscale_node_id`, which
+    /// holds no secret of this machine.
+    fn collect_invite_at(
+        &mut self,
+        tailscale_node_id: &str,
+        read_current_time: fn() -> SystemTime,
+        now: Instant,
+    ) -> Result<(ConnectionToken, RemotePort), CollectRefusal> {
+        collect_invite(
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &mut self.remote_state,
+            tailscale_node_id,
+            None,
+            read_current_time,
+            now,
+        )
     }
 
     /// Use the invite of `redeem_request`.
@@ -209,9 +264,12 @@ fn an_invite_that_cannot_be_made_is_refused_and_stores_nothing() {
             create_invite(
                 token_store_path,
                 &mut invite_router.remote_state.invite_run_clock,
-                None,
-                TokenScope::HostWide,
-                grant_lifetime_duration,
+                InviteRequest {
+                    invited_identity: None,
+                    scope: TokenScope::HostWide,
+                    grant_lifetime_duration,
+                    tailscale_node_id: None,
+                },
                 read_current_time,
                 started_at,
             )
@@ -275,9 +333,12 @@ fn a_grant_can_last_36500_days_from_the_use_of_the_invite() {
             invite_router.test_directory.path(),
         )),
         &mut invite_router.remote_state.invite_run_clock,
-        None,
-        TokenScope::HostWide,
-        Some(MAX_TOKEN_LIFETIME_DURATION),
+        InviteRequest {
+            invited_identity: None,
+            scope: TokenScope::HostWide,
+            grant_lifetime_duration: Some(MAX_TOKEN_LIFETIME_DURATION),
+            tailscale_node_id: None,
+        },
         SystemTime::now,
         started_at,
     );
@@ -657,6 +718,7 @@ fn a_write_drops_an_invite_that_ended_a_day_ago_and_keeps_one_that_ended_an_hour
             invited_identity: None,
             scope: TokenScope::HostWide,
             grant_lifetime_duration: None,
+            tailscale_node_id: None,
             expires_at: SystemTime::now() - ended_ago_duration,
             redemption: None,
         };
@@ -719,5 +781,177 @@ fn the_run_clock_forgets_an_invite_the_store_no_longer_holds() {
             .invite_run_clock
             .created_at_by_secret_hash,
         HashMap::from([(hash_connection_token(&invite_secret), started_at)])
+    );
+}
+
+#[test]
+fn a_collected_invite_gives_the_open_port_and_a_secret_that_works_once() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let created_secret = invite_router.create_tailscale_invite();
+    let open_port = invite_router.open_port();
+
+    let (collected_secret, collected_port) = invite_router
+        .collect_invite_at("nLaptop", SystemTime::now, started_at)
+        .expect("the invite waits");
+
+    assert_eq!(collected_port, open_port);
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&created_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Err(InviteRefusal::UnknownCode)
+    );
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&collected_secret, "laptop-secret"),
+            SystemTime::now,
+            started_at,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        invite_router.collect_invite_at("nLaptop", SystemTime::now, started_at),
+        Err(CollectRefusal::InviteUsed)
+    );
+}
+
+#[test]
+fn a_collect_does_not_restart_the_ten_minutes_of_run_time() {
+    let mut invite_router = InviteRouter::start();
+    // The entry of this invite is `started_at`, and the clock counts an invite
+    // with no entry from ten minutes before it.
+    let started_at = invite_router.started_at + INVITE_LIFETIME_DURATION;
+    invite_router.started_at = started_at;
+    invite_router.create_tailscale_invite();
+    invite_router.open_port();
+
+    let (collected_secret, _) = invite_router
+        .collect_invite_at(
+            "nLaptop",
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(300),
+        )
+        .expect("the invite waits");
+    assert_eq!(
+        invite_router
+            .remote_state
+            .invite_run_clock
+            .created_at_by_secret_hash,
+        HashMap::from([(hash_connection_token(&collected_secret), started_at)])
+    );
+    invite_router
+        .collect_invite_at(
+            "nLaptop",
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(599),
+        )
+        .expect("the invite waits for one more second");
+
+    assert_eq!(
+        invite_router.collect_invite_at(
+            "nLaptop",
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(600),
+        ),
+        Err(CollectRefusal::NoInvite)
+    );
+}
+
+#[test]
+fn an_invite_collected_after_a_router_restart_counts_from_the_new_start() {
+    let mut invite_router = InviteRouter::start();
+    invite_router.create_tailscale_invite();
+    invite_router.open_port();
+    let restarted_at = invite_router.started_at + Duration::from_secs(300);
+    invite_router.remote_state.invite_run_clock = InviteRunClock::from_router_start(restarted_at);
+
+    let (collected_secret, _) = invite_router
+        .collect_invite_at("nLaptop", SystemTime::now, restarted_at)
+        .expect("the invite waits");
+
+    assert_eq!(
+        invite_router.redeem_invite_at(
+            &build_redeem_request(&collected_secret, "laptop-secret"),
+            SystemTime::now,
+            restarted_at + Duration::from_secs(600),
+        ),
+        Err(InviteRefusal::CodeEnded)
+    );
+}
+
+#[test]
+fn a_collect_that_fails_keeps_the_secret_the_invite_had() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    let created_secret = invite_router.create_tailscale_invite();
+    let store_bytes = invite_router.read_store_bytes();
+
+    assert_eq!(
+        invite_router.collect_invite_at("nLaptop", SystemTime::now, started_at),
+        Err(CollectRefusal::CodeNotMade),
+        "no port is open"
+    );
+    invite_router.open_port();
+    assert_eq!(
+        invite_router.collect_invite_at("nPhone", SystemTime::now, started_at),
+        Err(CollectRefusal::NoInvite)
+    );
+    assert_eq!(invite_router.read_store_bytes(), store_bytes);
+    assert_eq!(
+        invite_router
+            .remote_state
+            .invite_run_clock
+            .created_at_by_secret_hash,
+        HashMap::from([(hash_connection_token(&created_secret), started_at)])
+    );
+}
+
+#[test]
+fn a_store_that_cannot_be_read_gives_a_tailscale_device_no_code_and_stays() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    invite_router.create_tailscale_invite();
+    invite_router.open_port();
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+    std::fs::write(&token_store_path, b"damaged").expect("damage the store");
+
+    assert_eq!(
+        invite_router.collect_invite_at("nLaptop", SystemTime::now, started_at),
+        Err(CollectRefusal::CodeNotMade)
+    );
+    assert_eq!(
+        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
+        Err(CollectRefusal::CodeNotMade)
+    );
+    assert_eq!(
+        has_tailscale_invite(None, SystemTime::now),
+        Err(CollectRefusal::CodeNotMade),
+        "a machine with no data directory"
+    );
+    assert_eq!(invite_router.read_store_bytes(), b"damaged");
+}
+
+#[test]
+fn only_an_invite_for_a_tailscale_device_is_found() {
+    let mut invite_router = InviteRouter::start();
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+
+    assert_eq!(
+        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
+        Ok(false),
+        "a store that does not exist"
+    );
+    invite_router.create_test_invite();
+    assert_eq!(
+        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
+        Ok(false)
+    );
+    invite_router.create_tailscale_invite();
+    assert_eq!(
+        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
+        Ok(true)
     );
 }
