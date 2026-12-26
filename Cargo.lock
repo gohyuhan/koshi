@@ -1239,6 +1239,8 @@ dependencies = [
  "koshi-core",
  "libc",
  "nix 0.32.0",
+ "serde",
+ "serde_json",
  "tempfile",
  "windows-sys 0.101.0",
 ]

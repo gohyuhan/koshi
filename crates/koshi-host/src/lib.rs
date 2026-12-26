@@ -7,7 +7,8 @@
 //! [`detached_process`] sets a command to start a process that outlives this
 //! one. [`viewer_tools`] names the viewer tools that koshi stands in for
 //! inside a pane. [`clipboard_reader`] reads the clipboard; on macOS,
-//! `clipboard_writer` writes it. On Unix, `execute_permission` asks the kernel whether this
+//! `clipboard_writer` writes it. [`tailscale_status`] reads which devices the
+//! Tailscale of this machine knows. On Unix, `execute_permission` asks the kernel whether this
 //! user may run a file. On Windows, `standard_handles` keeps the standard
 //! handles of this process from passing to a child process by inheritance.
 
@@ -25,5 +26,7 @@ pub mod program_path;
 pub mod socket_table;
 #[cfg(windows)]
 pub mod standard_handles;
+pub mod tailscale_status;
+mod tool_run;
 pub mod viewer_opener;
 pub mod viewer_tools;
