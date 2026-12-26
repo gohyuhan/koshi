@@ -31,8 +31,8 @@ use koshi_ipc::protocol::{
     WireMouseAction, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::transfer::{
-    build_transfer_chunk_frame_head, Sha256Digest, TransferEntry, TransferEntryKind, TransferId,
-    TransferReceiverFrame, TransferSenderFrame,
+    build_transfer_chunk_frame_head, OsFamily, Sha256Digest, TransferEntry, TransferEntryKind,
+    TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::ReceivedFrame;
 use koshi_layout::mode::LayoutMode;
@@ -1500,6 +1500,7 @@ fn attach_test_client_with_graphics(
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::get_own(),
         },
     );
     send_attach_answer_received(&mut connection, 4);
@@ -5000,6 +5001,7 @@ fn attach_as_other_user(
             client_origin: ClientOrigin::Local {
                 is_same_user: false,
             },
+            session_os_family: OsFamily::get_own(),
         }
     );
     send_attach_answer_received(caller_connection, 4);
@@ -6649,6 +6651,7 @@ fn attach_saying_remote(
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
             client_origin: expected_client_origin,
+            session_os_family: OsFamily::get_own(),
         },
     );
     send_attach_answer_received(&mut connection, 4);
@@ -7786,6 +7789,7 @@ fn open_attached_connection_over_link(
             } else {
                 ClientOrigin::Local { is_same_user: true }
             },
+            session_os_family: OsFamily::get_own(),
         },
     );
     connection
@@ -8339,6 +8343,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::get_own(),
         },
     );
 
@@ -8431,6 +8436,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::get_own(),
         },
     );
 
@@ -8502,6 +8508,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::get_own(),
         },
     );
 

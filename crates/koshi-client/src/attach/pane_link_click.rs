@@ -155,11 +155,11 @@ impl Uplink {
             return None;
         };
         let is_name_shown = match (&waiting_link_click.clicked_text, path_names.last()) {
-            (Some(clicked_text), Some(file_name)) => {
-                let has_windows_paths = parse_session_path(&file_uri)
-                    .is_some_and(|(_, os_family)| os_family == OsFamily::Windows);
-                clicked_text.is_file_shown(&link_text, file_name, has_windows_paths)
-            }
+            (Some(clicked_text), Some(file_name)) => clicked_text.is_file_shown(
+                &link_text,
+                file_name,
+                self.session_os_family == OsFamily::Windows,
+            ),
             _ => false,
         };
         Some(ClickedFile {

@@ -221,6 +221,7 @@ use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
 };
+use koshi_ipc::transfer::OsFamily;
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
 use koshi_ipc::wire::{MaybeKnown, WireName};
 use koshi_observability::cleanup::{install_panic_hook, TerminalCleanupGuard};
@@ -2620,6 +2621,9 @@ struct Uplink {
     /// is attached from another machine with a grant for the whole session
     /// machine.
     can_find_pane_links: bool,
+    /// The system the session said at the attach that it runs on. It says how a
+    /// path in the session's panes reads.
+    session_os_family: OsFamily,
     /// The Ctrl+click that waits for the session's answer. While it waits, the
     /// mouse actions of a pass stay in the pile at the pass's end. A new
     /// connection starts with none.
@@ -3615,6 +3619,8 @@ struct SessionAttachAnswer {
     held_panes: Vec<HeldPane>,
     /// Where the session says this client connected from.
     client_origin: ClientOrigin,
+    /// The system the session says it runs on.
+    session_os_family: OsFamily,
 }
 
 /// Resolve what the user typed to one running session, through
@@ -4299,6 +4305,7 @@ fn attach_once(
                 notification_queue,
                 held_panes,
                 client_origin,
+                session_os_family,
             },
         transfer_ticket,
         attach_viewer_consent,
@@ -4389,6 +4396,7 @@ fn attach_once(
             client.get_client_config().local_echo,
         ),
         can_find_pane_links: client_origin.has_whole_machine_grant(),
+        session_os_family,
         waiting_link_click: None,
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
@@ -5522,6 +5530,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             }
             client_id = attach_answer.client_id;
             uplink.can_find_pane_links = attach_answer.client_origin.has_whole_machine_grant();
+            uplink.session_os_family = attach_answer.session_os_family;
             connection_token = joined_session.connection_token;
             resume_token = attach_answer.resume_token;
             client.set_client_id(client_id);
@@ -7939,6 +7948,7 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
             resume_token,
             pane_area,
             client_origin,
+            session_os_family,
         } => {
             if pane_area.is_none() {
                 tracing::debug!("the session echoed no pane area in its attach answer");
@@ -7950,6 +7960,7 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
                 notification_queue,
                 held_panes,
                 client_origin,
+                session_os_family,
             })
         }
         IpcResult::Error(refusal) => Err(talk::build_peer_refusal_error(&refusal)),

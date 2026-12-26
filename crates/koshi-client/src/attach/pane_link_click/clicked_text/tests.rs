@@ -4,6 +4,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
+use koshi_core::geometry::Size;
 use koshi_core::process::PtySize;
 use koshi_image::{DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord};
 use koshi_renderer::snapshot::{FloatingPane, ImagePlacementSnapshot, PaneHyperlink};
@@ -29,8 +30,8 @@ const PANE_COLUMN_COUNT: u16 = 78;
 /// The rows of every pane here.
 const PANE_ROW_COUNT: u16 = 9;
 
-/// The absolute row of the top row of every pane here.
-const VIEW_TOP_ROW_INDEX: u64 = 500;
+/// The absolute row of the top row of every pane here: no row is above it.
+const VIEW_TOP_ROW_INDEX: u64 = 0;
 
 /// A terminal of `column_count` columns that printed `printed_text`.
 fn build_engine(printed_text: &str, column_count: u16) -> TerminalEngine {
@@ -128,12 +129,17 @@ impl PaintedPane {
 
     /// The text around the cell `row_index`/`column_index` of the view.
     fn read_text(&self, row_index: u16, column_index: u16) -> Option<ClickedText> {
+        self.read_text_of_line(VIEW_TOP_ROW_INDEX + u64::from(row_index), column_index)
+    }
+
+    /// The text around the cell `column_index` of the absolute row `row_index`.
+    fn read_text_of_line(&self, row_index: u64, column_index: u16) -> Option<ClickedText> {
         read_clicked_text(
             self.screen.find_shown_frame().expect("the frame painted"),
             &self.mouse_frame,
             self.pane_id,
             GridPosition {
-                row_index: VIEW_TOP_ROW_INDEX + u64::from(row_index),
+                row_index,
                 column_index,
             },
         )
@@ -436,7 +442,7 @@ fn a_cell_that_the_frame_does_not_show_ends_the_text() {
 
 #[test]
 fn text_under_an_image_shows_no_file() {
-    let mut painted_pane = PaintedPane::from_printed_text("run.sh a.rs", PANE_COLUMN_COUNT);
+    let mut painted_pane = PaintedPane::from_printed_text("run.sh a.rs  b.rs", PANE_COLUMN_COUNT);
     let image_record = Arc::new(ImageRecord {
         protocol: GraphicsProtocol::Kitty,
         image: Arc::new(DecodedImage {
@@ -458,10 +464,18 @@ fn text_under_an_image_shows_no_file() {
     });
     assert_eq!(painted_pane.read_text(0, 0), None);
     assert_eq!(painted_pane.read_text(0, 5), None);
-    assert!(painted_pane
-        .read_text(0, 7)
-        .expect("the cell shows")
-        .is_file_shown("a.rs", "a.rs", false));
+    // The image may cover a `\` that makes the blank before `a.rs` a part of the
+    // name. Two blanks stand before `b.rs`.
+    for (clicked_column, file_name, is_shown) in [(7, "a.rs", false), (13, "b.rs", true)] {
+        assert_eq!(
+            painted_pane
+                .read_text(0, clicked_column)
+                .expect("the cell shows")
+                .is_file_shown(file_name, file_name, false),
+            is_shown,
+            "{file_name}"
+        );
+    }
 }
 
 #[test]
@@ -716,4 +730,240 @@ fn a_path_of_a_windows_session_is_read_as_a_windows_path() {
     let clicked_text = painted_pane.read_text(0, 8).expect("the cell shows");
     assert!(clicked_text.is_file_shown("C:\\src\\main.rs", "main.rs", true));
     assert!(!clicked_text.is_file_shown("C:\\src\\main.rs", "main.rs", false));
+}
+
+/// A tiled pane that printed `printed_text`, under a floating pane that covers
+/// columns 9 to 48 of its row 4.
+fn build_covered_pane(printed_text: &str) -> PaintedPane {
+    let tiled_pane_id = PaneId::new();
+    let floating_frame = build_floating_mouse_frame(
+        build_plain_mouse_pane(tiled_pane_id),
+        build_plain_mouse_pane(PaneId::new()),
+        false,
+        tiled_pane_id,
+    );
+    PaintedPane::from_mouse_frame(
+        &floating_frame,
+        tiled_pane_id,
+        printed_text,
+        PANE_COLUMN_COUNT,
+    )
+}
+
+#[test]
+fn a_link_whose_label_goes_on_past_a_cell_that_is_not_drawn_shows_no_file() {
+    let uri = "file:///tmp/run.sh";
+    // The second half of `メ` is past the last column of the pane's content.
+    let clipped_pane = PaintedPane::from_printed_text(
+        &format!("{}{}", " ".repeat(71), format_link(uri, "run.shメ.pdf")),
+        90,
+    );
+    let clicked_text = clipped_pane.read_text(0, 71).expect("the cell shows");
+    assert_eq!(clicked_text.text.trim_start(), "run.sh");
+    assert!(!clicked_text.is_file_shown(uri, "run.sh", false));
+
+    let rows_above = "\r\n\r\n\r\n\r\n";
+    for (printed_text, clicked_column, link_text, is_shown) in [
+        // The label and a plain path go on under the floating pane.
+        (format_link(uri, "   run.sh.pdf"), 3, uri, false),
+        ("   run.sh.pdf".to_string(), 3, "run.sh", false),
+        // A blank parts the name from the floating pane.
+        (
+            format!("  {} 4 KB", format_link(uri, "run.sh")),
+            2,
+            uri,
+            true,
+        ),
+        ("  run.sh 4 KB".to_string(), 2, "run.sh", true),
+        // The name goes on to the left, under the floating pane.
+        (
+            format!("{}{}", " ".repeat(46), format_link(uri, "my-run.sh")),
+            49,
+            uri,
+            false,
+        ),
+        (format!("{}my-run.sh", " ".repeat(46)), 49, "run.sh", false),
+        (
+            format!("{}{}", " ".repeat(51), format_link(uri, "run.sh")),
+            51,
+            uri,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            build_covered_pane(&format!("{rows_above}{printed_text}"))
+                .read_text(4, clicked_column)
+                .expect("the cell shows")
+                .is_file_shown(link_text, "run.sh", false),
+            is_shown,
+            "{printed_text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_name_with_blanks_whose_label_goes_on_past_a_hidden_cell_shows_no_file() {
+    let uri = "file:///tmp/a%20b.md";
+    // Columns 0 to 8 show. The label ends at column 7, then at column 8.
+    for (label_column, is_shown) in [(2, true), (3, false)] {
+        let printed_text = format!(
+            "\r\n\r\n\r\n\r\n{}{} old",
+            " ".repeat(usize::from(label_column)),
+            format_link(uri, "a b.md")
+        );
+        assert_eq!(
+            build_covered_pane(&printed_text)
+                .read_text(4, label_column)
+                .expect("the cell shows")
+                .is_file_shown(uri, "a b.md", false),
+            is_shown,
+            "the label starts at column {label_column}"
+        );
+    }
+}
+
+#[test]
+fn a_url_that_goes_on_past_the_last_drawn_column_shows_no_file() {
+    let url = "file:///tmp/run.sh";
+    for (text_after, is_shown) in [("メ", false), (".pdf", false), (" メ", true)] {
+        // The URL ends one column before the last, or two.
+        let column_count = 77 - usize::from(is_shown);
+        let start_column = column_count - url.len();
+        let clipped_pane = PaintedPane::from_printed_text(
+            &format!("{}{url}{text_after}", " ".repeat(start_column)),
+            90,
+        );
+        assert_eq!(
+            clipped_pane
+                .read_text(0, 74)
+                .expect("the cell shows")
+                .is_file_shown(url, "run.sh", false),
+            is_shown,
+            "{text_after:?}"
+        );
+    }
+}
+
+#[test]
+fn a_name_that_goes_on_below_the_view_shows_no_file() {
+    // The last row of the view is full, and the line goes on below it.
+    for (last_row_text, is_shown) in [("ab run.sh", false), ("ab run.sh ", true)] {
+        let mut painted_pane = PaintedPane::from_printed_text(
+            &format!("{}{last_row_text}.pdf", "\r\n".repeat(7)),
+            u16::try_from(last_row_text.len()).expect("a column of one row"),
+        );
+        let click = |painted_pane: &PaintedPane| {
+            painted_pane
+                .read_text(7, 3)
+                .expect("the cell shows")
+                .is_file_shown("run.sh", "run.sh", false)
+        };
+        // The view ends one row lower, so the whole line shows.
+        assert_eq!(click(&painted_pane), is_shown);
+        painted_pane.repaint(|pane_snapshots| {
+            pane_snapshots[0]
+                .terminal_grid_view
+                .as_mut()
+                .expect("the pane shows its rows")
+                .row_snapshots
+                .truncate(8);
+        });
+        let clicked_text = painted_pane.read_text(7, 3).expect("the cell shows");
+        assert_eq!(clicked_text.text, last_row_text);
+        assert_eq!(click(&painted_pane), is_shown);
+    }
+}
+
+#[test]
+fn a_name_at_the_start_of_a_view_shows_its_file_only_with_no_row_above() {
+    for (view_top_row_index, is_on_alternate_screen, printed_text, clicked_column, is_shown) in [
+        (0, false, "run.sh", 0, true),
+        (500, false, "run.sh", 0, false),
+        (500, true, "run.sh", 0, true),
+        (500, false, "$ run.sh", 2, true),
+        (500, false, "$ run.sh old'", 2, false),
+    ] {
+        let mut painted_pane = PaintedPane::from_printed_text(printed_text, PANE_COLUMN_COUNT);
+        painted_pane.repaint(|pane_snapshots| {
+            pane_snapshots[0].view_top_row_index = view_top_row_index;
+            pane_snapshots[0].is_on_alternate_screen = is_on_alternate_screen;
+        });
+        assert_eq!(
+            painted_pane
+                .read_text_of_line(view_top_row_index, clicked_column)
+                .expect("the cell shows")
+                .is_file_shown("run.sh", "run.sh", false),
+            is_shown,
+            "{printed_text:?} on row {view_top_row_index}, alternate {is_on_alternate_screen}"
+        );
+    }
+    // Only the first row of the view can go on from above it.
+    let mut painted_pane = PaintedPane::from_printed_text("\r\nrun.sh", PANE_COLUMN_COUNT);
+    painted_pane.repaint(|pane_snapshots| pane_snapshots[0].view_top_row_index = 500);
+    assert!(painted_pane
+        .read_text_of_line(501, 0)
+        .expect("the cell shows")
+        .is_file_shown("run.sh", "run.sh", false));
+}
+
+#[test]
+fn a_line_longer_than_the_reach_is_cut_on_each_side_that_goes_on() {
+    let column_count = 100;
+    let reached_row_count =
+        u16::try_from(MAX_HYPERLINK_URI_BYTE_COUNT).expect("a row count") / column_count + 1;
+    let row_count = 2 * reached_row_count + 3;
+    let mut terminal_engine = TerminalEngine::from_pty_size(PtySize {
+        column_count,
+        row_count,
+    });
+    let line_text = "a".repeat(usize::from(column_count) * usize::from(row_count));
+    let _ = terminal_engine.process_pty_output(line_text.as_bytes());
+    let grid_view = GridView::from_grid(terminal_engine.get_terminal_state().get_active_grid(), 0);
+    let pane_snapshot = PaneSnapshot::from_empty_pane(PaneId::new());
+    let shown_pane = ShownPane {
+        pane_snapshot: &pane_snapshot,
+        grid_view: &grid_view,
+        content_rect: Rect {
+            origin: Point { column: 0, row: 0 },
+            size: Size {
+                column_count,
+                row_count,
+            },
+        },
+        shown_buffer: &Buffer::default(),
+    };
+    let last_row_index = row_count - 1;
+    let middle_row_index = reached_row_count + 1;
+    for (row_index, line_row_range, is_start_cut, is_end_cut) in [
+        (0, 0..=reached_row_count, false, true),
+        (middle_row_index, 1..=last_row_index - 1, true, true),
+        (
+            last_row_index,
+            last_row_index - reached_row_count..=last_row_index,
+            true,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            shown_pane.find_line_rows(row_index),
+            (
+                line_row_range,
+                LineCuts {
+                    is_start_cut,
+                    is_end_cut,
+                }
+            ),
+            "row {row_index}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_in_a_link_label_separates_folders_only_on_windows() {
+    let uri = "file:///C:/read/report.pdf";
+    let painted_pane =
+        PaintedPane::from_printed_text(&format_link(uri, "read\\report.pdf"), PANE_COLUMN_COUNT);
+    let clicked_text = painted_pane.read_text(0, 6).expect("the cell shows");
+    assert!(clicked_text.is_file_shown(uri, "report.pdf", true));
+    assert!(!clicked_text.is_file_shown(uri, "report.pdf", false));
 }

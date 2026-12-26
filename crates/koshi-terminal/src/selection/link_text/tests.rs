@@ -834,3 +834,67 @@ fn a_range_is_part_of_a_longer_text_when_quotes_reach_past_it() {
         );
     }
 }
+
+#[test]
+fn hidden_text_extends_a_name_that_no_sure_word_end_parts_from_the_cut() {
+    const NO_CUT: (bool, bool) = (false, false);
+    const START_CUT: (bool, bool) = (true, false);
+    const END_CUT: (bool, bool) = (false, true);
+    const BOTH_CUT: (bool, bool) = (true, true);
+    for (line_text, range_text, (is_start_cut, is_end_cut), has_windows_paths, can_extend) in [
+        ("run.sh", "run.sh", NO_CUT, false, false),
+        // A cut end.
+        ("run.sh", "run.sh", END_CUT, false, true),
+        ("run.sh.", "run.sh", END_CUT, false, true),
+        ("run.sh:42", "run.sh", END_CUT, false, true),
+        ("'my run.sh'", "my run.sh", END_CUT, false, true),
+        ("run.sh ", "run.sh", END_CUT, false, false),
+        ("run.sh:42: error", "run.sh", END_CUT, false, false),
+        ("<run.sh>", "run.sh", END_CUT, false, false),
+        ("run.sh\\ ", "run.sh", END_CUT, false, true),
+        ("run.sh\\ ", "run.sh", END_CUT, true, false),
+        ("a 'b' run.sh 4 KB", "run.sh", END_CUT, false, false),
+        // A cut start.
+        ("run.sh", "run.sh", START_CUT, false, true),
+        ("(run.sh", "run.sh", START_CUT, false, true),
+        ("a run.sh", "run.sh", START_CUT, false, false),
+        ("a|run.sh", "run.sh", START_CUT, false, false),
+        // The hidden text may end in the `\` that takes the first blank.
+        (" run.sh", "run.sh", START_CUT, false, true),
+        (" run.sh", "run.sh", START_CUT, true, false),
+        ("\\\\ run.sh", "run.sh", START_CUT, false, true),
+        ("a\\ run.sh", "run.sh", START_CUT, false, true),
+        ("a\\\\ run.sh", "run.sh", START_CUT, false, false),
+        // A hidden quote may open the text that a shown quote closes.
+        ("a run.sh old'", "run.sh", START_CUT, false, true),
+        ("a run.sh 'b c'", "run.sh", START_CUT, false, true),
+        ("a 'my run.sh'", "my run.sh", START_CUT, false, false),
+        (
+            "a 'my run.sh': it's gone",
+            "my run.sh",
+            START_CUT,
+            false,
+            false,
+        ),
+        ("a 'my run.sh' or 'b'", "my run.sh", START_CUT, false, true),
+        // A hidden quote may stand on each side.
+        ("a run.sh b", "run.sh", BOTH_CUT, false, true),
+        ("a run.sh b", "run.sh", NO_CUT, false, false),
+    ] {
+        let range_start = line_text.find(range_text).expect("the text is there");
+        assert_eq!(
+            can_hidden_text_extend(
+                line_text,
+                &(range_start..range_start + range_text.len()),
+                LineCuts {
+                    is_start_cut,
+                    is_end_cut,
+                },
+                has_windows_paths,
+            ),
+            can_extend,
+            "{range_text:?} in {line_text:?}, cut at the start {is_start_cut}, at the end \
+             {is_end_cut}, Windows {has_windows_paths}"
+        );
+    }
+}

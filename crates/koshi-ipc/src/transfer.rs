@@ -480,7 +480,7 @@ impl std::io::Write for ByteCounter {
 }
 
 /// The path, quoting and naming rules of a machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsFamily {
     /// Linux and macOS.
     Posix,

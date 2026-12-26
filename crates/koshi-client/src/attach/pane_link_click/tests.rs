@@ -31,7 +31,7 @@ use crate::attach::tests::{
 use crate::attach::viewer_open_request::ViewerOpenTargetOpener;
 use crate::attach::{
     build_incoming_channel, handle_terminal_input_event, run_attachment_with_host_tools, terminal,
-    AttachmentEnding, Home, Incoming, Screen, UplinkWriter,
+    AttachmentEnding, Home, Incoming, Screen, UplinkWriter, MAX_INCOMING_EVENT_COUNT_PER_PASS,
 };
 use crate::mouse::tests::{
     build_mouse_frame, build_plain_mouse_pane, build_render_snapshot_from_mouse_frame,
@@ -552,6 +552,42 @@ fn a_file_is_shown_only_by_the_text_of_the_frame_that_was_clicked() {
 }
 
 #[test]
+fn the_system_of_the_connection_says_how_the_clicked_text_reads() {
+    for (session_os_family, file_uri, is_name_shown) in [
+        // The answer says a Windows path, and the session runs on Linux.
+        (OsFamily::Posix, "file://desk/C:/x/report.pdf", false),
+        (OsFamily::Posix, "file://desk/x/report.pdf", false),
+        (OsFamily::Windows, "file://desk/C:/x/report.pdf", true),
+        (OsFamily::Windows, "file://desk/x/report.pdf", true),
+    ] {
+        let mut link_click_test = LinkClickTest::from_shown_text("\r\nread\\report.pdf");
+        link_click_test.uplink.session_os_family = session_os_family;
+        link_click_test.handle_mouse(link_click_test.build_link_click());
+        let request_id = link_click_test
+            .request_receiver
+            .try_recv()
+            .expect("the link lookup")
+            .request_id;
+        let clicked_file = link_click_test
+            .uplink
+            .take_clicked_file(
+                request_id,
+                PaneLink::SessionPath {
+                    path_names: vec!["C".to_string(), "x".to_string(), "report.pdf".to_string()],
+                    file_uri: file_uri.to_string(),
+                    location: None,
+                    link_text: "read\\report.pdf".to_string(),
+                },
+            )
+            .expect("the answer names a file");
+        assert_eq!(
+            clicked_file.is_name_shown, is_name_shown,
+            "{file_uri} from a session on {session_os_family:?}"
+        );
+    }
+}
+
+#[test]
 fn a_click_with_no_painted_frame_shows_no_file() {
     let mut link_click_test = LinkClickTest::new();
     let link_click = link_click_test.build_link_click();
@@ -749,10 +785,13 @@ fn run_attachment_with_pane(
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let feeding_sender = incoming_sender.clone();
     let feeding_thread = thread::spawn(move || {
-        // The pass that takes this event ends with the paint of the frame.
-        feeding_sender
-            .send(build_session_event_incoming(SessionEvent::Pong))
-            .expect("the loop takes the event");
+        // The first pass ends with the paint of the frame. These events are as
+        // many as one pass takes, so what `feed_loop` sends comes after it.
+        for _ in 0..MAX_INCOMING_EVENT_COUNT_PER_PASS {
+            feeding_sender
+                .send(build_session_event_incoming(SessionEvent::Pong))
+                .expect("the loop takes the event");
+        }
         let feeding_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             feed_loop(&feeding_sender, &request_receiver, pane_id, link_click);
         }));
@@ -1026,7 +1065,7 @@ fn the_failure_of_a_clicked_file_posts_one_warning() {
 }
 
 #[test]
-fn a_new_connection_sets_whether_a_click_asks_by_its_own_grant() {
+fn a_new_connection_sets_its_own_grant_and_session_system() {
     // The new connection's origin is this machine.
     let (joined_answer, _session_connection) = build_joined_answer(ClientId::new());
     let (_, uplink) = run_attachment_with_pane(
@@ -1049,4 +1088,5 @@ fn a_new_connection_sets_whether_a_click_asks_by_its_own_grant() {
         },
     );
     assert!(!uplink.can_find_pane_links);
+    assert_eq!(uplink.session_os_family, OsFamily::Windows);
 }

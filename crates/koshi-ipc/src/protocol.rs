@@ -20,7 +20,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use crate::transfer::{DownloadRefusal, TransferEntry, TransferFailure, TransferId, UploadRefusal};
+use crate::transfer::{
+    DownloadRefusal, OsFamily, TransferEntry, TransferFailure, TransferId, UploadRefusal,
+};
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
 use koshi_core::client::ClientOrigin;
@@ -1470,6 +1472,9 @@ pub enum IpcResult {
         /// on another machine whether its grant reaches the whole machine. An
         /// answer without it fails to decode.
         client_origin: ClientOrigin,
+        /// The system the session runs on, which says how a path in its panes
+        /// reads. An answer without it fails to decode.
+        session_os_family: OsFamily,
     },
     /// What dispatching the submitted command produced.
     CommandResult(CommandResult),

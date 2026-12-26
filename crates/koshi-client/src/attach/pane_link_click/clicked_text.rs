@@ -9,7 +9,7 @@
 //! The text names the file `main.rs` that the session read from `src/main.rs`. It
 //! does not name `run.sh`, whatever the session answers.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use koshi_core::command::GridPosition;
@@ -21,7 +21,7 @@ use koshi_renderer::hit_test::find_pane_content_rect;
 use koshi_renderer::snapshot::{GridView, MouseFrame, PaneSnapshot, RenderSnapshot};
 use koshi_terminal::grid::state::RowEnd;
 use koshi_terminal::selection::link_text::{
-    find_url_at, is_part_of_longer_text, list_file_paths_at,
+    can_hidden_text_extend, find_url_at, is_part_of_longer_text, list_file_paths_at, LineCuts,
 };
 use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
 use koshi_terminal::style::Style;
@@ -48,6 +48,8 @@ pub(in crate::attach) struct ClickedText {
     /// The text of the cell's logical line, across soft wraps. It ends on each
     /// side at the first cell that the terminal does not show.
     text: String,
+    /// The ends of `text` past which the line may go on.
+    line_cuts: LineCuts,
     /// Where the text of the clicked cell starts in `text`.
     clicked_byte_index: usize,
     /// The bytes of `text` around the click whose cells all have the clicked
@@ -121,11 +123,14 @@ impl ShownPane<'_> {
         let mut clicked_byte_index = None;
         let mut style_start = 0;
         let mut style_end = None;
-        for (text_row_index, text_column_index) in self.list_line_cells(row_index) {
+        let (line_row_range, mut line_cuts) = self.find_line_rows(row_index);
+        for (text_row_index, text_column_index) in self.list_row_cells(line_row_range) {
             if !self.is_cell_shown(text_row_index, text_column_index) {
                 if clicked_byte_index.is_some() {
+                    line_cuts.is_end_cut = true;
                     break;
                 }
+                line_cuts.is_start_cut = true;
                 text.clear();
                 style_start = 0;
                 continue;
@@ -148,13 +153,19 @@ impl ShownPane<'_> {
             clicked_byte_index: clicked_byte_index?,
             clicked_style_range: style_start..style_end.unwrap_or(text.len()),
             clicked_link: self.find_link(clicked_style),
+            line_cuts,
             text,
         })
     }
 
-    /// The cells that hold text on the logical line of `row_index`, in reading
-    /// order.
-    fn list_line_cells(&self, row_index: u16) -> impl Iterator<Item = (u16, u16)> + '_ {
+    /// The rows of the view that hold the logical line of `row_index`, at most
+    /// those that hold [`MAX_HYPERLINK_URI_BYTE_COUNT`] cells on each side, and the
+    /// ends where the line may go on past them.
+    ///
+    /// The frame does not say whether the row above the view goes on into the
+    /// first row of the view. A line on the first row has a cut start when the
+    /// pane has rows above the view. The alternate screen has none.
+    fn find_line_rows(&self, row_index: u16) -> (RangeInclusive<u16>, LineCuts) {
         let (row_count, column_count) = self.grid_view.get_view_dimensions();
         let reached_row_count = u16::try_from(MAX_HYPERLINK_URI_BYTE_COUNT).unwrap_or(u16::MAX)
             / column_count.max(1)
@@ -170,7 +181,27 @@ impl ShownPane<'_> {
         let last_row_index = (row_index..last_reached_row_index)
             .find(|row_index| !self.is_soft_wrapped(*row_index))
             .unwrap_or(last_reached_row_index);
-        (first_row_index..=last_row_index)
+        let is_start_cut = match first_row_index.checked_sub(1) {
+            Some(row_index_before) => self.is_soft_wrapped(row_index_before),
+            None => {
+                self.pane_snapshot.view_top_row_index > 0
+                    && !self.pane_snapshot.is_on_alternate_screen
+            }
+        };
+        let line_cuts = LineCuts {
+            is_start_cut,
+            is_end_cut: self.is_soft_wrapped(last_row_index),
+        };
+        (first_row_index..=last_row_index, line_cuts)
+    }
+
+    /// The cells that hold text on the rows `row_range`, in reading order.
+    fn list_row_cells(
+        &self,
+        row_range: RangeInclusive<u16>,
+    ) -> impl Iterator<Item = (u16, u16)> + '_ {
+        let column_count = self.grid_view.column_count;
+        row_range
             .flat_map(move |row_index| {
                 (0..column_count).map(move |column_index| (row_index, column_index))
             })
@@ -295,9 +326,10 @@ impl ClickedText {
     /// - Any other text: `link_text` is a path at the click and ends in the name.
     ///
     /// A path that may be one part of the name of another file names no file
-    /// ([`is_part_of_longer_text`]). The whole name has the clicked cell's style. A
-    /// name with a character that [`remove_refused_characters`] removes, or with
-    /// two blanks in a row, is never shown.
+    /// ([`is_part_of_longer_text`]), and neither does one that text off the screen
+    /// may make longer ([`can_hidden_text_extend`]). The whole name has the clicked
+    /// cell's style. A name with a character that [`remove_refused_characters`]
+    /// removes, or with two blanks in a row, is never shown.
     pub(super) fn is_file_shown(
         &self,
         link_text: &str,
@@ -326,7 +358,9 @@ impl ClickedText {
                         || self.is_whole_link_file(file_name, has_windows_paths))
             }
             ClickedLink::NoLink => match find_url_at(&self.text, self.clicked_byte_index) {
-                Some(url) => url == link_text && self.is_url_file(url, file_name),
+                Some(url) => {
+                    url == link_text && self.is_url_file(url, file_name, has_windows_paths)
+                }
                 None => self.is_path_shown(Some(link_text), file_name, has_windows_paths),
             },
         }
@@ -352,6 +386,7 @@ impl ClickedText {
                         .rfind(is_folder_end)
                         .map_or(0, |separator_index| separator_index + 1);
                 !file_path.is_part_of_longer_text
+                    && !self.can_hidden_text_extend(&file_path.path_range, has_windows_paths)
                     && printed_path.is_none_or(|printed_path| file_path.path_text == printed_path)
                     && file_path.named_path.rsplit(is_folder_end).next() == Some(file_name)
                     && self.has_clicked_style(&(name_start..file_path.path_range.end))
@@ -364,6 +399,7 @@ impl ClickedText {
     fn is_whole_link_file(&self, file_name: &str, has_windows_paths: bool) -> bool {
         let link_range = &self.clicked_style_range;
         !is_part_of_longer_text(&self.text, link_range, has_windows_paths)
+            && !self.can_hidden_text_extend(link_range, has_windows_paths)
             && [
                 file_name.to_string(),
                 format_quoted_path(file_name, WordQuoting::Bare, OsFamily::Posix),
@@ -374,17 +410,29 @@ impl ClickedText {
                     && self.is_clicked_name(
                         link_range.start,
                         link_range.end - shown_name.len()..link_range.end,
+                        has_windows_paths,
                     )
             })
     }
 
     /// Whether `url`, the plain URL at the click, ends in `file_name`.
-    fn is_url_file(&self, url: &str, file_name: &str) -> bool {
+    fn is_url_file(&self, url: &str, file_name: &str, has_windows_paths: bool) -> bool {
         url.ends_with(file_name)
             && self.text.match_indices(url).any(|(url_start, _)| {
                 let url_end = url_start + url.len();
-                self.is_clicked_name(url_start, url_end - file_name.len()..url_end)
+                !self.can_hidden_text_extend(&(url_start..url_end), has_windows_paths)
+                    && self.is_clicked_name(
+                        url_start,
+                        url_end - file_name.len()..url_end,
+                        has_windows_paths,
+                    )
             })
+    }
+
+    /// Whether text of the line off the screen may belong to the same name as the
+    /// bytes `text_range` ([`can_hidden_text_extend`]).
+    fn can_hidden_text_extend(&self, text_range: &Range<usize>, has_windows_paths: bool) -> bool {
+        can_hidden_text_extend(&self.text, text_range, self.line_cuts, has_windows_paths)
     }
 
     /// Whether every cell of the bytes `text_range` has the clicked cell's style,
@@ -400,7 +448,8 @@ impl ClickedText {
     /// - no `.` or `~` stands right before the path, and no letter, digit, `_`,
     ///   `-`, `/` or `\` stands between the path and the nearest blank, quote,
     ///   `<`, `>` or `|` before it;
-    /// - the name starts the path, or a `/` or `\` stands before it;
+    /// - the name starts the path, or a `/` stands before it, or a `\` when
+    ///   `has_windows_paths` is `true`;
     /// - no letter, digit, `_`, `-`, `/` or `\` stands between the name and the
     ///   nearest blank, quote, `<`, `>`, `|` or `:` after it;
     /// - the click is on the path, or on the line and the column after it;
@@ -408,7 +457,12 @@ impl ClickedText {
     ///
     /// Example: in `run.sh.pdf` and in `run.sh(1).pdf`, `run.sh` is no whole
     /// name, whatever the style of the text after it.
-    fn is_clicked_name(&self, path_start: usize, name_range: Range<usize>) -> bool {
+    fn is_clicked_name(
+        &self,
+        path_start: usize,
+        name_range: Range<usize>,
+        has_windows_paths: bool,
+    ) -> bool {
         let is_path_character = |character: char| {
             character.is_alphanumeric() || matches!(character, '_' | '-' | '/' | '\\')
         };
@@ -422,8 +476,10 @@ impl ClickedText {
                 .rev()
                 .take_while(|character| !is_word_end(*character))
                 .any(is_path_character);
-        let is_name_start =
-            name_range.start == path_start || self.text[..name_range.start].ends_with(['/', '\\']);
+        let is_name_start = name_range.start == path_start
+            || self.text[..name_range.start].ends_with(|character| {
+                character == '/' || (has_windows_paths && character == '\\')
+            });
         let text_after = &self.text[name_range.end..];
         let is_name_end = !text_after
             .chars()

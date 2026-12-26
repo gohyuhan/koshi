@@ -1243,6 +1243,7 @@ fn build_attached_result(
         resume_token,
         pane_area,
         client_origin: ClientOrigin::Local { is_same_user: true },
+        session_os_family: OsFamily::Windows,
     }
 }
 
@@ -1424,6 +1425,7 @@ fn an_attach_answer_is_taken_whether_or_not_it_echoes_a_pane_area() {
         )),
         held_panes: vec![build_attached_held_pane()],
         client_origin: ClientOrigin::Local { is_same_user: true },
+        session_os_family: OsFamily::Windows,
     };
     assert_eq!(echoed_attached_session, expected_attach_answer);
     assert_eq!(silent_attached_session, expected_attach_answer);
@@ -4261,6 +4263,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         is_automatic_forwarding_on: false,
         local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
         can_find_pane_links: false,
+        session_os_family: OsFamily::Posix,
         waiting_link_click: None,
     }
 }
@@ -4302,6 +4305,7 @@ fn build_test_control_socket() -> TestControlSocket {
             is_automatic_forwarding_on: false,
             local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
             can_find_pane_links: false,
+            session_os_family: OsFamily::Posix,
             waiting_link_click: None,
         },
     }
@@ -11891,6 +11895,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         attach_answer: SessionAttachAnswer {
             held_panes: Vec::new(),
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::Windows,
             client_id,
             session_id,
             resume_token: None,
@@ -13964,6 +13969,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         is_automatic_forwarding_on: false,
         local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
         can_find_pane_links: false,
+        session_os_family: OsFamily::Posix,
         waiting_link_click: None,
     };
     let quit_started_at = Instant::now();

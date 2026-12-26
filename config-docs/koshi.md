@@ -205,8 +205,10 @@ opens on your laptop. The app opens the file at its start, not at line 42.
   when a link's text says something else, when a symbolic link leads to a file of
   another name, when you click a part that has another color than the name, such
   as the line number that `rg` prints, when the text changed as you clicked, when
-  a part of the path is not on your screen, and when the name is a part of a
-  longer text in quotes.
+  a part of the name is or may be off your screen, and when the name is a part of
+  a longer text in quotes. A name may go on off your screen when it touches a
+  floating pane, an image or an edge of the view: `run.sh` right before a
+  floating pane may be the start of `run.sh.pdf`.
 - The path must name a file that exists. A folder does not open.
 - A path in a pane whose shell runs on a third machine over ssh does not open
   when that shell reports its working directory with `OSC 7`. A `file://`

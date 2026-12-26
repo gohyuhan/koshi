@@ -90,6 +90,19 @@ struct PathLocation {
     column_number: Option<NonZeroU32>,
 }
 
+/// Which ends of a line text are cut. More text of the same line may stand past
+/// a cut end, where nobody sees it.
+///
+/// Example: the pane shows `src/main.r` and a floating pane covers the rest of
+/// the line. Its end is cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCuts {
+    /// Whether more text may stand before the line text.
+    pub is_start_cut: bool,
+    /// Whether more text may stand after the line text.
+    pub is_end_cut: bool,
+}
+
 /// What a `\` in a printed path does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackslashRule {
@@ -290,6 +303,62 @@ pub fn is_part_of_longer_text(
     LineQuotes::read(line_text, has_windows_paths).is_part_of_longer_text(line_text, text_range)
 }
 
+/// Whether the text past a cut end of `line_text` may belong to the same name as
+/// the bytes `text_range`:
+///
+/// - the start is cut, and no character before the bytes surely ends a word;
+/// - the start is cut, and a quote after the bytes can close a text that a hidden
+///   quote opens. The quote that closes a shown text around the bytes does not
+///   count;
+/// - the end is cut, and no character after the bytes surely ends a word;
+/// - both ends are cut: a hidden quote on each side can hold the whole text.
+///
+/// A blank, `<`, `>` and `|` end a word. Off Windows, one that a `\` takes or may
+/// take does not.
+///
+/// Example: `run.sh` in `run.sh` with a cut end may be the start of `run.sh.pdf`.
+/// In `run.sh 4 KB` with a cut end it is a whole name.
+#[must_use]
+pub fn can_hidden_text_extend(
+    line_text: &str,
+    text_range: &Range<usize>,
+    line_cuts: LineCuts,
+    has_windows_paths: bool,
+) -> bool {
+    let LineCuts {
+        is_start_cut,
+        is_end_cut,
+    } = line_cuts;
+    let is_sure_word_end = |byte_index: usize, character: char| {
+        let is_word_end_character =
+            character.is_whitespace() || matches!(character, '<' | '>' | '|');
+        let has_hidden_backslashes =
+            is_start_cut && line_text[..byte_index].trim_end_matches('\\').is_empty();
+        is_word_end_character
+            && (has_windows_paths || !(has_hidden_backslashes || is_escaped(line_text, byte_index)))
+    };
+    let has_word_end = |searched_range: Range<usize>| {
+        line_text[searched_range.clone()]
+            .char_indices()
+            .any(|(byte_offset, character)| {
+                is_sure_word_end(searched_range.start + byte_offset, character)
+            })
+    };
+    if is_start_cut && is_end_cut {
+        return true;
+    }
+    if is_end_cut {
+        return !has_word_end(text_range.end..line_text.len());
+    }
+    is_start_cut
+        && (!has_word_end(0..text_range.start)
+            || LineQuotes::read(line_text, has_windows_paths).has_closing_quote_after(
+                line_text,
+                text_range,
+                has_windows_paths,
+            ))
+}
+
 impl LineQuotes {
     /// The quotes of `line_text`.
     ///
@@ -361,6 +430,29 @@ impl LineQuotes {
             quoted_text.text_range.start == quote_index + 1
                 || quoted_text.text_range.end == quote_index
         })
+    }
+
+    /// Whether a quote after the bytes `text_range` of `line_text` can close a
+    /// quoted text. One that closes a quoted text around the bytes does not count.
+    fn has_closing_quote_after(
+        &self,
+        line_text: &str,
+        text_range: &Range<usize>,
+        has_windows_paths: bool,
+    ) -> bool {
+        line_text[text_range.end..]
+            .match_indices(QUOTES)
+            .map(|(byte_offset, quote_text)| (text_range.end + byte_offset, quote_text))
+            .any(|(quote_index, quote_text)| {
+                let closes_text_around = self.quoted_texts.iter().any(|quoted_text| {
+                    quoted_text.text_range.start <= text_range.start
+                        && quoted_text.text_range.end == quote_index
+                });
+                !closes_text_around
+                    && quote_text.starts_with(|quote| {
+                        can_close_quoted_text(line_text, quote_index, quote, has_windows_paths)
+                    })
+            })
     }
 
     /// See [`is_part_of_longer_text`].

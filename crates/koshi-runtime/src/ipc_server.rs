@@ -96,7 +96,9 @@ use koshi_ipc::protocol::{
     IpcRequestKind, IpcResponse, IpcResult, SessionPlane,
 };
 use koshi_ipc::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT;
-use koshi_ipc::transfer::{start_transfer_keepalives, DownloadRefusal, TransferId, UploadRefusal};
+use koshi_ipc::transfer::{
+    start_transfer_keepalives, DownloadRefusal, OsFamily, TransferId, UploadRefusal,
+};
 use koshi_ipc::transport::{
     self, Connection, ConnectionCloser, FrameReader, FrameWriter, Listener, ReadCloser,
     WorkProgress,
@@ -1580,6 +1582,7 @@ fn serve_connection(
                         resume_token: Some(accepted_client.resume_token),
                         pane_area: accepted_client.pane_area,
                         client_origin: handshake.get_client_origin(),
+                        session_os_family: OsFamily::get_own(),
                     },
                 };
                 if connection.send(&attached_response).is_err() {
