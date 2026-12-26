@@ -4274,10 +4274,15 @@ fn every_viewer_local_action_a_default_key_fires_applies_in_that_keys_mode() {
             ) else {
                 continue;
             };
-            let is_applying_in_mode = match find_requested_client_action_modes(client_action_kind) {
-                RequestedClientActionModes::RunsIn(lock_modes) => lock_modes.contains(&lock_mode),
-                RequestedClientActionModes::Ends(ended_lock_mode) => ended_lock_mode == lock_mode,
-            };
+            let is_applying_in_mode =
+                match resolve_requested_client_action_modes(client_action_kind) {
+                    RequestedClientActionModes::RunsIn(lock_modes) => {
+                        lock_modes.contains(&lock_mode)
+                    }
+                    RequestedClientActionModes::Ends(ended_lock_mode) => {
+                        ended_lock_mode == lock_mode
+                    }
+                };
             assert!(
                 is_applying_in_mode,
                 "{} is bound in {} mode",
@@ -4298,7 +4303,7 @@ fn a_placement_action_asked_for_in_normal_mode_is_refused_naming_its_modes() {
     let client = build_test_client();
 
     assert_eq!(
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             ClientActionKind::SelectPaneTarget(Direction::Left),
             &build_action_reference("select-pane-target-left"),
         ),
@@ -4329,7 +4334,7 @@ fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
         client.set_lock_mode(lock_mode);
         for (client_action_kind, action_name) in file_moving_actions {
             assert_eq!(
-                client.find_requested_client_action_fit(
+                client.resolve_requested_client_action_fit(
                     client_action_kind,
                     &build_action_reference(action_name),
                 ),
@@ -4346,12 +4351,55 @@ fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
 }
 
 #[test]
+fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
+    let mut client = build_test_client();
+    let question_answer_actions = [
+        (
+            ClientActionKind::AcceptSelectedQuestion,
+            "accept-selected-question",
+        ),
+        (
+            ClientActionKind::DeclineSelectedQuestion,
+            "decline-selected-question",
+        ),
+    ];
+
+    for lock_mode in [
+        LockMode::Normal,
+        LockMode::Locked,
+        LockMode::NotificationCenter,
+    ] {
+        if lock_mode == LockMode::NotificationCenter {
+            client.notification_history.open_notification_center(true);
+        } else {
+            client.set_lock_mode(lock_mode);
+        }
+        assert_eq!(client.get_active_input_mode(), lock_mode);
+        for (client_action_kind, action_name) in question_answer_actions {
+            assert_eq!(
+                client.resolve_requested_client_action_fit(
+                    client_action_kind,
+                    &build_action_reference(action_name),
+                ),
+                RequestedClientActionFit::RunsOnlyFromOwnInput {
+                    refusal_help: format!(
+                        "core:{action_name} answers a question for the person at this terminal; \
+                         it runs only from this terminal's own keys"
+                    ),
+                },
+                "{action_name} in {lock_mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_mode_opening_action_asked_for_in_locked_mode_runs() {
     let mut client = build_test_client();
     client.set_lock_mode(LockMode::Locked);
 
     assert_eq!(
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             ClientActionKind::ToggleNotificationCenter,
             &build_action_reference("toggle-notification-center"),
         ),
@@ -4364,7 +4412,7 @@ fn a_mode_closing_action_asked_for_while_its_mode_is_off_has_its_result() {
     let client = build_test_client();
 
     assert_eq!(
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             ClientActionKind::CloseNotificationCenter,
             &build_action_reference("close-notification-center"),
         ),
@@ -4385,7 +4433,7 @@ fn a_mode_closing_action_runs_while_its_mode_owns_the_keyboard() {
     });
 
     assert_eq!(
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             ClientActionKind::CancelPanePlacement,
             &build_action_reference("cancel-pane-placement"),
         ),
@@ -4410,7 +4458,7 @@ fn a_mode_closing_action_asked_for_under_another_mode_is_refused() {
     });
 
     assert_eq!(
-        client.find_requested_client_action_fit(
+        client.resolve_requested_client_action_fit(
             ClientActionKind::CancelPanePlacement,
             &build_action_reference("cancel-pane-placement"),
         ),

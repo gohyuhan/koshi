@@ -83,7 +83,7 @@ impl Client {
     ///
     /// With a key sequence open, the popup opens scrolled to the section of
     /// the keys that continue the sequence in the mode that resolves it
-    /// ([`find_key_resolution_mode`](Self::find_key_resolution_mode)), and
+    /// ([`resolve_key_sequence_mode`](Self::resolve_key_sequence_mode)), and
     /// else to its first row. Example: `<A-/>` after `<C-p>` in normal mode
     /// opens the popup on `Normal › Ctrl+p PANE`.
     ///
@@ -103,7 +103,7 @@ impl Client {
             .take()
             .and_then(|pending_key_sequence| {
                 let held_chords = pending_key_sequence.sequence.list_chords();
-                let key_resolution_mode = self.find_key_resolution_mode(held_chords[0]);
+                let key_resolution_mode = self.resolve_key_sequence_mode(held_chords[0]);
                 content.find_prefix_section_row_index(
                     key_resolution_mode.get_keymap_name(),
                     held_chords,

@@ -352,7 +352,7 @@ pub(crate) fn solve_tabline_layout(
         .unwrap_or(0);
     let first_visible_tab_index = match tabline_inputs.tabline_offset {
         Some(peeked_tab_index) => peeked_tab_index.min(tab_count - 1),
-        None => find_first_visible_tab_index(
+        None => compute_first_visible_tab_index(
             &tab_column_counts,
             active_tab_index,
             visible_tabs_start_column,
@@ -455,7 +455,7 @@ fn pack_visible_tabs(
 /// when packing into `[visible_tabs_start_column, visible_tabs_end_column)`.
 /// `0` is returned when the active tab fits from the left, and
 /// `active_tab_index` when that tab is wider than the window.
-fn find_first_visible_tab_index(
+fn compute_first_visible_tab_index(
     tab_column_counts: &[u16],
     active_tab_index: usize,
     visible_tabs_start_column: u16,

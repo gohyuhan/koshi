@@ -73,6 +73,8 @@ const SETTLE_DURATION: Duration = Duration::from_millis(50);
 /// - `three-keys` prints [`KEYS_PROMPT`], shows three keys, and does the same as
 ///   `password` one second later, with no Enter between them. It makes the file
 ///   [`HIDDEN_FILE_NAME`] once [`HIDDEN_PROMPT`] is printed;
+/// - `marked-three-keys` prints [`KEYS_PROMPT`] and OSC 133 `B`, and goes on as
+///   `three-keys` does;
 /// - `line-read` makes the file [`LINE_READ_FILE_NAME`];
 /// - an empty line and a line that starts with `#` do nothing.
 #[cfg(unix)]
@@ -86,8 +88,10 @@ while :; do
     password)
         stty -echo; printf '{HIDDEN_PROMPT}'
         read -r hidden; stty echo; : > {LINE_READ_FILE_NAME}; echo;;
-    three-keys)
-        stty -icanon; printf '{KEYS_PROMPT}'; dd bs=1 count=3 >/dev/null 2>&1
+    three-keys|marked-three-keys)
+        stty -icanon; printf '{KEYS_PROMPT}'
+        [ "$line" = three-keys ] || printf '\033]133;B\007'
+        dd bs=1 count=3 >/dev/null 2>&1
         stty -echo; sleep 1; printf '\n{HIDDEN_PROMPT}'; : > {HIDDEN_FILE_NAME}
         read -r hidden; stty echo icanon; : > {LINE_READ_FILE_NAME}; echo;;
     line-read)
@@ -114,8 +118,9 @@ function password {{
     line-read
     Write-Host
 }}
-function three-keys {{
-    Write-Host -NoNewline '{KEYS_PROMPT}'
+function marked-three-keys {{ three-keys "$([char]27)]133;B$([char]7)" }}
+function three-keys($prompt_mark) {{
+    Write-Host -NoNewline "{KEYS_PROMPT}$prompt_mark"
     1..3 | ForEach-Object {{ Write-Host -NoNewline ([Console]::ReadKey($true).KeyChar) }}
     Start-Sleep -Seconds 1
     Write-Host
@@ -384,16 +389,12 @@ impl SlowLink {
         assert!(self.is_line_after(HIDDEN_PROMPT, ("", false)));
     }
 
-    /// Run `three-keys`, and type its first two keys, each one settled.
-    fn type_two_of_three_keys(&mut self) {
-        self.terminal_client.type_text("three-keys\r");
+    /// Run `shell_word`, `three-keys` or `marked-three-keys`, and wait until the
+    /// client shows its prompt in a settled frame.
+    fn run_three_keys(&mut self, shell_word: &str) {
+        self.terminal_client.type_text(&format!("{shell_word}\r"));
         self.wait_for_line_after(KEYS_PROMPT, ("", false));
         self.wait_for_settled_frame();
-        for (typed_key, shown_keys) in [("a", "a"), ("b", "ab")] {
-            self.terminal_client.type_text(typed_key);
-            self.wait_for_line_after(KEYS_PROMPT, (shown_keys, false));
-            self.wait_for_settled_frame();
-        }
     }
 }
 
@@ -433,15 +434,13 @@ fn typed_text_is_underlined_once_the_answer_of_the_session_is_late() {
 #[test]
 fn a_link_that_drops_clears_the_typed_text_and_the_next_link_draws_typed_text() {
     let mut slow_link = SlowLink::start(ONE_WAY_DELAY, "");
-    slow_link.terminal_client.type_text("#l");
-    slow_link.wait_for_line_after(PROMPT, ("#l", false));
     slow_link.link_relay.hold_client_bytes();
-    slow_link.terminal_client.type_text("s");
-    slow_link.wait_for_line_after(PROMPT, ("#ls", false));
+    slow_link.terminal_client.type_text("#ls");
+    slow_link.wait_for_line_after(PROMPT, ("#ls", true));
 
     slow_link.link_relay.cut_every_connection();
 
-    slow_link.wait_for_line_after(PROMPT, ("#l", false));
+    slow_link.wait_for_line_after(PROMPT, ("", false));
     slow_link.wait_until("showed the lost link", |slow_link| {
         slow_link.is_text_on_screen(RECONNECTING_TAG)
     });
@@ -482,11 +481,18 @@ fn a_password_typed_at_a_hidden_line_never_shows() {
 /// other key.
 #[test]
 fn a_password_typed_at_a_question_with_no_key_before_it_never_shows() {
-    let mut slow_link = SlowLink::start(ONE_WAY_DELAY, "");
-    slow_link.type_two_of_three_keys();
-    slow_link.terminal_client.type_text("y");
+    for shell_word in ["three-keys", "marked-three-keys"] {
+        let mut slow_link = SlowLink::start(ONE_WAY_DELAY, "");
+        slow_link.run_three_keys(shell_word);
+        for (typed_key, shown_keys) in [("a", "a"), ("b", "ab")] {
+            slow_link.terminal_client.type_text(typed_key);
+            slow_link.wait_for_line_after(KEYS_PROMPT, (shown_keys, false));
+            slow_link.wait_for_settled_frame();
+        }
+        slow_link.terminal_client.type_text("y");
 
-    slow_link.assert_hidden_line_never_shows();
+        slow_link.assert_hidden_line_never_shows();
+    }
 }
 
 /// The text goes up before the frame that shows the program's question comes
@@ -494,14 +500,14 @@ fn a_password_typed_at_a_question_with_no_key_before_it_never_shows() {
 #[test]
 fn text_typed_before_a_question_arrives_shows_until_the_question_does() {
     let mut slow_link = SlowLink::start(ONE_WAY_DELAY, "");
-    slow_link.type_two_of_three_keys();
+    slow_link.run_three_keys("marked-three-keys");
     slow_link.link_relay.hold_client_bytes();
-    slow_link.terminal_client.type_text("y");
+    slow_link.terminal_client.type_text("aby");
     slow_link.wait_for_shell_file(HIDDEN_FILE_NAME);
 
     slow_link.terminal_client.type_text("pw");
 
-    slow_link.wait_for_line_after(KEYS_PROMPT, ("abypw", false));
+    slow_link.wait_for_line_after(KEYS_PROMPT, ("abypw", true));
     slow_link.link_relay.release_client_bytes();
     slow_link.wait_for_line_after(KEYS_PROMPT, ("aby", false));
     slow_link.wait_for_line_after(HIDDEN_PROMPT, ("", false));

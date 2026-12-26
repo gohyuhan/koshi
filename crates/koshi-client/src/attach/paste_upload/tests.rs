@@ -1432,15 +1432,15 @@ fn the_dropped_upload_notice_counts_one_key_and_several_keys() {
 #[test]
 fn the_shown_remote_path_is_the_one_path_or_the_folder_of_several() {
     assert_eq!(
-        find_shown_remote_path(&["/u/s/a.png".to_string()]),
+        resolve_shown_remote_path(&["/u/s/a.png".to_string()]),
         "/u/s/a.png"
     );
     assert_eq!(
-        find_shown_remote_path(&["/u/s/a.png".to_string(), "/u/s/b.png".to_string()]),
+        resolve_shown_remote_path(&["/u/s/a.png".to_string(), "/u/s/b.png".to_string()]),
         "/u/s"
     );
     assert_eq!(
-        find_shown_remote_path(&[
+        resolve_shown_remote_path(&[
             "C:\\up\\s\\a.png".to_string(),
             "C:\\up\\s\\b.png".to_string()
         ]),

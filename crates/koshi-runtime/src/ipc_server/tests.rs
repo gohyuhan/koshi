@@ -1499,6 +1499,7 @@ fn attach_test_client_with_graphics(
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
     );
     send_attach_answer_received(&mut connection, 4);
@@ -5001,6 +5002,9 @@ fn attach_as_other_user(
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: ClientOrigin::Local {
+                is_same_user: false,
+            },
         }
     );
     send_attach_answer_received(caller_connection, 4);
@@ -6614,6 +6618,12 @@ fn attach_saying_remote(
     client_id: ClientId,
     remote_caller: Option<RemoteCaller>,
 ) -> Connection {
+    let expected_client_origin = match &remote_caller {
+        Some(remote_caller) => ClientOrigin::Remote {
+            has_whole_machine_grant: remote_caller.has_whole_machine_grant,
+        },
+        None => ClientOrigin::Local { is_same_user: true },
+    };
     let endpoint_file = load_test_endpoint_file(runtime_directory, session_id);
     let mut connection = connect_to_session_socket(runtime_directory, session_id);
     connection
@@ -6643,6 +6653,7 @@ fn attach_saying_remote(
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: expected_client_origin,
         },
     );
     send_attach_answer_received(&mut connection, 4);
@@ -7773,6 +7784,13 @@ fn open_attached_connection_over_link(
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: if is_remote {
+                ClientOrigin::Remote {
+                    has_whole_machine_grant: false,
+                }
+            } else {
+                ClientOrigin::Local { is_same_user: true }
+            },
         },
     );
     connection
@@ -8240,6 +8258,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
     );
 
@@ -8331,6 +8350,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
     );
 
@@ -8401,6 +8421,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
             ),
             resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
     );
 

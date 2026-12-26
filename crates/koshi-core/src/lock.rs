@@ -79,13 +79,16 @@ pub enum LockMode {
     /// - `core:select-newer-notification` and
     ///   `core:select-older-notification` select the card above or below the
     ///   selected one. `core:dismiss-selected-notification` removes the
-    ///   selected card's entry, and does nothing on a card that asks about a
-    ///   download offer. `core:save-selected-download` and
-    ///   `core:decline-selected-download` answer the download offer the
-    ///   selected card asks about and remove its entry; on any other card they
+    ///   selected card's entry, and does nothing on a card that asks a
+    ///   question. `core:accept-selected-question` gives the first answer of
+    ///   the question the selected card asks, and
+    ///   `core:decline-selected-question` its last answer.
+    ///   `core:save-selected-download` and `core:decline-selected-download`
+    ///   answer the download offer the selected card asks about. Each answer
+    ///   removes the card's entry; on a card that does not ask, these four
     ///   do nothing. `core:clear-notifications` removes every entry but the
-    ///   entries that ask about a download offer from this viewer's center,
-    ///   and closes it.
+    ///   entries that ask a question from this viewer's center, and closes
+    ///   it.
     /// - `core:close-notification-center` and
     ///   `core:toggle-notification-center` close the center and end the mode.
     /// - A press outside the center closes it and ends the mode.

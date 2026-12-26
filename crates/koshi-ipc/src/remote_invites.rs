@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use koshi_core::client::{
-    find_free_client_label, is_same_shown_label, sanitize_client_label, MAX_CLIENT_LABEL_CELL_COUNT,
+    is_same_shown_label, resolve_free_client_label, sanitize_client_label,
+    MAX_CLIENT_LABEL_CELL_COUNT,
 };
 
 use crate::protocol::ConnectionToken;
@@ -202,7 +203,7 @@ impl TokenStore {
     /// The grant takes the name the operator gave the invite, else the name of
     /// the device ([`clean_device_name`]). When a standing grant shows the same
     /// client label ([`sanitize_client_label`]), the new one gets the first free
-    /// number from 2: `laptop-2` ([`find_free_client_label`]). A grant that
+    /// number from 2: `laptop-2` ([`resolve_free_client_label`]). A grant that
     /// holds `previous_token_hash` or `granted_token_hash` leaves the store
     /// first, and its name is free.
     ///
@@ -247,7 +248,7 @@ impl TokenStore {
         let scope = invite_record.scope.clone();
 
         let replaced_token_hashes = self.remove_grants_of_device(redeem_request, current_time);
-        let identity = self.find_free_identity(wanted_identity, current_time);
+        let identity = self.resolve_free_identity(wanted_identity, current_time);
         self.replace_token_record(
             identity,
             scope,
@@ -369,7 +370,7 @@ impl TokenStore {
     ///
     /// Example: with a standing grant named 32 `a`, another 32 `a` gives 30 `a`
     /// then `-2`.
-    fn find_free_identity(&self, wanted_identity: String, current_time: SystemTime) -> String {
+    fn resolve_free_identity(&self, wanted_identity: String, current_time: SystemTime) -> String {
         let held_labels: Vec<String> = self
             .token_records
             .iter()
@@ -385,7 +386,7 @@ impl TokenStore {
         if !is_label_held(&wanted_label) {
             return wanted_identity;
         }
-        find_free_client_label(&wanted_label, is_label_held)
+        resolve_free_client_label(&wanted_label, is_label_held)
     }
 }
 

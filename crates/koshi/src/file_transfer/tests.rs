@@ -21,11 +21,11 @@ fn format_transfer_subject_names_one_path_alone_and_counts_the_others() {
 }
 
 #[test]
-fn find_path_name_takes_the_last_component_and_keeps_a_path_that_has_none() {
-    assert_eq!(find_path_name("/home/user/report.pdf"), "report.pdf");
-    assert_eq!(find_path_name("/home/user/notes/"), "notes");
-    assert_eq!(find_path_name("db.dump"), "db.dump");
-    assert_eq!(find_path_name("/"), "/");
+fn resolve_path_name_takes_the_last_component_and_keeps_a_path_that_has_none() {
+    assert_eq!(resolve_path_name("/home/user/report.pdf"), "report.pdf");
+    assert_eq!(resolve_path_name("/home/user/notes/"), "notes");
+    assert_eq!(resolve_path_name("db.dump"), "db.dump");
+    assert_eq!(resolve_path_name("/"), "/");
 }
 
 #[test]

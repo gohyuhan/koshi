@@ -189,6 +189,7 @@ use koshi_config::layer::PartialKoshiConfig;
 use koshi_config::types::RemoteServerConfig;
 use koshi_core::action::{ActionReference, ClientActionKind};
 use koshi_core::attention::HeldPane;
+use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, FocusPaneArgs, FocusTarget,
     LockModeArgs, PanePlacementAnchor, SwitchSessionArgs, TiledPlacementTarget, ToggleLockModeArgs,
@@ -278,6 +279,7 @@ mod local_echo;
 pub mod paint;
 mod pane_download;
 mod paste_upload;
+mod remote_action_question;
 mod viewer_config_watch;
 mod viewer_open_request;
 mod viewer_socket_request;
@@ -2416,6 +2418,12 @@ enum Incoming {
         /// Why `share-sockets` was not saved, or `None` when it was saved.
         share_socket_save_failure_detail: Option<String>,
     },
+    /// The answer to the question whether the server may act on this machine
+    /// was not written to `koshi.kdl`.
+    RemoteActionSaveFailed {
+        /// Why the answer was not written.
+        remote_action_save_failure_detail: String,
+    },
     /// The result of opening the local agent socket of one viewer socket
     /// request.
     ViewerSocketLocalConnectFinished {
@@ -3283,11 +3291,11 @@ impl Uplink {
     /// - an action that builds a session command:
     ///   [`RejectReason::InvalidState`] `core:new-tab builds a session
     ///   command; a viewer runs only viewer-local actions`;
-    /// - an action that reads or writes files on this machine
-    ///   ([`Client::find_requested_client_action_fit`]):
+    /// - an action that reads or writes files on this machine, or answers a
+    ///   question ([`Client::resolve_requested_client_action_fit`]):
     ///   [`RejectReason::Unauthorized`] with the fit's sentence;
     /// - an action that does not apply in the viewer's mode
-    ///   ([`Client::find_requested_client_action_fit`]):
+    ///   ([`Client::resolve_requested_client_action_fit`]):
     ///   [`RejectReason::InvalidState`] with the fit's sentence.
     fn run_requested_client_action(
         &mut self,
@@ -3313,7 +3321,7 @@ impl Uplink {
                 })
             }
         };
-        match client.find_requested_client_action_fit(client_action_kind, action_reference) {
+        match client.resolve_requested_client_action_fit(client_action_kind, action_reference) {
             RequestedClientActionFit::Runs => {
                 let fired_action = FiredAction {
                     action_reference: action_reference.clone(),
@@ -3579,6 +3587,8 @@ struct SessionAttachAnswer {
     notification_queue: NotificationQueue,
     /// Every pane the session holds, each with whether it waits for a person.
     held_panes: Vec<HeldPane>,
+    /// Where the session says this client connected from.
+    client_origin: ClientOrigin,
 }
 
 /// Resolve what the user typed to one running session, through
@@ -4262,6 +4272,7 @@ fn attach_once(
                 resume_token,
                 notification_queue,
                 held_panes,
+                client_origin,
             },
         transfer_ticket,
         attach_viewer_consent,
@@ -4276,11 +4287,11 @@ fn attach_once(
     // One channel, many producers: the reading half of every connection this
     // attachment holds in turn, this terminal's input thread, the terminal
     // close watch, each attempt to get a link back, the paste upload and pane
-    // download workers, the image output, the config watch, and the loop
-    // itself, which keeps a sender to start the reader and the attempts it
-    // comes back on. A broken connection reaches
-    // the loop as the failed read its own reader writes here, so the link ends
-    // on that frame, not on the channel closing.
+    // download workers, the image output, the config watch, the save of this
+    // person's answer about the server, and the loop itself, which keeps a
+    // sender to start the reader and the attempts it comes back on. A broken
+    // connection reaches the loop as the failed read its own reader writes
+    // here, so the link ends on that frame, not on the channel closing.
     spawn_frame_reader(reader, INITIAL_CONNECTION_INDEX, incoming_sender.clone());
 
     // The viewer half: this terminal's own keymap, colors and hint bar, read
@@ -4353,14 +4364,28 @@ fn attach_once(
         ),
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
-    uplink.send_viewer_consent(compute_viewer_consent_for_home(
-        home,
-        &client.get_client_config().remote_servers,
+    let saved_server = find_home_saved_server(home);
+    let viewer_consent = build_viewer_consent(
+        saved_server.as_ref().and_then(|saved_server| {
+            find_remote_server_config(
+                &client.get_client_config().remote_servers,
+                saved_server.server_name.as_deref(),
+                &saved_server.server_addresses,
+            )
+        }),
         client
             .get_client_config()
             .notifications
             .should_show_system_notifications,
-    ));
+    );
+    uplink.send_viewer_consent(viewer_consent);
+    remote_action_question::ask_remote_action_question(
+        &mut client,
+        saved_server.as_ref(),
+        client_origin,
+        should_read_input,
+        config_directory.is_some(),
+    );
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
     // `koshi join` with redirected output finds, draws at
@@ -4549,7 +4574,9 @@ fn is_other_account(owner_user_id: u32) -> bool {
 ///
 /// `config_directory` is the folder of this user's `koshi.kdl`, where an
 /// `Always` answer to an open request's question adds its URL scheme
-/// (`viewer_open_request`).
+/// (`viewer_open_request`), and where the answer to the question whether the
+/// server may act on this machine goes (`remote_action_question`). A loop
+/// that ends waits until that answer is written.
 #[allow(clippy::too_many_arguments)]
 fn run_attachment<B: Backend, W: Write>(
     home: &Home,
@@ -4633,6 +4660,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
     );
     let mut clipboard_copies =
         clipboard_copy::ClipboardCopies::new(incoming_sender.clone(), host_clipboard_writer);
+    let mut remote_action_save_thread: Option<thread::JoinHandle<()>> = None;
     let mut last_mouse_frame: Option<MouseFrame> = None;
     let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
@@ -4908,6 +4936,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     viewer_socket_request::post_share_socket_save_failure(
                         client,
                         share_socket_save_failure_detail.as_deref(),
+                    );
+                }
+                Incoming::RemoteActionSaveFailed {
+                    remote_action_save_failure_detail,
+                } => {
+                    remote_action_question::post_remote_action_save_failure(
+                        client,
+                        &remote_action_save_failure_detail,
                     );
                 }
                 Incoming::Frame {
@@ -5258,35 +5294,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         client.get_client_config().local_echo,
                         screen.find_newest_snapshot(),
                     );
-                    let viewer_consent = compute_viewer_consent_for_home(
+                    apply_home_viewer_consent(
                         home,
-                        &client.get_client_config().remote_servers,
-                        client
-                            .get_client_config()
-                            .notifications
-                            .should_show_system_notifications,
-                    );
-                    uplink.send_viewer_consent(viewer_consent);
-                    viewer_open_requests.update_viewer_access(
-                        uplink,
                         client,
-                        current_connection_index,
-                        viewer_consent.can_server_act_on_viewer,
-                    );
-                    viewer_socket_requests.update_viewer_access(
                         uplink,
-                        client,
                         current_connection_index,
-                        viewer_consent.can_server_act_on_viewer,
-                    );
-                    clipboard_read_requests.update_viewer_access(
-                        uplink,
-                        client,
-                        current_connection_index,
-                        clipboard_read_request::can_home_receive_clipboard_reads(
-                            home,
-                            viewer_consent.can_server_act_on_viewer,
-                        ),
+                        &mut viewer_open_requests,
+                        &mut viewer_socket_requests,
+                        &mut clipboard_read_requests,
                     );
                 }
                 Incoming::ViewerOpenFinished {
@@ -5485,35 +5500,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 is_viewer_local_input_mode_on,
                 joined_session.attach_viewer_consent,
             );
-            let viewer_consent = compute_viewer_consent_for_home(
+            apply_home_viewer_consent(
                 home,
-                &client.get_client_config().remote_servers,
-                client
-                    .get_client_config()
-                    .notifications
-                    .should_show_system_notifications,
-            );
-            uplink.send_viewer_consent(viewer_consent);
-            viewer_open_requests.update_viewer_access(
-                uplink,
                 client,
-                current_connection_index,
-                viewer_consent.can_server_act_on_viewer,
-            );
-            viewer_socket_requests.update_viewer_access(
                 uplink,
-                client,
                 current_connection_index,
-                viewer_consent.can_server_act_on_viewer,
-            );
-            clipboard_read_requests.update_viewer_access(
-                uplink,
-                client,
-                current_connection_index,
-                clipboard_read_request::can_home_receive_clipboard_reads(
-                    home,
-                    viewer_consent.can_server_act_on_viewer,
-                ),
+                &mut viewer_open_requests,
+                &mut viewer_socket_requests,
+                &mut clipboard_read_requests,
             );
             let locally_measured_cell_size = terminal::read_local_cell_size();
             report_terminal_size_with_cell_size(
@@ -5585,6 +5579,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         uplink.apply_download_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
+        if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
+            client,
+            home,
+            config_directory,
+            &incoming_sender,
+        ) {
+            remote_action_save_thread = Some(started_save_thread);
+        }
         clipboard_read_requests.apply_clipboard_read_answers(uplink, client, current_time);
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
@@ -5634,6 +5636,23 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         }
     }
     clipboard_copies.finish_host_writes(terminal_writer);
+    // An answer given in the pass that ended the loop starts its save here. The
+    // save ends before this process does. With the receiver gone, a save that
+    // reports its failure does not wait for room in the channel.
+    if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
+        client,
+        home,
+        config_directory,
+        &incoming_sender,
+    ) {
+        remote_action_save_thread = Some(started_save_thread);
+    }
+    drop(incoming_receiver);
+    if let Some(remote_action_save_thread) = remote_action_save_thread {
+        if remote_action_save_thread.join().is_err() {
+            tracing::warn!("the save of the answer about this server panicked");
+        }
+    }
     attachment_ending
 }
 
@@ -5689,6 +5708,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerSocketLocalEnded { .. }
         | Incoming::ViewerSocketLocalWriterFinished { .. }
         | Incoming::ViewerSocketShareSaveFinished { .. }
+        | Incoming::RemoteActionSaveFailed { .. }
         | Incoming::ViewerSocketLocalConnectFinished { .. }
         | Incoming::ClipboardReadFinished { .. }
         | Incoming::HostClipboardWriteEnded => 0,
@@ -5880,75 +5900,133 @@ fn dial_after_relaunch<Joined>(
 }
 
 /// The block of `remote_servers` naming the saved server called `server_name`
-/// at `server_addresses`: its `server_reference` equals the name, or one of the
-/// addresses when the server has no name.
+/// at `server_addresses`: its `server_reference` equals the name with its
+/// surrounding whitespace removed, or one of the addresses when the server has
+/// no name. A name of whitespace alone is no name.
 fn find_remote_server_config<'a>(
     remote_servers: &'a [RemoteServerConfig],
     server_name: Option<&str>,
     server_addresses: &ServerAddresses,
 ) -> Option<&'a RemoteServerConfig> {
+    let config_server_name = find_config_server_name(server_name);
     remote_servers.iter().find(|remote_server_config| {
         let server_reference = remote_server_config.server_reference.as_str();
-        match server_name {
-            Some(server_name) => server_name == server_reference,
+        match config_server_name {
+            Some(config_server_name) => config_server_name == server_reference,
             None => server_addresses.has_address(server_reference),
         }
     })
 }
 
-/// Whether a program in a pane of the saved server `saved_server_handle`
-/// follows may act on this machine, and whether system notifications show here:
-/// the matching block's `can_server_act_on_viewer` (or `false` when no block
-/// matches or the store does not read) and `should_show_system_notifications`.
-fn compute_viewer_consent(
-    remote_servers: &[RemoteServerConfig],
+/// `server_name` as a `remote-server` block of `koshi.kdl` names it: with its
+/// surrounding whitespace removed. `None` for no name and for a name of
+/// whitespace alone. Example: `" desk "` gives `desk`.
+fn find_config_server_name(server_name: Option<&str>) -> Option<&str> {
+    server_name
+        .map(str::trim)
+        .filter(|config_server_name| !config_server_name.is_empty())
+}
+
+/// The name that a `remote-server` block of `koshi.kdl` gives `saved_server`:
+/// the one `remote_server_config`, the block that names the server, holds,
+/// else the saved name ([`find_config_server_name`]), else the server's first
+/// address.
+fn resolve_config_server_reference(
+    remote_server_config: Option<&RemoteServerConfig>,
+    saved_server: &SavedServer,
+) -> String {
+    if let Some(remote_server_config) = remote_server_config {
+        return remote_server_config.server_reference.clone();
+    }
+    find_config_server_name(saved_server.server_name.as_deref())
+        .unwrap_or_else(|| saved_server.server_addresses.get_first_address())
+        .to_string()
+}
+
+/// The saved server of `home` as the store holds it now
+/// ([`SavedServerHandle::refresh_saved_server`]). `None` for a local home and
+/// for a store that gives no such server.
+fn find_home_saved_server(home: &Home) -> Option<SavedServer> {
+    match home {
+        Home::Remote {
+            saved_server_handle,
+        } => saved_server_handle.refresh_saved_server().ok(),
+        Home::Local { .. } => None,
+    }
+}
+
+/// What the session is allowed on this machine: `remote_server_config`, the
+/// block that names its server, lets it act on this machine when its
+/// `can_server_act_on_viewer` is `Some(true)`, and lets it forward its ports
+/// when it also holds `should_auto_forward_ports`. `None`, for a local session
+/// and for a server that no block names, allows neither.
+/// `should_show_system_notifications` goes in as given.
+fn build_viewer_consent(
+    remote_server_config: Option<&RemoteServerConfig>,
     should_show_system_notifications: bool,
-    saved_server_handle: &SavedServerHandle,
 ) -> ViewerConsent {
-    let (can_server_act_on_viewer, should_auto_forward_ports) =
-        match saved_server_handle.refresh_saved_server() {
-            Ok(saved_server) => {
-                let remote_server_config = find_remote_server_config(
-                    remote_servers,
-                    saved_server.server_name.as_deref(),
-                    &saved_server.server_addresses,
-                );
-                let can_server_act_on_viewer =
-                    remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
-                let should_auto_forward_ports = can_server_act_on_viewer
-                    && remote_server_config.is_some_and(|config| config.should_auto_forward_ports);
-                (can_server_act_on_viewer, should_auto_forward_ports)
-            }
-            Err(_) => (false, false),
-        };
+    let allowing_config =
+        remote_server_config.filter(|config| config.can_server_act_on_viewer == Some(true));
     ViewerConsent {
-        can_server_act_on_viewer,
-        should_auto_forward_ports,
+        can_server_act_on_viewer: allowing_config.is_some(),
+        should_auto_forward_ports: allowing_config
+            .is_some_and(|config| config.should_auto_forward_ports),
         should_show_system_notifications,
     }
 }
 
-/// [`compute_viewer_consent`] for the attachment's `home`: a local attach
-/// allows nothing on this machine.
-fn compute_viewer_consent_for_home(
+/// Send the session what `client`'s running config allows the server of
+/// `home` on this machine ([`build_viewer_consent`]), and apply it to the
+/// open requests, the viewer socket requests and the clipboard read requests
+/// of `connection_index`. A config that holds an answer for the server
+/// removes the question whether the server may act on this machine.
+fn apply_home_viewer_consent(
     home: &Home,
-    remote_servers: &[RemoteServerConfig],
-    should_show_system_notifications: bool,
-) -> ViewerConsent {
-    match home {
-        Home::Remote {
-            saved_server_handle,
-        } => compute_viewer_consent(
-            remote_servers,
-            should_show_system_notifications,
-            saved_server_handle,
-        ),
-        Home::Local { .. } => ViewerConsent {
-            can_server_act_on_viewer: false,
-            should_auto_forward_ports: false,
-            should_show_system_notifications,
-        },
+    client: &mut Client,
+    uplink: &mut Uplink,
+    connection_index: u64,
+    viewer_open_requests: &mut viewer_open_request::ViewerOpenRequests,
+    viewer_socket_requests: &mut viewer_socket_request::ViewerSocketRequests,
+    clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
+) {
+    let saved_server = find_home_saved_server(home);
+    let client_config = client.get_client_config();
+    let remote_server_config = saved_server.as_ref().and_then(|saved_server| {
+        find_remote_server_config(
+            &client_config.remote_servers,
+            saved_server.server_name.as_deref(),
+            &saved_server.server_addresses,
+        )
+    });
+    let has_stored_answer =
+        remote_server_config.is_some_and(|config| config.can_server_act_on_viewer.is_some());
+    let viewer_consent = build_viewer_consent(
+        remote_server_config,
+        client_config.notifications.should_show_system_notifications,
+    );
+    if has_stored_answer {
+        client.remove_remote_action_request_notification();
     }
+    uplink.send_viewer_consent(viewer_consent);
+    let can_server_act_on_viewer = viewer_consent.can_server_act_on_viewer;
+    viewer_open_requests.update_viewer_access(
+        uplink,
+        client,
+        connection_index,
+        can_server_act_on_viewer,
+    );
+    viewer_socket_requests.update_viewer_access(
+        uplink,
+        client,
+        connection_index,
+        can_server_act_on_viewer,
+    );
+    clipboard_read_requests.update_viewer_access(
+        uplink,
+        client,
+        connection_index,
+        clipboard_read_request::can_home_receive_clipboard_reads(home, can_server_act_on_viewer),
+    );
 }
 
 /// Post `forward_notice` on `client` as a core notification.
@@ -6018,19 +6096,14 @@ fn dial_remote(
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
-    let remote_server_config = find_remote_server_config(
-        remote_servers,
-        saved_server.server_name.as_deref(),
-        &saved_server.server_addresses,
-    );
-    let can_server_act_on_viewer =
-        remote_server_config.is_some_and(|config| config.can_server_act_on_viewer);
-    let viewer_consent = ViewerConsent {
-        can_server_act_on_viewer,
-        should_auto_forward_ports: can_server_act_on_viewer
-            && remote_server_config.is_some_and(|config| config.should_auto_forward_ports),
+    let viewer_consent = build_viewer_consent(
+        find_remote_server_config(
+            remote_servers,
+            saved_server.server_name.as_deref(),
+            &saved_server.server_addresses,
+        ),
         should_show_system_notifications,
-    };
+    );
     join_remote_session(
         remote_link,
         saved_server.connection_token,
@@ -6946,6 +7019,14 @@ fn run_without_link<B: Backend, W: Write>(
                     share_socket_save_failure_detail.as_deref(),
                 );
             }
+            Incoming::RemoteActionSaveFailed {
+                remote_action_save_failure_detail,
+            } => {
+                remote_action_question::post_remote_action_save_failure(
+                    client,
+                    &remote_action_save_failure_detail,
+                );
+            }
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
             // No link stands to carry an answer to the session; a scheme
@@ -7799,6 +7880,7 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
             held_panes,
             resume_token,
             pane_area,
+            client_origin,
         } => {
             if pane_area.is_none() {
                 tracing::debug!("the session echoed no pane area in its attach answer");
@@ -7809,6 +7891,7 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
                 resume_token,
                 notification_queue,
                 held_panes,
+                client_origin,
             })
         }
         IpcResult::Error(refusal) => Err(talk::build_peer_refusal_error(&refusal)),

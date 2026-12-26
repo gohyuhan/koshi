@@ -1229,6 +1229,18 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         ),
         build_expected_client_binding(
             "notification-center",
+            "y",
+            "accept-selected-question",
+            ClientActionKind::AcceptSelectedQuestion,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "n",
+            "decline-selected-question",
+            ClientActionKind::DeclineSelectedQuestion,
+        ),
+        build_expected_client_binding(
+            "notification-center",
             "c",
             "clear-notifications",
             ClientActionKind::ClearNotifications,

@@ -8,7 +8,7 @@ use super::*;
 
 use std::time::SystemTime;
 
-use koshi_core::ids::SessionId;
+use koshi_core::ids::{ClientId, SessionId};
 use koshi_core::notification::{
     NotificationEpoch, NotificationId, NotificationQueueOwner, NotificationSubject,
 };
@@ -767,27 +767,130 @@ fn text_with_no_word_wraps_into_no_row() {
 #[test]
 fn a_toast_holds_up_to_2_text_rows_and_marks_text_that_needs_more() {
     assert_eq!(
-        ToastTextRows::from_text("pane …a1b2 killed by signal 9", 26),
+        ToastTextRows::from_text("pane …a1b2 killed by signal 9", 26, 2),
         ToastTextRows {
             text_rows: vec!["pane …a1b2 killed by".to_string(), "signal 9".to_string()],
             has_more_rows: false,
         }
     );
     assert_eq!(
-        ToastTextRows::from_text("pane exited", 26),
+        ToastTextRows::from_text("pane exited", 26, 2),
         ToastTextRows {
             text_rows: vec!["pane exited".to_string()],
             has_more_rows: false,
         }
     );
-    assert_eq!(ToastTextRows::from_text("", 26), ToastTextRows::default());
     assert_eq!(
-        ToastTextRows::from_text("a b c d e f g h i j k l", 10),
+        ToastTextRows::from_text("", 26, 2),
+        ToastTextRows::default()
+    );
+    assert_eq!(
+        ToastTextRows::from_text("a b c d e f g h i j k l", 10, 2),
         ToastTextRows {
             text_rows: vec!["a b c".to_string(), "d e f".to_string()],
             has_more_rows: true,
         }
     );
+}
+
+#[test]
+fn a_toast_with_a_row_limit_of_8_holds_8_text_rows_and_marks_a_ninth() {
+    let build_letter_rows = |row_count: u8| {
+        (0..row_count)
+            .map(|row_index| char::from(b'a' + row_index).to_string().repeat(6))
+            .collect::<Vec<String>>()
+    };
+
+    assert_eq!(
+        ToastTextRows::from_text(&build_letter_rows(8).join(" "), 10, 8),
+        ToastTextRows {
+            text_rows: build_letter_rows(8),
+            has_more_rows: false,
+        }
+    );
+    assert_eq!(
+        ToastTextRows::from_text(&build_letter_rows(9).join(" "), 10, 8),
+        ToastTextRows {
+            text_rows: build_letter_rows(8),
+            has_more_rows: true,
+        }
+    );
+}
+
+#[test]
+fn only_a_question_s_toast_holds_more_than_2_text_rows() {
+    let build_entry_about = |subject| NotificationEntry {
+        subject,
+        ..build_test_notification_entry(0, NotificationSeverity::Info, "a", 1)
+    };
+    for (subject, expected_row_count) in [
+        (None, 2),
+        (Some(NotificationSubject::Client(ClientId::new())), 2),
+        (
+            Some(NotificationSubject::DownloadOffer {
+                download_id_bytes: [1; 32],
+            }),
+            12,
+        ),
+        (Some(NotificationSubject::RemoteActionRequest), 12),
+    ] {
+        assert_eq!(
+            NotificationToastContent::Entry(&build_entry_about(subject.clone()))
+                .get_max_text_row_count(),
+            expected_row_count,
+            "{subject:?}"
+        );
+    }
+    assert_eq!(
+        NotificationToastContent::Summary {
+            notification_count: 36,
+            severity: NotificationSeverity::Error,
+        }
+        .get_max_text_row_count(),
+        2
+    );
+}
+
+#[test]
+fn a_question_s_toast_takes_its_rows_in_the_pane_area_and_fewer_in_a_short_one() {
+    for (viewport_size, toast_position, expected_toast_rect) in [
+        (
+            EIGHTY_BY_TWENTY_FOUR_SIZE,
+            ToastPosition::TopRight,
+            build_test_rect(56, 1, 24, 15),
+        ),
+        (
+            EIGHTY_BY_TWENTY_FOUR_SIZE,
+            ToastPosition::BottomRight,
+            build_test_rect(56, 8, 24, 15),
+        ),
+        (
+            Size {
+                column_count: 80,
+                row_count: 8,
+            },
+            ToastPosition::TopRight,
+            build_test_rect(56, 1, 24, 6),
+        ),
+    ] {
+        let toast_layout = find_test_toast_layout(
+            &build_notification_test_render_snapshot(viewport_size),
+            ViewerChrome {
+                notification_toast: Some(NotificationToast {
+                    toast_control: Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions)),
+                    toast_position,
+                    text_row_count: MAX_QUESTION_TOAST_TEXT_ROW_COUNT,
+                    hidden_per_mille: 0,
+                }),
+                ..ViewerChrome::default()
+            },
+        )
+        .expect("the toast is drawn");
+        assert_eq!(
+            toast_layout.toast_rect, expected_toast_rect,
+            "{viewport_size:?} {toast_position:?}"
+        );
+    }
 }
 
 #[test]
@@ -797,7 +900,7 @@ fn a_toast_wraps_its_text_only_up_to_the_row_after_its_shown_rows() {
     assert_eq!(wrap_text_rows_up_to(&long_text, 22, 3).len(), 3);
     assert_eq!(wrap_text_rows(&long_text, 22).len(), 205);
     assert_eq!(
-        ToastTextRows::from_text(&long_text, 26),
+        ToastTextRows::from_text(&long_text, 26, 2),
         ToastTextRows {
             text_rows: vec![
                 "word word word word".to_string(),
@@ -809,7 +912,7 @@ fn a_toast_wraps_its_text_only_up_to_the_row_after_its_shown_rows() {
 }
 
 #[test]
-fn the_toast_text_row_cache_wraps_again_only_for_another_text_or_width() {
+fn the_toast_text_row_cache_wraps_again_only_for_another_text_width_or_row_limit() {
     let toast_text_row_cache = ToastTextRowCache::default();
     let kept_rows = ToastTextRows {
         text_rows: vec!["kept".to_string()],
@@ -818,26 +921,41 @@ fn the_toast_text_row_cache_wraps_again_only_for_another_text_or_width() {
     *toast_text_row_cache.cached_text_rows.borrow_mut() = CachedToastTextRows {
         text: "pane exited".to_string(),
         toast_column_count: 26,
+        max_text_row_count: 2,
         toast_text_rows: kept_rows.clone(),
     };
 
     let same_ask = toast_text_row_cache
-        .compute_toast_text_rows("pane exited", 26)
+        .compute_toast_text_rows("pane exited", 26, 2)
         .clone();
     let other_width = toast_text_row_cache
-        .compute_toast_text_rows("pane exited", 14)
+        .compute_toast_text_rows("pane exited", 14, 2)
         .clone();
     let other_text = toast_text_row_cache
-        .compute_toast_text_rows("pane …a1b2 killed by signal 9", 14)
+        .compute_toast_text_rows("pane …a1b2 killed by signal 9", 14, 2)
+        .clone();
+    let other_row_limit = toast_text_row_cache
+        .compute_toast_text_rows("pane …a1b2 killed by signal 9", 14, 8)
         .clone();
 
     assert_eq!(same_ask, kept_rows);
-    assert_eq!(other_width, ToastTextRows::from_text("pane exited", 14));
+    assert_eq!(other_width, ToastTextRows::from_text("pane exited", 14, 2));
     assert_eq!(
         other_text,
         ToastTextRows {
             text_rows: vec!["pane …a1b2".to_string(), "killed by".to_string()],
             has_more_rows: true,
+        }
+    );
+    assert_eq!(
+        other_row_limit,
+        ToastTextRows {
+            text_rows: vec![
+                "pane …a1b2".to_string(),
+                "killed by".to_string(),
+                "signal 9".to_string(),
+            ],
+            has_more_rows: false,
         }
     );
 }
@@ -847,8 +965,8 @@ fn a_new_toast_text_row_cache_holds_the_rows_of_an_empty_text() {
     let toast_text_row_cache = ToastTextRowCache::default();
 
     assert_eq!(
-        *toast_text_row_cache.compute_toast_text_rows("", 0),
-        ToastTextRows::from_text("", 0)
+        *toast_text_row_cache.compute_toast_text_rows("", 0, 2),
+        ToastTextRows::from_text("", 0, 2)
     );
 }
 
@@ -1780,6 +1898,30 @@ fn the_open_answer_controls_fit_a_toast_and_a_card_of_the_center_s_narrowest_bod
     assert_eq!(
         list_test_card_answer_columns(build_test_rect(57, 4, 14, 17), QuestionKind::Open),
         Vec::new()
+    );
+}
+
+#[test]
+fn the_remote_action_answers_fit_a_toast_and_a_card_of_the_center_s_narrowest_body() {
+    assert_eq!(
+        list_test_toast_answer_rects(build_test_rect(56, 1, 24, 9), QuestionKind::RemoteActions),
+        vec![
+            (
+                QuestionAnswer::AllowRemoteActions,
+                build_test_row_rect(64, 1, 6)
+            ),
+            (
+                QuestionAnswer::DenyRemoteActions,
+                build_test_row_rect(70, 1, 5)
+            ),
+        ]
+    );
+    assert_eq!(
+        list_test_card_answer_columns(build_test_rect(57, 4, 22, 17), QuestionKind::RemoteActions),
+        vec![
+            (QuestionAnswer::AllowRemoteActions, 66..71),
+            (QuestionAnswer::DenyRemoteActions, 72..76),
+        ]
     );
 }
 

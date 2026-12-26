@@ -435,6 +435,7 @@ pub fn send_test_attach(
         held_panes: _,
         resume_token,
         pane_area,
+        client_origin: _,
     } = attach_response.answer_result
     else {
         panic!(

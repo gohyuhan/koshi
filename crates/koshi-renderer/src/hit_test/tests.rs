@@ -591,7 +591,7 @@ fn a_committed_solve_with_no_regions_leaves_every_row_to_the_panes() {
         HitRegion::PaneContent { pane_id }
     );
     assert_eq!(
-        find_first_visible_tab_index(painted_mouse_frame.build_frame_layout()),
+        compute_first_visible_tab_index(painted_mouse_frame.build_frame_layout()),
         None
     );
 }
@@ -765,7 +765,9 @@ fn a_one_row_viewport_is_all_tabline() {
     // There is no second row to hit.
     assert_eq!(resolve_screen_hit_region(20, 1), HitRegion::None);
     assert_eq!(
-        find_first_visible_tab_index(render_snapshot.build_frame_layout(ViewerChrome::default())),
+        compute_first_visible_tab_index(
+            render_snapshot.build_frame_layout(ViewerChrome::default())
+        ),
         Some(0)
     );
 }
@@ -1490,17 +1492,21 @@ fn tabline_first_visible_reports_the_first_tab_drawn() {
     };
 
     assert_eq!(
-        find_first_visible_tab_index(render_snapshot.build_frame_layout(build_viewer_chrome(2))),
+        compute_first_visible_tab_index(render_snapshot.build_frame_layout(build_viewer_chrome(2))),
         Some(2)
     );
     // An index past the last tab clamps to it.
     assert_eq!(
-        find_first_visible_tab_index(render_snapshot.build_frame_layout(build_viewer_chrome(99))),
+        compute_first_visible_tab_index(
+            render_snapshot.build_frame_layout(build_viewer_chrome(99))
+        ),
         Some(7)
     );
     // Following the active tab, which is the first one, starts at the start.
     assert_eq!(
-        find_first_visible_tab_index(render_snapshot.build_frame_layout(ViewerChrome::default())),
+        compute_first_visible_tab_index(
+            render_snapshot.build_frame_layout(ViewerChrome::default())
+        ),
         Some(0)
     );
 }
@@ -1529,7 +1535,7 @@ fn tabline_first_visible_is_none_when_no_tabline_is_drawn() {
         .layout_area
         .is_every_pane_suppressed = true;
     assert_eq!(
-        find_first_visible_tab_index(suppressed.build_frame_layout(ViewerChrome::default())),
+        compute_first_visible_tab_index(suppressed.build_frame_layout(ViewerChrome::default())),
         None
     );
 
@@ -1547,7 +1553,7 @@ fn tabline_first_visible_is_none_when_no_tabline_is_drawn() {
         &[(tab_id, "tab")],
     );
     assert_eq!(
-        find_first_visible_tab_index(
+        compute_first_visible_tab_index(
             zero_size_render_snapshot.build_frame_layout(ViewerChrome::default())
         ),
         None

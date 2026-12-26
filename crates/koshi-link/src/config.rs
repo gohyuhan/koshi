@@ -1225,21 +1225,33 @@ fn update_app_config_file(
     })
 }
 
-/// `config_text` with a blank line, `added_node_text` and a line break after it.
+/// The line break of `config_text`: `\r\n` when the text holds one, and
+/// `\n` otherwise.
+fn resolve_config_line_break(config_text: &str) -> &'static str {
+    if config_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// `config_text` with a blank line, `added_node_text` and a line break after it,
+/// in the line break of `config_text` ([`resolve_config_line_break`]).
 /// An empty `config_text` gets no blank line. The blank line ends a last line
 /// that a `\` continues, so `added_node_text` is always a node of its own.
 ///
 /// Example: `version 2\n` and `remote-listen "0.0.0.0:7654"` give
 /// `version 2\n\nremote-listen "0.0.0.0:7654"\n`.
 fn append_config_node(config_text: &str, added_node_text: &str) -> String {
+    let line_break = resolve_config_line_break(config_text);
     let separator = if config_text.is_empty() {
-        ""
+        String::new()
     } else if config_text.ends_with('\n') {
-        "\n"
+        line_break.to_string()
     } else {
-        "\n\n"
+        line_break.repeat(2)
     };
-    format!("{config_text}{separator}{added_node_text}\n")
+    format!("{config_text}{separator}{added_node_text}{line_break}")
 }
 
 /// Add `url_scheme`, a lower-case URL scheme other than `file`, to the
@@ -1362,13 +1374,11 @@ fn add_open_url_scheme_to_config_text(
     if has_url_scheme {
         return Ok(None);
     }
-    let last_span = schemes_node.entries().last().map_or_else(
-        || schemes_node.name().span(),
-        |scheme_entry| scheme_entry.span(),
-    );
-    let insert_offset = last_span.offset() + last_span.len();
     let mut updated_config_text = config_text.to_string();
-    updated_config_text.insert_str(insert_offset, &added_argument_text);
+    updated_config_text.insert_str(
+        compute_node_entries_end_offset(schemes_node),
+        &added_argument_text,
+    );
     Ok(Some(updated_config_text))
 }
 
@@ -1405,7 +1415,7 @@ pub fn add_share_socket_to_config(
                 .as_deref()
                 .is_some_and(|remote_servers| {
                     remote_servers.iter().any(|remote_server_config| {
-                        remote_server_config.server_reference == server_reference
+                        remote_server_config.server_reference == server_reference.trim()
                             && remote_server_config
                                 .share_sockets
                                 .iter()
@@ -1417,62 +1427,37 @@ pub fn add_share_socket_to_config(
 }
 
 /// `config_text` with `variable_name` added to the `share-sockets` child of
-/// the `remote-server` block whose reference is `server_reference`, or with
-/// a new block at the end when none matches. `Ok(None)` when the matching
-/// block already names `variable_name`. Every other byte stays.
+/// the `remote-server` block that names `server_reference`
+/// ([`find_remote_server_block`]), or with a new block at the end when none
+/// does. `Ok(None)` when the block already names `variable_name`. Every other
+/// byte stays.
 fn add_share_socket_to_config_text(
     config_text: &str,
     server_reference: &str,
     variable_name: &str,
 ) -> Result<Option<String>, ()> {
     let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
-    let matching_block = config_document.nodes().iter().find(|config_node| {
-        config_node.name().value() == "remote-server"
-            && config_node
-                .entries()
-                .first()
-                .and_then(|reference_entry| reference_entry.value().as_string())
-                == Some(server_reference)
-    });
-    let Some(matching_block) = matching_block else {
-        return Ok(Some(append_config_node(
+    let added_child_text = format!("share-sockets \"{}\"", escape_kdl_string(variable_name));
+    let Some((block_node_index, block_node)) =
+        find_remote_server_block(&config_document, server_reference)
+    else {
+        return Ok(Some(append_remote_server_block(
             config_text,
-            &format!(
-                "remote-server \"{}\" {{\n    share-sockets \"{}\"\n}}",
-                escape_kdl_string(server_reference),
-                escape_kdl_string(variable_name)
-            ),
+            server_reference,
+            &added_child_text,
         )));
     };
-    let block_span = matching_block.span();
-    let block_start = block_span.offset();
-    let block_text = config_text
-        .get(block_start..block_start + block_span.len())
-        .ok_or(())?;
-    let share_sockets_node = matching_block.children().and_then(|block_children| {
-        block_children
-            .nodes()
-            .iter()
-            .find(|child_node| child_node.name().value() == "share-sockets")
-    });
-    let added_argument_text = format!("\"{}\"", escape_kdl_string(variable_name));
+    let share_sockets_node = block_node
+        .children()
+        .and_then(|block_children| block_children.get("share-sockets"));
     let Some(share_sockets_node) = share_sockets_node else {
-        let block_end_offset = block_text.rfind('}').ok_or(())?;
-        let insert_offset = block_start + block_end_offset;
-        let line_break = if block_text[..block_end_offset].ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        let mut updated_config_text = config_text.to_string();
-        updated_config_text.insert_str(
-            insert_offset,
-            &format!(
-                "{line_break}    share-sockets \"{}\"\n",
-                escape_kdl_string(variable_name)
-            ),
-        );
-        return Ok(Some(updated_config_text));
+        return add_remote_server_block_child(
+            config_text,
+            &config_document,
+            block_node_index,
+            &added_child_text,
+        )
+        .map(Some);
     };
     let has_variable_name = share_sockets_node.entries().iter().any(|socket_entry| {
         socket_entry.name().is_none() && socket_entry.value().as_string() == Some(variable_name)
@@ -1480,14 +1465,262 @@ fn add_share_socket_to_config_text(
     if has_variable_name {
         return Ok(None);
     }
-    let last_span = share_sockets_node.entries().last().map_or_else(
-        || share_sockets_node.name().span(),
-        |socket_entry| socket_entry.span(),
-    );
-    let insert_offset = last_span.offset() + last_span.len();
     let mut updated_config_text = config_text.to_string();
-    updated_config_text.insert_str(insert_offset, &format!(" {added_argument_text}"));
+    updated_config_text.insert_str(
+        compute_node_entries_end_offset(share_sockets_node),
+        &format!(" \"{}\"", escape_kdl_string(variable_name)),
+    );
     Ok(Some(updated_config_text))
+}
+
+/// Write whether a program in a pane of `server_reference` may act on this
+/// machine into the `remote-server` block of that server in the `koshi.kdl` in
+/// `config_directory`, as `update_app_config_file` writes it:
+///
+/// 1. `true` sets `allow-remote-actions #true` and `auto-forward-ports #true`.
+/// 2. `false` sets `allow-remote-actions #false` and leaves
+///    `auto-forward-ports` as it is.
+///
+/// A missing block is added at the end of the file. A key that the block holds
+/// with another value, or with a value that is no boolean, takes the new value
+/// in its place. A block that holds every value already leaves the file as it
+/// is.
+///
+/// # Errors
+/// What `update_app_config_file` gives.
+pub fn save_remote_action_answer_to_config(
+    config_directory: &Path,
+    server_reference: &str,
+    can_server_act_on_viewer: bool,
+) -> Result<(), CliError> {
+    update_app_config_file(
+        config_directory,
+        "allow-remote-actions",
+        |config_text| {
+            save_remote_action_answer_to_config_text(
+                config_text,
+                server_reference,
+                can_server_act_on_viewer,
+            )
+        },
+        |app_config_layer| {
+            app_config_layer
+                .remote_servers
+                .as_deref()
+                .is_some_and(|remote_servers| {
+                    remote_servers.iter().any(|remote_server_config| {
+                        remote_server_config.server_reference == server_reference.trim()
+                            && remote_server_config.can_server_act_on_viewer
+                                == Some(can_server_act_on_viewer)
+                            && (!can_server_act_on_viewer
+                                || remote_server_config.should_auto_forward_ports)
+                    })
+                })
+        },
+    )
+}
+
+/// `config_text` with the keys that [`save_remote_action_answer_to_config`]
+/// sets for `can_server_act_on_viewer`. `Ok(None)` when every key holds its
+/// value already.
+///
+/// Example: `version 2\n`, `desk` and `false` give
+/// `version 2\n\nremote-server "desk" {\n    allow-remote-actions #false\n}\n`.
+///
+/// # Errors
+/// `Err(())` for a text that is not KDL.
+fn save_remote_action_answer_to_config_text(
+    config_text: &str,
+    server_reference: &str,
+    can_server_act_on_viewer: bool,
+) -> Result<Option<String>, ()> {
+    let allowed_config_text = set_remote_server_boolean_key_in_config_text(
+        config_text,
+        server_reference,
+        "allow-remote-actions",
+        can_server_act_on_viewer,
+    )?;
+    if !can_server_act_on_viewer {
+        return Ok(allowed_config_text);
+    }
+    let forwarding_config_text = set_remote_server_boolean_key_in_config_text(
+        allowed_config_text.as_deref().unwrap_or(config_text),
+        server_reference,
+        "auto-forward-ports",
+        true,
+    )?;
+    Ok(forwarding_config_text.or(allowed_config_text))
+}
+
+/// `config_text` with `key_name` set to `is_key_enabled` in the
+/// `remote-server` block that names `server_reference`
+/// ([`find_remote_server_block`]). A missing block and a missing key are added.
+/// Each line of the block that gives `key_name` another value takes the new
+/// value in its place. `Ok(None)` when nothing changes. Every other byte stays.
+///
+/// # Errors
+/// `Err(())` for a text that is not KDL.
+fn set_remote_server_boolean_key_in_config_text(
+    config_text: &str,
+    server_reference: &str,
+    key_name: &str,
+    is_key_enabled: bool,
+) -> Result<Option<String>, ()> {
+    let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
+    let key_text = format!("{key_name} #{is_key_enabled}");
+    let Some((block_node_index, block_node)) =
+        find_remote_server_block(&config_document, server_reference)
+    else {
+        return Ok(Some(append_remote_server_block(
+            config_text,
+            server_reference,
+            &key_text,
+        )));
+    };
+    let key_nodes: Vec<&kdl::KdlNode> = block_node
+        .children()
+        .map(|block_children| block_children.nodes())
+        .unwrap_or_default()
+        .iter()
+        .filter(|child_node| child_node.name().value() == key_name)
+        .collect();
+    if key_nodes.is_empty() {
+        return add_remote_server_block_child(
+            config_text,
+            &config_document,
+            block_node_index,
+            &key_text,
+        )
+        .map(Some);
+    }
+    let mut updated_config_text = config_text.to_string();
+    let mut has_changed = false;
+    // The last line first: a replacement moves no offset before it.
+    for key_node in key_nodes.into_iter().rev() {
+        let has_wanted_value = matches!(
+            key_node.entries(),
+            [key_entry] if key_entry.name().is_none()
+                && key_entry.value().as_bool() == Some(is_key_enabled)
+        );
+        if has_wanted_value {
+            continue;
+        }
+        updated_config_text.replace_range(
+            key_node.name().span().offset()..compute_node_entries_end_offset(key_node),
+            &key_text,
+        );
+        has_changed = true;
+    }
+    Ok(has_changed.then_some(updated_config_text))
+}
+
+/// The `remote-server` block of `config_document` that names
+/// `server_reference`, with its place among the top-level nodes: the first
+/// block whose one argument is a string that equals `server_reference`, both
+/// without surrounding whitespace. The config parser reads the same block for
+/// that server.
+fn find_remote_server_block<'document>(
+    config_document: &'document kdl::KdlDocument,
+    server_reference: &str,
+) -> Option<(usize, &'document kdl::KdlNode)> {
+    config_document
+        .nodes()
+        .iter()
+        .enumerate()
+        .find(|(_, config_node)| {
+            let [reference_entry] = config_node.entries() else {
+                return false;
+            };
+            config_node.name().value() == "remote-server"
+                && reference_entry.name().is_none()
+                && reference_entry.value().as_string().map(str::trim)
+                    == Some(server_reference.trim())
+        })
+}
+
+/// `config_text` with a `remote-server` block for `server_reference` that
+/// holds the line `child_text` at its end ([`append_config_node`]).
+fn append_remote_server_block(
+    config_text: &str,
+    server_reference: &str,
+    child_text: &str,
+) -> String {
+    let line_break = resolve_config_line_break(config_text);
+    append_config_node(
+        config_text,
+        &format!(
+            "remote-server \"{}\" {{{line_break}    {child_text}{line_break}}}",
+            escape_kdl_string(server_reference.trim())
+        ),
+    )
+}
+
+/// `config_text`, which parses to `config_document`, with the line
+/// `child_text` as the last line of the block at `block_node_index` among the
+/// top-level nodes. A block with no braces gains them.
+///
+/// Example: `remote-server "desk"` and `allow-remote-actions #true` give
+/// `remote-server "desk" {\n    allow-remote-actions #true\n}`.
+///
+/// # Errors
+/// `Err(())` when the block does not exist, or when no place in it takes the
+/// line.
+fn add_remote_server_block_child(
+    config_text: &str,
+    config_document: &kdl::KdlDocument,
+    block_node_index: usize,
+    child_text: &str,
+) -> Result<String, ()> {
+    let line_break = resolve_config_line_break(config_text);
+    let block_node = config_document.nodes().get(block_node_index).ok_or(())?;
+    let Some(block_children) = block_node.children() else {
+        let mut updated_config_text = config_text.to_string();
+        updated_config_text.insert_str(
+            compute_node_entries_end_offset(block_node),
+            &format!(" {{{line_break}    {child_text}{line_break}}}"),
+        );
+        return Ok(updated_config_text);
+    };
+    let block_start = block_node.span().offset();
+    let block_text = config_text
+        .get(block_start..block_start + block_node.span().len())
+        .ok_or(())?;
+    // The span of a node can end in a comment that holds a `}`. The closing
+    // brace is the one before which the line becomes a child of the block.
+    for (brace_offset, _) in block_text.rmatch_indices('}') {
+        let leading_line_break = if block_text[..brace_offset].ends_with('\n') {
+            ""
+        } else {
+            line_break
+        };
+        let mut updated_config_text = config_text.to_string();
+        updated_config_text.insert_str(
+            block_start + brace_offset,
+            &format!("{leading_line_break}    {child_text}{line_break}"),
+        );
+        let updated_child_count = updated_config_text
+            .parse::<kdl::KdlDocument>()
+            .ok()
+            .and_then(|updated_document| {
+                let updated_children =
+                    updated_document.nodes().get(block_node_index)?.children()?;
+                Some(updated_children.nodes().len())
+            });
+        if updated_child_count == Some(block_children.nodes().len() + 1) {
+            return Ok(updated_config_text);
+        }
+    }
+    Err(())
+}
+
+/// The byte offset right after the last entry of `config_node`, or right after
+/// its name when it has no entry.
+fn compute_node_entries_end_offset(config_node: &kdl::KdlNode) -> usize {
+    let last_span = config_node
+        .entries()
+        .last()
+        .map_or_else(|| config_node.name().span(), |last_entry| last_entry.span());
+    last_span.offset() + last_span.len()
 }
 
 /// `value` quoted for a KDL string.

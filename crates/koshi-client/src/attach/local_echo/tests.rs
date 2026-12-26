@@ -1496,3 +1496,42 @@ fn build_key_binding_request(command: Command) -> IpcRequestKind {
         fired_action: None,
     }
 }
+
+#[test]
+fn hidden_text_taken_before_a_marked_prompt_is_never_drawn() {
+    // A shortcut of the shell asks, and reads a line or four keys.
+    for (hidden_text, is_ended_by_enter) in [("hunter2", true), ("1234", false)] {
+        let mut echo_scene = EchoScene::from_marked_shell();
+        echo_scene.press_control('g');
+        echo_scene.show_settled("\r\nPassword:");
+        echo_scene.type_text(hidden_text);
+        if is_ended_by_enter {
+            echo_scene.press(NamedKey::Enter);
+        }
+        assert!(echo_scene.is_frame_alone_painted());
+
+        echo_scene.show_taken(&format!("\r\n{PROMPT}"));
+        assert!(echo_scene.is_frame_alone_painted());
+        echo_scene.show_output("");
+        assert!(echo_scene.is_frame_alone_painted());
+
+        echo_scene.show_settled("");
+        echo_scene.type_text("l");
+        assert_eq!(echo_scene.read_painted_line(), "$ l|");
+    }
+}
+
+#[test]
+fn hidden_text_at_a_question_after_marked_keys_is_never_drawn() {
+    let mut echo_scene = EchoScene::from_marked_shell();
+    echo_scene.type_text("y");
+    echo_scene.show_settled("y");
+    echo_scene.show_output("\r\nPassword:");
+    echo_scene.type_text("hunter2");
+    echo_scene.press(NamedKey::Enter);
+
+    echo_scene.show_taken(&format!("\r\n{PROMPT}"));
+
+    assert!(echo_scene.is_frame_alone_painted());
+    assert_eq!(echo_scene.read_painted_line(), "$ |");
+}

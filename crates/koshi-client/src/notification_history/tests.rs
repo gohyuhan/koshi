@@ -803,6 +803,69 @@ fn a_received_text_loses_refused_characters_and_is_cut_to_its_bound() {
 }
 
 #[test]
+fn a_session_entry_that_asks_a_question_is_held_with_no_subject() {
+    let client_subject = NotificationSubject::Client(ClientId::new());
+    let received_subjects = [
+        Some(NotificationSubject::DownloadOffer {
+            download_id_bytes: [1; 32],
+        }),
+        Some(NotificationSubject::OpenRequest {
+            open_on_viewer_request_id: 1,
+            can_trust_url_scheme: true,
+        }),
+        Some(NotificationSubject::ViewerSocketRequest {
+            viewer_socket_request_id: 1,
+            server_reference: "desk".to_string(),
+        }),
+        Some(NotificationSubject::ClipboardReadRequest {
+            clipboard_read_request_id: 1,
+        }),
+        Some(NotificationSubject::RemoteActionRequest),
+        Some(client_subject.clone()),
+    ];
+    let expected_subjects = vec![None, None, None, None, None, Some(client_subject)];
+    let list_held_subjects = |notification_history: &NotificationHistory| {
+        notification_history
+            .list_merged_entries()
+            .map(|merged_entry| merged_entry.subject.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // The entries arrive in the session's queue.
+    let mut queue_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    for (subject_index, subject) in received_subjects.iter().enumerate() {
+        post_to_session_about_subject(
+            &mut session_queue,
+            &format!("entry {subject_index}"),
+            subject.clone(),
+        );
+    }
+    queue_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the queue");
+    assert_eq!(list_held_subjects(&queue_history), expected_subjects);
+
+    // The entries arrive one post at a time.
+    let mut post_history = NotificationHistory::from_client_id(ClientId::new());
+    let (session_id, mut session_queue) = create_session_queue();
+    post_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the queue");
+    for (subject_index, subject) in received_subjects.into_iter().enumerate() {
+        let (revision, posted_entry) = post_to_session_about_subject(
+            &mut session_queue,
+            &format!("entry {subject_index}"),
+            subject,
+        );
+        post_history
+            .take_session_post(revision, posted_entry, &|_| false, true)
+            .expect("take the post");
+    }
+    assert_eq!(list_held_subjects(&post_history), expected_subjects);
+}
+
+#[test]
 fn a_new_client_id_starts_a_new_own_queue_and_keeps_every_entry_held() {
     let first_client_id = ClientId::new();
     let second_client_id = ClientId::new();
@@ -1847,6 +1910,146 @@ fn dismissing_the_selected_entry_selects_the_next_older_else_the_next_newer_else
             .get_notification_center()
             .map(|notification_center| notification_center.selected_notification_id),
         Some(None)
+    );
+}
+
+/// Post the question `question_text` about the download offer
+/// `[download_id_byte; 32]` to `notification_history`.
+fn post_test_question(
+    notification_history: &mut NotificationHistory,
+    question_text: &str,
+    download_id_byte: u8,
+) {
+    notification_history.post_download_offer_entry(
+        question_text,
+        TransferId::from_bytes([download_id_byte; 32]),
+        compute_time_after_unix_epoch(1),
+        true,
+    );
+}
+
+/// Post the `Info` entry `text` to `notification_history`.
+fn post_test_notice(notification_history: &mut NotificationHistory, text: &str) {
+    notification_history.post_core_entry(
+        NotificationSeverity::Info,
+        text,
+        NonZeroU32::MIN,
+        compute_time_after_unix_epoch(1),
+        true,
+    );
+}
+
+#[test]
+fn a_dismissed_entry_selects_an_older_question_and_a_withdrawn_question_selects_no_question() {
+    let mut notification_history = build_history_with_texts(&["notice"]);
+    post_test_question(&mut notification_history, "question 1", 1);
+    post_test_question(&mut notification_history, "question 2", 2);
+    post_test_notice(&mut notification_history, "newest");
+    notification_history.open_notification_center(true);
+    notification_history.select_entry(get_entry_id_by_text(&notification_history, "newest"));
+
+    notification_history
+        .dismiss_merged_entry(get_entry_id_by_text(&notification_history, "newest"));
+    let after_dismissing = find_selected_text(&notification_history);
+    notification_history.remove_download_offer_entry(TransferId::from_bytes([2; 32]));
+    let after_withdrawing_question_2 = find_selected_text(&notification_history);
+    notification_history.select_adjacent_entry(true);
+    let after_a_step = find_selected_text(&notification_history);
+    notification_history.remove_download_offer_entry(TransferId::from_bytes([1; 32]));
+
+    assert_eq!(after_dismissing, Some("question 2".to_string()));
+    assert_eq!(after_withdrawing_question_2, None);
+    assert_eq!(after_a_step, Some("question 1".to_string()));
+    assert_eq!(
+        find_selected_text(&notification_history),
+        Some("notice".to_string())
+    );
+}
+
+#[test]
+fn a_question_that_arrives_in_an_open_center_is_selected_by_a_step_alone() {
+    for is_selecting_newer in [true, false] {
+        let mut notification_history = build_history_with_texts(&[]);
+        notification_history.open_notification_center(true);
+        let empty_step = notification_history.select_adjacent_entry(is_selecting_newer);
+
+        post_test_question(&mut notification_history, "question", 1);
+        let after_the_arrival = find_selected_text(&notification_history);
+        notification_history.select_adjacent_entry(is_selecting_newer);
+
+        assert_eq!(empty_step, None);
+        assert_eq!(after_the_arrival, None);
+        assert_eq!(
+            find_selected_text(&notification_history),
+            Some("question".to_string())
+        );
+    }
+}
+
+#[test]
+fn an_evicted_selected_entry_never_selects_a_question() {
+    for (arrival_asks_question, expected_selected_text) in
+        [(false, Some("arrival".to_string())), (true, None)]
+    {
+        let mut notification_history = build_history_with_texts(&[]);
+        post_test_question(&mut notification_history, "question", 1);
+        for notice_number in 1..MAX_MERGED_NOTIFICATION_COUNT {
+            post_test_notice(
+                &mut notification_history,
+                &format!("notice {notice_number}"),
+            );
+        }
+        notification_history.open_notification_center(true);
+        notification_history.select_entry(get_entry_id_by_text(&notification_history, "notice 1"));
+
+        if arrival_asks_question {
+            post_test_question(&mut notification_history, "arrival", 2);
+        } else {
+            post_test_notice(&mut notification_history, "arrival");
+        }
+
+        assert_eq!(
+            list_merged_texts(&notification_history)[..2],
+            ["question".to_string(), "notice 2".to_string()]
+        );
+        assert_eq!(
+            find_selected_text(&notification_history),
+            expected_selected_text
+        );
+    }
+}
+
+#[test]
+fn a_session_entry_that_replaces_the_selected_own_entry_is_selected_before_an_older_question() {
+    let mut notification_history = build_history_with_texts(&[]);
+    notification_history.set_session_local(true);
+    let (session_id, mut session_queue) = create_session_queue();
+    notification_history
+        .take_session_queue(session_id, &session_queue, &[], &|_| false, true)
+        .expect("take the empty queue");
+    post_test_question(&mut notification_history, "question", 1);
+    let (revision, posted_entry) = post_to_session(&mut session_queue, "same text");
+    notification_history.post_core_entry(
+        posted_entry.severity,
+        "same text",
+        NonZeroU32::MIN,
+        compute_time_after_unix_epoch(1),
+        true,
+    );
+    notification_history.open_notification_center(true);
+    notification_history.select_entry(get_entry_id_by_text(&notification_history, "same text"));
+
+    notification_history
+        .take_session_post(revision, posted_entry, &|_| false, true)
+        .expect("take the post");
+
+    assert_eq!(
+        list_merged_texts(&notification_history),
+        vec!["question".to_string(), "same text".to_string()]
+    );
+    assert_eq!(
+        find_selected_text(&notification_history),
+        Some("same text".to_string())
     );
 }
 

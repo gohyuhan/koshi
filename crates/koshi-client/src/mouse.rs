@@ -69,9 +69,9 @@ use koshi_renderer::snapshot::{
     LayoutAreaSnapshot, MouseFrame, MousePane, PlacementHandleHover, TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::{
-    compute_clamped_pane_cell_to_grid, compute_content_rect, compute_pane_area,
-    compute_tiled_pane_top_border, find_first_visible_tab_index, find_pane_content_rect,
-    find_tooltip_hover, resolve_hit_region, HitRegion, PaintedClientChipGroups, TooltipHover,
+    compute_clamped_pane_cell_to_grid, compute_content_rect, compute_first_visible_tab_index,
+    compute_pane_area, compute_tiled_pane_top_border, find_pane_content_rect, find_tooltip_hover,
+    resolve_hit_region, HitRegion, PaintedClientChipGroups, TooltipHover,
 };
 
 use crate::input::is_same_tab_placement_noop;
@@ -1395,7 +1395,7 @@ impl Client {
             HitRegion::Tabline => {
                 // A frame carrying no first visible tab index begins no
                 // peek-drag.
-                if let Some(first_visible_tab_index) = find_first_visible_tab_index(
+                if let Some(first_visible_tab_index) = compute_first_visible_tab_index(
                     self.build_frame_layout_with_current_chrome(mouse_frame),
                 ) {
                     self.left_button_gesture = Some(LeftButtonGesture::TablinePeek(TablineDrag {
@@ -1762,9 +1762,9 @@ impl Client {
     /// Two right-arrow clicks before a repaint, on a strip that showed tab `0`
     /// first, peek from tab `2`.
     fn step_tabline_peek(&mut self, mouse_frame: &MouseFrame, scroll_direction: ScrollDirection) {
-        let Some(first_visible_tab_index) =
-            find_first_visible_tab_index(self.build_frame_layout_with_current_chrome(mouse_frame))
-        else {
+        let Some(first_visible_tab_index) = compute_first_visible_tab_index(
+            self.build_frame_layout_with_current_chrome(mouse_frame),
+        ) else {
             return;
         };
         let target_first_visible_tab_index = match scroll_direction {

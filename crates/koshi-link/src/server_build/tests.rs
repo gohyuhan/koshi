@@ -385,17 +385,17 @@ fn find_server_program_file_gives_none_for_a_missing_file_and_an_error_for_junk(
 }
 
 #[test]
-fn find_refusing_server_build_reads_no_record_and_an_unreadable_record() {
+fn resolve_refusing_server_build_reads_no_record_and_an_unreadable_record() {
     let runtime_directory = TempDir::new().expect("a test directory");
     let program_file_path = runtime_directory.path().join("router.program");
 
     assert_eq!(
-        find_refusing_server_build(&program_file_path, std::process::id()),
+        resolve_refusing_server_build(&program_file_path, std::process::id()),
         RefusingServerBuild::NotRecorded
     );
     std::fs::write(&program_file_path, b"not json").expect("write junk");
     assert_eq!(
-        find_refusing_server_build(&program_file_path, std::process::id()),
+        resolve_refusing_server_build(&program_file_path, std::process::id()),
         RefusingServerBuild::Unreadable(format!(
             "program file {} is unreadable: expected ident at line 1 column 2",
             program_file_path.display()
@@ -404,7 +404,7 @@ fn find_refusing_server_build_reads_no_record_and_an_unreadable_record() {
 }
 
 #[test]
-fn find_refusing_server_build_compares_a_record_with_the_program_this_process_runs() {
+fn resolve_refusing_server_build_compares_a_record_with_the_program_this_process_runs() {
     let runtime_directory = TempDir::new().expect("a test directory");
     let program_file_path = runtime_directory.path().join("router.program");
     let current_program_path = std::env::current_exe().expect("the test binary has a path");
@@ -414,7 +414,7 @@ fn find_refusing_server_build_compares_a_record_with_the_program_this_process_ru
         .expect("the program file is written");
 
     assert_eq!(
-        find_refusing_server_build(&program_file_path, std::process::id()),
+        resolve_refusing_server_build(&program_file_path, std::process::id()),
         RefusingServerBuild::Older {
             server_program_file: program_file,
             program_file_match: ProgramFileMatch::Same,

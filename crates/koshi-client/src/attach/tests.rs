@@ -76,6 +76,7 @@ use koshi_ipc::protocol::{
     IpcResult, PaintedInputView, ProcessImageId, ViewerOpenOptions, ViewerOpenRefusal,
     ViewerOpenTarget,
 };
+use koshi_ipc::remote_servers::{resolve_server_store_path, ServerStore};
 use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame};
 use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, RouterRequest, RouterResponse,
@@ -785,6 +786,69 @@ pub(super) fn build_remote_home() -> Home {
     }
 }
 
+/// The home of a terminal attached to a saved server, and the data directory
+/// that holds the saved-server store.
+pub(super) struct TestRemoteHome {
+    pub(super) home: Home,
+    _data_directory: tempfile::TempDir,
+}
+
+/// The home of a server at `remote_addresses` whose certificate fingerprint is
+/// `ab` 32 times. The store holds one server called `server_name` at those
+/// addresses, whose fingerprint is `saved_fingerprint_part` 32 times.
+pub(super) fn build_saved_remote_home(
+    server_name: Option<&str>,
+    remote_addresses: &[&str],
+    saved_fingerprint_part: &str,
+) -> TestRemoteHome {
+    let data_directory = tempfile::tempdir().expect("create the data directory");
+    let saved_server = SavedServer {
+        certificate_fingerprint: Some(saved_fingerprint_part.repeat(32)),
+        ..build_test_saved_server(server_name, remote_addresses)
+    };
+    let server_addresses = saved_server.server_addresses.clone();
+    ServerStore {
+        saved_servers: vec![saved_server],
+        ..ServerStore::new()
+    }
+    .write_server_store_to_path(&resolve_server_store_path(data_directory.path()))
+    .expect("the saved servers are written");
+    TestRemoteHome {
+        home: Home::Remote {
+            saved_server_handle: SavedServerHandle::from_store_directory(
+                data_directory.path().to_path_buf(),
+                server_addresses,
+                Some("ab".repeat(32)),
+            ),
+        },
+        _data_directory: data_directory,
+    }
+}
+
+/// The record of a server called `server_name` at `remote_addresses`, with no
+/// certificate fingerprint.
+pub(super) fn build_test_saved_server(
+    server_name: Option<&str>,
+    remote_addresses: &[&str],
+) -> SavedServer {
+    SavedServer {
+        server_name: server_name.map(str::to_string),
+        server_addresses: ServerAddresses::try_from(
+            remote_addresses
+                .iter()
+                .map(|remote_address| (*remote_address).to_string())
+                .collect::<Vec<String>>(),
+        )
+        .expect("the addresses are allowed"),
+        last_reached_address: None,
+        connection_token: ConnectionToken::generate(),
+        certificate_fingerprint: None,
+        added_at: SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+        pending_join: None,
+    }
+}
+
 #[test]
 fn a_death_reports_the_cause_and_how_to_reattach() {
     let session_id = SessionId::new();
@@ -1177,6 +1241,7 @@ fn build_attached_result(
         held_panes: vec![build_attached_held_pane()],
         resume_token,
         pane_area,
+        client_origin: ClientOrigin::Local { is_same_user: true },
     }
 }
 
@@ -1357,6 +1422,7 @@ fn an_attach_answer_is_taken_whether_or_not_it_echoes_a_pane_area() {
             session_id,
         )),
         held_panes: vec![build_attached_held_pane()],
+        client_origin: ClientOrigin::Local { is_same_user: true },
     };
     assert_eq!(echoed_attached_session, expected_attach_answer);
     assert_eq!(silent_attached_session, expected_attach_answer);
@@ -1780,14 +1846,14 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
 fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
     let desk_block = RemoteServerConfig {
         server_reference: "desk".to_string(),
-        can_server_act_on_viewer: true,
+        can_server_act_on_viewer: Some(true),
         should_auto_forward_ports: false,
         session_folder_idle_minutes: 10,
         share_sockets: Vec::new(),
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
-        can_server_act_on_viewer: true,
+        can_server_act_on_viewer: Some(true),
         should_auto_forward_ports: false,
         session_folder_idle_minutes: 10,
         share_sockets: Vec::new(),
@@ -1801,7 +1867,9 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
 
     for (server_name, expected_block) in [
         (Some("desk"), Some(&desk_block)),
+        (Some(" desk "), Some(&desk_block)),
         (None, Some(&address_block)),
+        (Some("  "), Some(&address_block)),
         (Some("lab"), None),
     ] {
         assert_eq!(
@@ -1809,6 +1877,61 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
             expected_block,
             "the server named {server_name:?}"
         );
+    }
+}
+
+#[test]
+fn a_server_goes_into_koshi_kdl_under_its_block_s_name_its_saved_name_or_its_first_address() {
+    let laptop_block = RemoteServerConfig::default_for_reference("laptop.local:7654");
+    for (remote_server_config, server_name, expected_server_reference) in [
+        (Some(&laptop_block), Some("desk"), "laptop.local:7654"),
+        (None, Some("desk"), "desk"),
+        (None, Some(" desk "), "desk"),
+        (None, Some("  "), "192.0.2.20:7654"),
+        (None, None, "192.0.2.20:7654"),
+    ] {
+        let saved_server =
+            build_test_saved_server(server_name, &["192.0.2.20:7654", "laptop.local:7654"]);
+        assert_eq!(
+            resolve_config_server_reference(remote_server_config, &saved_server),
+            expected_server_reference,
+            "the server named {server_name:?}"
+        );
+    }
+}
+
+#[test]
+fn only_an_allowing_block_lets_the_server_act_and_forward_its_ports() {
+    let build_block = |can_server_act_on_viewer, should_auto_forward_ports| {
+        Some(RemoteServerConfig {
+            can_server_act_on_viewer,
+            should_auto_forward_ports,
+            ..RemoteServerConfig::default_for_reference("desk")
+        })
+    };
+    for (remote_server_config, expected_can_act, expected_should_forward) in [
+        (None, false, false),
+        (build_block(None, false), false, false),
+        (build_block(None, true), false, false),
+        (build_block(Some(false), false), false, false),
+        (build_block(Some(false), true), false, false),
+        (build_block(Some(true), false), true, false),
+        (build_block(Some(true), true), true, true),
+    ] {
+        for should_show_system_notifications in [false, true] {
+            assert_eq!(
+                build_viewer_consent(
+                    remote_server_config.as_ref(),
+                    should_show_system_notifications
+                ),
+                ViewerConsent {
+                    can_server_act_on_viewer: expected_can_act,
+                    should_auto_forward_ports: expected_should_forward,
+                    should_show_system_notifications,
+                },
+                "{remote_server_config:?}"
+            );
+        }
     }
 }
 
@@ -11755,6 +11878,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         },
         attach_answer: SessionAttachAnswer {
             held_panes: Vec::new(),
+            client_origin: ClientOrigin::Local { is_same_user: true },
             client_id,
             session_id,
             resume_token: None,
@@ -11768,7 +11892,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
 
 /// An attempt answer that joined `client_id` to a session on a fresh local
 /// connection, and the session end of that connection.
-fn build_joined_answer(client_id: ClientId) -> (Incoming, Connection) {
+pub(super) fn build_joined_answer(client_id: ClientId) -> (Incoming, Connection) {
     let (joined_session, session_connection) = build_joined_session(client_id);
     let joined_answer = Incoming::RejoinAnswer(RejoinAnswer::Joined(Box::new(
         JoinedSessionGuard::from_joined_session(joined_session),
@@ -14016,7 +14140,7 @@ fn run_attachment_over_image_events(
 }
 
 /// The session event `session_event` on the first connection.
-fn build_session_event_incoming(session_event: SessionEvent) -> Incoming {
+pub(super) fn build_session_event_incoming(session_event: SessionEvent) -> Incoming {
     Incoming::Frame {
         connection_index: INITIAL_CONNECTION_INDEX,
         session_event_result: Ok(session_event),

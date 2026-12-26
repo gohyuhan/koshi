@@ -69,7 +69,7 @@ use uuid::Uuid;
 
 use crate::error::CliError;
 use crate::in_session::InSessionContext;
-use crate::server_build::{find_refusing_server_build, RefusingServerBuild};
+use crate::server_build::{resolve_refusing_server_build, RefusingServerBuild};
 use crate::talk::{
     self, build_ipc_unavailable_error, build_peer_refusal_error, SessionHelloAnswer,
 };
@@ -1749,7 +1749,7 @@ pub fn wait_for_refused_session_restart(
             ),
         };
     let refusing_server_build =
-        find_refusing_server_build(&program_file_path, refused_endpoint.process_id);
+        resolve_refusing_server_build(&program_file_path, refused_endpoint.process_id);
     if !refusing_server_build.is_restart_expected() {
         return Err(build_refusal_error(&refusing_server_build));
     }
@@ -1781,7 +1781,7 @@ pub fn wait_for_refused_session_restart(
         }
         std::thread::sleep(compute_poll_pause_duration(start_deadline));
     }
-    Err(build_refusal_error(&find_refusing_server_build(
+    Err(build_refusal_error(&resolve_refusing_server_build(
         &program_file_path,
         refused_endpoint.process_id,
     )))

@@ -870,7 +870,7 @@ pub fn compute_clamped_pane_cell_to_grid(
 ///
 /// It resolves the same window the renderer draws and [`resolve_hit_region`] classifies.
 #[must_use]
-pub fn find_first_visible_tab_index(frame_layout: FrameLayout<'_>) -> Option<usize> {
+pub fn compute_first_visible_tab_index(frame_layout: FrameLayout<'_>) -> Option<usize> {
     let viewport_area = compute_viewport_area(frame_layout.clone());
     if viewport_area.width == 0 || viewport_area.height == 0 {
         return None;

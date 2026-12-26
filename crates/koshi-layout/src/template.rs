@@ -115,7 +115,7 @@ impl TemplateNode {
     /// last child expands its last child, the same clamp the solver applies
     /// once the template is instantiated.
     #[must_use]
-    pub fn find_first_visible_leaf_index(&self) -> usize {
+    pub fn compute_first_visible_leaf_index(&self) -> usize {
         match self {
             Self::Leaf(_) => 0,
             Self::Split(template_split) => {
@@ -133,7 +133,7 @@ impl TemplateNode {
                     .iter()
                     .map(|earlier_template_child| earlier_template_child.count_leaf_templates())
                     .sum();
-                skipped_leaf_count + active_template_child.find_first_visible_leaf_index()
+                skipped_leaf_count + active_template_child.compute_first_visible_leaf_index()
             }
         }
     }

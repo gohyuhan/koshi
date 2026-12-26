@@ -306,7 +306,7 @@ pub fn resize_layout_with_sizing(
             if probed_measure.spare_cell_count > 0 {
                 (probed_candidate_number, probed_measure)
             } else {
-                find_first_candidate(
+                compute_first_candidate(
                     1,
                     probed_candidate_number,
                     probed_measure,
@@ -319,7 +319,7 @@ pub fn resize_layout_with_sizing(
         } else {
             let last_measure = measure_candidate(candidate_count);
             if is_move_stopped(last_measure) {
-                find_first_candidate(
+                compute_first_candidate(
                     probed_candidate_number + 1,
                     candidate_count,
                     last_measure,
@@ -332,7 +332,7 @@ pub fn resize_layout_with_sizing(
         };
         let stopping_moved_cell_count = stopping_measure.moved_cell_count;
         if stopping_moved_cell_count > 0 {
-            let (first_candidate_number, _) = find_first_candidate(
+            let (first_candidate_number, _) = compute_first_candidate(
                 i64::from(stopping_moved_cell_count),
                 stopping_candidate_number,
                 stopping_measure,
@@ -429,7 +429,7 @@ struct BorderMeasure {
 /// candidate after the first one that satisfies `is_found` satisfies it too.
 /// Each step measures the middle candidate and keeps the half that holds the
 /// first match: a range of 200 candidates takes 8 measures.
-fn find_first_candidate(
+fn compute_first_candidate(
     mut lowest_candidate_number: i64,
     mut highest_candidate_number: i64,
     mut highest_measure: BorderMeasure,

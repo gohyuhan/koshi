@@ -324,7 +324,7 @@ pub(crate) fn spawn_pane_program(
         &build_environment_overlay(spawn_spec),
     );
     let mut environment_block = build_environment_block(&environment_variables)?;
-    let program_path = find_program_path(
+    let program_path = resolve_program_file_path(
         spawn_spec.program.as_os_str(),
         find_environment_variable(&environment_variables, "PATH"),
         find_environment_variable(&environment_variables, "PATHEXT"),
@@ -944,7 +944,7 @@ fn expand_environment_strings(unexpanded_units: &[u16]) -> OsString {
 ///
 /// Example: `nu` with `path_value` `C:\a;C:\tools` and `program_extensions`
 /// `.COM;.EXE` → `C:\tools\nu.EXE` when only that file exists.
-fn find_program_path(
+fn resolve_program_file_path(
     program: &OsStr,
     path_value: Option<&OsStr>,
     program_extensions: Option<&OsStr>,

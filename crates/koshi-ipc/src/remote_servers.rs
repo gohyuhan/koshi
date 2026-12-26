@@ -609,7 +609,9 @@ impl ServerStore {
             None => {
                 let pending_join = build_next_pending_join(None, &invite_code.invite_secret, &[]);
                 SavedServer {
-                    server_name: Some(self.find_free_server_name(&invite_code.get_server_name())),
+                    server_name: Some(
+                        self.resolve_free_server_name(&invite_code.get_server_name()),
+                    ),
                     server_addresses: ServerAddresses(merge_addresses(invite_addresses.iter())),
                     last_reached_address: None,
                     connection_token: pending_join.granted_token.clone(),
@@ -626,7 +628,7 @@ impl ServerStore {
 
     /// `wanted_name` when no record answers to it in any letter case, else
     /// `wanted_name` with the first free number after it, from `-2`.
-    fn find_free_server_name(&self, wanted_name: &str) -> String {
+    fn resolve_free_server_name(&self, wanted_name: &str) -> String {
         let is_name_held = |candidate_name: &str| {
             self.saved_servers.iter().any(|saved_server| {
                 saved_server

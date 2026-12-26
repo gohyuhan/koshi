@@ -358,6 +358,14 @@ pub enum ClientActionKind {
     /// Decline the download offer the notification center's selected card
     /// asks about. Does nothing on a card about anything else.
     DeclineSelectedDownload,
+    /// Give the first answer of the question the notification center's
+    /// selected card asks, such as `Allow` or `Save`. Does nothing on a card
+    /// that asks nothing.
+    AcceptSelectedQuestion,
+    /// Give the last answer of the question the notification center's
+    /// selected card asks, such as `Deny` or `Decline`. Does nothing on a
+    /// card that asks nothing.
+    DeclineSelectedQuestion,
     /// Open the keybinding hint popup, which then holds the viewer's keys,
     /// when it is closed, and close it when it is open.
     ToggleKeybindingHintPopup,
@@ -401,6 +409,17 @@ impl ClientActionKind {
         matches!(
             self,
             Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload
+        )
+    }
+
+    /// Whether this action answers the question of any kind the selected
+    /// notification card asks: `AcceptSelectedQuestion` and
+    /// `DeclineSelectedQuestion`.
+    #[must_use]
+    pub fn is_question_answer_action(self) -> bool {
+        matches!(
+            self,
+            Self::AcceptSelectedQuestion | Self::DeclineSelectedQuestion
         )
     }
 }
@@ -1026,6 +1045,22 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             Client,
             vec![ClientTarget],
             CoreClient(ClientActionKind::DeclineSelectedDownload),
+        ),
+        build_core_action_seed(
+            "accept-selected-question",
+            "Accept Selected Question",
+            "Give the first answer of the question the selected notification card asks, such as Allow",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::AcceptSelectedQuestion),
+        ),
+        build_core_action_seed(
+            "decline-selected-question",
+            "Decline Selected Question",
+            "Give the last answer of the question the selected notification card asks, such as Deny",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::DeclineSelectedQuestion),
         ),
         build_core_action_seed(
             "upload-pasted-files",

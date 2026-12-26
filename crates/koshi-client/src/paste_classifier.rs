@@ -302,7 +302,7 @@ pub(crate) fn is_paste_the_clipboard_text(pasted_text: &str, clipboard_text: &st
 /// The OS family whose path `remote_path` is: Windows for a path that starts
 /// with a drive letter and `:`, such as `C:\Users\user`, or with `\\`; POSIX for
 /// every other path.
-pub(crate) fn find_path_os_family(remote_path: &str) -> OsFamily {
+pub(crate) fn resolve_path_os_family(remote_path: &str) -> OsFamily {
     let path_bytes = remote_path.as_bytes();
     let is_drive_path =
         path_bytes.len() >= 2 && path_bytes[0].is_ascii_alphabetic() && path_bytes[1] == b':';
@@ -317,7 +317,7 @@ pub(crate) fn find_path_os_family(remote_path: &str) -> OsFamily {
 /// path at the same index of `remote_paths`, and every other byte kept.
 ///
 /// When `viewer_os_family` is the family of the remote path
-/// ([`find_path_os_family`]), the word keeps its own quoting. Otherwise the
+/// ([`resolve_path_os_family`]), the word keeps its own quoting. Otherwise the
 /// session's quoting applies: [`WordQuoting::Bare`]. The quoting is written as
 /// [`format_quoted_path`] writes it.
 ///
@@ -340,7 +340,7 @@ pub(crate) fn rewrite_paste_with_remote_paths(
     let mut rewritten_text = String::with_capacity(pasted_text.len());
     let mut copied_byte_count = 0;
     for (pasted_path, remote_path) in pasted_paths.iter().zip(remote_paths) {
-        let session_os_family = find_path_os_family(remote_path);
+        let session_os_family = resolve_path_os_family(remote_path);
         let word_quoting = if session_os_family == viewer_os_family {
             pasted_path.word_quoting
         } else {
@@ -359,12 +359,13 @@ pub(crate) fn rewrite_paste_with_remote_paths(
     rewritten_text
 }
 
-/// Whether `remote_path` is a Windows path, as [`find_path_os_family`] reads
+/// Whether `remote_path` is a Windows path, as [`resolve_path_os_family`] reads
 /// it, that holds `%`, `$` or `` ` ``: characters that `cmd.exe` or
 /// PowerShell expand inside double quotes. `C:\up\50%off.txt` gives `true`,
 /// and `/home/user/50%off.txt` gives `false`.
 pub(crate) fn has_windows_shell_expanded_character(remote_path: &str) -> bool {
-    find_path_os_family(remote_path) == OsFamily::Windows && remote_path.contains(['%', '$', '`'])
+    resolve_path_os_family(remote_path) == OsFamily::Windows
+        && remote_path.contains(['%', '$', '`'])
 }
 
 /// Whether `path_character` stays a plain character of a bare word in

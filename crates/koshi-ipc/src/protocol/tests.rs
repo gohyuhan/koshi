@@ -619,6 +619,7 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             notification_queue: build_fixed_session_notification_queue(),
             resume_token: None,
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
         IpcResult::CommandResult(CommandResult::Ok {
             command_id: CommandId::from_uuid(build_fixed_test_uuid()),
@@ -1253,6 +1254,9 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
             }],
             resume_token: None,
             pane_area: None,
+            client_origin: ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
         },
     };
 
@@ -1270,10 +1274,43 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                         "is_waiting": false
                     }],
                     "resume_token": null,
-                    "pane_area": null
+                    "pane_area": null,
+                    "client_origin": { "Remote": { "has_whole_machine_grant": true } }
                 }
             }
         })
+    );
+}
+
+#[test]
+fn an_attached_response_without_the_client_origin_is_refused() {
+    let mut attached_response_json = serde_json::to_value(IpcResponse {
+        request_id: Some(4),
+        answer_result: IpcResult::Attached {
+            held_panes: Vec::new(),
+            client_id: ClientId::from_uuid(build_fixed_test_uuid()),
+            session_id: SessionId::from_uuid(build_fixed_test_uuid()),
+            notification_queue: build_fixed_session_notification_queue(),
+            resume_token: None,
+            pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
+        },
+    })
+    .expect("response encodes");
+    let removed_client_origin = attached_response_json["answer_result"]["Attached"]
+        .as_object_mut()
+        .expect("the answer is an object")
+        .remove("client_origin");
+    assert_eq!(
+        removed_client_origin,
+        Some(json!({ "Local": { "is_same_user": true } }))
+    );
+
+    assert_eq!(
+        serde_json::from_value::<IpcResponse>(attached_response_json)
+            .expect_err("the client origin is required")
+            .to_string(),
+        "missing field `client_origin`"
     );
 }
 
@@ -2034,6 +2071,9 @@ fn attached_response_round_trips() {
             notification_queue: build_fixed_session_notification_queue(),
             resume_token: None,
             pane_area: None,
+            client_origin: ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
         },
     };
 
@@ -2051,6 +2091,7 @@ fn an_attached_response_carrying_a_resume_token_keeps_the_secret_whole() {
             notification_queue: build_fixed_session_notification_queue(),
             resume_token: Some(build_test_connection_token()),
             pane_area: None,
+            client_origin: ClientOrigin::Local { is_same_user: true },
         },
     };
 
@@ -2073,7 +2114,7 @@ fn an_attached_response_written_without_the_resume_token_decodes_as_no_token() {
     // An attached answer written without `resume_token` decodes with
     // `resume_token: None`.
     let decoded_wire_message: IpcResponse = serde_json::from_str(
-        r#"{"request_id":4,"answer_result":{"Attached":{"client_id":"00000000-0000-0000-0000-000000000001","session_id":"00000000-0000-0000-0000-000000000001","notification_queue":{"owner":{"Session":"00000000-0000-0000-0000-000000000001"},"epoch":"00000000-0000-0000-0000-000000000001","revision":0,"queued_entries":[]},"held_panes":[]}}}"#,
+        r#"{"request_id":4,"answer_result":{"Attached":{"client_id":"00000000-0000-0000-0000-000000000001","session_id":"00000000-0000-0000-0000-000000000001","notification_queue":{"owner":{"Session":"00000000-0000-0000-0000-000000000001"},"epoch":"00000000-0000-0000-0000-000000000001","revision":0,"queued_entries":[]},"held_panes":[],"client_origin":{"Local":{"is_same_user":true}}}}}"#,
     )
     .expect("an attached answer without the resume token field decodes");
 
@@ -2094,6 +2135,7 @@ fn an_attached_response_written_without_the_resume_token_decodes_as_no_token() {
                 .expect("an empty queue decodes"),
                 resume_token: None,
                 pane_area: None,
+                client_origin: ClientOrigin::Local { is_same_user: true },
             },
         }
     );

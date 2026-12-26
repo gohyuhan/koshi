@@ -471,7 +471,7 @@ impl TerminalState {
 /// The first tab stop strictly after `column_index`, or `last_column_index`
 /// when there is none or `column_index >= last_column_index`. A column past the
 /// end of `tab_stops` holds no stop.
-pub(super) fn find_next_tab_stop(
+pub(super) fn compute_next_tab_stop(
     tab_stops: &[bool],
     column_index: u16,
     last_column_index: u16,
@@ -492,7 +492,7 @@ pub(super) fn find_next_tab_stop(
 /// The first tab stop strictly before `column_index`, or column `0` when there
 /// is none.
 /// A column past the end of `tab_stops` holds no stop.
-pub(super) fn find_previous_tab_stop(tab_stops: &[bool], column_index: u16) -> u16 {
+pub(super) fn compute_previous_tab_stop(tab_stops: &[bool], column_index: u16) -> u16 {
     (0..column_index)
         .rev()
         .find(|&previous_column_index| {

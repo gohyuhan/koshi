@@ -56,7 +56,7 @@ use crate::rejoin_claim::{
     REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME, REJOIN_CLIENT_ID_VARIABLE_NAME,
     REJOIN_TOKEN_VARIABLE_NAME,
 };
-use crate::server_build::{find_refusing_server_build, ProgramFileMatch, RefusingServerBuild};
+use crate::server_build::{resolve_refusing_server_build, ProgramFileMatch, RefusingServerBuild};
 use crate::talk::{self, build_ipc_unavailable_error, RouterHelloAnswer};
 
 #[cfg(test)]
@@ -186,7 +186,7 @@ fn wait_for_refusing_router(
         _ => false,
     };
     is_refused_for_build
-        && find_router_build(runtime_directory, router_endpoint).is_restart_expected()
+        && resolve_router_build(runtime_directory, router_endpoint).is_restart_expected()
         && wait_for_router_restart(
             runtime_directory,
             &router_endpoint.connection_token,
@@ -222,7 +222,7 @@ fn name_refusing_router_build(
         Err(CliError::ProtocolVersionRefused {
             detail: refusal_detail,
         }) => {
-            let router_build = find_router_build(runtime_directory, router_endpoint);
+            let router_build = resolve_router_build(runtime_directory, router_endpoint);
             Err(CliError::ProtocolVersionRefused {
                 detail: format!(
                     "{refusal_detail}; {}",
@@ -231,7 +231,7 @@ fn name_refusing_router_build(
             })
         }
         Ok(RouterResult::Error(refusal)) if refusal.code == IpcErrorCode::UnsupportedKind => {
-            let router_build = find_router_build(runtime_directory, router_endpoint);
+            let router_build = resolve_router_build(runtime_directory, router_endpoint);
             let router_step = match router_build {
                 RefusingServerBuild::Unordered {
                     program_file_match: ProgramFileMatch::Same,
@@ -253,12 +253,12 @@ fn name_refusing_router_build(
 }
 
 /// Which koshi the router `router_endpoint` names runs, as
-/// [`find_refusing_server_build`] reads it from the router's program file.
-fn find_router_build(
+/// [`resolve_refusing_server_build`] reads it from the router's program file.
+fn resolve_router_build(
     runtime_directory: &Path,
     router_endpoint: &EndpointFile,
 ) -> RefusingServerBuild {
-    find_refusing_server_build(
+    resolve_refusing_server_build(
         &resolve_router_program_file_path(runtime_directory),
         router_endpoint.process_id,
     )

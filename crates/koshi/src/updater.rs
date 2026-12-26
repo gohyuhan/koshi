@@ -76,7 +76,7 @@ use koshi_link::server_build::{
 };
 
 use install_source::{
-    find_install_source, InstallSource, ReleaseInstall, HOMEBREW_FORMULA_NAME,
+    resolve_install_source, InstallSource, ReleaseInstall, HOMEBREW_FORMULA_NAME,
     HOMEBREW_TAPPED_FORMULA_NAME,
 };
 
@@ -119,7 +119,7 @@ const SECONDS_PER_DAY: u64 = 86_400;
 /// file now holds.
 ///
 /// Where this koshi came from decides the update, as
-/// `find_install_source` reads it from the path
+/// `resolve_install_source` reads it from the path
 /// [`resolve_program_path`](koshi_host::program_path::resolve_program_path)
 /// gives:
 ///
@@ -150,24 +150,24 @@ pub fn run_update_command(app_config_outcome: &AppConfigOutcome) -> Result<(), C
                 "the path of this koshi could not be read: {program_path_error}"
             ))
         })?;
-    let (update_result, restart_scope) = match find_install_source(&program_path, IS_RELEASE_BUILD)
-    {
-        InstallSource::SourceBuild => {
-            println!(
-                "koshi {APP_VERSION} at {} was built from source; koshi update downloads \
+    let (update_result, restart_scope) =
+        match resolve_install_source(&program_path, IS_RELEASE_BUILD) {
+            InstallSource::SourceBuild => {
+                println!(
+                    "koshi {APP_VERSION} at {} was built from source; koshi update downloads \
                      nothing for it, and restarts every running server into the koshi at that \
                      path",
-                program_path.display()
-            );
-            (Ok(()), RestartScope::EveryServer)
-        }
-        InstallSource::Release(release_install) => (
-            update_release_install(&release_install, app_config_outcome),
-            RestartScope::ServersNotOnVersion {
-                program_path: &program_path,
-            },
-        ),
-    };
+                    program_path.display()
+                );
+                (Ok(()), RestartScope::EveryServer)
+            }
+            InstallSource::Release(release_install) => (
+                update_release_install(&release_install, app_config_outcome),
+                RestartScope::ServersNotOnVersion {
+                    program_path: &program_path,
+                },
+            ),
+        };
     restart_servers_into_program_file(&program_path, restart_scope);
     update_result.map_err(build_update_error)
 }
@@ -265,7 +265,7 @@ pub fn prompt_startup_update(app_config_outcome: &AppConfigOutcome) {
         return;
     };
     let InstallSource::Release(release_install) =
-        find_install_source(&program_path, IS_RELEASE_BUILD)
+        resolve_install_source(&program_path, IS_RELEASE_BUILD)
     else {
         return;
     };

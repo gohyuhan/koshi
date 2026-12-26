@@ -78,8 +78,8 @@ const MIN_ATTENTION_BELL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) struct NotificationCenterState {
     /// The body row drawn on the center's first body row, counted from `0`.
     scroll_row_offset: usize,
-    /// The entry whose card the center's keys act on, or `None` while the
-    /// history holds no entry.
+    /// The entry whose card the center's keys act on, or `None` while no card
+    /// is selected.
     selected_notification_id: Option<NotificationId>,
     /// Where the center's slide stands.
     slide: NotificationCenterSlide,
@@ -386,8 +386,9 @@ impl NotificationHistory {
             .is_some_and(|center_state| !center_state.slide.is_closing)
     }
 
-    /// Open the center, scrolled to its top with its newest entry selected.
-    /// Every entry counts as read, and every toast preview goes
+    /// Open the center, scrolled to its top, with the entry
+    /// [`find_opening_notification_id`](Self::find_opening_notification_id)
+    /// gives selected. Every entry counts as read, and every toast preview goes
     /// ([`NotificationToastQueue::clear_previews`]). Does nothing while the
     /// center is open.
     ///
@@ -407,15 +408,28 @@ impl NotificationHistory {
         };
         self.notification_center = Some(NotificationCenterState {
             scroll_row_offset: 0,
-            selected_notification_id: self
-                .merged_entries
-                .find_newest_center_entry()
-                .map(|newest_entry| newest_entry.get_notification_entry().notification_id),
+            selected_notification_id: self.find_opening_notification_id(),
             slide: NotificationCenterSlide::from_start(false, slide_start_hidden_per_mille),
         });
         self.unread_entry_count = 0;
         self.notification_toast.clear_previews();
         self.revision += 1;
+    }
+
+    /// The entry that an opening center selects, and that a step selects while
+    /// the open center selects none: the newest entry that asks a question
+    /// ([`is_question_entry`]), or the newest entry when none asks one. `None`
+    /// while the history holds no entry.
+    fn find_opening_notification_id(&self) -> Option<NotificationId> {
+        self.list_merged_entries()
+            .filter(|merged_entry| is_question_entry(merged_entry))
+            .last()
+            .or_else(|| {
+                self.merged_entries
+                    .find_newest_center_entry()
+                    .map(NotificationCenterEntry::get_notification_entry)
+            })
+            .map(|opening_entry| opening_entry.notification_id)
     }
 
     /// Close the center. Its entries stay. With `should_reduce_motion`, the
@@ -459,10 +473,13 @@ impl NotificationHistory {
     }
 
     /// Select the card one entry newer than the selected one with
-    /// `is_selecting_newer`, and one entry older otherwise. Returns the newly
-    /// selected entry's id, or `None` when the selection did not move: the
-    /// center is not open, it selects no entry, or the selected entry is the
-    /// newest or the oldest in that direction.
+    /// `is_selecting_newer`, and one entry older otherwise. While the center
+    /// selects no entry, a step in either direction selects the entry
+    /// [`find_opening_notification_id`](Self::find_opening_notification_id)
+    /// gives. Returns the newly selected entry's id, or `None` when the
+    /// selection did not move: the center is not open, the history holds no
+    /// entry, or the selected entry is the newest or the oldest in that
+    /// direction.
     ///
     /// With entries `a`, `b` and `c`, oldest first, and `b` selected, a newer
     /// step selects `c`, and a newer step from `c` gives `None`.
@@ -470,18 +487,22 @@ impl NotificationHistory {
         &mut self,
         is_selecting_newer: bool,
     ) -> Option<NotificationId> {
-        let selected_notification_id = self.find_open_center_state()?.selected_notification_id?;
-        let selected_entry_index = self.find_merged_entry_index(selected_notification_id)?;
-        let next_entry_index = if is_selecting_newer {
-            selected_entry_index + 1
-        } else {
-            selected_entry_index.checked_sub(1)?
+        let next_notification_id = match self.find_open_center_state()?.selected_notification_id {
+            Some(selected_notification_id) => {
+                let selected_entry_index =
+                    self.find_merged_entry_index(selected_notification_id)?;
+                let next_entry_index = if is_selecting_newer {
+                    selected_entry_index + 1
+                } else {
+                    selected_entry_index.checked_sub(1)?
+                };
+                self.merged_entries
+                    .find_center_entry_at(next_entry_index)?
+                    .get_notification_entry()
+                    .notification_id
+            }
+            None => self.find_opening_notification_id()?,
         };
-        let next_notification_id = self
-            .merged_entries
-            .find_center_entry_at(next_entry_index)?
-            .get_notification_entry()
-            .notification_id;
         self.set_selected_notification_id(Some(next_notification_id));
         Some(next_notification_id)
     }
@@ -501,16 +522,20 @@ impl NotificationHistory {
     /// carries the entry again adds it only as a newer arrival, such as a
     /// repeat. A selected entry moves the selection to the next older entry,
     /// else the next newer one
-    /// ([`remove_merged_entry_at`](Self::remove_merged_entry_at)). Does
-    /// nothing when the history holds no such entry.
+    /// ([`remove_merged_entry_at`](Self::remove_merged_entry_at)). When the
+    /// removed entry and that next entry both ask a question, the center
+    /// selects no entry. Does nothing when the history holds no such entry.
     ///
     /// Example: with entries `a`, `b` and `c`, oldest first, and `b`
-    /// selected, dismissing `b` leaves `a` and `c` with `a` selected.
+    /// selected, dismissing `b` leaves `a` and `c` with `a` selected. When `a`
+    /// and `b` both ask a question, no entry is selected.
     pub(crate) fn dismiss_merged_entry(&mut self, notification_id: NotificationId) {
         let Some(merged_entry_index) = self.find_merged_entry_index(notification_id) else {
             return;
         };
-        self.remove_merged_entry_at(merged_entry_index);
+        let is_question =
+            is_question_entry(self.merged_entries[merged_entry_index].get_notification_entry());
+        self.remove_merged_entry_at(merged_entry_index, !is_question);
         self.notification_toast.remove_previews(notification_id);
     }
 
@@ -1006,20 +1031,14 @@ impl NotificationHistory {
         created_at: SystemTime,
         should_show_toasts: bool,
     ) {
-        let posted_entry = self
-            .client_queue
-            .post_core_entry(
-                NotificationSeverity::Info,
-                text,
-                Some(NotificationSubject::DownloadOffer {
-                    download_id_bytes: download_id.get_bytes(),
-                }),
-                NonZeroU32::MIN,
-                created_at,
-            )
-            .clone();
-        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        self.post_question_entry(
+            text,
+            NotificationSubject::DownloadOffer {
+                download_id_bytes: download_id.get_bytes(),
+            },
+            created_at,
+            should_show_toasts,
+        );
     }
 
     /// The download offer the entry `notification_id` asks about, or `None`
@@ -1051,11 +1070,21 @@ impl NotificationHistory {
     /// summary, and for an entry that asks nothing.
     #[must_use]
     pub(crate) fn find_toast_question_kind(&self) -> Option<QuestionKind> {
-        let toast_notification_id = self.find_toast_notification_id()?;
-        let toast_entry = self
+        self.find_entry_question_kind(self.find_toast_notification_id()?)
+    }
+
+    /// The question the entry `notification_id` asks
+    /// ([`find_question_kind`]), or `None` for an entry the history does not
+    /// hold and an entry that asks nothing.
+    #[must_use]
+    pub(crate) fn find_entry_question_kind(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<QuestionKind> {
+        let merged_entry = self
             .list_merged_entries()
-            .find(|merged_entry| merged_entry.notification_id == toast_notification_id)?;
-        find_question_kind(toast_entry.subject.as_ref()?)
+            .find(|merged_entry| merged_entry.notification_id == notification_id)?;
+        find_question_kind(merged_entry.subject.as_ref()?)
     }
 
     /// Whether the history can take one more entry that asks a question:
@@ -1066,6 +1095,70 @@ impl NotificationHistory {
             .filter(|merged_entry| is_question_entry(merged_entry))
             .count()
             < MAX_MERGED_NOTIFICATION_COUNT
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question `question_subject` names, and
+    /// take the entry as the newest arrival. With `should_show_toasts`, the
+    /// arrival queues a toast preview while the center is closed.
+    fn post_question_entry(
+        &mut self,
+        text: &str,
+        question_subject: NotificationSubject,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                text,
+                Some(question_subject),
+                NonZeroU32::MIN,
+                created_at,
+            )
+            .clone();
+        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+    }
+
+    /// Remove the oldest entry that `is_removed_question` gives `true` for
+    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
+    /// when it gives `true` for no entry.
+    fn remove_question_entry(&mut self, is_removed_question: impl Fn(&NotificationEntry) -> bool) {
+        let removed_notification_id = self
+            .list_merged_entries()
+            .find(|merged_entry| is_removed_question(merged_entry))
+            .map(|merged_entry| merged_entry.notification_id);
+        if let Some(removed_notification_id) = removed_notification_id {
+            self.dismiss_merged_entry(removed_notification_id);
+        }
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question whether the server of this
+    /// attachment may act on this machine. With `should_show_toasts`, the
+    /// arrival queues a toast preview while the center is closed.
+    pub(crate) fn post_remote_action_request_entry(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        self.post_question_entry(
+            text,
+            NotificationSubject::RemoteActionRequest,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks whether the server of this attachment may
+    /// act on this machine. Does nothing when no entry asks it.
+    pub(crate) fn remove_remote_action_request_entry(&mut self) {
+        self.remove_question_entry(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::RemoteActionRequest)
+        });
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
@@ -1083,21 +1176,15 @@ impl NotificationHistory {
         created_at: SystemTime,
         should_show_toasts: bool,
     ) {
-        let posted_entry = self
-            .client_queue
-            .post_core_entry(
-                NotificationSeverity::Info,
-                text,
-                Some(NotificationSubject::OpenRequest {
-                    open_on_viewer_request_id,
-                    can_trust_url_scheme,
-                }),
-                NonZeroU32::MIN,
-                created_at,
-            )
-            .clone();
-        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        self.post_question_entry(
+            text,
+            NotificationSubject::OpenRequest {
+                open_on_viewer_request_id,
+                can_trust_url_scheme,
+            },
+            created_at,
+            should_show_toasts,
+        );
     }
 
     /// The open request the entry `notification_id` asks about, or `None`
@@ -1139,21 +1226,15 @@ impl NotificationHistory {
         created_at: SystemTime,
         should_show_toasts: bool,
     ) {
-        let posted_entry = self
-            .client_queue
-            .post_core_entry(
-                NotificationSeverity::Info,
-                text,
-                Some(NotificationSubject::ViewerSocketRequest {
-                    viewer_socket_request_id,
-                    server_reference: server_reference.to_owned(),
-                }),
-                NonZeroU32::MIN,
-                created_at,
-            )
-            .clone();
-        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        self.post_question_entry(
+            text,
+            NotificationSubject::ViewerSocketRequest {
+                viewer_socket_request_id,
+                server_reference: server_reference.to_owned(),
+            },
+            created_at,
+            should_show_toasts,
+        );
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
@@ -1167,35 +1248,22 @@ impl NotificationHistory {
         created_at: SystemTime,
         should_show_toasts: bool,
     ) {
-        let posted_entry = self
-            .client_queue
-            .post_core_entry(
-                NotificationSeverity::Info,
-                text,
-                Some(NotificationSubject::ClipboardReadRequest {
-                    clipboard_read_request_id,
-                }),
-                NonZeroU32::MIN,
-                created_at,
-            )
-            .clone();
-        let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
-        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        self.post_question_entry(
+            text,
+            NotificationSubject::ClipboardReadRequest {
+                clipboard_read_request_id,
+            },
+            created_at,
+            should_show_toasts,
+        );
     }
 
     /// Remove the entry that asks about the clipboard read request
     /// `clipboard_read_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_clipboard_read_request_entry(&mut self, clipboard_read_request_id: u64) {
-        let request_notification_id = self
-            .list_merged_entries()
-            .find(|merged_entry| {
-                find_subject_clipboard_read_request_id(merged_entry)
-                    == Some(clipboard_read_request_id)
-            })
-            .map(|merged_entry| merged_entry.notification_id);
-        if let Some(request_notification_id) = request_notification_id {
-            self.dismiss_merged_entry(request_notification_id);
-        }
+        self.remove_question_entry(|merged_entry| {
+            find_subject_clipboard_read_request_id(merged_entry) == Some(clipboard_read_request_id)
+        });
     }
 
     /// The clipboard read request the entry `notification_id` asks about, or
@@ -1214,45 +1282,25 @@ impl NotificationHistory {
     /// Remove the entry that asks about the viewer socket request
     /// `viewer_socket_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_viewer_socket_request_entry(&mut self, viewer_socket_request_id: u64) {
-        let request_notification_id = self
-            .list_merged_entries()
-            .find(|merged_entry| {
-                find_subject_viewer_socket_request_id(merged_entry)
-                    == Some(viewer_socket_request_id)
-            })
-            .map(|merged_entry| merged_entry.notification_id);
-        if let Some(request_notification_id) = request_notification_id {
-            self.dismiss_merged_entry(request_notification_id);
-        }
+        self.remove_question_entry(|merged_entry| {
+            find_subject_viewer_socket_request_id(merged_entry) == Some(viewer_socket_request_id)
+        });
     }
 
     /// Remove the entry that asks about the open request
-    /// `open_on_viewer_request_id`
-    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
-    /// when no entry asks about it.
+    /// `open_on_viewer_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_open_request_entry(&mut self, open_on_viewer_request_id: u64) {
-        let request_notification_id = self
-            .list_merged_entries()
-            .find(|merged_entry| {
-                find_subject_open_request_id(merged_entry) == Some(open_on_viewer_request_id)
-            })
-            .map(|merged_entry| merged_entry.notification_id);
-        if let Some(request_notification_id) = request_notification_id {
-            self.dismiss_merged_entry(request_notification_id);
-        }
+        self.remove_question_entry(|merged_entry| {
+            find_subject_open_request_id(merged_entry) == Some(open_on_viewer_request_id)
+        });
     }
 
-    /// Remove the entry that asks about the download offer `download_id`
-    /// ([`dismiss_merged_entry`](Self::dismiss_merged_entry)). Does nothing
-    /// when no entry asks about it.
+    /// Remove the entry that asks about the download offer `download_id`. Does
+    /// nothing when no entry asks about it.
     pub(crate) fn remove_download_offer_entry(&mut self, download_id: TransferId) {
-        let offer_notification_id = self
-            .list_merged_entries()
-            .find(|merged_entry| find_subject_download_id(merged_entry) == Some(download_id))
-            .map(|merged_entry| merged_entry.notification_id);
-        if let Some(offer_notification_id) = offer_notification_id {
-            self.dismiss_merged_entry(offer_notification_id);
-        }
+        self.remove_question_entry(|merged_entry| {
+            find_subject_download_id(merged_entry) == Some(download_id)
+        });
     }
 
     /// The pane the shown toast's focus control names: the pane the shown
@@ -1324,7 +1372,7 @@ impl NotificationHistory {
             .and_then(|center_state| center_state.selected_notification_id);
         let arrived_notification_id = arrived_entry.notification_id;
         if let Some(held_entry_index) = held_entry_index {
-            self.remove_merged_entry_at(held_entry_index);
+            self.remove_merged_entry_at(held_entry_index, false);
         }
         self.push_merged_entry(arrived_entry, should_show_toasts, is_history);
         if selected_notification_id == Some(arrived_notification_id) {
@@ -1335,7 +1383,8 @@ impl NotificationHistory {
     /// Add `arrived_entry` at the newest place, as an unread entry while the
     /// center is not open, or at the oldest place when `is_history` without
     /// changing the unread count. An open center that selects no entry selects
-    /// `arrived_entry`.
+    /// an `arrived_entry` that asks no question. A question that arrives is
+    /// never selected.
     ///
     /// In a history of a local session, a session `arrived_entry` from koshi
     /// first removes every entry of the viewer's own queue from koshi with its
@@ -1374,7 +1423,7 @@ impl NotificationHistory {
                 ) && is_core_notice(merged_entry, arrived_entry.severity, &arrived_entry.text)
                 {
                     replaced_ids.push(merged_entry.notification_id);
-                    self.remove_merged_entry_at(merged_entry_index);
+                    self.remove_merged_entry_at(merged_entry_index, false);
                 } else {
                     merged_entry_index += 1;
                 }
@@ -1417,10 +1466,12 @@ impl NotificationHistory {
         if !is_center_open {
             self.unread_entry_count += 1;
         }
-        if let Some(center_state) = self.find_open_center_state() {
-            center_state
-                .selected_notification_id
-                .get_or_insert(arrived_entry.notification_id);
+        if !is_question_entry(&arrived_entry) {
+            if let Some(center_state) = self.find_open_center_state() {
+                center_state
+                    .selected_notification_id
+                    .get_or_insert(arrived_entry.notification_id);
+            }
         }
         self.merged_entries.add_newest_center_entry(
             NotificationCenterEntry::from_notification_entry(arrived_entry),
@@ -1450,7 +1501,7 @@ impl NotificationHistory {
         else {
             return false;
         };
-        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index) else {
+        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index, false) else {
             return false;
         };
         self.dropped_entry_count += 1;
@@ -1462,13 +1513,20 @@ impl NotificationHistory {
     /// Remove the entry at `merged_entry_index` and return it, or `None` past
     /// the newest entry. An unread entry takes 1 from the unread count. A
     /// selected entry moves the center's selection to the entry older than
-    /// it, else to the entry newer than it, else to no entry.
+    /// it, else to the entry newer than it, else to no entry. When that entry
+    /// asks a question and `can_select_question` is `false`, the center
+    /// selects no entry.
+    ///
+    /// Example: the center lists the question `Let desk act on this machine?`
+    /// and a newer, selected download offer. The sender stops the offer, and
+    /// the center then selects no card: `y` answers nothing.
     ///
     /// A caller that adds the same entry back at once keeps the selection
     /// itself ([`take_arrival`](Self::take_arrival)).
     fn remove_merged_entry_at(
         &mut self,
         merged_entry_index: usize,
+        can_select_question: bool,
     ) -> Option<NotificationCenterEntry> {
         let first_unread_index =
             self.merged_entries.count_center_entries() - self.unread_entry_count;
@@ -1490,10 +1548,10 @@ impl NotificationHistory {
                         .then_some(merged_entry_index)
                 })
                 .map(|next_entry_index| {
-                    self.merged_entries[next_entry_index]
-                        .get_notification_entry()
-                        .notification_id
-                });
+                    self.merged_entries[next_entry_index].get_notification_entry()
+                })
+                .filter(|next_entry| can_select_question || !is_question_entry(next_entry))
+                .map(|next_entry| next_entry.notification_id);
             self.set_selected_notification_id(next_selected_notification_id);
         }
         self.revision += 1;
@@ -1561,7 +1619,8 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::Pane { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
-        | NotificationSubject::ClipboardReadRequest { .. } => None,
+        | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::RemoteActionRequest => None,
     }
 }
 
@@ -1577,7 +1636,8 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::Pane { .. }
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
-        | NotificationSubject::ClipboardReadRequest { .. } => None,
+        | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::RemoteActionRequest => None,
     }
 }
 
@@ -1593,7 +1653,8 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::Pane { .. }
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
-        | NotificationSubject::ClipboardReadRequest { .. } => None,
+        | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::RemoteActionRequest => None,
     }
 }
 
@@ -1608,12 +1669,12 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::Pane { .. }
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
-        | NotificationSubject::ViewerSocketRequest { .. } => None,
+        | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::RemoteActionRequest => None,
     }
 }
 
-/// Whether `notification_entry` asks a question: a download offer or an open
-/// request ([`find_question_kind`]).
+/// Whether `notification_entry` asks a question ([`find_question_kind`]).
 fn is_question_entry(notification_entry: &NotificationEntry) -> bool {
     notification_entry
         .subject
@@ -1625,13 +1686,18 @@ fn is_question_entry(notification_entry: &NotificationEntry) -> bool {
 /// [`sanitize_text_to_byte_count`] removes and cut to
 /// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes, and the pane label of a
 /// program's entry stripped the same way and cut to
-/// [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`] bytes.
+/// [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`] bytes. A subject that asks a
+/// question ([`find_question_kind`]) becomes `None`: only the viewer's own
+/// queue asks.
 fn sanitize_received_entry(mut received_entry: NotificationEntry) -> NotificationEntry {
     received_entry.text =
         sanitize_text_to_byte_count(&received_entry.text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
     if let NotificationSource::Program { pane_label } = &mut received_entry.source {
         *pane_label =
             sanitize_text_to_byte_count(pane_label, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT);
+    }
+    if is_question_entry(&received_entry) {
+        received_entry.subject = None;
     }
     received_entry
 }

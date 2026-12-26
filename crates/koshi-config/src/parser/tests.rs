@@ -621,21 +621,21 @@ fn the_scan_names_the_brace_that_opens_the_first_level_past_the_limit() {
 }
 
 #[test]
-fn find_string_end_offset_stops_at_the_closing_quote() {
-    assert_eq!(find_string_end_offset(br#""a\"b" rest"#, 0), 6);
-    assert_eq!(find_string_end_offset(br###"##"a"#b"## rest"###, 0), 10);
-    assert_eq!(find_string_end_offset(b"#true", 0), 1);
-    assert_eq!(find_string_end_offset(b"\"never closed", 0), 13);
-    assert_eq!(find_string_end_offset(b"#\"never closed", 0), 14);
+fn compute_string_end_offset_stops_at_the_closing_quote() {
+    assert_eq!(compute_string_end_offset(br#""a\"b" rest"#, 0), 6);
+    assert_eq!(compute_string_end_offset(br###"##"a"#b"## rest"###, 0), 10);
+    assert_eq!(compute_string_end_offset(b"#true", 0), 1);
+    assert_eq!(compute_string_end_offset(b"\"never closed", 0), 13);
+    assert_eq!(compute_string_end_offset(b"#\"never closed", 0), 14);
     assert_eq!(
-        find_string_end_offset(b"\"\"\"\na \" b\n\"\"\" rest", 0),
+        compute_string_end_offset(b"\"\"\"\na \" b\n\"\"\" rest", 0),
         13
     );
     assert_eq!(
-        find_string_end_offset(b"#\"\"\"\na \"# b\n\"\"\"# rest", 0),
+        compute_string_end_offset(b"#\"\"\"\na \"# b\n\"\"\"# rest", 0),
         16
     );
-    assert_eq!(find_string_end_offset(b"\"\" rest", 0), 2);
+    assert_eq!(compute_string_end_offset(b"\"\" rest", 0), 2);
 }
 
 #[test]

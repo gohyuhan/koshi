@@ -14,14 +14,16 @@ use ratatui::style::{Color, Modifier};
 use koshi_config::types::ToastPosition;
 use koshi_core::geometry::Size;
 use koshi_core::ids::PaneId;
-use koshi_core::notification::{NotificationEntry, NotificationId, NotificationSeverity};
+use koshi_core::notification::{
+    NotificationEntry, NotificationId, NotificationSeverity, NotificationSubject,
+};
 
 use crate::floating_pane_tray::tests::build_tray_test_render_snapshot;
 use crate::images::ImageRenderMode;
 use crate::notification::tests::{
     build_center_entries, build_test_notification_entry, build_test_pane_notification_entry,
 };
-use crate::notification::{NotificationToastContent, ToastTextRowCache};
+use crate::notification::{NotificationToastContent, QuestionKind, ToastTextRowCache};
 use crate::render::tests::{build_viewport_area, format_rendered_cells};
 use crate::render::{build_frame_geometry, render_frame};
 use crate::snapshot::{
@@ -546,6 +548,54 @@ fn a_toast_ends_its_last_text_row_in_an_ellipsis_when_more_text_follows() {
     assert_eq!(
         format_right_box_rows(&render_buffer, 3..5),
         ["│ one two three four   │", "│ five six seven eigh… │"]
+    );
+}
+
+#[test]
+fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() {
+    let mut question_entry = build_test_notification_entry(
+        0,
+        NotificationSeverity::Info,
+        "Let desk act on this machine? It can open links and files, forward its ports, show \
+         notifications, and ask for your clipboard and ssh agent. Change it later in koshi.kdl.",
+        1,
+    );
+    question_entry.subject = Some(NotificationSubject::RemoteActionRequest);
+    let notification_entries = VecDeque::from([question_entry]);
+    let mut viewer_chrome = build_top_right_toast_viewer_chrome(9, 0);
+    if let Some(notification_toast) = &mut viewer_chrome.notification_toast {
+        notification_toast.toast_control =
+            Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions));
+    }
+    let render_buffer = render_notification_frame(
+        &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
+        viewer_chrome,
+        NotificationView {
+            center_entries: &build_center_entries(&notification_entries),
+            dropped_entry_count: 0,
+            shown_toast: Some(NotificationToastView {
+                toast_content: NotificationToastContent::Entry(&notification_entries[0]),
+                toast_text_row_cache: &ToastTextRowCache::default(),
+            }),
+        },
+    );
+
+    assert_eq!(
+        format_right_box_rows(&render_buffer, 1..13),
+        [
+            "┌─────── Allow Deny ✕ ─┐",
+            "│ [Koshi] Info         │",
+            "│ Let desk act on this │",
+            "│ machine? It can open │",
+            "│ links and files,     │",
+            "│ forward its ports,   │",
+            "│ show notifications,  │",
+            "│ and ask for your     │",
+            "│ clipboard and ssh    │",
+            "│ agent. Change it     │",
+            "│ later in koshi.kdl.  │",
+            "└──────────────────────┘",
+        ]
     );
 }
 

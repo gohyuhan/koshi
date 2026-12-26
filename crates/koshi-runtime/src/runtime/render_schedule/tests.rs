@@ -276,7 +276,7 @@ fn a_grid_frame_time_is_the_allowed_time_plus_whole_intervals() {
     let new_frame_pace =
         FramePace::with_frame_interval(compute_frame_interval(DEFAULT_MAX_FRAMES_PER_SECOND));
     assert_eq!(
-        new_frame_pace.find_grid_frame_time(timeline_start_time),
+        new_frame_pace.compute_grid_frame_time(timeline_start_time),
         timeline_start_time
     );
 
@@ -284,25 +284,29 @@ fn a_grid_frame_time_is_the_allowed_time_plus_whole_intervals() {
     let mut frame_pace =
         build_pace_after_first_frame(timeline_start_time + Duration::from_nanos(83_333_333));
     assert_eq!(
-        frame_pace.find_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 90)),
+        frame_pace
+            .compute_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 90)),
         build_instant_after_milliseconds(timeline_start_time, 100)
     );
     assert_eq!(
-        frame_pace.find_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 100)),
+        frame_pace
+            .compute_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 100)),
         build_instant_after_milliseconds(timeline_start_time, 100)
     );
     assert_eq!(
-        frame_pace.find_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 105)),
+        frame_pace
+            .compute_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 105)),
         timeline_start_time + Duration::from_nanos(116_666_667)
     );
     assert_eq!(
-        frame_pace.find_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 120)),
+        frame_pace
+            .compute_grid_frame_time(build_instant_after_milliseconds(timeline_start_time, 120)),
         timeline_start_time + Duration::from_nanos(133_333_334)
     );
 
     frame_pace.allow_next_frame_now();
     let input_time = build_instant_after_milliseconds(timeline_start_time, 90);
-    assert_eq!(frame_pace.find_grid_frame_time(input_time), input_time);
+    assert_eq!(frame_pace.compute_grid_frame_time(input_time), input_time);
 }
 
 #[test]

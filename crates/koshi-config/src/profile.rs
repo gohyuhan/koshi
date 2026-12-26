@@ -357,7 +357,7 @@ impl ProfileDocumentWalker {
     /// `focus` marker. Returns the tab and whether it starts focused. A tab
     /// with problems is still returned, over a placeholder shell root when
     /// no structural node parsed. With no leaf marked `focus`, the tab
-    /// focuses its root's [`TemplateNode::find_first_visible_leaf_index`].
+    /// focuses its root's [`TemplateNode::compute_first_visible_leaf_index`].
     fn parse_tab_node(&mut self, tab_node: &KdlNode) -> (TabTemplate, bool) {
         if !tab_node.entries().is_empty() {
             self.record_diagnostic(
@@ -436,7 +436,7 @@ impl ProfileDocumentWalker {
             self.record_diagnostic(focus_span, "this tab already focuses another pane");
         }
         let focused_leaf_index = self.focused_tab_leaf_spans.first().map_or_else(
-            || root_slot.template_node.find_first_visible_leaf_index(),
+            || root_slot.template_node.compute_first_visible_leaf_index(),
             |&(leaf_index, _)| leaf_index,
         );
         (
