@@ -47,6 +47,10 @@ fn paste_prints_the_exact_refusal_for_each_outcome() {
             },
             "the clipboard text is too large to send in one reply (limit 16777216 bytes)",
         ),
+        (
+            ClipboardReadRefusal::QuestionLimitReached,
+            "too many questions wait in the receiving terminal to ask for its clipboard",
+        ),
     ];
     for (refusal, expected_message) in cases {
         assert_eq!(format_paste_refusal(&refusal), expected_message);

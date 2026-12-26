@@ -24,6 +24,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex};
+use std::time::Instant;
 
 use koshi_core::ids::PaneId;
 use koshi_core::process::{KillPolicy, PtySize, SpawnSpec};
@@ -38,6 +39,8 @@ struct PaneRecord {
     spawn_spec: SpawnSpec,
     resize_history: Vec<PtySize>,
     write_history: Vec<Vec<u8>>,
+    /// When each entry of `write_history` arrived.
+    write_instants: Vec<Instant>,
     kill_policies: Vec<KillPolicy>,
     /// Every byte count [`grant_pane_output`](FakePtyBackend::grant_pane_output)
     /// reported for this pane, oldest first.
@@ -210,6 +213,12 @@ impl FakePtyBackend {
         self.with_pane_record(pane_id, |pane_record| pane_record.write_history.clone())
     }
 
+    /// Return the instant of every byte write made to a pane in order, or
+    /// [`PtyError::UnknownPane`] if the pane was never spawned.
+    pub fn list_pane_write_instants(&self, pane_id: PaneId) -> Result<Vec<Instant>, PtyError> {
+        self.with_pane_record(pane_id, |pane_record| pane_record.write_instants.clone())
+    }
+
     /// Return every PTY size applied to a pane in order, with the spawn size
     /// first, or [`PtyError::UnknownPane`] if the pane was never spawned.
     pub fn list_pane_sizes(&self, pane_id: PaneId) -> Result<Vec<PtySize>, PtyError> {
@@ -277,6 +286,7 @@ impl PtyBackend for FakePtyBackend {
                 spawn_spec,
                 resize_history: vec![pty_size],
                 write_history: Vec::new(),
+                write_instants: Vec::new(),
                 kill_policies: Vec::new(),
                 output_grant_byte_counts: Vec::new(),
                 is_live: true,
@@ -332,6 +342,7 @@ impl PtyBackend for FakePtyBackend {
             .filter(|pane_record| pane_record.is_live)
             .ok_or(PtyError::UnknownPane { pane_id })?;
         pane_record.write_history.push(write_bytes.to_vec());
+        pane_record.write_instants.push(Instant::now());
         Ok(())
     }
 

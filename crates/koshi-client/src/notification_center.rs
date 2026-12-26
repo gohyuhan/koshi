@@ -37,7 +37,7 @@ use crate::mouse::{
     build_focus_pane_action, build_frame_layout_without_keybinding_hint_popup,
     build_frame_layout_without_overlays, MouseAction,
 };
-use crate::notification_history::NotificationTakeError;
+use crate::notification_history::{format_waiting_questions_text, NotificationTakeError};
 use crate::notification_toast::ToastTiming;
 use crate::{Client, ClipboardReadAnswer, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
 
@@ -70,19 +70,24 @@ impl Client {
     /// ([`NotificationHistory::post_download_offer_entry`](crate::notification_history::NotificationHistory::post_download_offer_entry)).
     /// The entry queues a toast preview while toasts are on and the center is
     /// closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_download_offer_notification(
         &mut self,
         text: &str,
         download_id: TransferId,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history.post_download_offer_entry(
             text,
             download_id,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the download offer `download_id`
@@ -320,11 +325,21 @@ impl Client {
         std::mem::take(&mut self.queued_download_answers)
     }
 
-    /// Whether the history can take one more question
-    /// ([`NotificationHistory::has_room_for_question`](crate::notification_history::NotificationHistory::has_room_for_question)).
-    #[must_use]
-    pub(crate) fn has_room_for_question(&self) -> bool {
-        self.notification_history.has_room_for_question()
+    /// Post a warning, arriving at `created_at`, that the question
+    /// `question_text` found no place.
+    ///
+    /// Example: `p3 on desk asks to read your clipboard, and koshi could not ask
+    /// you: 255 questions wait in this terminal`.
+    fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
+        self.post_core_notification(
+            NotificationSeverity::Warning,
+            &format!(
+                "{question_text}, and koshi could not ask you: {}",
+                format_waiting_questions_text()
+            ),
+            NonZeroU32::MIN,
+            created_at,
+        );
     }
 
     /// Post `text` from koshi at `Info` to this viewer's own queue as the
@@ -333,21 +348,31 @@ impl Client {
     /// ([`NotificationHistory::post_open_request_entry`](crate::notification_history::NotificationHistory::post_open_request_entry)).
     /// The entry queues a toast preview while toasts are on and the center is
     /// closed.
+    ///
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_open_request_notification(
         &mut self,
         text: &str,
         open_on_viewer_request_id: u64,
         can_trust_url_scheme: bool,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_open_request_entry(
+        let is_question_posted = self.notification_history.post_open_request_entry(
             text,
             open_on_viewer_request_id,
             can_trust_url_scheme,
             created_at,
             should_show_toasts,
         );
+        if !is_question_posted {
+            self.post_unasked_question(text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the open request
@@ -367,6 +392,12 @@ impl Client {
     /// Post the question about the viewer socket request
     /// `viewer_socket_request_id` from `server_reference` for `variable_name`
     /// on `pane_id`.
+    ///
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_viewer_socket_request_notification(
         &mut self,
         pane_id: koshi_core::ids::PaneId,
@@ -374,7 +405,7 @@ impl Client {
         server_reference: &str,
         viewer_socket_request_id: u64,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let pane_label = pane_id.format_short_label();
         let text = if variable_name == "SSH_AUTH_SOCK" {
             format!(
@@ -386,13 +417,17 @@ impl Client {
             )
         };
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_viewer_socket_request_entry(
+        let is_question_posted = self.notification_history.post_viewer_socket_request_entry(
             &text,
             viewer_socket_request_id,
             server_reference,
             created_at,
             should_show_toasts,
         );
+        if !is_question_posted {
+            self.post_unasked_question(&text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the viewer socket request
@@ -413,22 +448,32 @@ impl Client {
 
     /// Post the question about the clipboard read request
     /// `clipboard_read_request_id` for `pane_id` on `server_reference`.
+    ///
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_clipboard_read_request_notification(
         &mut self,
         pane_id: koshi_core::ids::PaneId,
         server_reference: &str,
         clipboard_read_request_id: u64,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let pane_label = pane_id.format_short_label();
         let text = format!("{pane_label} on {server_reference} asks to read your clipboard");
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_clipboard_read_request_entry(
+        let is_question_posted = self.notification_history.post_clipboard_read_request_entry(
             &text,
             clipboard_read_request_id,
             created_at,
             should_show_toasts,
         );
+        if !is_question_posted {
+            self.post_unasked_question(&text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the clipboard read request
@@ -454,11 +499,16 @@ impl Client {
     /// Example: `desk` posts `Let desk act on this machine? It can open links and
     /// files, forward its ports, show notifications, and ask for your clipboard
     /// and ssh agent. Change it later in koshi.kdl.`
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_remote_action_request_notification(
         &mut self,
         server_reference: &str,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let text = format!(
             "Let {server_reference} act on this machine? It can open links and files, forward its \
              ports, show notifications, and ask for your clipboard and ssh agent. Change it later \
@@ -469,7 +519,7 @@ impl Client {
             &text,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks whether the server may act on this machine.
@@ -485,10 +535,45 @@ impl Client {
         self.answered_can_server_act_on_viewer.take()
     }
 
+    /// Post `text`, the question whether to open the file the person clicked,
+    /// arriving at `created_at`. It takes the place of the question about an
+    /// earlier clicked file. The entry queues a toast preview while toasts are
+    /// on and the center is closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
+    pub(crate) fn post_clicked_file_notification(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+    ) -> bool {
+        self.remove_clicked_file_notification();
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history
+            .post_clicked_file_entry(text, created_at, should_show_toasts)
+    }
+
+    /// Remove the entry that asks whether to open a clicked file, and the
+    /// answer to it that was not taken yet.
+    pub(crate) fn remove_clicked_file_notification(&mut self) {
+        self.answered_should_open_clicked_file = None;
+        self.notification_history.remove_clicked_file_entry();
+    }
+
+    /// Take the answer to the question whether to open the clicked file:
+    /// `Some(true)` for `Open`, `Some(false)` for `Deny`, and `None` when no
+    /// answer was given since the last take.
+    pub(crate) fn take_clicked_file_answer(&mut self) -> Option<bool> {
+        self.answered_should_open_clicked_file.take()
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
-    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer, and
+    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer or say
+    /// whether the clicked file opens, and
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
     /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
     /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
@@ -554,6 +639,16 @@ impl Client {
                 return;
             }
         };
+        if self
+            .notification_history
+            .is_clicked_file_entry(notification_id)
+        {
+            self.answered_should_open_clicked_file =
+                Some(viewer_open_answer != ViewerOpenAnswer::Deny);
+            self.notification_history
+                .dismiss_merged_entry(notification_id);
+            return;
+        }
         let Some(open_on_viewer_request_id) = self
             .notification_history
             .find_entry_open_request_id(notification_id)

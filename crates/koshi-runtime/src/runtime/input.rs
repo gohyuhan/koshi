@@ -41,7 +41,6 @@
 //! not the pane that takes the input (`Server::subscribe`).
 
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use crate::server::Server;
 use koshi_core::ids::{ClientId, PaneId};
@@ -135,12 +134,7 @@ impl Server {
                 });
         let paste_output_bytes =
             crate::runtime::clipboard::build_paste_bytes(pasted_text, is_bracketed_paste_enabled);
-        if self
-            .get_pty_backend()
-            .write_pane_input(pane_id, &paste_output_bytes)
-            .is_ok()
-        {
-            let taken_at = Instant::now();
+        if let Some(taken_at) = self.write_timed_pane_input(pane_id, &paste_output_bytes) {
             self.record_client_input_in_pane(client_id, pane_id);
             if let Some(input_sequence) = input_sequence {
                 self.record_numbered_inputs_taken(client_id, pane_id, [input_sequence], taken_at);
@@ -275,12 +269,7 @@ impl Server {
         if encoded_key_input_bytes.is_empty() {
             return;
         }
-        if self
-            .get_pty_backend()
-            .write_pane_input(pane_id, &encoded_key_input_bytes)
-            .is_ok()
-        {
-            let taken_at = Instant::now();
+        if let Some(taken_at) = self.write_timed_pane_input(pane_id, &encoded_key_input_bytes) {
             self.record_client_input_in_pane(client_id, pane_id);
             if !taken_input_sequences.is_empty() {
                 self.record_numbered_inputs_taken(

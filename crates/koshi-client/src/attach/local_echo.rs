@@ -1226,4 +1226,26 @@ impl PredictedEcho {
 }
 
 #[cfg(test)]
+impl PredictedEcho {
+    /// `predicted_text`, ASCII text typed from `first_cell` of `pane_id`.
+    pub(super) fn build_for_test(pane_id: PaneId, first_cell: Point, predicted_text: &str) -> Self {
+        let echo_cell_by_column: BTreeMap<u16, EchoCell> = (first_cell.column..)
+            .zip(predicted_text.chars())
+            .map(|(column_index, character)| {
+                let echo_cell = EchoCell {
+                    character,
+                    is_underlined: false,
+                };
+                (column_index, echo_cell)
+            })
+            .collect();
+        PredictedEcho {
+            pane_id,
+            echo_cell_by_column,
+            cursor_cell: first_cell,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;

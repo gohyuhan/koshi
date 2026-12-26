@@ -496,12 +496,12 @@ fn question_timeout_answers_timed_out_and_removes_the_question() {
             question_deadline: now + CLIPBOARD_READ_STEP_TIMEOUT,
         },
     );
-    client.post_clipboard_read_request_notification(
+    assert!(client.post_clipboard_read_request_notification(
         PaneId::new(),
         "this machine",
         10,
         std::time::SystemTime::UNIX_EPOCH,
-    );
+    ));
     clipboard_read_requests.expire_clipboard_reads(
         &mut uplink,
         &mut client,
@@ -524,6 +524,50 @@ fn question_timeout_answers_timed_out_and_removes_the_question() {
             .count(),
         0
     );
+}
+
+#[test]
+fn a_clipboard_question_that_finds_no_place_is_refused_at_once() {
+    let now = Instant::now();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let mut client = build_test_client();
+    crate::notification_center::tests::fill_with_questions(&mut client);
+    let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
+    insert_pending_request(
+        &mut clipboard_read_requests,
+        1,
+        12,
+        now,
+        ClipboardReadStage::Comparing {
+            pane_id: PaneId::new(),
+            server_reference: "desk".to_owned(),
+            is_read_started: true,
+        },
+    );
+    clipboard_read_requests.connection_index = Some(1);
+
+    clipboard_read_requests.handle_clipboard_read_finished(
+        &mut uplink,
+        &mut client,
+        1,
+        12,
+        ClipboardReadOutcome::Text {
+            clipboard_text: "secret".to_owned(),
+        },
+        now,
+    );
+
+    assert_eq!(
+        expect_clipboard_read_answer(&request_receiver),
+        (
+            12,
+            ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::QuestionLimitReached
+            }
+        )
+    );
+    assert!(clipboard_read_requests.pending_by_request_id.is_empty());
 }
 
 #[test]

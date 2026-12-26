@@ -642,16 +642,10 @@ fn the_end_of_an_attempt_for_an_offer_no_longer_held_posts_and_sends_nothing() {
 }
 
 #[test]
-fn an_offer_that_arrives_while_256_questions_wait_is_declined_and_asks_nothing() {
+fn an_offer_that_arrives_while_255_questions_wait_is_declined_and_asks_nothing() {
     let mut client = build_download_client(true);
     let mut test_pane_download = TestPaneDownload::new(true);
-    for download_id_byte in 0..=255 {
-        client.post_download_offer_notification(
-            "desk sends other.pdf (1.5 kB) to /home/user/Downloads",
-            TransferId::from_bytes([download_id_byte; 32]),
-            SystemTime::UNIX_EPOCH,
-        );
-    }
+    crate::notification_center::tests::fill_with_questions(&mut client);
 
     test_pane_download.uplink.take_download_offer(
         &mut client,
@@ -663,14 +657,14 @@ fn an_offer_that_arrives_while_256_questions_wait_is_declined_and_asks_nothing()
         test_pane_download.take_sent_request_kinds(),
         vec![build_decline_request_kind(Some(
             TransferFailure::ReceiverStopped {
-                error_detail: "256 questions wait in this terminal".to_string(),
+                error_detail: "255 questions wait in this terminal".to_string(),
             }
         ))]
     );
     assert!(!test_pane_download.is_offer_held());
     assert_eq!(
         crate::notification_center::tests::list_test_download_offer_ids(&client),
-        (0..=255)
+        (0..=254)
             .map(|download_id_byte| TransferId::from_bytes([download_id_byte; 32]))
             .collect::<Vec<_>>()
     );

@@ -70,6 +70,9 @@ pub struct Surface {
 ///   the client connected from, and for a client on another machine whether
 ///   its grant reaches the whole machine. An `Attached` without the field
 ///   fails to decode. 6 has no such field.
+/// - The `Attached` answer carries `session_os_family`: whether the session
+///   runs on Windows or on a POSIX system. An `Attached` without the field
+///   fails to decode. 6 has no such field.
 /// - The `SetViewerConsent` request says what the attached client lets the
 ///   session do on its machine, changed after the attach. 6 has no such
 ///   request.

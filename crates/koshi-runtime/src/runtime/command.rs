@@ -1434,30 +1434,31 @@ impl Server {
 }
 
 /// Whether an OSC 7 report's host names this machine: no authority (`None`,
-/// which `file:///path` gives), `localhost` in any case, any loopback IP
-/// address, or the machine's own hostname in any case. Every other host is
-/// `false`.
+/// which `file:///path` gives), a loopback name ([`is_loopback_host`]), or this
+/// machine's own hostname ([`is_own_hostname`]). Every other host is `false`.
+fn is_local_host(host: Option<&str>) -> bool {
+    host.is_none_or(|host| is_loopback_host(host) || is_own_hostname(host))
+}
+
+/// Whether `host` names the machine that reads it, whichever that is:
+/// `localhost` in any case, or any loopback IP address.
 ///
 /// A loopback address counts however it is written: `127.0.0.1`, any other
 /// address of `127.0.0.0/8`, `::1`, and `0:0:0:0:0:0:0:1`, each bare or
 /// bracketed as the URI form writes it (`file://[::1]/…`).
-fn is_local_host(host: Option<&str>) -> bool {
-    let Some(host) = host else {
-        return true;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
+fn is_loopback_host(host: &str) -> bool {
     let bare_host = host
         .strip_prefix('[')
         .and_then(|bracketed_host| bracketed_host.strip_suffix(']'))
         .unwrap_or(host);
-    if bare_host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
-    {
-        return true;
-    }
+    host.eq_ignore_ascii_case("localhost")
+        || bare_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Whether `host` is this machine's own hostname, in any case.
+fn is_own_hostname(host: &str) -> bool {
     koshi_pty::working_directory::get_local_hostname()
         .is_some_and(|local_hostname| local_hostname.eq_ignore_ascii_case(host))
 }

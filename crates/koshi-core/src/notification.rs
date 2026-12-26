@@ -118,6 +118,9 @@ pub enum NotificationSubject {
     /// the viewer's machine, not answered yet. Only a viewer's own queue holds
     /// it.
     RemoteActionRequest,
+    /// The question whether to open a session file whose name the clicked text
+    /// does not show, not answered yet. Only a viewer's own queue holds it.
+    ClickedFile,
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -177,9 +180,8 @@ pub struct NotificationEntry {
     /// What the entry reports on: `Client` for a join or leave notice,
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
     /// download this viewer has not answered, `OpenRequest`,
-    /// `ViewerSocketRequest`, `ClipboardReadRequest` or
-    /// `RemoteActionRequest` for another question this viewer has not
-    /// answered, and `None` for every other entry.
+    /// `ViewerSocketRequest`, `ClipboardReadRequest`, `RemoteActionRequest` or
+    /// `ClickedFile` for another question this viewer has not answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
 
@@ -197,7 +199,8 @@ impl NotificationEntry {
                 | NotificationSubject::OpenRequest { .. }
                 | NotificationSubject::ViewerSocketRequest { .. }
                 | NotificationSubject::ClipboardReadRequest { .. }
-                | NotificationSubject::RemoteActionRequest,
+                | NotificationSubject::RemoteActionRequest
+                | NotificationSubject::ClickedFile,
             )
             | None => None,
         }

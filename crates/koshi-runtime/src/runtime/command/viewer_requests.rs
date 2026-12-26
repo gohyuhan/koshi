@@ -7,24 +7,32 @@
 
 use super::*;
 
-use crate::runtime::event::SessionEnding;
-use std::collections::btree_map;
+use crate::runtime::event::{RuntimeEvent, SessionEnding};
+use std::collections::{btree_map, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use koshi_core::client::ClientOrigin;
+use koshi_core::text::{find_drive_path_in_url_path, format_file_url, parse_file_url};
+use koshi_ipc::file_service::{build_path_names, validate_path_names};
 use koshi_ipc::protocol::{
     ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResponse,
-    IpcResult, PaneLink, ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    IpcResult, PaneLink, PaneLinkLocation, ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal,
+    ViewerOpenTarget,
 };
 use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
+use koshi_terminal::selection::link_text::{FilePathText, LinkText};
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
 /// The longest time a clipboard read waits for the receiving terminal's answer.
 const REMOTE_CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// The most file checks that run at once for one client.
+const MAX_RUNNING_FILE_CHECK_COUNT: usize = 4;
 
 #[derive(Debug, Default)]
 pub(crate) struct WaitingViewerRequests {
@@ -32,6 +40,29 @@ pub(crate) struct WaitingViewerRequests {
     open_on_viewer_by_request_id: BTreeMap<u64, WaitingOpenOnViewer>,
     next_clipboard_read_request_id: u64,
     clipboard_read_by_request_id: BTreeMap<u64, WaitingClipboardRead>,
+    /// The number the next file check takes.
+    next_file_check_number: u64,
+    /// The file checks for each client's link lookups. A client with none has no
+    /// entry.
+    file_checks_by_client_id: BTreeMap<ClientId, ClientFileChecks>,
+}
+
+/// The file checks for one client's link lookups.
+#[derive(Debug, Default)]
+struct ClientFileChecks {
+    /// The numbers of the checks that run, at most
+    /// [`MAX_RUNNING_FILE_CHECK_COUNT`].
+    running_file_check_numbers: BTreeSet<u64>,
+    /// The newest lookup that waits until one of them ends.
+    waiting_link_lookup: Option<WaitingLinkLookup>,
+}
+
+/// A link lookup whose file check has not started.
+#[derive(Debug)]
+struct WaitingLinkLookup {
+    /// The `request_id` the answer carries.
+    request_id: u64,
+    possible_file_link: PossibleFileLink,
 }
 
 #[derive(Debug)]
@@ -64,7 +95,10 @@ pub(crate) enum ReceivingChoice {
     Refused(ReceivingRefusal, Vec<ClientId>),
 }
 
-fn can_pane_command_use_viewer(caller_origin: ClientOrigin) -> bool {
+/// Whether a caller or a client at `caller_origin` has the access of the
+/// account that runs the session: it is that account on this machine, or it
+/// holds a whole-machine grant.
+fn has_session_account_access(caller_origin: ClientOrigin) -> bool {
     matches!(
         caller_origin,
         ClientOrigin::Local { is_same_user: true }
@@ -110,7 +144,7 @@ impl Server {
             refuse(failed_target, ViewerOpenRefusal::NoReceivingTerminal);
             return;
         }
-        if !can_pane_command_use_viewer(caller_origin) {
+        if !has_session_account_access(caller_origin) {
             refuse(failed_target, ViewerOpenRefusal::Denied);
             return;
         }
@@ -296,7 +330,7 @@ impl Server {
         if self.get_session_for_pane(pane_id).is_none() {
             return refuse(ClipboardReadRefusal::NoReceivingTerminal);
         }
-        if !can_pane_command_use_viewer(caller_origin) {
+        if !has_session_account_access(caller_origin) {
             return refuse(ClipboardReadRefusal::MissingAccess);
         }
         if !clipboard_targets.is_empty() && clipboard_targets != "c" {
@@ -572,6 +606,9 @@ impl Server {
     }
 
     pub(crate) fn note_viewer_request_client_departed(&mut self, client_id: ClientId) {
+        self.waiting_viewer_requests
+            .file_checks_by_client_id
+            .remove(&client_id);
         let departed_open_requests: Vec<WaitingOpenOnViewer> = self
             .waiting_viewer_requests
             .open_on_viewer_by_request_id
@@ -642,44 +679,355 @@ impl Server {
         }
     }
 
-    pub(crate) fn find_pane_link(
-        &self,
-        caller_origin: ClientOrigin,
+    /// Look for the link at the cell `line_index`/`column_index` of
+    /// `pane_id` and send `client_id` one [`Delivery::PaneLinkFound`] that
+    /// answers its request `request_id`. `line_index` is an absolute row.
+    ///
+    /// Text that may name a file is answered after a thread of its own looked
+    /// for the file ([`start_file_check`](Self::start_file_check)), and this call
+    /// returns before that.
+    pub(crate) fn answer_find_pane_link(
+        &mut self,
+        client_id: ClientId,
+        request_id: u64,
         pane_id: PaneId,
-        line_index: u32,
-        column_index: u32,
-    ) -> PaneLink {
-        if !can_pane_command_use_viewer(caller_origin) {
-            return PaneLink::NoLink;
+        line_index: u64,
+        column_index: u16,
+    ) {
+        match self.find_link_target(client_id, pane_id, line_index, column_index) {
+            LinkTarget::Settled(pane_link) => {
+                self.send_pane_link(client_id, request_id, pane_link);
+            }
+            LinkTarget::PossibleFile(possible_file_link) => {
+                self.start_file_check(client_id, request_id, possible_file_link);
+            }
+        }
+    }
+
+    /// Send `pane_link`, what the file check `file_check_number` found, as
+    /// the answer to request `request_id` of `client_id`, then start the check of
+    /// the lookup that waits. A check that does not run for that client sends
+    /// nothing: the client left since.
+    pub(crate) fn answer_finished_file_check(
+        &mut self,
+        client_id: ClientId,
+        request_id: u64,
+        file_check_number: u64,
+        pane_link: PaneLink,
+    ) {
+        let file_checks_by_client_id = &mut self.waiting_viewer_requests.file_checks_by_client_id;
+        let Some(client_file_checks) = file_checks_by_client_id.get_mut(&client_id) else {
+            return;
+        };
+        if !client_file_checks
+            .running_file_check_numbers
+            .remove(&file_check_number)
+        {
+            return;
+        }
+        let waiting_link_lookup = client_file_checks.waiting_link_lookup.take();
+        if client_file_checks.running_file_check_numbers.is_empty() {
+            file_checks_by_client_id.remove(&client_id);
+        }
+        self.send_pane_link(client_id, request_id, pane_link);
+        if let Some(WaitingLinkLookup {
+            request_id,
+            possible_file_link,
+        }) = waiting_link_lookup
+        {
+            self.start_file_check(client_id, request_id, possible_file_link);
+        }
+    }
+
+    /// Put the answer to `client_id`'s link lookup `request_id` on its event
+    /// queue. A client with no live queue gets none.
+    fn send_pane_link(&mut self, client_id: ClientId, request_id: u64, pane_link: PaneLink) {
+        if let Some(subscriber_id) = self.find_subscriber_id_by_client_id(client_id) {
+            self.event_bus
+                .try_send_pane_link(subscriber_id, request_id, pane_link);
+        }
+    }
+
+    /// What the cell `line_index`/`column_index` of `pane_id` names for
+    /// `client_id`, before any file is looked for:
+    ///
+    /// 1. The OSC 8 link of the cell, else the plain URL or file path that
+    ///    covers it ([`TextView::find_link_text`]).
+    /// 2. A `file://` URI with no host, `localhost`, a loopback address or this
+    ///    machine's name may be a file. Every other URI is settled.
+    /// 3. A relative path starts at the pane's working directory
+    ///    ([`resolve_pane_working_directory`](Self::resolve_pane_working_directory)),
+    ///    and `~/` at the home folder of the account that runs the session.
+    ///
+    /// While the pane's last reported working directory is on another machine,
+    /// as in a shell over ssh, a path names no file here, and a URI names one only
+    /// with this machine's name.
+    ///
+    /// [`PaneLink::NoLink`] for a client that is neither this user on this
+    /// machine nor a holder of a whole-machine grant, for a pane of another
+    /// session, and for a line or a pane that is gone.
+    ///
+    /// [`TextView::find_link_text`]: koshi_terminal::selection::TextView::find_link_text
+    fn find_link_target(
+        &self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        line_index: u64,
+        column_index: u16,
+    ) -> LinkTarget {
+        const NO_LINK: LinkTarget = LinkTarget::Settled(PaneLink::NoLink);
+        let Some(session) = self.get_session_for_client(client_id) else {
+            return NO_LINK;
+        };
+        let has_access = session
+            .clients
+            .get_client_by_id(client_id)
+            .is_some_and(|client| has_session_account_access(client.get_origin()));
+        if !has_access || session.panes.get_pane_record_by_id(pane_id).is_none() {
+            return NO_LINK;
         }
         let Some(terminal_engine) = self.terminal_engine_by_pane_id.get(&pane_id) else {
-            return PaneLink::NoLink;
+            return NO_LINK;
         };
         let terminal_state = terminal_engine.get_terminal_state();
-        let active_grid = terminal_state.get_active_grid();
-        let Ok(row_index) = u16::try_from(line_index) else {
-            return PaneLink::NoLink;
+        let text_view = terminal_state.get_text_view();
+        let Some(cell) = text_view.get_cell(line_index, column_index) else {
+            return NO_LINK;
         };
-        let Ok(column_index) = u16::try_from(column_index) else {
-            return PaneLink::NoLink;
+        let is_text_from_this_machine = terminal_state
+            .get_current_working_directory()
+            .is_none_or(|reported_directory| is_local_host(reported_directory.get_host()));
+        if let Some(hyperlink_id) = cell.get_style().get_hyperlink_id() {
+            return match terminal_state.find_hyperlink_uri(hyperlink_id) {
+                Some(uri) => build_uri_link_target(uri, is_text_from_this_machine),
+                None => NO_LINK,
+            };
+        }
+        let file_paths = match text_view.find_link_text(line_index, column_index, cfg!(windows)) {
+            Some(LinkText::Url(url)) => {
+                return build_uri_link_target(&url, is_text_from_this_machine);
+            }
+            Some(LinkText::FilePaths(file_paths)) if is_text_from_this_machine => file_paths,
+            Some(LinkText::FilePaths(_)) | None => return NO_LINK,
         };
-        let Some(cell) = active_grid.get_cell(row_index, column_index) else {
-            return PaneLink::NoLink;
-        };
-        let Some(hyperlink_id) = cell.get_style().get_hyperlink_id() else {
-            return PaneLink::NoLink;
-        };
-        let rows = terminal_state.get_scrolled_view(0).0;
-        let Some(hyperlink) = terminal_state
-            .list_hyperlink_entries_for_rows(&rows)
-            .into_iter()
-            .find(|hyperlink| hyperlink.hyperlink_id == hyperlink_id)
-        else {
-            return PaneLink::NoLink;
-        };
-        let uri = hyperlink.uri.to_string();
-        PaneLink::Uri { uri }
+        let working_directory = self.resolve_pane_working_directory(session.session_id, pane_id);
+        let possible_files = file_paths
+            .iter()
+            .filter_map(|file_path| {
+                Some(PossibleFile {
+                    file_path: resolve_printed_path(file_path, working_directory.as_deref())?,
+                    location: file_path.line_number.map(|line_number| PaneLinkLocation {
+                        line_number,
+                        column_number: file_path.column_number,
+                    }),
+                    link_text: file_path.path_text.clone(),
+                })
+            })
+            .collect();
+        LinkTarget::PossibleFile(PossibleFileLink {
+            possible_files,
+            link_without_file: PaneLink::NoLink,
+        })
     }
+
+    /// Start a thread that looks for the files of `possible_file_link` and
+    /// reports with [`RuntimeEvent::PaneLinkFileCheckFinished`]: the first one
+    /// that exists. When none exists, and when the session folder cannot name the
+    /// first one, it reports the link without a file.
+    ///
+    /// While [`MAX_RUNNING_FILE_CHECK_COUNT`] checks run for `client_id`, the
+    /// lookup waits until one of them ends, in place of the one that waited
+    /// before. That one is answered with its link without a file, and so is a
+    /// lookup for which no thread can start.
+    fn start_file_check(
+        &mut self,
+        client_id: ClientId,
+        request_id: u64,
+        possible_file_link: PossibleFileLink,
+    ) {
+        let waiting_viewer_requests = &mut self.waiting_viewer_requests;
+        let running_file_check_count = waiting_viewer_requests
+            .file_checks_by_client_id
+            .get(&client_id)
+            .map_or(0, |client_file_checks| {
+                client_file_checks.running_file_check_numbers.len()
+            });
+        if running_file_check_count == MAX_RUNNING_FILE_CHECK_COUNT {
+            let replaced_link_lookup = waiting_viewer_requests
+                .file_checks_by_client_id
+                .entry(client_id)
+                .or_default()
+                .waiting_link_lookup
+                .replace(WaitingLinkLookup {
+                    request_id,
+                    possible_file_link,
+                });
+            if let Some(replaced_link_lookup) = replaced_link_lookup {
+                self.send_pane_link(
+                    client_id,
+                    replaced_link_lookup.request_id,
+                    replaced_link_lookup.possible_file_link.link_without_file,
+                );
+            }
+            return;
+        }
+        let PossibleFileLink {
+            possible_files,
+            link_without_file,
+        } = possible_file_link;
+        let Some(inbox_sender) = self.runtime_inbox_sender.clone() else {
+            self.send_pane_link(client_id, request_id, link_without_file);
+            return;
+        };
+        let file_check_number = waiting_viewer_requests.next_file_check_number;
+        waiting_viewer_requests.next_file_check_number += 1;
+        let link_after_check = link_without_file.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-link-file".to_owned())
+            .spawn(move || {
+                let pane_link = possible_files
+                    .iter()
+                    .find_map(|possible_file| {
+                        let real_path = find_real_file_path(&possible_file.file_path)?;
+                        Some(build_session_file_link(possible_file, &real_path))
+                    })
+                    .flatten()
+                    .unwrap_or(link_after_check);
+                let _ = inbox_sender.send(RuntimeEvent::PaneLinkFileCheckFinished {
+                    client_id,
+                    request_id,
+                    file_check_number,
+                    pane_link,
+                });
+            });
+        if let Err(spawn_error) = spawn_result {
+            tracing::warn!(%spawn_error, "could not start a thread that looks for a linked file");
+            self.send_pane_link(client_id, request_id, link_without_file);
+            return;
+        }
+        waiting_viewer_requests
+            .file_checks_by_client_id
+            .entry(client_id)
+            .or_default()
+            .running_file_check_numbers
+            .insert(file_check_number);
+    }
+}
+
+/// What the cell of a link lookup names, before any file is looked for.
+enum LinkTarget {
+    /// The answer, with no file to look for.
+    Settled(PaneLink),
+    /// Text that may name a file of this machine.
+    PossibleFile(PossibleFileLink),
+}
+
+/// Text of a pane that may name a file of this machine.
+#[derive(Debug)]
+struct PossibleFileLink {
+    /// The files it may name, the most likely first.
+    possible_files: Vec<PossibleFile>,
+    /// The answer when no file is named.
+    link_without_file: PaneLink,
+}
+
+/// One file that text of a pane may name.
+#[derive(Debug)]
+struct PossibleFile {
+    /// Where the file would be.
+    file_path: PathBuf,
+    /// The line and the column the text names with it.
+    location: Option<PaneLinkLocation>,
+    /// The path, the URL or the link URI that names the file.
+    link_text: String,
+}
+
+/// The target of the link `uri`: a possible file for a `file://` URI of this
+/// machine, and the URI itself for every other one. A `file://` URI with this
+/// machine's own hostname is of this machine. One with no host, `localhost` or a
+/// loopback address is when `is_text_from_this_machine` is `true`.
+fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarget {
+    let uri_link = PaneLink::Uri {
+        uri: uri.to_owned(),
+    };
+    let Some((url_host, url_path)) = parse_file_url(uri) else {
+        return LinkTarget::Settled(uri_link);
+    };
+    let is_on_this_machine = is_own_hostname(url_host)
+        || (is_text_from_this_machine && (url_host.is_empty() || is_loopback_host(url_host)));
+    if !is_on_this_machine {
+        return LinkTarget::Settled(uri_link);
+    }
+    let file_path = match find_drive_path_in_url_path(&url_path) {
+        Some(drive_path) if cfg!(windows) => PathBuf::from(drive_path),
+        _ => PathBuf::from(url_path),
+    };
+    LinkTarget::PossibleFile(PossibleFileLink {
+        possible_files: vec![PossibleFile {
+            file_path,
+            location: None,
+            link_text: uri.to_owned(),
+        }],
+        link_without_file: uri_link,
+    })
+}
+
+/// The path `printed_path` names when a program in `working_directory` prints it.
+/// `None` for a relative path with no `working_directory`, and for a path in the
+/// home folder of this account when there is none.
+///
+/// Example: `~/my\ notes.md` gives `/home/user/my notes.md`.
+fn resolve_printed_path(
+    printed_path: &FilePathText,
+    working_directory: Option<&Path>,
+) -> Option<PathBuf> {
+    let named_path = Path::new(&printed_path.named_path);
+    if printed_path.is_in_home_folder {
+        return Some(std::env::home_dir()?.join(named_path));
+    }
+    if named_path.is_absolute() {
+        return Some(named_path.to_path_buf());
+    }
+    Some(working_directory?.join(named_path))
+}
+
+/// The path of the existing regular file that `file_path` leads to, with every
+/// link in it followed. `None` when it leads to none.
+///
+/// A relative path, a path that is not valid UTF-8, and a Windows path with no
+/// drive, such as `\\server\share\a.txt`, give `None` before anything is read.
+fn find_real_file_path(file_path: &Path) -> Option<PathBuf> {
+    if !file_path.is_absolute() {
+        return None;
+    }
+    build_path_names(file_path).ok()?;
+    let real_path = std::fs::canonicalize(file_path).ok()?;
+    std::fs::metadata(&real_path)
+        .ok()?
+        .is_file()
+        .then_some(real_path)
+}
+
+/// The link to `possible_file`, which leads to the file `real_path`. `None` when
+/// the session folder cannot name that file, as with a `\` in one of its names.
+fn build_session_file_link(possible_file: &PossibleFile, real_path: &Path) -> Option<PaneLink> {
+    let path_names = build_path_names(real_path).ok()?;
+    validate_path_names(&path_names, cfg!(windows)).ok()?;
+    let mut url_path = String::new();
+    for (name_index, path_name) in path_names.iter().enumerate() {
+        url_path.push('/');
+        url_path.push_str(path_name);
+        if cfg!(windows) && name_index == 0 {
+            url_path.push(':');
+        }
+    }
+    let host_name = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
+    Some(PaneLink::SessionPath {
+        file_uri: format_file_url(&host_name, &url_path),
+        path_names,
+        location: possible_file.location,
+        link_text: possible_file.link_text.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -694,8 +1042,9 @@ struct ClipboardReadReply {
 
 /// Whether a clipboard read refusal from the receiving terminal gets the
 /// session's kept clipboard text instead: no receiving terminal, a denied
-/// prompt, a prompt that timed out, a receiving terminal that disconnected,
-/// and a read the receiving terminal failed.
+/// prompt, a prompt that timed out, a receiving terminal that disconnected, a
+/// read the receiving terminal failed, and a receiving terminal that could not
+/// ask.
 fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
     matches!(
         refusal,
@@ -704,6 +1053,7 @@ fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
             | ClipboardReadRefusal::TimedOut
             | ClipboardReadRefusal::ReceivingTerminalDisconnected
             | ClipboardReadRefusal::ReadFailed
+            | ClipboardReadRefusal::QuestionLimitReached
     )
 }
 

@@ -620,6 +620,7 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             resume_token: None,
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::Posix,
         },
         IpcResult::CommandResult(CommandResult::Ok {
             command_id: CommandId::from_uuid(build_fixed_test_uuid()),
@@ -695,18 +696,6 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         IpcResult::ViewerOpenResult(ViewerOpenOutcome::Opened),
         IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
             clipboard_text: String::new(),
-        }),
-        IpcResult::PaneLink(PaneLink::SessionPath {
-            path_names: vec![
-                "home".to_string(),
-                "user".to_string(),
-                "notes.txt".to_string(),
-            ],
-            file_uri: "file://host/home/user/notes.txt".to_string(),
-            location: Some(PaneLinkLocation {
-                line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
-                column_number: std::num::NonZeroU32::new(4),
-            }),
         }),
     ]
 }
@@ -1257,6 +1246,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
             client_origin: ClientOrigin::Remote {
                 has_whole_machine_grant: true,
             },
+            session_os_family: OsFamily::Posix,
         },
     };
 
@@ -1275,7 +1265,8 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                     }],
                     "resume_token": null,
                     "pane_area": null,
-                    "client_origin": { "Remote": { "has_whole_machine_grant": true } }
+                    "client_origin": { "Remote": { "has_whole_machine_grant": true } },
+                    "session_os_family": "Posix"
                 }
             }
         })
@@ -1283,8 +1274,8 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
 }
 
 #[test]
-fn an_attached_response_without_the_client_origin_is_refused() {
-    let mut attached_response_json = serde_json::to_value(IpcResponse {
+fn an_attached_response_without_the_client_origin_or_the_session_system_is_refused() {
+    let attached_response_json = serde_json::to_value(IpcResponse {
         request_id: Some(4),
         answer_result: IpcResult::Attached {
             held_panes: Vec::new(),
@@ -1294,24 +1285,30 @@ fn an_attached_response_without_the_client_origin_is_refused() {
             resume_token: None,
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::Windows,
         },
     })
     .expect("response encodes");
-    let removed_client_origin = attached_response_json["answer_result"]["Attached"]
-        .as_object_mut()
-        .expect("the answer is an object")
-        .remove("client_origin");
-    assert_eq!(
-        removed_client_origin,
-        Some(json!({ "Local": { "is_same_user": true } }))
-    );
-
-    assert_eq!(
-        serde_json::from_value::<IpcResponse>(attached_response_json)
-            .expect_err("the client origin is required")
-            .to_string(),
-        "missing field `client_origin`"
-    );
+    for (field_name, field_value) in [
+        (
+            "client_origin",
+            json!({ "Local": { "is_same_user": true } }),
+        ),
+        ("session_os_family", json!("Windows")),
+    ] {
+        let mut cut_response_json = attached_response_json.clone();
+        let removed_field = cut_response_json["answer_result"]["Attached"]
+            .as_object_mut()
+            .expect("the answer is an object")
+            .remove(field_name);
+        assert_eq!(removed_field, Some(field_value));
+        assert_eq!(
+            serde_json::from_value::<IpcResponse>(cut_response_json)
+                .expect_err("the field is required")
+                .to_string(),
+            format!("missing field `{field_name}`")
+        );
+    }
 }
 
 #[test]
@@ -2074,6 +2071,7 @@ fn attached_response_round_trips() {
             client_origin: ClientOrigin::Remote {
                 has_whole_machine_grant: false,
             },
+            session_os_family: OsFamily::Posix,
         },
     };
 
@@ -2092,6 +2090,7 @@ fn an_attached_response_carrying_a_resume_token_keeps_the_secret_whole() {
             resume_token: Some(build_test_connection_token()),
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
+            session_os_family: OsFamily::Posix,
         },
     };
 
@@ -2114,7 +2113,7 @@ fn an_attached_response_written_without_the_resume_token_decodes_as_no_token() {
     // An attached answer written without `resume_token` decodes with
     // `resume_token: None`.
     let decoded_wire_message: IpcResponse = serde_json::from_str(
-        r#"{"request_id":4,"answer_result":{"Attached":{"client_id":"00000000-0000-0000-0000-000000000001","session_id":"00000000-0000-0000-0000-000000000001","notification_queue":{"owner":{"Session":"00000000-0000-0000-0000-000000000001"},"epoch":"00000000-0000-0000-0000-000000000001","revision":0,"queued_entries":[]},"held_panes":[],"client_origin":{"Local":{"is_same_user":true}}}}}"#,
+        r#"{"request_id":4,"answer_result":{"Attached":{"client_id":"00000000-0000-0000-0000-000000000001","session_id":"00000000-0000-0000-0000-000000000001","notification_queue":{"owner":{"Session":"00000000-0000-0000-0000-000000000001"},"epoch":"00000000-0000-0000-0000-000000000001","revision":0,"queued_entries":[]},"held_panes":[],"client_origin":{"Local":{"is_same_user":true}},"session_os_family":"Windows"}}}"#,
     )
     .expect("an attached answer without the resume token field decodes");
 
@@ -2136,6 +2135,7 @@ fn an_attached_response_written_without_the_resume_token_decodes_as_no_token() {
                 resume_token: None,
                 pane_area: None,
                 client_origin: ClientOrigin::Local { is_same_user: true },
+                session_os_family: OsFamily::Windows,
             },
         }
     );
@@ -3945,6 +3945,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::SessionFolderUnavailable,
         ViewerOpenRefusal::ForwardUnavailable,
         ViewerOpenRefusal::InvalidPathNames,
+        ViewerOpenRefusal::QuestionLimitReached,
     ];
 
     for refusal in refusal_reasons {
@@ -4055,6 +4056,7 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
         ClipboardReadRefusal::ReplyTooLarge {
             maximum_reply_byte_count: 16_777_216,
         },
+        ClipboardReadRefusal::QuestionLimitReached,
     ];
 
     for refusal in refusal_reasons {
@@ -4076,12 +4078,12 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
 }
 
 #[test]
-fn find_pane_link_round_trips_no_link_uri_and_session_path_answers() {
+fn a_find_pane_link_request_keeps_a_row_past_the_32_bit_range() {
     let find_request = IpcRequest {
         request_id: 61,
         request_kind: IpcRequestKind::FindPaneLink {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            line_index: 3,
+            line_index: 4_294_967_296,
             column_index: 9,
         },
     };
@@ -4090,83 +4092,62 @@ fn find_pane_link_round_trips_no_link_uri_and_session_path_answers() {
         json!({
             "FindPaneLink": {
                 "pane_id": "00000000-0000-0000-0000-000000000001",
-                "line_index": 3,
+                "line_index": 4_294_967_296_u64,
                 "column_index": 9,
             }
         })
     );
     assert_eq!(round_trip_wire_message(&find_request), find_request);
+}
 
-    let no_link = IpcResult::PaneLink(PaneLink::NoLink);
-    assert_eq!(
-        serde_json::to_value(&no_link).expect("result encodes"),
-        json!({ "PaneLink": "NoLink" })
-    );
-    assert_eq!(round_trip_wire_message(&no_link), no_link);
-
-    let uri = IpcResult::PaneLink(PaneLink::Uri {
-        uri: "https://example.com/docs".to_string(),
-    });
-    assert_eq!(
-        serde_json::to_value(&uri).expect("result encodes"),
-        json!({ "PaneLink": { "Uri": { "uri": "https://example.com/docs" } } })
-    );
-    assert_eq!(round_trip_wire_message(&uri), uri);
-
-    let path_without_location = IpcResult::PaneLink(PaneLink::SessionPath {
+#[test]
+fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
+    let build_session_path = |location: Option<PaneLinkLocation>| PaneLink::SessionPath {
         path_names: vec![
             "home".to_string(),
             "user".to_string(),
             "notes.txt".to_string(),
         ],
         file_uri: "file://host/home/user/notes.txt".to_string(),
-        location: None,
-    });
-    let path_json = serde_json::to_value(&path_without_location).expect("result encodes");
-    assert_eq!(
-        path_json,
-        json!({
-            "PaneLink": {
-                "SessionPath": {
-                    "path_names": ["home", "user", "notes.txt"],
-                    "file_uri": "file://host/home/user/notes.txt",
-                }
-            }
-        })
-    );
-    assert_eq!(
-        round_trip_wire_message(&path_without_location),
-        path_without_location
-    );
-
-    let path_with_location = IpcResult::PaneLink(PaneLink::SessionPath {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            "notes.txt".to_string(),
-        ],
-        file_uri: "file://host/home/user/notes.txt".to_string(),
-        location: Some(PaneLinkLocation {
-            line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
-            column_number: Some(std::num::NonZeroU32::new(4).expect("nonzero column")),
-        }),
-    });
-    assert_eq!(
-        serde_json::to_value(&path_with_location).expect("result encodes"),
-        json!({
-            "PaneLink": {
-                "SessionPath": {
-                    "path_names": ["home", "user", "notes.txt"],
-                    "file_uri": "file://host/home/user/notes.txt",
-                    "location": { "line_number": 12, "column_number": 4 },
-                }
-            }
-        })
-    );
-    assert_eq!(
-        round_trip_wire_message(&path_with_location),
-        path_with_location
-    );
+        location,
+        link_text: "~/notes.txt".to_string(),
+    };
+    let location = PaneLinkLocation {
+        line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
+        column_number: std::num::NonZeroU32::new(4),
+    };
+    for (pane_link, expected_json) in [
+        (PaneLink::NoLink, json!("NoLink")),
+        (
+            PaneLink::Uri {
+                uri: "https://example.com/docs".to_string(),
+            },
+            json!({ "Uri": { "uri": "https://example.com/docs" } }),
+        ),
+        (
+            build_session_path(None),
+            json!({ "SessionPath": {
+                "path_names": ["home", "user", "notes.txt"],
+                "file_uri": "file://host/home/user/notes.txt",
+                "link_text": "~/notes.txt",
+            } }),
+        ),
+        (
+            build_session_path(Some(location)),
+            json!({ "SessionPath": {
+                "path_names": ["home", "user", "notes.txt"],
+                "file_uri": "file://host/home/user/notes.txt",
+                "location": { "line_number": 12, "column_number": 4 },
+                "link_text": "~/notes.txt",
+            } }),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&pane_link).expect("the link encodes"),
+            expected_json
+        );
+        assert_eq!(round_trip_wire_message(&pane_link), pane_link);
+    }
 }
 
 #[test]

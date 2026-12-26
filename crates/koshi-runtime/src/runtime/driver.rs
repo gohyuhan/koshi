@@ -337,16 +337,22 @@ impl Server {
                 clipboard_read_request_id,
                 outcome,
             } => self.answer_clipboard_read(client_id, clipboard_read_request_id, outcome),
-            RuntimeEvent::IpcFindPaneLink {
-                caller_origin,
+            RuntimeEvent::FindPaneLink {
+                client_id,
+                request_id,
                 pane_id,
                 line_index,
                 column_index,
-                response_sender,
             } => {
-                let _ = response_sender.send(koshi_ipc::protocol::IpcResult::PaneLink(
-                    self.find_pane_link(caller_origin, pane_id, line_index, column_index),
-                ));
+                self.answer_find_pane_link(client_id, request_id, pane_id, line_index, column_index)
+            }
+            RuntimeEvent::PaneLinkFileCheckFinished {
+                client_id,
+                request_id,
+                file_check_number,
+                pane_link,
+            } => {
+                self.answer_finished_file_check(client_id, request_id, file_check_number, pane_link)
             }
             RuntimeEvent::ListeningPortScanFinished { scan_result } => {
                 self.handle_port_scan_finished(scan_result)

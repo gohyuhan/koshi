@@ -9,8 +9,9 @@ use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
 
 use super::*;
-use crate::attach::tests::{build_test_server_handle, build_test_uplink};
+use crate::attach::tests::{build_remote_home, build_test_server_handle, build_test_uplink};
 use crate::attach::{build_incoming_channel, INITIAL_CONNECTION_INDEX};
+use crate::notification_center::tests::fill_with_questions;
 use crate::tests::build_test_client;
 
 static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
@@ -111,15 +112,17 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let request_sender =
         start_viewer_open_workers(blocking_viewer_open_targets, &incoming_sender, &None);
-    let build_job = |open_on_viewer_request_id| ViewerOpenJob {
-        open_on_viewer_request_id,
-        connection_index: INITIAL_CONNECTION_INDEX,
-        targets: Vec::new(),
-        options: ViewerOpenOptions::default(),
-        saved_server_handle: None,
-        url_scheme_to_trust: None,
-        access_ticket: build_valid_access_ticket(),
-        active_open_slot: build_active_open_slot_for_test(),
+    let build_job = |open_on_viewer_request_id| {
+        OpenerWorkerJob::OpenRequest(ViewerOpenJob {
+            open_on_viewer_request_id,
+            connection_index: INITIAL_CONNECTION_INDEX,
+            targets: Vec::new(),
+            options: ViewerOpenOptions::default(),
+            saved_server_handle: None,
+            url_scheme_to_trust: None,
+            access_ticket: build_valid_access_ticket(),
+            active_open_slot: build_active_open_slot_for_test(),
+        })
     };
     for open_on_viewer_request_id in 0..4 {
         request_sender
@@ -140,7 +143,7 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
             .expect("the queue accepts a job before it is full");
     }
     match request_sender.try_send(build_job(20)) {
-        Err(mpsc::TrySendError::Full(refused_job)) => {
+        Err(mpsc::TrySendError::Full(OpenerWorkerJob::OpenRequest(refused_job))) => {
             assert_eq!(refused_job.open_on_viewer_request_id, 20);
         }
         _ => panic!("a full viewer open queue refuses the job"),
@@ -168,9 +171,6 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
     completed_request_ids.sort_unstable();
     assert_eq!(completed_request_ids, (0..20).collect::<Vec<_>>());
 }
-
-/// The most question entries one viewer's history holds.
-const MAX_QUESTION_ENTRY_COUNT: u64 = 256;
 
 /// Opens nothing and answers `Opened`.
 fn opened_viewer_targets(
@@ -729,30 +729,19 @@ fn a_new_connection_drops_every_waiting_request_and_its_question() {
 }
 
 #[test]
-fn a_question_while_256_questions_wait_is_refused_as_open_failed() {
+fn a_question_while_255_questions_wait_is_refused_at_once() {
     let mut test_viewer_open = TestViewerOpen::new(None);
-    for open_on_viewer_request_id in 0..MAX_QUESTION_ENTRY_COUNT {
-        test_viewer_open.client.post_open_request_notification(
-            "work asks to open zoommtg://join",
-            open_on_viewer_request_id,
-            true,
-            SystemTime::UNIX_EPOCH,
-        );
-    }
+    fill_with_questions(&mut test_viewer_open.client);
     let target = build_url_target("zoommtg://join?id=1");
 
-    test_viewer_open.take_open_request(
-        &build_local_home(),
-        MAX_QUESTION_ENTRY_COUNT,
-        vec![target.clone()],
-    );
+    test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
 
     assert_eq!(
         test_viewer_open.take_sent_request_kinds(),
         vec![build_refusal_kind(
-            MAX_QUESTION_ENTRY_COUNT,
+            7,
             target,
-            ViewerOpenRefusal::OpenFailed
+            ViewerOpenRefusal::QuestionLimitReached
         )]
     );
     assert!(test_viewer_open
@@ -869,7 +858,7 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         access.revision = 2;
     }
     request_sender
-        .try_send(viewer_open_job)
+        .try_send(OpenerWorkerJob::OpenRequest(viewer_open_job))
         .expect("the worker queue accepts one job");
     let incoming = incoming_receiver
         .recv_timeout(Duration::from_secs(5))
@@ -913,13 +902,13 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
         revision: 1,
     };
     let (incoming_sender, _incoming_receiver) = build_incoming_channel();
-    let viewer_open_job_sender = start_viewer_open_workers(
+    let opener_worker_job_sender = start_viewer_open_workers(
         blocking_lock_test_viewer_open_targets,
         &incoming_sender,
         &None,
     );
-    viewer_open_job_sender
-        .try_send(ViewerOpenJob {
+    opener_worker_job_sender
+        .try_send(OpenerWorkerJob::OpenRequest(ViewerOpenJob {
             open_on_viewer_request_id: 7,
             connection_index: INITIAL_CONNECTION_INDEX,
             targets: vec![build_url_target("https://example.com")],
@@ -928,7 +917,7 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
             url_scheme_to_trust: None,
             access_ticket,
             active_open_slot: build_active_open_slot_for_test(),
-        })
+        }))
         .expect("the worker queue accepts one job");
     let start_deadline = Instant::now() + Duration::from_secs(5);
     while !VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -942,4 +931,256 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
         .try_lock()
         .expect("the opener holds no access lock");
     drop(access);
+}
+
+/// The clicked file `/home/user/main.rs` of `desk`.
+fn build_clicked_file() -> ClickedFile {
+    ClickedFile {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            "main.rs".to_string(),
+        ],
+        file_uri: "file://desk/home/user/main.rs".to_string(),
+        is_name_shown: true,
+    }
+}
+
+#[cfg(unix)]
+fn refuse_with_no_opener(
+    targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _saved_server_handle: Option<&SavedServerHandle>,
+) -> ViewerOpenOutcome {
+    ViewerOpenOutcome::Refused {
+        failed_target: targets[0].clone(),
+        refusal: ViewerOpenRefusal::MissingOpener,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clicked_file_needs_no_permission_and_its_failure_comes_back_as_text() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open
+        .uplink
+        .sent_viewer_consent
+        .can_server_act_on_viewer = false;
+    test_viewer_open.viewer_open_requests.open_viewer_targets = refuse_with_no_opener;
+
+    test_viewer_open.viewer_open_requests.open_clicked_file(
+        &mut test_viewer_open.client,
+        &build_remote_home(),
+        build_clicked_file(),
+    );
+
+    let Ok(Incoming::ClickedFileOpenFailed { failure_text }) = test_viewer_open
+        .incoming_receiver
+        .recv_timeout(Duration::from_secs(5))
+    else {
+        panic!("the worker reports the failure");
+    };
+    assert_eq!(
+        failure_text,
+        "could not open main.rs: this machine has no xdg-open"
+    );
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+}
+
+#[test]
+fn a_clicked_file_that_no_worker_takes_posts_why_at_once() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    // A queue with no room and no worker.
+    let (full_queue_sender, _full_queue_receiver) = mpsc::sync_channel(0);
+    test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender = Some(full_queue_sender);
+
+    test_viewer_open.viewer_open_requests.open_clicked_file(
+        &mut test_viewer_open.client,
+        &build_remote_home(),
+        build_clicked_file(),
+    );
+
+    let expected_text = if cfg!(windows) {
+        "this Windows machine shows no folder of laptop.local:7654; koshi download \
+         /home/user/main.rs in the pane brings a copy"
+    } else {
+        "could not open main.rs: no app on this machine opened it"
+    };
+    assert_eq!(
+        test_viewer_open.list_entries(),
+        vec![(
+            NotificationSeverity::Warning,
+            expected_text.to_string(),
+            None
+        )]
+    );
+}
+
+/// The clicked file `/home/user/<file_name>` of the server, behind text that
+/// does not show its name.
+fn build_hidden_clicked_file(file_name: &str) -> ClickedFile {
+    ClickedFile {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            file_name.to_string(),
+        ],
+        file_uri: format!("file://desk/home/user/{file_name}"),
+        is_name_shown: false,
+    }
+}
+
+impl TestViewerOpen {
+    /// Click `clicked_file` of a saved server.
+    fn click_file(&mut self, clicked_file: ClickedFile) {
+        self.viewer_open_requests.open_clicked_file(
+            &mut self.client,
+            &build_remote_home(),
+            clicked_file,
+        );
+    }
+
+    /// Answer the question about the clicked file with `should_open`.
+    #[cfg(unix)]
+    fn answer_clicked_file(&mut self, should_open: bool) {
+        self.client.answered_should_open_clicked_file = Some(should_open);
+        self.viewer_open_requests
+            .apply_viewer_open_answers(&mut self.uplink, &mut self.client);
+    }
+
+    /// The file whose question waits for an answer.
+    fn find_asking_file(&self) -> Option<ClickedFile> {
+        self.viewer_open_requests
+            .asking_clicked_file
+            .as_ref()
+            .map(|(clicked_file, _)| clicked_file.clone())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clicked_file_with_a_hidden_name_asks_and_only_open_opens_it() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.viewer_open_requests.open_viewer_targets = refuse_with_no_opener;
+
+    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 1);
+    let (severity, question_text, subject) = &entries[0];
+    assert_eq!(*severity, NotificationSeverity::Info);
+    assert_eq!(*subject, Some(NotificationSubject::ClickedFile));
+    assert!(
+        question_text.starts_with("Open run.sh of "),
+        "{question_text}"
+    );
+    assert!(
+        question_text.ends_with(
+            "? The text you clicked may name another file. The file is /home/user/run.sh"
+        ),
+        "{question_text}"
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
+
+    test_viewer_open.answer_clicked_file(false);
+    assert_eq!(test_viewer_open.find_asking_file(), None);
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
+    // An answer that no file waits for opens nothing.
+    test_viewer_open.answer_clicked_file(true);
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
+
+    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+    test_viewer_open.answer_clicked_file(true);
+    let Ok(Incoming::ClickedFileOpenFailed { failure_text }) = test_viewer_open
+        .incoming_receiver
+        .recv_timeout(Duration::from_secs(5))
+    else {
+        panic!("the worker takes the file");
+    };
+    assert_eq!(
+        failure_text,
+        "could not open run.sh: this machine has no xdg-open"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_hidden_file_takes_the_question_and_a_new_connection_drops_it() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.click_file(build_hidden_clicked_file("first.sh"));
+    // The answer to the first question arrives before the second click is
+    // handled, and is not taken yet.
+    test_viewer_open.client.answered_should_open_clicked_file = Some(true);
+
+    test_viewer_open.click_file(build_hidden_clicked_file("second.sh"));
+    test_viewer_open
+        .viewer_open_requests
+        .apply_viewer_open_answers(&mut test_viewer_open.uplink, &mut test_viewer_open.client);
+
+    assert_eq!(
+        test_viewer_open.find_asking_file(),
+        Some(build_hidden_clicked_file("second.sh"))
+    );
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].1.starts_with("Open second.sh of "));
+
+    test_viewer_open
+        .viewer_open_requests
+        .drop_waiting_opens(&mut test_viewer_open.client);
+    assert_eq!(test_viewer_open.find_asking_file(), None);
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hidden_file_that_finds_no_place_for_its_question_says_so() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.click_file(build_hidden_clicked_file("first.sh"));
+    test_viewer_open.client.remove_clicked_file_notification();
+    fill_with_questions(&mut test_viewer_open.client);
+
+    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+
+    assert_eq!(test_viewer_open.find_asking_file(), None);
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 256);
+    assert_eq!(
+        entries[255],
+        (
+            NotificationSeverity::Warning,
+            "could not open run.sh: 255 questions wait in this terminal".to_string(),
+            None
+        )
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_viewer_asks_nothing_about_a_hidden_name() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+
+    assert_eq!(test_viewer_open.find_asking_file(), None);
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, NotificationSeverity::Warning);
+    assert!(entries[0]
+        .1
+        .ends_with("koshi download /home/user/run.sh in the pane brings a copy"));
 }

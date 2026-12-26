@@ -53,6 +53,7 @@
 //! listed folder can arrive before that folder's `FolderListed` record.
 
 use std::io::{self, Read, Write};
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -569,6 +570,47 @@ pub fn read_file_service_record_with_cap<Record: serde::de::DeserializeOwned>(
     reader.read_exact(&mut payload_bytes)?;
     serde_json::from_slice(&payload_bytes)
         .map_err(|decode_error| io::Error::new(io::ErrorKind::InvalidData, decode_error))
+}
+
+/// The root-relative path components of `path`.
+///
+/// A Windows drive prefix becomes its upper-case drive letter.
+///
+/// # Errors
+/// The target's text when a path component is not valid UTF-8, or when a
+/// Windows path has a prefix other than a drive name.
+pub fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
+    let mut path_names: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix_component) => {
+                let prefix_text = prefix_component.as_os_str().to_string_lossy();
+                let drive_text = prefix_text.strip_prefix("\\\\?\\").unwrap_or(&prefix_text);
+                let mut drive_text_characters = drive_text.chars();
+                let drive_name = match (drive_text_characters.next(), drive_text_characters.next())
+                {
+                    (Some(drive_letter), Some(':')) if drive_text_characters.next().is_none() => {
+                        drive_letter.to_ascii_uppercase().to_string()
+                    }
+                    _ => return Err(format!("{} has an unsupported path prefix", path.display())),
+                };
+                path_names.push(drive_name);
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if !path_names.is_empty() {
+                    path_names.pop();
+                }
+            }
+            Component::Normal(name) => {
+                let Some(name_text) = name.to_str() else {
+                    return Err(format!("{} is not valid UTF-8", path.display()));
+                };
+                path_names.push(name_text.to_string());
+            }
+        }
+    }
+    Ok(path_names)
 }
 
 /// Whether `path_names` is a usable path: no name is empty, `.` or `..`,

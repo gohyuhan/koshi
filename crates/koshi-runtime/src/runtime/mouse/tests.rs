@@ -35,7 +35,9 @@ use koshi_core::geometry::{
     Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, Point, Rect, Size,
 };
 use koshi_core::ids::SessionId;
-use koshi_core::key::BindingModifierFlags;
+use koshi_core::key::{
+    BindingModifierFlags, KeyEventKind, KeyIdentity, KeyInput, KeyModifierFlags,
+};
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_layout::mode::LayoutMode;
 use koshi_pty::error::PtyError;
@@ -2858,6 +2860,114 @@ fn a_mouse_write_command_records_its_input_sequence_for_the_frame() {
             prompt_input_sequence: None,
         })
     );
+}
+
+/// The program can print its prompt before the write returns to the session.
+#[test]
+fn a_prompt_read_as_the_pane_gets_an_input_names_that_input() {
+    type WriteInput = fn(&mut Server, ClientId, PaneId, NonZeroU64);
+    let input_sequence = NonZeroU64::new(11).expect("nonzero");
+    let writers: [(&str, WriteInput); 5] = [
+        ("a key", |server, client_id, _, input_sequence| {
+            server.handle_key_inputs(
+                client_id,
+                &[KeyInput {
+                    key: KeyIdentity::Key(Key::Named(NamedKey::Enter)),
+                    key_event_kind: KeyEventKind::Press,
+                    shifted_key: None,
+                    base_layout_key: None,
+                    associated_text: String::new(),
+                    modifier_flags: KeyModifierFlags::NONE,
+                    input_sequence: Some(input_sequence),
+                }],
+            );
+        }),
+        ("a paste", |server, client_id, _, input_sequence| {
+            server.handle_host_paste_with_input_sequence(client_id, "ls", Some(input_sequence));
+        }),
+        (
+            "a mouse report",
+            |server, client_id, pane_id, input_sequence| {
+                server.forward_mouse_to_pane_with_input_sequence(
+                    client_id,
+                    pane_id,
+                    MouseKind::Press(MouseButton::Left),
+                    BindingModifierFlags::NONE,
+                    Point { column: 5, row: 5 },
+                    Some(input_sequence),
+                );
+            },
+        ),
+        (
+            "wheel arrows",
+            |server, client_id, pane_id, input_sequence| {
+                server.write_alternate_scroll_arrows_with_input_sequence(
+                    client_id,
+                    pane_id,
+                    true,
+                    3,
+                    Some(input_sequence),
+                );
+            },
+        ),
+        (
+            "a mouse command",
+            |server, client_id, pane_id, input_sequence| {
+                server.run_client_mouse_with_input_sequence(
+                    client_id,
+                    12,
+                    vec![WireMouseAction::Command(Box::new(Command::WriteToPane(
+                        WriteToPaneArgs {
+                            pane_id: Some(pane_id),
+                            pane_input_bytes: b"mouse".to_vec(),
+                        },
+                    )))],
+                    Some(input_sequence),
+                );
+            },
+        ),
+    ];
+    for (input_name, write_input) in writers {
+        let (mut server, fake_pty_backend, client_id, mouse_event_queue) =
+            build_server_with_mouse_event_queue();
+        let pane_id = get_only_pane_id(&server);
+        // Mouse reports, then the alternate screen with wheel arrows.
+        server.handle_pty_output(
+            pane_id,
+            b"\x1b[?1000h\x1b[?1006h\x1b[?1049h\x1b[?1007h",
+            SystemTime::UNIX_EPOCH,
+            Instant::now(),
+        );
+
+        write_input(&mut server, client_id, pane_id, input_sequence);
+
+        let written_at = *fake_pty_backend
+            .list_pane_write_instants(pane_id)
+            .expect("the pane is known")
+            .last()
+            .unwrap_or_else(|| panic!("{input_name} writes to the pane"));
+        server.handle_pty_output(
+            pane_id,
+            b"\x1b]133;B\x07",
+            SystemTime::UNIX_EPOCH,
+            written_at,
+        );
+        server.push_frames(Instant::now());
+        let prompt_input_sequence = mouse_event_queue
+            .try_iter()
+            .filter_map(|delivery| match delivery {
+                Delivery::Frame(frame) => Some(frame),
+                _ => None,
+            })
+            .last()
+            .expect("a frame")
+            .pane_snapshots
+            .iter()
+            .find(|pane_snapshot| pane_snapshot.pane_id == pane_id)
+            .and_then(|pane_snapshot| pane_snapshot.input_sequences)
+            .and_then(|input_sequences| input_sequences.prompt_input_sequence);
+        assert_eq!(prompt_input_sequence, Some(input_sequence), "{input_name}");
+    }
 }
 
 #[test]

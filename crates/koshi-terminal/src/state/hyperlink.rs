@@ -733,6 +733,15 @@ impl TerminalState {
         }
     }
 
+    /// The URI of the link that cells name with `hyperlink_id`, or `None` for an
+    /// id the table does not hold.
+    #[must_use]
+    pub fn find_hyperlink_uri(&self, hyperlink_id: HyperlinkId) -> Option<&str> {
+        self.hyperlink_table
+            .get_entry(hyperlink_id)
+            .map(|hyperlink_entry| &*hyperlink_entry.uri)
+    }
+
     /// The link entries the rows `row_snapshots` name, top row first and left
     /// to right in each row, each entry once. A row that names no link costs
     /// nothing, and an id the table does not hold is left out.

@@ -19,7 +19,7 @@ use common::{
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_ipc::error::IpcError;
-use koshi_ipc::event::SessionEvent;
+use koshi_ipc::event::{HeldDownloadOffer, SessionEvent};
 use koshi_ipc::protocol::{
     ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, RemoteCaller,
 };
@@ -106,28 +106,42 @@ fn send_offer(
     (cli_connection, offer_response.answer_result)
 }
 
-/// Read the laptop's stream until its offer frame, and check that frame.
+/// Read the laptop's stream until the frame that brings its offer, and check
+/// the offer. The frame is a [`SessionEvent::DownloadOffered`], or the
+/// [`SessionEvent::Resync`] of a terminal whose attach answer the session did
+/// not know as read when the offer came.
 fn read_offer_frame(laptop_connection: Connection) -> Connection {
     let (laptop_viewer, session_frames) =
-        read_session_frames_until(laptop_connection, |session_frame| {
-            matches!(
-                session_frame,
-                SessionFrame::Event(SessionEvent::DownloadOffered { .. })
-            )
+        read_session_frames_until(laptop_connection, |session_frame| match session_frame {
+            SessionFrame::Event(SessionEvent::DownloadOffered { .. }) => true,
+            SessionFrame::Event(SessionEvent::Resync {
+                download_offers, ..
+            }) => !download_offers.is_empty(),
+            _ => false,
         });
-    let Some(SessionFrame::Event(offer_event)) = session_frames.last() else {
-        panic!("the last frame is an event");
+    let download_offers = match session_frames.last() {
+        Some(SessionFrame::Event(SessionEvent::DownloadOffered {
+            download_id,
+            offer_summary,
+        })) => vec![HeldDownloadOffer {
+            download_id: *download_id,
+            offer_summary: offer_summary.clone(),
+        }],
+        Some(SessionFrame::Event(SessionEvent::Resync {
+            download_offers, ..
+        })) => download_offers.clone(),
+        _ => panic!("the last frame brings the offer"),
     };
     assert_eq!(
-        offer_event,
-        &SessionEvent::DownloadOffered {
+        download_offers,
+        vec![HeldDownloadOffer {
             download_id: build_download_id(),
             offer_summary: DownloadOfferSummary {
                 first_entry_name: "report.pdf".to_string(),
                 top_level_entry_count: 1,
                 total_byte_count: 6,
             },
-        }
+        }]
     );
     laptop_viewer.ipc_connection
 }

@@ -807,6 +807,12 @@ fn sample_events() -> Vec<SessionEvent> {
         },
         SessionEvent::Pong,
         SessionEvent::RoundTripAnswer { request_id: 9 },
+        SessionEvent::PaneLinkFound {
+            request_id: 10,
+            pane_link: crate::protocol::PaneLink::Uri {
+                uri: "https://example.com".to_string(),
+            },
+        },
         SessionEvent::ClientActionRequested {
             client_action_request_id: 1,
             action_reference: koshi_core::action::ActionReference::from_core_action_name(

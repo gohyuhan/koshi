@@ -124,6 +124,12 @@ fn list_test_events() -> Vec<SessionEvent> {
         },
         SessionEvent::Pong,
         SessionEvent::RoundTripAnswer { request_id: 9 },
+        SessionEvent::PaneLinkFound {
+            request_id: 10,
+            pane_link: crate::protocol::PaneLink::Uri {
+                uri: "https://example.com".to_string(),
+            },
+        },
         SessionEvent::ClientActionRequested {
             client_action_request_id: 1,
             action_reference: ActionReference::from_core_action_name("toggle-notification-center")
@@ -463,6 +469,10 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
             } }),
             json!("Pong"),
             json!({ "RoundTripAnswer": { "request_id": 9 } }),
+            json!({ "PaneLinkFound": {
+                "request_id": 10,
+                "pane_link": { "Uri": { "uri": "https://example.com" } }
+            } }),
             json!({ "ClientActionRequested": {
                 "client_action_request_id": 1,
                 "action_reference": "core:toggle-notification-center"

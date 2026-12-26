@@ -177,6 +177,56 @@ Example: a `40`-column pane pinned at column `20` of a `50`-column pane area is
 drawn at column `10`. Its right border dragged 3 columns left makes it `37`
 columns wide, drawn at column `13`.
 
+### Opening a file with Ctrl+click
+
+When your session runs on another machine, Ctrl+click a file path in the
+focused pane to open that file on your own machine. koshi opens it through the
+session folder, in the app that your machine opens that file type with.
+
+Example: you are on your laptop, and a pane of `desk` shows
+`src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`
+opens on your laptop. The app opens the file at its start, not at line 42.
+
+- A path may be absolute, start with `~/`, or start at the pane's working
+  directory. A line and a column may follow it, such as `src/main.rs:42:7`. On
+  a Windows session machine, `C:\src\main.rs:42` works too.
+- A link that a program prints with `OSC 8` and a `file://` address of the
+  session machine opens the same way.
+- A path with blanks opens when quotes stand around it, or a `\` before each
+  blank: `"/work/my report.pdf"` or `/work/my\ report.pdf`. Without them, the
+  path ends at the blank. Inside quotes every character counts, blanks too. A
+  line and a column may follow the closing quote: `"my report.pdf":42:7`.
+- Outside quotes on Linux and macOS, a `\` makes the next character a part of
+  the name: `my\ notes\!.md` is `my notes!.md`, and `\~/a.md` is in a folder
+  named `~`. A file with a `\` in its own path does not open.
+- When the text on your screen does not clearly name the file, koshi asks first:
+  `Open run.sh of desk? The text you clicked may name another file. The file is
+  /home/user/run.sh`. `Open` opens it, and `Deny` opens nothing. This happens
+  when a link's text says something else, when a symbolic link leads to a file of
+  another name, when you click a part that has another color than the name, such
+  as the line number that `rg` prints, when the text changed as you clicked, when
+  a part of the name is or may be off your screen, and when the name is a part of
+  a longer text in quotes. A name may go on off your screen when it touches a
+  floating pane, an image or an edge of the view: `run.sh` right before a
+  floating pane may be the start of `run.sh.pdf`.
+- The path must name a file that exists. A folder does not open.
+- A path in a pane whose shell runs on a third machine over ssh does not open
+  when that shell reports its working directory with `OSC 7`. A `file://`
+  address there opens only when it holds the name of the session machine, not
+  `localhost`. For a shell that reports none, koshi looks for the path on the
+  session machine.
+- When the click names no file, the program in the pane gets the click. koshi
+  holds the click until the session answers, and for 5 seconds at most. A key
+  press, a paste or another click sends it at once.
+- Hold Ctrl alone. Ctrl+Shift+click, and a click in a pane that is not focused,
+  open nothing.
+- The click works with any `allow-remote-actions`. Your access must open the
+  whole session machine: a terminal that joined with access to one session
+  opens nothing.
+- A Windows machine shows no session folder. There the click posts `this
+  Windows machine shows no folder of desk; koshi download
+  /home/user/report.pdf in the pane brings a copy`.
+
 ## `copy`
 
 Each terminal reads this for itself: the copy is made where the selection was
@@ -543,7 +593,9 @@ terminal's `koshi.kdl`, then opens the request. If the file cannot be
 written, the request still opens, and a toast reads
 `open-url-schemes was not saved: <reason>`. A question waits until you
 answer it, or until this terminal's connection to the session ends. At most
-256 questions wait at once, and the next request that asks is refused.
+255 questions wait at once. The next request that asks is refused, and a
+notification says so: `work asks to open zoommtg://join?id=1, and koshi could
+not ask you: 255 questions wait in this terminal`.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on

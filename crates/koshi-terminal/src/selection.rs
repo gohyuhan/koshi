@@ -49,6 +49,8 @@ use crate::grid::row_snapshot::RowSnapshot;
 use crate::grid::state::{Cell, Grid, RowEnd};
 use crate::scrollback::Scrollback;
 
+pub mod link_text;
+
 /// The cell a column past a row's last cell reads as: a default blank.
 static DEFAULT_PADDING_CELL: LazyLock<Cell> = LazyLock::new(Cell::build_blank);
 

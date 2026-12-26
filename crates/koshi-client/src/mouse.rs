@@ -1117,6 +1117,15 @@ impl Client {
         self.end_mouse_capture();
     }
 
+    /// Drop the left press under way: koshi's left-button gesture, and the pane
+    /// the button was captured to. No release is owed, and the drags and the
+    /// release of that press reach no program.
+    pub(crate) fn forget_left_press(&mut self) {
+        self.left_button_gesture = None;
+        self.mouse_capture = None;
+        self.unreleased_mouse_capture = None;
+    }
+
     /// End the capture before its button's release reaches the pane's
     /// program. That program is owed one release of the capture's button at
     /// the capture's last cell
@@ -2401,6 +2410,39 @@ impl Client {
             row_index: view_top_row_index + u64::from(pane_local_cell.row),
             column_index: pane_local_cell.column,
         })
+    }
+
+    /// The pane and the cell of its text that `mouse_input` clicks to open a
+    /// link: a left press with Ctrl and no other modifier on the content of the
+    /// pane `mouse_frame` focuses. `None` for every other event, while floating
+    /// pane move mode is on, and while a button is captured to a pane or its
+    /// program is owed a release.
+    pub(crate) fn find_link_click_cell(
+        &self,
+        mouse_input: MouseInput,
+        mouse_frame: &MouseFrame,
+    ) -> Option<(PaneId, GridPosition)> {
+        let is_link_click = mouse_input.mouse_kind == MouseKind::Press(MouseButton::Left)
+            && mouse_input.modifier_flags == BindingModifierFlags::CTRL;
+        if !is_link_click
+            || self.is_floating_pane_move_mode_on()
+            || self.mouse_capture.is_some()
+            || self.unreleased_mouse_capture.is_some()
+        {
+            return None;
+        }
+        let frame_layout = build_frame_layout_without_overlays(mouse_frame);
+        let HitRegion::PaneContent { pane_id } =
+            resolve_hit_region(frame_layout, mouse_input.position)
+        else {
+            return None;
+        };
+        if mouse_frame.client_snapshot.focused_pane_id != Some(pane_id) {
+            return None;
+        }
+        let grid_position =
+            self.find_grid_position_at_screen_point(mouse_frame, pane_id, mouse_input.position)?;
+        Some((pane_id, grid_position))
     }
 
     /// Which way the view must scroll for a drag held at `screen_point`: `-1` above the

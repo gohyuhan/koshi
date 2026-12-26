@@ -204,3 +204,42 @@ pub fn parse_file_url(url_text: &str) -> Option<(&str, String)> {
     let decoded_path = decode_percent_escapes(path)?;
     Some((host, decoded_path))
 }
+
+/// The `file://` URL of the path `url_path` on the machine `host_name`. Each
+/// byte of the path is written as `%XX`, other than an ASCII letter or digit,
+/// `-`, `.`, `_`, `~`, `/` and `:`. An empty `host_name` names no machine.
+/// `url_path` starts with `/` and separates its folders with `/`, a Windows
+/// path included: `/C:/Users/x`.
+///
+/// Example: `desk` and `/home/user/my notes.md` give
+/// `file://desk/home/user/my%20notes.md`.
+#[must_use]
+pub fn format_file_url(host_name: &str, url_path: &str) -> String {
+    let mut file_url = format!("file://{host_name}");
+    for path_byte in url_path.bytes() {
+        if path_byte.is_ascii_alphanumeric()
+            || matches!(path_byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
+        {
+            file_url.push(char::from(path_byte));
+        } else {
+            file_url.push_str(&format!("%{path_byte:02X}"));
+        }
+    }
+    file_url
+}
+
+/// The Windows drive path in `url_path`, the decoded path of a `file://` URL
+/// ([`parse_file_url`]): the text after its first `/` when a drive letter and
+/// `:` follow that `/`. `None` for every other path.
+///
+/// Example: `/C:/Users/x` gives `C:/Users/x`, and `/home/user` gives `None`.
+#[must_use]
+pub fn find_drive_path_in_url_path(url_path: &str) -> Option<&str> {
+    let drive_path = url_path.strip_prefix('/')?;
+    let drive_path_bytes = drive_path.as_bytes();
+    let has_drive = drive_path_bytes
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && drive_path_bytes.get(1) == Some(&b':');
+    has_drive.then_some(drive_path)
+}

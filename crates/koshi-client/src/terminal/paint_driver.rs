@@ -405,7 +405,7 @@ fn is_cell_under_glyph(cell_update: (u16, u16, &Cell), glyph_update: (u16, u16, 
 /// the whole symbol for a cell in no link.
 ///
 /// Example: `ESC ] 8 ; id=koshi-1-17 ESC \ x` gives `x`, and `x` gives `x`.
-fn get_drawn_glyph(symbol: &str) -> &str {
+pub(crate) fn get_drawn_glyph(symbol: &str) -> &str {
     split_linked_cell_symbol(symbol).map_or(symbol, |(_, glyph)| glyph)
 }
 
@@ -764,6 +764,12 @@ impl<B: Backend> PaintDriver<B> {
         std::mem::swap(&mut self.shown_buffer, &mut self.next_buffer);
         self.shown_screen = ShownScreen::DrawnFrame;
         Ok(())
+    }
+
+    /// The cells the terminal shows, or `None` unless they are those of the last
+    /// frame this driver drew.
+    pub(crate) fn get_shown_buffer(&self) -> Option<&Buffer> {
+        (self.shown_screen == ShownScreen::DrawnFrame).then_some(&self.shown_buffer)
     }
 
     /// Return whether the next frame of `terminal_size` that draws every row

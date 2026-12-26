@@ -294,6 +294,35 @@ fn a_released_subscriber_that_missed_nothing_turns_live_and_takes_its_first_fram
 }
 
 #[test]
+fn a_released_subscriber_that_missed_a_port_set_takes_it_in_a_resync_snapshot() {
+    let mut bus = EventBus::new();
+    let (subscriber_id, delivery_receiver, _writer_handoff) = bus.subscribe();
+
+    assert!(bus.send_pane_listening_ports(subscriber_id, Vec::new()));
+    bus.release_attach_answer_hold(subscriber_id);
+
+    assert_eq!(bus.list_desynced_subscriber_ids(), vec![subscriber_id]);
+    bus.try_resync(
+        subscriber_id,
+        build_test_render_snapshot(),
+        build_test_notification_queue(),
+        Vec::new(),
+        Vec::new(),
+        Some(Vec::new()),
+    );
+    let Ok(Delivery::Snapshot {
+        lag_report,
+        pane_listening_ports,
+        ..
+    }) = delivery_receiver.try_recv()
+    else {
+        panic!("the first delivery is a resync snapshot");
+    };
+    assert_eq!(lag_report.dropped_event_count, 1);
+    assert_eq!(pane_listening_ports, Some(Vec::new()));
+}
+
+#[test]
 fn a_released_subscriber_that_missed_a_delivery_takes_a_resync_snapshot_first() {
     let tab_id = TabId::new();
     let mut bus = EventBus::new();

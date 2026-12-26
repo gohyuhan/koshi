@@ -365,12 +365,22 @@ impl ClipboardReadRequests {
                     );
                     return;
                 }
-                client.post_clipboard_read_request_notification(
+                let is_question_posted = client.post_clipboard_read_request_notification(
                     pane_id,
                     &server_reference,
                     clipboard_read_request_id,
                     std::time::SystemTime::now(),
                 );
+                if !is_question_posted {
+                    self.pending_by_request_id
+                        .remove(&clipboard_read_request_id);
+                    send_clipboard_read_refusal(
+                        uplink,
+                        clipboard_read_request_id,
+                        ClipboardReadRefusal::QuestionLimitReached,
+                    );
+                    return;
+                }
                 if let Some(pending) = self
                     .pending_by_request_id
                     .get_mut(&clipboard_read_request_id)

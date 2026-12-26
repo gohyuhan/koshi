@@ -233,6 +233,9 @@ impl SlowLink {
             home_directory,
         };
         slow_link.wait_for_line_after(PROMPT, ("", false));
+        // The session drops a key typed before the client counts the frame that
+        // brought the pane as shown.
+        slow_link.wait_for_settled_frame();
         slow_link.open_marked_line();
         slow_link
     }

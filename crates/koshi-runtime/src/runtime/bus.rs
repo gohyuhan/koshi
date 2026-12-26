@@ -125,7 +125,8 @@ enum DeliveryState {
         /// How many deliveries the subscriber has missed: the one that paused
         /// it when it was not a command rejection, plus each delivery to every
         /// subscriber since: a pane placement commit, a notification post, or
-        /// a last frame its full queue had no room for.
+        /// a last frame its full queue had no room for. A download offer and a
+        /// set of listening ports for this subscriber count too.
         dropped_event_count: u64,
         /// The rejections of the subscriber's client's commands since the
         /// pause, oldest first, each run of equal rejections in a row as one
@@ -857,6 +858,38 @@ impl EventBus {
         }
     }
 
+    /// Put `delivery`, which the subscriber's next [`Delivery::Snapshot`] carries
+    /// too, on live subscriber `subscriber_id`'s queue. A desynced subscriber
+    /// counts it as missed, so it takes that snapshot. Returns whether
+    /// `subscriber_id` stays registered.
+    ///
+    /// Example: a download is offered to `bob` before `bob` read its attach
+    /// answer → after the release, `bob` reads a resync snapshot that names the
+    /// offer.
+    fn send_or_leave_to_snapshot(
+        &mut self,
+        subscriber_id: SubscriberId,
+        delivery: Delivery,
+    ) -> bool {
+        let delivery_status = self.try_send_delivery(subscriber_id, delivery);
+        let Some(subscriber_index) = self.find_subscriber_index(subscriber_id) else {
+            return false;
+        };
+        if let (
+            QueueDeliveryStatus::Skipped,
+            DeliveryState::Desynced {
+                dropped_event_count,
+                ..
+            },
+        ) = (
+            delivery_status,
+            &mut self.subscribers[subscriber_index].delivery_state,
+        ) {
+            *dropped_event_count += 1;
+        }
+        true
+    }
+
     /// Put `mouse_answers`, the answer to mouse round `request_id`, on a live
     /// subscriber's queue.
     ///
@@ -1050,6 +1083,30 @@ impl EventBus {
         }
     }
 
+    /// Put `pane_link`, the answer to link lookup `request_id`, on a live
+    /// subscriber's queue. A full queue drops it and marks the subscriber
+    /// desynced.
+    pub(crate) fn try_send_pane_link(
+        &mut self,
+        subscriber_id: SubscriberId,
+        request_id: u64,
+        pane_link: koshi_ipc::protocol::PaneLink,
+    ) {
+        if let QueueDeliveryStatus::Dropped = self.try_send_delivery(
+            subscriber_id,
+            Delivery::PaneLinkFound {
+                request_id,
+                pane_link,
+            },
+        ) {
+            tracing::warn!(
+                subscriber_id = %subscriber_id,
+                request_id,
+                "pane link answer dropped; subscriber desynced, awaiting snapshot"
+            );
+        }
+    }
+
     /// Put one clipboard read request numbered `clipboard_read_request_id` on a
     /// live subscriber's queue.
     ///
@@ -1095,14 +1152,13 @@ impl EventBus {
         download_id: TransferId,
         offer_summary: DownloadOfferSummary,
     ) -> bool {
-        let _ = self.try_send_delivery(
+        self.send_or_leave_to_snapshot(
             subscriber_id,
             Delivery::DownloadOffered(DownloadOfferDelivery {
                 download_id_bytes: download_id.get_bytes(),
                 offer_summary,
             }),
-        );
-        self.find_subscriber_index(subscriber_id).is_some()
+        )
     }
 
     /// Put [`Delivery::DownloadOfferWithdrawn`] for the offer `download_id` on
@@ -1138,11 +1194,10 @@ impl EventBus {
         subscriber_id: SubscriberId,
         pane_listening_ports: Vec<PaneListeningPort>,
     ) -> bool {
-        let _ = self.try_send_delivery(
+        self.send_or_leave_to_snapshot(
             subscriber_id,
             Delivery::PaneListeningPortsChanged(pane_listening_ports),
-        );
-        self.find_subscriber_index(subscriber_id).is_some()
+        )
     }
 
     /// Add `host_write` behind the host writes that wait for the machine
@@ -1584,6 +1639,13 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             pane_id: *pane_id,
             targets: targets.clone(),
             options: options.clone(),
+        }),
+        Delivery::PaneLinkFound {
+            request_id,
+            pane_link,
+        } => Some(SessionEvent::PaneLinkFound {
+            request_id: *request_id,
+            pane_link: pane_link.clone(),
         }),
         Delivery::ClipboardReadRequested {
             clipboard_read_request_id,
