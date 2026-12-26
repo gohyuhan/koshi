@@ -40,6 +40,8 @@ pub mod frame;
 pub mod handshake;
 /// The binary frames that carry the raw RGBA bytes of each image record.
 pub mod image_chunk;
+/// The addresses that an invite code holds for an open remote port.
+pub mod invite_addresses;
 /// The invite code: the text that carries one invite from the machine that
 /// serves to the machine that connects.
 pub mod invite_code;

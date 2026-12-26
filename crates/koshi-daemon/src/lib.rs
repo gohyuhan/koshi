@@ -79,6 +79,10 @@ pub(crate) mod session_folder_service;
 /// headlessly over that session's control socket.
 pub mod session_server;
 
+/// The invite that Tailscale carries: which device a person named, which device
+/// a connection comes from, and the code that the device collects.
+pub(crate) mod tailscale_invite;
+
 /// The router's deletion of old uploads from the uploads folder of this
 /// machine.
 pub(crate) mod upload_cleanup;

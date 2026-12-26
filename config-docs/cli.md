@@ -1197,7 +1197,8 @@ exits 0.
 | Command | Result |
 |---|---|
 | `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
-| `koshi invite --cancel` | Cancel every code that no device has used |
+| `koshi invite [NAME] --tailscale <DEVICE> [--session <SESSION>] [--expires <DURATION>]` | Let one device of your tailnet in, with no code |
+| `koshi invite --cancel` | Cancel every invite that no device has used |
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
 | `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
 | `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
@@ -1261,12 +1262,13 @@ to 32 characters, and each run of other characters becomes one `-`.
 
 A code works once. It ends after 10 minutes by the clock of this machine, and
 after 10 minutes of router run time at the latest when that clock moves back. A
-code still works after the router restarts. At most 16 codes wait at once. The
-next `koshi invite` is refused and names `koshi invite --cancel`.
+code still works after the router restarts. At most 16 invites wait at once, those
+for Tailscale devices included. The next `koshi invite` is refused and names
+`koshi invite --cancel`.
 
-`koshi invite --cancel` cancels every code that no device has used, and prints how
-many there were, such as `2 invites were cancelled.` The number includes codes
-that ended unused. A device that joined keeps its access.
+`koshi invite --cancel` cancels every invite that no device has used, and prints
+how many there were, such as `2 invites were cancelled.` The number includes
+invites that ended unused. A device that joined keeps its access.
 
 A device that joined has full access to every session it reaches. Typing into a
 shell of one of those sessions acts as the user who runs the session, the same as
@@ -1283,6 +1285,60 @@ zero width space U+200B, the zero width joiner U+200D, the byte order mark
 U+FEFF, the Hangul filler U+3164 and the other Unicode default-ignorable
 characters are not shown characters. The result is cut to 32 cells and 512
 bytes. Example: the name `Bob<TAB>Smith` gives the label `Bob Smith`.
+
+### Letting a Tailscale device in with no code
+
+When both machines are in one tailnet, `koshi invite --tailscale` makes an invite
+for one device by its name. Nobody copies a code:
+
+```text
+koshi invite --tailscale laptop
+This invite is for laptop, a device of bob@example.com. It can run anything you can on desk.
+On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with `koshi invite --cancel`.
+The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
+```
+
+`DEVICE` is one of these:
+
+- The machine name of a device with the same owner as this machine, such as
+  `laptop`.
+- The whole name of any device, such as `laptop.example-tailnet.ts.net`. A device
+  of another owner, a device with a tag, and a machine name that several devices
+  have need it.
+- The Tailscale address of a device with the same owner as this machine, such as
+  `100.101.102.104`.
+
+`NAME`, `--session` and `--expires` work as for a code. Without `NAME`, the grant
+takes the machine name of the device.
+
+The device asks this machine for its invite over the network. This machine asks
+its own Tailscale which device the connection comes from, and gives the invite to
+the named device only. The connection must arrive at a Tailscale address of this
+machine. A connection over the local network gets no invite. koshi runs `tailscale
+status --json` once for the command, and once each time a device asks while an
+invite for a Tailscale device waits or was used in the last 24 hours. With no such
+invite, a device that asks starts no program.
+
+The invite works once, and ends as a code does. A second `koshi invite
+--tailscale` for the same device replaces the first one while no device used it.
+
+The port must be open on a Tailscale address of this machine, or on every address,
+such as `0.0.0.0:7654`. For another address, the command names the
+`remote-listen` values that work, and makes no invite.
+
+koshi finds the device before it asks about the port. When it finds none, the
+port stays as it is and no invite is made:
+
+| What is wrong | What the command prints |
+|---|---|
+| No device has that name | `` no Tailscale device is named laptop; `tailscale status` lists the devices. To let the device in with a code instead, run `koshi invite` `` |
+| The device has another owner, or a tag | `` laptop (eve@example.com) and desk do not have the same owner in Tailscale. To let it in, give its whole name: `--tailscale laptop.other-tailnet.ts.net` `` |
+| Several devices have that machine name | `` several Tailscale devices are named laptop. To let it in, give its whole name: `--tailscale laptop.example-tailnet.ts.net` or `--tailscale laptop.other-tailnet.ts.net` `` |
+| The name is this machine | `desk is this machine` |
+| Tailscale runs in userspace mode | `` Tailscale on desk runs in userspace mode, so koshi cannot see which device connects. To let the device in with a code instead, run `koshi invite` `` |
+
+A Tailscale that is not installed, not connected, or gives no answer in 5 seconds
+is named too, with the same way out.
 
 ### Seeing and stopping access
 
@@ -1360,10 +1416,10 @@ opens again each time koshi starts:
 saved `remote-listen "0.0.0.0:7654"` in /home/user/.config/koshi/koshi.kdl, so the port opens each time koshi starts.
 ```
 
-Any other answer, spaces included, leaves the port closed and makes no code:
+Any other answer, spaces included, leaves the port closed and makes no invite:
 
 ```text
-koshi: the port stays closed. Run `koshi invite` to open it. No code was made.
+koshi: the port stays closed. Run `koshi invite` to open it. No invite was made.
 ```
 
 With no terminal to ask in, such as in a script, the port stays closed and the
@@ -1419,7 +1475,7 @@ A port the router cannot open prints the router's own reason, and whether
 remote access is on:
 
 ```text
-koshi: remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi invite` once that is fixed. No code was made.
+koshi: remote access stays off, and the port did not open: the remote listener could not open 192.0.2.20:7654: Address already in use (os error 48). Run `koshi invite` once that is fixed. No invite was made.
 ```
 
 When a port that is open cannot move, it stays open where it was. The message

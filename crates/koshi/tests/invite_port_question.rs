@@ -163,7 +163,7 @@ fn a_no_and_a_line_of_spaces_open_nothing_and_write_nothing() {
         let exit_status = invite_command.wait_for_exit();
 
         invite_command.wait_for_terminal_text(
-            "koshi: the port stays closed. Run `koshi invite` to open it. No code was made.",
+            "koshi: the port stays closed. Run `koshi invite` to open it. No invite was made.",
         );
         assert_eq!(exit_status.code(), Some(1), "after {typed_answer:?}");
         assert_eq!(read_served_address(&scene.runtime_directory), None);

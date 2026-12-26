@@ -1,11 +1,12 @@
-//! TCP ports that a test names before anything listens on them.
+//! TCP ports that a test names before anything listens on them, and ports that a
+//! listener gave back.
 
-#[cfg(windows)]
-use std::net::TcpListener;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::io::ErrorKind;
 #[cfg(all(unix, not(target_os = "linux")))]
-use std::{io::ErrorKind, net::TcpStream, time::Duration};
+use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
 
 /// The first port [`find_unassigned_port`] can give.
 const FIRST_UNASSIGNED_PORT: u16 = 20_000;
@@ -109,6 +110,34 @@ fn is_port_free(listen_address: IpAddr, port: u16) -> bool {
 pub fn find_unassigned_loopback_address() -> SocketAddr {
     let loopback_address = IpAddr::from(Ipv4Addr::LOCALHOST);
     SocketAddr::new(loopback_address, find_unassigned_port(&[loopback_address]))
+}
+
+/// How long [`bind_released_address`] waits for the last copy of a closed
+/// listener to go.
+const RELEASE_TIMEOUT_DURATION: Duration = Duration::from_secs(5);
+
+/// Listen on `released_address`, which a listener of this process gave back.
+///
+/// A child process that another test starts holds a copy of every open socket
+/// from its creation until its program runs. A listener that closes in that time
+/// keeps its port until then, and this function binds again.
+///
+/// # Panics
+/// When the address is still in use after 5 seconds, and at once for every other
+/// failure of the bind.
+pub fn bind_released_address(released_address: SocketAddr) -> TcpListener {
+    let deadline = Instant::now() + RELEASE_TIMEOUT_DURATION;
+    loop {
+        match TcpListener::bind(released_address) {
+            Ok(tcp_listener) => return tcp_listener,
+            Err(bind_error)
+                if bind_error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(bind_error) => panic!("{released_address} was not given back: {bind_error}"),
+        }
+    }
 }
 
 #[cfg(test)]

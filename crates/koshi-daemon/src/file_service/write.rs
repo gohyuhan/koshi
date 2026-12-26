@@ -51,9 +51,10 @@ struct CommitGateState {
     committing_identity_keys: HashSet<String>,
 }
 
-/// The router-wide gate that admits file service commits, and each open of the
-/// remote port until its address is saved in `koshi.kdl`. A due restart waits
-/// for every permit the gate gave.
+/// The router-wide gate that admits file service commits, each open of the
+/// remote port until its address is saved in `koshi.kdl`, and each request that
+/// waits for Tailscale until it is answered. A due restart waits for every permit
+/// the gate gave.
 pub(crate) struct FileServiceCommitGate {
     gate_state: Mutex<CommitGateState>,
     target_released: Condvar,

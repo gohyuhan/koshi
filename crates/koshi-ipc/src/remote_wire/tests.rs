@@ -18,6 +18,7 @@ use koshi_core::ids::SessionId;
 
 use super::*;
 use crate::error::IpcError;
+use crate::invite_code::InviteAddress;
 use crate::protocol::tests::build_fixed_test_uuid;
 use crate::protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::transport::{read_message, BINARY_FRAME_FLAG, MAX_FRAME_BYTE_COUNT};
@@ -104,10 +105,35 @@ fn build_redeem_invite_frame(previous_token_hash: Option<&str>) -> RemoteClientF
     }
 }
 
+/// The collect of an invite by a device that holds a grant whose secret hashes
+/// to `previous_token_hash`, or none for `None`.
+fn build_collect_invite_frame(previous_token_hash: Option<&str>) -> RemoteClientFrame {
+    RemoteClientFrame::CollectInvite {
+        minimum_remote_version: 4,
+        maximum_remote_version: 4,
+        previous_token_hash: previous_token_hash.map(str::to_string),
+    }
+}
+
+/// The code of the machine `desk` at `100.101.102.103:7654`.
+fn build_test_invite_code() -> InviteCode {
+    InviteCode {
+        certificate_fingerprint: "ab".repeat(32),
+        invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
+        port: 7654,
+        host_name: Some("desk".to_string()),
+        invite_addresses: vec![InviteAddress::IpAddress(
+            "100.101.102.103".parse().expect("an address literal"),
+        )],
+    }
+}
+
 #[test]
 fn every_frame_a_client_opens_with_reads_back_as_itself() {
     for frame in [
         build_hello_frame(),
+        build_collect_invite_frame(None),
+        build_collect_invite_frame(Some("cd34")),
         RemoteClientFrame::List,
         RemoteClientFrame::Attach {
             session_selector: SessionSelector::SessionName("quiet-lake".to_string()),
@@ -407,6 +433,14 @@ fn every_client_frame_travels_as_these_exact_bytes() {
             build_redeem_invite_frame(Some("cd34")),
             r#"{"RedeemInvite":{"minimum_remote_version":4,"maximum_remote_version":4,"invite_secret":"k7QxSecret","device_name":"laptop","granted_token_hash":"ab12","previous_token_hash":"cd34"}}"#,
         ),
+        (
+            build_collect_invite_frame(None),
+            r#"{"CollectInvite":{"minimum_remote_version":4,"maximum_remote_version":4}}"#,
+        ),
+        (
+            build_collect_invite_frame(Some("cd34")),
+            r#"{"CollectInvite":{"minimum_remote_version":4,"maximum_remote_version":4,"previous_token_hash":"cd34"}}"#,
+        ),
     ] {
         assert_eq!(
             serde_json::to_string(&frame).expect("a client frame encodes"),
@@ -545,6 +579,36 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             },
             r#"{"InviteRefused":{"invite_refusal":"JoinNotSaved"}}"#,
         ),
+        (
+            RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::NoInvite,
+            },
+            r#"{"CollectRefused":{"collect_refusal":"NoInvite"}}"#,
+        ),
+        (
+            RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::InviteUsed,
+            },
+            r#"{"CollectRefused":{"collect_refusal":"InviteUsed"}}"#,
+        ),
+        (
+            RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::TailscaleNotReadable,
+            },
+            r#"{"CollectRefused":{"collect_refusal":"TailscaleNotReadable"}}"#,
+        ),
+        (
+            RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::NotOverTailscale,
+            },
+            r#"{"CollectRefused":{"collect_refusal":"NotOverTailscale"}}"#,
+        ),
+        (
+            RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::CodeNotMade,
+            },
+            r#"{"CollectRefused":{"collect_refusal":"CodeNotMade"}}"#,
+        ),
     ] {
         assert_eq!(
             serde_json::to_string(&frame).expect("a server frame encodes"),
@@ -556,6 +620,30 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             frame
         );
     }
+}
+
+#[test]
+fn a_collected_invite_travels_as_the_text_of_its_code_and_prints_no_secret() {
+    let frame = RemoteServerFrame::InviteCollected {
+        invite_code: build_test_invite_code(),
+    };
+    let expected_frame_json = format!(
+        r#"{{"InviteCollected":{{"invite_code":"{}"}}}}"#,
+        build_test_invite_code()
+            .format_invite_code()
+            .expect("the code is written")
+    );
+
+    assert_eq!(
+        serde_json::to_string(&frame).expect("a server frame encodes"),
+        expected_frame_json
+    );
+    assert_eq!(
+        serde_json::from_str::<RemoteServerFrame>(&expected_frame_json)
+            .expect("the bytes read back"),
+        frame
+    );
+    assert!(!format!("{frame:?}").contains(&"cd".repeat(32)));
 }
 
 #[test]

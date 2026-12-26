@@ -52,6 +52,15 @@
 //! the reason, and closes the connection. The device then opens a new
 //! connection with a Hello and its own secret.
 //!
+//! A device that has no code, and that an invite names as a Tailscale device,
+//! opens with [`CollectInvite`](crate::remote_wire::RemoteClientFrame::CollectInvite).
+//! The server asks its own Tailscale which device the connection comes from. It
+//! answers [`InviteCollected`](crate::remote_wire::RemoteServerFrame::InviteCollected)
+//! with an invite code, or
+//! [`CollectRefused`](crate::remote_wire::RemoteServerFrame::CollectRefused) with
+//! the reason, and closes the connection. The device then uses the code with a
+//! `RedeemInvite` on a new connection.
+//!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
 //! admitted, the server opens the session and sends one
@@ -89,8 +98,9 @@ use serde::{Deserialize, Serialize};
 use koshi_core::ids::SessionId;
 
 use crate::error::IpcError;
+use crate::invite_code::InviteCode;
 use crate::protocol::ConnectionToken;
-use crate::remote_invites::InviteRefusal;
+use crate::remote_invites::{CollectRefusal, InviteRefusal};
 use crate::router::SessionSelector;
 use crate::tls::{self, ReachedTlsStream};
 use crate::transfer::TransferStop;
@@ -296,6 +306,21 @@ pub enum RemoteClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_token_hash: Option<String>,
     },
+    /// Asks for the invite that waits for this Tailscale device. The frame names
+    /// no device: the server learns it from its own Tailscale. Sent in place of a
+    /// [`Hello`](Self::Hello), before any other frame. Each answer that carries
+    /// a code ends the code of the answer before it.
+    CollectInvite {
+        /// The lowest remote protocol version the device speaks.
+        minimum_remote_version: u32,
+        /// The highest remote protocol version the device speaks.
+        maximum_remote_version: u32,
+        /// The sha256 of the lasting secret the device holds on this server, as
+        /// 64 lowercase hex characters, or `None` when it holds none. Left off
+        /// the wire when `None`; absent, it reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_token_hash: Option<String>,
+    },
     /// Open a transfer connection to one session, with no attach and no
     /// ticket: the connection a script's `koshi download --remote` and
     /// `koshi upload --remote` move files over.
@@ -466,6 +491,19 @@ pub enum RemoteServerFrame {
     InviteRefused {
         /// Why.
         invite_refusal: InviteRefusal,
+    },
+    /// Answers [`RemoteClientFrame::CollectInvite`]: the invite of the device.
+    /// The connection closes after it.
+    InviteCollected {
+        /// The code of the invite, as its text on the wire. It holds the
+        /// fingerprint of the certificate that this server presents.
+        invite_code: InviteCode,
+    },
+    /// Answers [`RemoteClientFrame::CollectInvite`]: the device gets no invite.
+    /// The connection closes after it.
+    CollectRefused {
+        /// Why.
+        collect_refusal: CollectRefusal,
     },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,

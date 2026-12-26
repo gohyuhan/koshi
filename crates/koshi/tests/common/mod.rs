@@ -907,6 +907,7 @@ pub fn grant_device_access(
             invited_identity: Some(identity.to_string()),
             scope,
             expires_in: None,
+            tailscale_node_id: None,
         },
     );
     let RouterResult::InviteCreated { invite_secret } = invite_result else {

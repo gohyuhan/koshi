@@ -179,7 +179,7 @@ fn an_invite_for_a_port_another_program_holds_prints_the_routers_reason() {
         &open_output,
         &format!(
             "koshi: remote access stays off, and the port did not open: the remote listener could \
-             not open {held_address}: {bind_error}. Run `koshi invite` once that is fixed. No code \
+             not open {held_address}: {bind_error}. Run `koshi invite` once that is fixed. No invite \
              was made.\n"
         ),
     );
@@ -250,7 +250,7 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
         &format!(
             "{other_file_line}koshi: koshi.kdl names no remote listen address, and there is no \
              terminal to ask in. Add `remote-listen \"0.0.0.0:7654\"` to {}, then run `koshi \
-             invite`. No code was made.\n",
+             invite`. No invite was made.\n",
             router_config_file_path.display()
         ),
     );
@@ -318,7 +318,7 @@ fn an_invite_with_a_line_that_is_not_valid_names_the_line_and_opens_nothing() {
             "koshi: remote access stays off, and the port did not open: {} gives no remote listen \
              address that can be used: its `remote-listen` line is not valid: `desk:7654` is \
              not an IP address and port, such as `192.0.2.20:7654`; fix or delete that line. Run \
-             `koshi invite` once that is fixed. No code was made.\n",
+             `koshi invite` once that is fixed. No invite was made.\n",
             config_file_path.display()
         )),
         "{error_text}"

@@ -340,9 +340,12 @@ fn a_migration_run_again_keeps_the_invites_of_a_format_3_token_store() {
     let mut token_store = TokenStore::new();
     token_store
         .add_invite(
-            None,
-            TokenScope::HostWide,
-            None,
+            crate::remote_invites::InviteRequest {
+                invited_identity: None,
+                scope: TokenScope::HostWide,
+                grant_lifetime_duration: None,
+                tailscale_node_id: Some("nLaptop".to_string()),
+            },
             created_at,
             created_at + Duration::from_secs(600),
         )

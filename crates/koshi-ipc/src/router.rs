@@ -22,7 +22,7 @@
 //! A session server is a router client too, so a command issued inside one
 //! session that targets another travels the same way.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,9 +55,9 @@ pub const MIN_ROUTER_PROTOCOL_VERSION: u32 = CONTROL_PROTOCOL.minimum_version;
 
 /// The sentence a router refuses a request with between deciding to restart
 /// into a new build and the restart: a session lookup, a session creation, a
-/// remote attach and an open of the remote port from the decision on, and every
-/// request but a `Restart` once no request waits. The same router answers again
-/// once it has restarted.
+/// remote attach, an open of the remote port and a search for a Tailscale device
+/// from the decision on, and every request but a `Restart` once no request
+/// waits. The same router answers again once it has restarted.
 pub const ROUTER_RESTARTING_MESSAGE: &str =
     "the router is restarting into a new build; run the command again";
 
@@ -233,6 +233,9 @@ pub enum RouterRequestKind {
     /// invites wait, for an `expires_in` longer than
     /// [`MAX_TOKEN_LIFETIME_DURATION`](crate::remote_tokens::MAX_TOKEN_LIFETIME_DURATION),
     /// and for an end of the grant that the clock cannot represent.
+    ///
+    /// An invite with a `tailscale_node_id` takes the place of each invite for
+    /// that device that no device has used.
     CreateInvite {
         /// The name of the grant, in the words the operator typed, or `None`
         /// to take the name of the device that uses the invite.
@@ -242,6 +245,22 @@ pub enum RouterRequestKind {
         /// How long the grant works, counted from the use of the invite, or
         /// `None` when it never stops working.
         expires_in: Option<Duration>,
+        /// The node id of the one Tailscale device that may collect the invite,
+        /// as [`InvitedTailscaleDevice`] gives it, or `None` for an invite that a
+        /// code carries. Left off the wire when `None`; absent, it reads as
+        /// `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tailscale_node_id: Option<String>,
+    },
+    /// Find the Tailscale device that a person named for an invite. The router
+    /// runs the Tailscale of this machine once. Nothing changes.
+    ///
+    /// Refused, with a sentence for the person, when Tailscale gives no status or
+    /// runs in userspace mode, when the word names no device that may be used,
+    /// and when this machine has no name or no address in its tailnet.
+    FindTailscaleDevice {
+        /// A machine name, a whole DNS name or a Tailscale address.
+        device_word: String,
     },
     /// Remove every invite that no device has used, those that ended included.
     CancelInvites,
@@ -315,6 +334,7 @@ impl RouterRequestKind {
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
             RouterRequestKind::ListTokens { .. } => "ListTokens",
             RouterRequestKind::CreateInvite { .. } => "CreateInvite",
+            RouterRequestKind::FindTailscaleDevice { .. } => "FindTailscaleDevice",
             RouterRequestKind::CancelInvites => "CancelInvites",
             RouterRequestKind::RemoteStatus => "RemoteStatus",
             RouterRequestKind::OpenConfiguredRemotePort { .. } => "OpenConfiguredRemotePort",
@@ -359,6 +379,27 @@ pub struct SessionAddress {
     pub process_id: u32,
 }
 
+/// The Tailscale device that an invite is for, and how that device names this
+/// machine.
+///
+/// A field this build does not know is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitedTailscaleDevice {
+    /// The id that Tailscale gives the device.
+    pub tailscale_node_id: String,
+    /// The machine name of the device, such as `laptop`, or the address the
+    /// person typed for a device with no name.
+    pub device_name: String,
+    /// The login of the owner of the device, such as `bob@example.com`, or
+    /// `None` when Tailscale names none.
+    pub owner_login_name: Option<String>,
+    /// The name that `koshi join --remote` takes for this machine on that device:
+    /// the machine name when one person owns both, else the whole DNS name.
+    pub server_name: String,
+    /// The addresses of this machine in its tailnet, at least one.
+    pub server_ip_addresses: Vec<IpAddr>,
+}
+
 /// The answer to a control-plane request.
 ///
 /// A field this build does not know is ignored.
@@ -399,6 +440,8 @@ pub enum RouterResult {
         /// `Debug` and `Display` write it redacted.
         invite_secret: ConnectionToken,
     },
+    /// Answers [`RouterRequestKind::FindTailscaleDevice`].
+    TailscaleDeviceFound(Box<InvitedTailscaleDevice>),
     /// Answers [`RouterRequestKind::CancelInvites`]: no invite waits.
     InvitesCancelled {
         /// How many invites this call removed.
@@ -695,6 +738,7 @@ impl WireVariants for RouterRequestKind {
         "RevokeToken",
         "ListTokens",
         "CreateInvite",
+        "FindTailscaleDevice",
         "CancelInvites",
         "RemoteStatus",
         "OpenConfiguredRemotePort",
@@ -722,6 +766,7 @@ impl WireVariants for RouterResult {
         "Revoked",
         "Tokens",
         "InviteCreated",
+        "TailscaleDeviceFound",
         "InvitesCancelled",
         "RemoteStatus",
         "RemotePortOpen",
@@ -745,6 +790,7 @@ impl WireName for RouterResult {
             RouterResult::Revoked(_) => "Revoked",
             RouterResult::Tokens(_) => "Tokens",
             RouterResult::InviteCreated { .. } => "InviteCreated",
+            RouterResult::TailscaleDeviceFound(_) => "TailscaleDeviceFound",
             RouterResult::InvitesCancelled { .. } => "InvitesCancelled",
             RouterResult::RemoteStatus { .. } => "RemoteStatus",
             RouterResult::RemotePortOpen { .. } => "RemotePortOpen",

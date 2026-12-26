@@ -899,6 +899,10 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             invited_identity: None,
             scope: crate::remote_tokens::TokenScope::HostWide,
             expires_in: None,
+            tailscale_node_id: None,
+        },
+        RouterRequestKind::FindTailscaleDevice {
+            device_word: String::new(),
         },
         RouterRequestKind::CancelInvites,
         RouterRequestKind::RemoteStatus,
@@ -938,6 +942,13 @@ fn sample_router_results() -> Vec<RouterResult> {
         RouterResult::InviteCreated {
             invite_secret: ConnectionToken::from_secret("secret"),
         },
+        RouterResult::TailscaleDeviceFound(Box::new(crate::router::InvitedTailscaleDevice {
+            tailscale_node_id: String::new(),
+            device_name: String::new(),
+            owner_login_name: None,
+            server_name: String::new(),
+            server_ip_addresses: Vec::new(),
+        })),
         RouterResult::InvitesCancelled {
             cancelled_invite_count: 0,
         },

@@ -1,8 +1,8 @@
-//! Tests of the ports a test names before anything listens on them.
+//! Tests of the ports a test names before anything listens on them, and of the
+//! ports a listener gave back.
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 
 use super::*;
 
@@ -57,17 +57,30 @@ fn a_port_with_a_listener_on_one_address_is_not_free_at_every_address() {
     );
 }
 
+/// Run `check_ports` while four threads start one program after another, and give
+/// what it gives. The threads end when `check_ports` returns or panics.
+///
 /// A program that starts gets a copy of every open socket of this process until its
 /// own code runs.
 #[cfg(unix)]
-#[test]
-fn a_port_is_closed_and_binds_while_other_programs_start() {
+fn check_ports_while_programs_start<CheckResult>(
+    check_ports: impl FnOnce() -> CheckResult,
+) -> CheckResult {
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
 
+    /// Sets its flag when it drops.
+    struct StopOnDrop<'flag>(&'flag AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let should_stop = AtomicBool::new(false);
-    let mut unusable_ports = Vec::new();
     std::thread::scope(|scope| {
+        let _stop_on_drop = StopOnDrop(&should_stop);
         for _ in 0..4 {
             scope.spawn(|| {
                 while !should_stop.load(Ordering::Relaxed) {
@@ -75,6 +88,22 @@ fn a_port_is_closed_and_binds_while_other_programs_start() {
                 }
             });
         }
+        check_ports()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "the port is taken")]
+fn a_port_check_that_panics_stops_the_programs() {
+    check_ports_while_programs_start(|| panic!("the port is taken"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_port_is_closed_and_binds_while_other_programs_start() {
+    let unusable_ports = check_ports_while_programs_start(|| {
+        let mut unusable_ports = Vec::new();
         for _ in 0..500 {
             let loopback_address = find_unassigned_loopback_address();
             let is_closed = TcpStream::connect(loopback_address)
@@ -83,10 +112,43 @@ fn a_port_is_closed_and_binds_while_other_programs_start() {
                 unusable_ports.push(loopback_address.port());
             }
         }
-        should_stop.store(true, Ordering::Relaxed);
+        unusable_ports
     });
 
     assert_eq!(unusable_ports, Vec::<u16>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_released_address_binds_while_other_programs_start() {
+    check_ports_while_programs_start(|| {
+        for _ in 0..200 {
+            let released_address = find_unassigned_loopback_address();
+            drop(TcpListener::bind(released_address).expect("the port is free"));
+
+            let tcp_listener = bind_released_address(released_address);
+
+            assert_eq!(
+                tcp_listener
+                    .local_addr()
+                    .expect("the listener has an address"),
+                released_address
+            );
+        }
+    });
+}
+
+#[test]
+#[should_panic(expected = "was not given back")]
+fn a_held_address_is_not_given_back() {
+    let held_listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the operating system gives a port");
+
+    bind_released_address(
+        held_listener
+            .local_addr()
+            .expect("the listener has an address"),
+    );
 }
 
 #[test]

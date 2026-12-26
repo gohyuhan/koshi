@@ -27,7 +27,8 @@ use koshi_core::discovery::{ClientDiscovery, SessionOverview};
 use koshi_core::event::RejectReason;
 use koshi_core::ids::SessionId;
 use koshi_core::text::sanitize_reported_text;
-use koshi_host::host_addresses::{self, HostAddress};
+use koshi_host::host_addresses;
+use koshi_ipc::invite_addresses::list_host_addresses_for_listen_address;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{
     is_bound_to_configured_address, RemoteAddressSave, RemoteListenSetting, RemotePort,
@@ -480,31 +481,6 @@ pub(crate) fn is_router_on_named_address(
         }
         _ => false,
     }
-}
-
-/// The addresses of this machine a client on another machine can connect to
-/// when the remote listener serves on `remote_listen_address`.
-///
-/// `0.0.0.0` and `[::ffff:0.0.0.0]` give the IPv4 entries of
-/// `list_machine_addresses()`, and `[::]` its IPv6 entries, in the order it
-/// gives them. Every other address gives none and does not call
-/// `list_machine_addresses`. The command passes
-/// [`host_addresses::list_host_addresses`].
-///
-/// Example: `0.0.0.0:7654` on a machine with `192.0.2.20` and `2001:db8::20`
-/// gives `192.0.2.20`.
-fn list_host_addresses_for_listen_address(
-    remote_listen_address: SocketAddr,
-    list_machine_addresses: impl FnOnce() -> Vec<HostAddress>,
-) -> Vec<HostAddress> {
-    let listen_ip_address = remote_listen_address.ip().to_canonical();
-    if !listen_ip_address.is_unspecified() {
-        return Vec::new();
-    }
-    list_machine_addresses()
-        .into_iter()
-        .filter(|host_address| host_address.ip_address.is_ipv4() == listen_ip_address.is_ipv4())
-        .collect()
 }
 
 /// The scope a `--session` flag names: `None` when the flag is absent, else

@@ -908,8 +908,9 @@ pub enum CliCommand {
     /// Let one device in: print one code that works once, for 10 minutes. On the
     /// other machine, `koshi join --invite` takes it. Opens the port remote clients
     /// connect to, on the address koshi.kdl names. With no address named and no
-    /// port open, asks once, then saves the address in koshi.kdl. `--list`
-    /// shows who has access, and `--revoke` stops it.
+    /// port open, asks once, then saves the address in koshi.kdl. `--tailscale`
+    /// makes no code and lets one device of your tailnet in. `--list` shows who
+    /// has access, and `--revoke` stops it.
     Invite {
         /// The name `--list` shows for the device, and `--revoke` takes.
         /// Without it, the device is named after its host name.
@@ -931,16 +932,37 @@ pub enum CliCommand {
             default_value = DEFAULT_GRANT_EXPIRY_ARGUMENT
         )]
         grant_expiry: Expiry,
-        /// Cancel every code that no device has used, and make none.
+        /// Let this device of your tailnet in, and make no code. The device then
+        /// runs `koshi join --remote` with the name of this machine. Takes the
+        /// machine name of a device of yours, such as `laptop`, or its Tailscale
+        /// address. A device of another owner, or one with a tag, needs its whole
+        /// name, such as `laptop.example-tailnet.ts.net`.
+        #[arg(
+            long = "tailscale",
+            value_name = "DEVICE",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        tailscale_device_word: Option<String>,
+        /// Cancel every invite that no device has used, and make none.
         #[arg(
             long = "cancel",
-            conflicts_with_all = ["invited_identity", "session_reference", "grant_expiry"]
+            conflicts_with_all = [
+                "invited_identity",
+                "session_reference",
+                "grant_expiry",
+                "tailscale_device_word"
+            ]
         )]
         should_cancel: bool,
         /// List every grant this machine has made, and make no code.
         #[arg(
             long = "list",
-            conflicts_with_all = ["invited_identity", "grant_expiry", "should_cancel"]
+            conflicts_with_all = [
+                "invited_identity",
+                "grant_expiry",
+                "tailscale_device_word",
+                "should_cancel"
+            ]
         )]
         should_list: bool,
         /// Stop the access that NAME has, and make no code.
@@ -950,6 +972,7 @@ pub enum CliCommand {
             conflicts_with_all = [
                 "invited_identity",
                 "grant_expiry",
+                "tailscale_device_word",
                 "should_cancel",
                 "should_list"
             ]
@@ -965,6 +988,7 @@ pub enum CliCommand {
             conflicts_with_all = [
                 "invited_identity",
                 "grant_expiry",
+                "tailscale_device_word",
                 "should_cancel",
                 "revoked_identity"
             ]

@@ -50,7 +50,7 @@ use koshi_test_support::fixtures::{
     write_printing_program, write_viewer_tool_directory, NO_SUCH_PROCESS_ID,
 };
 use koshi_test_support::tcp_link::build_tcp_link_halves;
-use koshi_test_support::tcp_port::find_unassigned_loopback_address;
+use koshi_test_support::tcp_port::{bind_released_address, find_unassigned_loopback_address};
 
 #[test]
 fn unreadable_existing_certificate_is_kept_for_recovery() {
@@ -6921,6 +6921,7 @@ fn build_invite_request(invited_identity: &str) -> RouterRequestKind {
         invited_identity: Some(invited_identity.to_string()),
         scope: TokenScope::HostWide,
         expires_in: None,
+        tailscale_node_id: None,
     }
 }
 
@@ -7429,7 +7430,7 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 
 /// Open the real remote listener on a loopback port, trying up to
 /// [`MAX_ADDRESS_ATTEMPT_COUNT`] ports, and hand it back.
-fn open_test_remote_listener(
+pub(super) fn open_test_remote_listener(
     certificate_file: &CertificateFile,
     router_events_sender: &Sender<RouterEvent>,
 ) -> ServingRemoteListener {
@@ -8971,7 +8972,7 @@ fn opening_another_address_moves_the_listener_and_keeps_an_accepted_connection()
         first_port.certificate_fingerprint
     );
     assert_serves(&remote_state, Some(&second_port));
-    TcpListener::bind(first_address).expect("the first port is free once the answer is given");
+    bind_released_address(first_address);
     // A closed connection reads its end at once.
     accepted_stream
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -9157,7 +9158,7 @@ fn the_default_port_opens_or_a_free_port_does_while_another_socket_holds_it() {
     TcpStream::connect(serving_listener.listen_address).expect("the free port answers");
     let free_address = serving_listener.listen_address;
     drop(serving_listener);
-    TcpListener::bind(free_address).expect("the drop gave the port back");
+    bind_released_address(free_address);
 }
 
 /// Write `config_text` as the `koshi.kdl` in `config_directory`, and hand back
@@ -9772,6 +9773,95 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
         RemoteListenSetting::Address(open_address)
     );
     assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
+}
+
+#[test]
+fn a_search_for_a_tailscale_device_holds_up_a_restart_until_it_is_answered() {
+    let runtime_directory = build_test_runtime_directory();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_no_remote_state();
+    // The end of the last commit wakes the loop.
+    remote_state.file_service_write_context =
+        crate::file_service::write::create_write_context(None, router_events_sender.clone());
+    let router_request_gate = Arc::new(RouterRequestGate::default());
+    let admitted_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let loop_events_sender = router_events_sender.clone();
+    let loop_thread = std::thread::spawn(move || {
+        run_dispatch_loop(
+            runtime_directory.path(),
+            None,
+            &build_unread_executable_watch(),
+            None,
+            &loop_events_sender,
+            &router_events_receiver,
+            &router_request_gate,
+            TEST_IDLE_EXIT_DURATION,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut RouterSessions::from_session_registry(SessionRegistry::new()),
+            &mut remote_state,
+        )
+    });
+
+    let search_result = serve_find_tailscale_device(
+        &router_events_sender,
+        &admitted_connection,
+        "laptop",
+        || {
+            router_events_sender
+                .send(RouterEvent::RestartDue)
+                .expect("the loop runs");
+            std::thread::sleep(TEST_IDLE_EXIT_DURATION * 5);
+            assert!(!loop_thread.is_finished(), "the restart waits");
+            // A second search meets the due restart, and does not ask Tailscale.
+            assert_eq!(
+                serve_find_tailscale_device(
+                    &router_events_sender,
+                    &admitted_connection,
+                    "laptop",
+                    || panic!("a due restart asks no Tailscale"),
+                ),
+                Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()))
+            );
+            Err(TailscaleStatusError::NotInstalled)
+        },
+    );
+
+    assert_eq!(
+        search_result,
+        Some(build_refused_result(format!(
+            "{}. To let the device in with a code instead, run `koshi invite`",
+            TailscaleStatusError::NotInstalled
+        )))
+    );
+    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
+}
+
+#[test]
+fn a_search_for_a_tailscale_device_meets_the_request_gate_before_tailscale() {
+    let router_request_gate = Arc::new(RouterRequestGate::default());
+    let admitted_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let search_for_device = || {
+        serve_find_tailscale_device(
+            &router_events_sender,
+            &admitted_connection,
+            "laptop",
+            || panic!("a refused search asks no Tailscale"),
+        )
+    };
+
+    router_request_gate.start_refusing_requests();
+    assert_eq!(
+        search_for_device(),
+        Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()))
+    );
+    router_request_gate.close_once_connections_end(Instant::now());
+    assert_eq!(search_for_device(), None);
+    assert!(router_events_receiver.try_recv().is_err());
 }
 
 #[test]
