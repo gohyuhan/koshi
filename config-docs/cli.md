@@ -2181,6 +2181,10 @@ ends, so panes that started before the update keep their old `PATH` entry.
 
 ### Opening files and links
 
+Ctrl+click a file path in the focused pane of a session on another machine to
+open that file on your own machine
+([koshi.md](koshi.md#opening-a-file-with-ctrlclick)).
+
 `koshi open <path or url>...` in a pane opens each target on the terminal
 attached to that session, in order. It exits 0 when that terminal opened every
 target. Otherwise it exits 1 and prints the reason of the first failure.

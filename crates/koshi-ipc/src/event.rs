@@ -62,6 +62,9 @@
 //! [`RoundTripAnswer`](crate::event::SessionEvent::RoundTripAnswer) answers one
 //! [`IpcRequestKind::MeasureRoundTrip`](crate::protocol::IpcRequestKind::MeasureRoundTrip)
 //! request of the client.
+//! [`PaneLinkFound`](crate::event::SessionEvent::PaneLinkFound) answers one
+//! [`IpcRequestKind::FindPaneLink`](crate::protocol::IpcRequestKind::FindPaneLink)
+//! request of the client.
 
 use std::time::SystemTime;
 
@@ -324,6 +327,14 @@ pub enum SessionEvent {
         /// The `request_id` of the answered request.
         request_id: u64,
     },
+    /// The answer to the client's
+    /// [`FindPaneLink`](crate::protocol::IpcRequestKind::FindPaneLink).
+    PaneLinkFound {
+        /// The `request_id` of the answered request.
+        request_id: u64,
+        /// What the requested cell names.
+        pane_link: crate::protocol::PaneLink,
+    },
     /// Run `action_reference`, a viewer-local action, as this client's key
     /// would run it in the client's current mode, then send one
     /// [`ClientActionAnswer`](crate::protocol::IpcRequestKind::ClientActionAnswer)
@@ -449,6 +460,7 @@ impl SessionEvent {
             SessionEvent::CommandRejected { .. } => "CommandRejected",
             SessionEvent::Pong => "Pong",
             SessionEvent::RoundTripAnswer { .. } => "RoundTripAnswer",
+            SessionEvent::PaneLinkFound { .. } => "PaneLinkFound",
             SessionEvent::ClientActionRequested { .. } => "ClientActionRequested",
             SessionEvent::DownloadOffered { .. } => "DownloadOffered",
             SessionEvent::DownloadOfferWithdrawn { .. } => "DownloadOfferWithdrawn",
@@ -485,6 +497,7 @@ impl WireVariants for SessionEvent {
         "CommandRejected",
         "Pong",
         "RoundTripAnswer",
+        "PaneLinkFound",
         "ClientActionRequested",
         "DownloadOffered",
         "DownloadOfferWithdrawn",

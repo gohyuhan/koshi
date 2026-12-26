@@ -278,6 +278,7 @@ mod local_echo;
 /// sent.
 pub mod paint;
 mod pane_download;
+mod pane_link_click;
 mod paste_upload;
 mod remote_action_question;
 mod viewer_config_watch;
@@ -2360,6 +2361,11 @@ enum Incoming {
         /// added.
         trust_failure_detail: Option<String>,
     },
+    /// A session file that a person clicked did not open.
+    ClickedFileOpenFailed {
+        /// Why it did not open, for that person.
+        failure_text: String,
+    },
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
     Painted {
@@ -2599,6 +2605,14 @@ struct Uplink {
     /// The numbers of the inputs sent, and the typed text drawn before the
     /// session's frame arrives.
     local_echo: LocalEcho,
+    /// Whether a Ctrl+click asks the session for the file under it: the client
+    /// is attached from another machine with a grant for the whole session
+    /// machine.
+    can_find_pane_links: bool,
+    /// The Ctrl+click that waits for the session's answer. While it waits, the
+    /// mouse actions of a pass stay in the pile at the pass's end. A new
+    /// connection starts with none.
+    waiting_link_click: Option<pane_link_click::WaitingLinkClick>,
 }
 
 /// One item the writer thread writes: a numbered JSON request, or one viewer
@@ -2841,8 +2855,8 @@ impl Uplink {
     /// target, the local input mode and the machine-action consent this link
     /// last named become `sent_placement_preview_target`,
     /// `is_sent_viewer_local_input_mode_on` and `sent_viewer_consent`, the
-    /// ones the new connection's Attach named, and the link has reported no
-    /// terminal focus. The action table stays.
+    /// ones the new connection's Attach named, the link has reported no
+    /// terminal focus, and no click waits for a link. The action table stays.
     fn start_connection(
         &mut self,
         uplink_writer: UplinkWriter,
@@ -2856,6 +2870,7 @@ impl Uplink {
         self.is_sent_viewer_local_input_mode_on = is_sent_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
         self.sent_is_terminal_focused = None;
+        self.waiting_link_click = None;
         self.local_echo.reset_connection();
     }
 
@@ -4362,6 +4377,8 @@ fn attach_once(
             matches!(home, Home::Remote { .. }),
             client.get_client_config().local_echo,
         ),
+        can_find_pane_links: client_origin.has_whole_machine_grant(),
+        waiting_link_click: None,
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     let saved_server = find_home_saved_server(home);
@@ -4699,7 +4716,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 select_earliest_duration(
                     select_earliest_duration(
                         client.compute_next_key_wakeup(current_time),
-                        client.compute_next_mouse_wakeup(current_time),
+                        select_earliest_duration(
+                            client.compute_next_mouse_wakeup(current_time),
+                            uplink.compute_next_link_click_wakeup(current_time),
+                        ),
                     ),
                     select_earliest_duration(
                         uplink.paste_upload.compute_next_wakeup(current_time),
@@ -5058,6 +5078,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 );
                             }
                             sent_border_moves.clear();
+                            uplink.waiting_link_click = None;
                             client.prepare_placement_reconciliation();
                             client.forget_sent_floating_pane_move();
                             apply_session_notification_queue(
@@ -5220,6 +5241,20 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 options,
                             );
                         }
+                        // The session looked a Ctrl+click up. A file opens on
+                        // this machine, and the program gets no click.
+                        Ok(SessionEvent::PaneLinkFound {
+                            request_id,
+                            pane_link,
+                        }) => {
+                            if let Some(clicked_file) =
+                                uplink.take_clicked_file(request_id, pane_link)
+                            {
+                                pending_mouse_actions.clear();
+                                client.forget_left_press();
+                                viewer_open_requests.open_clicked_file(client, home, clicked_file);
+                            }
+                        }
                         // A pane asked this terminal to read its clipboard.
                         Ok(SessionEvent::ClipboardReadRequested {
                             clipboard_read_request_id,
@@ -5320,6 +5355,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             outcome,
                         });
                     }
+                }
+                Incoming::ClickedFileOpenFailed { failure_text } => {
+                    pane_link_click::post_clicked_file_failure(client, &failure_text);
                 }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
@@ -5471,6 +5509,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 );
             }
             client_id = attach_answer.client_id;
+            uplink.can_find_pane_links = attach_answer.client_origin.has_whole_machine_grant();
             connection_token = joined_session.connection_token;
             resume_token = attach_answer.resume_token;
             client.set_client_id(client_id);
@@ -5546,6 +5585,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         }
         uplink.expire_paste_upload_timers(client, current_time);
         uplink.expire_download_timers(client, current_time);
+        uplink.expire_link_click(current_time);
         // The input timers run at the clock only once every input event the
         // input thread read has reached this loop.
         if let Some(input_judge_time) = client.get_input_read_clock().find_input_judge_time() {
@@ -5603,7 +5643,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             &mut pending_mouse_actions,
             client.take_mouse_capture_release().into_iter().collect(),
         );
-        flush_mouse_round(uplink, &mut sent_border_moves, &mut pending_mouse_actions);
+        if uplink.waiting_link_click.is_none() {
+            flush_mouse_round(uplink, &mut sent_border_moves, &mut pending_mouse_actions);
+        }
         // The last request of the pass reports the last painted update it
         // applied.
         if let Some(update_sequence) = applied_update_sequence {
@@ -5703,6 +5745,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady
         | Incoming::ViewerOpenFinished { .. }
+        | Incoming::ClickedFileOpenFailed { .. }
         | Incoming::ViewerSocketFrame { .. }
         | Incoming::ViewerSocketLocalBytes { .. }
         | Incoming::ViewerSocketLocalEnded { .. }
@@ -7036,6 +7079,9 @@ fn run_without_link<B: Backend, W: Write>(
                 ..
             } => {
                 viewer_open_request::post_trust_failure(client, trust_failure_detail.as_deref());
+            }
+            Incoming::ClickedFileOpenFailed { failure_text } => {
+                pane_link_click::post_clicked_file_failure(client, &failure_text);
             }
             Incoming::PasteUpload(paste_upload_event) => {
                 uplink.handle_paste_upload_event(client, paste_upload_event);
@@ -8851,7 +8897,9 @@ fn expire_input_timers(
 /// - Any other mouse event adds what the viewer decided to
 ///   `pending_mouse_actions` ([`handle_mouse_event`]), which the pass writes at
 ///   its end. Before the first paint, `mouse_frame` is `None`, and a mouse
-///   event changes nothing.
+///   event changes nothing. A Ctrl+click that may name a file of the session's
+///   machine writes the held mouse actions as one round and asks the session
+///   ([`pane_link_click`]); its own actions stay held until the answer.
 /// - After each mouse event that one of the three paths above took, the viewer
 ///   finds the hovered pane and the placement handle hover at the event's cell
 ///   ([`Client::update_pointer_hover`]).
@@ -8861,7 +8909,8 @@ fn expire_input_timers(
 ///   ([`Uplink::send_terminal_focus`]).
 /// - Every other event writes the held mouse actions as one round, then sends
 ///   its own requests
-///   ([`process_runtime_input_with_cell_size`]).
+///   ([`process_runtime_input_with_cell_size`]). A key release writes no round
+///   while a Ctrl+click waits for its link.
 ///
 /// Example: a left press on floating pane `B`, then `Tab` in floating pane
 /// move mode, in one pass, write the round with `FocusPane` for `B`, then the
@@ -8907,6 +8956,9 @@ fn handle_terminal_input_event(
                 let Some(mouse_frame) = mouse_frame else {
                     continue;
                 };
+                if uplink.is_link_click_ended_by_mouse(mouse_input) {
+                    flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                }
                 if let Some(mouse_actions) =
                     client.handle_keybinding_hint_popup_mouse(mouse_input, mouse_frame)
                 {
@@ -8931,6 +8983,16 @@ fn handle_terminal_input_event(
                     flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
                     uplink.submit_placement_input_action(client, placement_input_action, None);
                 } else {
+                    let link_click_cell =
+                        if uplink.can_find_pane_links && uplink.waiting_link_click.is_none() {
+                            client.find_link_click_cell(mouse_input, mouse_frame)
+                        } else {
+                            None
+                        };
+                    if let Some((pane_id, grid_position)) = link_click_cell {
+                        flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                        uplink.send_link_click(pane_id, grid_position, mouse_input, Instant::now());
+                    }
                     handle_mouse_event(
                         client,
                         mouse_frame,
@@ -8950,7 +9012,9 @@ fn handle_terminal_input_event(
                 uplink.send_terminal_focus(is_terminal_focused);
             }
             other_runtime_event => {
-                flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                if !uplink.is_link_click_kept_by_event(&other_runtime_event) {
+                    flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                }
                 if process_runtime_input_with_cell_size(
                     client,
                     uplink,
@@ -9218,11 +9282,15 @@ fn rebase_border_moves(
 /// that is recorded in `sent_border_moves` under the `request_id` it went out with. A move
 /// left with no cells to travel is dropped after the fold: the fold sees it
 /// and keeps it as the newest of the border's moves.
+///
+/// A Ctrl+click that waits for its link ([`pane_link_click`]) stops waiting:
+/// its actions are in the pile.
 fn flush_mouse_round(
     uplink: &mut Uplink,
     sent_border_moves: &mut Vec<SentBorderMove>,
     pending_mouse_actions: &mut Vec<MouseAction>,
 ) {
+    uplink.waiting_link_click = None;
     if pending_mouse_actions.is_empty() {
         return;
     }

@@ -477,6 +477,13 @@ pub enum Delivery {
         /// How the viewer opens them.
         options: koshi_ipc::protocol::ViewerOpenOptions,
     },
+    /// The answer to the subscriber's client's link lookup `request_id`.
+    PaneLinkFound {
+        /// The `request_id` of the answered request.
+        request_id: u64,
+        /// What the requested cell names.
+        pane_link: koshi_ipc::protocol::PaneLink,
+    },
     /// Ask the subscriber's client to read its clipboard and answer under
     /// `clipboard_read_request_id`.
     ClipboardReadRequested {

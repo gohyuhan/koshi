@@ -1622,8 +1622,8 @@ fn serve_connection(
             // a placement preview target, a local input mode report, a
             // consent change, a terminal focus report, a placement confirm, a
             // ping, a round trip request, an attach answer receipt, a paint
-            // report, a viewer action answer, a forward start answer and a
-            // download decline belong on
+            // report, a viewer action answer, a forward start answer, a pane
+            // link lookup and a download decline belong on
             // an attached client's connection, which the `Attach` arm above
             // hands to `stream_events`. On this control path they name no
             // client and close the connection.
@@ -1647,6 +1647,7 @@ fn serve_connection(
             | IpcRequestKind::OpenOnViewerAnswer { .. }
             | IpcRequestKind::ViewerSocketAnswer { .. }
             | IpcRequestKind::ClipboardReadAnswer { .. }
+            | IpcRequestKind::FindPaneLink { .. }
             | IpcRequestKind::DeclineDownload { .. } => return,
             IpcRequestKind::OfferDownload {
                 download_id,
@@ -2063,32 +2064,6 @@ fn serve_connection(
                     answer_result,
                 }
             }
-            IpcRequestKind::FindPaneLink {
-                pane_id,
-                line_index,
-                column_index,
-            } => {
-                let dispatch_response = request_dispatcher_response(
-                    &served_connection.intake,
-                    inbox_sender,
-                    &mut connection,
-                    request_id,
-                    |response_sender| RuntimeEvent::IpcFindPaneLink {
-                        caller_origin: handshake.get_client_origin(),
-                        pane_id,
-                        line_index,
-                        column_index,
-                        response_sender,
-                    },
-                );
-                let Some(answer_result) = dispatch_response else {
-                    return;
-                };
-                IpcResponse {
-                    request_id,
-                    answer_result,
-                }
-            }
             IpcRequestKind::ClipboardCopy {
                 pane_id,
                 clipboard_targets,
@@ -2161,7 +2136,9 @@ fn serve_connection(
 /// viewport holds more
 /// than [`MAX_VIEWPORT_CELL_COUNT`] cells is read and dropped, and the client
 /// keeps the viewport it had. A `Ping` is read and dropped: nothing crosses for
-/// it, and nothing answers it. A `MeasureRoundTrip` reaches the writing thread,
+/// it, and nothing answers it. A `FindPaneLink` crosses to the dispatcher, and
+/// the writing half answers it with one [`SessionEvent::PaneLinkFound`]
+/// carrying its `request_id`. A `MeasureRoundTrip` reaches the writing thread,
 /// which writes one [`SessionEvent::RoundTripAnswer`] carrying its
 /// `request_id` before the next delivery. A `PaintedUpdate` reaches the writing thread as
 /// the client's paint report
@@ -2802,6 +2779,17 @@ fn stream_events(
                 clipboard_read_request_id,
                 outcome,
             },
+            IpcRequestKind::FindPaneLink {
+                pane_id,
+                line_index,
+                column_index,
+            } => RuntimeEvent::FindPaneLink {
+                client_id,
+                request_id: incoming_request.request_id,
+                pane_id,
+                line_index,
+                column_index,
+            },
             IpcRequestKind::DeclineDownload {
                 download_id,
                 receive_failure,
@@ -2847,7 +2835,6 @@ fn stream_events(
             | IpcRequestKind::Attach { .. }
             | IpcRequestKind::OpenOnViewer { .. }
             | IpcRequestKind::ClipboardRead { .. }
-            | IpcRequestKind::FindPaneLink { .. }
             | IpcRequestKind::Discovery
             | IpcRequestKind::Layout { .. }
             | IpcRequestKind::RecentEvents

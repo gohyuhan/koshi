@@ -59,22 +59,6 @@ fn a_file_symlink_and_dot_dot_open_the_canonical_file() {
 
 #[cfg(unix)]
 #[test]
-fn a_non_utf8_folder_is_refused() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    let test_directory = tempfile::tempdir().expect("a temporary folder");
-    let non_utf8_path = test_directory
-        .path()
-        .join(OsString::from_vec(b"bad\xff".to_vec()))
-        .join("report.pdf");
-
-    let refusal = build_path_names(&non_utf8_path).expect_err("a refusal");
-    assert!(refusal.contains("is not valid UTF-8"), "{refusal}");
-}
-
-#[cfg(unix)]
-#[test]
 fn a_local_open_runs_the_host_opener_for_urls_and_files() {
     let test_directory = tempfile::tempdir().expect("a temporary folder");
     let opener_path = test_directory.path().join(if cfg!(target_os = "macos") {
@@ -305,15 +289,5 @@ fn a_socket_target_is_not_a_file_or_a_folder() {
     assert_eq!(
         failure_detail,
         format!("{} is not a file or a folder", socket_path.display())
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn a_windows_path_with_a_prefix_other_than_a_drive_name_is_refused() {
-    let path = Path::new("\\\\server\\share\\report.pdf");
-    assert_eq!(
-        build_path_names(path),
-        Err(format!("{} has an unsupported path prefix", path.display()))
     );
 }

@@ -177,6 +177,41 @@ Example: a `40`-column pane pinned at column `20` of a `50`-column pane area is
 drawn at column `10`. Its right border dragged 3 columns left makes it `37`
 columns wide, drawn at column `13`.
 
+### Opening a file with Ctrl+click
+
+When your session runs on another machine, Ctrl+click a file path in the
+focused pane to open that file on your own machine. koshi opens it through the
+session folder, in the app that your machine opens that file type with.
+
+Example: you are on your laptop, and a pane of `desk` shows
+`src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`
+opens on your laptop. The app opens the file at its start, not at line 42.
+
+- A path may be absolute, start with `~/`, or start at the pane's working
+  directory. A line and a column may follow it, such as `src/main.rs:42:7`. On
+  a Windows session machine, `C:\src\main.rs:42` works too.
+- A link that a program prints with `OSC 8` and a `file://` address of the
+  session machine opens the same way.
+- When the text you click does not show the name of the file, koshi asks first:
+  `Open run.sh of desk? The text you clicked does not show this name. The file is
+  /home/user/run.sh`. `Open` opens it, and `Deny` opens nothing. This happens when
+  a link's text says something else, when a symbolic link leads to a file of
+  another name, and when you click a part that has another color than the name,
+  such as the line number that `rg` prints.
+- The path must name a file that exists. A folder, and a path in a pane whose
+  shell runs on a third machine over ssh, do not open.
+- When the click names no file, the program in the pane gets the click. koshi
+  holds the click until the session answers, and for 5 seconds at most. A key
+  press, a paste or another click sends it at once.
+- Hold Ctrl alone. Ctrl+Shift+click, and a click in a pane that is not focused,
+  open nothing.
+- The click works with any `allow-remote-actions`. Your access must open the
+  whole session machine: a terminal that joined with access to one session
+  opens nothing.
+- A Windows machine shows no session folder. There the click posts `this
+  Windows machine shows no folder of desk; koshi download
+  /home/user/report.pdf in the pane brings a copy`.
+
 ## `copy`
 
 Each terminal reads this for itself: the copy is made where the selection was

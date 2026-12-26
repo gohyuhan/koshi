@@ -696,18 +696,6 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
         IpcResult::ClipboardRead(ClipboardReadOutcome::Text {
             clipboard_text: String::new(),
         }),
-        IpcResult::PaneLink(PaneLink::SessionPath {
-            path_names: vec![
-                "home".to_string(),
-                "user".to_string(),
-                "notes.txt".to_string(),
-            ],
-            file_uri: "file://host/home/user/notes.txt".to_string(),
-            location: Some(PaneLinkLocation {
-                line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
-                column_number: std::num::NonZeroU32::new(4),
-            }),
-        }),
     ]
 }
 
@@ -4076,12 +4064,12 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
 }
 
 #[test]
-fn find_pane_link_round_trips_no_link_uri_and_session_path_answers() {
+fn a_find_pane_link_request_keeps_a_row_past_the_32_bit_range() {
     let find_request = IpcRequest {
         request_id: 61,
         request_kind: IpcRequestKind::FindPaneLink {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            line_index: 3,
+            line_index: 4_294_967_296,
             column_index: 9,
         },
     };
@@ -4090,83 +4078,62 @@ fn find_pane_link_round_trips_no_link_uri_and_session_path_answers() {
         json!({
             "FindPaneLink": {
                 "pane_id": "00000000-0000-0000-0000-000000000001",
-                "line_index": 3,
+                "line_index": 4_294_967_296_u64,
                 "column_index": 9,
             }
         })
     );
     assert_eq!(round_trip_wire_message(&find_request), find_request);
+}
 
-    let no_link = IpcResult::PaneLink(PaneLink::NoLink);
-    assert_eq!(
-        serde_json::to_value(&no_link).expect("result encodes"),
-        json!({ "PaneLink": "NoLink" })
-    );
-    assert_eq!(round_trip_wire_message(&no_link), no_link);
-
-    let uri = IpcResult::PaneLink(PaneLink::Uri {
-        uri: "https://example.com/docs".to_string(),
-    });
-    assert_eq!(
-        serde_json::to_value(&uri).expect("result encodes"),
-        json!({ "PaneLink": { "Uri": { "uri": "https://example.com/docs" } } })
-    );
-    assert_eq!(round_trip_wire_message(&uri), uri);
-
-    let path_without_location = IpcResult::PaneLink(PaneLink::SessionPath {
+#[test]
+fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
+    let build_session_path = |location: Option<PaneLinkLocation>| PaneLink::SessionPath {
         path_names: vec![
             "home".to_string(),
             "user".to_string(),
             "notes.txt".to_string(),
         ],
         file_uri: "file://host/home/user/notes.txt".to_string(),
-        location: None,
-    });
-    let path_json = serde_json::to_value(&path_without_location).expect("result encodes");
-    assert_eq!(
-        path_json,
-        json!({
-            "PaneLink": {
-                "SessionPath": {
-                    "path_names": ["home", "user", "notes.txt"],
-                    "file_uri": "file://host/home/user/notes.txt",
-                }
-            }
-        })
-    );
-    assert_eq!(
-        round_trip_wire_message(&path_without_location),
-        path_without_location
-    );
-
-    let path_with_location = IpcResult::PaneLink(PaneLink::SessionPath {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            "notes.txt".to_string(),
-        ],
-        file_uri: "file://host/home/user/notes.txt".to_string(),
-        location: Some(PaneLinkLocation {
-            line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
-            column_number: Some(std::num::NonZeroU32::new(4).expect("nonzero column")),
-        }),
-    });
-    assert_eq!(
-        serde_json::to_value(&path_with_location).expect("result encodes"),
-        json!({
-            "PaneLink": {
-                "SessionPath": {
-                    "path_names": ["home", "user", "notes.txt"],
-                    "file_uri": "file://host/home/user/notes.txt",
-                    "location": { "line_number": 12, "column_number": 4 },
-                }
-            }
-        })
-    );
-    assert_eq!(
-        round_trip_wire_message(&path_with_location),
-        path_with_location
-    );
+        is_name_shown: location.is_some(),
+        location,
+    };
+    let location = PaneLinkLocation {
+        line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
+        column_number: std::num::NonZeroU32::new(4),
+    };
+    for (pane_link, expected_json) in [
+        (PaneLink::NoLink, json!("NoLink")),
+        (
+            PaneLink::Uri {
+                uri: "https://example.com/docs".to_string(),
+            },
+            json!({ "Uri": { "uri": "https://example.com/docs" } }),
+        ),
+        (
+            build_session_path(None),
+            json!({ "SessionPath": {
+                "path_names": ["home", "user", "notes.txt"],
+                "file_uri": "file://host/home/user/notes.txt",
+                "is_name_shown": false,
+            } }),
+        ),
+        (
+            build_session_path(Some(location)),
+            json!({ "SessionPath": {
+                "path_names": ["home", "user", "notes.txt"],
+                "file_uri": "file://host/home/user/notes.txt",
+                "location": { "line_number": 12, "column_number": 4 },
+                "is_name_shown": true,
+            } }),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&pane_link).expect("the link encodes"),
+            expected_json
+        );
+        assert_eq!(round_trip_wire_message(&pane_link), pane_link);
+    }
 }
 
 #[test]

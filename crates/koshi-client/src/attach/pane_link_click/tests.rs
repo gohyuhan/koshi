@@ -1,0 +1,876 @@
+//! Tests for a Ctrl+click on a session file: which press asks the session, which
+//! events end the wait, what each answer does with the click, and the text of a
+//! file that did not open.
+
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Mutex;
+use std::thread;
+
+use koshi_core::geometry::Point;
+use koshi_core::ids::{ClientId, SessionId};
+use koshi_core::key::BindingModifierFlags;
+use koshi_core::mouse::{MouseButton, MouseTracking, ScrollDirection};
+use koshi_core::notification::NotificationQueueOwner;
+use koshi_ipc::event::SessionEvent;
+use koshi_ipc::protocol::{
+    ConnectionToken, IpcRequest, ViewerConsent, ViewerOpenOptions, ViewerOpenOutcome,
+    ViewerOpenTarget, WireMouseAction,
+};
+use koshi_renderer::snapshot::{MouseFrame, MousePane, PaneSnapshot};
+use koshi_test_support::fixtures::build_fixed_epoch_notification_queue;
+
+use super::*;
+use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
+use crate::attach::tests::{
+    build_input_incoming, build_joined_answer, build_plain_chord, build_saved_remote_home,
+    build_session_event_incoming, build_test_screen, build_test_server_handle, build_test_uplink,
+    TEXT_ONLY_ATTACH_SETTINGS,
+};
+use crate::attach::viewer_open_request::ViewerOpenTargetOpener;
+use crate::attach::{
+    build_incoming_channel, handle_terminal_input_event, run_attachment_with_host_tools, terminal,
+    AttachmentEnding, Home, Incoming, UplinkWriter,
+};
+use crate::mouse::tests::{
+    build_mouse_frame, build_plain_mouse_pane, build_render_snapshot_from_mouse_frame,
+    get_content_cell,
+};
+use crate::mouse::MouseAction;
+use crate::terminal::TerminalInput;
+use crate::tests::{build_input_read_stamp, build_key_input_for_chord, build_test_client};
+
+/// The longest a test waits for a request of the loop. It is shorter than
+/// [`LINK_ANSWER_WAIT_DURATION`], so no wait here sees the end of that time.
+const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(4);
+
+/// The absolute row of the top row of every pane here.
+const VIEW_TOP_ROW_INDEX: u64 = 940;
+
+/// A terminal attached with a whole-machine grant that shows two panes whose
+/// programs read the mouse. The first pane is focused.
+struct LinkClickTest {
+    client: Client,
+    uplink: Uplink,
+    request_receiver: Receiver<IpcRequest>,
+    mouse_frame: MouseFrame,
+    pending_mouse_actions: Vec<MouseAction>,
+}
+
+impl LinkClickTest {
+    fn new() -> Self {
+        let build_reporting_pane = || MousePane {
+            view_top_row_index: VIEW_TOP_ROW_INDEX,
+            mouse_tracking: MouseTracking::AnyMotion,
+            ..build_plain_mouse_pane(PaneId::new())
+        };
+        let mouse_panes = [build_reporting_pane(), build_reporting_pane()];
+        let (request_sender, request_receiver) = mpsc::channel();
+        let mut uplink = build_test_uplink(request_sender);
+        uplink.can_find_pane_links = true;
+        LinkClickTest {
+            client: build_test_client(),
+            uplink,
+            request_receiver,
+            mouse_frame: build_mouse_frame(&mouse_panes, Some(mouse_panes[0].pane_id)),
+            pending_mouse_actions: Vec::new(),
+        }
+    }
+
+    fn get_focused_pane_id(&self) -> PaneId {
+        self.mouse_frame.mouse_panes[0].pane_id
+    }
+
+    /// A left press with Ctrl on a cell of the focused pane: row 1, column 1.
+    fn build_link_click(&self) -> MouseInput {
+        MouseInput {
+            mouse_kind: MouseKind::Press(MouseButton::Left),
+            position: get_content_cell(&self.mouse_frame, 0),
+            modifier_flags: BindingModifierFlags::CTRL,
+        }
+    }
+
+    fn handle_event(&mut self, runtime_event: RuntimeEvent) {
+        let _ = handle_terminal_input_event(
+            &mut self.client,
+            &mut self.uplink,
+            &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+            Some(&self.mouse_frame),
+            TerminalInput {
+                runtime_events: vec![runtime_event],
+                read_stamp: build_input_read_stamp(Instant::now()),
+            },
+            &mut Vec::new(),
+            &mut self.pending_mouse_actions,
+        );
+    }
+
+    fn handle_mouse(&mut self, mouse_input: MouseInput) {
+        let client_id = self.client.get_client_id();
+        self.handle_event(RuntimeEvent::MouseInput {
+            client_id,
+            mouse_input,
+        });
+    }
+
+    /// The requests sent since the last call, oldest first.
+    fn take_sent_request_kinds(&self) -> Vec<IpcRequestKind> {
+        self.request_receiver
+            .try_iter()
+            .map(|ipc_request| ipc_request.request_kind)
+            .collect()
+    }
+
+    /// The report of the link click's press to the program.
+    fn build_forwarded_press(&self) -> WireMouseAction {
+        build_forwarded_click_part(
+            self.get_focused_pane_id(),
+            MouseKind::Press(MouseButton::Left),
+        )
+    }
+}
+
+/// The report of `mouse_kind` with Ctrl, at the cell of the link click, to the
+/// program in `pane_id`.
+fn build_forwarded_click_part(pane_id: PaneId, mouse_kind: MouseKind) -> WireMouseAction {
+    WireMouseAction::Forward {
+        pane_id,
+        mouse_kind,
+        modifier_flags: BindingModifierFlags::CTRL,
+        pane_local_cell: Point { column: 1, row: 1 },
+    }
+}
+
+fn build_key_event(client: &Client, key_event_kind: KeyEventKind) -> RuntimeEvent {
+    let mut key_input = build_key_input_for_chord(build_plain_chord('a'));
+    key_input.key_event_kind = key_event_kind;
+    RuntimeEvent::KeyInput {
+        client_id: client.get_client_id(),
+        key_input,
+    }
+}
+
+fn build_source_file_link() -> PaneLink {
+    PaneLink::SessionPath {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            "main.rs".to_string(),
+        ],
+        file_uri: "file://desk/home/user/main.rs".to_string(),
+        location: None,
+        is_name_shown: true,
+    }
+}
+
+fn build_source_clicked_file() -> ClickedFile {
+    ClickedFile {
+        path_names: vec![
+            "home".to_string(),
+            "user".to_string(),
+            "main.rs".to_string(),
+        ],
+        file_uri: "file://desk/home/user/main.rs".to_string(),
+        is_name_shown: true,
+    }
+}
+
+#[test]
+fn a_ctrl_click_asks_for_the_absolute_row_and_holds_its_own_actions() {
+    let mut link_click_test = LinkClickTest::new();
+    let earlier_scroll = MouseAction::Scroll {
+        pane_id: link_click_test.get_focused_pane_id(),
+        is_scrolling_up: true,
+        scroll_line_count: 3,
+    };
+    link_click_test.pending_mouse_actions.push(earlier_scroll);
+
+    link_click_test.handle_mouse(link_click_test.build_link_click());
+
+    assert_eq!(
+        link_click_test.take_sent_request_kinds(),
+        vec![
+            IpcRequestKind::Mouse(vec![WireMouseAction::Scroll {
+                pane_id: link_click_test.get_focused_pane_id(),
+                is_scrolling_up: true,
+                scroll_line_count: 3,
+            }]),
+            IpcRequestKind::FindPaneLink {
+                pane_id: link_click_test.get_focused_pane_id(),
+                line_index: VIEW_TOP_ROW_INDEX + 1,
+                column_index: 1,
+            },
+        ],
+        "the actions before the click go up first"
+    );
+    assert_eq!(link_click_test.pending_mouse_actions.len(), 1);
+    assert!(link_click_test.uplink.waiting_link_click.is_some());
+}
+
+#[test]
+fn a_press_that_is_no_link_click_asks_nothing() {
+    let changed_click = |change: fn(&mut MouseInput, &MouseFrame)| {
+        let link_click_test = LinkClickTest::new();
+        let mut mouse_input = link_click_test.build_link_click();
+        change(&mut mouse_input, &link_click_test.mouse_frame);
+        (link_click_test, mouse_input)
+    };
+    let mut cases = vec![
+        changed_click(|mouse_input, _| mouse_input.modifier_flags = BindingModifierFlags::NONE),
+        changed_click(|mouse_input, _| {
+            mouse_input.modifier_flags =
+                BindingModifierFlags::CTRL.union(BindingModifierFlags::SHIFT);
+        }),
+        changed_click(|mouse_input, _| {
+            mouse_input.modifier_flags =
+                BindingModifierFlags::CTRL.union(BindingModifierFlags::ALT);
+        }),
+        changed_click(|mouse_input, _| {
+            mouse_input.mouse_kind = MouseKind::Press(MouseButton::Right);
+        }),
+        changed_click(|mouse_input, mouse_frame| {
+            mouse_input.position = get_content_cell(mouse_frame, 1);
+        }),
+        // The left border of the focused pane.
+        changed_click(|mouse_input, _| mouse_input.position.column = 0),
+    ];
+    let mut local_test = changed_click(|_, _| {});
+    local_test.0.uplink.can_find_pane_links = false;
+    cases.push(local_test);
+    let mut held_button_test = changed_click(|_, _| {});
+    let right_press = MouseInput {
+        mouse_kind: MouseKind::Press(MouseButton::Right),
+        modifier_flags: BindingModifierFlags::NONE,
+        ..held_button_test.1
+    };
+    held_button_test.0.handle_mouse(right_press);
+    cases.push(held_button_test);
+
+    for (mut link_click_test, mouse_input) in cases {
+        link_click_test.handle_mouse(mouse_input);
+        assert_eq!(
+            link_click_test.take_sent_request_kinds(),
+            Vec::new(),
+            "{mouse_input:?}"
+        );
+        assert!(link_click_test.uplink.waiting_link_click.is_none());
+    }
+}
+
+#[test]
+fn a_mouse_event_that_makes_no_plain_click_sends_the_held_click() {
+    let link_click = LinkClickTest::new().build_link_click();
+    let next_cell = Point {
+        column: link_click.position.column + 1,
+        ..link_click.position
+    };
+    for ending_mouse_input in [
+        MouseInput {
+            modifier_flags: BindingModifierFlags::NONE,
+            ..link_click
+        },
+        MouseInput {
+            position: next_cell,
+            ..link_click
+        },
+        MouseInput {
+            mouse_kind: MouseKind::Press(MouseButton::Right),
+            ..link_click
+        },
+        MouseInput {
+            mouse_kind: MouseKind::Scroll(ScrollDirection::Up),
+            ..link_click
+        },
+        MouseInput {
+            mouse_kind: MouseKind::Drag(MouseButton::Left),
+            position: next_cell,
+            ..link_click
+        },
+        MouseInput {
+            mouse_kind: MouseKind::Release(MouseButton::Left),
+            position: next_cell,
+            ..link_click
+        },
+    ] {
+        let mut link_click_test = LinkClickTest::new();
+        link_click_test.handle_mouse(link_click);
+        link_click_test.take_sent_request_kinds();
+
+        link_click_test.handle_mouse(ending_mouse_input);
+
+        assert_eq!(
+            link_click_test.take_sent_request_kinds().first(),
+            Some(&IpcRequestKind::Mouse(vec![
+                link_click_test.build_forwarded_press()
+            ])),
+            "{ending_mouse_input:?}"
+        );
+    }
+}
+
+#[test]
+fn the_rest_of_the_click_and_a_key_release_keep_the_wait() {
+    let mut link_click_test = LinkClickTest::new();
+    let link_click = link_click_test.build_link_click();
+    link_click_test.handle_mouse(link_click);
+    link_click_test.take_sent_request_kinds();
+
+    for mouse_kind in [
+        MouseKind::Drag(MouseButton::Left),
+        MouseKind::Release(MouseButton::Left),
+        MouseKind::Motion,
+        MouseKind::Press(MouseButton::Left),
+        MouseKind::Release(MouseButton::Left),
+    ] {
+        link_click_test.handle_mouse(MouseInput {
+            mouse_kind,
+            ..link_click
+        });
+        assert_eq!(
+            link_click_test.take_sent_request_kinds(),
+            Vec::new(),
+            "{mouse_kind:?}"
+        );
+        assert!(link_click_test.uplink.waiting_link_click.is_some());
+    }
+
+    link_click_test.handle_event(build_key_event(
+        &link_click_test.client,
+        KeyEventKind::Release,
+    ));
+    assert!(
+        !link_click_test
+            .take_sent_request_kinds()
+            .iter()
+            .any(|request_kind| matches!(request_kind, IpcRequestKind::Mouse(_))),
+        "a key release sends no held click"
+    );
+    assert!(link_click_test.uplink.waiting_link_click.is_some());
+}
+
+#[test]
+fn a_key_press_and_a_paste_go_up_after_the_held_click() {
+    let client_id = build_test_client().get_client_id();
+    for runtime_event in [
+        build_key_event(&build_test_client(), KeyEventKind::Press),
+        RuntimeEvent::HostPaste {
+            client_id,
+            pasted_text: "ls".to_string(),
+        },
+    ] {
+        let mut link_click_test = LinkClickTest::new();
+        link_click_test.handle_mouse(link_click_test.build_link_click());
+        link_click_test.take_sent_request_kinds();
+
+        link_click_test.handle_event(runtime_event);
+
+        let sent_request_kinds = link_click_test.take_sent_request_kinds();
+        assert_eq!(
+            sent_request_kinds[0],
+            IpcRequestKind::Mouse(vec![link_click_test.build_forwarded_press()])
+        );
+        assert!(
+            matches!(
+                sent_request_kinds[1],
+                IpcRequestKind::Keyboard { .. } | IpcRequestKind::Paste { .. }
+            ),
+            "{sent_request_kinds:?}"
+        );
+        assert_eq!(sent_request_kinds.len(), 2);
+        assert!(link_click_test.uplink.waiting_link_click.is_none());
+    }
+}
+
+#[test]
+fn only_the_answer_to_the_waiting_lookup_gives_the_file_and_ends_the_wait() {
+    let mut link_click_test = LinkClickTest::new();
+    link_click_test.handle_mouse(link_click_test.build_link_click());
+    let request_id = link_click_test
+        .request_receiver
+        .try_recv()
+        .expect("the link lookup")
+        .request_id;
+    let uplink = &mut link_click_test.uplink;
+
+    assert_eq!(
+        uplink.take_clicked_file(request_id + 1, build_source_file_link()),
+        None
+    );
+    assert!(uplink.waiting_link_click.is_some());
+    assert_eq!(
+        uplink.take_clicked_file(request_id, build_source_file_link()),
+        Some(build_source_clicked_file())
+    );
+    assert!(uplink.waiting_link_click.is_none());
+    assert_eq!(
+        uplink.take_clicked_file(request_id, build_source_file_link()),
+        None,
+        "a second answer to one lookup opens nothing"
+    );
+}
+
+#[test]
+fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
+    let mut link_click_test = LinkClickTest::new();
+    let link_click = link_click_test.build_link_click();
+    let pane_id = link_click_test.get_focused_pane_id();
+    let grid_position = GridPosition {
+        row_index: 0,
+        column_index: 0,
+    };
+    let pressed_at = Instant::now();
+    let uplink = &mut link_click_test.uplink;
+    assert_eq!(uplink.compute_next_link_click_wakeup(pressed_at), None);
+
+    uplink.send_link_click(pane_id, grid_position, link_click, pressed_at);
+    assert_eq!(
+        uplink.compute_next_link_click_wakeup(pressed_at),
+        Some(LINK_ANSWER_WAIT_DURATION)
+    );
+    uplink.expire_link_click(pressed_at + LINK_ANSWER_WAIT_DURATION - Duration::from_millis(1));
+    assert!(uplink.waiting_link_click.is_some());
+    uplink.expire_link_click(pressed_at + LINK_ANSWER_WAIT_DURATION);
+    assert!(uplink.waiting_link_click.is_none());
+
+    uplink.send_link_click(pane_id, grid_position, link_click, pressed_at);
+    uplink.start_connection(
+        UplinkWriter::from_request_sender(mpsc::channel().0),
+        None,
+        false,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            should_show_system_notifications: false,
+        },
+    );
+    assert!(uplink.waiting_link_click.is_none());
+}
+
+#[test]
+fn each_refusal_of_a_clicked_file_has_its_own_text() {
+    let clicked_file = build_source_clicked_file();
+    for (refusal, expected_text) in [
+        (
+            ViewerOpenRefusal::WrongTargetKind,
+            "this Windows machine shows no folder of desk; koshi download /home/user/main.rs in \
+             the pane brings a copy",
+        ),
+        (
+            ViewerOpenRefusal::SessionFolderUnavailable,
+            "could not open main.rs: the folder of desk is not available; koshi folder desk on \
+             this machine says why",
+        ),
+        (
+            ViewerOpenRefusal::MissingOpener,
+            "could not open main.rs: this machine has no xdg-open",
+        ),
+        (
+            ViewerOpenRefusal::OpenFailed,
+            "could not open main.rs: no app on this machine opened it",
+        ),
+    ] {
+        assert_eq!(
+            format_clicked_file_failure_text(&clicked_file, "desk", &refusal),
+            expected_text
+        );
+    }
+}
+
+#[test]
+fn a_failure_text_names_the_saved_server_and_holds_no_control_character() {
+    let desk_home = build_saved_remote_home(Some("desk"), &["desk.invalid:7654"], "ab");
+    let Home::Remote {
+        saved_server_handle,
+    } = &desk_home.home
+    else {
+        panic!("a saved server is a remote home");
+    };
+    let clicked_file = ClickedFile {
+        path_names: vec!["\u{1b}[31mred.txt".to_string()],
+        file_uri: "file://desk/%1B[31mred.txt".to_string(),
+        is_name_shown: false,
+    };
+    assert_eq!(
+        format_clicked_file_question(&clicked_file, saved_server_handle),
+        "Open [31mred.txt of desk? The text you clicked does not show this name. The file is \
+         /[31mred.txt"
+    );
+    assert_eq!(
+        format_clicked_file_failure(
+            &clicked_file,
+            saved_server_handle,
+            &ViewerOpenRefusal::SessionFolderUnavailable
+        ),
+        "could not open [31mred.txt: the folder of desk is not available; koshi folder desk on \
+         this machine says why"
+    );
+    assert_eq!(
+        format_clicked_file_failure(
+            &clicked_file,
+            &build_test_server_handle("gone.invalid:7654"),
+            &ViewerOpenRefusal::SessionFolderUnavailable
+        ),
+        "could not open [31mred.txt: the folder of gone.invalid:7654 is not available; koshi \
+         folder gone.invalid:7654 on this machine says why"
+    );
+}
+
+#[test]
+fn a_session_path_is_one_word_of_the_session_machines_shell() {
+    for (file_uri, expected_word) in [
+        ("file://desk/home/user/main.rs", "/home/user/main.rs"),
+        (
+            "file://desk/home/user/my%20notes.md",
+            "/home/user/my\\ notes.md",
+        ),
+        ("file://desk/C:/src/main.rs", "C:\\src\\main.rs"),
+        ("file://desk/C:/a%20b/x.txt", "\"C:\\a b\\x.txt\""),
+    ] {
+        assert_eq!(
+            format_session_path_word(file_uri),
+            Some(expected_word.to_string())
+        );
+    }
+    assert_eq!(format_session_path_word("https://example.com"), None);
+}
+
+/// Run an attachment to `desk` that shows one focused pane whose program reads
+/// the mouse, with `open_viewer_targets` as the opener. `feed_loop` runs on a
+/// thread of its own with the loop's channel, the requests that the loop sends,
+/// the pane, and the link click. Returns the text of each warning the client
+/// holds at the end, and the uplink.
+fn run_attachment_with_pane(
+    open_viewer_targets: ViewerOpenTargetOpener,
+    feed_loop: impl FnOnce(&SyncSender<Incoming>, &Receiver<IpcRequest>, PaneId, MouseInput)
+        + Send
+        + 'static,
+) -> (Vec<String>, Uplink) {
+    let LinkClickTest {
+        mut client,
+        mut uplink,
+        request_receiver,
+        mouse_frame,
+        ..
+    } = LinkClickTest::new();
+    let pane_id = mouse_frame.mouse_panes[0].pane_id;
+    let link_click = MouseInput {
+        mouse_kind: MouseKind::Press(MouseButton::Left),
+        position: get_content_cell(&mouse_frame, 0),
+        modifier_flags: BindingModifierFlags::CTRL,
+    };
+    let mut render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
+    render_snapshot.pane_snapshots = mouse_frame
+        .mouse_panes
+        .iter()
+        .map(|mouse_pane| PaneSnapshot {
+            mouse_tracking: mouse_pane.mouse_tracking,
+            view_top_row_index: mouse_pane.view_top_row_index,
+            ..PaneSnapshot::from_empty_pane(mouse_pane.pane_id)
+        })
+        .collect();
+    let mut screen = build_test_screen();
+    screen.pending_snapshot = Some(render_snapshot);
+    let desk_home = build_saved_remote_home(Some("desk"), &["desk.invalid:7654"], "ab");
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let feeding_sender = incoming_sender.clone();
+    let feeding_thread = thread::spawn(move || {
+        // The pass that takes this event ends with the paint of the frame.
+        feeding_sender
+            .send(build_session_event_incoming(SessionEvent::Pong))
+            .expect("the loop takes the event");
+        let feeding_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            feed_loop(&feeding_sender, &request_receiver, pane_id, link_click);
+        }));
+        feeding_sender
+            .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()))
+            .expect("the loop takes the terminal end");
+        if let Err(panic_payload) = feeding_result {
+            std::panic::resume_unwind(panic_payload);
+        }
+    });
+    let client_id = client.get_client_id();
+    let attachment_ending = run_attachment_with_host_tools(
+        &desk_home.home,
+        SessionId::new(),
+        client_id,
+        ConnectionToken::generate(),
+        None,
+        &mut client,
+        &mut screen,
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+        &mut Vec::new(),
+        incoming_sender,
+        incoming_receiver,
+        None,
+        open_viewer_targets,
+        None,
+        refuse_every_host_read,
+    );
+    feeding_thread.join().expect("the feeding thread finished");
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    let warning_texts = client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter(|merged_entry| merged_entry.severity == NotificationSeverity::Warning)
+        .map(|merged_entry| merged_entry.text.clone())
+        .collect();
+    (warning_texts, uplink)
+}
+
+/// Send `mouse_input` to the loop in a read of its own.
+fn send_mouse(incoming_sender: &SyncSender<Incoming>, mouse_input: MouseInput) {
+    incoming_sender
+        .send(build_input_incoming(
+            RuntimeEvent::MouseInput {
+                client_id: build_test_client().get_client_id(),
+                mouse_input,
+            },
+            Instant::now(),
+        ))
+        .expect("the loop takes the mouse event");
+}
+
+/// The next request of the loop that is a mouse round, keys, or a link lookup.
+fn receive_input_request(request_receiver: &Receiver<IpcRequest>) -> IpcRequest {
+    let deadline = Instant::now() + REQUEST_WAIT_LIMIT;
+    loop {
+        let ipc_request = request_receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the loop sends an input request");
+        if matches!(
+            ipc_request.request_kind,
+            IpcRequestKind::Mouse(_)
+                | IpcRequestKind::NumberedMouse { .. }
+                | IpcRequestKind::Keyboard { .. }
+                | IpcRequestKind::FindPaneLink { .. }
+        ) {
+            return ipc_request;
+        }
+    }
+}
+
+/// Send the link click, and return the number of the lookup it makes.
+fn send_link_click_and_receive_lookup(
+    incoming_sender: &SyncSender<Incoming>,
+    request_receiver: &Receiver<IpcRequest>,
+    pane_id: PaneId,
+    link_click: MouseInput,
+) -> u64 {
+    send_mouse(incoming_sender, link_click);
+    let link_lookup = receive_input_request(request_receiver);
+    assert_eq!(
+        link_lookup.request_kind,
+        IpcRequestKind::FindPaneLink {
+            pane_id,
+            line_index: VIEW_TOP_ROW_INDEX + 1,
+            column_index: 1,
+        }
+    );
+    link_lookup.request_id
+}
+
+/// The targets that [`record_opened_targets`] took.
+static OPENED_TARGETS: Mutex<Vec<(ViewerOpenTarget, ViewerOpenOptions)>> = Mutex::new(Vec::new());
+
+fn record_opened_targets(
+    targets: &[ViewerOpenTarget],
+    options: &ViewerOpenOptions,
+    saved_server_handle: Option<&SavedServerHandle>,
+) -> ViewerOpenOutcome {
+    assert!(saved_server_handle.is_some());
+    let mut opened_targets = OPENED_TARGETS.lock().expect("the opened targets");
+    opened_targets.extend(
+        targets
+            .iter()
+            .map(|target| (target.clone(), options.clone())),
+    );
+    ViewerOpenOutcome::Opened
+}
+
+#[test]
+fn a_click_on_a_file_opens_it_here_and_the_program_gets_no_part_of_the_click() {
+    let (warning_texts, _) = run_attachment_with_pane(
+        record_opened_targets,
+        |incoming_sender, request_receiver, pane_id, link_click| {
+            let request_id = send_link_click_and_receive_lookup(
+                incoming_sender,
+                request_receiver,
+                pane_id,
+                link_click,
+            );
+            incoming_sender
+                .send(build_session_event_incoming(SessionEvent::PaneLinkFound {
+                    request_id,
+                    pane_link: build_source_file_link(),
+                }))
+                .expect("the loop takes the answer");
+            // The button goes up after the answer, in another cell.
+            send_mouse(
+                incoming_sender,
+                MouseInput {
+                    mouse_kind: MouseKind::Release(MouseButton::Left),
+                    position: Point {
+                        column: link_click.position.column + 1,
+                        ..link_click.position
+                    },
+                    ..link_click
+                },
+            );
+            incoming_sender
+                .send(build_input_incoming(
+                    build_key_event(&build_test_client(), KeyEventKind::Press),
+                    Instant::now(),
+                ))
+                .expect("the loop takes the key");
+            let next_request = receive_input_request(request_receiver);
+            assert!(
+                matches!(next_request.request_kind, IpcRequestKind::Keyboard { .. }),
+                "no part of the click goes up before the key: {next_request:?}"
+            );
+            if cfg!(unix) {
+                let deadline = Instant::now() + REQUEST_WAIT_LIMIT;
+                while OPENED_TARGETS.lock().expect("the targets").is_empty() {
+                    assert!(Instant::now() < deadline, "the file opens");
+                    thread::yield_now();
+                }
+            }
+        },
+    );
+
+    let opened_targets = OPENED_TARGETS.lock().expect("the opened targets").clone();
+    if cfg!(windows) {
+        assert_eq!(opened_targets, Vec::new());
+        assert_eq!(
+            warning_texts,
+            vec![
+                "this Windows machine shows no folder of desk; koshi download \
+                 /home/user/main.rs in the pane brings a copy"
+            ]
+        );
+    } else {
+        assert_eq!(
+            opened_targets,
+            vec![(
+                ViewerOpenTarget::File {
+                    path_names: build_source_clicked_file().path_names,
+                },
+                ViewerOpenOptions::default(),
+            )]
+        );
+        assert_eq!(warning_texts, Vec::<String>::new());
+    }
+}
+
+/// An opener that no test expects to run.
+fn refuse_every_target(
+    targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _saved_server_handle: Option<&SavedServerHandle>,
+) -> ViewerOpenOutcome {
+    ViewerOpenOutcome::Refused {
+        failed_target: targets[0].clone(),
+        refusal: ViewerOpenRefusal::OpenFailed,
+    }
+}
+
+#[test]
+fn a_click_on_no_file_reaches_the_program_after_the_answer() {
+    for session_event_after_lookup in [
+        (|request_id| SessionEvent::PaneLinkFound {
+            request_id,
+            pane_link: PaneLink::NoLink,
+        }) as fn(u64) -> SessionEvent,
+        |request_id| SessionEvent::PaneLinkFound {
+            request_id,
+            pane_link: PaneLink::Uri {
+                uri: "https://example.com".to_string(),
+            },
+        },
+        // The session dropped events, and the answer may be one of them.
+        |_| SessionEvent::Resync {
+            held_panes: Vec::new(),
+            dropped_event_count: 1,
+            notification_queue: build_fixed_epoch_notification_queue(
+                NotificationQueueOwner::Session(SessionId::new()),
+            ),
+            held_command_rejections: Vec::new(),
+            dropped_command_rejection_count: 0,
+            download_offers: Vec::new(),
+            pane_listening_ports: None,
+        },
+    ] {
+        let (warning_texts, _) = run_attachment_with_pane(
+            refuse_every_target,
+            move |incoming_sender, request_receiver, pane_id, link_click| {
+                let request_id = send_link_click_and_receive_lookup(
+                    incoming_sender,
+                    request_receiver,
+                    pane_id,
+                    link_click,
+                );
+                send_mouse(
+                    incoming_sender,
+                    MouseInput {
+                        mouse_kind: MouseKind::Release(MouseButton::Left),
+                        ..link_click
+                    },
+                );
+                incoming_sender
+                    .send(build_session_event_incoming(session_event_after_lookup(
+                        request_id,
+                    )))
+                    .expect("the loop takes the session event");
+                assert_eq!(
+                    receive_input_request(request_receiver).request_kind,
+                    IpcRequestKind::Mouse(vec![
+                        build_forwarded_click_part(pane_id, MouseKind::Press(MouseButton::Left)),
+                        build_forwarded_click_part(pane_id, MouseKind::Release(MouseButton::Left)),
+                    ])
+                );
+            },
+        );
+        assert_eq!(warning_texts, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn the_failure_of_a_clicked_file_posts_one_warning() {
+    let (warning_texts, _) = run_attachment_with_pane(
+        refuse_every_target,
+        |incoming_sender, _request_receiver, _pane_id, _link_click| {
+            incoming_sender
+                .send(Incoming::ClickedFileOpenFailed {
+                    failure_text: "could not open main.rs".to_string(),
+                })
+                .expect("the loop takes the failure");
+        },
+    );
+    assert_eq!(warning_texts, vec!["could not open main.rs"]);
+}
+
+#[test]
+fn a_new_connection_sets_whether_a_click_asks_by_its_own_grant() {
+    // The new connection's origin is this machine.
+    let (joined_answer, _session_connection) = build_joined_answer(ClientId::new());
+    let (_, uplink) = run_attachment_with_pane(
+        refuse_every_target,
+        move |incoming_sender, request_receiver, _pane_id, _link_click| {
+            incoming_sender
+                .send(build_session_event_incoming(SessionEvent::Restarting))
+                .expect("the loop takes the restart");
+            // The loop leaves the old connection, then waits for the new one.
+            let leaving_request_kind = IpcRequestKind::Leaving { is_returning: true };
+            while request_receiver
+                .recv_timeout(REQUEST_WAIT_LIMIT)
+                .expect("the loop leaves the old connection")
+                .request_kind
+                != leaving_request_kind
+            {}
+            incoming_sender
+                .send(joined_answer)
+                .expect("the loop takes the new connection");
+        },
+    );
+    assert!(!uplink.can_find_pane_links);
+}

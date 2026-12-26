@@ -3,13 +3,14 @@
 //! handles them locally.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use koshi_core::text::parse_file_url;
+use koshi_core::text::{find_drive_path_in_url_path, parse_file_url};
 use koshi_host::viewer_opener::{
     find_unsupported_viewer_open_option, open_target_with_system_viewer, SystemViewerOpenError,
     SystemViewerOpenOptions, SystemViewerTarget,
 };
+use koshi_ipc::file_service::build_path_names;
 use koshi_ipc::protocol::{
     find_url_scheme, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
@@ -115,15 +116,10 @@ fn parse_local_file_url_path(
             "{file_url} names the machine {url_host}; koshi open opens files of this machine"
         ));
     }
-    let decoded_path_bytes = decoded_path.as_bytes();
-    let is_drive_path = cfg!(windows)
-        && decoded_path_bytes.len() >= 3
-        && decoded_path_bytes[1].is_ascii_alphabetic()
-        && decoded_path_bytes[2] == b':';
-    if is_drive_path {
-        return Ok(decoded_path[1..].to_string());
+    match find_drive_path_in_url_path(&decoded_path) {
+        Some(drive_path) if cfg!(windows) => Ok(drive_path.to_string()),
+        _ => Ok(decoded_path),
     }
-    Ok(decoded_path)
 }
 
 fn build_viewer_open_target_from_path(target_path: &Path) -> Result<ViewerOpenTarget, String> {
@@ -168,47 +164,6 @@ fn is_valid_path_names_start(path_names: &[String]) -> bool {
     } else {
         true
     }
-}
-
-/// The root-relative path components of `path`.
-///
-/// A Windows drive prefix becomes its upper-case drive letter.
-///
-/// # Errors
-/// The target's text when a path component is not valid UTF-8, or when a
-/// Windows path has a prefix other than a drive name.
-fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
-    let mut path_names: Vec<String> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix_component) => {
-                let prefix_text = prefix_component.as_os_str().to_string_lossy();
-                let drive_text = prefix_text.strip_prefix("\\\\?\\").unwrap_or(&prefix_text);
-                let mut drive_text_characters = drive_text.chars();
-                let drive_name = match (drive_text_characters.next(), drive_text_characters.next())
-                {
-                    (Some(drive_letter), Some(':')) if drive_text_characters.next().is_none() => {
-                        drive_letter.to_ascii_uppercase().to_string()
-                    }
-                    _ => return Err(format!("{} has an unsupported path prefix", path.display())),
-                };
-                path_names.push(drive_name);
-            }
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                if !path_names.is_empty() {
-                    path_names.pop();
-                }
-            }
-            Component::Normal(name) => {
-                let Some(name_text) = name.to_str() else {
-                    return Err(format!("{} is not valid UTF-8", path.display()));
-                };
-                path_names.push(name_text.to_string());
-            }
-        }
-    }
-    Ok(path_names)
 }
 
 /// The reason text for a refusal: `refusal` describes the outcome.

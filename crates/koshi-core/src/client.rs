@@ -33,6 +33,20 @@ pub enum ClientOrigin {
     },
 }
 
+impl ClientOrigin {
+    /// Whether the client connected from another machine with a grant that
+    /// reaches every session of the session machine.
+    #[must_use]
+    pub const fn has_whole_machine_grant(self) -> bool {
+        matches!(
+            self,
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true
+            }
+        )
+    }
+}
+
 /// Whether the terminal a client runs in has keyboard focus, as the client
 /// last reported it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

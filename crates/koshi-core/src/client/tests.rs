@@ -442,6 +442,37 @@ fn client_origin_encodes_local_with_its_account_and_remote_with_its_grant_reach(
 }
 
 #[test]
+fn only_a_remote_origin_with_a_host_wide_grant_has_a_whole_machine_grant() {
+    for (client_origin, has_whole_machine_grant) in [
+        (ClientOrigin::Local { is_same_user: true }, false),
+        (
+            ClientOrigin::Local {
+                is_same_user: false,
+            },
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+            true,
+        ),
+    ] {
+        assert_eq!(
+            client_origin.has_whole_machine_grant(),
+            has_whole_machine_grant,
+            "{client_origin:?}"
+        );
+    }
+}
+
+#[test]
 fn client_origin_refuses_the_bare_local_word() {
     let decode_error = serde_json::from_value::<ClientOrigin>(serde_json::json!("Local"))
         .expect_err("a bare Local names no account");

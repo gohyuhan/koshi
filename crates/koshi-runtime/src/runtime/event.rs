@@ -412,20 +412,31 @@ pub enum RuntimeEvent {
         /// What the viewer settled on.
         outcome: koshi_ipc::protocol::ClipboardReadOutcome,
     },
-    /// A pane command asks what link is at one cell of a pane
-    /// (`IpcRequestKind::FindPaneLink`). The dispatcher answers into the
-    /// request's `response_sender`.
-    IpcFindPaneLink {
-        /// The origin of the connection that sent the request.
-        caller_origin: ClientOrigin,
+    /// An attached client asks what link is at one cell of a pane
+    /// (`IpcRequestKind::FindPaneLink`). The answer goes to that client as
+    /// one `Delivery::PaneLinkFound`.
+    FindPaneLink {
+        /// The client whose connection carried the request.
+        client_id: ClientId,
+        /// The `request_id` the answer carries.
+        request_id: u64,
         /// The pane to inspect.
         pane_id: PaneId,
-        /// The zero-based visible line index.
-        line_index: u32,
-        /// The zero-based column index.
-        column_index: u32,
-        /// Where the dispatcher sends the answer.
-        response_sender: Sender<IpcResult>,
+        /// The absolute row of the cell.
+        line_index: u64,
+        /// The zero-based column of the cell.
+        column_index: u16,
+    },
+    /// The thread that looked for a linked file ended.
+    PaneLinkFileCheckFinished {
+        /// The client whose request the check serves.
+        client_id: ClientId,
+        /// The `request_id` the answer carries.
+        request_id: u64,
+        /// The number of the check.
+        file_check_number: u64,
+        /// The answer.
+        pane_link: koshi_ipc::protocol::PaneLink,
     },
     /// One finished pane listening-port scan from the scan thread:
     /// the whole scanned set in port order, or the error naming the
@@ -774,6 +785,7 @@ impl RuntimeEvent {
             | RuntimeEvent::ForwardStartAnswer { client_id, .. }
             | RuntimeEvent::OpenOnViewerAnswer { client_id, .. }
             | RuntimeEvent::ClipboardReadAnswer { client_id, .. }
+            | RuntimeEvent::FindPaneLink { client_id, .. }
             | RuntimeEvent::ClientDeclineDownload { client_id, .. }
             | RuntimeEvent::SetPanePlacementPreview { client_id, .. }
             | RuntimeEvent::SetViewerLocalInputMode { client_id, .. }
@@ -796,7 +808,7 @@ impl RuntimeEvent {
             | RuntimeEvent::IpcForwardStart { .. }
             | RuntimeEvent::IpcOpenOnViewer { .. }
             | RuntimeEvent::IpcClipboardRead { .. }
-            | RuntimeEvent::IpcFindPaneLink { .. }
+            | RuntimeEvent::PaneLinkFileCheckFinished { .. }
             | RuntimeEvent::IpcListPaneListeningPorts { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
             | RuntimeEvent::IpcWithdrawDownloadOffer { .. }

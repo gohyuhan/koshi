@@ -1050,6 +1050,30 @@ impl EventBus {
         }
     }
 
+    /// Put `pane_link`, the answer to link lookup `request_id`, on a live
+    /// subscriber's queue. A full queue drops it and marks the subscriber
+    /// desynced.
+    pub(crate) fn try_send_pane_link(
+        &mut self,
+        subscriber_id: SubscriberId,
+        request_id: u64,
+        pane_link: koshi_ipc::protocol::PaneLink,
+    ) {
+        if let QueueDeliveryStatus::Dropped = self.try_send_delivery(
+            subscriber_id,
+            Delivery::PaneLinkFound {
+                request_id,
+                pane_link,
+            },
+        ) {
+            tracing::warn!(
+                subscriber_id = %subscriber_id,
+                request_id,
+                "pane link answer dropped; subscriber desynced, awaiting snapshot"
+            );
+        }
+    }
+
     /// Put one clipboard read request numbered `clipboard_read_request_id` on a
     /// live subscriber's queue.
     ///
@@ -1584,6 +1608,13 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             pane_id: *pane_id,
             targets: targets.clone(),
             options: options.clone(),
+        }),
+        Delivery::PaneLinkFound {
+            request_id,
+            pane_link,
+        } => Some(SessionEvent::PaneLinkFound {
+            request_id: *request_id,
+            pane_link: pane_link.clone(),
         }),
         Delivery::ClipboardReadRequested {
             clipboard_read_request_id,

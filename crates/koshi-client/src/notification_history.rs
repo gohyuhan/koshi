@@ -1162,6 +1162,42 @@ impl NotificationHistory {
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question whether to open the file the
+    /// person clicked. With `should_show_toasts`, the arrival queues a toast
+    /// preview while the center is closed.
+    pub(crate) fn post_clicked_file_entry(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) {
+        self.post_question_entry(
+            text,
+            NotificationSubject::ClickedFile,
+            created_at,
+            should_show_toasts,
+        );
+    }
+
+    /// Remove the entry that asks whether to open a clicked file. Does nothing
+    /// when no entry asks it.
+    pub(crate) fn remove_clicked_file_entry(&mut self) {
+        self.remove_question_entry(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::ClickedFile)
+        });
+    }
+
+    /// Whether the entry `notification_id` asks whether to open a clicked
+    /// file.
+    #[must_use]
+    pub(crate) fn is_clicked_file_entry(&self, notification_id: NotificationId) -> bool {
+        self.list_merged_entries().any(|merged_entry| {
+            merged_entry.notification_id == notification_id
+                && merged_entry.subject == Some(NotificationSubject::ClickedFile)
+        })
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as the question about the open request
     /// `open_on_viewer_request_id`, and take the entry as the newest arrival.
     /// `can_trust_url_scheme` says whether the question offers `Always`.
@@ -1620,7 +1656,8 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
-        | NotificationSubject::RemoteActionRequest => None,
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile => None,
     }
 }
 
@@ -1637,7 +1674,8 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
-        | NotificationSubject::RemoteActionRequest => None,
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile => None,
     }
 }
 
@@ -1654,7 +1692,8 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
-        | NotificationSubject::RemoteActionRequest => None,
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile => None,
     }
 }
 
@@ -1670,7 +1709,8 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
-        | NotificationSubject::RemoteActionRequest => None,
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile => None,
     }
 }
 

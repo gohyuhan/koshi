@@ -5,9 +5,11 @@ use super::*;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
+use koshi_core::text::format_file_url;
+use koshi_ipc::file_service::build_path_names;
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, ViewerOpenOptions, ViewerOpenOutcome,
-    ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, PaneLinkLocation, ViewerOpenOptions,
+    ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_renderer::snapshot::Delivery;
 
@@ -605,18 +607,408 @@ fn viewer_receiving_block_classifies_each_origin_and_consent() {
     );
 }
 
+/// The `request_id` of every link lookup of these tests.
+const LINK_REQUEST_ID: u64 = 7;
+
+/// A terminal attached from another machine, a pane to print in, and the inbox
+/// that file checks report to.
+struct PaneLinkTest {
+    runtime: Server,
+    client_id: ClientId,
+    pane_id: PaneId,
+    delivery_receiver: DeliveryReceiver,
+    inbox_receiver: Receiver<RuntimeEvent>,
+}
+
+impl PaneLinkTest {
+    fn new(has_whole_machine_grant: bool) -> Self {
+        let (mut runtime, client_id, pane_id, delivery_receiver) =
+            build_remote_viewer_runtime(has_whole_machine_grant, false);
+        let (inbox_sender, inbox_receiver) = mpsc::channel();
+        runtime.attach_runtime_inbox_sender(inbox_sender);
+        PaneLinkTest {
+            runtime,
+            client_id,
+            pane_id,
+            delivery_receiver,
+            inbox_receiver,
+        }
+    }
+
+    /// Print `printed_text` in the pane.
+    fn print(&mut self, printed_text: &str) {
+        let _ = self
+            .runtime
+            .terminal_engine_by_pane_id
+            .get_mut(&self.pane_id)
+            .expect("the pane has an engine")
+            .process_pty_output(printed_text.as_bytes());
+    }
+
+    /// Report `directory` of the machine `host_name` as the pane's working
+    /// directory.
+    fn report_working_directory(&mut self, host_name: &str, directory: &Path) {
+        let directory_url = format_file_url(host_name, &format_url_path(directory));
+        self.print(&format!("\x1b]7;{directory_url}\x07"));
+    }
+
+    /// Look up the cell at `line_index`/`column_index`, with no wait for a file
+    /// check.
+    fn send_lookup(&mut self, line_index: u64, column_index: u16) {
+        self.runtime.answer_find_pane_link(
+            self.client_id,
+            LINK_REQUEST_ID,
+            self.pane_id,
+            line_index,
+            column_index,
+        );
+    }
+
+    /// Take the report of the one running file check.
+    fn finish_file_check(&mut self) {
+        let RuntimeEvent::PaneLinkFileCheckFinished {
+            client_id,
+            request_id,
+            file_check_number,
+            pane_link,
+        } = self
+            .inbox_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the file check reports")
+        else {
+            panic!("a file check reports with PaneLinkFileCheckFinished");
+        };
+        self.runtime.answer_finished_file_check(
+            client_id,
+            request_id,
+            file_check_number,
+            pane_link,
+        );
+    }
+
+    /// The link in the answer that waits on the client's queue.
+    fn expect_answer(&self) -> PaneLink {
+        let Delivery::PaneLinkFound {
+            request_id,
+            pane_link,
+        } = expect_delivery(&self.delivery_receiver)
+        else {
+            panic!("a link lookup is answered with PaneLinkFound");
+        };
+        assert_eq!(request_id, LINK_REQUEST_ID);
+        pane_link
+    }
+
+    /// The answer for the cell at `line_index`/`column_index`, after the file
+    /// check that the lookup starts.
+    fn find_link_at(&mut self, line_index: u64, column_index: u16) -> PaneLink {
+        self.send_lookup(line_index, column_index);
+        let is_check_running = self
+            .runtime
+            .waiting_viewer_requests
+            .running_file_check_number_by_client_id
+            .contains_key(&self.client_id);
+        if is_check_running {
+            self.finish_file_check();
+        }
+        self.expect_answer()
+    }
+}
+
+/// `path` as the path of a `file://` URL: `/C:/Users/x` on Windows.
+fn format_url_path(path: &Path) -> String {
+    let path_text = path.to_str().expect("a UTF-8 path");
+    if cfg!(windows) {
+        let drive_path = path_text.strip_prefix("\\\\?\\").unwrap_or(path_text);
+        format!("/{}", drive_path.replace('\\', "/"))
+    } else {
+        path_text.to_owned()
+    }
+}
+
+/// The answer that names `file_path` at `location`, a line and a column, for a
+/// click on text that shows its name.
+fn build_session_path(file_path: &Path, location: Option<(u32, Option<u32>)>) -> PaneLink {
+    let real_path = std::fs::canonicalize(file_path).expect("the file exists");
+    let host_name = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
+    PaneLink::SessionPath {
+        path_names: build_path_names(&real_path).expect("path names"),
+        file_uri: format_file_url(&host_name, &format_url_path(&real_path)),
+        location: location.map(|(line_number, column_number)| PaneLinkLocation {
+            line_number: line_number.try_into().expect("a line number"),
+            column_number: column_number
+                .map(|column_number| column_number.try_into().expect("a column number")),
+        }),
+        is_name_shown: true,
+    }
+}
+
+/// `session_path` for a click on text that does not show the file's name.
+fn hide_name(mut session_path: PaneLink) -> PaneLink {
+    if let PaneLink::SessionPath { is_name_shown, .. } = &mut session_path {
+        *is_name_shown = false;
+    }
+    session_path
+}
+
+/// A temporary folder with the file `src/main.rs`.
+fn build_project_folder() -> tempfile::TempDir {
+    let project_folder = tempfile::tempdir().expect("a temporary folder");
+    std::fs::create_dir(project_folder.path().join("src")).expect("the src folder");
+    std::fs::write(project_folder.path().join("src/main.rs"), "fn main() {}\n")
+        .expect("the source file");
+    project_folder
+}
+
 #[test]
-fn find_pane_link_for_a_missing_pane_is_no_link() {
-    let (runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+fn a_relative_path_names_the_file_in_the_working_directory_with_its_location() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src/main.rs");
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/main.rs:42:7: error\r\nsrc/main.rs\r\n./src/../src/main.rs:3");
+
     assert_eq!(
-        runtime.find_pane_link(
-            ClientOrigin::Local { is_same_user: true },
-            PaneId::new(),
-            0,
-            0
-        ),
-        PaneLink::NoLink
+        pane_link_test.find_link_at(0, 4),
+        build_session_path(&source_path, Some((42, Some(7))))
     );
+    assert_eq!(
+        pane_link_test.find_link_at(1, 4),
+        build_session_path(&source_path, None)
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(2, 0),
+        build_session_path(&source_path, Some((3, None)))
+    );
+}
+
+#[test]
+fn an_absolute_path_names_the_file_with_no_working_directory() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src").join("main.rs");
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.print(&format!(
+        "{}:42",
+        source_path.to_str().expect("a UTF-8 path")
+    ));
+
+    assert_eq!(
+        pane_link_test.find_link_at(0, 3),
+        build_session_path(&source_path, Some((42, None)))
+    );
+}
+
+#[test]
+fn a_path_to_nothing_and_a_path_to_a_folder_are_no_link() {
+    let project_folder = build_project_folder();
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/gone.rs:42\r\n./src\r\nplain words");
+
+    assert_eq!(pane_link_test.find_link_at(0, 0), PaneLink::NoLink);
+    assert_eq!(pane_link_test.find_link_at(1, 0), PaneLink::NoLink);
+    assert_eq!(pane_link_test.find_link_at(2, 0), PaneLink::NoLink);
+    // A blank cell, and a row that holds nothing.
+    assert_eq!(pane_link_test.find_link_at(2, 5), PaneLink::NoLink);
+    assert_eq!(pane_link_test.find_link_at(90, 0), PaneLink::NoLink);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_names_the_file_it_leads_to_and_a_colon_in_a_name_is_kept() {
+    let project_folder = build_project_folder();
+    std::os::unix::fs::symlink("src/main.rs", project_folder.path().join("entry.rs"))
+        .expect("the symbolic link");
+    let colon_path = project_folder.path().join("src/log:12");
+    std::fs::write(&colon_path, "").expect("the file with a colon");
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("entry.rs:5\r\nsrc/log:12");
+
+    assert_eq!(
+        pane_link_test.find_link_at(0, 0),
+        hide_name(build_session_path(
+            &project_folder.path().join("src/main.rs"),
+            Some((5, None))
+        ))
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(1, 0),
+        build_session_path(&colon_path, None)
+    );
+}
+
+#[test]
+fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src/main.rs");
+    let source_url_path = format_url_path(&source_path);
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    let uri_link = |uri: &str| PaneLink::Uri {
+        uri: uri.to_owned(),
+    };
+    for (row_index, (uri, expected_link)) in [
+        ("https://example.com/a", uri_link("https://example.com/a")),
+        (
+            format!("file://localhost{source_url_path}").as_str(),
+            build_session_path(&source_path, None),
+        ),
+        (
+            format!("file://other-host.example{source_url_path}").as_str(),
+            uri_link(&format!("file://other-host.example{source_url_path}")),
+        ),
+        (
+            format!("file://{source_url_path}.gone").as_str(),
+            uri_link(&format!("file://{source_url_path}.gone")),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pane_link_test.print(&format!("\x1b]8;;{uri}\x1b\\src/main.rs\x1b]8;;\x1b\\\r\n"));
+        let line_index = u64::try_from(row_index).expect("a row index");
+        assert_eq!(pane_link_test.find_link_at(line_index, 4), expected_link);
+    }
+    pane_link_test.print("see https://example.com/b.");
+    assert_eq!(
+        pane_link_test.find_link_at(4, 6),
+        uri_link("https://example.com/b")
+    );
+}
+
+#[test]
+fn an_osc_8_link_says_whether_its_text_shows_the_name_of_its_file() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src/main.rs");
+    let file_url = format!("file://localhost{}", format_url_path(&source_path));
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.print(&format!(
+        "\x1b]8;;{file_url}\x1b\\main.rs\x1b]8;;\x1b\\\r\n\
+         \x1b]8;;{file_url}\x1b\\report.pdf\x1b]8;;\x1b\\ main.rs"
+    ));
+
+    assert_eq!(
+        pane_link_test.find_link_at(0, 0),
+        build_session_path(&source_path, None)
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(1, 0),
+        hide_name(build_session_path(&source_path, None))
+    );
+}
+
+#[test]
+fn a_pane_whose_shell_is_on_another_machine_names_no_file_of_this_one() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src").join("main.rs");
+    let file_url = format!("file://{}", format_url_path(&source_path));
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("other-host.example", project_folder.path());
+    pane_link_test.print(&format!(
+        "src/main.rs\r\n\x1b]8;;{file_url}\x1b\\link\x1b]8;;\x1b\\"
+    ));
+
+    assert_eq!(pane_link_test.find_link_at(0, 0), PaneLink::NoLink);
+    assert_eq!(
+        pane_link_test.find_link_at(1, 0),
+        PaneLink::Uri { uri: file_url }
+    );
+}
+
+#[test]
+fn a_one_session_guest_and_a_pane_that_is_gone_get_no_link() {
+    let project_folder = build_project_folder();
+    let mut guest_test = PaneLinkTest::new(false);
+    guest_test.report_working_directory("", project_folder.path());
+    guest_test.print("src/main.rs https://example.com");
+    assert_eq!(guest_test.find_link_at(0, 0), PaneLink::NoLink);
+    assert_eq!(guest_test.find_link_at(0, 20), PaneLink::NoLink);
+
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.pane_id = PaneId::new();
+    assert_eq!(pane_link_test.find_link_at(0, 0), PaneLink::NoLink);
+}
+
+#[test]
+fn a_lookup_during_a_running_file_check_is_answered_at_once_as_no_file() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src/main.rs");
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/main.rs");
+
+    pane_link_test.send_lookup(0, 0);
+    pane_link_test.send_lookup(0, 0);
+    assert_eq!(pane_link_test.expect_answer(), PaneLink::NoLink);
+    pane_link_test.finish_file_check();
+    assert_eq!(
+        pane_link_test.expect_answer(),
+        build_session_path(&source_path, None)
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(0, 0),
+        build_session_path(&source_path, None),
+        "the next lookup starts a check again"
+    );
+}
+
+#[test]
+fn a_file_check_of_a_client_that_left_answers_nobody() {
+    let project_folder = build_project_folder();
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("src/main.rs");
+
+    pane_link_test.send_lookup(0, 0);
+    pane_link_test
+        .runtime
+        .note_viewer_request_client_departed(pane_link_test.client_id);
+    pane_link_test.finish_file_check();
+
+    assert_eq!(
+        pane_link_test.delivery_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_printed_path_starts_at_the_home_folder_the_root_or_the_working_directory() {
+    let working_directory = std::env::temp_dir();
+    let home_directory = std::env::home_dir().expect("a home folder");
+    assert_eq!(
+        resolve_printed_path("~/notes/a.md", None),
+        Some(home_directory.join("notes/a.md"))
+    );
+    assert_eq!(
+        resolve_printed_path("src/main.rs", Some(&working_directory)),
+        Some(working_directory.join("src/main.rs"))
+    );
+    assert_eq!(resolve_printed_path("src/main.rs", None), None);
+    let absolute_text = working_directory.to_str().expect("a UTF-8 path");
+    assert_eq!(
+        resolve_printed_path(absolute_text, None),
+        Some(working_directory.clone())
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_network_path_names_no_session_file() {
+    let network_path = PathBuf::from("\\\\server\\share\\a.txt");
+    assert!(network_path.is_absolute());
+    let mut pane_link_test = PaneLinkTest::new(true);
+    pane_link_test.print("a.txt");
+    let clicked_text = pane_link_test.runtime.terminal_engine_by_pane_id[&pane_link_test.pane_id]
+        .get_terminal_state()
+        .get_text_view()
+        .read_clicked_text(0, 0)
+        .expect("the row holds the cell");
+    let possible_file = PossibleFile {
+        file_path: network_path,
+        location: None,
+    };
+    assert_eq!(find_session_file(&possible_file, &clicked_text), None);
 }
 
 #[test]
@@ -706,9 +1098,5 @@ fn viewer_requests_from_another_local_user_are_refused() {
         IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
             refusal: ClipboardReadRefusal::MissingAccess,
         })
-    );
-    assert_eq!(
-        runtime.find_pane_link(other_local_user, pane_id, 0, 0),
-        PaneLink::NoLink
     );
 }

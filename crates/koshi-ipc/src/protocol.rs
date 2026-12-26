@@ -943,14 +943,21 @@ pub enum IpcRequestKind {
         /// Whether the terminal opened its local socket for this stream.
         is_accepted: bool,
     },
-    /// Find the link at one cell of `pane_id`'s visible content.
+    /// Find the link at one cell of `pane_id`'s text. The session answers with
+    /// one [`SessionEvent::PaneLinkFound`](crate::event::SessionEvent::PaneLinkFound)
+    /// that carries this request's `request_id`.
+    ///
+    /// On a connection with no attached client, it closes the
+    /// connection.
     FindPaneLink {
         /// The pane to inspect.
         pane_id: PaneId,
-        /// The zero-based content row of the cell.
-        line_index: u32,
+        /// The absolute row of the cell, counted as
+        /// [`GridPosition::row_index`](koshi_core::command::GridPosition::row_index)
+        /// counts it: new output does not change the row that a line has.
+        line_index: u64,
         /// The zero-based column of the cell within the row.
-        column_index: u32,
+        column_index: u16,
     },
     /// Ask which TCP ports the processes under `pane_id` listen on.
     /// The session answers [`IpcResult::PaneListeningPorts`], or
@@ -1590,8 +1597,6 @@ pub enum IpcResult {
     /// Answers [`IpcRequestKind::ClipboardRead`]: the clipboard text, empty
     /// text included, or the typed refusal.
     ClipboardRead(ClipboardReadOutcome),
-    /// Answers [`IpcRequestKind::FindPaneLink`].
-    PaneLink(PaneLink),
 }
 
 /// One viewer target an `OpenOnViewer` request opens.
@@ -1805,26 +1810,34 @@ pub enum ClipboardCopyRefusal {
     },
 }
 
-/// What a `FindPaneLink` found at the requested cell.
+/// What a [`IpcRequestKind::FindPaneLink`] found at the requested cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneLink {
-    /// The cell carries no link, the pane is gone, or its link is secret.
+    /// The cell names no link, the pane or the line is gone, or the client may
+    /// not act on the session machine's files.
     NoLink,
-    /// The cell carries a URI link.
+    /// The cell names a URI that is no file of the session machine.
     Uri {
         /// The link URI.
         uri: String,
     },
-    /// The cell carries a link to a path on the session machine.
+    /// The cell names a file that exists on the session machine.
     SessionPath {
-        /// The path components, root excluded.
+        /// The path components, root excluded. On a Windows session machine the
+        /// first one is the drive letter.
         #[serde(deserialize_with = "deserialize_session_path_names")]
         path_names: Vec<String>,
-        /// The absolute file URI naming the path on the session host.
+        /// The `file://` URI of the path, with the session machine's name as
+        /// its host.
         file_uri: String,
         /// The optional source location in the file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<PaneLinkLocation>,
+        /// Whether the text around the requested cell shows the file's name.
+        /// `false` for a link whose text names another file, for a link in the
+        /// file system that leads to a file of another name, and for a name
+        /// drawn in another style than the requested cell.
+        is_name_shown: bool,
     },
 }
 
@@ -2032,7 +2045,6 @@ impl WireVariants for IpcResult {
         "PaneListeningPorts",
         "ViewerOpenResult",
         "ClipboardRead",
-        "PaneLink",
     ];
 }
 
@@ -2065,7 +2077,6 @@ impl WireName for IpcResult {
             IpcResult::PaneListeningPorts { .. } => "PaneListeningPorts",
             IpcResult::ViewerOpenResult(_) => "ViewerOpenResult",
             IpcResult::ClipboardRead(_) => "ClipboardRead",
-            IpcResult::PaneLink(_) => "PaneLink",
         }
     }
 }

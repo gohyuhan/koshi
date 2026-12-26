@@ -3037,11 +3037,6 @@ fn spawn_reporting_dispatcher(
                         },
                     ));
                 }
-                RuntimeEvent::IpcFindPaneLink {
-                    response_sender, ..
-                } => {
-                    let _ = response_sender.send(IpcResult::PaneLink(PaneLink::NoLink));
-                }
                 _ => {}
             }
         }
@@ -7923,10 +7918,95 @@ fn a_round_trip_request_on_an_attached_stream_is_answered_with_its_number() {
 }
 
 #[test]
-fn a_heartbeat_on_a_connection_with_no_attached_client_closes_it_with_no_answer() {
+fn a_link_lookup_on_an_attached_stream_is_handed_over_and_its_answer_goes_back() {
+    let client_id = ClientId::new();
+    let session_id = SessionId::new();
+    let pane_id = PaneId::new();
+    let runtime_directory = build_test_runtime_directory("link-lookup");
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    let (dispatcher_thread, delivery_sender, forwarded_runtime_events) =
+        spawn_forwarding_frame_dispatcher(inbox_receiver, client_id, session_id);
+    let ipc_server = IpcServer::start(
+        &runtime_directory,
+        session_id,
+        inbox_sender,
+        Arc::default(),
+        None,
+        None,
+        None,
+    )
+    .expect("start serving");
+    let mut connection = attach_test_client(&runtime_directory, session_id, client_id);
+    receive_attach_answer_receipt(&forwarded_runtime_events, client_id);
+
+    connection
+        .send(&IpcRequest {
+            request_id: 5,
+            request_kind: IpcRequestKind::FindPaneLink {
+                pane_id,
+                line_index: 4_294_967_296,
+                column_index: 9,
+            },
+        })
+        .expect("send the link lookup");
+    let RuntimeEvent::FindPaneLink {
+        client_id: asking_client_id,
+        request_id,
+        pane_id: asked_pane_id,
+        line_index,
+        column_index,
+    } = receive_forwarded_event(&forwarded_runtime_events)
+    else {
+        panic!("the link lookup is handed over");
+    };
+    assert_eq!(
+        (
+            asking_client_id,
+            request_id,
+            asked_pane_id,
+            line_index,
+            column_index
+        ),
+        (client_id, 5, pane_id, 4_294_967_296, 9)
+    );
+
+    let pane_link = PaneLink::Uri {
+        uri: "https://example.com".to_string(),
+    };
+    delivery_sender
+        .try_send(Delivery::PaneLinkFound {
+            request_id: 5,
+            pane_link: pane_link.clone(),
+        })
+        .expect("the writing thread holds the delivery queue");
+    assert_eq!(
+        connection.recv::<SessionEvent>().expect("the client reads"),
+        SessionEvent::PaneLinkFound {
+            request_id: 5,
+            pane_link,
+        }
+    );
+
+    drop(delivery_sender);
+    drop(connection);
+    ipc_server.shutdown();
+    dispatcher_thread.join().expect("dispatcher exits");
+    delete_test_directory(&runtime_directory);
+}
+
+#[test]
+fn a_request_of_an_attached_client_closes_a_connection_with_no_attached_client() {
     for (directory_label, request_kind) in [
         ("ping-control", IpcRequestKind::Ping),
         ("round-trip-control", IpcRequestKind::MeasureRoundTrip),
+        (
+            "link-control",
+            IpcRequestKind::FindPaneLink {
+                pane_id: PaneId::new(),
+                line_index: 0,
+                column_index: 0,
+            },
+        ),
     ] {
         let client_id = ClientId::new();
         let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
@@ -7938,13 +8018,13 @@ fn a_heartbeat_on_a_connection_with_no_attached_client_closes_it_with_no_answer(
                 request_id: 2,
                 request_kind,
             })
-            .expect("send the heartbeat");
+            .expect("send the request");
         assert!(
             matches!(
                 connection.recv::<IpcResponse>(),
                 Err(IpcError::Disconnected)
             ),
-            "a heartbeat with no attached client closes the connection unanswered",
+            "a request with no attached client closes the connection unanswered",
         );
         assert_eq!(
             received_runtime_events
@@ -10010,15 +10090,6 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
             IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
                 refusal: ClipboardReadRefusal::NoReceivingTerminal,
             }),
-        ),
-        (
-            4,
-            IpcRequestKind::FindPaneLink {
-                pane_id: PaneId::new(),
-                line_index: 0,
-                column_index: 0,
-            },
-            IpcResult::PaneLink(PaneLink::NoLink),
         ),
     ];
     for (request_id, request_kind, expected_result) in cases {

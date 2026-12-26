@@ -4259,6 +4259,8 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
         local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
+        can_find_pane_links: false,
+        waiting_link_click: None,
     }
 }
 
@@ -4298,6 +4300,8 @@ fn build_test_control_socket() -> TestControlSocket {
             incoming_sender: build_incoming_channel().0,
             is_automatic_forwarding_on: false,
             local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
+            can_find_pane_links: false,
+            waiting_link_click: None,
         },
     }
 }
@@ -13950,6 +13954,8 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
         local_echo: LocalEcho::new(false, LocalEchoMode::Auto),
+        can_find_pane_links: false,
+        waiting_link_click: None,
     };
     let quit_started_at = Instant::now();
 

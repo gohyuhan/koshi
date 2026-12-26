@@ -44,11 +44,7 @@ pub(super) fn ask_remote_action_question(
     should_read_input: bool,
     has_config_directory: bool,
 ) {
-    let has_whole_machine_grant = client_origin
-        == ClientOrigin::Remote {
-            has_whole_machine_grant: true,
-        };
-    if !has_whole_machine_grant || !should_read_input || !has_config_directory {
+    if !client_origin.has_whole_machine_grant() || !should_read_input || !has_config_directory {
         return;
     }
     let Some(saved_server) = saved_server else {

@@ -1089,3 +1089,40 @@ fn a_watch_stream_counts_toward_the_stream_cap() {
     ));
     viewer_engine.close_all();
 }
+
+#[test]
+fn build_path_names_drops_the_root_and_applies_the_dot_steps() {
+    let (root, expected_names) = if cfg!(windows) {
+        ("c:\\", name_list(&["C", "home", "notes.md"]))
+    } else {
+        ("/", name_list(&["home", "notes.md"]))
+    };
+    let path = Path::new(root).join("home/./user/../notes.md");
+    assert_eq!(build_path_names(&path), Ok(expected_names));
+}
+
+#[cfg(unix)]
+#[test]
+fn build_path_names_refuses_a_folder_that_is_not_utf8() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let test_directory = tempfile::tempdir().expect("a temporary folder");
+    let non_utf8_path = test_directory
+        .path()
+        .join(OsString::from_vec(b"bad\xff".to_vec()))
+        .join("report.pdf");
+
+    let refusal = build_path_names(&non_utf8_path).expect_err("a refusal");
+    assert!(refusal.contains("is not valid UTF-8"), "{refusal}");
+}
+
+#[cfg(windows)]
+#[test]
+fn build_path_names_refuses_a_windows_prefix_other_than_a_drive_name() {
+    let path = Path::new("\\\\server\\share\\report.pdf");
+    assert_eq!(
+        build_path_names(path),
+        Err(format!("{} has an unsupported path prefix", path.display()))
+    );
+}

@@ -485,10 +485,36 @@ impl Client {
         self.answered_can_server_act_on_viewer.take()
     }
 
+    /// Post `text`, the question whether to open the file the person clicked,
+    /// arriving at `created_at`. It takes the place of the question about an
+    /// earlier clicked file. The entry queues a toast preview while toasts are
+    /// on and the center is closed.
+    pub(crate) fn post_clicked_file_notification(&mut self, text: &str, created_at: SystemTime) {
+        self.remove_clicked_file_notification();
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history
+            .post_clicked_file_entry(text, created_at, should_show_toasts);
+    }
+
+    /// Remove the entry that asks whether to open a clicked file, and the
+    /// answer to it that was not taken yet.
+    pub(crate) fn remove_clicked_file_notification(&mut self) {
+        self.answered_should_open_clicked_file = None;
+        self.notification_history.remove_clicked_file_entry();
+    }
+
+    /// Take the answer to the question whether to open the clicked file:
+    /// `Some(true)` for `Open`, `Some(false)` for `Deny`, and `None` when no
+    /// answer was given since the last take.
+    pub(crate) fn take_clicked_file_answer(&mut self) -> Option<bool> {
+        self.answered_should_open_clicked_file.take()
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
-    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer, and
+    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer or say
+    /// whether the clicked file opens, and
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
     /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
     /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
@@ -554,6 +580,16 @@ impl Client {
                 return;
             }
         };
+        if self
+            .notification_history
+            .is_clicked_file_entry(notification_id)
+        {
+            self.answered_should_open_clicked_file =
+                Some(viewer_open_answer != ViewerOpenAnswer::Deny);
+            self.notification_history
+                .dismiss_merged_entry(notification_id);
+            return;
+        }
         let Some(open_on_viewer_request_id) = self
             .notification_history
             .find_entry_open_request_id(notification_id)

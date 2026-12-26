@@ -1,6 +1,7 @@
 //! Tests for `sanitize_reported_text`, `sanitize_text_to_byte_count`,
 //! `MAX_REPORTED_TEXT_BYTE_COUNT`, `remove_refused_characters`,
-//! `is_shareable_host_name` and `format_counted_noun`.
+//! `is_shareable_host_name`, `format_counted_noun`, `format_file_url` and
+//! `find_drive_path_in_url_path`.
 //!
 //! Every refused character is asserted from a literal in the test.
 
@@ -353,4 +354,44 @@ fn parse_file_url_splits_the_host_and_decodes_the_path() {
     );
     assert_eq!(parse_file_url("file://desk?query/home/user"), None);
     assert_eq!(parse_file_url("file://desk#fragment/home/user"), None);
+}
+
+#[test]
+fn format_file_url_escapes_the_path_and_parse_file_url_reads_it_back() {
+    for (host_name, url_path, file_url) in [
+        (
+            "desk",
+            "/home/user/my notes.md",
+            "file://desk/home/user/my%20notes.md",
+        ),
+        ("", "/C:/Users/x", "file:///C:/Users/x"),
+        (
+            "desk",
+            "/日/50%#?.txt",
+            "file://desk/%E6%97%A5/50%25%23%3F.txt",
+        ),
+        ("desk", "/a-b._~", "file://desk/a-b._~"),
+    ] {
+        assert_eq!(format_file_url(host_name, url_path), file_url);
+        assert_eq!(
+            parse_file_url(file_url),
+            Some((host_name, url_path.to_string()))
+        );
+    }
+}
+
+#[test]
+fn find_drive_path_in_url_path_takes_a_drive_letter_and_a_colon_after_the_slash() {
+    assert_eq!(
+        find_drive_path_in_url_path("/C:/Users/x"),
+        Some("C:/Users/x")
+    );
+    assert_eq!(find_drive_path_in_url_path("/c:"), Some("c:"));
+    for other_path in ["", "/", "/C", "C:/Users/x", "/home/user", "/1:/x", "/é:/x"] {
+        assert_eq!(
+            find_drive_path_in_url_path(other_path),
+            None,
+            "{other_path}"
+        );
+    }
 }

@@ -12,7 +12,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use koshi_core::text::parse_file_url;
+use koshi_core::text::{find_drive_path_in_url_path, format_file_url, parse_file_url};
 use koshi_ipc::transfer::OsFamily;
 
 /// The longest paste read as a possible drop: 64 KiB.
@@ -24,13 +24,6 @@ pub(crate) const MAX_CLASSIFIED_PASTE_WORD_COUNT: usize = 256;
 /// The characters that a POSIX shell reads as something other than a plain
 /// character in an unquoted word. Each is written with a backslash before it.
 const POSIX_SHELL_SPECIAL_CHARACTERS: &str = " \t\n\\'\"`$&;|*?!#~()<>[]{}";
-
-/// The bytes a `file://` URL writes as they are: the unreserved characters of
-/// RFC 3986, the path separator `/`, and the `:` of a Windows drive.
-fn is_url_path_byte_kept(path_byte: u8) -> bool {
-    path_byte.is_ascii_alphanumeric()
-        || matches!(path_byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
-}
 
 /// How one word of a paste is quoted. The word's replacement keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,12 +252,9 @@ fn resolve_word_path(pasted_word: &PastedWord, os_family: OsFamily) -> Option<St
     if !url_host.is_empty() && !url_host.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    let is_drive_path = decoded_path.len() >= 3
-        && decoded_path.as_bytes()[1].is_ascii_alphabetic()
-        && decoded_path.as_bytes()[2] == b':';
-    match os_family {
-        OsFamily::Windows if is_drive_path => Some(decoded_path[1..].replace('/', "\\")),
-        OsFamily::Windows | OsFamily::Posix => Some(decoded_path),
+    match find_drive_path_in_url_path(&decoded_path) {
+        Some(drive_path) if os_family == OsFamily::Windows => Some(drive_path.replace('/', "\\")),
+        _ => Some(decoded_path),
     }
 }
 
@@ -394,7 +384,10 @@ pub(crate) fn format_quoted_path(
     session_os_family: OsFamily,
 ) -> String {
     match (word_quoting, session_os_family) {
-        (WordQuoting::FileUrl, _) => format_file_url(remote_path, session_os_family),
+        (WordQuoting::FileUrl, OsFamily::Windows) => {
+            format_file_url("", &format!("/{}", remote_path.replace('\\', "/")))
+        }
+        (WordQuoting::FileUrl, OsFamily::Posix) => format_file_url("", remote_path),
         (WordQuoting::Bare | WordQuoting::SingleQuotes, OsFamily::Windows) => {
             if remote_path.chars().all(is_plain_windows_path_character) {
                 remote_path.to_string()
@@ -432,25 +425,6 @@ pub(crate) fn format_quoted_path(
             quoted_path
         }
     }
-}
-
-/// `remote_path` as a `file://` URL with an empty host: each byte that
-/// [`is_url_path_byte_kept`] does not keep is written as `%XX`, and on Windows
-/// each `\` becomes `/` and the drive path gets a leading `/`.
-fn format_file_url(remote_path: &str, session_os_family: OsFamily) -> String {
-    let url_path = match session_os_family {
-        OsFamily::Windows => format!("/{}", remote_path.replace('\\', "/")),
-        OsFamily::Posix => remote_path.to_string(),
-    };
-    let mut file_url = String::from("file://");
-    for path_byte in url_path.bytes() {
-        if is_url_path_byte_kept(path_byte) {
-            file_url.push(char::from(path_byte));
-        } else {
-            file_url.push_str(&format!("%{path_byte:02X}"));
-        }
-    }
-    file_url
 }
 
 #[cfg(test)]
