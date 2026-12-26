@@ -1,4 +1,4 @@
-//! Renderers for the `koshi join --invite` answers.
+//! Renderers for what `koshi join` prints when it joins a machine with an invite.
 
 /// What happens after a join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,7 +9,7 @@ pub enum JoinNextStep {
     Attach,
 }
 
-/// The line `koshi join --invite` prints, before it connects, for the saved server
+/// The line a join prints, before it connects, for the saved server
 /// `merging_server_label` that is the same machine as `server_label`:
 /// `desk-home is the same machine as desk. Once desk lets this machine in,
 /// desk-home becomes part of desk and is no longer saved. Use desk in its place.`.
@@ -22,7 +22,7 @@ pub fn render_merging_server(merging_server_label: &str, server_label: &str) -> 
     )
 }
 
-/// The lines `koshi join --invite` prints once the server named `server_label` let this
+/// The lines a join prints once the server named `server_label` let this
 /// machine in: what is saved and what is next. `held_server_name` is the name the
 /// code asked for, when another saved server holds it, and it puts one line in
 /// front.
@@ -51,7 +51,7 @@ pub fn render_joined_server(
     format!("{held_name_line}Saved {server_label}. {next_step}\n")
 }
 
-/// The line `koshi join --invite` prints for a server that runs no session this machine
+/// The line a join prints for a server that runs no session this machine
 /// reaches: `desk has no session; run \`koshi\` on desk, then \`koshi join
 /// --remote desk\` here`.
 #[must_use]

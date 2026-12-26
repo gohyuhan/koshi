@@ -20,6 +20,10 @@
 //! a forward or a folder uses it, and gives the addresses the store holds at
 //! the moment of each dial.
 //!
+//! [`find_tailscale_server`] finds a server that is not saved among the devices of
+//! the Tailscale on this machine, and [`collect_tailscale_invite`] gets the invite
+//! that waits there for this machine.
+//!
 //! From an open link a caller lists the sessions the secret reaches, attaches
 //! to one, submits one command to one, or asks one to describe itself.
 //! [`list_saved_server_session_rows`] asks every saved server at once and
@@ -587,15 +591,24 @@ fn build_saved_server_store_error(ipc_error: IpcError) -> CliError {
 /// [`CliError::InvalidArgs`] when the selector matches no record or more than
 /// one. [`CliError::IpcUnavailable`] when the saved-server store cannot be read.
 pub fn resolve_server(server_selector_text: &str) -> Result<SavedServer, CliError> {
+    find_saved_server(server_selector_text)?
+        .ok_or_else(|| build_saved_server_not_found_error(server_selector_text))
+}
+
+/// The saved server that `server_selector_text` names, as [`resolve_server`]
+/// states, or `None` when it matches no record.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] when the selector matches more than one record.
+/// [`CliError::IpcUnavailable`] when the saved-server store cannot be read.
+pub fn find_saved_server(server_selector_text: &str) -> Result<Option<SavedServer>, CliError> {
     let (_, saved_server_store) = load_saved_server_store()?;
     match saved_server_store.find_saved_server(server_selector_text) {
-        SavedServerLookup::Saved(saved_server) => Ok(saved_server.clone()),
+        SavedServerLookup::Saved(saved_server) => Ok(Some(saved_server.clone())),
         SavedServerLookup::Ambiguous => {
             Err(build_ambiguous_saved_server_error(server_selector_text))
         }
-        SavedServerLookup::NotSaved => {
-            Err(build_saved_server_not_found_error(server_selector_text))
-        }
+        SavedServerLookup::NotSaved => Ok(None),
     }
 }
 
@@ -1300,6 +1313,7 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
 /// Any other refusal message is the server's own sentence, filtered by
 /// [`sanitize_reported_text`], with `server_address` after it.
 ///
+/// A `Refused` frame carrying `REMOTE_REFUSED` gives [`CliError::AccessRefused`].
 /// The refusal of a server that runs a newer release carries
 /// [`CliError::OutdatedKoshi`], and of one that runs an older release
 /// [`CliError::OutdatedServer`]. Every other refusal built here carries
@@ -1347,7 +1361,7 @@ fn validate_remote_server_answer(
                     ". if that machine runs koshi 0.3.0 or 0.4.0, update koshi there",
                 ),
             };
-            Err(DialError::Refused(CliError::Runtime {
+            Err(DialError::Refused(CliError::AccessRefused {
                 detail: format!(
                     "the server {server_address} did not admit the connection: {refusal_causes}. \
                      `koshi invite --list` on that machine shows when each grant expires or was \
@@ -2696,8 +2710,13 @@ fn format_unexpected_remote_answer(server_address: &str, remote_frame_name: &str
 mod console_key_reader;
 pub mod dial_stage;
 mod pending_join;
+mod tailscale_join;
 
 pub use pending_join::{complete_pending_join, prepare_saved_server, PendingJoinError};
+pub use tailscale_join::{
+    collect_tailscale_invite, find_tailscale_server, find_tailscale_server_of_saved,
+    TailscaleServer, TailscaleServerMatch,
+};
 
 #[cfg(test)]
 mod tests;

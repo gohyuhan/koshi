@@ -146,6 +146,19 @@ impl TailscaleDevice {
         self.dns_name.as_deref()?.split('.').next()
     }
 
+    /// The name that a person on `other_device` types for this device: the
+    /// machine name when one person owns both devices
+    /// ([`has_same_owner_as`](Self::has_same_owner_as)), else the whole name.
+    /// `None` for a device with no name.
+    #[must_use]
+    pub fn find_name_on_device(&self, other_device: &TailscaleDevice) -> Option<&str> {
+        if self.has_same_owner_as(other_device) {
+            self.get_machine_name()
+        } else {
+            self.dns_name.as_deref()
+        }
+    }
+
     /// Whether `device_name` is the whole name of the device, in any case. A
     /// name with one label is a machine name, never a whole name.
     fn has_dns_name(&self, device_name: &str) -> bool {
@@ -180,6 +193,53 @@ pub enum TailscaleDeviceLookupError<'status> {
     },
 }
 
+/// The refusal of `device_word`, which can mean each of `devices` and names none
+/// of them ([`TailscaleDeviceLookupError::NeedsWholeName`]), with what to type for
+/// each whole name.
+///
+/// `machine_name` is what the text calls this machine. `purpose_text` starts the
+/// next step, such as `To let it in`. `format_argument` gives what a person types
+/// for one whole name, such as `--tailscale laptop.example-tailnet.ts.net`.
+///
+/// Example: `laptop (eve@example.com) and desk do not have the same owner in
+/// Tailscale. To let it in, give its whole name: \`--tailscale
+/// laptop.other-tailnet.ts.net\``.
+///
+/// # Errors
+/// The fact alone, when none of `devices` has a whole name.
+pub fn format_unclear_device_refusal(
+    device_word: &str,
+    devices: &[&TailscaleDevice],
+    machine_name: &str,
+    purpose_text: &str,
+    format_argument: impl Fn(&str) -> String,
+) -> Result<String, String> {
+    let device_fact = match devices {
+        [device] => {
+            let owner_note = match &device.owner_login_name {
+                Some(owner_login_name) => format!(" ({owner_login_name})"),
+                None => String::new(),
+            };
+            format!(
+                "{device_word}{owner_note} and {machine_name} do not have the same owner in Tailscale"
+            )
+        }
+        _ => format!("several Tailscale devices are named {device_word}"),
+    };
+    let typed_arguments: Vec<String> = devices
+        .iter()
+        .filter_map(|device| device.dns_name.as_deref())
+        .map(|dns_name| format!("`{}`", format_argument(dns_name)))
+        .collect();
+    if typed_arguments.is_empty() {
+        return Err(device_fact);
+    }
+    Ok(format!(
+        "{device_fact}. {purpose_text}, give its whole name: {}",
+        typed_arguments.join(" or ")
+    ))
+}
+
 /// One read of the status of a running Tailscale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailscaleStatus {
@@ -203,6 +263,20 @@ impl TailscaleStatus {
         self.other_devices
             .iter()
             .find(|device| device.ip_addresses.contains(&ip_address))
+    }
+
+    /// The other device that `host_text`, the host of a saved address, leads to.
+    /// An IP address gives the device that holds it, of any owner. A name gives
+    /// what [`find_device_by_word`](Self::find_device_by_word) gives.
+    ///
+    /// Example: `100.101.102.103` and `desk.example-tailnet.ts.net` give
+    /// `desk`, and `192.0.2.20` gives `None`.
+    #[must_use]
+    pub fn find_device_by_host(&self, host_text: &str) -> Option<&TailscaleDevice> {
+        match host_text.parse::<IpAddr>() {
+            Ok(ip_address) => self.find_device_by_address(ip_address),
+            Err(_) => self.find_device_by_word(host_text).ok(),
+        }
     }
 
     /// The other device that `device_word`, typed by a person, names.

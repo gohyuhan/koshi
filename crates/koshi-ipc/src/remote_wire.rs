@@ -60,6 +60,9 @@
 //! [`CollectRefused`](crate::remote_wire::RemoteServerFrame::CollectRefused) with
 //! the reason, and closes the connection. The device then uses the code with a
 //! `RedeemInvite` on a new connection.
+//! [`request_invite_collect`](crate::remote_wire::request_invite_collect) is the
+//! dialling side of it, and the one dial that can accept a certificate with no
+//! fingerprint to compare.
 //!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
@@ -91,6 +94,7 @@
 //! carries
 //! [`SESSION_NOT_ANSWERING_MESSAGE`](crate::remote_wire::SESSION_NOT_ANSWERING_MESSAGE).
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -589,6 +593,7 @@ pub fn open_remote_connection(
         mut tls_reader,
         mut tls_writer,
         reached_address,
+        certificate_fingerprint: _,
     } = tls::connect_first_tls_stream(
         server_addresses,
         expected_certificate_fingerprint,
@@ -618,6 +623,96 @@ pub fn open_remote_connection(
         frame_writer,
         opening_answer,
         reached_address,
+    })
+}
+
+/// The answer to one [`RemoteClientFrame::CollectInvite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteCollectAnswer {
+    /// The one frame the server sent.
+    pub collect_answer: RemoteServerFrame,
+    /// The address the connection reached, one of the addresses dialled.
+    pub reached_address: String,
+    /// The fingerprint of the certificate that the server presented, as 64
+    /// lowercase hex characters.
+    pub certificate_fingerprint: String,
+}
+
+/// Why a [`RemoteClientFrame::CollectInvite`] got no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum InviteCollectError {
+    /// The connection could not be opened, or it ended before the answer.
+    #[error(transparent)]
+    Dial(#[from] IpcError),
+    /// The connection left this machine from an address that is not one of its
+    /// Tailscale addresses. Nothing was sent on it.
+    #[error("the connection to {reached_address} did not go through Tailscale")]
+    NotOverTailscale {
+        /// The address the connection reached.
+        reached_address: String,
+    },
+}
+
+/// Ask the first of `server_addresses` that opens a TLS stream for the invite of
+/// this Tailscale device, and read the one frame it answers.
+///
+/// `server_addresses` holds at least one `host:port`, each with a Tailscale
+/// address of one device. `local_ip_addresses` are the Tailscale addresses of this
+/// machine. A stream that leaves from another address is closed with nothing sent
+/// on it.
+///
+/// With `None` for `expected_certificate_fingerprint`, the server can present any
+/// certificate, and the answer names the one it presented. The frame carries no
+/// secret: `previous_token_hash` is the sha256 of the secret this machine holds on
+/// the server, or `None` when it holds none.
+///
+/// `connection_timeout` bounds the dial, the frame and the answer together.
+///
+/// # Errors
+/// [`InviteCollectError::Dial`] with what [`tls::connect_first_tls_stream`] and
+/// the exchange of the two frames give, and
+/// [`InviteCollectError::NotOverTailscale`].
+pub fn request_invite_collect(
+    server_addresses: &[String],
+    expected_certificate_fingerprint: Option<&str>,
+    local_ip_addresses: &[IpAddr],
+    previous_token_hash: Option<String>,
+    connection_timeout: Duration,
+) -> Result<InviteCollectAnswer, InviteCollectError> {
+    let ReachedTlsStream {
+        mut tls_reader,
+        mut tls_writer,
+        reached_address,
+        certificate_fingerprint,
+    } = tls::connect_first_checked_tls_stream(
+        server_addresses,
+        expected_certificate_fingerprint,
+        connection_timeout,
+    )?;
+    let local_address = tls_reader
+        .try_clone_socket()
+        .and_then(|socket| socket.local_addr())
+        .map_err(|socket_error| IpcError::Transport {
+            error_detail: format!(
+                "the socket to {reached_address} did not give its address: {socket_error}"
+            ),
+        })?;
+    if !local_ip_addresses.contains(&local_address.ip().to_canonical()) {
+        return Err(InviteCollectError::NotOverTailscale { reached_address });
+    }
+    write_message(
+        &mut tls_writer,
+        &RemoteClientFrame::CollectInvite {
+            minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
+            maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+            previous_token_hash,
+        },
+    )?;
+    let collect_answer = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
+    Ok(InviteCollectAnswer {
+        collect_answer,
+        reached_address,
+        certificate_fingerprint,
     })
 }
 

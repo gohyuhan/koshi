@@ -408,7 +408,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
     let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
-    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+    let DialError::Refused(CliError::AccessRefused { detail }) = refusal else {
         panic!("a server that answered gives every dial after it the same answer");
     };
     assert_eq!(
@@ -501,7 +501,7 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
-    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+    let DialError::Refused(CliError::AccessRefused { detail }) = refusal else {
         panic!("a server that answered gives every dial after it the same answer");
     };
     assert_eq!(

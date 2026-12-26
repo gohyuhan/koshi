@@ -15,9 +15,7 @@
 mod common;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use koshi::cli::Expiry;
@@ -30,11 +28,13 @@ use koshi_ipc::remote_wire::{
     MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
-use koshi_test_support::fixtures::count_program_runs;
 use koshi_test_support::tcp_port::find_unassigned_port;
-use serde_json::json;
 use tempfile::TempDir;
 
+use common::tailscale_stand_in::{
+    build_device_json, count_tailscale_runs, run_koshi_with_tailscale, write_tailscale_status,
+    BOB_USER_ID, EVE_USER_ID,
+};
 use common::{
     build_koshi_command_under_home, build_short_test_directory, connect_to_router,
     resolve_runtime_directory_under_home, run_koshi_under_home, send_router_request,
@@ -51,24 +51,6 @@ const REMOTE_DIAL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
 /// The exit code of a command that ends with `CliError::Runtime` or
 /// `CliError::CommandRejected`: `CliExitCode::RuntimeAction`.
 const RUNTIME_ACTION_EXIT_CODE: i32 = 1;
-
-/// The folder that holds the stand-in `tailscale`, compiled once for all tests of
-/// this file.
-fn get_tailscale_program_directory() -> &'static Path {
-    static PROGRAM_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
-    PROGRAM_DIRECTORY.get_or_init(|| {
-        let program_directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-tailscale");
-        std::fs::create_dir_all(&program_directory).expect("the program folder is made");
-        let compile_status = Command::new("rustc")
-            .args(["--edition", "2021", "-o"])
-            .arg(program_directory.join(format!("tailscale{}", std::env::consts::EXE_SUFFIX)))
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand_ins/fake_tailscale.rs"))
-            .status()
-            .expect("rustc runs");
-        assert!(compile_status.success(), "the stand-in compiles");
-        program_directory
-    })
-}
 
 /// A test home whose `koshi.kdl` names a remote listen address. The router the
 /// first command starts ends before the home is removed.
@@ -128,26 +110,7 @@ impl InviteScene {
     /// Run `koshi <arguments>` under the test home, with the stand-in `tailscale`
     /// first on `PATH`. The router that the first run starts keeps that `PATH`.
     fn run_koshi(&self, arguments: &[&str]) -> KoshiRunOutput {
-        let test_search_path = std::env::var_os("PATH").expect("the test has a PATH");
-        let program_directories = std::iter::once(get_tailscale_program_directory().to_path_buf())
-            .chain(std::env::split_paths(&test_search_path));
-        let process_output = build_koshi_command_under_home(self.test_home_directory.path())
-            .env(
-                "PATH",
-                std::env::join_paths(program_directories).expect("no folder holds the separator"),
-            )
-            .env(
-                "KOSHI_TEST_TAILSCALE_DIRECTORY",
-                self.test_home_directory.path(),
-            )
-            .args(arguments)
-            .output()
-            .expect("run koshi");
-        KoshiRunOutput {
-            standard_output: String::from_utf8(process_output.stdout).expect("UTF-8 stdout"),
-            standard_error: String::from_utf8(process_output.stderr).expect("UTF-8 stderr"),
-            exit_code: process_output.status.code(),
-        }
+        run_koshi_with_tailscale(self.test_home_directory.path(), arguments)
     }
 
     /// Write the status of Tailscale: this machine is `desk` of bob at
@@ -160,40 +123,26 @@ impl InviteScene {
         device_owner_login_name: &str,
     ) {
         let device_owner_user_id = if device_owner_login_name == "bob@example.com" {
-            11
+            BOB_USER_ID
         } else {
-            22
+            EVE_USER_ID
         };
-        let status_json = json!({
-            "Version": "1.90.1",
-            "TUN": true,
-            "BackendState": "Running",
-            "Self": {
-                "ID": "nDesk",
-                "DNSName": "desk.example-tailnet.ts.net.",
-                "TailscaleIPs": [server_ip_address],
-                "UserID": 11,
-            },
-            "Peer": {
-                "nodekey:01": {
-                    "ID": device_node_id,
-                    "DNSName": "laptop.example-tailnet.ts.net.",
-                    "TailscaleIPs": [Ipv4Addr::LOCALHOST],
-                    "UserID": device_owner_user_id,
-                },
-            },
-            "User": {
-                "11": { "ID": 11, "LoginName": "bob@example.com" },
-                "22": { "ID": 22, "LoginName": "eve@example.com" },
-            },
-        });
-        std::fs::write(
-            self.test_home_directory
-                .path()
-                .join("tailscale-status.json"),
-            status_json.to_string(),
-        )
-        .expect("the status is written");
+        write_tailscale_status(
+            self.test_home_directory.path(),
+            "Running",
+            &build_device_json(
+                "nDesk",
+                "desk.example-tailnet.ts.net.",
+                server_ip_address,
+                BOB_USER_ID,
+            ),
+            &build_device_json(
+                device_node_id,
+                "laptop.example-tailnet.ts.net.",
+                Ipv4Addr::LOCALHOST,
+                device_owner_user_id,
+            ),
+        );
     }
 
     /// The name of this machine in what koshi prints.
@@ -204,7 +153,7 @@ impl InviteScene {
 
     /// How many times koshi ran the stand-in `tailscale`.
     fn count_tailscale_runs(&self) -> usize {
-        count_program_runs(&self.test_home_directory.path().join("tailscale-runs.txt"))
+        count_tailscale_runs(self.test_home_directory.path())
     }
 
     /// The fingerprint of the certificate that the open port presents.

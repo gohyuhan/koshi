@@ -378,7 +378,7 @@ fn build_join_refusal(invite_refusal: &InviteRefusal, server_label: &str) -> Cli
             }
         }
     };
-    CliError::Runtime {
+    CliError::AccessRefused {
         detail: format!("{refusal_cause}; run `koshi invite` on {server_label} again"),
     }
 }

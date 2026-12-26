@@ -35,8 +35,8 @@ fn build_listing_answer_frames(session_rows: Vec<RemoteSessionRow>) -> Vec<Remot
 }
 
 #[test]
-fn a_server_that_is_not_saved_is_refused_by_every_remote_command_with_the_way_to_save_it() {
-    for command_arguments in [&["join"][..], &["list-sessions"][..], &["new-pane"][..]] {
+fn a_server_that_is_not_saved_is_refused_by_every_command_but_join_with_the_way_to_save_it() {
+    for command_arguments in [&["list-sessions"][..], &["new-pane"][..]] {
         for (server_reference, expected_stderr) in [
             (
                 "192.0.2.20:7654",

@@ -30,9 +30,11 @@ use rustls::{NamedGroup, ServerConfig, ServerConnection};
 
 use super::*;
 use crate::protocol::ConnectionToken;
+use crate::remote_invites::CollectRefusal;
 use crate::remote_wire::{
-    open_remote_connection, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame,
-    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    open_remote_connection, request_invite_collect, InviteCollectAnswer, InviteCollectError,
+    OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 use crate::transport::{
     build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
@@ -1546,6 +1548,120 @@ fn build_opening_frame() -> RemoteClientFrame {
         maximum_protocol_version: 1,
         connection_token: ConnectionToken::from_secret("the secret the operator handed out"),
     }
+}
+
+/// Serve one TLS connection with `server_config` on a loopback port, read one
+/// frame on it and answer `CollectRefused`. Gives the address, and the frame once
+/// the connection ended, or `None` when none arrived.
+fn serve_one_collect(
+    server_config: ServerConfig,
+) -> (String, std::thread::JoinHandle<Option<RemoteClientFrame>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the device");
+        let server_connection =
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection");
+        let mut tls_connection = rustls::Connection::Server(server_connection);
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .ok()?;
+        let (reader, writer) =
+            split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+        let (mut frame_reader, mut frame_writer) =
+            build_frame_halves(Box::new(reader), Box::new(writer));
+        let opening_frame = frame_reader.recv().ok()?;
+        frame_writer
+            .send(&RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::NoInvite,
+            })
+            .expect("answer the device");
+        Some(opening_frame)
+    });
+    (server_address.to_string(), server_thread)
+}
+
+#[test]
+fn an_invite_request_takes_any_certificate_names_it_and_sends_the_collect_frame() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (server_address, server_thread) = serve_one_collect(server_config);
+
+    let invite_collect_answer = request_invite_collect(
+        std::slice::from_ref(&server_address),
+        None,
+        &["127.0.0.1".parse().expect("an address literal")],
+        Some("ab".repeat(32)),
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect("the server answers");
+
+    assert_eq!(
+        invite_collect_answer,
+        InviteCollectAnswer {
+            collect_answer: RemoteServerFrame::CollectRefused {
+                collect_refusal: CollectRefusal::NoInvite,
+            },
+            reached_address: server_address,
+            certificate_fingerprint,
+        }
+    );
+    assert_eq!(
+        server_thread.join().expect("the server ends"),
+        Some(RemoteClientFrame::CollectInvite {
+            minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
+            maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+            previous_token_hash: Some("ab".repeat(32)),
+        })
+    );
+}
+
+#[test]
+fn an_invite_request_that_leaves_from_another_address_sends_no_frame() {
+    let (server_config, _) = build_fresh_server_config();
+    let (server_address, server_thread) = serve_one_collect(server_config);
+
+    let collect_error = request_invite_collect(
+        std::slice::from_ref(&server_address),
+        None,
+        &["100.101.102.104".parse().expect("an address literal")],
+        None,
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect_err("loopback is not the Tailscale address");
+
+    assert_eq!(
+        collect_error.to_string(),
+        format!("the connection to {server_address} did not go through Tailscale")
+    );
+    assert_eq!(server_thread.join().expect("the server ends"), None);
+}
+
+#[test]
+fn an_invite_request_with_a_saved_fingerprint_refuses_another_certificate_and_sends_no_frame() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (server_address, server_thread) = serve_one_collect(server_config);
+
+    let collect_error = request_invite_collect(
+        &[server_address],
+        Some(UNMATCHED_CERTIFICATE_FINGERPRINT),
+        &["127.0.0.1".parse().expect("an address literal")],
+        None,
+        LOOPBACK_TIMEOUT_DURATION,
+    )
+    .expect_err("the certificate is another one");
+
+    let InviteCollectError::Dial(IpcError::CertificateMismatch {
+        presented_certificate_fingerprint,
+        ..
+    }) = collect_error
+    else {
+        panic!("another certificate ends the dial: {collect_error:?}");
+    };
+    assert_eq!(presented_certificate_fingerprint, certificate_fingerprint);
+    assert_eq!(server_thread.join().expect("the server ends"), None);
 }
 
 #[test]
