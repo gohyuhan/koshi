@@ -1839,16 +1839,16 @@ fn build_download_offer_center_client() -> (Client, TransferId, TransferId) {
     let mut client = build_test_client();
     let first_download_id = TransferId::from_bytes([1; 32]);
     let second_download_id = TransferId::from_bytes([2; 32]);
-    client.post_download_offer_notification(
+    assert!(client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         first_download_id,
         SystemTime::UNIX_EPOCH,
-    );
-    client.post_download_offer_notification(
+    ));
+    assert!(client.post_download_offer_notification(
         "desk sends b.pdf (1.5 kB) to your Downloads folder",
         second_download_id,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
     client.post_core_notification(
         NotificationSeverity::Info,
         "pane closed",
@@ -1874,11 +1874,11 @@ fn select_entry_with_text(client: &mut Client, entry_text: &str) {
 fn two_download_offers_with_the_same_text_stay_two_entries() {
     let mut client = build_test_client();
     for download_id_byte in [1, 2] {
-        client.post_download_offer_notification(
+        assert!(client.post_download_offer_notification(
             "desk sends a.pdf (1.5 kB) to your Downloads folder",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
-        );
+        ));
     }
 
     assert_eq!(
@@ -1965,11 +1965,11 @@ fn clear_all_keeps_every_download_offer_and_answers_nothing() {
 #[test]
 fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     let mut client = build_test_client();
-    client.post_download_offer_notification(
+    assert!(client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
-    );
+    ));
     for notice_number in 0..256 {
         client.post_core_notification(
             NotificationSeverity::Info,
@@ -1989,43 +1989,65 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     assert_eq!(entry_texts[1], "notice 1");
 }
 
-#[test]
-fn a_history_full_of_download_offers_keeps_them_and_drops_the_arrival() {
-    let mut client = build_test_client();
+/// Post as many download offers on `client` as its history holds questions.
+/// The offer of index `n` has the id bytes `[n; 32]`.
+pub(crate) fn fill_with_questions(client: &mut Client) {
     for download_id_byte in 0..=254 {
-        client.post_download_offer_notification(
+        assert!(client.post_download_offer_notification(
             "desk sends a.pdf (1.5 kB) to your Downloads folder",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
-        );
+        ));
     }
-    assert!(client.has_room_for_question());
-    client.post_download_offer_notification(
+}
+
+#[test]
+fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
+    let mut client = build_test_client();
+    fill_with_questions(&mut client);
+    let now = SystemTime::UNIX_EPOCH;
+
+    assert!(!client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([255; 32]),
-        SystemTime::UNIX_EPOCH,
-    );
+        now,
+    ));
+    assert!(!client.post_open_request_notification("work asks to open a:b", 1, true, now));
+    assert!(!client.post_viewer_socket_request_notification(
+        PaneId::new(),
+        "SSH_AUTH_SOCK",
+        "desk",
+        1,
+        now
+    ));
+    assert!(!client.post_clipboard_read_request_notification(PaneId::new(), "desk", 1, now));
+    assert!(!client.post_remote_action_request_notification("desk", now));
+    assert!(!client.post_clicked_file_notification("Open run.sh of desk?", now));
+    for notice_text in ["first notice", "second notice"] {
+        client.post_core_notification(
+            NotificationSeverity::Info,
+            notice_text,
+            NonZeroU32::MIN,
+            now,
+        );
+    }
 
-    client.post_core_notification(
-        NotificationSeverity::Info,
-        "pane closed",
-        NonZeroU32::MIN,
-        SystemTime::UNIX_EPOCH,
-    );
-
-    assert!(!client.has_room_for_question());
     assert_eq!(
         list_test_download_offer_ids(&client),
-        (0..=255)
+        (0..=254)
             .map(|download_id_byte| TransferId::from_bytes([download_id_byte; 32]))
             .collect::<Vec<_>>()
     );
+    let entry_texts = list_test_entry_texts(&client);
+    assert_eq!(entry_texts.len(), 256);
+    assert_eq!(entry_texts[255], "second notice");
     assert_eq!(
         client
             .get_notification_history()
             .build_notification_view()
             .dropped_entry_count,
-        1
+        1,
+        "the second notice takes the place of the first"
     );
 }
 
@@ -2041,11 +2063,11 @@ fn list_test_entry_texts(client: &Client) -> Vec<String> {
 #[test]
 fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
     let mut client = build_test_client();
-    client.post_download_offer_notification(
+    assert!(client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
-    );
+    ));
 
     assert_eq!(
         client.get_notification_history().find_toast_question_kind(),
@@ -2061,11 +2083,11 @@ fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
 /// that client paints with that toast slid fully in.
 fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
     let (mut client, mouse_frame) = build_sliding_center_client();
-    client.post_download_offer_notification(
+    assert!(client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
-    );
+    ));
     let start = Instant::now();
     client.advance_notification_clocks(start, false, &|_| false);
     client.advance_notification_clocks(
@@ -2212,12 +2234,12 @@ fn list_test_open_request_ids(client: &Client) -> Vec<u64> {
 /// toast slid fully in.
 fn build_open_request_toast_client(can_trust_url_scheme: bool) -> (Client, MouseFrame, Instant) {
     let (mut client, mouse_frame) = build_sliding_center_client();
-    client.post_open_request_notification(
+    assert!(client.post_open_request_notification(
         OPEN_REQUEST_QUESTION_TEXT,
         7,
         can_trust_url_scheme,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
     let start = Instant::now();
     client.advance_notification_clocks(start, false, &|_| false);
     client.advance_notification_clocks(
@@ -2293,12 +2315,12 @@ fn enter_and_delete_typed_while_the_open_request_toast_shows_reach_the_pane_and_
 #[test]
 fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_question() {
     let (mut client, mouse_frame) = build_center_client();
-    client.post_open_request_notification(
+    assert!(client.post_open_request_notification(
         OPEN_REQUEST_QUESTION_TEXT,
         7,
         true,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
     open_center(&mut client, &mouse_frame);
     let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
 
@@ -2339,47 +2361,47 @@ fn take_queued_test_answers(client: &mut Client) -> QueuedTestAnswers {
 
 /// Post the download offer `[1; 32]`.
 fn post_test_download_offer(client: &mut Client) {
-    client.post_download_offer_notification(
+    assert!(client.post_download_offer_notification(
         "desk sends a.pdf (1.5 kB) to your Downloads folder",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
-    );
+    ));
 }
 
 /// Post the open request `7`, which offers `Open`, `Always` and `Deny`.
 fn post_test_open_request(client: &mut Client) {
-    client.post_open_request_notification(
+    assert!(client.post_open_request_notification(
         OPEN_REQUEST_QUESTION_TEXT,
         7,
         true,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
 }
 
 /// Post the viewer socket request `7`.
 fn post_test_viewer_socket_request(client: &mut Client) {
-    client.post_viewer_socket_request_notification(
+    assert!(client.post_viewer_socket_request_notification(
         PaneId::new(),
         "SSH_AUTH_SOCK",
         "desk",
         7,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
 }
 
 /// Post the clipboard read request `7`.
 fn post_test_clipboard_read_request(client: &mut Client) {
-    client.post_clipboard_read_request_notification(
+    assert!(client.post_clipboard_read_request_notification(
         PaneId::new(),
         "desk",
         7,
         SystemTime::UNIX_EPOCH,
-    );
+    ));
 }
 
 /// Post the question whether `desk` may act on this machine.
 fn post_test_remote_action_request(client: &mut Client) {
-    client.post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH);
+    assert!(client.post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
 }
 
 /// One kind of question: how it is posted and withdrawn, and what its answers
@@ -2560,11 +2582,11 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
     ] {
         let (mut client, mouse_frame) = build_center_client();
         post_test_remote_action_request(&mut client);
-        client.post_download_offer_notification(
+        assert!(client.post_download_offer_notification(
             "older offer",
             TransferId::from_bytes([2; 32]),
             SystemTime::UNIX_EPOCH,
-        );
+        ));
         post_test_download_offer(&mut client);
         open_center(&mut client, &mouse_frame);
 
@@ -2754,7 +2776,9 @@ fn a_left_press_on_each_clicked_file_answer_says_whether_it_opens() {
         (QuestionAnswer::DenyOpen, false),
     ] {
         let (mut client, mouse_frame) = build_sliding_center_client();
-        client.post_clicked_file_notification("Open run.sh of desk?", SystemTime::UNIX_EPOCH);
+        assert!(
+            client.post_clicked_file_notification("Open run.sh of desk?", SystemTime::UNIX_EPOCH)
+        );
         let start = Instant::now();
         client.advance_notification_clocks(start, false, &|_| false);
         client.advance_notification_clocks(

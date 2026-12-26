@@ -621,7 +621,7 @@ struct PaneLinkTest {
 }
 
 impl PaneLinkTest {
-    fn new(has_whole_machine_grant: bool) -> Self {
+    fn with_whole_machine_grant(has_whole_machine_grant: bool) -> Self {
         let (mut runtime, client_id, pane_id, delivery_receiver) =
             build_remote_viewer_runtime(has_whole_machine_grant, false);
         let (inbox_sender, inbox_receiver) = mpsc::channel();
@@ -727,8 +727,12 @@ fn format_url_path(path: &Path) -> String {
 }
 
 /// The answer that names `file_path` at `location`, a line and a column, for a
-/// click on text that shows its name.
-fn build_session_path(file_path: &Path, location: Option<(u32, Option<u32>)>) -> PaneLink {
+/// cell whose text or link names it `link_text`.
+fn build_session_path(
+    file_path: &Path,
+    location: Option<(u32, Option<u32>)>,
+    link_text: &str,
+) -> PaneLink {
     let real_path = std::fs::canonicalize(file_path).expect("the file exists");
     let host_name = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
     PaneLink::SessionPath {
@@ -739,16 +743,8 @@ fn build_session_path(file_path: &Path, location: Option<(u32, Option<u32>)>) ->
             column_number: column_number
                 .map(|column_number| column_number.try_into().expect("a column number")),
         }),
-        is_name_shown: true,
+        link_text: link_text.to_owned(),
     }
-}
-
-/// `session_path` for a click on text that does not show the file's name.
-fn hide_name(mut session_path: PaneLink) -> PaneLink {
-    if let PaneLink::SessionPath { is_name_shown, .. } = &mut session_path {
-        *is_name_shown = false;
-    }
-    session_path
 }
 
 /// A temporary folder with the file `src/main.rs`.
@@ -764,21 +760,21 @@ fn build_project_folder() -> tempfile::TempDir {
 fn a_relative_path_names_the_file_in_the_working_directory_with_its_location() {
     let project_folder = build_project_folder();
     let source_path = project_folder.path().join("src/main.rs");
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("src/main.rs:42:7: error\r\nsrc/main.rs\r\n./src/../src/main.rs:3");
 
     assert_eq!(
         pane_link_test.find_link_at(0, 4),
-        build_session_path(&source_path, Some((42, Some(7))))
+        build_session_path(&source_path, Some((42, Some(7))), "src/main.rs")
     );
     assert_eq!(
         pane_link_test.find_link_at(1, 4),
-        build_session_path(&source_path, None)
+        build_session_path(&source_path, None, "src/main.rs")
     );
     assert_eq!(
         pane_link_test.find_link_at(2, 0),
-        build_session_path(&source_path, Some((3, None)))
+        build_session_path(&source_path, Some((3, None)), "./src/../src/main.rs")
     );
 }
 
@@ -786,22 +782,20 @@ fn a_relative_path_names_the_file_in_the_working_directory_with_its_location() {
 fn an_absolute_path_names_the_file_with_no_working_directory() {
     let project_folder = build_project_folder();
     let source_path = project_folder.path().join("src").join("main.rs");
-    let mut pane_link_test = PaneLinkTest::new(true);
-    pane_link_test.print(&format!(
-        "{}:42",
-        source_path.to_str().expect("a UTF-8 path")
-    ));
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    let source_path_text = source_path.to_str().expect("a UTF-8 path");
+    pane_link_test.print(&format!("{source_path_text}:42"));
 
     assert_eq!(
         pane_link_test.find_link_at(0, 3),
-        build_session_path(&source_path, Some((42, None)))
+        build_session_path(&source_path, Some((42, None)), source_path_text)
     );
 }
 
 #[test]
 fn a_path_to_nothing_and_a_path_to_a_folder_are_no_link() {
     let project_folder = build_project_folder();
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("src/gone.rs:42\r\n./src\r\nplain words");
 
@@ -821,20 +815,21 @@ fn a_symbolic_link_names_the_file_it_leads_to_and_a_colon_in_a_name_is_kept() {
         .expect("the symbolic link");
     let colon_path = project_folder.path().join("src/log:12");
     std::fs::write(&colon_path, "").expect("the file with a colon");
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("entry.rs:5\r\nsrc/log:12");
 
     assert_eq!(
         pane_link_test.find_link_at(0, 0),
-        hide_name(build_session_path(
+        build_session_path(
             &project_folder.path().join("src/main.rs"),
-            Some((5, None))
-        ))
+            Some((5, None)),
+            "entry.rs"
+        )
     );
     assert_eq!(
         pane_link_test.find_link_at(1, 0),
-        build_session_path(&colon_path, None)
+        build_session_path(&colon_path, None, "src/log:12")
     );
 }
 
@@ -843,7 +838,7 @@ fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
     let project_folder = build_project_folder();
     let source_path = project_folder.path().join("src/main.rs");
     let source_url_path = format_url_path(&source_path);
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     let uri_link = |uri: &str| PaneLink::Uri {
         uri: uri.to_owned(),
@@ -852,7 +847,11 @@ fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
         ("https://example.com/a", uri_link("https://example.com/a")),
         (
             format!("file://localhost{source_url_path}").as_str(),
-            build_session_path(&source_path, None),
+            build_session_path(
+                &source_path,
+                None,
+                &format!("file://localhost{source_url_path}"),
+            ),
         ),
         (
             format!("file://other-host.example{source_url_path}").as_str(),
@@ -878,23 +877,45 @@ fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
 }
 
 #[test]
-fn an_osc_8_link_says_whether_its_text_shows_the_name_of_its_file() {
+fn a_quoted_path_with_a_blank_wins_over_a_file_named_by_a_part_of_it() {
     let project_folder = build_project_folder();
-    let source_path = project_folder.path().join("src/main.rs");
-    let file_url = format!("file://localhost{}", format_url_path(&source_path));
-    let mut pane_link_test = PaneLinkTest::new(true);
-    pane_link_test.print(&format!(
-        "\x1b]8;;{file_url}\x1b\\main.rs\x1b]8;;\x1b\\\r\n\
-         \x1b]8;;{file_url}\x1b\\report.pdf\x1b]8;;\x1b\\ main.rs"
-    ));
+    let report_path = project_folder.path().join("my report.pdf");
+    let part_path = project_folder.path().join("report.pdf");
+    std::fs::write(&report_path, "").expect("the report");
+    std::fs::write(&part_path, "").expect("the file named by a part");
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("\"my report.pdf\"\r\n'./my report.pdf:3'\r\n'no report.pdf'");
+
+    for (line_index, location, link_text) in [
+        (0, None, "my report.pdf"),
+        (1, Some((3, None)), "./my report.pdf"),
+    ] {
+        assert_eq!(
+            pane_link_test.find_link_at(line_index, 8),
+            build_session_path(&report_path, location, link_text)
+        );
+    }
+    // No file has the quoted name, and the word at the click names one.
+    assert_eq!(
+        pane_link_test.find_link_at(2, 8),
+        build_session_path(&part_path, None, "report.pdf")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_with_shell_escapes_names_the_file_without_them() {
+    let project_folder = build_project_folder();
+    let notes_path = project_folder.path().join("my notes(1).md");
+    std::fs::write(&notes_path, "").expect("the notes");
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("cat my\\ notes\\(1\\).md");
 
     assert_eq!(
-        pane_link_test.find_link_at(0, 0),
-        build_session_path(&source_path, None)
-    );
-    assert_eq!(
-        pane_link_test.find_link_at(1, 0),
-        hide_name(build_session_path(&source_path, None))
+        pane_link_test.find_link_at(0, 9),
+        build_session_path(&notes_path, None, "my\\ notes\\(1\\).md")
     );
 }
 
@@ -903,7 +924,7 @@ fn a_pane_whose_shell_is_on_another_machine_names_no_file_of_this_one() {
     let project_folder = build_project_folder();
     let source_path = project_folder.path().join("src").join("main.rs");
     let file_url = format!("file://{}", format_url_path(&source_path));
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("other-host.example", project_folder.path());
     pane_link_test.print(&format!(
         "src/main.rs\r\n\x1b]8;;{file_url}\x1b\\link\x1b]8;;\x1b\\"
@@ -919,13 +940,13 @@ fn a_pane_whose_shell_is_on_another_machine_names_no_file_of_this_one() {
 #[test]
 fn a_one_session_guest_and_a_pane_that_is_gone_get_no_link() {
     let project_folder = build_project_folder();
-    let mut guest_test = PaneLinkTest::new(false);
+    let mut guest_test = PaneLinkTest::with_whole_machine_grant(false);
     guest_test.report_working_directory("", project_folder.path());
     guest_test.print("src/main.rs https://example.com");
     assert_eq!(guest_test.find_link_at(0, 0), PaneLink::NoLink);
     assert_eq!(guest_test.find_link_at(0, 20), PaneLink::NoLink);
 
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.pane_id = PaneId::new();
     assert_eq!(pane_link_test.find_link_at(0, 0), PaneLink::NoLink);
 }
@@ -934,7 +955,7 @@ fn a_one_session_guest_and_a_pane_that_is_gone_get_no_link() {
 fn a_lookup_during_a_running_file_check_is_answered_at_once_as_no_file() {
     let project_folder = build_project_folder();
     let source_path = project_folder.path().join("src/main.rs");
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("src/main.rs");
 
@@ -944,11 +965,11 @@ fn a_lookup_during_a_running_file_check_is_answered_at_once_as_no_file() {
     pane_link_test.finish_file_check();
     assert_eq!(
         pane_link_test.expect_answer(),
-        build_session_path(&source_path, None)
+        build_session_path(&source_path, None, "src/main.rs")
     );
     assert_eq!(
         pane_link_test.find_link_at(0, 0),
-        build_session_path(&source_path, None),
+        build_session_path(&source_path, None, "src/main.rs"),
         "the next lookup starts a check again"
     );
 }
@@ -956,7 +977,7 @@ fn a_lookup_during_a_running_file_check_is_answered_at_once_as_no_file() {
 #[test]
 fn a_file_check_of_a_client_that_left_answers_nobody() {
     let project_folder = build_project_folder();
-    let mut pane_link_test = PaneLinkTest::new(true);
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
     pane_link_test.print("src/main.rs");
 
@@ -985,6 +1006,13 @@ fn a_printed_path_starts_at_the_home_folder_the_root_or_the_working_directory() 
         Some(working_directory.join("src/main.rs"))
     );
     assert_eq!(resolve_printed_path("src/main.rs", None), None);
+    let escaped_path = resolve_printed_path("my\\\\\\ notes.md", Some(&working_directory));
+    let expected_name = if cfg!(windows) {
+        "my\\\\\\ notes.md"
+    } else {
+        "my\\ notes.md"
+    };
+    assert_eq!(escaped_path, Some(working_directory.join(expected_name)));
     let absolute_text = working_directory.to_str().expect("a UTF-8 path");
     assert_eq!(
         resolve_printed_path(absolute_text, None),
@@ -997,18 +1025,12 @@ fn a_printed_path_starts_at_the_home_folder_the_root_or_the_working_directory() 
 fn a_network_path_names_no_session_file() {
     let network_path = PathBuf::from("\\\\server\\share\\a.txt");
     assert!(network_path.is_absolute());
-    let mut pane_link_test = PaneLinkTest::new(true);
-    pane_link_test.print("a.txt");
-    let clicked_text = pane_link_test.runtime.terminal_engine_by_pane_id[&pane_link_test.pane_id]
-        .get_terminal_state()
-        .get_text_view()
-        .read_clicked_text(0, 0)
-        .expect("the row holds the cell");
     let possible_file = PossibleFile {
         file_path: network_path,
         location: None,
+        link_text: "\\\\server\\share\\a.txt".to_owned(),
     };
-    assert_eq!(find_session_file(&possible_file, &clicked_text), None);
+    assert_eq!(find_session_file(&possible_file), None);
 }
 
 #[test]

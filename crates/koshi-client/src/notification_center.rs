@@ -70,19 +70,24 @@ impl Client {
     /// ([`NotificationHistory::post_download_offer_entry`](crate::notification_history::NotificationHistory::post_download_offer_entry)).
     /// The entry queues a toast preview while toasts are on and the center is
     /// closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_download_offer_notification(
         &mut self,
         text: &str,
         download_id: TransferId,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history.post_download_offer_entry(
             text,
             download_id,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the download offer `download_id`
@@ -320,26 +325,24 @@ impl Client {
         std::mem::take(&mut self.queued_download_answers)
     }
 
-    /// Whether the history can take one more question
-    /// ([`NotificationHistory::has_room_for_question`](crate::notification_history::NotificationHistory::has_room_for_question)).
-    #[must_use]
-    pub(crate) fn has_room_for_question(&self) -> bool {
-        self.notification_history.has_room_for_question()
-    }
-
     /// Post `text` from koshi at `Info` to this viewer's own queue as the
     /// question about the open request `open_on_viewer_request_id`, arriving
     /// at `created_at`, with `Always` when `can_trust_url_scheme`
     /// ([`NotificationHistory::post_open_request_entry`](crate::notification_history::NotificationHistory::post_open_request_entry)).
     /// The entry queues a toast preview while toasts are on and the center is
     /// closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_open_request_notification(
         &mut self,
         text: &str,
         open_on_viewer_request_id: u64,
         can_trust_url_scheme: bool,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history.post_open_request_entry(
             text,
@@ -347,7 +350,7 @@ impl Client {
             can_trust_url_scheme,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the open request
@@ -367,6 +370,11 @@ impl Client {
     /// Post the question about the viewer socket request
     /// `viewer_socket_request_id` from `server_reference` for `variable_name`
     /// on `pane_id`.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_viewer_socket_request_notification(
         &mut self,
         pane_id: koshi_core::ids::PaneId,
@@ -374,7 +382,7 @@ impl Client {
         server_reference: &str,
         viewer_socket_request_id: u64,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let pane_label = pane_id.format_short_label();
         let text = if variable_name == "SSH_AUTH_SOCK" {
             format!(
@@ -392,7 +400,7 @@ impl Client {
             server_reference,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the viewer socket request
@@ -413,13 +421,18 @@ impl Client {
 
     /// Post the question about the clipboard read request
     /// `clipboard_read_request_id` for `pane_id` on `server_reference`.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_clipboard_read_request_notification(
         &mut self,
         pane_id: koshi_core::ids::PaneId,
         server_reference: &str,
         clipboard_read_request_id: u64,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let pane_label = pane_id.format_short_label();
         let text = format!("{pane_label} on {server_reference} asks to read your clipboard");
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
@@ -428,7 +441,7 @@ impl Client {
             clipboard_read_request_id,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the clipboard read request
@@ -454,11 +467,16 @@ impl Client {
     /// Example: `desk` posts `Let desk act on this machine? It can open links and
     /// files, forward its ports, show notifications, and ask for your clipboard
     /// and ssh agent. Change it later in koshi.kdl.`
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
     pub(crate) fn post_remote_action_request_notification(
         &mut self,
         server_reference: &str,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         let text = format!(
             "Let {server_reference} act on this machine? It can open links and files, forward its \
              ports, show notifications, and ask for your clipboard and ssh agent. Change it later \
@@ -469,7 +487,7 @@ impl Client {
             &text,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks whether the server may act on this machine.
@@ -489,11 +507,20 @@ impl Client {
     /// arriving at `created_at`. It takes the place of the question about an
     /// earlier clicked file. The entry queues a toast preview while toasts are
     /// on and the center is closed.
-    pub(crate) fn post_clicked_file_notification(&mut self, text: &str, created_at: SystemTime) {
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
+    pub(crate) fn post_clicked_file_notification(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+    ) -> bool {
         self.remove_clicked_file_notification();
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history
-            .post_clicked_file_entry(text, created_at, should_show_toasts);
+            .post_clicked_file_entry(text, created_at, should_show_toasts)
     }
 
     /// Remove the entry that asks whether to open a clicked file, and the

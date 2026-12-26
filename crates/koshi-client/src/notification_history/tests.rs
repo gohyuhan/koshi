@@ -1920,12 +1920,12 @@ fn post_test_question(
     question_text: &str,
     download_id_byte: u8,
 ) {
-    notification_history.post_download_offer_entry(
+    assert!(notification_history.post_download_offer_entry(
         question_text,
         TransferId::from_bytes([download_id_byte; 32]),
         compute_time_after_unix_epoch(1),
         true,
-    );
+    ));
 }
 
 /// Post the `Info` entry `text` to `notification_history`.

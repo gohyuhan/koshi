@@ -24,7 +24,7 @@ use koshi_ipc::protocol::{
     ViewerOpenTarget,
 };
 use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
-use koshi_terminal::selection::link_text::{ClickedText, LinkText};
+use koshi_terminal::selection::link_text::LinkText;
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
@@ -759,21 +759,18 @@ impl Server {
         let Some(cell) = text_view.get_cell(line_index, column_index) else {
             return NO_LINK;
         };
-        let Some(clicked_text) = text_view.read_clicked_text(line_index, column_index) else {
-            return NO_LINK;
-        };
         let is_text_from_this_machine = terminal_state
             .get_current_working_directory()
             .is_none_or(|reported_directory| is_local_host(reported_directory.get_host()));
         if let Some(hyperlink_id) = cell.get_style().get_hyperlink_id() {
             return match terminal_state.find_hyperlink_uri(hyperlink_id) {
-                Some(uri) => build_uri_link_target(uri, is_text_from_this_machine, clicked_text),
+                Some(uri) => build_uri_link_target(uri, is_text_from_this_machine),
                 None => NO_LINK,
             };
         }
         let file_paths = match text_view.find_link_text(line_index, column_index, cfg!(windows)) {
             Some(LinkText::Url(url)) => {
-                return build_uri_link_target(&url, is_text_from_this_machine, clicked_text);
+                return build_uri_link_target(&url, is_text_from_this_machine);
             }
             Some(LinkText::FilePaths(file_paths)) if is_text_from_this_machine => file_paths,
             Some(LinkText::FilePaths(_)) | None => return NO_LINK,
@@ -791,12 +788,12 @@ impl Server {
                         line_number,
                         column_number: file_path.column_number,
                     }),
+                    link_text: file_path.path_text.clone(),
                 })
             })
             .collect();
         LinkTarget::PossibleFile(PossibleFileLink {
             possible_files,
-            clicked_text,
             link_without_file: PaneLink::NoLink,
         })
     }
@@ -816,7 +813,6 @@ impl Server {
     ) -> Result<(), PaneLink> {
         let PossibleFileLink {
             possible_files,
-            clicked_text,
             link_without_file,
         } = possible_file_link;
         let waiting_viewer_requests = &mut self.waiting_viewer_requests;
@@ -836,7 +832,7 @@ impl Server {
             .spawn(move || {
                 let pane_link = possible_files
                     .iter()
-                    .find_map(|possible_file| find_session_file(possible_file, &clicked_text))
+                    .find_map(find_session_file)
                     .unwrap_or(link_after_check);
                 let _ = inbox_sender.send(RuntimeEvent::PaneLinkFileCheckFinished {
                     client_id,
@@ -866,8 +862,6 @@ enum LinkTarget {
 struct PossibleFileLink {
     /// The files it may name, the most likely first.
     possible_files: Vec<PossibleFile>,
-    /// The text the person clicked.
-    clicked_text: ClickedText,
     /// The answer when none of them exists.
     link_without_file: PaneLink,
 }
@@ -878,17 +872,14 @@ struct PossibleFile {
     file_path: PathBuf,
     /// The line and the column the text names with it.
     location: Option<PaneLinkLocation>,
+    /// The path, the URL or the link URI that names the file.
+    link_text: String,
 }
 
 /// The target of the link `uri`: a possible file for a `file://` URI of this
 /// machine, and the URI itself for every other one. A `file://` URI with no
 /// host is of this machine when `is_text_from_this_machine` is `true`.
-/// `clicked_text` is the text the person clicked.
-fn build_uri_link_target(
-    uri: &str,
-    is_text_from_this_machine: bool,
-    clicked_text: ClickedText,
-) -> LinkTarget {
+fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarget {
     let uri_link = PaneLink::Uri {
         uri: uri.to_owned(),
     };
@@ -911,33 +902,56 @@ fn build_uri_link_target(
         possible_files: vec![PossibleFile {
             file_path,
             location: None,
+            link_text: uri.to_owned(),
         }],
-        clicked_text,
         link_without_file: uri_link,
     })
 }
 
 /// The path `path_text` names when a program in `working_directory` prints it.
-/// `~/` stands for the home folder of this account. `None` for a relative path
-/// with no `working_directory`, and for `~/` with no home folder.
+/// `~/` stands for the home folder of this account. Off Windows, a `\` before a
+/// blank says that the path has shell escapes: each `\` goes, and the character
+/// after it stays. `None` for a relative path with no `working_directory`, and
+/// for `~/` with no home folder.
+///
+/// Example: `/work/my\ notes\(1\).md` gives `/work/my notes(1).md`.
 fn resolve_printed_path(path_text: &str, working_directory: Option<&Path>) -> Option<PathBuf> {
+    let has_shell_escapes = !cfg!(windows) && path_text.contains("\\ ");
+    let path_text = if has_shell_escapes {
+        remove_shell_escapes(path_text)
+    } else {
+        path_text.to_owned()
+    };
     if let Some(path_in_home) = path_text.strip_prefix("~/") {
         return Some(std::env::home_dir()?.join(path_in_home));
     }
-    let printed_path = Path::new(path_text);
+    let printed_path = Path::new(&path_text);
     if printed_path.is_absolute() {
         return Some(printed_path.to_path_buf());
     }
     Some(working_directory?.join(printed_path))
 }
 
+/// `escaped_text` with each `\` removed and the character after it kept.
+fn remove_shell_escapes(escaped_text: &str) -> String {
+    let mut plain_text = String::with_capacity(escaped_text.len());
+    let mut characters = escaped_text.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            plain_text.extend(characters.next());
+        } else {
+            plain_text.push(character);
+        }
+    }
+    plain_text
+}
+
 /// The link to `possible_file`, or `None` when it is no existing regular file.
 /// Links in the path are followed, and the answer names the file they lead to.
-/// The answer also says whether `clicked_text` shows the name of that file.
 ///
 /// A relative path, a path that is not valid UTF-8, and a Windows path with no
 /// drive, such as `\\server\share\a.txt`, give `None` before anything is read.
-fn find_session_file(possible_file: &PossibleFile, clicked_text: &ClickedText) -> Option<PaneLink> {
+fn find_session_file(possible_file: &PossibleFile) -> Option<PaneLink> {
     if !possible_file.file_path.is_absolute() {
         return None;
     }
@@ -958,12 +972,10 @@ fn find_session_file(possible_file: &PossibleFile, clicked_text: &ClickedText) -
     }
     let host_name = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
     Some(PaneLink::SessionPath {
-        is_name_shown: path_names
-            .last()
-            .is_some_and(|file_name| clicked_text.has_file_name(file_name)),
         file_uri: format_file_url(&host_name, &url_path),
         path_names,
         location: possible_file.location,
+        link_text: possible_file.link_text.clone(),
     })
 }
 

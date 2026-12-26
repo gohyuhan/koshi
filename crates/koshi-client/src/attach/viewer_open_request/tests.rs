@@ -11,6 +11,7 @@ use koshi_ipc::protocol::IpcRequest;
 use super::*;
 use crate::attach::tests::{build_remote_home, build_test_server_handle, build_test_uplink};
 use crate::attach::{build_incoming_channel, INITIAL_CONNECTION_INDEX};
+use crate::notification_center::tests::fill_with_questions;
 use crate::tests::build_test_client;
 
 static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
@@ -170,9 +171,6 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
     completed_request_ids.sort_unstable();
     assert_eq!(completed_request_ids, (0..20).collect::<Vec<_>>());
 }
-
-/// The most question entries one viewer's history holds.
-const MAX_QUESTION_ENTRY_COUNT: u64 = 256;
 
 /// Opens nothing and answers `Opened`.
 fn opened_viewer_targets(
@@ -731,31 +729,16 @@ fn a_new_connection_drops_every_waiting_request_and_its_question() {
 }
 
 #[test]
-fn a_question_while_256_questions_wait_is_refused_as_open_failed() {
+fn a_question_while_255_questions_wait_is_refused_as_open_failed() {
     let mut test_viewer_open = TestViewerOpen::new(None);
-    for open_on_viewer_request_id in 0..MAX_QUESTION_ENTRY_COUNT {
-        test_viewer_open.client.post_open_request_notification(
-            "work asks to open zoommtg://join",
-            open_on_viewer_request_id,
-            true,
-            SystemTime::UNIX_EPOCH,
-        );
-    }
+    fill_with_questions(&mut test_viewer_open.client);
     let target = build_url_target("zoommtg://join?id=1");
 
-    test_viewer_open.take_open_request(
-        &build_local_home(),
-        MAX_QUESTION_ENTRY_COUNT,
-        vec![target.clone()],
-    );
+    test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
 
     assert_eq!(
         test_viewer_open.take_sent_request_kinds(),
-        vec![build_refusal_kind(
-            MAX_QUESTION_ENTRY_COUNT,
-            target,
-            ViewerOpenRefusal::OpenFailed
-        )]
+        vec![build_refusal_kind(7, target, ViewerOpenRefusal::OpenFailed)]
     );
     assert!(test_viewer_open
         .viewer_open_requests
@@ -1091,7 +1074,7 @@ fn a_clicked_file_with_a_hidden_name_asks_and_only_open_opens_it() {
     );
     assert!(
         question_text.ends_with(
-            "? The text you clicked does not show this name. The file is /home/user/run.sh"
+            "? The text you clicked may name another file. The file is /home/user/run.sh"
         ),
         "{question_text}"
     );
@@ -1154,6 +1137,33 @@ fn a_second_hidden_file_takes_the_question_and_a_new_connection_drops_it() {
         .drop_waiting_opens(&mut test_viewer_open.client);
     assert_eq!(test_viewer_open.find_asking_file(), None);
     assert_eq!(test_viewer_open.list_entries(), Vec::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hidden_file_that_finds_no_place_for_its_question_says_so() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.click_file(build_hidden_clicked_file("first.sh"));
+    test_viewer_open.client.remove_clicked_file_notification();
+    fill_with_questions(&mut test_viewer_open.client);
+
+    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+
+    assert_eq!(test_viewer_open.find_asking_file(), None);
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 256);
+    assert_eq!(
+        entries[255],
+        (
+            NotificationSeverity::Warning,
+            "could not open run.sh: 255 questions wait in this terminal".to_string(),
+            None
+        )
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
 }
 
 #[cfg(windows)]

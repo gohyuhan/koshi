@@ -22,6 +22,7 @@ use koshi_core::notification::NotificationSeverity;
 use koshi_ipc::remote_servers::SavedServer;
 
 use super::{find_remote_server_config, resolve_config_server_reference, Home, Incoming};
+use crate::notification_history::format_waiting_questions_text;
 use crate::Client;
 
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod tests;
 /// - `has_config_directory`: this machine has a config folder;
 /// - no `remote-server` block of the running config holds an answer for the
 ///   server.
+///
+/// A question that finds no place posts a `Warning` that koshi could not ask.
 pub(super) fn ask_remote_action_question(
     client: &mut Client,
     saved_server: Option<&SavedServer>,
@@ -59,7 +62,20 @@ pub(super) fn ask_remote_action_question(
         return;
     }
     let server_reference = resolve_config_server_reference(remote_server_config, saved_server);
-    client.post_remote_action_request_notification(&server_reference, SystemTime::now());
+    let is_question_posted =
+        client.post_remote_action_request_notification(&server_reference, SystemTime::now());
+    if !is_question_posted {
+        client.post_core_notification(
+            NotificationSeverity::Warning,
+            &format!(
+                "could not ask whether {server_reference} may act on this machine: {}; koshi asks \
+                 again at the next join",
+                format_waiting_questions_text()
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now(),
+        );
+    }
 }
 
 /// Take the answer `client` gave since the last call, and start the thread

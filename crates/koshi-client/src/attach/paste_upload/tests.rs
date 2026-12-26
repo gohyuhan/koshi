@@ -1592,6 +1592,7 @@ fn a_mouse_event_while_the_paste_classifies_changes_nothing() {
             &mut test_paste_upload.uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![wheel_event.clone()],
                 read_stamp: crate::tests::build_input_read_stamp(Instant::now()),

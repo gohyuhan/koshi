@@ -300,123 +300,107 @@ fn a_path_that_scrolled_off_the_screen_is_still_found_at_its_row() {
     );
 }
 
-/// Whether a click on `row_index`/`column_index` of the engine's text shows
-/// `file_name`.
-fn has_clicked_file_name(
-    terminal_engine: &TerminalEngine,
-    row_index: u64,
+/// The link of the cell at `column_index` of `printed_text`, as the texts of its
+/// readings.
+fn list_reading_texts(
+    printed_text: &str,
     column_index: u16,
-    file_name: &str,
-) -> bool {
-    terminal_engine
-        .get_terminal_state()
-        .get_text_view()
-        .read_clicked_text(row_index, column_index)
-        .expect("the row holds the cell")
-        .has_file_name(file_name)
+    has_windows_paths: bool,
+) -> Vec<String> {
+    let terminal_engine = build_engine(printed_text, 80, 4);
+    match find_link(&terminal_engine, 0, column_index, has_windows_paths) {
+        Some(LinkText::FilePaths(file_paths)) => file_paths
+            .into_iter()
+            .map(|file_path| file_path.path_text)
+            .collect(),
+        Some(LinkText::Url(url)) => panic!("{printed_text} gives the URL {url}"),
+        None => Vec::new(),
+    }
 }
 
 #[test]
-fn a_click_on_a_path_shows_the_name_from_its_first_folder_to_its_column() {
-    let terminal_engine = build_engine("at src/main.rs:42:7: error", 80, 4);
-    let shown_columns: Vec<u16> = (0..26)
-        .filter(|column_index| has_clicked_file_name(&terminal_engine, 0, *column_index, "main.rs"))
-        .collect();
-    assert_eq!(shown_columns, (3..20).collect::<Vec<u16>>());
-}
-
-#[test]
-fn a_name_is_shown_only_whole_and_at_the_click() {
-    for (printed_text, column_index, file_name, is_shown) in [
-        ("Makefile", 0, "Makefile", true),
-        ("my notes.md", 0, "my notes.md", true),
-        ("'my notes.md'", 4, "my notes.md", true),
-        ("run.sh*", 0, "run.sh", true),
-        ("(main.rs).", 1, "main.rs", true),
-        ("report.pdf", 0, "run.sh", false),
-        ("report.pdf", 7, "pdf", false),
-        ("report.pdf", 0, "report", false),
-        ("report.pdf", 0, "report.pd", false),
-        ("a_run.sh", 2, "run.sh", false),
-        (".profile", 1, "profile", false),
-        ("report.pdf run.sh", 0, "run.sh", false),
-        ("report.pdf,/run.sh", 0, "run.sh", false),
-        ("report.pdf", 0, "", false),
-        ("report.pdf  .sh", 0, "report.pdf  .sh", false),
+fn a_quoted_path_with_blanks_is_read_whole_before_the_word_at_the_click() {
+    for (printed_text, clicked_text, expected_readings) in [
+        (
+            "\"/work/my report.pdf\"",
+            "report",
+            vec!["/work/my report.pdf", "report.pdf"],
+        ),
+        (
+            "\"/work/my report.pdf\"",
+            "/work",
+            vec!["/work/my report.pdf", "/work/my"],
+        ),
+        (
+            "ls: cannot access 'my report.pdf': No such file",
+            "report",
+            vec!["my report.pdf", "report.pdf"],
+        ),
+        (
+            "File `/my app/main.py:42`, ok",
+            "main",
+            vec![
+                "/my app/main.py",
+                "/my app/main.py:42",
+                "app/main.py",
+                "app/main.py:42",
+            ],
+        ),
+        // Two apostrophes inside words quote nothing.
+        (
+            "don't open report.pdf, it's bad",
+            "report",
+            vec!["report.pdf"],
+        ),
+        // The text between two quoted texts is not quoted.
+        ("'a b' report.pdf 'c d'", "report", vec!["report.pdf"]),
+        ("'my report.pdf", "report", vec!["report.pdf"]),
+        ("'report.pdf'", "report", vec!["report.pdf"]),
     ] {
-        let terminal_engine = build_engine(printed_text, 80, 4);
+        let column_index = printed_text
+            .find(clicked_text)
+            .expect("the text is printed");
         assert_eq!(
-            has_clicked_file_name(&terminal_engine, 0, column_index, file_name),
-            is_shown,
-            "{file_name:?} at column {column_index} of {printed_text:?}"
+            list_reading_texts(
+                printed_text,
+                u16::try_from(column_index).expect("a column of one row"),
+                false
+            ),
+            expected_readings,
+            "{clicked_text} in {printed_text}"
         );
     }
 }
 
 #[test]
-fn a_name_in_another_style_than_the_click_is_not_shown() {
-    // `/run.sh` is concealed, then black on black.
-    for hidden_style in ["\x1b[8m", "\x1b[30;40m"] {
-        let terminal_engine = build_engine(&format!("report.pdf{hidden_style}/run.sh"), 80, 4);
-        assert!(!has_clicked_file_name(&terminal_engine, 0, 0, "run.sh"));
+fn a_quoted_path_with_blanks_is_read_across_a_soft_wrap() {
+    let wrapped_engine = build_engine("'/work/my report.pdf'", 10, 4);
+    for (row_index, column_index) in [(0, 1), (1, 0), (1, 8)] {
+        let Some(LinkText::FilePaths(file_paths)) =
+            find_link(&wrapped_engine, row_index, column_index, false)
+        else {
+            panic!("row {row_index} names a path");
+        };
+        assert_eq!(file_paths[0], build_file_path("/work/my report.pdf", 0, 0));
     }
-    // The ending is drawn in another style than the start of the name.
-    let terminal_engine = build_engine("report.pdf\x1b[8m.sh", 80, 4);
-    assert!(!has_clicked_file_name(
-        &terminal_engine,
-        0,
-        0,
-        "report.pdf.sh"
-    ));
-    assert!(!has_clicked_file_name(&terminal_engine, 0, 11, "sh"));
-    let terminal_engine = build_engine("report.\x1b[1msh", 80, 4);
-    assert!(!has_clicked_file_name(&terminal_engine, 0, 7, "sh"));
-    // A name in one color stands apart from the text around it.
-    let terminal_engine = build_engine("in \x1b[31mmain.rs\x1b[0m:42", 80, 4);
-    assert!(has_clicked_file_name(&terminal_engine, 0, 3, "main.rs"));
 }
 
 #[test]
-fn a_name_with_a_character_that_no_reported_text_keeps_is_not_shown() {
-    for refused_character in [
-        '\u{202a}',
-        '\u{202e}',
-        '\u{2066}',
-        '\u{2069}',
-        '\u{200e}',
-        '\u{200f}',
-        '\u{61c}',
-        '\u{2028}',
-        '\u{2029}',
-        '\u{fff9}',
-        '\u{fffb}',
-        '\u{fffe}',
-        '\u{ffff}',
-        '\u{e0001}',
-        '\u{e007f}',
-    ] {
-        let file_name = format!("report{refused_character}fdp.sh");
-        let terminal_engine = build_engine(&file_name, 80, 4);
-        assert!(
-            !has_clicked_file_name(&terminal_engine, 0, 0, &file_name),
-            "{refused_character:?}"
+fn a_backslash_before_a_blank_keeps_the_word_whole_where_paths_are_posix_paths() {
+    let printed_text = "cat /work/my\\ report.pdf x";
+    for column_index in [4, 12, 13, 20] {
+        assert_eq!(
+            list_reading_texts(printed_text, column_index, false),
+            vec!["/work/my\\ report.pdf"],
+            "column {column_index}"
         );
     }
-}
-
-#[test]
-fn a_name_over_a_soft_wrap_and_a_name_of_wide_glyphs_are_shown() {
-    let wrapped_engine = build_engine("src/deep/main.rs:42", 10, 4);
-    assert!(has_clicked_file_name(&wrapped_engine, 0, 0, "main.rs"));
-    assert!(has_clicked_file_name(&wrapped_engine, 1, 8, "main.rs"));
-
-    let wide_engine = build_engine("メモ.txt", 80, 4);
-    for column_index in 0..8 {
-        assert!(has_clicked_file_name(
-            &wide_engine,
-            0,
-            column_index,
-            "メモ.txt"
-        ));
-    }
+    assert_eq!(
+        list_reading_texts(printed_text, 14, true),
+        vec!["report.pdf"]
+    );
+    assert_eq!(
+        list_reading_texts(printed_text, 13, true),
+        Vec::<String>::new()
+    );
 }

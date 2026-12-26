@@ -6,8 +6,9 @@
 //!    actions that this press and the events after it decide stay in the pile.
 //! 2. An answer that names a file drops the pile and opens the file through
 //!    the session folder. The program in the pane gets nothing of the click.
-//!    When the clicked text does not show the file's name, a question that
-//!    names the file comes first, and only `Open` opens it.
+//!    When the text that this terminal showed at the press does not name the
+//!    file ([`clicked_text`]), a question that names the file comes first, and
+//!    only `Open` opens it.
 //! 3. Any other answer sends the pile, and the program gets the click.
 //! 4. A key press, a paste, another press, a wheel tick, or the pointer leaving
 //!    the pressed cell with the button held sends the pile first. So do
@@ -36,20 +37,27 @@ use koshi_ipc::transfer::OsFamily;
 use koshi_link::remote_client::SavedServerHandle;
 use koshi_runtime::runtime::event::RuntimeEvent;
 
+use self::clicked_text::ClickedText;
 use super::Uplink;
+use crate::notification_history::format_waiting_questions_text;
 use crate::paste_classifier::{format_quoted_path, WordQuoting};
 use crate::Client;
+
+pub(super) mod clicked_text;
 
 /// The longest time a click waits for the session's answer.
 const LINK_ANSWER_WAIT_DURATION: Duration = Duration::from_secs(5);
 
 /// The Ctrl+click whose `FindPaneLink` has no answer yet.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct WaitingLinkClick {
     /// The `request_id` of the `FindPaneLink`.
     request_id: u64,
     /// The press.
     pressed_mouse_input: MouseInput,
+    /// The text that this terminal showed at the press, or `None` when it
+    /// showed no text there.
+    clicked_text: Option<ClickedText>,
     /// When the wait ends with no answer.
     gives_up_at: Instant,
 }
@@ -61,7 +69,8 @@ pub(super) struct ClickedFile {
     pub(super) path_names: Vec<String>,
     /// The `file://` URI of the file.
     pub(super) file_uri: String,
-    /// Whether the clicked text shows the file's name.
+    /// Whether the text that this terminal showed at the press names the file
+    /// ([`ClickedText::is_file_shown`]).
     pub(super) is_name_shown: bool,
 }
 
@@ -74,11 +83,13 @@ impl ClickedFile {
 
 impl Uplink {
     /// Ask the session for the link at `grid_position` in `pane_id`, and make
-    /// `pressed_mouse_input` the click that waits for the answer.
+    /// `pressed_mouse_input` the click that waits for the answer. `clicked_text`
+    /// is the text that this terminal shows there.
     pub(super) fn send_link_click(
         &mut self,
         pane_id: PaneId,
         grid_position: GridPosition,
+        clicked_text: Option<ClickedText>,
         pressed_mouse_input: MouseInput,
         current_time: Instant,
     ) {
@@ -90,6 +101,7 @@ impl Uplink {
         self.waiting_link_click = Some(WaitingLinkClick {
             request_id,
             pressed_mouse_input,
+            clicked_text,
             gives_up_at: current_time + LINK_ANSWER_WAIT_DURATION,
         });
     }
@@ -98,7 +110,7 @@ impl Uplink {
     /// press other than the same Ctrl+click on the same cell again, or a drag
     /// or a release in another cell.
     pub(super) fn is_link_click_ended_by_mouse(&self, mouse_input: MouseInput) -> bool {
-        let Some(waiting_link_click) = self.waiting_link_click else {
+        let Some(waiting_link_click) = &self.waiting_link_click else {
             return false;
         };
         let pressed_mouse_input = waiting_link_click.pressed_mouse_input;
@@ -131,21 +143,29 @@ impl Uplink {
         request_id: u64,
         pane_link: PaneLink,
     ) -> Option<ClickedFile> {
-        self.waiting_link_click
+        let waiting_link_click = self
+            .waiting_link_click
             .take_if(|waiting_link_click| waiting_link_click.request_id == request_id)?;
-        match pane_link {
-            PaneLink::SessionPath {
-                path_names,
-                file_uri,
-                is_name_shown,
-                ..
-            } => Some(ClickedFile {
-                path_names,
-                file_uri,
-                is_name_shown,
-            }),
-            PaneLink::Uri { .. } | PaneLink::NoLink => None,
-        }
+        let PaneLink::SessionPath {
+            path_names,
+            file_uri,
+            link_text,
+            ..
+        } = pane_link
+        else {
+            return None;
+        };
+        let is_name_shown = match (&waiting_link_click.clicked_text, path_names.last()) {
+            (Some(clicked_text), Some(file_name)) => {
+                clicked_text.is_file_shown(&link_text, file_name)
+            }
+            _ => false,
+        };
+        Some(ClickedFile {
+            path_names,
+            file_uri,
+            is_name_shown,
+        })
     }
 
     /// End a wait whose time is over at `current_time`.
@@ -157,7 +177,7 @@ impl Uplink {
     /// How long after `current_time` the wait ends, or `None` when no click
     /// waits.
     pub(super) fn compute_next_link_click_wakeup(&self, current_time: Instant) -> Option<Duration> {
-        self.waiting_link_click.map(|waiting_link_click| {
+        self.waiting_link_click.as_ref().map(|waiting_link_click| {
             waiting_link_click
                 .gives_up_at
                 .saturating_duration_since(current_time)
@@ -191,12 +211,23 @@ pub(super) fn format_clicked_file_failure(
 }
 
 /// The question whether to open `clicked_file` of the server
-/// `saved_server_handle` follows, when the clicked text does not show its name.
+/// `saved_server_handle` follows, when the clicked text does not name it.
 pub(super) fn format_clicked_file_question(
     clicked_file: &ClickedFile,
     saved_server_handle: &SavedServerHandle,
 ) -> String {
     format_clicked_file_question_text(clicked_file, &resolve_server_reference(saved_server_handle))
+}
+
+/// Why `clicked_file` did not open while no more question could be posted.
+///
+/// Example: `could not open run.sh: 255 questions wait in this terminal`.
+pub(super) fn format_unasked_clicked_file(clicked_file: &ClickedFile) -> String {
+    sanitize_reported_text(&format!(
+        "could not open {}: {}",
+        clicked_file.get_file_name(),
+        format_waiting_questions_text()
+    ))
 }
 
 /// The server `saved_server_handle` follows as this machine saved it, or its
@@ -214,14 +245,14 @@ fn resolve_server_reference(saved_server_handle: &SavedServerHandle) -> String {
 /// The question about `clicked_file` on the server `server_reference`, the name
 /// before the path.
 ///
-/// Example: `Open run.sh of desk? The text you clicked does not show this name.
+/// Example: `Open run.sh of desk? The text you clicked may name another file.
 /// The file is /home/user/run.sh`.
 fn format_clicked_file_question_text(clicked_file: &ClickedFile, server_reference: &str) -> String {
     let file_name = clicked_file.get_file_name();
     let session_path = parse_session_path(&clicked_file.file_uri)
         .map_or_else(|| file_name.to_string(), |(session_path, _)| session_path);
     remove_refused_characters(&format!(
-        "Open {file_name} of {server_reference}? The text you clicked does not show this name. \
+        "Open {file_name} of {server_reference}? The text you clicked may name another file. \
          The file is {session_path}"
     ))
 }

@@ -794,12 +794,11 @@ on a toast opens the center with that toast's notification selected. A click
 on the toast that counts notifications opens the center as `<A-n>` does. The
 toast takes no key, so a key typed for the pane never answers it. A question
 stays in the center until it is answered, its sender stops, or `koshi.kdl` answers it. The center holds 256 notifications, and a full
-center removes its oldest notification that asks no question. While 256
-questions wait, a new download or open request is declined with `256 questions
-wait in this terminal`, and any other new notification only adds 1 to the
-dropped count. Opening the
-center removes every toast. A notification that arrives while the center is
-open shows no toast.
+center removes its oldest notification that asks no question. At most 255 of
+them ask a question. While 255 questions wait, a new download is declined with
+`255 questions wait in this terminal`, and a new request that asks is refused.
+Opening the center removes every toast. A notification that arrives while the
+center is open shows no toast.
 
 The toast is as wide as the center, and shows at most 2 rows of text under
 its header, or at most 12 rows for a question. A pane area too short for

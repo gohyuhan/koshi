@@ -66,6 +66,16 @@ use crate::notification_toast::{NotificationToastQueue, ToastPreview, ToastTimin
 /// oldest.
 const MAX_MERGED_NOTIFICATION_COUNT: usize = 256;
 
+/// The most entries of the history that ask a question. One entry fewer than
+/// [`MAX_MERGED_NOTIFICATION_COUNT`]: a notice that asks nothing always has a
+/// place.
+pub(crate) const MAX_QUESTION_ENTRY_COUNT: usize = MAX_MERGED_NOTIFICATION_COUNT - 1;
+
+/// Why a question was not posted: `255 questions wait in this terminal`.
+pub(crate) fn format_waiting_questions_text() -> String {
+    format!("{MAX_QUESTION_ENTRY_COUNT} questions wait in this terminal")
+}
+
 /// The thousandths of the center's width past the pane area's right edge
 /// while it is fully out of view: 1000.
 const FULLY_HIDDEN_PER_MILLE: u16 = 1000;
@@ -1024,13 +1034,17 @@ impl NotificationHistory {
     /// `should_show_toasts`, the arrival queues a toast preview while the
     /// center is closed. Two offers never merge: each entry's subject names
     /// its own offer.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_download_offer_entry(
         &mut self,
         text: &str,
         download_id: TransferId,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::DownloadOffer {
@@ -1038,7 +1052,7 @@ impl NotificationHistory {
             },
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// The download offer the entry `notification_id` asks about, or `None`
@@ -1087,27 +1101,28 @@ impl NotificationHistory {
         find_question_kind(merged_entry.subject.as_ref()?)
     }
 
-    /// Whether the history can take one more entry that asks a question:
-    /// fewer than [`MAX_MERGED_NOTIFICATION_COUNT`] of its entries ask one.
-    #[must_use]
-    pub(crate) fn has_room_for_question(&self) -> bool {
-        self.list_merged_entries()
-            .filter(|merged_entry| is_question_entry(merged_entry))
-            .count()
-            < MAX_MERGED_NOTIFICATION_COUNT
-    }
-
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as the question `question_subject` names, and
     /// take the entry as the newest arrival. With `should_show_toasts`, the
     /// arrival queues a toast preview while the center is closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`] entries ask a question.
+    #[must_use]
     fn post_question_entry(
         &mut self,
         text: &str,
         question_subject: NotificationSubject,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
+        let question_entry_count = self
+            .list_merged_entries()
+            .filter(|merged_entry| is_question_entry(merged_entry))
+            .count();
+        if question_entry_count >= MAX_QUESTION_ENTRY_COUNT {
+            return false;
+        }
         let posted_entry = self
             .client_queue
             .post_core_entry(
@@ -1120,6 +1135,7 @@ impl NotificationHistory {
             .clone();
         let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
         self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        true
     }
 
     /// Remove the oldest entry that `is_removed_question` gives `true` for
@@ -1139,18 +1155,22 @@ impl NotificationHistory {
     /// the viewer's own queue as the question whether the server of this
     /// attachment may act on this machine. With `should_show_toasts`, the
     /// arrival queues a toast preview while the center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_remote_action_request_entry(
         &mut self,
         text: &str,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::RemoteActionRequest,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks whether the server of this attachment may
@@ -1165,18 +1185,22 @@ impl NotificationHistory {
     /// the viewer's own queue as the question whether to open the file the
     /// person clicked. With `should_show_toasts`, the arrival queues a toast
     /// preview while the center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_clicked_file_entry(
         &mut self,
         text: &str,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::ClickedFile,
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks whether to open a clicked file. Does nothing
@@ -1204,6 +1228,10 @@ impl NotificationHistory {
     /// With `should_show_toasts`, the arrival queues a toast preview while the
     /// center is closed. Two requests never merge: each entry's subject names
     /// its own request.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_open_request_entry(
         &mut self,
         text: &str,
@@ -1211,7 +1239,7 @@ impl NotificationHistory {
         can_trust_url_scheme: bool,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::OpenRequest {
@@ -1220,7 +1248,7 @@ impl NotificationHistory {
             },
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// The open request the entry `notification_id` asks about, or `None`
@@ -1254,6 +1282,10 @@ impl NotificationHistory {
     /// `viewer_socket_request_id`, naming `server_reference`. With
     /// `should_show_toasts`, the arrival queues a toast preview while the
     /// center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_viewer_socket_request_entry(
         &mut self,
         text: &str,
@@ -1261,7 +1293,7 @@ impl NotificationHistory {
         server_reference: &str,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::ViewerSocketRequest {
@@ -1270,20 +1302,24 @@ impl NotificationHistory {
             },
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as the question about the clipboard read
     /// request `clipboard_read_request_id`. With `should_show_toasts`, the
     /// arrival queues a toast preview while the center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
     pub(crate) fn post_clipboard_read_request_entry(
         &mut self,
         text: &str,
         clipboard_read_request_id: u64,
         created_at: SystemTime,
         should_show_toasts: bool,
-    ) {
+    ) -> bool {
         self.post_question_entry(
             text,
             NotificationSubject::ClipboardReadRequest {
@@ -1291,7 +1327,7 @@ impl NotificationHistory {
             },
             created_at,
             should_show_toasts,
-        );
+        )
     }
 
     /// Remove the entry that asks about the clipboard read request
@@ -1427,10 +1463,7 @@ impl NotificationHistory {
     /// severity and text, and their toast previews show `arrived_entry`
     /// ([`NotificationToastQueue::repoint_previews`]). A history then holding
     /// [`MAX_MERGED_NOTIFICATION_COUNT`] entries evicts its oldest entry that
-    /// asks about no download offer
-    /// ([`evict_oldest_entry`](Self::evict_oldest_entry)). When every entry
-    /// asks about one, `arrived_entry` is dropped: the dropped count adds 1,
-    /// and no entry and no preview changes.
+    /// asks no question ([`evict_oldest_entry`](Self::evict_oldest_entry)).
     ///
     /// With `should_preview` and the center closed, `arrived_entry` queues a
     /// toast preview ([`NotificationToastQueue::queue_preview`]). Otherwise a
@@ -1486,12 +1519,8 @@ impl NotificationHistory {
             self.revision += 1;
             return;
         }
-        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT
-            && !self.evict_oldest_entry()
-        {
-            self.dropped_entry_count += 1;
-            self.revision += 1;
-            return;
+        if self.merged_entries.count_center_entries() == MAX_MERGED_NOTIFICATION_COUNT {
+            self.evict_oldest_entry();
         }
         let is_center_open = self.is_notification_center_open();
         if should_preview && !is_center_open {
@@ -1528,22 +1557,20 @@ impl NotificationHistory {
 
     /// Evict the oldest entry that asks no question: the dropped count adds
     /// 1, and its toast previews go
-    /// ([`NotificationToastQueue::remove_previews`]). Returns `false`, and
-    /// evicts nothing, when every entry asks a question.
-    fn evict_oldest_entry(&mut self) -> bool {
-        let Some(evicted_entry_index) = self
+    /// ([`NotificationToastQueue::remove_previews`]). A full history always
+    /// holds one ([`MAX_QUESTION_ENTRY_COUNT`]).
+    fn evict_oldest_entry(&mut self) {
+        let evicted_entry_index = self
             .list_merged_entries()
-            .position(|merged_entry| !is_question_entry(merged_entry))
+            .position(|merged_entry| !is_question_entry(merged_entry));
+        let Some(evicted_entry) = evicted_entry_index
+            .and_then(|entry_index| self.remove_merged_entry_at(entry_index, false))
         else {
-            return false;
-        };
-        let Some(evicted_entry) = self.remove_merged_entry_at(evicted_entry_index, false) else {
-            return false;
+            return;
         };
         self.dropped_entry_count += 1;
         self.notification_toast
             .remove_previews(evicted_entry.get_notification_entry().notification_id);
-        true
     }
 
     /// Remove the entry at `merged_entry_index` and return it, or `None` past

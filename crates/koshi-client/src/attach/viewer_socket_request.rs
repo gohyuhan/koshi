@@ -318,17 +318,17 @@ impl ViewerSocketRequests {
             );
             return;
         }
-        if !client.has_room_for_question() {
-            send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
-            return;
-        }
-        client.post_viewer_socket_request_notification(
+        let is_question_posted = client.post_viewer_socket_request_notification(
             pane_id,
             &variable_name,
             &config_server_reference,
             viewer_socket_request_id,
             SystemTime::now(),
         );
+        if !is_question_posted {
+            send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
+            return;
+        }
         self.waiting_by_request_id.insert(
             viewer_socket_request_id,
             WaitingViewerSocket {

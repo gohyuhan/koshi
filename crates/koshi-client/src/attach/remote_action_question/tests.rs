@@ -102,6 +102,30 @@ fn build_asked_client() -> Client {
     client
 }
 
+#[test]
+fn a_question_about_the_server_that_finds_no_place_posts_a_warning() {
+    let mut client = build_test_client();
+    crate::notification_center::tests::fill_with_questions(&mut client);
+    ask_remote_action_question(
+        &mut client,
+        Some(&build_test_saved_server(
+            Some("desk"),
+            &[TEST_SERVER_ADDRESS],
+        )),
+        WHOLE_MACHINE_ORIGIN,
+        true,
+        true,
+    );
+    assert_eq!(list_question_texts(&client), Vec::<String>::new());
+    assert_eq!(
+        list_warning_texts(&client),
+        vec![
+            "could not ask whether desk may act on this machine: 255 questions wait in this \
+             terminal; koshi asks again at the next join"
+        ]
+    );
+}
+
 /// Open the center of `client` and answer its newest card, `Allow` with
 /// `is_accepting` and `Deny` otherwise.
 fn answer_newest_question(client: &mut Client, is_accepting: bool) {

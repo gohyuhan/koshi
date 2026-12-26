@@ -1833,11 +1833,10 @@ pub enum PaneLink {
         /// The optional source location in the file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<PaneLinkLocation>,
-        /// Whether the text around the requested cell shows the file's name.
-        /// `false` for a link whose text names another file, for a link in the
-        /// file system that leads to a file of another name, and for a name
-        /// drawn in another style than the requested cell.
-        is_name_shown: bool,
+        /// What names the file in the pane: the path or the URL as the program
+        /// printed it, or the URI of the cell's OSC 8 link. A printed path holds
+        /// no quotes, no line and no column.
+        link_text: String,
     },
 }
 

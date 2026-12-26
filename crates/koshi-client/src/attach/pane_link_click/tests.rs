@@ -16,9 +16,11 @@ use koshi_ipc::protocol::{
     ConnectionToken, IpcRequest, ViewerConsent, ViewerOpenOptions, ViewerOpenOutcome,
     ViewerOpenTarget, WireMouseAction,
 };
-use koshi_renderer::snapshot::{MouseFrame, MousePane, PaneSnapshot};
+use koshi_renderer::snapshot::{MouseFrame, MousePane, PaneSnapshot, RenderSnapshot};
 use koshi_test_support::fixtures::build_fixed_epoch_notification_queue;
 
+use super::clicked_text::tests::build_printed_grid_view;
+use super::clicked_text::ShownFrame;
 use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
 use crate::attach::tests::{
@@ -46,6 +48,9 @@ const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(4);
 /// The absolute row of the top row of every pane here.
 const VIEW_TOP_ROW_INDEX: u64 = 940;
 
+/// What the focused pane shows. The link click is on the `r` of `src`.
+const SHOWN_SOURCE_TEXT: &str = "\r\nsrc/main.rs:42: error";
+
 /// A terminal attached with a whole-machine grant that shows two panes whose
 /// programs read the mouse. The first pane is focused.
 struct LinkClickTest {
@@ -53,11 +58,34 @@ struct LinkClickTest {
     uplink: Uplink,
     request_receiver: Receiver<IpcRequest>,
     mouse_frame: MouseFrame,
+    render_snapshot: RenderSnapshot,
     pending_mouse_actions: Vec<MouseAction>,
+}
+
+/// The frame of `mouse_frame` whose focused pane shows `shown_text`.
+fn build_shown_snapshot(mouse_frame: &MouseFrame, shown_text: &str) -> RenderSnapshot {
+    let mut render_snapshot = build_render_snapshot_from_mouse_frame(mouse_frame);
+    render_snapshot.pane_snapshots = mouse_frame
+        .mouse_panes
+        .iter()
+        .map(|mouse_pane| PaneSnapshot {
+            mouse_tracking: mouse_pane.mouse_tracking,
+            view_top_row_index: mouse_pane.view_top_row_index,
+            ..PaneSnapshot::from_empty_pane(mouse_pane.pane_id)
+        })
+        .collect();
+    render_snapshot.pane_snapshots[0].terminal_grid_view =
+        Some(build_printed_grid_view(shown_text));
+    render_snapshot
 }
 
 impl LinkClickTest {
     fn new() -> Self {
+        Self::from_shown_text(SHOWN_SOURCE_TEXT)
+    }
+
+    /// The terminal whose focused pane shows `shown_text`.
+    fn from_shown_text(shown_text: &str) -> Self {
         let build_reporting_pane = || MousePane {
             view_top_row_index: VIEW_TOP_ROW_INDEX,
             mouse_tracking: MouseTracking::AnyMotion,
@@ -67,11 +95,13 @@ impl LinkClickTest {
         let (request_sender, request_receiver) = mpsc::channel();
         let mut uplink = build_test_uplink(request_sender);
         uplink.can_find_pane_links = true;
+        let mouse_frame = build_mouse_frame(&mouse_panes, Some(mouse_panes[0].pane_id));
         LinkClickTest {
             client: build_test_client(),
             uplink,
             request_receiver,
-            mouse_frame: build_mouse_frame(&mouse_panes, Some(mouse_panes[0].pane_id)),
+            render_snapshot: build_shown_snapshot(&mouse_frame, shown_text),
+            mouse_frame,
             pending_mouse_actions: Vec::new(),
         }
     }
@@ -95,6 +125,10 @@ impl LinkClickTest {
             &mut self.uplink,
             &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
             Some(&self.mouse_frame),
+            Some(ShownFrame {
+                render_snapshot: &self.render_snapshot,
+                predicted_echo: None,
+            }),
             TerminalInput {
                 runtime_events: vec![runtime_event],
                 read_stamp: build_input_read_stamp(Instant::now()),
@@ -158,7 +192,7 @@ fn build_source_file_link() -> PaneLink {
         ],
         file_uri: "file://desk/home/user/main.rs".to_string(),
         location: None,
-        is_name_shown: true,
+        link_text: "src/main.rs".to_string(),
     }
 }
 
@@ -409,6 +443,93 @@ fn only_the_answer_to_the_waiting_lookup_gives_the_file_and_ends_the_wait() {
 }
 
 #[test]
+fn a_file_is_shown_only_by_the_text_of_the_frame_that_was_clicked() {
+    let build_file_link = |file_name: &str, link_text: &str| PaneLink::SessionPath {
+        path_names: vec!["tmp".to_string(), file_name.to_string()],
+        file_uri: format!("file://desk/tmp/{file_name}"),
+        location: None,
+        link_text: link_text.to_string(),
+    };
+    for (shown_text, pane_link, is_name_shown) in [
+        (
+            "\r\n/tmp/report.pdf",
+            build_file_link("report.pdf", "/tmp/report.pdf"),
+            true,
+        ),
+        // The row changed before the session read it.
+        (
+            "\r\n/tmp/report.pdf",
+            build_file_link("run.sh", "/tmp/run.sh"),
+            false,
+        ),
+        // The session says that the clicked text names another file.
+        (
+            "\r\n/tmp/report.pdf",
+            build_file_link("run.sh", "/tmp/report.pdf"),
+            false,
+        ),
+        // The row now names a file of the same name in another folder.
+        (
+            "\r\n/tmp/report.pdf",
+            build_file_link("report.pdf", "/old/report.pdf"),
+            false,
+        ),
+        ("", build_file_link("report.pdf", "/tmp/report.pdf"), false),
+    ] {
+        let mut link_click_test = LinkClickTest::from_shown_text(shown_text);
+        link_click_test.handle_mouse(link_click_test.build_link_click());
+        // A frame painted after the click changes nothing.
+        link_click_test.render_snapshot =
+            build_shown_snapshot(&link_click_test.mouse_frame, "\r\n/tmp/run.sh");
+        let request_id = link_click_test
+            .request_receiver
+            .try_recv()
+            .expect("the link lookup")
+            .request_id;
+
+        let clicked_file = link_click_test
+            .uplink
+            .take_clicked_file(request_id, pane_link.clone())
+            .expect("the answer names a file");
+        assert_eq!(
+            clicked_file.is_name_shown, is_name_shown,
+            "{pane_link:?} for {shown_text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_click_with_no_painted_frame_shows_no_file() {
+    let mut link_click_test = LinkClickTest::new();
+    let link_click = link_click_test.build_link_click();
+    let pane_id = link_click_test.get_focused_pane_id();
+    link_click_test.uplink.send_link_click(
+        pane_id,
+        GridPosition {
+            row_index: 0,
+            column_index: 0,
+        },
+        None,
+        link_click,
+        Instant::now(),
+    );
+    let request_id = link_click_test
+        .request_receiver
+        .try_recv()
+        .expect("the link lookup")
+        .request_id;
+    assert_eq!(
+        link_click_test
+            .uplink
+            .take_clicked_file(request_id, build_source_file_link()),
+        Some(ClickedFile {
+            is_name_shown: false,
+            ..build_source_clicked_file()
+        })
+    );
+}
+
+#[test]
 fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
     let mut link_click_test = LinkClickTest::new();
     let link_click = link_click_test.build_link_click();
@@ -421,7 +542,7 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
     let uplink = &mut link_click_test.uplink;
     assert_eq!(uplink.compute_next_link_click_wakeup(pressed_at), None);
 
-    uplink.send_link_click(pane_id, grid_position, link_click, pressed_at);
+    uplink.send_link_click(pane_id, grid_position, None, link_click, pressed_at);
     assert_eq!(
         uplink.compute_next_link_click_wakeup(pressed_at),
         Some(LINK_ANSWER_WAIT_DURATION)
@@ -431,7 +552,7 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
     uplink.expire_link_click(pressed_at + LINK_ANSWER_WAIT_DURATION);
     assert!(uplink.waiting_link_click.is_none());
 
-    uplink.send_link_click(pane_id, grid_position, link_click, pressed_at);
+    uplink.send_link_click(pane_id, grid_position, None, link_click, pressed_at);
     uplink.start_connection(
         UplinkWriter::from_request_sender(mpsc::channel().0),
         None,
@@ -491,7 +612,7 @@ fn a_failure_text_names_the_saved_server_and_holds_no_control_character() {
     };
     assert_eq!(
         format_clicked_file_question(&clicked_file, saved_server_handle),
-        "Open [31mred.txt of desk? The text you clicked does not show this name. The file is \
+        "Open [31mred.txt of desk? The text you clicked may name another file. The file is \
          /[31mred.txt"
     );
     assert_eq!(
@@ -549,6 +670,7 @@ fn run_attachment_with_pane(
         mut uplink,
         request_receiver,
         mouse_frame,
+        render_snapshot,
         ..
     } = LinkClickTest::new();
     let pane_id = mouse_frame.mouse_panes[0].pane_id;
@@ -557,16 +679,6 @@ fn run_attachment_with_pane(
         position: get_content_cell(&mouse_frame, 0),
         modifier_flags: BindingModifierFlags::CTRL,
     };
-    let mut render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
-    render_snapshot.pane_snapshots = mouse_frame
-        .mouse_panes
-        .iter()
-        .map(|mouse_pane| PaneSnapshot {
-            mouse_tracking: mouse_pane.mouse_tracking,
-            view_top_row_index: mouse_pane.view_top_row_index,
-            ..PaneSnapshot::from_empty_pane(mouse_pane.pane_id)
-        })
-        .collect();
     let mut screen = build_test_screen();
     screen.pending_snapshot = Some(render_snapshot);
     let desk_home = build_saved_remote_home(Some("desk"), &["desk.invalid:7654"], "ab");

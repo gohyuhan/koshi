@@ -227,6 +227,7 @@ fn process_runtime_input(
             uplink,
             &mut cell_size_query,
             None,
+            None,
             TerminalInput {
                 runtime_events: vec![runtime_event],
                 read_stamp,
@@ -5258,6 +5259,7 @@ fn press_keybinding_hint_popup_button(client: &mut Client, mouse_frame: &MouseFr
             &mut uplink,
             &mut cell_size_query,
             Some(mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,
@@ -5399,6 +5401,7 @@ fn a_click_then_a_key_in_one_pass_reach_the_session_in_that_order() {
                 &mut uplink,
                 &mut cell_size_query,
                 Some(&mouse_frame),
+                None,
                 TerminalInput {
                     runtime_events: vec![runtime_event],
                     read_stamp: build_input_read_stamp(Instant::now()),
@@ -5496,6 +5499,7 @@ fn held_mouse_actions_leave_before_the_requests_of_a_placement_handle_press() {
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,
@@ -5569,6 +5573,7 @@ fn held_mouse_actions_leave_before_a_terminal_focus_report() {
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::OuterTerminalFocusChanged {
                     client_id,
@@ -7551,6 +7556,7 @@ fn a_key_read_before_a_paint_and_taken_after_it_keeps_the_move_count_it_was_read
             &mut control_socket.uplink,
             &mut cell_size_query,
             None,
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::KeyInput {
                     client_id,
@@ -9008,6 +9014,7 @@ fn mouse_pickup_previews_and_focuses_the_dragged_pane() {
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,
@@ -10576,6 +10583,7 @@ fn the_attach_loop_finds_the_hover_after_each_mouse_event_it_answers() {
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,
@@ -13174,6 +13182,7 @@ fn two_presses_on_the_painted_tray_button_in_one_read_open_the_tray_and_close_it
                 &mut uplink,
                 &mut cell_size_query,
                 Some(&mouse_frame),
+                None,
                 TerminalInput {
                     runtime_events: (0..press_count)
                         .map(|_| RuntimeEvent::MouseInput {
@@ -17033,6 +17042,7 @@ fn a_mouse_event_read_after_the_ambiguity_deadline_sends_the_earlier_round_then_
                 &mut uplink,
                 &mut cell_size_query,
                 Some(&mouse_frame),
+                None,
                 TerminalInput {
                     runtime_events: vec![runtime_event],
                     read_stamp: build_input_read_stamp(read_at),
@@ -17112,6 +17122,7 @@ fn an_edge_scroll_step_due_before_a_key_was_read_goes_up_before_the_key() {
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::KeyInput {
                     client_id,
@@ -17298,6 +17309,7 @@ fn a_tab_hover_in_placement_mode_starts_when_the_pointer_was_read_over_the_tab()
             &mut uplink,
             &mut cell_size_query,
             Some(&mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,
@@ -17343,6 +17355,7 @@ fn two_presses_read_further_apart_than_a_double_click_stay_single_clicks_however
                 &mut uplink,
                 &mut cell_size_query,
                 Some(&mouse_frame),
+                None,
                 TerminalInput {
                     runtime_events: vec![RuntimeEvent::MouseInput {
                         client_id,
@@ -18011,6 +18024,7 @@ fn list_requests_for_one_read(
             &mut uplink,
             &mut cell_size_query,
             None,
+            None,
             TerminalInput {
                 runtime_events,
                 read_stamp: build_input_read_stamp(Instant::now()),
@@ -18232,6 +18246,7 @@ fn each_read_of_keys_for_the_pane_reaches_it_in_one_write_at_every_split() {
                     &mut client,
                     &mut uplink,
                     &mut cell_size_query,
+                    None,
                     None,
                     TerminalInput {
                         runtime_events,
@@ -19342,6 +19357,7 @@ fn press_once(
             &mut uplink,
             &mut cell_size_query,
             Some(painted_mouse_frame),
+            None,
             TerminalInput {
                 runtime_events: vec![RuntimeEvent::MouseInput {
                     client_id,

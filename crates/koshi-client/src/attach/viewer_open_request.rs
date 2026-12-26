@@ -16,8 +16,8 @@
 //!
 //! The same workers open a session file that the person clicked
 //! ([`ViewerOpenRequests::open_clicked_file`]). A clicked file needs no
-//! permission. It asks a question only when the clicked text does not show the
-//! file's name.
+//! permission. It asks a question only when the text that this terminal showed
+//! at the click does not name the file.
 //!
 //! A request that waits belongs to the connection it arrived on. A new
 //! connection drops every waiting request and its question: the session
@@ -45,8 +45,8 @@ use koshi_link::remote_client::SavedServerHandle;
 
 use super::forward_worker::ForwardWorkerJob;
 use super::pane_link_click::{
-    format_clicked_file_failure, format_clicked_file_question, post_clicked_file_failure,
-    ClickedFile,
+    format_clicked_file_failure, format_clicked_file_question, format_unasked_clicked_file,
+    post_clicked_file_failure, ClickedFile,
 };
 use super::{Home, Incoming, Uplink};
 use crate::viewer_opener::{build_viewer_open_plan, ViewerOpenPlan};
@@ -304,7 +304,7 @@ impl ViewerOpenRequests {
     /// `options`, which arrived on the connection `connection_index` of the
     /// attachment to `home`, as the module's steps 1 to 5 state. The request
     /// takes one of [`VIEWER_OPEN_REQUEST_LIMIT`] shared slots and, when it
-    /// asks, a question entry ([`Client::has_room_for_question`]). A refused
+    /// asks, a question entry ([`Client::post_open_request_notification`]). A refused
     /// request answers [`ViewerOpenRefusal::OpenFailed`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn take_open_request(
@@ -390,7 +390,13 @@ impl ViewerOpenRequests {
             self.continue_open(uplink, viewer_open_job, loopback_ports);
             return;
         };
-        if !client.has_room_for_question() {
+        let is_question_posted = client.post_open_request_notification(
+            &open_question.question_text,
+            open_on_viewer_request_id,
+            open_question.trusted_url_scheme.is_some(),
+            SystemTime::now(),
+        );
+        if !is_question_posted {
             send_viewer_open_refusal(
                 uplink,
                 open_on_viewer_request_id,
@@ -399,12 +405,6 @@ impl ViewerOpenRequests {
             );
             return;
         }
-        client.post_open_request_notification(
-            &open_question.question_text,
-            open_on_viewer_request_id,
-            open_question.trusted_url_scheme.is_some(),
-            SystemTime::now(),
-        );
         self.waiting_open_by_request_id.insert(
             open_on_viewer_request_id,
             WaitingViewerOpen {
@@ -643,10 +643,10 @@ impl ViewerOpenRequests {
 
     /// Open `clicked_file`, a file of `home`'s server that the person clicked
     /// ([`start_clicked_file_open`](Self::start_clicked_file_open)). A file
-    /// whose name the clicked text does not show first posts a question on
-    /// `client`, in the place of the question about an earlier clicked file. A
-    /// Windows viewer opens no file and asks nothing. A local home opens
-    /// nothing.
+    /// that the clicked text does not name first posts a question on `client`,
+    /// in the place of the question about an earlier clicked file. A question
+    /// that finds no place posts why the file does not open. A Windows viewer
+    /// opens no file and asks nothing. A local home opens nothing.
     pub(super) fn open_clicked_file(
         &mut self,
         client: &mut Client,
@@ -663,10 +663,15 @@ impl ViewerOpenRequests {
             self.start_clicked_file_open(client, clicked_file, saved_server_handle);
             return;
         }
-        client.post_clicked_file_notification(
+        let is_question_posted = client.post_clicked_file_notification(
             &format_clicked_file_question(&clicked_file, saved_server_handle),
             SystemTime::now(),
         );
+        if !is_question_posted {
+            self.asking_clicked_file = None;
+            post_clicked_file_failure(client, &format_unasked_clicked_file(&clicked_file));
+            return;
+        }
         self.asking_clicked_file = Some((clicked_file, saved_server_handle.clone()));
     }
 

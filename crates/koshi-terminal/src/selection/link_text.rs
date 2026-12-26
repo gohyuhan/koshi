@@ -1,19 +1,19 @@
 //! Finding the link that a program printed as plain text under one cell of a
 //! pane: a URL, or a file path with an optional line and column.
 //!
-//! The text around the cell is read up to the nearest whitespace on each side,
-//! across soft wraps, and at most [`MAX_HYPERLINK_URI_BYTE_COUNT`] cells on each
-//! side. A URL that covers the cell wins over a file path.
+//! The text around the cell is read across soft wraps, at most
+//! [`MAX_HYPERLINK_URI_BYTE_COUNT`] cells on each side. A URL that covers the cell
+//! wins over a file path. A path that holds blanks is read whole when quotes stand
+//! around it, or a `\` before each blank.
 //!
 //! Example: a cell in `src/main.rs:42:7:` gives the file path `src/main.rs`,
-//! line 42, column 7.
+//! line 42, column 7. A cell of `report` in `"/work/my report.pdf"` gives
+//! `/work/my report.pdf`.
 
 use std::num::NonZeroU32;
-
-use koshi_core::text::remove_refused_characters;
+use std::ops::Range;
 
 use super::TextView;
-use crate::grid::state::Cell;
 use crate::state::MAX_HYPERLINK_URI_BYTE_COUNT;
 
 #[cfg(test)]
@@ -28,7 +28,7 @@ pub enum LinkText {
     /// A URL that starts with `http://`, `https://` or `file://`, at most
     /// [`MAX_HYPERLINK_URI_BYTE_COUNT`] bytes long.
     Url(String),
-    /// One or two readings of the text as a file path, the most likely first.
+    /// The readings of the text as a file path, the most likely first.
     /// Nothing here says that a file exists.
     FilePaths(Vec<FilePathText>),
 }
@@ -36,7 +36,8 @@ pub enum LinkText {
 /// One reading of a text as a file path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePathText {
-    /// The path as the program printed it, without its line and column.
+    /// The path as the program printed it, without its quotes, its line and its
+    /// column. A `\` before a blank is part of it.
     pub path_text: String,
     /// The line number after the path, counted from 1.
     pub line_number: Option<NonZeroU32>,
@@ -45,26 +46,21 @@ pub struct FilePathText {
     pub column_number: Option<NonZeroU32>,
 }
 
-/// The text around one clicked cell, and the byte index in it of that cell's own
-/// text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClickedText {
+/// A part of a logical line, and the byte index in it of one cell's own text.
+struct LineText {
     /// The text, across soft wraps.
     text: String,
-    /// Where the text of the clicked cell starts in `text`.
-    clicked_byte_index: usize,
-    /// The character of the cell that ended the text on its left. `None` at the
-    /// start of the logical line.
-    character_before: Option<char>,
-    /// The character of the cell that ended the text on its right. `None` at
-    /// the end of the logical line.
-    character_after: Option<char>,
+    /// Where the text of the cell starts in `text`.
+    cell_byte_index: usize,
 }
 
 impl TextView<'_> {
     /// The URL or the file path that covers the cell at
     /// `row_index`/`column_index`, or `None` when the row is gone, the cell is
     /// blank, or its text names neither.
+    ///
+    /// The URL is read from the word that holds the cell. The file paths are
+    /// read from the quoted text that holds the cell, then from the word.
     ///
     /// `has_windows_paths` says that a `\` separates folders and that a path
     /// may start with a drive, such as `C:\src\main.rs:42`.
@@ -79,183 +75,132 @@ impl TextView<'_> {
         column_index: u16,
         has_windows_paths: bool,
     ) -> Option<LinkText> {
-        let ClickedText {
-            text: unspaced_text,
-            clicked_byte_index,
-            ..
-        } = self.read_text_around(self.find_glyph_position(row_index, column_index)?, |cell| {
-            !cell.get_character().is_whitespace()
-        })?;
-        if let Some(url) = find_url_at(&unspaced_text, clicked_byte_index) {
+        let LineText {
+            text: line_text,
+            cell_byte_index,
+        } = self.read_line_text_around(row_index, column_index)?;
+        let word_range = find_word_range(&line_text, cell_byte_index, has_windows_paths)?;
+        let word_byte_index = cell_byte_index - word_range.start;
+        let word = &line_text[word_range];
+        if let Some(url) = find_url_at(word, word_byte_index) {
             return Some(LinkText::Url(url.to_string()));
         }
-        let file_paths = list_file_paths_at(&unspaced_text, clicked_byte_index, has_windows_paths);
+        let mut file_paths = Vec::new();
+        for (quoted_text, quoted_byte_index) in list_quoted_texts_at(&line_text, cell_byte_index) {
+            file_paths.extend(list_path_readings(
+                quoted_text,
+                quoted_byte_index,
+                has_windows_paths,
+            ));
+        }
+        file_paths.extend(list_file_paths_at(word, word_byte_index, has_windows_paths));
         (!file_paths.is_empty()).then_some(LinkText::FilePaths(file_paths))
     }
 
-    /// The text around the cell at `row_index`/`column_index` whose cells all
-    /// have that cell's style: its colors, its attributes and its link. Blanks
-    /// are part of it. `None` when the row is gone.
-    ///
-    /// Example: in `see main.rs` with `main.rs` in red, every cell of
-    /// `main.rs` gives `main.rs`.
-    #[must_use]
-    pub fn read_clicked_text(&self, row_index: u64, column_index: u16) -> Option<ClickedText> {
-        let clicked_position = self.find_glyph_position(row_index, column_index)?;
-        let clicked_style = self.read_cell(clicked_position.0, clicked_position.1, |cell| {
-            cell.get_style()
-        })?;
-        self.read_text_around(clicked_position, |cell| cell.get_style() == clicked_style)
-    }
-
-    /// The cell whose glyph stands at `row_index`/`column_index`: the cell
-    /// itself, or the glyph before a cell that holds layout.
-    fn find_glyph_position(&self, row_index: u64, column_index: u16) -> Option<(u64, u16)> {
-        if self.is_layout_cell(row_index, column_index) {
-            self.find_previous_text_cell(row_index, column_index)
+    /// The text of the cell at `row_index`/`column_index`, and of at most
+    /// [`MAX_HYPERLINK_URI_BYTE_COUNT`] cells of its logical line on each side. A
+    /// cell that holds layout stands for the glyph before it. `None` when the
+    /// row is gone.
+    fn read_line_text_around(&self, row_index: u64, column_index: u16) -> Option<LineText> {
+        let cell_position = if self.is_layout_cell(row_index, column_index) {
+            self.find_previous_text_cell(row_index, column_index)?
         } else {
-            Some((row_index, column_index))
-        }
-    }
-
-    /// The text of the cell at `clicked_position`, a row and a column, and of
-    /// the cells on each side of it up to the first one that `is_wanted_cell`
-    /// refuses. `None` when the row is gone or the cell itself is refused.
-    fn read_text_around(
-        &self,
-        clicked_position: (u64, u16),
-        is_wanted_cell: impl Fn(&Cell) -> bool,
-    ) -> Option<ClickedText> {
-        let read_wanted_text = |cell_position: (u64, u16)| {
-            self.read_cell(cell_position.0, cell_position.1, |cell| {
-                if !is_wanted_cell(cell) {
-                    return Err(cell.get_character());
-                }
+            (row_index, column_index)
+        };
+        let read_cell_text = |(row_index, column_index): (u64, u16)| {
+            self.read_cell(row_index, column_index, |cell| {
                 let mut cell_text = String::from(cell.get_character());
                 cell_text.extend(cell.list_combining_characters());
-                Ok(cell_text)
+                cell_text
             })
         };
-        let clicked_cell_text = read_wanted_text(clicked_position)?.ok()?;
-
-        let mut cell_texts_before = Vec::new();
-        let mut character_before = None;
-        let mut cell_position = clicked_position;
-        while cell_texts_before.len() < MAX_HYPERLINK_URI_BYTE_COUNT {
-            let Some(previous_position) =
-                self.find_previous_text_cell(cell_position.0, cell_position.1)
-            else {
-                break;
-            };
-            match read_wanted_text(previous_position) {
-                Some(Ok(cell_text)) => cell_texts_before.push(cell_text),
-                Some(Err(refused_character)) => {
-                    character_before = Some(refused_character);
-                    break;
-                }
-                None => break,
-            }
-            cell_position = previous_position;
-        }
-        let mut text: String = cell_texts_before.into_iter().rev().collect();
-        let clicked_byte_index = text.len();
-        text.push_str(&clicked_cell_text);
-
-        let mut character_after = None;
-        cell_position = clicked_position;
-        for _ in 0..MAX_HYPERLINK_URI_BYTE_COUNT {
-            let Some(next_position) = self.find_next_text_cell(cell_position.0, cell_position.1)
-            else {
-                break;
-            };
-            match read_wanted_text(next_position) {
-                Some(Ok(cell_text)) => text.push_str(&cell_text),
-                Some(Err(refused_character)) => {
-                    character_after = Some(refused_character);
-                    break;
-                }
-                None => break,
-            }
-            cell_position = next_position;
-        }
-        Some(ClickedText {
+        let list_cell_texts = |find_next_position: &dyn Fn((u64, u16)) -> Option<(u64, u16)>| {
+            std::iter::successors(find_next_position(cell_position), |text_position| {
+                find_next_position(*text_position)
+            })
+            .take(MAX_HYPERLINK_URI_BYTE_COUNT)
+            .map_while(read_cell_text)
+            .collect::<Vec<String>>()
+        };
+        let cell_text = read_cell_text(cell_position)?;
+        let mut texts_before = list_cell_texts(&|(row_index, column_index)| {
+            self.find_previous_text_cell(row_index, column_index)
+        });
+        texts_before.reverse();
+        let texts_after = list_cell_texts(&|(row_index, column_index)| {
+            self.find_next_text_cell(row_index, column_index)
+        });
+        let mut text = texts_before.concat();
+        let cell_byte_index = text.len();
+        text.push_str(&cell_text);
+        text.push_str(&texts_after.concat());
+        Some(LineText {
             text,
-            clicked_byte_index,
-            character_before,
-            character_after,
+            cell_byte_index,
         })
     }
 }
 
-impl ClickedText {
-    /// Whether this text shows `file_name` as the name of the clicked file:
-    ///
-    /// - the whole name stands in the text, and no letter, digit, `_` or `-`
-    ///   touches it. No `.` stands before it, and none that starts another
-    ///   extension stands after it;
-    /// - the click is on the name, on the folders written before it, or on the
-    ///   line and the column after it;
-    /// - the name holds no character that
-    ///   [`remove_refused_characters`]
-    ///   removes, and no two blanks in a row.
-    ///
-    /// Example: a click on `src` in `src/main.rs:42` shows `main.rs`. A click on
-    /// `report.pdf` shows `report.pdf`, and neither `pdf` nor `run.sh`.
-    #[must_use]
-    pub fn has_file_name(&self, file_name: &str) -> bool {
-        let has_two_blanks_in_a_row =
-            file_name
-                .chars()
-                .zip(file_name.chars().skip(1))
-                .any(|(character, next_character)| {
-                    character.is_whitespace() && next_character.is_whitespace()
-                });
-        !file_name.is_empty()
-            && !has_two_blanks_in_a_row
-            && remove_refused_characters(file_name) == file_name
-            && self
-                .text
-                .match_indices(file_name)
-                .any(|(name_start, _)| self.is_clicked_name(name_start, file_name.len()))
-    }
+/// The word of `line_text` that holds the byte `cell_byte_index`: the text up to
+/// the nearest blank on each side. A blank right after a `\` belongs to the word
+/// when `has_windows_paths` is `false`. `None` when a blank that belongs to no
+/// word stands at `cell_byte_index`.
+///
+/// Example: `cat my\ notes.md` with the cell on `notes` gives `my\ notes.md`.
+fn find_word_range(
+    line_text: &str,
+    cell_byte_index: usize,
+    has_windows_paths: bool,
+) -> Option<Range<usize>> {
+    let is_word_end = |byte_index: usize, character: char| {
+        character.is_whitespace() && (has_windows_paths || !line_text[..byte_index].ends_with('\\'))
+    };
+    let word_start = line_text[..cell_byte_index]
+        .char_indices()
+        .rev()
+        .find(|(byte_index, character)| is_word_end(*byte_index, *character))
+        .map_or(0, |(byte_index, character)| {
+            byte_index + character.len_utf8()
+        });
+    let word_end = line_text[cell_byte_index..]
+        .char_indices()
+        .map(|(byte_offset, character)| (cell_byte_index + byte_offset, character))
+        .find(|(byte_index, character)| is_word_end(*byte_index, *character))
+        .map_or(line_text.len(), |(byte_index, _)| byte_index);
+    (cell_byte_index < word_end).then_some(word_start..word_end)
+}
 
-    /// Whether the `name_byte_count` bytes at `name_start` are a whole file name
-    /// that the click is on, as [`has_file_name`](Self::has_file_name) states.
-    fn is_clicked_name(&self, name_start: usize, name_byte_count: usize) -> bool {
-        let is_name_character =
-            |character: char| character.is_alphanumeric() || matches!(character, '_' | '-');
-        let text_before = &self.text[..name_start];
-        let text_after = &self.text[name_start + name_byte_count..];
-
-        let is_name_start = text_before
-            .chars()
-            .next_back()
-            .or(self.character_before)
-            .is_none_or(|character| character != '.' && !is_name_character(character));
-        let mut characters_after = text_after.chars().chain(self.character_after);
-        let is_name_end = match characters_after.next() {
-            Some('.') => !characters_after.next().is_some_and(is_name_character),
-            Some(character) => !is_name_character(character),
-            None => true,
+/// The texts with a blank in them that stand between two quotes around the byte
+/// `cell_byte_index` of `line_text`, each with the index of that byte in it. The
+/// quotes are `"`, `'` and `` ` ``. A quote that touches a letter or a digit
+/// outside the text, and a text that starts or ends with a blank, make no quoted
+/// text.
+///
+/// Example: `cannot open 'my report.pdf': gone` with the cell on `report` gives
+/// `my report.pdf` and 3.
+fn list_quoted_texts_at(line_text: &str, cell_byte_index: usize) -> Vec<(&str, usize)> {
+    let mut quoted_texts = Vec::new();
+    for quote in ['"', '\'', '`'] {
+        let Some(opening_quote_index) = line_text[..cell_byte_index].rfind(quote) else {
+            continue;
         };
-
-        let path_start = if text_before.ends_with(['/', '\\']) {
-            text_before
-                .rfind(|character: char| {
-                    character.is_whitespace()
-                        || matches!(character, '<' | '>' | '"' | '\'' | '`' | '|' | ',' | ';')
-                })
-                .map_or(0, |separator_index| separator_index + 1)
-        } else {
-            name_start
+        let Some(byte_count_to_quote) = line_text[cell_byte_index..].find(quote) else {
+            continue;
         };
-        let location_byte_count = text_after
-            .find(|character: char| character != ':' && !character.is_ascii_digit())
-            .unwrap_or(text_after.len());
-        let path_end = name_start + name_byte_count + location_byte_count;
-
-        is_name_start && is_name_end && (path_start..path_end).contains(&self.clicked_byte_index)
+        let text_start = opening_quote_index + 1;
+        let text_end = cell_byte_index + byte_count_to_quote;
+        let quoted_text = &line_text[text_start..text_end];
+        let is_quote_inside_word = line_text[..opening_quote_index]
+            .ends_with(char::is_alphanumeric)
+            || line_text[text_end + 1..].starts_with(char::is_alphanumeric);
+        if !is_quote_inside_word
+            && quoted_text.contains(char::is_whitespace)
+            && quoted_text.trim() == quoted_text
+        {
+            quoted_texts.push((quoted_text, cell_byte_index - text_start));
+        }
     }
+    quoted_texts
 }
 
 /// The plain URL of `unspaced_text` that covers the byte
@@ -332,18 +277,10 @@ fn trim_closing_punctuation(link_text: &str) -> &str {
 }
 
 /// The readings of `unspaced_text` as a file path that cover the byte
-/// `clicked_byte_index`, the most likely first:
-///
-/// 1. the text before its first `:`, with the line and the column after it.
-///    The `:` of a drive does not count when `has_windows_paths` is `true`;
-/// 2. the whole text.
+/// `clicked_byte_index` ([`list_path_readings`]).
 ///
 /// The text ends at a quote, `<`, `>` or `|` on each side. One bracket pair
-/// around it and its closing punctuation are not part of it. Only a reading
-/// that [`is_path_like`] accepts is listed.
-///
-/// Example: `src/main.rs:42:fn` with the click on `main` gives `src/main.rs` at
-/// line 42, then `src/main.rs:42:fn`.
+/// around it and its closing punctuation are not part of it.
 fn list_file_paths_at(
     unspaced_text: &str,
     clicked_byte_index: usize,
@@ -362,13 +299,33 @@ fn list_file_paths_at(
     let unbracketed_text = strip_opening_bracket(enclosed_text);
     let whole_text = trim_closing_punctuation(unbracketed_text);
     let whole_text_start = text_start + enclosed_text.len() - unbracketed_text.len();
-    let Some(clicked_byte_offset) = clicked_byte_index
+    clicked_byte_index
         .checked_sub(whole_text_start)
-        .filter(|clicked_byte_offset| *clicked_byte_offset < whole_text.len())
-    else {
-        return Vec::new();
-    };
+        .map_or_else(Vec::new, |clicked_byte_offset| {
+            list_path_readings(whole_text, clicked_byte_offset, has_windows_paths)
+        })
+}
 
+/// The readings of `whole_text` as a file path that cover the byte
+/// `clicked_byte_offset`, the most likely first:
+///
+/// 1. the text before its first `:`, with the line and the column after it.
+///    The `:` of a drive does not count when `has_windows_paths` is `true`;
+/// 2. the whole text.
+///
+/// Only a reading that [`is_path_like`] accepts is listed. An offset past the
+/// text gives none.
+///
+/// Example: `src/main.rs:42:fn` with the click on `main` gives `src/main.rs` at
+/// line 42, then `src/main.rs:42:fn`.
+fn list_path_readings(
+    whole_text: &str,
+    clicked_byte_offset: usize,
+    has_windows_paths: bool,
+) -> Vec<FilePathText> {
+    if clicked_byte_offset >= whole_text.len() {
+        return Vec::new();
+    }
     let mut file_paths = Vec::new();
     let (located_path, located_path_byte_count) = parse_located_path(whole_text, has_windows_paths);
     if clicked_byte_offset < located_path_byte_count {

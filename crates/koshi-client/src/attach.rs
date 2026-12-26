@@ -267,6 +267,7 @@ use koshi_link::router_client::{self, submit_router_request};
 use koshi_link::talk;
 use local_echo::{LocalEcho, PredictedEcho};
 use pane_download::{EndedDownloadAttempt, PaneDownload};
+use pane_link_click::clicked_text::{read_clicked_text, ShownFrame};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
 
 mod automatic_forward;
@@ -1319,6 +1320,14 @@ impl<B: Backend> Screen<B> {
         );
         self.last_snapshot = Some(snapshot);
         Some(mouse_frame)
+    }
+
+    /// The content of the last successful paint, or `None` before the first.
+    fn find_shown_frame(&self) -> Option<ShownFrame<'_>> {
+        Some(ShownFrame {
+            render_snapshot: self.last_snapshot.as_ref()?,
+            predicted_echo: self.shown_predicted_echo.as_ref(),
+        })
     }
 
     /// The newest complete frame, waiting or drawn, or `None` before the first.
@@ -5295,6 +5304,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         uplink,
                         cell_size_query,
                         last_mouse_frame.as_ref(),
+                        screen.find_shown_frame(),
                         *terminal_input,
                         &mut sent_border_moves,
                         &mut pending_mouse_actions,
@@ -8900,6 +8910,8 @@ fn expire_input_timers(
 ///   event changes nothing. A Ctrl+click that may name a file of the session's
 ///   machine writes the held mouse actions as one round and asks the session
 ///   ([`pane_link_click`]); its own actions stay held until the answer.
+///   `shown_frame`, the content of the same paint as `mouse_frame`, gives the
+///   text that the person clicked.
 /// - After each mouse event that one of the three paths above took, the viewer
 ///   finds the hovered pane and the placement handle hover at the event's cell
 ///   ([`Client::update_pointer_hover`]).
@@ -8919,11 +8931,13 @@ fn expire_input_timers(
 /// Returns [`ControlFlow::Break`] when a key, or a sequence whose deadline
 /// passed before the events were read, fired the quit binding, handling none
 /// of the read's events after it, and [`ControlFlow::Continue`] otherwise.
+#[allow(clippy::too_many_arguments)]
 fn handle_terminal_input_event(
     client: &mut Client,
     uplink: &mut Uplink,
     cell_size_query: &mut terminal::CellSizeQuery,
     mouse_frame: Option<&MouseFrame>,
+    shown_frame: Option<ShownFrame<'_>>,
     terminal_input: TerminalInput,
     sent_border_moves: &mut Vec<SentBorderMove>,
     pending_mouse_actions: &mut Vec<MouseAction>,
@@ -8991,7 +9005,16 @@ fn handle_terminal_input_event(
                         };
                     if let Some((pane_id, grid_position)) = link_click_cell {
                         flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
-                        uplink.send_link_click(pane_id, grid_position, mouse_input, Instant::now());
+                        let clicked_text = shown_frame.and_then(|shown_frame| {
+                            read_clicked_text(shown_frame, mouse_frame, pane_id, grid_position)
+                        });
+                        uplink.send_link_click(
+                            pane_id,
+                            grid_position,
+                            clicked_text,
+                            mouse_input,
+                            Instant::now(),
+                        );
                     }
                     handle_mouse_event(
                         client,

@@ -4095,8 +4095,8 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
             "notes.txt".to_string(),
         ],
         file_uri: "file://host/home/user/notes.txt".to_string(),
-        is_name_shown: location.is_some(),
         location,
+        link_text: "~/notes.txt".to_string(),
     };
     let location = PaneLinkLocation {
         line_number: std::num::NonZeroU32::new(12).expect("nonzero line"),
@@ -4115,7 +4115,7 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
             json!({ "SessionPath": {
                 "path_names": ["home", "user", "notes.txt"],
                 "file_uri": "file://host/home/user/notes.txt",
-                "is_name_shown": false,
+                "link_text": "~/notes.txt",
             } }),
         ),
         (
@@ -4124,7 +4124,7 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
                 "path_names": ["home", "user", "notes.txt"],
                 "file_uri": "file://host/home/user/notes.txt",
                 "location": { "line_number": 12, "column_number": 4 },
-                "is_name_shown": true,
+                "link_text": "~/notes.txt",
             } }),
         ),
     ] {
