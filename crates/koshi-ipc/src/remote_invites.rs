@@ -175,8 +175,8 @@ pub enum CollectRefusal {
     /// The connection did not arrive at a Tailscale address of this machine from
     /// a device of its tailnet.
     NotOverTailscale,
-    /// The code could not be made, or the store could not be read or written. The
-    /// invite still waits.
+    /// The code could not be made, the store could not be read or written, or the
+    /// router restarts into a new build. An invite that waits keeps waiting.
     CodeNotMade,
 }
 

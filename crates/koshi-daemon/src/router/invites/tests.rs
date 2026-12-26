@@ -2,15 +2,16 @@
 //! refusal, the limit counted in router run time, what a Tailscale device
 //! collects, and the connection a replaced grant admitted.
 //!
-//! A create, a collect and a redeem read the clock that the test gives, and drop each
-//! invite that ended 24 hours or longer before it. A cancel reads no clock.
+//! A create, the start of a collect, a collect and a redeem read the clock that
+//! the test gives, and drop each invite that ended 24 hours or longer before it. A
+//! cancel reads no clock.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
-use koshi_ipc::remote_invites::InviteRecord;
+use koshi_ipc::remote_invites::{InviteRecord, InviteRedemption};
 use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant, TokenScope};
 use koshi_test_support::fixtures::{build_accepted_hello_result, build_test_runtime_directory};
 use tempfile::TempDir;
@@ -108,6 +109,21 @@ impl InviteRouter {
         let remote_port = build_remote_port(&serving_listener);
         self.remote_state.serving_remote_listener = Some(serving_listener);
         remote_port
+    }
+
+    /// Start a collect, and drop the permit it gives.
+    fn start_collect_at(
+        &self,
+        read_current_time: fn() -> SystemTime,
+        now: Instant,
+    ) -> Result<(), CollectRefusal> {
+        start_invite_collect(
+            Some(&resolve_token_store_path(self.test_directory.path())),
+            &self.remote_state,
+            read_current_time,
+            now,
+        )
+        .map(drop)
     }
 
     /// Collect the invite of the Tailscale device `tailscale_node_id`, which
@@ -923,11 +939,17 @@ fn a_store_that_cannot_be_read_gives_a_tailscale_device_no_code_and_stays() {
         Err(CollectRefusal::CodeNotMade)
     );
     assert_eq!(
-        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
+        invite_router.start_collect_at(SystemTime::now, started_at),
         Err(CollectRefusal::CodeNotMade)
     );
     assert_eq!(
-        has_tailscale_invite(None, SystemTime::now),
+        start_invite_collect(
+            None,
+            &invite_router.remote_state,
+            SystemTime::now,
+            started_at
+        )
+        .map(drop),
         Err(CollectRefusal::CodeNotMade),
         "a machine with no data directory"
     );
@@ -935,23 +957,110 @@ fn a_store_that_cannot_be_read_gives_a_tailscale_device_no_code_and_stays() {
 }
 
 #[test]
-fn only_an_invite_for_a_tailscale_device_is_found() {
+fn only_an_invite_for_a_tailscale_device_starts_a_collect() {
     let mut invite_router = InviteRouter::start();
-    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+    let started_at = invite_router.started_at;
 
     assert_eq!(
-        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
-        Ok(false),
+        invite_router.start_collect_at(SystemTime::now, started_at),
+        Err(CollectRefusal::NoInvite),
         "a store that does not exist"
     );
     invite_router.create_test_invite();
     assert_eq!(
-        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
-        Ok(false)
+        invite_router.start_collect_at(SystemTime::now, started_at),
+        Err(CollectRefusal::NoInvite)
     );
     invite_router.create_tailscale_invite();
     assert_eq!(
-        has_tailscale_invite(Some(&token_store_path), SystemTime::now),
-        Ok(true)
+        invite_router.start_collect_at(SystemTime::now, started_at),
+        Ok(())
+    );
+}
+
+#[test]
+fn an_invite_used_a_day_ago_starts_no_collect_and_one_used_an_hour_ago_does() {
+    let invite_router = InviteRouter::start();
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+
+    for (used_ago_duration, collect_start) in [
+        (Duration::from_secs(3_600), Ok(())),
+        (
+            Duration::from_secs(24 * 3_600),
+            Err(CollectRefusal::NoInvite),
+        ),
+    ] {
+        let redeemed_at = SystemTime::now() - used_ago_duration;
+        let mut token_store = TokenStore::new();
+        token_store.invite_records = vec![InviteRecord {
+            secret_hash: "a".repeat(64),
+            invited_identity: None,
+            scope: TokenScope::HostWide,
+            grant_lifetime_duration: None,
+            tailscale_node_id: Some("nLaptop".to_string()),
+            expires_at: redeemed_at + Duration::from_secs(60),
+            redemption: Some(InviteRedemption {
+                device_name: "laptop".to_string(),
+                token_hash: "b".repeat(64),
+                redeemed_at,
+            }),
+        }];
+        token_store
+            .write_token_store_to_path(&token_store_path)
+            .expect("the store is written");
+
+        assert_eq!(
+            invite_router.start_collect_at(SystemTime::now, invite_router.started_at),
+            collect_start,
+            "used {used_ago_duration:?} ago"
+        );
+    }
+}
+
+#[test]
+fn an_invite_past_ten_minutes_of_run_time_starts_no_collect_when_the_clock_is_set_back() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    invite_router.create_tailscale_invite();
+
+    assert_eq!(
+        invite_router.start_collect_at(
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(599)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        invite_router.start_collect_at(
+            read_time_one_hour_back,
+            started_at + Duration::from_secs(600)
+        ),
+        Err(CollectRefusal::NoInvite)
+    );
+}
+
+#[test]
+fn a_started_collect_holds_up_a_restart_and_a_due_restart_starts_none() {
+    let mut invite_router = InviteRouter::start();
+    let started_at = invite_router.started_at;
+    invite_router.create_tailscale_invite();
+    let write_context = Arc::clone(&invite_router.remote_state.file_service_write_context);
+    let token_store_path = resolve_token_store_path(invite_router.test_directory.path());
+
+    let restart_hold = start_invite_collect(
+        Some(&token_store_path),
+        &invite_router.remote_state,
+        SystemTime::now,
+        started_at,
+    )
+    .expect("the invite waits");
+    assert!(write_context.commit_gate.has_running_commit());
+    drop(restart_hold);
+    assert!(!write_context.commit_gate.has_running_commit());
+
+    write_context.commit_gate.close_to_new_commits();
+    assert_eq!(
+        invite_router.start_collect_at(SystemTime::now, started_at),
+        Err(CollectRefusal::CodeNotMade)
     );
 }

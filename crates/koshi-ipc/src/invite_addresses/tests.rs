@@ -8,11 +8,11 @@ fn parse_listen_address(address_text: &str) -> SocketAddr {
     address_text.parse().expect("an address literal")
 }
 
-/// The addresses `address_texts` of a machine, all on `en0`.
-fn build_host_addresses(address_texts: &[&str]) -> Vec<HostAddress> {
+/// The addresses `address_texts` of a machine.
+fn parse_ip_addresses(address_texts: &[&str]) -> Vec<IpAddr> {
     address_texts
         .iter()
-        .map(|address_text| build_host_address(address_text, "en0"))
+        .map(|address_text| address_text.parse().expect("an address literal"))
         .collect()
 }
 
@@ -27,7 +27,7 @@ fn a_port_on_every_address_gives_each_address_once_and_the_local_name() {
         assert_eq!(
             list_invite_addresses(
                 parse_listen_address(listen_address),
-                &build_host_addresses(&["192.0.2.20", "100.101.102.103", "192.0.2.20"]),
+                parse_ip_addresses(&["192.0.2.20", "100.101.102.103", "192.0.2.20"]),
                 Some("desk.lan"),
             )
             .expect("the port is reachable"),
@@ -46,14 +46,13 @@ fn a_port_on_every_address_gives_each_address_once_and_the_local_name() {
 
 #[test]
 fn a_machine_with_no_name_or_too_long_a_label_gives_its_addresses_alone() {
-    let host_addresses = build_host_addresses(&["192.0.2.20"]);
     let too_long_label = "a".repeat(250);
 
     for host_name in [None, Some(too_long_label.as_str())] {
         assert_eq!(
             list_invite_addresses(
                 parse_listen_address("0.0.0.0:7654"),
-                &host_addresses,
+                parse_ip_addresses(&["192.0.2.20"]),
                 host_name
             )
             .expect("the port is reachable")
@@ -71,7 +70,7 @@ fn a_port_on_one_address_gives_that_address_alone() {
         ("[::ffff:192.0.2.20]:7654", "192.0.2.20"),
     ] {
         assert_eq!(
-            list_invite_addresses(parse_listen_address(listen_address), &[], Some("desk"))
+            list_invite_addresses(parse_listen_address(listen_address), [], Some("desk"))
                 .expect("the port is reachable"),
             ListedInviteAddresses {
                 invite_addresses: vec![build_ip_address(expected_address)],
@@ -88,11 +87,14 @@ fn more_addresses_than_a_code_holds_keep_the_first_ones_and_the_local_name() {
         .collect();
     let host_address_texts: Vec<&str> = host_address_texts.iter().map(String::as_str).collect();
     let remote_listen_address = parse_listen_address("0.0.0.0:7654");
-    let host_addresses = build_host_addresses(&host_address_texts);
+    let host_ip_addresses = parse_ip_addresses(&host_address_texts);
 
-    let named_addresses =
-        list_invite_addresses(remote_listen_address, &host_addresses, Some("desk"))
-            .expect("the port is reachable");
+    let named_addresses = list_invite_addresses(
+        remote_listen_address,
+        host_ip_addresses.clone(),
+        Some("desk"),
+    )
+    .expect("the port is reachable");
     assert_eq!(named_addresses.invite_addresses.len(), 16);
     assert_eq!(
         named_addresses.invite_addresses[14],
@@ -104,7 +106,7 @@ fn more_addresses_than_a_code_holds_keep_the_first_ones_and_the_local_name() {
     );
     assert_eq!(named_addresses.left_out_address_count, 5);
 
-    let unnamed_addresses = list_invite_addresses(remote_listen_address, &host_addresses, None)
+    let unnamed_addresses = list_invite_addresses(remote_listen_address, host_ip_addresses, None)
         .expect("the port is reachable");
     assert_eq!(
         unnamed_addresses.invite_addresses.last(),
@@ -123,7 +125,7 @@ fn a_port_no_other_machine_reaches_gives_no_address() {
     ] {
         let remote_listen_address = parse_listen_address(listen_address);
         assert_eq!(
-            list_invite_addresses(remote_listen_address, &[], Some("desk")),
+            list_invite_addresses(remote_listen_address, [], Some("desk")),
             Err(InviteAddressError::NotReachable {
                 remote_listen_address,
                 address_kind,
@@ -131,7 +133,7 @@ fn a_port_no_other_machine_reaches_gives_no_address() {
         );
     }
     assert_eq!(
-        list_invite_addresses(parse_listen_address("0.0.0.0:7654"), &[], Some("desk")),
+        list_invite_addresses(parse_listen_address("0.0.0.0:7654"), [], Some("desk")),
         Err(InviteAddressError::NoNetworkAddress)
     );
 }

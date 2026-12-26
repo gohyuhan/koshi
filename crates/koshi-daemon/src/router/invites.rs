@@ -25,9 +25,11 @@ use koshi_ipc::remote_tokens::{
 use koshi_ipc::router::{RemotePort, RouterResult};
 
 use super::{
-    build_refused_result, build_remote_port, load_locked_token_store, remove_ended_records,
-    start_remote_grant_end_notice, RemoteState, GRANT_END_NOT_REPRESENTABLE_MESSAGE,
+    build_refused_result, build_remote_port, hold_restart, load_locked_token_store,
+    remove_ended_records, start_remote_grant_end_notice, RemoteState,
+    GRANT_END_NOT_REPRESENTABLE_MESSAGE,
 };
+use crate::file_service::write::CommitPermit;
 
 /// How long each waiting invite has waited, in router run time.
 pub(super) struct InviteRunClock {
@@ -93,10 +95,31 @@ impl InviteRunClock {
     }
 }
 
-/// Add an invite to the store and give its one-time secret.
+/// What [`load_locked_token_store`] gives, as it stands at the time that
+/// `read_current_time` gives, and that time.
 ///
 /// `read_current_time` is called once, after the lock is taken. The router
-/// passes [`SystemTime::now`], and `now` is the run time at the same moment.
+/// passes [`SystemTime::now`], and `now` is the run time at the same moment. Each
+/// record whose retention is over is gone ([`remove_ended_records`]), and each
+/// invite past its run time has ended
+/// ([`InviteRunClock::end_invites_past_run_time`]). The file is unchanged.
+fn load_token_store_at_current_time<'path>(
+    token_store_path: Option<&'path Path>,
+    invite_run_clock: &InviteRunClock,
+    read_current_time: fn() -> SystemTime,
+    now: Instant,
+) -> Result<(&'path Path, File, TokenStore, SystemTime), RouterResult> {
+    let (token_store_path, store_lock_file, mut token_store) =
+        load_locked_token_store(token_store_path)?;
+    let current_time = read_current_time();
+    remove_ended_records(&mut token_store, current_time);
+    invite_run_clock.end_invites_past_run_time(&mut token_store, now, current_time);
+    Ok((token_store_path, store_lock_file, token_store, current_time))
+}
+
+/// Add an invite to the store and give its one-time secret.
+///
+/// `read_current_time` and `now` are as in [`load_token_store_at_current_time`].
 ///
 /// Refused, with the store unchanged: a grant that lasts longer than
 /// [`MAX_TOKEN_LIFETIME_DURATION`], an end of the invite or of its grant that
@@ -113,12 +136,16 @@ pub(super) fn create_invite(
     if grant_lifetime_duration.is_some_and(|lifetime| lifetime > MAX_TOKEN_LIFETIME_DURATION) {
         return build_refused_result(TOKEN_LIFETIME_TOO_LONG_MESSAGE.to_string());
     }
-    let (token_store_path, _store_lock_file, mut token_store) =
-        match load_locked_token_store(token_store_path) {
-            Ok(locked_token_store) => locked_token_store,
+    let (token_store_path, _store_lock_file, mut token_store, current_time) =
+        match load_token_store_at_current_time(
+            token_store_path,
+            invite_run_clock,
+            read_current_time,
+            now,
+        ) {
+            Ok(current_token_store) => current_token_store,
             Err(refusal_result) => return refusal_result,
         };
-    let current_time = read_current_time();
     let Some(expires_at) =
         current_time
             .checked_add(INVITE_LIFETIME_DURATION)
@@ -130,8 +157,6 @@ pub(super) fn create_invite(
     else {
         return build_refused_result(GRANT_END_NOT_REPRESENTABLE_MESSAGE.to_string());
     };
-    remove_ended_records(&mut token_store, current_time);
-    invite_run_clock.end_invites_past_run_time(&mut token_store, now, current_time);
     let Some(invite_secret) = token_store.add_invite(invite_request, current_time, expires_at)
     else {
         return build_refused_result(format!(
@@ -168,44 +193,61 @@ pub(super) fn cancel_invites(token_store_path: Option<&Path>) -> RouterResult {
     }
 }
 
-/// What [`load_locked_token_store`] gives, for a Tailscale device that asks for
-/// its invite.
+/// What [`load_token_store_at_current_time`] gives, for a Tailscale device that
+/// asks for its invite.
 ///
 /// # Errors
 /// [`CollectRefusal::CodeNotMade`]. The log gets the reason, and the device does
 /// not.
-fn load_token_store_for_collect(
-    token_store_path: Option<&Path>,
-) -> Result<(&Path, File, TokenStore), CollectRefusal> {
-    load_locked_token_store(token_store_path).map_err(|refusal_result| {
-        tracing::warn!(
-            ?refusal_result,
-            "a Tailscale device could not collect its invite"
-        );
-        CollectRefusal::CodeNotMade
-    })
+fn load_token_store_for_collect<'path>(
+    token_store_path: Option<&'path Path>,
+    invite_run_clock: &InviteRunClock,
+    read_current_time: fn() -> SystemTime,
+    now: Instant,
+) -> Result<(&'path Path, File, TokenStore, SystemTime), CollectRefusal> {
+    load_token_store_at_current_time(token_store_path, invite_run_clock, read_current_time, now)
+        .map_err(|refusal_result| {
+            tracing::warn!(
+                ?refusal_result,
+                "a Tailscale device could not collect its invite"
+            );
+            CollectRefusal::CodeNotMade
+        })
 }
 
-/// Whether the store holds an invite for a Tailscale device that waits or that
-/// was used ([`TokenStore::has_tailscale_invite`]).
+/// Start the collect of a device that this machine does not know yet. The permit
+/// keeps a due restart waiting until it drops ([`hold_restart`]).
 ///
-/// `read_current_time` is as in [`create_invite`].
+/// `read_current_time` and `now` are as in [`load_token_store_at_current_time`].
 ///
 /// # Errors
-/// [`CollectRefusal::CodeNotMade`] for a store that cannot be locked or read.
-pub(super) fn has_tailscale_invite(
+/// [`CollectRefusal::NoInvite`] when no invite for a Tailscale device waits and
+/// none was used ([`TokenStore::has_tailscale_invite`]), and
+/// [`CollectRefusal::CodeNotMade`] when a restart is due and for a store that
+/// cannot be locked or read.
+pub(super) fn start_invite_collect(
     token_store_path: Option<&Path>,
+    remote_state: &RemoteState,
     read_current_time: fn() -> SystemTime,
-) -> Result<bool, CollectRefusal> {
-    let (_, _store_lock_file, token_store) = load_token_store_for_collect(token_store_path)?;
-    Ok(token_store.has_tailscale_invite(read_current_time()))
+    now: Instant,
+) -> Result<CommitPermit, CollectRefusal> {
+    let (_, _store_lock_file, token_store, current_time) = load_token_store_for_collect(
+        token_store_path,
+        &remote_state.invite_run_clock,
+        read_current_time,
+        now,
+    )?;
+    if !token_store.has_tailscale_invite(current_time) {
+        return Err(CollectRefusal::NoInvite);
+    }
+    hold_restart(remote_state).ok_or(CollectRefusal::CodeNotMade)
 }
 
 /// Give the invite that waits for the Tailscale device `tailscale_node_id` a new
 /// one-time secret, and give that secret with the port the device uses it at.
 ///
 /// `previous_token_hash` is as in [`TokenStore::renew_tailscale_invite`], and
-/// `read_current_time` and `now` are as in [`create_invite`].
+/// `read_current_time` and `now` are as in [`load_token_store_at_current_time`].
 ///
 /// # Errors
 /// What [`TokenStore::renew_tailscale_invite`] refuses, and
@@ -225,13 +267,13 @@ pub(super) fn collect_invite(
         return Err(CollectRefusal::CodeNotMade);
     };
     let remote_port = build_remote_port(serving_listener);
-    let (token_store_path, _store_lock_file, mut token_store) =
-        load_token_store_for_collect(token_store_path)?;
-    let current_time = read_current_time();
-    remove_ended_records(&mut token_store, current_time);
-    remote_state
-        .invite_run_clock
-        .end_invites_past_run_time(&mut token_store, now, current_time);
+    let (token_store_path, _store_lock_file, mut token_store, current_time) =
+        load_token_store_for_collect(
+            token_store_path,
+            &remote_state.invite_run_clock,
+            read_current_time,
+            now,
+        )?;
     let renewed_invite =
         token_store.renew_tailscale_invite(tailscale_node_id, previous_token_hash, current_time)?;
     if let Err(token_store_write_error) = token_store.write_token_store_to_path(token_store_path) {
@@ -253,7 +295,7 @@ pub(super) fn collect_invite(
 /// written, and every session of this user's in `runtime_directory` is told the
 /// replaced hashes ([`start_remote_grant_end_notice`]).
 ///
-/// `read_current_time` and `now` are as in [`create_invite`].
+/// `read_current_time` and `now` are as in [`load_token_store_at_current_time`].
 ///
 /// # Errors
 /// What [`TokenStore::redeem_invite`] refuses, and
@@ -267,16 +309,17 @@ pub(super) fn redeem_invite(
     read_current_time: fn() -> SystemTime,
     now: Instant,
 ) -> Result<(), InviteRefusal> {
-    let (token_store_path, _store_lock_file, mut token_store) =
-        load_locked_token_store(token_store_path).map_err(|refusal_result| {
+    let (token_store_path, _store_lock_file, mut token_store, current_time) =
+        load_token_store_at_current_time(
+            token_store_path,
+            &remote_state.invite_run_clock,
+            read_current_time,
+            now,
+        )
+        .map_err(|refusal_result| {
             tracing::warn!(?refusal_result, "a device could not use an invite");
             InviteRefusal::JoinNotSaved
         })?;
-    let current_time = read_current_time();
-    remove_ended_records(&mut token_store, current_time);
-    remote_state
-        .invite_run_clock
-        .end_invites_past_run_time(&mut token_store, now, current_time);
     let replaced_token_hashes = match token_store.redeem_invite(redeem_request, current_time)? {
         InviteRedeemOutcome::AlreadyRedeemed => return Ok(()),
         InviteRedeemOutcome::Granted {

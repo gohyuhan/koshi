@@ -1305,7 +1305,8 @@ The device then keeps access for 1d, or until `koshi invite --revoke` stops it. 
 - The whole name of any device, such as `laptop.example-tailnet.ts.net`. A device
   of another owner, a device with a tag, and a machine name that several devices
   have need it.
-- The Tailscale address of any device, such as `100.101.102.104`.
+- The Tailscale address of a device with the same owner as this machine, such as
+  `100.101.102.104`.
 
 `NAME`, `--session` and `--expires` work as for a code. Without `NAME`, the grant
 takes the machine name of the device.

@@ -55,9 +55,9 @@ pub const MIN_ROUTER_PROTOCOL_VERSION: u32 = CONTROL_PROTOCOL.minimum_version;
 
 /// The sentence a router refuses a request with between deciding to restart
 /// into a new build and the restart: a session lookup, a session creation, a
-/// remote attach and an open of the remote port from the decision on, and every
-/// request but a `Restart` once no request waits. The same router answers again
-/// once it has restarted.
+/// remote attach, an open of the remote port and a search for a Tailscale device
+/// from the decision on, and every request but a `Restart` once no request
+/// waits. The same router answers again once it has restarted.
 pub const ROUTER_RESTARTING_MESSAGE: &str =
     "the router is restarting into a new build; run the command again";
 

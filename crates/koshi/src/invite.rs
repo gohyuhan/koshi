@@ -283,7 +283,10 @@ fn prepare_invite(
         left_out_address_count,
     } = list_invite_addresses(
         connect_target.remote_listen_address,
-        &connect_target.host_addresses,
+        connect_target
+            .host_addresses
+            .iter()
+            .map(|host_address| host_address.ip_address),
         host_name.as_deref(),
     )
     .map_err(|address_error| CliError::Runtime {

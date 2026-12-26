@@ -155,17 +155,25 @@ pub(crate) fn find_calling_node_id(
 /// The code of the invite `invite_secret` for `remote_port`, with the name and
 /// the addresses that this machine has now.
 ///
+/// `reached_ip_address` is the address of this machine that the device connected
+/// to. For a port on every address, it is the first address of the code.
+///
 /// # Errors
 /// What [`list_invite_addresses`] refuses.
 pub(crate) fn build_collected_invite_code(
     invite_secret: ConnectionToken,
     remote_port: RemotePort,
+    reached_ip_address: IpAddr,
 ) -> Result<InviteCode, InviteAddressError> {
     let remote_listen_address = remote_port.remote_listen_address;
     let host_name = get_local_hostname().filter(|host_name| is_shareable_host_name(host_name));
+    let host_ip_addresses =
+        list_host_addresses_for_listen_address(remote_listen_address, list_host_addresses)
+            .into_iter()
+            .map(|host_address| host_address.ip_address);
     let invite_addresses = list_invite_addresses(
         remote_listen_address,
-        &list_host_addresses_for_listen_address(remote_listen_address, list_host_addresses),
+        std::iter::once(reached_ip_address.to_canonical()).chain(host_ip_addresses),
         host_name.as_deref(),
     )?
     .invite_addresses;

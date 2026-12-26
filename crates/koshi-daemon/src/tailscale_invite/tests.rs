@@ -245,17 +245,49 @@ fn a_connection_from_anywhere_else_names_no_device() {
     );
 }
 
-#[test]
-fn a_collected_code_holds_the_secret_the_certificate_and_the_open_port() {
-    let build_remote_port = |listen_address: &str| RemotePort {
+/// A port that is open on `listen_address`.
+fn build_remote_port(listen_address: &str) -> RemotePort {
+    RemotePort {
         remote_listen_address: listen_address.parse().expect("an address literal"),
         certificate_fingerprint: "ab".repeat(32),
-    };
+    }
+}
+
+#[test]
+fn a_collected_code_for_a_port_on_every_address_starts_with_the_address_the_device_reached() {
+    // No machine that runs this test has the reached address.
+    for (listen_address, reached_address, first_address) in [
+        ("0.0.0.0:7655", "100.101.102.103", "100.101.102.103"),
+        (
+            "[::ffff:0.0.0.0]:7655",
+            "::ffff:100.101.102.103",
+            "100.101.102.103",
+        ),
+        ("[::]:7655", "fd7a:115c:a1e0::103", "fd7a:115c:a1e0::103"),
+    ] {
+        let invite_code = build_collected_invite_code(
+            ConnectionToken::from_secret("cd".repeat(32)),
+            build_remote_port(listen_address),
+            parse_ip_address(reached_address),
+        )
+        .expect("the port is reachable");
+
+        assert_eq!(
+            invite_code.invite_addresses[0],
+            InviteAddress::IpAddress(parse_ip_address(first_address)),
+            "{listen_address}"
+        );
+    }
+}
+
+#[test]
+fn a_collected_code_holds_the_secret_the_certificate_and_the_open_port() {
     let invite_secret = ConnectionToken::from_secret("cd".repeat(32));
 
     let invite_code = build_collected_invite_code(
         invite_secret.clone(),
         build_remote_port("100.101.102.103:7655"),
+        parse_ip_address("100.101.102.103"),
     )
     .expect("the port is reachable");
 
@@ -273,7 +305,11 @@ fn a_collected_code_holds_the_secret_the_certificate_and_the_open_port() {
         }
     );
     assert_eq!(
-        build_collected_invite_code(invite_secret, build_remote_port("127.0.0.1:7655")),
+        build_collected_invite_code(
+            invite_secret,
+            build_remote_port("127.0.0.1:7655"),
+            parse_ip_address("127.0.0.1"),
+        ),
         Err(InviteAddressError::NotReachable {
             remote_listen_address: "127.0.0.1:7655".parse().expect("an address literal"),
             address_kind: "a loopback address",

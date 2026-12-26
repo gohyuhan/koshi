@@ -128,6 +128,7 @@ use koshi_link::ipc_client::RESTART_POLL_INTERVAL_DURATION;
 use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_runtime::executable_watch::ExecutableWatch;
 
+use crate::file_service::write::CommitPermit;
 use crate::router::{check_router_executable_file, RouterEvent};
 use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id};
 
@@ -244,10 +245,12 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes: the grant stands, or why it does not.
         response_sender: Sender<Result<(), InviteRefusal>>,
     },
-    /// Whether an invite for a Tailscale device waits or was used.
-    CheckTailscaleInvites {
-        /// Where the answer goes.
-        response_sender: Sender<Result<bool, CollectRefusal>>,
+    /// Start the collect of a Tailscale device, before this machine knows which
+    /// device asks.
+    StartInviteCollect {
+        /// Where the answer goes: a permit that keeps a due restart waiting
+        /// until it drops, or why the device gets no code.
+        response_sender: Sender<Result<CommitPermit, CollectRefusal>>,
     },
     /// Give the invite of one Tailscale device a new one-time secret. The
     /// connection is not registered.
@@ -1967,7 +1970,7 @@ fn serve_collect_invite(
         None
     };
     match collect_answer {
-        Some(Ok(invite_code)) => {
+        Some(Ok((invite_code, _restart_hold))) => {
             drop(admission_slot);
             counted_attempt.record_admission();
             writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
@@ -1993,10 +1996,12 @@ fn serve_collect_invite(
 }
 
 /// The code of the invite that waits for the Tailscale device at the other end of
-/// `control_stream`, or `None` when the dispatcher is gone.
+/// `control_stream`, or `None` when the dispatcher is gone. The permit beside the
+/// code keeps a due restart waiting until it drops.
 ///
-/// 1. With no invite for a Tailscale device in the store, the answer is
-///    [`CollectRefusal::NoInvite`], and Tailscale is not asked.
+/// 1. The dispatcher gives the permit. With no invite for a Tailscale device in
+///    the store, the answer is [`CollectRefusal::NoInvite`], and Tailscale is not
+///    asked.
 /// 2. This thread reads the status of Tailscale and finds the device
 ///    ([`find_calling_node_id`]).
 /// 3. The dispatcher gives the invite of that device a new secret.
@@ -2010,14 +2015,13 @@ fn collect_invite_code(
     control_stream: &TcpStream,
     previous_token_hash: Option<String>,
     dispatcher_events_sender: &Sender<RouterEvent>,
-) -> Option<Result<InviteCode, CollectRefusal>> {
-    match ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
-        AdmissionAsk::CheckTailscaleInvites { response_sender }
+) -> Option<Result<(InviteCode, CommitPermit), CollectRefusal>> {
+    let restart_hold = match ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::StartInviteCollect { response_sender }
     })? {
-        Ok(true) => {}
-        Ok(false) => return Some(Err(CollectRefusal::NoInvite)),
+        Ok(restart_hold) => restart_hold,
         Err(collect_refusal) => return Some(Err(collect_refusal)),
-    }
+    };
     let (Ok(local_address), Ok(remote_address)) =
         (control_stream.local_addr(), control_stream.peer_addr())
     else {
@@ -2039,10 +2043,12 @@ fn collect_invite_code(
         }
     })?;
     Some(collect_answer.and_then(|(invite_secret, remote_port)| {
-        build_collected_invite_code(invite_secret, remote_port).map_err(|address_error| {
-            tracing::warn!(%address_error, "a Tailscale device could not collect its invite");
-            CollectRefusal::CodeNotMade
-        })
+        build_collected_invite_code(invite_secret, remote_port, local_address.ip())
+            .map(|invite_code| (invite_code, restart_hold))
+            .map_err(|address_error| {
+                tracing::warn!(%address_error, "a Tailscale device could not collect its invite");
+                CollectRefusal::CodeNotMade
+            })
     }))
 }
 

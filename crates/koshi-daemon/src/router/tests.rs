@@ -9776,6 +9776,95 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
 }
 
 #[test]
+fn a_search_for_a_tailscale_device_holds_up_a_restart_until_it_is_answered() {
+    let runtime_directory = build_test_runtime_directory();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let mut remote_state = build_no_remote_state();
+    // The end of the last commit wakes the loop.
+    remote_state.file_service_write_context =
+        crate::file_service::write::create_write_context(None, router_events_sender.clone());
+    let router_request_gate = Arc::new(RouterRequestGate::default());
+    let admitted_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let loop_events_sender = router_events_sender.clone();
+    let loop_thread = std::thread::spawn(move || {
+        run_dispatch_loop(
+            runtime_directory.path(),
+            None,
+            &build_unread_executable_watch(),
+            None,
+            &loop_events_sender,
+            &router_events_receiver,
+            &router_request_gate,
+            TEST_IDLE_EXIT_DURATION,
+            TEST_LIVENESS_CHECK_INTERVAL_DURATION,
+            &mut RouterSessions::from_session_registry(SessionRegistry::new()),
+            &mut remote_state,
+        )
+    });
+
+    let search_result = serve_find_tailscale_device(
+        &router_events_sender,
+        &admitted_connection,
+        "laptop",
+        || {
+            router_events_sender
+                .send(RouterEvent::RestartDue)
+                .expect("the loop runs");
+            std::thread::sleep(TEST_IDLE_EXIT_DURATION * 5);
+            assert!(!loop_thread.is_finished(), "the restart waits");
+            // A second search meets the due restart, and does not ask Tailscale.
+            assert_eq!(
+                serve_find_tailscale_device(
+                    &router_events_sender,
+                    &admitted_connection,
+                    "laptop",
+                    || panic!("a due restart asks no Tailscale"),
+                ),
+                Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()))
+            );
+            Err(TailscaleStatusError::NotInstalled)
+        },
+    );
+
+    assert_eq!(
+        search_result,
+        Some(build_refused_result(format!(
+            "{}. To let the device in with a code instead, run `koshi invite`",
+            TailscaleStatusError::NotInstalled
+        )))
+    );
+    assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
+}
+
+#[test]
+fn a_search_for_a_tailscale_device_meets_the_request_gate_before_tailscale() {
+    let router_request_gate = Arc::new(RouterRequestGate::default());
+    let admitted_connection = router_request_gate
+        .admit_connection()
+        .expect("an open gate admits the connection");
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let search_for_device = || {
+        serve_find_tailscale_device(
+            &router_events_sender,
+            &admitted_connection,
+            "laptop",
+            || panic!("a refused search asks no Tailscale"),
+        )
+    };
+
+    router_request_gate.start_refusing_requests();
+    assert_eq!(
+        search_for_device(),
+        Some(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()))
+    );
+    router_request_gate.close_once_connections_end(Instant::now());
+    assert_eq!(search_for_device(), None);
+    assert!(router_events_receiver.try_recv().is_err());
+}
+
+#[test]
 fn only_an_attach_lookup_carries_the_shared_directory_koshi_kdl_names() {
     let runtime_directory = build_test_runtime_directory();
     let config_directory = runtime_directory.path().join("router-config");

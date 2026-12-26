@@ -1701,8 +1701,8 @@ mod admission_answers {
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
                     }
-                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
-                        let _ = response_sender.send(Ok(false));
+                    AdmissionAsk::StartInviteCollect { response_sender } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
                     AdmissionAsk::CollectInvite {
                         response_sender, ..
@@ -1984,8 +1984,8 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
-                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
-                        let _ = response_sender.send(Ok(false));
+                    AdmissionAsk::StartInviteCollect { response_sender } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
                     AdmissionAsk::CollectInvite {
                         response_sender, ..
@@ -3504,8 +3504,8 @@ mod bridge_round_trip {
                     } => {
                         let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
                     }
-                    AdmissionAsk::CheckTailscaleInvites { response_sender } => {
-                        let _ = response_sender.send(Ok(false));
+                    AdmissionAsk::StartInviteCollect { response_sender } => {
+                        let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
                     AdmissionAsk::CollectInvite {
                         response_sender, ..

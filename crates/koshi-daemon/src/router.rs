@@ -127,7 +127,7 @@ use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::text::sanitize_reported_text;
-use koshi_host::tailscale_status::read_tailscale_status;
+use koshi_host::tailscale_status::{read_tailscale_status, TailscaleStatus, TailscaleStatusError};
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, is_refusal_from_live_session,
     is_replacing_its_image, remove_viewer_tool_directories, resolve_resume_file_path, EndpointFile,
@@ -699,6 +699,13 @@ pub(crate) enum RouterEvent {
         /// Where the open port goes, or the answer of a request that left no
         /// port open where `koshi.kdl` names it.
         response_sender: Sender<Result<OpenedRemotePort, RouterResult>>,
+    },
+    /// Keep a due restart waiting while a connection thread serves a request.
+    HoldRestart {
+        /// Where the permit goes. The restart waits until it drops. A router
+        /// whose restart is due sends the refusal
+        /// [`ROUTER_RESTARTING_MESSAGE`].
+        response_sender: Sender<Result<CommitPermit, RouterResult>>,
     },
     /// A session server that is a child of this process has exited.
     ChildExited(SessionId),
@@ -2886,9 +2893,9 @@ fn serve_router_connection(
 /// connection that asks, and the dispatcher serves other requests meanwhile. An
 /// `OpenConfiguredRemotePort` goes through
 /// [`RouterConfigAccess::serve_open_remote_port`]. A `FindTailscaleDevice` reads
-/// the status of Tailscale here too, and asks the dispatcher nothing. An
-/// `AttachLookup` reads the shared directory first, on Unix. Every other request
-/// goes to the dispatcher as it is.
+/// the status of Tailscale here too, as [`serve_find_tailscale_device`] states.
+/// An `AttachLookup` reads the shared directory first, on Unix. Every other
+/// request goes to the dispatcher as it is.
 fn answer_connection_request(
     router_events_sender: &Sender<RouterEvent>,
     admitted_connection: &AdmittedRouterConnection,
@@ -2912,15 +2919,11 @@ fn answer_connection_request(
         });
     }
     if let RouterRequestKind::FindTailscaleDevice { device_word } = &request_kind {
-        return Some(
-            match find_invited_device(
-                read_tailscale_status(),
-                device_word,
-                get_local_hostname().as_deref(),
-            ) {
-                Ok(invited_device) => RouterResult::TailscaleDeviceFound(Box::new(invited_device)),
-                Err(device_refusal) => build_refused_result(device_refusal),
-            },
+        return serve_find_tailscale_device(
+            router_events_sender,
+            admitted_connection,
+            device_word,
+            read_tailscale_status,
         );
     }
     let is_shared_directory_needed =
@@ -2936,6 +2939,36 @@ fn answer_connection_request(
         router_events_sender,
         request_kind,
         shared_sessions_base_directory,
+    )
+}
+
+/// Answer one [`RouterRequestKind::FindTailscaleDevice`] for `device_word` on the
+/// thread of the connection that asks, or give `None` for no answer, as
+/// [`AdmittedRouterConnection::send_to_dispatcher`] states.
+///
+/// The dispatcher first gives a permit that keeps a due restart waiting until
+/// this returns. A router whose restart is due refuses with
+/// [`ROUTER_RESTARTING_MESSAGE`]. `read_status` is called only with the permit,
+/// and the router passes [`read_tailscale_status`].
+fn serve_find_tailscale_device(
+    router_events_sender: &Sender<RouterEvent>,
+    admitted_connection: &AdmittedRouterConnection,
+    device_word: &str,
+    read_status: impl FnOnce() -> Result<TailscaleStatus, TailscaleStatusError>,
+) -> Option<RouterResult> {
+    let _restart_hold = match admitted_connection.send_to_dispatcher(
+        router_events_sender,
+        Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
+        |response_sender| RouterEvent::HoldRestart { response_sender },
+    )? {
+        Ok(restart_hold) => restart_hold,
+        Err(restarting_refusal) => return Some(restarting_refusal),
+    };
+    Some(
+        match find_invited_device(read_status(), device_word, get_local_hostname().as_deref()) {
+            Ok(invited_device) => RouterResult::TailscaleDeviceFound(Box::new(invited_device)),
+            Err(device_refusal) => build_refused_result(device_refusal),
+        },
     )
 }
 
@@ -3182,6 +3215,13 @@ fn serve_router_event(
                 executable_watch,
                 router_events_sender,
             ));
+        }
+        RouterEvent::HoldRestart { response_sender } => {
+            let _ =
+                response_sender
+                    .send(hold_restart(remote_state).ok_or_else(|| {
+                        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+                    }));
         }
         RouterEvent::ChildExited(session_id) => {
             if let Some(session_record) = router_sessions.session_registry.get_mut(&session_id) {
@@ -3785,10 +3825,12 @@ fn serve_remote_admission(
                 Instant::now(),
             ));
         }
-        AdmissionAsk::CheckTailscaleInvites { response_sender } => {
-            let _ = response_sender.send(invites::has_tailscale_invite(
+        AdmissionAsk::StartInviteCollect { response_sender } => {
+            let _ = response_sender.send(invites::start_invite_collect(
                 token_store_path,
+                remote_state,
                 SystemTime::now,
+                Instant::now(),
             ));
         }
         AdmissionAsk::CollectInvite {
@@ -4206,6 +4248,15 @@ pub(crate) struct OpenedRemotePort {
     _restart_hold: CommitPermit,
 }
 
+/// A permit that keeps a due restart waiting until it drops, or `None` when a
+/// restart is already due.
+fn hold_restart(remote_state: &RemoteState) -> Option<CommitPermit> {
+    remote_state
+        .file_service_write_context
+        .commit_gate
+        .start_commit(&[])
+}
+
 /// Open the remote port on `named_address`, or move it there, as
 /// [`open_remote_port`] states.
 ///
@@ -4230,11 +4281,7 @@ fn open_remote_port_from_config(
     executable_watch: &Arc<ExecutableWatch>,
     router_events_sender: &Sender<RouterEvent>,
 ) -> Result<OpenedRemotePort, RouterResult> {
-    let Some(restart_hold) = remote_state
-        .file_service_write_context
-        .commit_gate
-        .start_commit(&[])
-    else {
+    let Some(restart_hold) = hold_restart(remote_state) else {
         return Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string()));
     };
     let config_file_path =

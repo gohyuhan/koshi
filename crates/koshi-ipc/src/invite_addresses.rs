@@ -52,10 +52,11 @@ pub enum InviteAddressError {
 /// at most [`MAX_SERVER_ADDRESS_COUNT`] of them.
 ///
 /// A port on one address gives that address. A port on every address gives
-/// `host_addresses`, then the mDNS name `<host>.local`, where `<host>` is the
-/// first dot-separated part of `host_name`. The name keeps its place when this
-/// machine has more addresses than fit.
-/// [`list_host_addresses_for_listen_address`] gives `host_addresses`.
+/// `host_ip_addresses` in their order, then the mDNS name `<host>.local`, where
+/// `<host>` is the first dot-separated part of `host_name`. When this machine has
+/// more addresses than fit, the first ones and the name keep their place.
+/// [`list_host_addresses_for_listen_address`] gives the addresses of this
+/// machine.
 ///
 /// Example: `0.0.0.0:7654` on `desk.lan` with `192.0.2.20` and
 /// `100.101.102.103` gives those two, then `desk.local`.
@@ -66,7 +67,7 @@ pub enum InviteAddressError {
 /// on every address of a machine that has none.
 pub fn list_invite_addresses(
     remote_listen_address: SocketAddr,
-    host_addresses: &[HostAddress],
+    host_ip_addresses: impl IntoIterator<Item = IpAddr>,
     host_name: Option<&str>,
 ) -> Result<ListedInviteAddresses, InviteAddressError> {
     let listen_ip_address = remote_listen_address.ip().to_canonical();
@@ -90,7 +91,14 @@ pub fn list_invite_addresses(
             left_out_address_count: 0,
         });
     }
-    if host_addresses.is_empty() {
+    let mut invite_addresses: Vec<InviteAddress> = Vec::new();
+    for host_ip_address in host_ip_addresses {
+        let invite_address = InviteAddress::IpAddress(host_ip_address);
+        if !invite_addresses.contains(&invite_address) {
+            invite_addresses.push(invite_address);
+        }
+    }
+    if invite_addresses.is_empty() {
         return Err(InviteAddressError::NoNetworkAddress);
     }
     let local_host_name = host_name
@@ -98,13 +106,6 @@ pub fn list_invite_addresses(
         .map(|host_label| format!("{host_label}.local"))
         .filter(|local_host_name| is_shareable_host_name(local_host_name));
     let max_ip_address_count = MAX_SERVER_ADDRESS_COUNT - usize::from(local_host_name.is_some());
-    let mut invite_addresses: Vec<InviteAddress> = Vec::new();
-    for host_address in host_addresses {
-        let invite_address = InviteAddress::IpAddress(host_address.ip_address);
-        if !invite_addresses.contains(&invite_address) {
-            invite_addresses.push(invite_address);
-        }
-    }
     let left_out_address_count = invite_addresses.len().saturating_sub(max_ip_address_count);
     invite_addresses.truncate(max_ip_address_count);
     invite_addresses.extend(local_host_name.map(InviteAddress::HostName));
