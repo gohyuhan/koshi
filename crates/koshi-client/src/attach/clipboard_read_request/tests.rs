@@ -563,7 +563,7 @@ fn a_clipboard_question_that_finds_no_place_is_refused_at_once() {
         (
             12,
             ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::ReadFailed
+                refusal: ClipboardReadRefusal::QuestionLimitReached
             }
         )
     );

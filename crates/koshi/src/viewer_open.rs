@@ -222,6 +222,9 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
         ViewerOpenRefusal::DeclinedByViewer => {
             "the person at the receiving terminal denied the open".to_string()
         }
+        ViewerOpenRefusal::QuestionLimitReached => {
+            "too many questions wait in the receiving terminal to ask for the open".to_string()
+        }
     }
 }
 

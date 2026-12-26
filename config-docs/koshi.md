@@ -194,19 +194,25 @@ opens on your laptop. The app opens the file at its start, not at line 42.
   session machine opens the same way.
 - A path with blanks opens when quotes stand around it, or a `\` before each
   blank: `"/work/my report.pdf"` or `/work/my\ report.pdf`. Without them, the
-  path ends at the blank.
+  path ends at the blank. Inside quotes every character counts, blanks too. A
+  line and a column may follow the closing quote: `"my report.pdf":42:7`.
+- Outside quotes on Linux and macOS, a `\` makes the next character a part of
+  the name: `my\ notes\!.md` is `my notes!.md`, and `\~/a.md` is in a folder
+  named `~`. A file with a `\` in its own path does not open.
 - When the text on your screen does not clearly name the file, koshi asks first:
   `Open run.sh of desk? The text you clicked may name another file. The file is
   /home/user/run.sh`. `Open` opens it, and `Deny` opens nothing. This happens
   when a link's text says something else, when a symbolic link leads to a file of
   another name, when you click a part that has another color than the name, such
   as the line number that `rg` prints, when the text changed as you clicked, when
-  a part of the path is not on your screen, and when the name stands next to a
-  quote of a longer quoted text.
+  a part of the path is not on your screen, and when the name is a part of a
+  longer text in quotes.
 - The path must name a file that exists. A folder does not open.
 - A path in a pane whose shell runs on a third machine over ssh does not open
-  when that shell reports its working directory with `OSC 7`. For a shell that
-  reports none, koshi looks for the path on the session machine.
+  when that shell reports its working directory with `OSC 7`. A `file://`
+  address there opens only when it holds the name of the session machine, not
+  `localhost`. For a shell that reports none, koshi looks for the path on the
+  session machine.
 - When the click names no file, the program in the pane gets the click. koshi
   holds the click until the session answers, and for 5 seconds at most. A key
   press, a paste or another click sends it at once.
@@ -585,7 +591,9 @@ terminal's `koshi.kdl`, then opens the request. If the file cannot be
 written, the request still opens, and a toast reads
 `open-url-schemes was not saved: <reason>`. A question waits until you
 answer it, or until this terminal's connection to the session ends. At most
-255 questions wait at once, and the next request that asks is refused.
+255 questions wait at once. The next request that asks is refused, and a
+notification says so: `work asks to open zoommtg://join?id=1, and koshi could
+not ask you: 255 questions wait in this terminal`.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on

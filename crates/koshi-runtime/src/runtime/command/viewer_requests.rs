@@ -24,7 +24,7 @@ use koshi_ipc::protocol::{
     ViewerOpenTarget,
 };
 use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
-use koshi_terminal::selection::link_text::LinkText;
+use koshi_terminal::selection::link_text::{FilePathText, LinkText};
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
 
@@ -719,14 +719,15 @@ impl Server {
     ///
     /// 1. The OSC 8 link of the cell, else the plain URL or file path that
     ///    covers it ([`TextView::find_link_text`]).
-    /// 2. A `file://` URI with no host, `localhost` or this machine's name may
-    ///    be a file. Every other URI is settled.
+    /// 2. A `file://` URI with no host, `localhost`, a loopback address or this
+    ///    machine's name may be a file. Every other URI is settled.
     /// 3. A relative path starts at the pane's working directory
     ///    ([`resolve_pane_working_directory`](Self::resolve_pane_working_directory)),
     ///    and `~/` at the home folder of the account that runs the session.
     ///
     /// While the pane's last reported working directory is on another machine,
-    /// as in a shell over ssh, a path and a URI with no host name no file here.
+    /// as in a shell over ssh, a path names no file here, and a URI names one only
+    /// with this machine's name.
     ///
     /// [`PaneLink::NoLink`] for a client that is neither this user on this
     /// machine nor a holder of a whole-machine grant, for a pane of another
@@ -780,10 +781,7 @@ impl Server {
             .iter()
             .filter_map(|file_path| {
                 Some(PossibleFile {
-                    file_path: resolve_printed_path(
-                        &file_path.path_text,
-                        working_directory.as_deref(),
-                    )?,
+                    file_path: resolve_printed_path(file_path, working_directory.as_deref())?,
                     location: file_path.line_number.map(|line_number| PaneLinkLocation {
                         line_number,
                         column_number: file_path.column_number,
@@ -800,7 +798,8 @@ impl Server {
 
     /// Start a thread that looks for the files of `possible_file_link` and
     /// reports with [`RuntimeEvent::PaneLinkFileCheckFinished`]: the first one
-    /// that exists, else the link without a file.
+    /// that exists. When none exists, and when the session folder cannot name the
+    /// first one, it reports the link without a file.
     ///
     /// # Errors
     /// The link without a file, while a check for `client_id` still runs, and
@@ -832,7 +831,11 @@ impl Server {
             .spawn(move || {
                 let pane_link = possible_files
                     .iter()
-                    .find_map(find_session_file)
+                    .find_map(|possible_file| {
+                        let real_path = find_real_file_path(&possible_file.file_path)?;
+                        Some(build_session_file_link(possible_file, &real_path))
+                    })
+                    .flatten()
                     .unwrap_or(link_after_check);
                 let _ = inbox_sender.send(RuntimeEvent::PaneLinkFileCheckFinished {
                     client_id,
@@ -862,7 +865,7 @@ enum LinkTarget {
 struct PossibleFileLink {
     /// The files it may name, the most likely first.
     possible_files: Vec<PossibleFile>,
-    /// The answer when none of them exists.
+    /// The answer when no file is named.
     link_without_file: PaneLink,
 }
 
@@ -877,8 +880,9 @@ struct PossibleFile {
 }
 
 /// The target of the link `uri`: a possible file for a `file://` URI of this
-/// machine, and the URI itself for every other one. A `file://` URI with no
-/// host is of this machine when `is_text_from_this_machine` is `true`.
+/// machine, and the URI itself for every other one. A `file://` URI with this
+/// machine's own hostname is of this machine. One with no host, `localhost` or a
+/// loopback address is when `is_text_from_this_machine` is `true`.
 fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarget {
     let uri_link = PaneLink::Uri {
         uri: uri.to_owned(),
@@ -886,11 +890,8 @@ fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarg
     let Some((url_host, url_path)) = parse_file_url(uri) else {
         return LinkTarget::Settled(uri_link);
     };
-    let is_on_this_machine = if url_host.is_empty() {
-        is_text_from_this_machine
-    } else {
-        is_local_host(Some(url_host))
-    };
+    let is_on_this_machine = is_own_hostname(url_host)
+        || (is_text_from_this_machine && (url_host.is_empty() || is_loopback_host(url_host)));
     if !is_on_this_machine {
         return LinkTarget::Settled(uri_link);
     }
@@ -908,59 +909,46 @@ fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarg
     })
 }
 
-/// The path `path_text` names when a program in `working_directory` prints it.
-/// `~/` stands for the home folder of this account. Off Windows, a `\` before a
-/// blank says that the path has shell escapes: each `\` goes, and the character
-/// after it stays. `None` for a relative path with no `working_directory`, and
-/// for `~/` with no home folder.
+/// The path `printed_path` names when a program in `working_directory` prints it.
+/// `None` for a relative path with no `working_directory`, and for a path in the
+/// home folder of this account when there is none.
 ///
-/// Example: `/work/my\ notes\(1\).md` gives `/work/my notes(1).md`.
-fn resolve_printed_path(path_text: &str, working_directory: Option<&Path>) -> Option<PathBuf> {
-    let has_shell_escapes = !cfg!(windows) && path_text.contains("\\ ");
-    let path_text = if has_shell_escapes {
-        remove_shell_escapes(path_text)
-    } else {
-        path_text.to_owned()
-    };
-    if let Some(path_in_home) = path_text.strip_prefix("~/") {
-        return Some(std::env::home_dir()?.join(path_in_home));
+/// Example: `~/my\ notes.md` gives `/home/user/my notes.md`.
+fn resolve_printed_path(
+    printed_path: &FilePathText,
+    working_directory: Option<&Path>,
+) -> Option<PathBuf> {
+    let named_path = Path::new(&printed_path.named_path);
+    if printed_path.is_in_home_folder {
+        return Some(std::env::home_dir()?.join(named_path));
     }
-    let printed_path = Path::new(&path_text);
-    if printed_path.is_absolute() {
-        return Some(printed_path.to_path_buf());
+    if named_path.is_absolute() {
+        return Some(named_path.to_path_buf());
     }
-    Some(working_directory?.join(printed_path))
+    Some(working_directory?.join(named_path))
 }
 
-/// `escaped_text` with each `\` removed and the character after it kept.
-fn remove_shell_escapes(escaped_text: &str) -> String {
-    let mut plain_text = String::with_capacity(escaped_text.len());
-    let mut characters = escaped_text.chars();
-    while let Some(character) = characters.next() {
-        if character == '\\' {
-            plain_text.extend(characters.next());
-        } else {
-            plain_text.push(character);
-        }
-    }
-    plain_text
-}
-
-/// The link to `possible_file`, or `None` when it is no existing regular file.
-/// Links in the path are followed, and the answer names the file they lead to.
+/// The path of the existing regular file that `file_path` leads to, with every
+/// link in it followed. `None` when it leads to none.
 ///
 /// A relative path, a path that is not valid UTF-8, and a Windows path with no
 /// drive, such as `\\server\share\a.txt`, give `None` before anything is read.
-fn find_session_file(possible_file: &PossibleFile) -> Option<PaneLink> {
-    if !possible_file.file_path.is_absolute() {
+fn find_real_file_path(file_path: &Path) -> Option<PathBuf> {
+    if !file_path.is_absolute() {
         return None;
     }
-    build_path_names(&possible_file.file_path).ok()?;
-    let real_path = std::fs::canonicalize(&possible_file.file_path).ok()?;
-    if !std::fs::metadata(&real_path).ok()?.is_file() {
-        return None;
-    }
-    let path_names = build_path_names(&real_path).ok()?;
+    build_path_names(file_path).ok()?;
+    let real_path = std::fs::canonicalize(file_path).ok()?;
+    std::fs::metadata(&real_path)
+        .ok()?
+        .is_file()
+        .then_some(real_path)
+}
+
+/// The link to `possible_file`, which leads to the file `real_path`. `None` when
+/// the session folder cannot name that file, as with a `\` in one of its names.
+fn build_session_file_link(possible_file: &PossibleFile, real_path: &Path) -> Option<PaneLink> {
+    let path_names = build_path_names(real_path).ok()?;
     validate_path_names(&path_names, cfg!(windows)).ok()?;
     let mut url_path = String::new();
     for (name_index, path_name) in path_names.iter().enumerate() {
@@ -991,8 +979,9 @@ struct ClipboardReadReply {
 
 /// Whether a clipboard read refusal from the receiving terminal gets the
 /// session's kept clipboard text instead: no receiving terminal, a denied
-/// prompt, a prompt that timed out, a receiving terminal that disconnected,
-/// and a read the receiving terminal failed.
+/// prompt, a prompt that timed out, a receiving terminal that disconnected, a
+/// read the receiving terminal failed, and a receiving terminal that could not
+/// ask.
 fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
     matches!(
         refusal,
@@ -1001,6 +990,7 @@ fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
             | ClipboardReadRefusal::TimedOut
             | ClipboardReadRefusal::ReceivingTerminalDisconnected
             | ClipboardReadRefusal::ReadFailed
+            | ClipboardReadRefusal::QuestionLimitReached
     )
 }
 

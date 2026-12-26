@@ -729,7 +729,7 @@ fn a_new_connection_drops_every_waiting_request_and_its_question() {
 }
 
 #[test]
-fn a_question_while_255_questions_wait_is_refused_as_open_failed() {
+fn a_question_while_255_questions_wait_is_refused_at_once() {
     let mut test_viewer_open = TestViewerOpen::new(None);
     fill_with_questions(&mut test_viewer_open.client);
     let target = build_url_target("zoommtg://join?id=1");
@@ -738,7 +738,11 @@ fn a_question_while_255_questions_wait_is_refused_as_open_failed() {
 
     assert_eq!(
         test_viewer_open.take_sent_request_kinds(),
-        vec![build_refusal_kind(7, target, ViewerOpenRefusal::OpenFailed)]
+        vec![build_refusal_kind(
+            7,
+            target,
+            ViewerOpenRefusal::QuestionLimitReached
+        )]
     );
     assert!(test_viewer_open
         .viewer_open_requests

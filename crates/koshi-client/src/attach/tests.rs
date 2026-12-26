@@ -18490,7 +18490,7 @@ fn the_screen_draws_a_pane_only_where_the_last_paint_drew_it() {
 }
 
 /// Paint `render_snapshot` on `screen` for `client` at `current_time`.
-fn commit_test_snapshot(
+pub(super) fn commit_test_snapshot(
     client: &mut Client,
     screen: &mut Screen<TestBackend>,
     render_snapshot: &RenderSnapshot,

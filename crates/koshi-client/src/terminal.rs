@@ -72,7 +72,8 @@ mod reader;
 
 pub(crate) use self::image_output::{ImageOutputKind, ImageOutputState};
 pub(crate) use self::paint_driver::{
-    build_hyperlink_uri_by_written_id, PaintDriver, TerminalOutput, TerminalOutputBackend,
+    build_hyperlink_uri_by_written_id, get_drawn_glyph, PaintDriver, TerminalOutput,
+    TerminalOutputBackend,
 };
 
 const TERMINAL_QUERY_TIMEOUT_DURATION: Duration = Duration::from_millis(300);
@@ -1898,6 +1899,12 @@ pub(crate) struct FrameInputs {
 }
 
 impl FrameInputs {
+    /// The frame whose cells were drawn, in the pane layout shown to the user.
+    /// Its rows hold the keys drawn before the session answered them.
+    pub(crate) fn get_render_snapshot(&self) -> &RenderSnapshot {
+        &self.render_snapshot
+    }
+
     /// The rows in which the cells of a frame drawn from `next_frame_inputs`
     /// can differ from those of a frame drawn from these inputs, as
     /// [`list_changed_screen_rows`] gives them from these inputs' render

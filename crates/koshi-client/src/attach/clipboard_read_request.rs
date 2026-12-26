@@ -377,7 +377,7 @@ impl ClipboardReadRequests {
                     send_clipboard_read_refusal(
                         uplink,
                         clipboard_read_request_id,
-                        ClipboardReadRefusal::ReadFailed,
+                        ClipboardReadRefusal::QuestionLimitReached,
                     );
                     return;
                 }

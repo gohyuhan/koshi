@@ -154,6 +154,10 @@ fn refusals_use_the_documented_text() {
         format_viewer_open_refusal(&ViewerOpenRefusal::DeclinedByViewer),
         "the person at the receiving terminal denied the open"
     );
+    assert_eq!(
+        format_viewer_open_refusal(&ViewerOpenRefusal::QuestionLimitReached),
+        "too many questions wait in the receiving terminal to ask for the open"
+    );
 }
 
 #[test]

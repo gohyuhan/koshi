@@ -1322,11 +1322,13 @@ impl<B: Backend> Screen<B> {
         Some(mouse_frame)
     }
 
-    /// The content of the last successful paint, or `None` before the first.
+    /// The frame on the terminal with the cells it drew, or `None` when the
+    /// terminal does not show the last frame drawn, as before the first and after
+    /// a failed paint.
     fn find_shown_frame(&self) -> Option<ShownFrame<'_>> {
         Some(ShownFrame {
-            render_snapshot: self.last_snapshot.as_ref()?,
-            predicted_echo: self.shown_predicted_echo.as_ref(),
+            render_snapshot: self.shown_frame_inputs.as_ref()?.get_render_snapshot(),
+            shown_buffer: self.paint_driver.get_shown_buffer()?,
         })
     }
 
@@ -9012,7 +9014,7 @@ fn handle_terminal_input_event(
                             pane_id,
                             grid_position,
                             clicked_text,
-                            mouse_input,
+                            mouse_input.position,
                             Instant::now(),
                         );
                     }

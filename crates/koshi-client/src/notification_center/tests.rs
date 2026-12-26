@@ -2012,15 +2012,6 @@ fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
         TransferId::from_bytes([255; 32]),
         now,
     ));
-    assert!(!client.post_open_request_notification("work asks to open a:b", 1, true, now));
-    assert!(!client.post_viewer_socket_request_notification(
-        PaneId::new(),
-        "SSH_AUTH_SOCK",
-        "desk",
-        1,
-        now
-    ));
-    assert!(!client.post_clipboard_read_request_notification(PaneId::new(), "desk", 1, now));
     assert!(!client.post_remote_action_request_notification("desk", now));
     assert!(!client.post_clicked_file_notification("Open run.sh of desk?", now));
     for notice_text in ["first notice", "second notice"] {
@@ -2049,6 +2040,59 @@ fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
         1,
         "the second notice takes the place of the first"
     );
+}
+
+/// Posts one question to a client, and returns whether it found a place.
+type PostQuestion<'question> = &'question dyn Fn(&mut Client) -> bool;
+
+/// A program on the session's machine waits for each of these answers, and the
+/// person at this terminal sees why none came.
+#[test]
+fn a_question_of_a_session_that_finds_no_place_says_so() {
+    let pane_id = PaneId::new();
+    let pane_label = pane_id.format_short_label();
+    let now = SystemTime::UNIX_EPOCH;
+    let post_questions: [(PostQuestion, String); 3] = [
+        (
+            &|client| client.post_open_request_notification("work asks to open a:b", 1, true, now),
+            "work asks to open a:b".to_string(),
+        ),
+        (
+            &|client| {
+                client.post_viewer_socket_request_notification(
+                    pane_id,
+                    "SSH_AUTH_SOCK",
+                    "desk",
+                    1,
+                    now,
+                )
+            },
+            format!("{pane_label} on desk asks to use your ssh agent (SSH_AUTH_SOCK)"),
+        ),
+        (
+            &|client| client.post_clipboard_read_request_notification(pane_id, "desk", 1, now),
+            format!("{pane_label} on desk asks to read your clipboard"),
+        ),
+    ];
+    for (post_question, question_text) in post_questions {
+        let mut client = build_test_client();
+        fill_with_questions(&mut client);
+
+        assert!(!post_question(&mut client));
+
+        let newest_entry = client
+            .get_notification_history()
+            .list_merged_entries()
+            .last()
+            .expect("the warning");
+        assert_eq!(newest_entry.severity, NotificationSeverity::Warning);
+        assert_eq!(
+            newest_entry.text,
+            format!(
+                "{question_text}, and koshi could not ask you: 255 questions wait in this terminal"
+            )
+        );
+    }
 }
 
 /// The text of every entry `client` holds, oldest first.

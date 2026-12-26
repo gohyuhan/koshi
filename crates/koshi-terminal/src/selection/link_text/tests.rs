@@ -17,17 +17,32 @@ fn build_engine(printed_text: &str, column_count: u16, row_count: u16) -> Termin
     terminal_engine
 }
 
-/// The link at `row_index`/`column_index` of the engine's text.
+/// The link at `row_index`/`column_index` of the engine's text. Each file path
+/// holds the printed path, the line and the column that were found, and
+/// [`build_file_path`]'s value in every other field.
 fn find_link(
     terminal_engine: &TerminalEngine,
     row_index: u64,
     column_index: u16,
     has_windows_paths: bool,
 ) -> Option<LinkText> {
-    terminal_engine
+    let link_text = terminal_engine
         .get_terminal_state()
         .get_text_view()
-        .find_link_text(row_index, column_index, has_windows_paths)
+        .find_link_text(row_index, column_index, has_windows_paths)?;
+    Some(match link_text {
+        LinkText::Url(url) => LinkText::Url(url),
+        LinkText::FilePaths(file_paths) => LinkText::FilePaths(
+            file_paths
+                .into_iter()
+                .map(|file_path| FilePathText {
+                    line_number: file_path.line_number,
+                    column_number: file_path.column_number,
+                    ..build_file_path(&file_path.path_text, 0, 0)
+                })
+                .collect(),
+        ),
+    })
 }
 
 /// The link of each cell of `printed_text`, an ASCII text on one row.
@@ -41,12 +56,17 @@ fn list_links(printed_text: &str, has_windows_paths: bool) -> Vec<Option<LinkTex
         .collect()
 }
 
-/// One reading of a path, with `0` for a number that is missing.
+/// One reading of a path at the start of a line, with `0` for a number that is
+/// missing.
 fn build_file_path(path_text: &str, line_number: u32, column_number: u32) -> FilePathText {
     FilePathText {
         path_text: path_text.to_string(),
+        path_range: 0..path_text.len(),
+        named_path: path_text.to_string(),
+        is_in_home_folder: false,
         line_number: NonZeroU32::new(line_number),
         column_number: NonZeroU32::new(column_number),
+        is_part_of_longer_text: false,
     }
 }
 
@@ -403,4 +423,414 @@ fn a_backslash_before_a_blank_keeps_the_word_whole_where_paths_are_posix_paths()
         list_reading_texts(printed_text, 13, true),
         Vec::<String>::new()
     );
+}
+
+/// Each reading of the click on `clicked_text` in `line_text`: the path it names,
+/// `~/` before a path in the home folder, its line and its column with `0` for a
+/// missing number, and whether it is part of a longer text. `path_range` must hold
+/// `path_text`.
+fn list_named_readings(
+    line_text: &str,
+    clicked_text: &str,
+    has_windows_paths: bool,
+) -> Vec<(String, u32, u32, bool)> {
+    let clicked_byte_index = line_text.find(clicked_text).expect("the text is there");
+    list_file_paths_at(line_text, clicked_byte_index, has_windows_paths)
+        .into_iter()
+        .map(|file_path| {
+            assert_eq!(line_text[file_path.path_range.clone()], file_path.path_text);
+            let home_prefix = if file_path.is_in_home_folder {
+                "~/"
+            } else {
+                ""
+            };
+            (
+                format!("{home_prefix}{}", file_path.named_path),
+                file_path.line_number.map_or(0, NonZeroU32::get),
+                file_path.column_number.map_or(0, NonZeroU32::get),
+                file_path.is_part_of_longer_text,
+            )
+        })
+        .collect()
+}
+
+/// The named path, the line, the column, and whether it is a part of a longer
+/// text. A missing line or column is `0`.
+type NamedReading<'text> = (&'text str, u32, u32, bool);
+
+/// Asserts the readings of [`list_named_readings`] for each row: the line text,
+/// the clicked text and the readings.
+#[track_caller]
+fn assert_named_readings(has_windows_paths: bool, rows: &[(&str, &str, &[NamedReading])]) {
+    for (line_text, clicked_text, expected_readings) in rows {
+        let expected_readings: Vec<(String, u32, u32, bool)> = expected_readings
+            .iter()
+            .map(|(named_path, line_number, column_number, is_part)| {
+                (
+                    (*named_path).to_string(),
+                    *line_number,
+                    *column_number,
+                    *is_part,
+                )
+            })
+            .collect();
+        assert_eq!(
+            list_named_readings(line_text, clicked_text, has_windows_paths),
+            expected_readings,
+            "{clicked_text} in {line_text}"
+        );
+    }
+}
+
+#[test]
+fn every_character_between_quotes_is_part_of_the_path() {
+    assert_named_readings(
+        false,
+        &[
+            (
+                "'/tmp/my\\ folder/report.pdf'",
+                "report",
+                &[
+                    ("/tmp/my\\ folder/report.pdf", 0, 0, false),
+                    ("folder/report.pdf", 0, 0, true),
+                ],
+            ),
+            (
+                "'my\\ report.pdf'",
+                " report",
+                &[("my\\ report.pdf", 0, 0, false)],
+            ),
+            (
+                "\"/tmp/report.pdf \"",
+                "report",
+                &[
+                    ("/tmp/report.pdf ", 0, 0, false),
+                    ("/tmp/report.pdf", 0, 0, true),
+                ],
+            ),
+            (
+                "' report.pdf'",
+                "report",
+                &[(" report.pdf", 0, 0, false), ("report.pdf", 0, 0, true)],
+            ),
+            (
+                "'report.pdf.'",
+                "report",
+                &[("report.pdf.", 0, 0, false), ("report.pdf", 0, 0, true)],
+            ),
+            (
+                "'a: b.pdf'",
+                "a:",
+                &[("a: b.pdf", 0, 0, false), ("a", 0, 0, true)],
+            ),
+            ("\"it's my.pdf\"", " my", &[("it's my.pdf", 0, 0, false)]),
+            (
+                "'~/my notes.md'",
+                " notes",
+                &[("~/my notes.md", 0, 0, false)],
+            ),
+            ("''", "''", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_blank_inside_quotes_gives_the_quoted_path_and_a_quote_gives_none() {
+    let printed_text = "'/work/my report.pdf' x";
+    let blank_index = printed_text.find(" report").expect("the blank is printed");
+    let links = list_links(printed_text, false);
+    assert_eq!(
+        links[blank_index],
+        Some(LinkText::FilePaths(vec![build_file_path(
+            "/work/my report.pdf",
+            0,
+            0
+        )]))
+    );
+    assert_eq!(links[0], None);
+    assert_eq!(links[printed_text.len() - 3], None);
+    assert_eq!(links[printed_text.len() - 2], None);
+    assert_eq!(
+        list_reading_texts("\"/tmp/report.pdf \"", 5, false),
+        vec!["/tmp/report.pdf ", "/tmp/report.pdf"]
+    );
+    assert_eq!(
+        list_reading_texts("\"report.pdf \"", 5, false),
+        vec!["report.pdf ", "report.pdf"]
+    );
+}
+
+#[test]
+fn a_location_after_the_closing_quote_belongs_to_the_quoted_path() {
+    let line_text = "\"/tmp/my report.pdf\":42:7: error";
+    for clicked_text in ["/tmp", " report", ":42", "42", "7"] {
+        assert_eq!(
+            list_named_readings(line_text, clicked_text, false)[0],
+            ("/tmp/my report.pdf".to_string(), 42, 7, false),
+            "{clicked_text}"
+        );
+    }
+    assert_named_readings(
+        false,
+        &[
+            (line_text, "42", &[("/tmp/my report.pdf", 42, 7, false)]),
+            (line_text, ": error", &[]),
+            ("'src/main.rs':42", "42", &[("src/main.rs", 42, 0, false)]),
+            ("'src/main.rs':42", "main", &[("src/main.rs", 42, 0, false)]),
+            // `42fn` is no line number.
+            ("'my a.rs':42fn", " a", &[("my a.rs", 0, 0, false)]),
+            (
+                "'my a.rs:3':42",
+                " a",
+                &[("my a.rs", 3, 0, false), ("my a.rs:3", 42, 0, false)],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_word_inside_a_quoted_text_is_part_of_a_longer_text() {
+    assert_named_readings(
+        false,
+        &[
+            (
+                "\"my report.pdf draft\"",
+                "report",
+                &[
+                    ("my report.pdf draft", 0, 0, false),
+                    ("report.pdf", 0, 0, true),
+                ],
+            ),
+            (
+                "\"at 'my report.pdf' x\"",
+                "report",
+                &[
+                    ("at 'my report.pdf' x", 0, 0, false),
+                    ("my report.pdf", 0, 0, true),
+                    ("report.pdf", 0, 0, true),
+                ],
+            ),
+            (
+                "b'my report.pdf draft'",
+                "report",
+                &[
+                    ("my report.pdf draft", 0, 0, false),
+                    ("report.pdf", 0, 0, true),
+                ],
+            ),
+            // A quote with no partner stands on one side of the word.
+            ("'my report.pdf", "report", &[("report.pdf", 0, 0, true)]),
+            ("my report.pdf'", "report", &[("report.pdf", 0, 0, true)]),
+            (
+                "my report.pdf old'",
+                "report",
+                &[("report.pdf", 0, 0, true)],
+            ),
+            (
+                "my report.pdf (old)\" and \"b c\"",
+                "report",
+                &[("report.pdf", 0, 0, true)],
+            ),
+            ("'report.pdf old", "report", &[("report.pdf", 0, 0, true)]),
+            // These quotes do not reach the word.
+            (
+                "don't open report.pdf, it's bad",
+                "report",
+                &[("report.pdf", 0, 0, false)],
+            ),
+            (
+                "'a b' report.pdf 'c d'",
+                "report",
+                &[("report.pdf", 0, 0, false)],
+            ),
+            (
+                "the users' report.pdf",
+                "report",
+                &[("report.pdf", 0, 0, false)],
+            ),
+            (
+                "path=\"my report.pdf\",",
+                " report",
+                &[("my report.pdf", 0, 0, false)],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_quote_that_touches_more_of_a_path_makes_its_text_part_of_a_longer_text() {
+    for line_text in [
+        "/tmp/'my report.pdf'",
+        "~/'my report.pdf'",
+        "'my report.pdf'/x",
+        "'my report.pdf'.bak",
+        "'my report.pdf'_old",
+        "'a b''my report.pdf'",
+        "'it'\\''my report.pdf'",
+    ] {
+        assert_eq!(
+            list_named_readings(line_text, " report", false),
+            vec![("my report.pdf".to_string(), 0, 0, true)],
+            "{line_text}"
+        );
+    }
+    for line_text in [
+        "'my report.pdf'.",
+        "('my report.pdf')",
+        "'my report.pdf': gone",
+        "'my report.pdf',",
+    ] {
+        assert_eq!(
+            list_named_readings(line_text, " report", false),
+            vec![("my report.pdf".to_string(), 0, 0, false)],
+            "{line_text}"
+        );
+    }
+    assert_named_readings(
+        false,
+        &[("'my '/report.pdf", "report", &[("/report.pdf", 0, 0, true)])],
+    );
+}
+
+#[test]
+fn an_apostrophe_between_two_letters_is_part_of_the_word() {
+    for clicked_text in ["it", "'", "s."] {
+        assert_eq!(
+            list_named_readings("cat it's.pdf now", clicked_text, false),
+            vec![("it's.pdf".to_string(), 0, 0, false)],
+            "{clicked_text}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_outside_quotes_takes_the_character_after_it() {
+    assert_named_readings(
+        false,
+        &[
+            // Each `\\` pair is one backslash, and the blank after it ends the word.
+            (
+                "/tmp/old\\\\ /tmp/report.pdf",
+                "report",
+                &[("/tmp/report.pdf", 0, 0, false)],
+            ),
+            (
+                "/tmp/old\\\\ /tmp/report.pdf",
+                "old",
+                &[("/tmp/old\\\\", 0, 0, false), ("/tmp/old\\", 0, 0, false)],
+            ),
+            (
+                "/tmp/old\\\\\\ report.pdf",
+                "report",
+                &[("/tmp/old\\ report.pdf", 0, 0, false)],
+            ),
+            (
+                "/tmp/my\\ notes\\!",
+                "notes",
+                &[("/tmp/my notes!", 0, 0, false)],
+            ),
+            (
+                "/tmp/my\\ notes\\!!",
+                "notes",
+                &[("/tmp/my notes!", 0, 0, false)],
+            ),
+            (
+                "/tmp/my\\ a\\(1\\).md:3",
+                " a",
+                &[
+                    ("/tmp/my a(1).md", 3, 0, false),
+                    ("/tmp/my a(1).md:3", 0, 0, false),
+                ],
+            ),
+            (
+                "my\\ a\\:b.md:3",
+                " a",
+                &[("my a:b.md", 3, 0, false), ("my a:b.md:3", 0, 0, false)],
+            ),
+            ("my\\ \\'a\\'.md", " ", &[("my 'a'.md", 0, 0, false)]),
+            // A `\` with no character after it takes none.
+            (
+                "/tmp/my\\ notes\\",
+                "notes",
+                &[("/tmp/my\\ notes\\", 0, 0, false)],
+            ),
+            // With no taken blank, the `\` may also be a character of the name.
+            (
+                "a\\(1\\).md",
+                "a",
+                &[("a\\(1\\).md", 0, 0, false), ("a(1).md", 0, 0, false)],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_backslash_between_double_quotes_takes_a_quote() {
+    assert_named_readings(
+        false,
+        &[
+            (
+                "\"my \\\"big\\\" report.pdf\"",
+                " report",
+                &[
+                    ("my \\\"big\\\" report.pdf", 0, 0, false),
+                    ("my \"big\" report.pdf", 0, 0, false),
+                ],
+            ),
+            (
+                "\"my\\ report.pdf\"",
+                " report",
+                &[("my\\ report.pdf", 0, 0, false)],
+            ),
+        ],
+    );
+    assert_named_readings(
+        true,
+        &[(
+            "\"C:\\my dir\\\" x",
+            " dir",
+            &[("C:\\my dir\\", 0, 0, false)],
+        )],
+    );
+}
+
+#[test]
+fn a_path_is_in_the_home_folder_only_when_the_printed_text_starts_with_the_tilde() {
+    assert_named_readings(
+        false,
+        &[
+            (
+                "~/my\\ notes.txt",
+                "notes",
+                &[("~/my notes.txt", 0, 0, false)],
+            ),
+            ("~//notes.txt", "notes", &[("~/notes.txt", 0, 0, false)]),
+        ],
+    );
+    let file_paths = list_file_paths_at("\\~/my\\ notes.txt", 4, false);
+    assert_eq!(file_paths.len(), 1);
+    assert_eq!(file_paths[0].named_path, "~/my notes.txt");
+    assert!(!file_paths[0].is_in_home_folder);
+}
+
+#[test]
+fn a_range_is_part_of_a_longer_text_when_quotes_reach_past_it() {
+    for (line_text, range_text, is_part) in [
+        ("my report.pdf", "my report.pdf", false),
+        ("'my report.pdf'", "my report.pdf", false),
+        ("'my report.pdf old'", "my report.pdf", true),
+        ("/tmp/'my report.pdf'", "my report.pdf", true),
+        ("'x my report.pdf", "my report.pdf", true),
+    ] {
+        let range_start = line_text.find(range_text).expect("the text is there");
+        assert_eq!(
+            is_part_of_longer_text(
+                line_text,
+                &(range_start..range_start + range_text.len()),
+                false
+            ),
+            is_part,
+            "{range_text} in {line_text}"
+        );
+    }
 }

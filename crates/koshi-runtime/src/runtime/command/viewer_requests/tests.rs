@@ -12,6 +12,7 @@ use koshi_ipc::protocol::{
     ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_renderer::snapshot::Delivery;
+use koshi_terminal::selection::link_text::list_file_paths_at;
 
 use crate::runtime::command::tests::{
     build_remote_viewer_runtime, build_runtime_with_fake, create_session_with_attached_client,
@@ -350,6 +351,7 @@ fn kept_clipboard_text_replaces_only_receiving_terminal_refusals() {
         ClipboardReadRefusal::TimedOut,
         ClipboardReadRefusal::ReceivingTerminalDisconnected,
         ClipboardReadRefusal::ReadFailed,
+        ClipboardReadRefusal::QuestionLimitReached,
     ] {
         assert!(should_use_kept_clipboard_text(&refusal), "{refusal:?}");
     }
@@ -997,27 +999,175 @@ fn a_file_check_of_a_client_that_left_answers_nobody() {
 fn a_printed_path_starts_at_the_home_folder_the_root_or_the_working_directory() {
     let working_directory = std::env::temp_dir();
     let home_directory = std::env::home_dir().expect("a home folder");
+    let resolve_first_path = |line_text: &str, working_directory: Option<&Path>| {
+        let printed_paths = list_file_paths_at(line_text, 2, cfg!(windows));
+        resolve_printed_path(&printed_paths[0], working_directory)
+    };
     assert_eq!(
-        resolve_printed_path("~/notes/a.md", None),
+        resolve_first_path("~/notes/a.md", None),
         Some(home_directory.join("notes/a.md"))
     );
     assert_eq!(
-        resolve_printed_path("src/main.rs", Some(&working_directory)),
+        resolve_first_path("src/main.rs", Some(&working_directory)),
         Some(working_directory.join("src/main.rs"))
     );
-    assert_eq!(resolve_printed_path("src/main.rs", None), None);
-    let escaped_path = resolve_printed_path("my\\\\\\ notes.md", Some(&working_directory));
-    let expected_name = if cfg!(windows) {
-        "my\\\\\\ notes.md"
-    } else {
-        "my\\ notes.md"
-    };
-    assert_eq!(escaped_path, Some(working_directory.join(expected_name)));
-    let absolute_text = working_directory.to_str().expect("a UTF-8 path");
+    assert_eq!(resolve_first_path("src/main.rs", None), None);
+    let absolute_text = working_directory
+        .to_str()
+        .expect("a UTF-8 path")
+        .trim_end_matches(std::path::MAIN_SEPARATOR);
     assert_eq!(
-        resolve_printed_path(absolute_text, None),
-        Some(working_directory.clone())
+        resolve_first_path(absolute_text, None),
+        Some(PathBuf::from(absolute_text))
     );
+    if !cfg!(windows) {
+        assert_eq!(
+            resolve_first_path("~/my\\ notes.md", None),
+            Some(home_directory.join("my notes.md"))
+        );
+        assert_eq!(
+            resolve_first_path("\\~/my\\ notes.md", Some(&working_directory)),
+            Some(working_directory.join("~/my notes.md")),
+            "a `\\` takes the tilde"
+        );
+    }
+}
+
+/// Every file that a wrong reading of the text names exists too.
+#[cfg(unix)]
+#[test]
+fn a_printed_path_names_the_file_that_its_quotes_and_escapes_say() {
+    let project_folder = build_project_folder();
+    let folder_path = project_folder.path();
+    std::fs::create_dir(folder_path.join("my folder")).expect("the folder");
+    for file_name in [
+        "my folder/report.pdf",
+        "report.pdf",
+        "report.pdf ",
+        "my report.pdf",
+        "my notes!",
+        "my notes",
+    ] {
+        std::fs::write(folder_path.join(file_name), "").expect("the file");
+    }
+    for (printed_text, clicked_text, file_name, location, link_text) in [
+        (
+            "my\\ folder/report.pdf",
+            "report",
+            "my folder/report.pdf",
+            None,
+            "my\\ folder/report.pdf",
+        ),
+        (
+            "'my report.pdf'",
+            " report",
+            "my report.pdf",
+            None,
+            "my report.pdf",
+        ),
+        (
+            "\"my report.pdf\":42:7",
+            "42",
+            "my report.pdf",
+            Some((42, Some(7))),
+            "my report.pdf",
+        ),
+        (
+            "\"report.pdf \"",
+            "report",
+            "report.pdf ",
+            None,
+            "report.pdf ",
+        ),
+        (
+            "old\\\\ report.pdf",
+            "report",
+            "report.pdf",
+            None,
+            "report.pdf",
+        ),
+        ("my\\ notes\\!", "notes", "my notes!", None, "my\\ notes\\!"),
+    ] {
+        // A text with a `.` or a `/` names a path.
+        let printed_text = printed_text.replace("my\\ notes", "./my\\ notes");
+        let link_text = link_text.replace("my\\ notes", "./my\\ notes");
+        let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+        pane_link_test.report_working_directory("", folder_path);
+        pane_link_test.print(&printed_text);
+        let clicked_column = printed_text
+            .find(clicked_text)
+            .expect("the text is printed");
+        assert_eq!(
+            pane_link_test.find_link_at(0, u16::try_from(clicked_column).expect("a column")),
+            build_session_path(&folder_path.join(file_name), location, &link_text),
+            "{clicked_text} in {printed_text}"
+        );
+    }
+}
+
+/// The session folder names no file with a `\` in its path. The file that a wrong
+/// reading of the text names exists too, and is not the answer.
+#[cfg(unix)]
+#[test]
+fn a_file_with_a_backslash_in_its_path_is_no_link() {
+    let project_folder = build_project_folder();
+    let folder_path = project_folder.path();
+    for folder_name in ["my\\ folder", "folder"] {
+        std::fs::create_dir(folder_path.join(folder_name)).expect("the folder");
+        std::fs::write(folder_path.join(folder_name).join("report.pdf"), "").expect("the report");
+    }
+    for file_name in ["old\\ report.pdf", "report.pdf"] {
+        std::fs::write(folder_path.join(file_name), "").expect("the file");
+    }
+    for printed_text in ["'my\\ folder/report.pdf'", "old\\\\\\ report.pdf"] {
+        let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+        pane_link_test.report_working_directory("", folder_path);
+        pane_link_test.print(printed_text);
+        let clicked_column = printed_text.find("report").expect("the text is printed");
+        assert_eq!(
+            pane_link_test.find_link_at(0, u16::try_from(clicked_column).expect("a column")),
+            PaneLink::NoLink,
+            "{printed_text}"
+        );
+    }
+}
+
+#[test]
+fn a_loopback_url_from_another_machine_names_no_file_of_this_one() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src").join("main.rs");
+    let source_url_path = format_url_path(&source_path);
+    let own_hostname =
+        koshi_pty::working_directory::get_local_hostname().expect("this machine's hostname");
+    for (url_host, pane_host, is_file) in [
+        ("", "", true),
+        ("localhost", "", true),
+        ("127.0.0.1", "", true),
+        ("[::1]", "localhost", true),
+        (own_hostname.as_str(), "other-host.example", true),
+        ("", "other-host.example", false),
+        ("localhost", "other-host.example", false),
+        ("LOCALHOST", "other-host.example", false),
+        ("127.0.0.1", "other-host.example", false),
+        ("[::1]", "other-host.example", false),
+        ("other-host.example", "other-host.example", false),
+        ("other-host.example", "", false),
+    ] {
+        let uri = format!("file://{url_host}{source_url_path}");
+        let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+        pane_link_test.report_working_directory(pane_host, project_folder.path());
+        pane_link_test.print(&format!("\x1b]8;;{uri}\x1b\\link\x1b]8;;\x1b\\"));
+        let expected_link = if is_file {
+            build_session_path(&source_path, None, &uri)
+        } else {
+            PaneLink::Uri { uri: uri.clone() }
+        };
+        assert_eq!(
+            pane_link_test.find_link_at(0, 0),
+            expected_link,
+            "{uri} from {pane_host:?}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -1025,12 +1175,7 @@ fn a_printed_path_starts_at_the_home_folder_the_root_or_the_working_directory() 
 fn a_network_path_names_no_session_file() {
     let network_path = PathBuf::from("\\\\server\\share\\a.txt");
     assert!(network_path.is_absolute());
-    let possible_file = PossibleFile {
-        file_path: network_path,
-        location: None,
-        link_text: "\\\\server\\share\\a.txt".to_owned(),
-    };
-    assert_eq!(find_session_file(&possible_file), None);
+    assert_eq!(find_real_file_path(&network_path), None);
 }
 
 #[test]

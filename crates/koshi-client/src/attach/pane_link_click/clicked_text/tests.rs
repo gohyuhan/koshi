@@ -1,16 +1,26 @@
 //! Tests for the text that a painted frame shows around a click, and for which
 //! files that text names.
 
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Instant;
+
 use koshi_core::process::PtySize;
 use koshi_image::{DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord};
-use koshi_renderer::snapshot::{ImagePlacementSnapshot, PaneHyperlink};
+use koshi_renderer::snapshot::{FloatingPane, ImagePlacementSnapshot, PaneHyperlink};
 use koshi_terminal::engine::TerminalEngine;
 
+use ratatui::backend::TestBackend;
+
 use super::*;
+use crate::attach::local_echo::PredictedEcho;
+use crate::attach::tests::{build_test_screen, commit_test_snapshot};
+use crate::attach::Screen;
 use crate::mouse::tests::{
     build_floating_mouse_frame, build_mouse_frame, build_plain_mouse_pane,
     build_render_snapshot_from_mouse_frame,
 };
+use crate::tests::{build_test_client, TEST_VIEWPORT_SIZE};
+use crate::Client;
 
 /// The columns of every pane here: the content width of a pane that fills the
 /// test viewport.
@@ -42,11 +52,12 @@ pub(in crate::attach::pane_link_click) fn build_printed_grid_view(printed_text: 
     )
 }
 
-/// A painted frame of one pane.
+/// One pane on a painted screen.
 struct PaintedPane {
+    client: Client,
+    screen: Screen<TestBackend>,
     mouse_frame: MouseFrame,
     render_snapshot: RenderSnapshot,
-    predicted_echo: Option<PredictedEcho>,
     pane_id: PaneId,
 }
 
@@ -56,11 +67,13 @@ impl PaintedPane {
     fn from_printed_text(printed_text: &str, column_count: u16) -> Self {
         let pane_id = PaneId::new();
         let mouse_frame = build_mouse_frame(&[build_plain_mouse_pane(pane_id)], Some(pane_id));
-        Self::from_mouse_frame(mouse_frame, pane_id, printed_text, column_count)
+        Self::from_mouse_frame(&mouse_frame, pane_id, printed_text, column_count)
     }
 
+    /// The pane `pane_id` of `mouse_frame`, which printed `printed_text`. Every
+    /// other pane is empty.
     fn from_mouse_frame(
-        mouse_frame: MouseFrame,
+        mouse_frame: &MouseFrame,
         pane_id: PaneId,
         printed_text: &str,
         column_count: u16,
@@ -68,32 +81,55 @@ impl PaintedPane {
         let terminal_engine = build_engine(printed_text, column_count);
         let terminal_state = terminal_engine.get_terminal_state();
         let grid_view = GridView::from_grid(terminal_state.get_active_grid(), 0);
-        let mut render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
-        render_snapshot.pane_snapshots = vec![PaneSnapshot {
+        let mut render_snapshot = build_render_snapshot_from_mouse_frame(mouse_frame);
+        render_snapshot.pane_snapshots = mouse_frame
+            .mouse_panes
+            .iter()
+            .map(|mouse_pane| PaneSnapshot::from_empty_pane(mouse_pane.pane_id))
+            .collect();
+        *render_snapshot
+            .pane_snapshots
+            .iter_mut()
+            .find(|pane_snapshot| pane_snapshot.pane_id == pane_id)
+            .expect("the frame holds the pane") = PaneSnapshot {
             view_top_row_index: VIEW_TOP_ROW_INDEX,
             hyperlinks: terminal_state
                 .list_hyperlink_entries_for_rows(&grid_view.row_snapshots)
                 .into_iter()
                 .map(PaneHyperlink::from)
                 .collect(),
+            hyperlink_pane_number: NonZeroU32::new(1),
             terminal_grid_view: Some(grid_view),
             ..PaneSnapshot::from_empty_pane(pane_id)
-        }];
+        };
+        let mut client = build_test_client();
+        let mut screen = build_test_screen();
+        let mouse_frame =
+            commit_test_snapshot(&mut client, &mut screen, &render_snapshot, Instant::now());
         PaintedPane {
+            client,
+            screen,
             mouse_frame,
             render_snapshot,
-            predicted_echo: None,
             pane_id,
         }
+    }
+
+    /// Paint the frame again after `change` changed its panes.
+    fn repaint(&mut self, change: impl FnOnce(&mut Vec<PaneSnapshot>)) {
+        change(&mut self.render_snapshot.pane_snapshots);
+        self.mouse_frame = commit_test_snapshot(
+            &mut self.client,
+            &mut self.screen,
+            &self.render_snapshot,
+            Instant::now(),
+        );
     }
 
     /// The text around the cell `row_index`/`column_index` of the view.
     fn read_text(&self, row_index: u16, column_index: u16) -> Option<ClickedText> {
         read_clicked_text(
-            ShownFrame {
-                render_snapshot: &self.render_snapshot,
-                predicted_echo: self.predicted_echo.as_ref(),
-            },
+            self.screen.find_shown_frame().expect("the frame painted"),
             &self.mouse_frame,
             self.pane_id,
             GridPosition {
@@ -110,7 +146,7 @@ fn is_file_shown(printed_text: &str, column_index: u16, link_text: &str, file_na
     PaintedPane::from_printed_text(printed_text, PANE_COLUMN_COUNT)
         .read_text(0, column_index)
         .expect("the pane shows the cell")
-        .is_file_shown(link_text, file_name)
+        .is_file_shown(link_text, file_name, false)
 }
 
 /// `link_label` as an OSC 8 link to `uri`.
@@ -130,7 +166,7 @@ fn a_click_on_a_path_shows_its_file_from_the_first_folder_to_the_column() {
             )
         })
         .collect();
-    assert_eq!(shown_columns, (3..20).collect::<Vec<u16>>());
+    assert_eq!(shown_columns, (3..19).collect::<Vec<u16>>());
 }
 
 #[test]
@@ -138,7 +174,8 @@ fn a_printed_path_shows_its_file_only_whole_and_at_the_click() {
     for (printed_text, column_index, link_text, file_name, is_shown) in [
         ("./Makefile", 3, "./Makefile", "Makefile", true),
         ("(main.rs).", 1, "main.rs", "main.rs", true),
-        ("run.sh*", 0, "run.sh", "run.sh", true),
+        // The session reads no path from this text.
+        ("run.sh*", 0, "run.sh", "run.sh", false),
         ("a.rs a.rs", 5, "a.rs", "a.rs", true),
         // The session names another file, or a file by a text that is not here.
         ("report.pdf", 0, "report.pdf", "run.sh", false),
@@ -190,7 +227,12 @@ fn a_name_with_blanks_shows_its_file_and_a_part_of_it_shows_none() {
             true,
         ),
         ("'report.pdf'", "report.pdf", "report.pdf", true),
-        ("\"at report.pdf:3 in f\"", "report.pdf", "report.pdf", true),
+        (
+            "\"at report.pdf:3 in f\"",
+            "report.pdf",
+            "report.pdf",
+            false,
+        ),
         ("'my report.pdf'", "report.pdf", "report.pdf", false),
         ("'report.pdf old'", "report.pdf", "report.pdf", false),
         ("cat my\\ report.pdf", "report.pdf", "report.pdf", false),
@@ -276,15 +318,13 @@ fn a_link_shows_a_file_only_for_the_uri_that_the_frame_brought() {
     let mut painted_pane =
         PaintedPane::from_printed_text(&format_link(uri, "run.sh"), PANE_COLUMN_COUNT);
     let clicked_text = painted_pane.read_text(0, 0).expect("the cell shows");
-    assert!(clicked_text.is_file_shown(uri, "run.sh"));
-    assert!(!clicked_text.is_file_shown("file:///home/run.sh", "run.sh"));
-    assert!(!clicked_text.is_file_shown("run.sh", "run.sh"));
+    assert!(clicked_text.is_file_shown(uri, "run.sh", false));
+    assert!(!clicked_text.is_file_shown("file:///home/run.sh", "run.sh", false));
+    assert!(!clicked_text.is_file_shown("run.sh", "run.sh", false));
 
-    painted_pane.render_snapshot.pane_snapshots[0]
-        .hyperlinks
-        .clear();
+    painted_pane.repaint(|pane_snapshots| pane_snapshots[0].hyperlinks.clear());
     let clicked_text = painted_pane.read_text(0, 0).expect("the cell shows");
-    assert!(!clicked_text.is_file_shown(uri, "run.sh"));
+    assert!(!clicked_text.is_file_shown(uri, "run.sh", false));
 }
 
 #[test]
@@ -321,7 +361,7 @@ fn a_name_over_a_soft_wrap_and_a_name_of_wide_glyphs_show_their_files() {
         assert!(wrapped_pane
             .read_text(row_index, column_index)
             .expect("the cell shows")
-            .is_file_shown("src/deep/main.rs", "main.rs"));
+            .is_file_shown("src/deep/main.rs", "main.rs", false));
     }
     // The second glyph does not fit in the last column of the first row.
     let wide_pane = PaintedPane::from_printed_text("aメモ.txt\r\nb", 4);
@@ -330,7 +370,7 @@ fn a_name_over_a_soft_wrap_and_a_name_of_wide_glyphs_show_their_files() {
             wide_pane
                 .read_text(row_index, column_index)
                 .expect("the cell shows")
-                .is_file_shown("aメモ.txt", "aメモ.txt"),
+                .is_file_shown("aメモ.txt", "aメモ.txt", false),
             "row {row_index}, column {column_index}"
         );
     }
@@ -343,7 +383,7 @@ fn a_line_that_starts_above_the_view_reads_from_the_first_row_of_the_view() {
     let painted_pane = PaintedPane::from_printed_text(&long_path, 10);
     let clicked_text = painted_pane.read_text(8, 5).expect("the cell shows");
     assert_eq!(clicked_text.text, long_path[10..]);
-    assert!(!clicked_text.is_file_shown(&long_path, "main.rs"));
+    assert!(!clicked_text.is_file_shown(&long_path, "main.rs", false));
 }
 
 #[test]
@@ -358,18 +398,29 @@ fn a_cell_that_the_frame_does_not_show_ends_the_text() {
         tiled_pane_id,
     );
     let covered_pane = PaintedPane::from_mouse_frame(
-        floating_frame,
+        &floating_frame,
         tiled_pane_id,
         &format!("\r\n\r\n\r\n\r\n  run.sh.pdf{}/end.rs", " ".repeat(40)),
         PANE_COLUMN_COUNT,
     );
     let clicked_text = covered_pane.read_text(4, 2).expect("the cell shows");
     assert_eq!(clicked_text.text, "  run.sh.");
-    assert!(!clicked_text.is_file_shown("run.sh.pdf", "run.sh.pdf"));
+    assert!(!clicked_text.is_file_shown("run.sh.pdf", "run.sh.pdf", false));
     assert_eq!(covered_pane.read_text(4, 9), None);
     let clicked_text = covered_pane.read_text(4, 53).expect("the cell shows");
     assert_eq!(clicked_text.text.trim_end(), "   /end.rs");
     assert_eq!(clicked_text.clicked_byte_index, 4);
+
+    // The floating pane covers the second half of `メ` alone.
+    let half_covered_pane = PaintedPane::from_mouse_frame(
+        &floating_frame,
+        tiled_pane_id,
+        "\r\n\r\n\r\n\r\n  run.shメ",
+        PANE_COLUMN_COUNT,
+    );
+    let clicked_text = half_covered_pane.read_text(4, 2).expect("the cell shows");
+    assert_eq!(clicked_text.text, "  run.sh");
+    assert_eq!(half_covered_pane.read_text(4, 8), None);
 
     // A grid wider than the pane's content shows its first 78 columns.
     let cut_pane = PaintedPane::from_printed_text(&format!("{}run.sh.pdf", " ".repeat(72)), 90);
@@ -399,39 +450,270 @@ fn text_under_an_image_shows_no_file() {
         anchor: (0, 0),
     });
     // Six columns of one row.
-    painted_pane.render_snapshot.pane_snapshots[0].image_placement_snapshots = vec![
-        ImagePlacementSnapshot::from_image_record(1, image_record, (0, 0), 6, 1)
-            .expect("the image placement is valid"),
-    ];
+    painted_pane.repaint(|pane_snapshots| {
+        pane_snapshots[0].image_placement_snapshots = vec![
+            ImagePlacementSnapshot::from_image_record(1, image_record, (0, 0), 6, 1)
+                .expect("the image placement is valid"),
+        ];
+    });
     assert_eq!(painted_pane.read_text(0, 0), None);
     assert_eq!(painted_pane.read_text(0, 5), None);
     assert!(painted_pane
         .read_text(0, 7)
         .expect("the cell shows")
-        .is_file_shown("a.rs", "a.rs"));
+        .is_file_shown("a.rs", "a.rs", false));
 }
 
 #[test]
 fn keys_drawn_before_their_frame_are_part_of_the_text() {
     let mut painted_pane = PaintedPane::from_printed_text("cat run.sh", PANE_COLUMN_COUNT);
-    painted_pane.predicted_echo = Some(PredictedEcho::build_for_test(
+    painted_pane.screen.predicted_echo = Some(PredictedEcho::build_for_test(
         painted_pane.pane_id,
         Point { column: 10, row: 0 },
         ".pdf",
     ));
+    painted_pane.repaint(|_| {});
     let clicked_text = painted_pane.read_text(0, 4).expect("the cell shows");
     assert_eq!(clicked_text.text.trim_end(), "cat run.sh.pdf");
-    assert!(!clicked_text.is_file_shown("run.sh", "run.sh"));
+    assert!(!clicked_text.is_file_shown("run.sh", "run.sh", false));
 }
 
 #[test]
 fn a_pane_and_a_row_that_the_frame_does_not_hold_give_no_text() {
     let mut painted_pane = PaintedPane::from_printed_text("run.sh", PANE_COLUMN_COUNT);
     assert_eq!(painted_pane.read_text(PANE_ROW_COUNT + 20, 0), None);
-    painted_pane.render_snapshot.pane_snapshots[0].view_top_row_index = VIEW_TOP_ROW_INDEX + 1;
+    painted_pane.repaint(|pane_snapshots| {
+        pane_snapshots[0].view_top_row_index = VIEW_TOP_ROW_INDEX + 1;
+    });
     assert_eq!(painted_pane.read_text(0, 0), None);
-    painted_pane.render_snapshot.pane_snapshots[0].terminal_grid_view = None;
+    painted_pane.repaint(|pane_snapshots| pane_snapshots[0].terminal_grid_view = None);
     assert_eq!(painted_pane.read_text(1, 0), None);
-    painted_pane.render_snapshot.pane_snapshots.clear();
+    painted_pane.repaint(Vec::clear);
     assert_eq!(painted_pane.read_text(1, 0), None);
+}
+
+/// The session minimized the floating pane, and the screen still draws it on its
+/// way to the tray. The tiled pane under it holds `run.sh.pdf` at the click.
+#[test]
+fn text_under_a_floating_pane_that_slides_to_the_tray_shows_no_file() {
+    let tiled_pane_id = PaneId::new();
+    let floating_frame = build_floating_mouse_frame(
+        build_plain_mouse_pane(tiled_pane_id),
+        build_plain_mouse_pane(PaneId::new()),
+        false,
+        tiled_pane_id,
+    );
+    let mut painted_pane = PaintedPane::from_mouse_frame(
+        &floating_frame,
+        tiled_pane_id,
+        &format!("\r\n\r\n\r\n\r\n{}run.sh.pdf", " ".repeat(12)),
+        PANE_COLUMN_COUNT,
+    );
+    let session_snapshot = &mut painted_pane.render_snapshot.session_snapshot;
+    session_snapshot.floating_pane_slots.clear();
+    for floating_pane in &mut session_snapshot.floating_panes {
+        *floating_pane = FloatingPane::Minimized {
+            floating_pane_id: floating_pane.get_floating_pane_id(),
+            pane_id: floating_pane.get_pane_id(),
+            pane_title: None,
+            pane_count: NonZeroUsize::MIN,
+            is_waiting: false,
+        };
+    }
+
+    painted_pane.repaint(|_| {});
+
+    assert_eq!(
+        painted_pane
+            .mouse_frame
+            .session_snapshot
+            .floating_pane_slots,
+        Vec::new(),
+        "the pointer already reaches the tiled pane"
+    );
+    assert_eq!(painted_pane.read_text(4, 12), None);
+}
+
+#[test]
+fn a_glyph_that_is_not_drawn_as_the_session_holds_it_ends_the_text() {
+    // The second half of `メ` is past the last column of the pane's content.
+    let clipped_pane = PaintedPane::from_printed_text(&format!("{}run.shメ", " ".repeat(71)), 90);
+    let clicked_text = clipped_pane.read_text(0, 71).expect("the cell shows");
+    assert_eq!(clicked_text.text.trim_start(), "run.sh");
+    assert_eq!(clipped_pane.read_text(0, 77), None);
+
+    // Blank cells stand where the frame had the name.
+    let mut covered_pane = PaintedPane::from_printed_text("run.sh a.rs", PANE_COLUMN_COUNT);
+    covered_pane
+        .screen
+        .paint_driver
+        .draw_frame(TEST_VIEWPORT_SIZE, None, |_, _| None)
+        .expect("a blank frame draws");
+    assert_eq!(covered_pane.read_text(0, 0), None);
+}
+
+#[test]
+fn a_screen_that_does_not_hold_the_last_frame_gives_no_shown_frame() {
+    let mut painted_pane = PaintedPane::from_printed_text("run.sh", PANE_COLUMN_COUNT);
+    assert!(painted_pane.screen.find_shown_frame().is_some());
+    painted_pane.screen.paint_driver.mark_shown_screen_unknown();
+    assert!(painted_pane.screen.find_shown_frame().is_none());
+    assert!(build_test_screen().find_shown_frame().is_none());
+}
+
+#[test]
+fn a_part_of_a_longer_text_shows_no_file_and_the_whole_text_shows_its_file() {
+    for (printed_text, clicked_text, link_text, file_name, is_shown) in [
+        (
+            "\"my report.pdf draft\"",
+            "report",
+            "report.pdf",
+            "report.pdf",
+            false,
+        ),
+        (
+            "\"my report.pdf draft\"",
+            "report",
+            "my report.pdf draft",
+            "my report.pdf draft",
+            true,
+        ),
+        (
+            "b'my report.pdf draft'",
+            "report",
+            "report.pdf",
+            "report.pdf",
+            false,
+        ),
+        (
+            "/tmp/'my report.pdf'",
+            "report",
+            "my report.pdf",
+            "my report.pdf",
+            false,
+        ),
+        (
+            "my report.pdf old'",
+            "report",
+            "report.pdf",
+            "report.pdf",
+            false,
+        ),
+        (
+            "'my report.pdf':42:7",
+            "42",
+            "my report.pdf",
+            "my report.pdf",
+            true,
+        ),
+        (
+            "'my report.pdf' x",
+            " report",
+            "my report.pdf",
+            "my report.pdf",
+            true,
+        ),
+        (
+            "\"report.pdf \"",
+            "report",
+            "report.pdf ",
+            "report.pdf ",
+            true,
+        ),
+        (
+            "\"report.pdf \"",
+            "report",
+            "report.pdf",
+            "report.pdf",
+            false,
+        ),
+        ("it's.pdf", "s.", "s.pdf", "s.pdf", false),
+        // In quotes the `\` is a character of the folder's name.
+        (
+            "'/tmp/my\\ folder/report.pdf'",
+            "report",
+            "/tmp/my\\ folder/report.pdf",
+            "report.pdf",
+            true,
+        ),
+        (
+            "old\\\\ report.pdf",
+            "report",
+            "report.pdf",
+            "report.pdf",
+            true,
+        ),
+        ("my\\ notes\\!", "notes", "my\\ notes\\!", "my notes!", true),
+        ("my\\ notes\\!", "notes", "my\\ notes\\", "my notes", false),
+        ("a\\(1\\).md", "a", "a\\(1\\).md", "a(1).md", true),
+        // A plain URL shows a file only when it ends in the whole name.
+        (
+            "file:///tmp/run.sh",
+            "run",
+            "file:///tmp/run.sh",
+            "run.sh",
+            true,
+        ),
+        (
+            "file:///tmp/run.sh",
+            "run",
+            "file:///tmp/run.sh",
+            "un.sh",
+            false,
+        ),
+        (
+            "file:///tmp/run.sh日",
+            "run",
+            "file:///tmp/run.sh",
+            "run.sh",
+            false,
+        ),
+    ] {
+        let clicked_byte_index = printed_text.find(clicked_text).expect("the text is there");
+        assert_eq!(
+            is_file_shown(
+                printed_text,
+                u16::try_from(clicked_byte_index).expect("a column of one row"),
+                link_text,
+                file_name
+            ),
+            is_shown,
+            "{file_name:?} from {link_text:?} in {printed_text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_link_shows_its_file_when_its_whole_text_is_the_name() {
+    let uri = "file:///tmp/a";
+    for (text_before, link_label, text_after, clicked_column, file_name, is_shown) in [
+        ("", "my report.pdf", "", 3, "my report.pdf", true),
+        ("", "my report.pdf", " 4 KB", 0, "my report.pdf", true),
+        ("", "/a b/my report.pdf", "", 6, "my report.pdf", true),
+        ("'", "my report.pdf", "'", 3, "my report.pdf", true),
+        ("", "'my report.pdf'", "", 3, "my report.pdf", true),
+        ("", "my\\ report.pdf", "", 3, "my report.pdf", true),
+        ("", "Makefile", "", 0, "Makefile", true),
+        // The label is a longer text than the name.
+        ("", "my report.pdf draft", "", 3, "my report.pdf", false),
+        ("", "\"my report.pdf draft\"", "", 4, "report.pdf", false),
+        ("\"", "my report.pdf", " draft\"", 3, "my report.pdf", false),
+        ("", "my report.pdf", ".sh", 0, "my report.pdf", false),
+    ] {
+        let printed_text = format!("{text_before}{}{text_after}", format_link(uri, link_label));
+        let link_column = u16::try_from(text_before.len()).expect("a column of one row");
+        assert_eq!(
+            is_file_shown(&printed_text, link_column + clicked_column, uri, file_name),
+            is_shown,
+            "{file_name:?} in {text_before:?} {link_label:?} {text_after:?}"
+        );
+    }
+}
+
+#[test]
+fn a_path_of_a_windows_session_is_read_as_a_windows_path() {
+    let painted_pane = PaintedPane::from_printed_text("C:\\src\\main.rs:42", PANE_COLUMN_COUNT);
+    let clicked_text = painted_pane.read_text(0, 8).expect("the cell shows");
+    assert!(clicked_text.is_file_shown("C:\\src\\main.rs", "main.rs", true));
+    assert!(!clicked_text.is_file_shown("C:\\src\\main.rs", "main.rs", false));
 }

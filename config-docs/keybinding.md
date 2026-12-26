@@ -796,7 +796,8 @@ toast takes no key, so a key typed for the pane never answers it. A question
 stays in the center until it is answered, its sender stops, or `koshi.kdl` answers it. The center holds 256 notifications, and a full
 center removes its oldest notification that asks no question. At most 255 of
 them ask a question. While 255 questions wait, a new download is declined with
-`255 questions wait in this terminal`, and a new request that asks is refused.
+`255 questions wait in this terminal`. A new request that asks is refused, and
+a notification names it.
 Opening the center removes every toast. A notification that arrives while the
 center is open shows no toast.
 

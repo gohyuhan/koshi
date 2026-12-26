@@ -401,7 +401,7 @@ impl ViewerOpenRequests {
                 uplink,
                 open_on_viewer_request_id,
                 first_target,
-                ViewerOpenRefusal::OpenFailed,
+                ViewerOpenRefusal::QuestionLimitReached,
             );
             return;
         }

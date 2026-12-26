@@ -3933,6 +3933,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::SessionFolderUnavailable,
         ViewerOpenRefusal::ForwardUnavailable,
         ViewerOpenRefusal::InvalidPathNames,
+        ViewerOpenRefusal::QuestionLimitReached,
     ];
 
     for refusal in refusal_reasons {
@@ -4043,6 +4044,7 @@ fn clipboard_read_refusal_reasons_all_survive_a_round_trip() {
         ClipboardReadRefusal::ReplyTooLarge {
             maximum_reply_byte_count: 16_777_216,
         },
+        ClipboardReadRefusal::QuestionLimitReached,
     ];
 
     for refusal in refusal_reasons {

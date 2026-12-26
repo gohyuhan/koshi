@@ -13,7 +13,8 @@
 //! 4. A key press, a paste, another press, a wheel tick, or the pointer leaving
 //!    the pressed cell with the button held sends the pile first. So do
 //!    [`LINK_ANSWER_WAIT_DURATION`] with no answer and a `Resync`. An answer
-//!    that arrives after that changes nothing.
+//!    that arrives after that changes nothing. Another press with Ctrl then asks
+//!    the session by itself.
 //!
 //! Only a terminal attached from another machine with a grant for the whole
 //! session machine looks a click up.
@@ -25,6 +26,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::command::GridPosition;
+use koshi_core::geometry::Point;
 use koshi_core::ids::PaneId;
 use koshi_core::key::KeyEventKind;
 use koshi_core::mouse::{MouseInput, MouseKind};
@@ -53,8 +55,8 @@ const LINK_ANSWER_WAIT_DURATION: Duration = Duration::from_secs(5);
 pub(super) struct WaitingLinkClick {
     /// The `request_id` of the `FindPaneLink`.
     request_id: u64,
-    /// The press.
-    pressed_mouse_input: MouseInput,
+    /// The screen cell of the press.
+    pressed_position: Point,
     /// The text that this terminal showed at the press, or `None` when it
     /// showed no text there.
     clicked_text: Option<ClickedText>,
@@ -82,15 +84,15 @@ impl ClickedFile {
 }
 
 impl Uplink {
-    /// Ask the session for the link at `grid_position` in `pane_id`, and make
-    /// `pressed_mouse_input` the click that waits for the answer. `clicked_text`
-    /// is the text that this terminal shows there.
+    /// Ask the session for the link at `grid_position` in `pane_id`, and make the
+    /// press on the screen cell `pressed_position` the click that waits for the
+    /// answer. `clicked_text` is the text that this terminal shows there.
     pub(super) fn send_link_click(
         &mut self,
         pane_id: PaneId,
         grid_position: GridPosition,
         clicked_text: Option<ClickedText>,
-        pressed_mouse_input: MouseInput,
+        pressed_position: Point,
         current_time: Instant,
     ) {
         let request_id = self.send_request(IpcRequestKind::FindPaneLink {
@@ -100,25 +102,22 @@ impl Uplink {
         });
         self.waiting_link_click = Some(WaitingLinkClick {
             request_id,
-            pressed_mouse_input,
+            pressed_position,
             clicked_text,
             gives_up_at: current_time + LINK_ANSWER_WAIT_DURATION,
         });
     }
 
-    /// Whether a click waits and `mouse_input` ends the wait: a wheel tick, a
-    /// press other than the same Ctrl+click on the same cell again, or a drag
-    /// or a release in another cell.
+    /// Whether a click waits and `mouse_input` ends the wait: a press, a wheel
+    /// tick, or a drag or a release in another cell.
     pub(super) fn is_link_click_ended_by_mouse(&self, mouse_input: MouseInput) -> bool {
         let Some(waiting_link_click) = &self.waiting_link_click else {
             return false;
         };
-        let pressed_mouse_input = waiting_link_click.pressed_mouse_input;
         match mouse_input.mouse_kind {
-            MouseKind::Press(_) => mouse_input != pressed_mouse_input,
-            MouseKind::Scroll(_) => true,
+            MouseKind::Press(_) | MouseKind::Scroll(_) => true,
             MouseKind::Drag(_) | MouseKind::Release(_) => {
-                mouse_input.position != pressed_mouse_input.position
+                mouse_input.position != waiting_link_click.pressed_position
             }
             MouseKind::Motion => false,
         }
@@ -157,7 +156,9 @@ impl Uplink {
         };
         let is_name_shown = match (&waiting_link_click.clicked_text, path_names.last()) {
             (Some(clicked_text), Some(file_name)) => {
-                clicked_text.is_file_shown(&link_text, file_name)
+                let has_windows_paths = parse_session_path(&file_uri)
+                    .is_some_and(|(_, os_family)| os_family == OsFamily::Windows);
+                clicked_text.is_file_shown(&link_text, file_name, has_windows_paths)
             }
             _ => false,
         };

@@ -37,7 +37,7 @@ use crate::mouse::{
     build_focus_pane_action, build_frame_layout_without_keybinding_hint_popup,
     build_frame_layout_without_overlays, MouseAction,
 };
-use crate::notification_history::NotificationTakeError;
+use crate::notification_history::{format_waiting_questions_text, NotificationTakeError};
 use crate::notification_toast::ToastTiming;
 use crate::{Client, ClipboardReadAnswer, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
 
@@ -325,6 +325,23 @@ impl Client {
         std::mem::take(&mut self.queued_download_answers)
     }
 
+    /// Post a warning, arriving at `created_at`, that the question
+    /// `question_text` found no place.
+    ///
+    /// Example: `p3 on desk asks to read your clipboard, and koshi could not ask
+    /// you: 255 questions wait in this terminal`.
+    fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
+        self.post_core_notification(
+            NotificationSeverity::Warning,
+            &format!(
+                "{question_text}, and koshi could not ask you: {}",
+                format_waiting_questions_text()
+            ),
+            NonZeroU32::MIN,
+            created_at,
+        );
+    }
+
     /// Post `text` from koshi at `Info` to this viewer's own queue as the
     /// question about the open request `open_on_viewer_request_id`, arriving
     /// at `created_at`, with `Always` when `can_trust_url_scheme`
@@ -332,7 +349,8 @@ impl Client {
     /// The entry queues a toast preview while toasts are on and the center is
     /// closed.
     ///
-    /// Returns `false`, and posts nothing, while
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
     /// entries ask a question.
     #[must_use]
@@ -344,13 +362,17 @@ impl Client {
         created_at: SystemTime,
     ) -> bool {
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_open_request_entry(
+        let is_question_posted = self.notification_history.post_open_request_entry(
             text,
             open_on_viewer_request_id,
             can_trust_url_scheme,
             created_at,
             should_show_toasts,
-        )
+        );
+        if !is_question_posted {
+            self.post_unasked_question(text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the open request
@@ -371,7 +393,8 @@ impl Client {
     /// `viewer_socket_request_id` from `server_reference` for `variable_name`
     /// on `pane_id`.
     ///
-    /// Returns `false`, and posts nothing, while
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
     /// entries ask a question.
     #[must_use]
@@ -394,13 +417,17 @@ impl Client {
             )
         };
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_viewer_socket_request_entry(
+        let is_question_posted = self.notification_history.post_viewer_socket_request_entry(
             &text,
             viewer_socket_request_id,
             server_reference,
             created_at,
             should_show_toasts,
-        )
+        );
+        if !is_question_posted {
+            self.post_unasked_question(&text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the viewer socket request
@@ -422,7 +449,8 @@ impl Client {
     /// Post the question about the clipboard read request
     /// `clipboard_read_request_id` for `pane_id` on `server_reference`.
     ///
-    /// Returns `false`, and posts nothing, while
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
     /// entries ask a question.
     #[must_use]
@@ -436,12 +464,16 @@ impl Client {
         let pane_label = pane_id.format_short_label();
         let text = format!("{pane_label} on {server_reference} asks to read your clipboard");
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history.post_clipboard_read_request_entry(
+        let is_question_posted = self.notification_history.post_clipboard_read_request_entry(
             &text,
             clipboard_read_request_id,
             created_at,
             should_show_toasts,
-        )
+        );
+        if !is_question_posted {
+            self.post_unasked_question(&text, created_at);
+        }
+        is_question_posted
     }
 
     /// Remove the entry that asks about the clipboard read request

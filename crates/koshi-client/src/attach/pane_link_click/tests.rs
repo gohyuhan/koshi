@@ -18,20 +18,20 @@ use koshi_ipc::protocol::{
 };
 use koshi_renderer::snapshot::{MouseFrame, MousePane, PaneSnapshot, RenderSnapshot};
 use koshi_test_support::fixtures::build_fixed_epoch_notification_queue;
+use ratatui::backend::TestBackend;
 
 use super::clicked_text::tests::build_printed_grid_view;
-use super::clicked_text::ShownFrame;
 use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
 use crate::attach::tests::{
     build_input_incoming, build_joined_answer, build_plain_chord, build_saved_remote_home,
     build_session_event_incoming, build_test_screen, build_test_server_handle, build_test_uplink,
-    TEXT_ONLY_ATTACH_SETTINGS,
+    commit_test_snapshot, TEXT_ONLY_ATTACH_SETTINGS,
 };
 use crate::attach::viewer_open_request::ViewerOpenTargetOpener;
 use crate::attach::{
     build_incoming_channel, handle_terminal_input_event, run_attachment_with_host_tools, terminal,
-    AttachmentEnding, Home, Incoming, UplinkWriter,
+    AttachmentEnding, Home, Incoming, Screen, UplinkWriter,
 };
 use crate::mouse::tests::{
     build_mouse_frame, build_plain_mouse_pane, build_render_snapshot_from_mouse_frame,
@@ -58,7 +58,8 @@ struct LinkClickTest {
     uplink: Uplink,
     request_receiver: Receiver<IpcRequest>,
     mouse_frame: MouseFrame,
-    render_snapshot: RenderSnapshot,
+    /// The terminal's screen after it painted that frame.
+    screen: Screen<TestBackend>,
     pending_mouse_actions: Vec<MouseAction>,
 }
 
@@ -96,14 +97,27 @@ impl LinkClickTest {
         let mut uplink = build_test_uplink(request_sender);
         uplink.can_find_pane_links = true;
         let mouse_frame = build_mouse_frame(&mouse_panes, Some(mouse_panes[0].pane_id));
-        LinkClickTest {
+        let mut link_click_test = LinkClickTest {
             client: build_test_client(),
             uplink,
             request_receiver,
-            render_snapshot: build_shown_snapshot(&mouse_frame, shown_text),
+            screen: build_test_screen(),
             mouse_frame,
             pending_mouse_actions: Vec::new(),
-        }
+        };
+        link_click_test.paint_text(shown_text);
+        link_click_test
+    }
+
+    /// Paint a frame whose focused pane shows `shown_text`.
+    fn paint_text(&mut self, shown_text: &str) {
+        let render_snapshot = build_shown_snapshot(&self.mouse_frame, shown_text);
+        self.mouse_frame = commit_test_snapshot(
+            &mut self.client,
+            &mut self.screen,
+            &render_snapshot,
+            Instant::now(),
+        );
     }
 
     fn get_focused_pane_id(&self) -> PaneId {
@@ -125,10 +139,7 @@ impl LinkClickTest {
             &mut self.uplink,
             &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
             Some(&self.mouse_frame),
-            Some(ShownFrame {
-                render_snapshot: &self.render_snapshot,
-                predicted_echo: None,
-            }),
+            self.screen.find_shown_frame(),
             TerminalInput {
                 runtime_events: vec![runtime_event],
                 read_stamp: build_input_read_stamp(Instant::now()),
@@ -352,8 +363,6 @@ fn the_rest_of_the_click_and_a_key_release_keep_the_wait() {
         MouseKind::Drag(MouseButton::Left),
         MouseKind::Release(MouseButton::Left),
         MouseKind::Motion,
-        MouseKind::Press(MouseButton::Left),
-        MouseKind::Release(MouseButton::Left),
     ] {
         link_click_test.handle_mouse(MouseInput {
             mouse_kind,
@@ -379,6 +388,51 @@ fn the_rest_of_the_click_and_a_key_release_keep_the_wait() {
         "a key release sends no held click"
     );
     assert!(link_click_test.uplink.waiting_link_click.is_some());
+}
+
+/// The first click goes to the program, and its late answer opens nothing.
+#[test]
+fn a_second_ctrl_click_on_the_same_cell_sends_the_first_and_asks_by_itself() {
+    let mut link_click_test = LinkClickTest::new();
+    let link_click = link_click_test.build_link_click();
+    link_click_test.handle_mouse(link_click);
+    let first_request_id = link_click_test
+        .request_receiver
+        .try_recv()
+        .expect("the first link lookup")
+        .request_id;
+    link_click_test.handle_mouse(MouseInput {
+        mouse_kind: MouseKind::Release(MouseButton::Left),
+        ..link_click
+    });
+
+    link_click_test.handle_mouse(link_click);
+
+    let sent_requests: Vec<IpcRequest> = link_click_test.request_receiver.try_iter().collect();
+    assert_eq!(sent_requests.len(), 2);
+    assert_eq!(
+        sent_requests[0].request_kind,
+        IpcRequestKind::Mouse(vec![
+            link_click_test.build_forwarded_press(),
+            build_forwarded_click_part(
+                link_click_test.get_focused_pane_id(),
+                MouseKind::Release(MouseButton::Left),
+            ),
+        ])
+    );
+    assert!(matches!(
+        sent_requests[1].request_kind,
+        IpcRequestKind::FindPaneLink { .. }
+    ));
+    let uplink = &mut link_click_test.uplink;
+    assert_eq!(
+        uplink.take_clicked_file(first_request_id, build_source_file_link()),
+        None
+    );
+    assert_eq!(
+        uplink.take_clicked_file(sent_requests[1].request_id, build_source_file_link()),
+        Some(build_source_clicked_file())
+    );
 }
 
 #[test]
@@ -479,8 +533,7 @@ fn a_file_is_shown_only_by_the_text_of_the_frame_that_was_clicked() {
         let mut link_click_test = LinkClickTest::from_shown_text(shown_text);
         link_click_test.handle_mouse(link_click_test.build_link_click());
         // A frame painted after the click changes nothing.
-        link_click_test.render_snapshot =
-            build_shown_snapshot(&link_click_test.mouse_frame, "\r\n/tmp/run.sh");
+        link_click_test.paint_text("\r\n/tmp/run.sh");
         let request_id = link_click_test
             .request_receiver
             .try_recv()
@@ -510,7 +563,7 @@ fn a_click_with_no_painted_frame_shows_no_file() {
             column_index: 0,
         },
         None,
-        link_click,
+        link_click.position,
         Instant::now(),
     );
     let request_id = link_click_test
@@ -542,7 +595,13 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
     let uplink = &mut link_click_test.uplink;
     assert_eq!(uplink.compute_next_link_click_wakeup(pressed_at), None);
 
-    uplink.send_link_click(pane_id, grid_position, None, link_click, pressed_at);
+    uplink.send_link_click(
+        pane_id,
+        grid_position,
+        None,
+        link_click.position,
+        pressed_at,
+    );
     assert_eq!(
         uplink.compute_next_link_click_wakeup(pressed_at),
         Some(LINK_ANSWER_WAIT_DURATION)
@@ -552,7 +611,13 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
     uplink.expire_link_click(pressed_at + LINK_ANSWER_WAIT_DURATION);
     assert!(uplink.waiting_link_click.is_none());
 
-    uplink.send_link_click(pane_id, grid_position, None, link_click, pressed_at);
+    uplink.send_link_click(
+        pane_id,
+        grid_position,
+        None,
+        link_click.position,
+        pressed_at,
+    );
     uplink.start_connection(
         UplinkWriter::from_request_sender(mpsc::channel().0),
         None,
@@ -670,7 +735,6 @@ fn run_attachment_with_pane(
         mut uplink,
         request_receiver,
         mouse_frame,
-        render_snapshot,
         ..
     } = LinkClickTest::new();
     let pane_id = mouse_frame.mouse_panes[0].pane_id;
@@ -680,7 +744,7 @@ fn run_attachment_with_pane(
         modifier_flags: BindingModifierFlags::CTRL,
     };
     let mut screen = build_test_screen();
-    screen.pending_snapshot = Some(render_snapshot);
+    screen.pending_snapshot = Some(build_shown_snapshot(&mouse_frame, SHOWN_SOURCE_TEXT));
     let desk_home = build_saved_remote_home(Some("desk"), &["desk.invalid:7654"], "ab");
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let feeding_sender = incoming_sender.clone();

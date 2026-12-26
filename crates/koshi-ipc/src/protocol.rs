@@ -1715,6 +1715,9 @@ pub enum ViewerOpenRefusal {
     /// The person at the receiving terminal answered the open question with
     /// `Deny`.
     DeclinedByViewer,
+    /// The receiving terminal holds the most questions it keeps, and could not
+    /// ask one more.
+    QuestionLimitReached,
 }
 
 /// The scheme of `url_text`: the text before its first `:`, when that text
@@ -1779,6 +1782,9 @@ pub enum ClipboardReadRefusal {
         /// The most bytes one IPC reply frame may carry.
         maximum_reply_byte_count: usize,
     },
+    /// The receiving terminal holds the most questions it keeps, and could not
+    /// ask one more.
+    QuestionLimitReached,
 }
 
 /// Why a stand-in clipboard tool copy did not reach a terminal.

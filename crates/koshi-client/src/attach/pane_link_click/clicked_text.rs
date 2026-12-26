@@ -1,8 +1,9 @@
 //! The text that this terminal shows around a clicked cell, and whether that text
 //! names a file.
 //!
-//! The text comes from the frame this terminal painted last, so it is what the
-//! person saw at the click. The session's answer never changes it.
+//! The text comes from the cells on the terminal, so it is what the person saw at
+//! the click. The session's answer never changes it. A path in it is read as the
+//! session reads one ([`list_file_paths_at`]).
 //!
 //! Example: the pane shows `src/main.rs:42: error`, and the click is on `main`.
 //! The text names the file `main.rs` that the session read from `src/main.rs`. It
@@ -16,25 +17,29 @@ use koshi_core::geometry::{Point, Rect};
 use koshi_core::ids::PaneId;
 use koshi_core::text::remove_refused_characters;
 use koshi_ipc::transfer::OsFamily;
-use koshi_renderer::hit_test::{find_pane_content_rect, resolve_hit_region, HitRegion};
-use koshi_renderer::snapshot::{FrameLayout, GridView, MouseFrame, PaneSnapshot, RenderSnapshot};
+use koshi_renderer::hit_test::find_pane_content_rect;
+use koshi_renderer::snapshot::{GridView, MouseFrame, PaneSnapshot, RenderSnapshot};
 use koshi_terminal::grid::state::RowEnd;
+use koshi_terminal::selection::link_text::{
+    find_url_at, is_part_of_longer_text, list_file_paths_at,
+};
 use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
 use koshi_terminal::style::Style;
+use ratatui::buffer::Buffer;
 
-use crate::attach::local_echo::PredictedEcho;
 use crate::paste_classifier::{format_quoted_path, WordQuoting};
+use crate::terminal::get_drawn_glyph;
 
 #[cfg(test)]
 pub(super) mod tests;
 
-/// The content of the frame this terminal painted last.
+/// The frame on the terminal.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::attach) struct ShownFrame<'a> {
-    /// The session's frame.
+    /// The frame the cells were drawn from.
     pub(in crate::attach) render_snapshot: &'a RenderSnapshot,
-    /// What the paint drew over it for keys the session had not answered.
-    pub(in crate::attach) predicted_echo: Option<&'a PredictedEcho>,
+    /// The cells on the terminal.
+    pub(in crate::attach) shown_buffer: &'a Buffer,
 }
 
 /// The text shown around one clicked cell of a pane.
@@ -63,39 +68,36 @@ enum ClickedLink {
     UnknownUri,
 }
 
-/// One pane of a painted frame, with what decides which of its cells show.
+/// One pane of the frame on the terminal, with what decides which of its cells
+/// show.
 struct ShownPane<'a> {
     pane_snapshot: &'a PaneSnapshot,
     grid_view: &'a GridView,
-    frame_layout: FrameLayout<'a>,
     /// Where the pane's content sits on the screen.
     content_rect: Rect,
+    /// The cells on the terminal.
+    shown_buffer: &'a Buffer,
 }
 
 /// The text that `shown_frame` shows around the cell `grid_position` of
-/// `pane_id`. `mouse_frame` holds the layout of the same paint. `None` when that
-/// paint does not show the cell.
+/// `pane_id`. `mouse_frame` is the frame whose layout gave the cell under the
+/// pointer. `None` when the terminal does not show the cell there.
 pub(in crate::attach) fn read_clicked_text(
     shown_frame: ShownFrame<'_>,
     mouse_frame: &MouseFrame,
     pane_id: PaneId,
     grid_position: GridPosition,
 ) -> Option<ClickedText> {
-    let echoed_snapshot = shown_frame.predicted_echo.and_then(|predicted_echo| {
-        predicted_echo.build_echoed_snapshot(shown_frame.render_snapshot)
-    });
-    let pane_snapshot = echoed_snapshot
-        .as_ref()
-        .unwrap_or(shown_frame.render_snapshot)
+    let pane_snapshot = shown_frame
+        .render_snapshot
         .pane_snapshots
         .iter()
         .find(|pane_snapshot| pane_snapshot.pane_id == pane_id)?;
-    let frame_layout = mouse_frame.build_frame_layout();
     let shown_pane = ShownPane {
         pane_snapshot,
         grid_view: pane_snapshot.terminal_grid_view.as_ref()?,
-        content_rect: find_pane_content_rect(frame_layout.clone(), pane_id)?,
-        frame_layout,
+        content_rect: find_pane_content_rect(mouse_frame.build_frame_layout(), pane_id)?,
+        shown_buffer: shown_frame.shown_buffer,
     };
     let clicked_row_index = grid_position
         .row_index
@@ -223,13 +225,12 @@ impl ShownPane<'_> {
     }
 
     /// Whether the terminal shows the cell's own text: the cell is inside the
-    /// pane's content, and no floating pane, no part of koshi and no image
-    /// covers it.
+    /// pane's content, no image of the pane covers it, and the glyph on the
+    /// terminal at its place is the text of the cell.
+    ///
+    /// Example: a cell under a floating pane or a tooltip shows another glyph, and
+    /// so does a wide glyph with one half past the pane's last column.
     fn is_cell_shown(&self, row_index: u16, column_index: u16) -> bool {
-        let screen_point = Point {
-            column: self.content_rect.origin.column.saturating_add(column_index),
-            row: self.content_rect.origin.row.saturating_add(row_index),
-        };
         let is_covered_by_image =
             self.pane_snapshot
                 .image_placement_snapshots
@@ -245,12 +246,27 @@ impl ShownPane<'_> {
                             .checked_sub(first_column_index)
                             .is_some_and(|column_offset| column_offset < column_count)
                 });
-        !is_covered_by_image
-            && self.content_rect.is_point_inside(screen_point)
-            && resolve_hit_region(self.frame_layout.clone(), screen_point)
-                == HitRegion::PaneContent {
-                    pane_id: self.pane_snapshot.pane_id,
-                }
+        if is_covered_by_image {
+            return false;
+        }
+        let mut cell_text = String::new();
+        self.push_cell_text(row_index, column_index, &mut cell_text);
+        self.find_shown_glyph(row_index, column_index) == Some(cell_text.as_str())
+    }
+
+    /// The glyph on the terminal at the place of the cell, or `None` for a cell
+    /// outside the pane's content.
+    fn find_shown_glyph(&self, row_index: u16, column_index: u16) -> Option<&str> {
+        let screen_point = Point {
+            column: self.content_rect.origin.column.saturating_add(column_index),
+            row: self.content_rect.origin.row.saturating_add(row_index),
+        };
+        if !self.content_rect.is_point_inside(screen_point) {
+            return None;
+        }
+        self.shown_buffer
+            .cell((screen_point.column, screen_point.row))
+            .map(|screen_cell| get_drawn_glyph(screen_cell.symbol()))
     }
 
     /// The OSC 8 link of a cell with the style `cell_style`.
@@ -271,19 +287,23 @@ impl ShownPane<'_> {
 impl ClickedText {
     /// Whether this text names the file `file_name` that the session found
     /// through `link_text`, the path, the URL or the link URI under the click.
+    /// `has_windows_paths` says that the session runs on Windows.
     ///
-    /// - A clicked cell with an OSC 8 link: the link's URI is `link_text`, and
-    ///   the name stands in the text.
-    /// - Any other cell: `link_text` stands in the text and ends in the name. It
-    ///   may not be one part of a quoted or escaped name with blanks
-    ///   ([`is_part_of_name_with_blanks`](Self::is_part_of_name_with_blanks)).
+    /// - A clicked cell with an OSC 8 link: the link's URI is `link_text`. A path
+    ///   at the click ends in the name, or the whole link does.
+    /// - A plain URL: it is `link_text` and ends in the name.
+    /// - Any other text: `link_text` is a path at the click and ends in the name.
     ///
-    /// In both cases the click is on the name, on the folders written before
-    /// it, or on the line and the column after it
-    /// ([`is_clicked_name`](Self::is_clicked_name)). A name with a character that
-    /// [`remove_refused_characters`] removes, or with two blanks in a row, is
-    /// never shown. The name `my notes.md` may also stand as `my\ notes.md`.
-    pub(super) fn is_file_shown(&self, link_text: &str, file_name: &str) -> bool {
+    /// A path that may be one part of the name of another file names no file
+    /// ([`is_part_of_longer_text`]). The whole name has the clicked cell's style. A
+    /// name with a character that [`remove_refused_characters`] removes, or with
+    /// two blanks in a row, is never shown.
+    pub(super) fn is_file_shown(
+        &self,
+        link_text: &str,
+        file_name: &str,
+        has_windows_paths: bool,
+    ) -> bool {
         let has_two_blanks_in_a_row =
             file_name
                 .chars()
@@ -298,56 +318,80 @@ impl ClickedText {
         {
             return false;
         }
-        let shown_names = [
-            file_name.to_string(),
-            format_quoted_path(file_name, WordQuoting::Bare, OsFamily::Posix),
-        ];
         match &self.clicked_link {
             ClickedLink::UnknownUri => false,
             ClickedLink::Uri(uri) => {
                 **uri == *link_text
-                    && shown_names.iter().any(|shown_name| {
-                        self.text
-                            .match_indices(shown_name.as_str())
-                            .any(|(name_start, _)| {
-                                self.is_clicked_name(
-                                    self.find_path_start(name_start),
-                                    name_start..name_start + shown_name.len(),
-                                )
-                            })
-                    })
+                    && (self.is_path_shown(None, file_name, has_windows_paths)
+                        || self.is_whole_link_file(file_name, has_windows_paths))
             }
-            ClickedLink::NoLink => self.text.match_indices(link_text).any(|(path_start, _)| {
-                let path_end = path_start + link_text.len();
-                !self.is_part_of_name_with_blanks(path_start, path_end)
-                    && shown_names.iter().any(|shown_name| {
-                        link_text.ends_with(shown_name.as_str())
-                            && self
-                                .is_clicked_name(path_start, path_end - shown_name.len()..path_end)
-                    })
-            }),
+            ClickedLink::NoLink => match find_url_at(&self.text, self.clicked_byte_index) {
+                Some(url) => url == link_text && self.is_url_file(url, file_name),
+                None => self.is_path_shown(Some(link_text), file_name, has_windows_paths),
+            },
         }
     }
 
-    /// Where the folders written before the name at `name_start` begin, or
-    /// `name_start` when no folder stands before it. A blank, a quote, `<`, `>`,
-    /// `|`, `,` and `;` end the folders.
-    fn find_path_start(&self, name_start: usize) -> usize {
-        let text_before = &self.text[..name_start];
-        if !text_before.ends_with(['/', '\\']) {
-            return name_start;
-        }
-        text_before
-            .char_indices()
-            .rev()
-            .find(|(_, character)| {
-                character.is_whitespace()
-                    || is_quote(*character)
-                    || matches!(character, '<' | '>' | '|' | ',' | ';')
+    /// Whether a path at the click ends in `file_name`, stands in no longer text,
+    /// and has a name in the clicked cell's style. The path is printed as
+    /// `printed_path`, or as any text for `None`.
+    fn is_path_shown(
+        &self,
+        printed_path: Option<&str>,
+        file_name: &str,
+        has_windows_paths: bool,
+    ) -> bool {
+        let is_folder_end =
+            |character: char| character == '/' || (has_windows_paths && character == '\\');
+        list_file_paths_at(&self.text, self.clicked_byte_index, has_windows_paths)
+            .iter()
+            .any(|file_path| {
+                let name_start = file_path.path_range.start
+                    + file_path
+                        .path_text
+                        .rfind(is_folder_end)
+                        .map_or(0, |separator_index| separator_index + 1);
+                !file_path.is_part_of_longer_text
+                    && printed_path.is_none_or(|printed_path| file_path.path_text == printed_path)
+                    && file_path.named_path.rsplit(is_folder_end).next() == Some(file_name)
+                    && self.has_clicked_style(&(name_start..file_path.path_range.end))
             })
-            .map_or(0, |(byte_index, character)| {
-                byte_index + character.len_utf8()
+    }
+
+    /// Whether the text of the clicked link is `file_name`, with or without
+    /// folders before it, and stands in no longer text. The name `my notes.md` may
+    /// also stand as `my\ notes.md`.
+    fn is_whole_link_file(&self, file_name: &str, has_windows_paths: bool) -> bool {
+        let link_range = &self.clicked_style_range;
+        !is_part_of_longer_text(&self.text, link_range, has_windows_paths)
+            && [
+                file_name.to_string(),
+                format_quoted_path(file_name, WordQuoting::Bare, OsFamily::Posix),
+            ]
+            .iter()
+            .any(|shown_name| {
+                self.text[link_range.clone()].ends_with(shown_name.as_str())
+                    && self.is_clicked_name(
+                        link_range.start,
+                        link_range.end - shown_name.len()..link_range.end,
+                    )
             })
+    }
+
+    /// Whether `url`, the plain URL at the click, ends in `file_name`.
+    fn is_url_file(&self, url: &str, file_name: &str) -> bool {
+        url.ends_with(file_name)
+            && self.text.match_indices(url).any(|(url_start, _)| {
+                let url_end = url_start + url.len();
+                self.is_clicked_name(url_start, url_end - file_name.len()..url_end)
+            })
+    }
+
+    /// Whether every cell of the bytes `text_range` has the clicked cell's style,
+    /// and so has every cell between them and the click.
+    fn has_clicked_style(&self, text_range: &Range<usize>) -> bool {
+        self.clicked_style_range.start <= text_range.start
+            && text_range.end <= self.clicked_style_range.end
     }
 
     /// Whether the bytes `name_range` are a whole file name of one style that the
@@ -392,21 +436,7 @@ impl ClickedText {
             && is_name_start
             && is_name_end
             && (path_start..name_range.end + location_byte_count).contains(&self.clicked_byte_index)
-            && self.clicked_style_range.start <= name_range.start
-            && name_range.end <= self.clicked_style_range.end
-    }
-
-    /// Whether the path in the bytes `path_start` to `path_end` can be one part
-    /// of a name with blanks: it stands between a quote and a blank, or a `\`
-    /// and a blank stand before it.
-    ///
-    /// Example: `report.pdf` in `'my report.pdf'` and in `my\ report.pdf`.
-    fn is_part_of_name_with_blanks(&self, path_start: usize, path_end: usize) -> bool {
-        let text_before = &self.text[..path_start];
-        let text_after = &self.text[path_end..];
-        (text_before.ends_with(is_quote) && text_after.starts_with(char::is_whitespace))
-            || (text_before.ends_with(char::is_whitespace) && text_after.starts_with(is_quote))
-            || text_before.ends_with("\\ ")
+            && self.has_clicked_style(&name_range)
     }
 }
 
