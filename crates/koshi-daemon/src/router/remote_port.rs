@@ -123,7 +123,7 @@ impl RemoteState {
     /// Whether the remote port keeps this router running with no session: the
     /// port is open, or it is closed on an address the `koshi.kdl` names and a
     /// running watch can open it.
-    pub(super) fn does_remote_port_keep_router_running(&self) -> bool {
+    pub(super) fn should_remote_port_keep_router_running(&self) -> bool {
         match self.remote_port_state {
             RemotePortState::Off { .. }
             | RemotePortState::Closed {
@@ -194,7 +194,7 @@ pub(super) fn open_or_close_remote_port(
 /// Whether the `koshi.kdl` in `config_directory` names `listen_address` now, as
 /// [`is_bound_to_configured_address`] compares them. A file that is absent or
 /// cannot be read, and a `config_directory` of `None`, name no address.
-fn does_config_name_address(config_directory: Option<&Path>, listen_address: SocketAddr) -> bool {
+fn is_address_named_in_config(config_directory: Option<&Path>, listen_address: SocketAddr) -> bool {
     let Some(config_directory) = config_directory else {
         return false;
     };
@@ -210,8 +210,8 @@ fn does_config_name_address(config_directory: Option<&Path>, listen_address: Soc
 /// watch than the running one changes nothing.
 ///
 /// [`AddressNotice::WatchEnded`] is logged and kept as the error of the watch.
-/// It and [`AddressNotice::AddressRemoved`] close an open port, and
-/// [`update_remote_port`] opens it again when the machine has the address.
+/// Every notice then brings the port to the state of its address, as
+/// [`update_remote_port`] states.
 pub(super) fn serve_address_notice(
     remote_state: &mut RemoteState,
     config_directory: Option<&Path>,
@@ -227,22 +227,16 @@ pub(super) fn serve_address_notice(
         } if *running_watch_number == watch_number => {}
         _ => return,
     }
-    let is_address_lost = match address_notice {
-        AddressNotice::AddressesChanged => false,
-        AddressNotice::AddressRemoved => true,
-        AddressNotice::WatchEnded { watch_error } => {
-            tracing::warn!(
-                %watch_error,
-                "the address notices ended; the remote port does not follow its address"
-            );
-            remote_state.address_watch_state = AddressWatchState::Failed { watch_error };
-            true
-        }
-    };
+    if let AddressNotice::WatchEnded { watch_error } = address_notice {
+        tracing::warn!(
+            %watch_error,
+            "the address notices ended; the remote port does not follow its address"
+        );
+        remote_state.address_watch_state = AddressWatchState::Failed { watch_error };
+    }
     update_remote_port(
         remote_state,
         config_directory,
-        is_address_lost,
         executable_watch,
         router_events_sender,
     );
@@ -250,8 +244,8 @@ pub(super) fn serve_address_notice(
 
 /// Bring the remote port to the state of its address.
 ///
-/// 1. An open port closes when `is_address_lost` holds, or when the machine does
-///    not have its address. The connections accepted before go on.
+/// 1. An open port closes when the machine does not have its address. The
+///    connections accepted before go on.
 /// 2. A closed port opens when the `koshi.kdl` in `config_directory` names its
 ///    address, the machine has that address, and the port can be taken. It
 ///    stays closed while a restart is due.
@@ -260,18 +254,17 @@ pub(super) fn serve_address_notice(
 pub(super) fn update_remote_port(
     remote_state: &mut RemoteState,
     config_directory: Option<&Path>,
-    is_address_lost: bool,
     executable_watch: &Arc<ExecutableWatch>,
     router_events_sender: &Sender<RouterEvent>,
 ) {
     if let RemotePortState::Open(serving_listener) = &remote_state.remote_port_state {
         let listen_address = serving_listener.listen_address;
-        if is_address_lost || !is_address_usable(listen_address) {
+        if !is_address_usable(listen_address) {
             remote_state.remote_port_state = RemotePortState::Closed {
                 listen_address,
                 closed_reason: RemotePortClosedReason::AddressAbsent,
             };
-            tracing::info!("the remote port on {listen_address} closed: its address changed");
+            tracing::info!("the remote port on {listen_address} closed: its address is absent");
         }
     }
     let RemotePortState::Closed {
@@ -288,7 +281,7 @@ pub(super) fn update_remote_port(
     if hold_restart(remote_state).is_none() {
         return;
     }
-    let next_state = if does_config_name_address(config_directory, listen_address) {
+    let next_state = if is_address_named_in_config(config_directory, listen_address) {
         open_or_close_remote_port(
             remote_state,
             data_directory,

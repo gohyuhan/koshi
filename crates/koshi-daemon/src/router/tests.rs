@@ -10070,7 +10070,7 @@ fn the_start_up_open_on_an_absent_address_waits_for_it() {
             remote_connection_count: 0,
         }
     );
-    assert!(remote_state.does_remote_port_keep_router_running());
+    assert!(remote_state.should_remote_port_keep_router_running());
     assert!(
         !CertificateFile::resolve_certificate_file_path(&data_directory).exists(),
         "an absent address makes no certificate"

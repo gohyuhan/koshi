@@ -1435,7 +1435,9 @@ If `koshi.kdl` names an address, the port opens on it with no question. If the
 port is open on another address, it moves to the one the file names. No restart
 is needed, and connections that are open stay open. A line with port 0, such as
 `remote-listen "0.0.0.0:0"`, takes a free port, and an open port on that address
-stays where it is.
+stays where it is. A port that closed because its address went away opens again on
+the same port number. If another program holds that number, `koshi invite` takes a
+free port.
 
 If a port is open and the line is gone from `koshi.kdl`, the port stays open with
 no question. The line is not written back, and the message names the line to add

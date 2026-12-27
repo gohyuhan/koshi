@@ -127,7 +127,7 @@ use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::text::sanitize_reported_text;
-use koshi_host::address_watch::AddressNotice;
+use koshi_host::address_watch::{is_address_usable, AddressNotice};
 use koshi_host::tailscale_status::{read_tailscale_status, TailscaleStatus, TailscaleStatusError};
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, is_refusal_from_live_session,
@@ -2199,7 +2199,6 @@ pub fn run_router(
                 update_remote_port(
                     &mut remote_state,
                     config_directory,
-                    false,
                     &executable_watch,
                     &router_events_sender,
                 );
@@ -3054,7 +3053,7 @@ fn serve_find_tailscale_device(
 /// be answered, and waits for the next event:
 ///
 /// - While no session is listed, no request waits, no restart is due, and
-///   [`RemoteState::does_remote_port_keep_router_running`] does not hold, it
+///   [`RemoteState::should_remote_port_keep_router_running`] does not hold, it
 ///   waits `idle_timeout`. A window that passes with no connection open in
 ///   `router_request_gate` closes the gate and ends the loop with
 ///   [`RouterExit::Idle`]. A window that passes with a connection open starts
@@ -3195,7 +3194,7 @@ fn run_dispatch_loop(
             && next_record_wake_at.is_none()
             && !remote_state.has_live_forward_connection()
             && !remote_state.has_live_file_service_connection()
-            && !remote_state.does_remote_port_keep_router_running()
+            && !remote_state.should_remote_port_keep_router_running()
         {
             match router_events_receiver.recv_timeout(idle_timeout) {
                 Err(RecvTimeoutError::Timeout) => {
@@ -3625,7 +3624,6 @@ fn serve_router_request(
             update_remote_port(
                 remote_state,
                 config_directory,
-                false,
                 executable_watch,
                 router_events_sender,
             );
@@ -4399,11 +4397,12 @@ pub(crate) enum RemotePortChange {
 ///   ([`is_bound_to_configured_address`]), or with `requested_address` `None`,
 ///   the port stays. The record that opens the port on every start is written
 ///   when this machine has none. When the watch of the address failed, a new
-///   one starts, and the port closes and opens again.
+///   one starts, and the port closes when the machine does not have its
+///   address.
 /// - With a port open on another address, that record is written first, and the
 ///   port moves as [`move_remote_listener`] states.
-/// - With no port open, the port is taken on `requested_address`, or as
-///   [`bind_default_remote_listener`] states for `None`. Then the record is
+/// - With no port open, the port is taken as [`open_port_on_address`] states, or
+///   as [`bind_default_remote_listener`] states for `None`. Then the record is
 ///   written, and the router serves on the port.
 ///
 /// The watch of a new address starts before the port is tried on it, and
@@ -4416,9 +4415,10 @@ pub(crate) enum RemotePortChange {
 /// text of [`format_port_refusal`] for a certificate that cannot be made and a
 /// port that cannot be taken. With no port open before, none is open after,
 /// and a port that cannot be taken writes no record. When remote access is on,
-/// the port is then [`RemotePortState::Closed`] on `requested_address`, and
-/// opens when the machine has that address. With a port open before, it stays
-/// open, except for the case [`move_remote_listener`] names.
+/// the port is then [`RemotePortState::Closed`], and opens when the machine has
+/// its address. With a port open before, it stays open, except for the case
+/// [`move_remote_listener`] names, and for a new watch of an address that the
+/// machine does not have.
 fn open_remote_port(
     remote_state: &mut RemoteState,
     requested_address: Option<SocketAddr>,
@@ -4454,24 +4454,24 @@ fn open_remote_port(
                 router_events_sender,
             );
         }
-        if !matches!(
+        let remote_port = build_remote_port(serving_listener);
+        if matches!(
             remote_state.address_watch_state,
             AddressWatchState::Failed { .. }
         ) {
-            return Ok((build_remote_port(serving_listener), RemotePortChange::Kept));
+            remote_state.address_watch_state =
+                remote_state.start_address_watch(open_address, router_events_sender);
+            if !is_address_usable(open_address) {
+                let closed_reason = RemotePortClosedReason::AddressAbsent;
+                let open_refusal = format_port_refusal(open_address, &closed_reason);
+                remote_state.remote_port_state = RemotePortState::Closed {
+                    listen_address: open_address,
+                    closed_reason,
+                };
+                return Err(open_refusal);
+            }
         }
-        remote_state.remote_port_state = RemotePortState::Closed {
-            listen_address: open_address,
-            closed_reason: RemotePortClosedReason::AddressAbsent,
-        };
-        return open_port_on_address(
-            remote_state,
-            &data_directory,
-            open_address,
-            start_serving,
-            router_events_sender,
-        )
-        .map(|remote_port| (remote_port, RemotePortChange::Kept));
+        return Ok((remote_port, RemotePortChange::Kept));
     }
 
     if let Some(requested_address) = requested_address {
@@ -4528,8 +4528,16 @@ fn serve_taken_port(
 /// address. The watch starts before the port is tried, and the record that
 /// opens the port on every start is written once the port is taken.
 ///
-/// When remote access is on and the port cannot be taken, the port is
-/// [`RemotePortState::Closed`] on `requested_address`, and the watch follows it.
+/// A closed port that `requested_address` names
+/// ([`is_bound_to_configured_address`]) is taken on the address it had. When
+/// `requested_address` names port `0` and that address does not open for a cause
+/// other than [`RemotePortClosedReason::AddressAbsent`], a free port is taken.
+/// Example: `192.0.2.20:0` takes `192.0.2.20:49152` again after that port
+/// closed, and a free port while another program holds 49152.
+///
+/// When remote access is on and no port can be taken, the port is
+/// [`RemotePortState::Closed`] on the address tried first, and the watch follows
+/// it.
 ///
 /// # Errors
 /// The text of [`format_port_refusal`] for a port that cannot be taken, and a
@@ -4541,9 +4549,25 @@ fn open_port_on_address(
     start_serving: impl Fn(BoundRemoteListener) -> ServingRemoteListener,
     router_events_sender: &Sender<RouterEvent>,
 ) -> Result<RemotePort, String> {
+    let listen_address = match remote_state.remote_port_state {
+        RemotePortState::Closed { listen_address, .. }
+            if is_bound_to_configured_address(listen_address, requested_address) =>
+        {
+            listen_address
+        }
+        _ => requested_address,
+    };
     let address_watch_state =
-        remote_state.start_address_watch(requested_address, router_events_sender);
-    match take_remote_port(data_directory, requested_address) {
+        remote_state.start_address_watch(listen_address, router_events_sender);
+    let taken_port = match take_remote_port(data_directory, listen_address) {
+        Err(closed_reason @ RemotePortClosedReason::OpenFailed { .. })
+            if listen_address != requested_address =>
+        {
+            take_remote_port(data_directory, requested_address).map_err(|_| closed_reason)
+        }
+        first_result => first_result,
+    };
+    match taken_port {
         Ok(bound_listener) => serve_taken_port(
             remote_state,
             data_directory,
@@ -4552,11 +4576,11 @@ fn open_port_on_address(
             start_serving,
         ),
         Err(closed_reason) => {
-            let open_refusal = format_port_refusal(requested_address, &closed_reason);
+            let open_refusal = format_port_refusal(listen_address, &closed_reason);
             if is_remote_access_enabled(data_directory) {
                 remote_state.address_watch_state = address_watch_state;
                 remote_state.remote_port_state = RemotePortState::Closed {
-                    listen_address: requested_address,
+                    listen_address,
                     closed_reason,
                 };
             }

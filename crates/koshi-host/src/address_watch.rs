@@ -2,9 +2,9 @@
 //! reports a change of it, and whether a socket can bind it now.
 //!
 //! [`AddressWatch`] waits for the reports of the system and sends an
-//! [`AddressNotice`] for each one. The reports come from a `NETLINK_ROUTE`
-//! socket on Linux, from a kernel event socket on macOS, with a `PF_ROUTE`
-//! socket beside it for an IPv6 address, and from
+//! [`AddressNotice`] when they can be about the address. The reports come from
+//! a `NETLINK_ROUTE` socket on Linux, from a kernel event socket on macOS, with
+//! a `PF_ROUTE` socket beside it for an IPv6 address, and from
 //! `NotifyUnicastIpAddressChange` on Windows. [`is_address_usable`] binds a
 //! socket to the address and closes it.
 
@@ -22,12 +22,11 @@ mod tests;
 /// What an [`AddressWatch`] tells of the address it follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressNotice {
-    /// The system removed the followed address, or dropped reports. The
-    /// address can be back already, or stay on another interface.
-    AddressRemoved,
-    /// The followed address was added or changed. On macOS every other event of
-    /// its address family gives this notice too, such as the removal of
-    /// another address.
+    /// The system added, changed or removed the followed address, or dropped
+    /// reports. On macOS every other event of its address family gives this
+    /// notice too, such as the removal of another address. One notice can stand
+    /// for several reports, and does not tell whether the machine has the
+    /// address now: [`is_address_usable`] does.
     AddressesChanged,
     /// The watch ended with `watch_error`. No notice comes after this one.
     WatchEnded {
@@ -115,9 +114,8 @@ mod unix_watch {
     pub(super) struct NoticeSocket {
         /// The socket.
         pub(super) socket: OwnedFd,
-        /// The notice that one message gives for the followed address. `None`
-        /// for a message that says nothing of it.
-        pub(super) read_notice: fn(&[u8], IpAddr) -> Option<AddressNotice>,
+        /// Whether one message can be about a change of the followed address.
+        pub(super) is_address_change: fn(&[u8], IpAddr) -> bool,
     }
 
     /// The running watch thread. Dropping it ends and joins the thread.
@@ -178,8 +176,10 @@ mod unix_watch {
         }
     }
 
-    /// Wait for messages on `notice_sockets` and send their notices, until the
-    /// other end of `thread_stop_stream` closes.
+    /// Wait for messages on `notice_sockets`, until the other end of
+    /// `thread_stop_stream` closes. Send one [`AddressNotice::AddressesChanged`]
+    /// for the waiting messages of a socket when [`read_waiting_messages`] finds
+    /// a change in them.
     ///
     /// # Errors
     /// The error of the wait, or of a socket that gives no more messages.
@@ -203,7 +203,7 @@ mod unix_watch {
                 return Ok(());
             }
             for notice_socket in notice_sockets {
-                send_waiting_notices(
+                let has_address_change = read_waiting_messages(
                     |message_buffer| {
                         recv(
                             notice_socket.socket.as_raw_fd(),
@@ -211,47 +211,46 @@ mod unix_watch {
                             MsgFlags::MSG_DONTWAIT,
                         )
                     },
-                    |message_bytes| (notice_socket.read_notice)(message_bytes, followed_ip_address),
-                    send_notice,
+                    |message_bytes| {
+                        (notice_socket.is_address_change)(message_bytes, followed_ip_address)
+                    },
                 )?;
+                if has_address_change {
+                    send_notice(AddressNotice::AddressesChanged);
+                }
             }
         }
     }
 
-    /// Send the notice of each message that `receive_message` gives, until it
-    /// answers `EAGAIN`: no message waits. `ENOBUFS` says that the system dropped
-    /// messages, and one [`AddressNotice::AddressRemoved`] then follows the last
-    /// message. `EINTR` receives again.
+    /// Read each message that `receive_message` gives, until it answers `EAGAIN`:
+    /// no message waits. `EINTR` receives again.
+    ///
+    /// Returns `true` when `is_address_change` holds for a message, or when
+    /// `ENOBUFS` says that the system dropped messages.
     ///
     /// # Errors
     /// Every other error of `receive_message`, and
     /// [`io::ErrorKind::UnexpectedEof`] when it gives 0 bytes.
-    pub(super) fn send_waiting_notices(
+    pub(super) fn read_waiting_messages(
         mut receive_message: impl FnMut(&mut [u8]) -> nix::Result<usize>,
-        read_notice: impl Fn(&[u8]) -> Option<AddressNotice>,
-        send_notice: &impl Fn(AddressNotice),
-    ) -> io::Result<()> {
+        is_address_change: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<bool> {
         let mut message_buffer = [0; MESSAGE_BUFFER_BYTE_COUNT];
-        let mut has_dropped_messages = false;
+        let mut has_address_change = false;
         loop {
             match receive_message(&mut message_buffer) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(message_byte_count) => {
-                    if let Some(address_notice) = read_notice(&message_buffer[..message_byte_count])
-                    {
-                        send_notice(address_notice);
+                    if is_address_change(&message_buffer[..message_byte_count]) {
+                        has_address_change = true;
                     }
                 }
                 Err(Errno::EINTR) => {}
-                Err(Errno::ENOBUFS) => has_dropped_messages = true,
-                Err(Errno::EAGAIN) => break,
+                Err(Errno::ENOBUFS) => has_address_change = true,
+                Err(Errno::EAGAIN) => return Ok(has_address_change),
                 Err(receive_error) => return Err(receive_error.into()),
             }
         }
-        if has_dropped_messages {
-            send_notice(AddressNotice::AddressRemoved);
-        }
-        Ok(())
     }
 }
 
@@ -265,8 +264,8 @@ mod platform {
         bind, socket, AddressFamily, NetlinkAddr, SockFlag, SockProtocol, SockType,
     };
 
+    use super::read_byte_array;
     use super::unix_watch::NoticeSocket;
-    use super::{read_byte_array, AddressNotice};
 
     /// The byte count of `struct nlmsghdr`: the message length (4 bytes), the
     /// type (2), the flags (2), the sequence number (4) and the port id (4).
@@ -318,7 +317,7 @@ mod platform {
         )?;
         Ok(vec![NoticeSocket {
             socket: netlink_socket,
-            read_notice: read_netlink_notice,
+            is_address_change: is_netlink_address_change,
         }])
     }
 
@@ -372,23 +371,21 @@ mod platform {
         Ok(())
     }
 
-    /// The notice of one `NETLINK_ROUTE` message.
+    /// Whether one `NETLINK_ROUTE` message is about `followed_ip_address`.
     ///
     /// For an IPv4 address, a route message counts when its destination covers
     /// the address. For an IPv6 address, an address message counts when it
-    /// names the address. A removal gives [`AddressNotice::AddressRemoved`], and
-    /// so does a message that ends before its address or its type. An addition
-    /// or a change gives [`AddressNotice::AddressesChanged`]. Every other
-    /// message gives `None`.
-    pub(super) fn read_netlink_notice(
+    /// names the address. A message that ends before its type or its address
+    /// counts too. Every other message does not.
+    pub(super) fn is_netlink_address_change(
         message_bytes: &[u8],
         followed_ip_address: IpAddr,
-    ) -> Option<AddressNotice> {
+    ) -> bool {
         let (Some(message_type), Some(message_body)) = (
             read_byte_array(message_bytes, MESSAGE_TYPE_BYTE_OFFSET).map(u16::from_ne_bytes),
             message_bytes.get(NETLINK_HEADER_BYTE_COUNT..),
         ) else {
-            return Some(AddressNotice::AddressRemoved);
+            return true;
         };
         let is_followed_address = match (message_type, followed_ip_address) {
             (libc::RTM_NEWROUTE | libc::RTM_DELROUTE, IpAddr::V4(followed_ipv4_address)) => {
@@ -397,15 +394,9 @@ mod platform {
             (libc::RTM_NEWADDR | libc::RTM_DELADDR, IpAddr::V6(followed_ipv6_address)) => {
                 is_address_in_message(message_body, followed_ipv6_address)
             }
-            _ => return None,
+            _ => return false,
         };
-        match (is_followed_address, message_type) {
-            (Some(false), _) => None,
-            (Some(true), libc::RTM_NEWROUTE | libc::RTM_NEWADDR) => {
-                Some(AddressNotice::AddressesChanged)
-            }
-            (Some(true) | None, _) => Some(AddressNotice::AddressRemoved),
-        }
+        is_followed_address.unwrap_or(true)
     }
 
     /// Whether the destination of the IPv4 route in `route_body` covers
@@ -463,8 +454,8 @@ mod platform {
     use std::net::IpAddr;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+    use super::read_byte_array;
     use super::unix_watch::NoticeSocket;
-    use super::{read_byte_array, AddressNotice};
 
     /// `KEV_VENDOR_APPLE`: the events of the macOS kernel itself.
     const APPLE_EVENT_VENDOR: u32 = 1;
@@ -478,25 +469,11 @@ mod platform {
     /// `KEV_INET6_SUBCLASS`: the events of IPv6.
     const IPV6_EVENT_SUBCLASS: u32 = 6;
 
-    /// `KEV_INET_ADDR_DELETED` and `KEV_INET6_ADDR_DELETED`: an interface lost
-    /// an address.
-    const ADDRESS_DELETED_EVENT_CODE: u32 = 3;
-
     /// `KEV_INET_PORTINUSE`: a program asked for a port that another one holds.
     const IPV4_PORT_IN_USE_EVENT_CODE: u32 = 8;
 
     /// Where `event_code` sits in `struct kern_event_msg`.
     const EVENT_CODE_BYTE_OFFSET: usize = 20;
-
-    /// Where the address sits in an IPv4 address event: after the event header
-    /// (24 bytes) and `struct net_event_data` (24), as `ia_addr` of
-    /// `struct kev_in_data`.
-    const EVENT_IPV4_ADDRESS_BYTE_OFFSET: usize = 48;
-
-    /// Where the address sits in an IPv6 address event: after the event header
-    /// (24 bytes) and `struct net_event_data` (24), 8 bytes into the
-    /// `struct sockaddr_in6` that `ia_addr` of `struct kev_in6_data` is.
-    const EVENT_IPV6_ADDRESS_BYTE_OFFSET: usize = 56;
 
     /// Where the message type sits in a `PF_ROUTE` message: after the length (2
     /// bytes) and the version (1).
@@ -538,12 +515,12 @@ mod platform {
         unsafe { set_kernel_event_filter(event_socket.as_raw_fd(), &event_filter) }?;
         let mut notice_sockets = vec![NoticeSocket {
             socket: event_socket,
-            read_notice: read_kernel_event_notice,
+            is_address_change: is_kernel_event_address_change,
         }];
         if followed_ip_address.is_ipv6() {
             notice_sockets.push(NoticeSocket {
                 socket: open_raw_socket(libc::PF_ROUTE, libc::AF_INET6)?,
-                read_notice: read_route_message_notice,
+                is_address_change: is_route_message_address_change,
             });
         }
         Ok(notice_sockets)
@@ -570,42 +547,26 @@ mod platform {
         Ok(raw_socket)
     }
 
-    /// The notice of one kernel event of the family of `followed_ip_address`.
-    ///
-    /// The event that `followed_ip_address` was deleted gives
-    /// [`AddressNotice::AddressRemoved`]. The IPv4 event that a port is in use
-    /// gives `None`. Every other event gives [`AddressNotice::AddressesChanged`].
-    pub(super) fn read_kernel_event_notice(
+    /// Whether one kernel event of the family of `followed_ip_address` can be
+    /// about a change of an address: every event but the IPv4 event that a port
+    /// is in use.
+    pub(super) fn is_kernel_event_address_change(
         event_bytes: &[u8],
         followed_ip_address: IpAddr,
-    ) -> Option<AddressNotice> {
+    ) -> bool {
         let event_code =
-            read_byte_array(event_bytes, EVENT_CODE_BYTE_OFFSET).map_or(0, u32::from_ne_bytes);
-        let event_ip_address =
-            match followed_ip_address {
-                IpAddr::V4(_) => read_byte_array::<4>(event_bytes, EVENT_IPV4_ADDRESS_BYTE_OFFSET)
-                    .map(IpAddr::from),
-                IpAddr::V6(_) => read_byte_array::<16>(event_bytes, EVENT_IPV6_ADDRESS_BYTE_OFFSET)
-                    .map(IpAddr::from),
-            };
-        match event_code {
-            IPV4_PORT_IN_USE_EVENT_CODE if followed_ip_address.is_ipv4() => None,
-            ADDRESS_DELETED_EVENT_CODE if event_ip_address == Some(followed_ip_address) => {
-                Some(AddressNotice::AddressRemoved)
-            }
-            _ => Some(AddressNotice::AddressesChanged),
-        }
+            read_byte_array(event_bytes, EVENT_CODE_BYTE_OFFSET).map(u32::from_ne_bytes);
+        !(followed_ip_address.is_ipv4() && event_code == Some(IPV4_PORT_IN_USE_EVENT_CODE))
     }
 
-    /// The notice of one `PF_ROUTE` message: [`AddressNotice::AddressesChanged`]
-    /// for `RTM_NEWADDR`, and `None` for every other type.
-    pub(super) fn read_route_message_notice(
+    /// Whether one `PF_ROUTE` message is an `RTM_NEWADDR`.
+    pub(super) fn is_route_message_address_change(
         message_bytes: &[u8],
         _followed_ip_address: IpAddr,
-    ) -> Option<AddressNotice> {
-        let message_type = *message_bytes.get(ROUTE_MESSAGE_TYPE_BYTE_OFFSET)?;
-        (libc::c_int::from(message_type) == libc::RTM_NEWADDR)
-            .then_some(AddressNotice::AddressesChanged)
+    ) -> bool {
+        let message_type = message_bytes.get(ROUTE_MESSAGE_TYPE_BYTE_OFFSET);
+        message_type
+            .is_some_and(|message_type| libc::c_int::from(*message_type) == libc::RTM_NEWADDR)
     }
 }
 
@@ -633,8 +594,8 @@ mod windows_watch {
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        CancelMibChangeNotify2, MibDeleteInstance, NotifyUnicastIpAddressChange,
-        MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+        CancelMibChangeNotify2, NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE,
+        MIB_UNICASTIPADDRESS_ROW,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
 
@@ -708,8 +669,9 @@ mod windows_watch {
         }
     }
 
-    /// The callback of the registration: send the notice of one changed
-    /// address.
+    /// The callback of the registration: send
+    /// [`AddressNotice::AddressesChanged`] when the followed address was added,
+    /// changed or removed.
     ///
     /// # Safety
     /// `caller_context` points at a live [`WatchContext`]. `address_row` is null or
@@ -717,7 +679,7 @@ mod windows_watch {
     unsafe extern "system" fn receive_address_change(
         caller_context: *const c_void,
         address_row: *const MIB_UNICASTIPADDRESS_ROW,
-        notification_type: MIB_NOTIFICATION_TYPE,
+        _notification_type: MIB_NOTIFICATION_TYPE,
     ) {
         // SAFETY: the caller promises a live `WatchContext`.
         let watch_context = unsafe { &*caller_context.cast::<WatchContext>() };
@@ -725,24 +687,16 @@ mod windows_watch {
         let Some(address_row) = (unsafe { address_row.as_ref() }) else {
             return;
         };
-        if let Some(address_notice) = read_row_notice(
-            address_row,
-            notification_type,
-            watch_context.followed_ip_address,
-        ) {
-            (watch_context.send_notice)(address_notice);
+        if is_row_of_address(address_row, watch_context.followed_ip_address) {
+            (watch_context.send_notice)(AddressNotice::AddressesChanged);
         }
     }
 
-    /// The notice of one changed address row: `None` for another address than
-    /// `followed_ip_address`, [`AddressNotice::AddressRemoved`] for
-    /// `MibDeleteInstance`, and [`AddressNotice::AddressesChanged`] for every
-    /// other type.
-    pub(super) fn read_row_notice(
+    /// Whether `address_row` holds `ip_address`.
+    pub(super) fn is_row_of_address(
         address_row: &MIB_UNICASTIPADDRESS_ROW,
-        notification_type: MIB_NOTIFICATION_TYPE,
-        followed_ip_address: IpAddr,
-    ) -> Option<AddressNotice> {
+        ip_address: IpAddr,
+    ) -> bool {
         // SAFETY: `SOCKADDR_INET` is a union of the socket addresses of both
         // families, and the length is its size.
         let row_ip_address = unsafe {
@@ -751,12 +705,6 @@ mod windows_watch {
                 std::mem::size_of::<SOCKADDR_INET>() as i32,
             )
         };
-        if row_ip_address != Some(followed_ip_address) {
-            return None;
-        }
-        if notification_type == MibDeleteInstance {
-            return Some(AddressNotice::AddressRemoved);
-        }
-        Some(AddressNotice::AddressesChanged)
+        row_ip_address == Some(ip_address)
     }
 }

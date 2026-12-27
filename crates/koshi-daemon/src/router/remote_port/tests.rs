@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_wire::MAX_UNADMITTED_ATTEMPT_COUNT;
 use koshi_ipc::router::{RemotePort, RouterRequestKind, RouterResult};
 use koshi_ipc::tls;
@@ -61,11 +62,42 @@ impl PortScene {
     /// The scene with its port closed, as for an address that is absent.
     fn with_closed_port() -> PortScene {
         let mut scene = PortScene::with_open_port();
-        scene.remote_state.remote_port_state = RemotePortState::Closed {
-            listen_address: scene.first_port.remote_listen_address,
+        scene.close_port_on(scene.first_port.remote_listen_address);
+        scene
+    }
+
+    /// Close the port, as for `listen_address` that is absent.
+    fn close_port_on(&mut self, listen_address: SocketAddr) {
+        self.remote_state.remote_port_state = RemotePortState::Closed {
+            listen_address,
             closed_reason: RemotePortClosedReason::AddressAbsent,
         };
-        scene
+    }
+
+    /// Make the open port name `192.0.2.1`, as after its address left. Gives
+    /// that address with the port number of the scene.
+    fn remove_open_address(&mut self) -> SocketAddr {
+        let absent_address =
+            SocketAddr::from(([192, 0, 2, 1], self.first_port.remote_listen_address.port()));
+        let RemotePortState::Open(serving_listener) = &mut self.remote_state.remote_port_state
+        else {
+            panic!("the port is open");
+        };
+        serving_listener.listen_address = absent_address;
+        absent_address
+    }
+
+    /// Open the port on `requested_address`, as `koshi invite` does.
+    fn open_port(
+        &mut self,
+        requested_address: SocketAddr,
+    ) -> Result<(RemotePort, RemotePortChange), String> {
+        open_remote_port(
+            &mut self.remote_state,
+            Some(requested_address),
+            &build_unread_executable_watch(),
+            &self.router_events_sender,
+        )
     }
 
     /// Write a `koshi.kdl` that names `named_address`.
@@ -204,7 +236,7 @@ fn a_closed_port_stays_closed_while_the_config_file_does_not_name_its_address() 
         scene.serve_notice(AddressNotice::AddressesChanged);
         scene.assert_closed(listen_address, &RemotePortClosedReason::AddressNotNamed);
         assert!(
-            !scene.remote_state.does_remote_port_keep_router_running(),
+            !scene.remote_state.should_remote_port_keep_router_running(),
             "{config_text}"
         );
     }
@@ -230,15 +262,15 @@ fn an_open_port_stays_open_without_its_line_until_its_address_goes_away() {
     scene.serve_notice(AddressNotice::AddressesChanged);
     assert_serves(&scene.remote_state, Some(&first_port));
 
-    scene.serve_notice(AddressNotice::AddressRemoved);
-    scene.assert_closed(
-        first_port.remote_listen_address,
-        &RemotePortClosedReason::AddressNotNamed,
-    );
+    let absent_address = scene.remove_open_address();
+    scene.serve_notice(AddressNotice::AddressesChanged);
+    scene.assert_closed(absent_address, &RemotePortClosedReason::AddressNotNamed);
+    TcpStream::connect(first_port.remote_listen_address)
+        .expect_err("the listener gave its port back");
 }
 
 #[test]
-fn a_removed_address_that_is_back_reopens_the_port_and_keeps_an_accepted_connection() {
+fn a_port_that_closes_and_opens_again_keeps_an_accepted_connection() {
     let mut scene = PortScene::with_open_port();
     let first_port = scene.first_port.clone();
     // A handshake that ends proves that the router accepted the connection.
@@ -253,7 +285,8 @@ fn a_removed_address_that_is_back_reopens_the_port_and_keeps_an_accepted_connect
         .try_clone_socket()
         .expect("the socket is duplicated");
 
-    scene.serve_notice(AddressNotice::AddressRemoved);
+    scene.close_port_on(first_port.remote_listen_address);
+    scene.serve_notice(AddressNotice::AddressesChanged);
 
     assert_serves(&scene.remote_state, Some(&first_port));
     accepted_stream
@@ -280,12 +313,8 @@ fn a_removed_address_that_is_back_reopens_the_port_and_keeps_an_accepted_connect
 fn a_status_request_closes_an_open_port_whose_address_is_absent() {
     let mut scene = PortScene::with_open_port();
     let loopback_address = scene.first_port.remote_listen_address;
-    let absent_address = SocketAddr::from(([192, 0, 2, 1], loopback_address.port()));
+    let absent_address = scene.remove_open_address();
     scene.write_listen_line(absent_address);
-    let RemotePortState::Open(serving_listener) = &mut scene.remote_state.remote_port_state else {
-        panic!("the port is open");
-    };
-    serving_listener.listen_address = absent_address;
 
     assert_eq!(
         scene.request_status(),
@@ -296,7 +325,7 @@ fn a_status_request_closes_an_open_port_whose_address_is_absent() {
             None
         )
     );
-    assert!(scene.remote_state.does_remote_port_keep_router_running());
+    assert!(scene.remote_state.should_remote_port_keep_router_running());
     TcpStream::connect(loopback_address).expect_err("the listener gave its port back");
 }
 
@@ -317,7 +346,6 @@ fn a_port_opens_after_a_restart_that_did_not_happen_and_not_while_it_is_due() {
     update_remote_port(
         &mut scene.remote_state,
         Some(&scene.config_directory),
-        false,
         &build_unread_executable_watch(),
         &scene.router_events_sender,
     );
@@ -367,16 +395,109 @@ fn a_watch_that_ends_keeps_the_port_open_and_the_next_open_starts_a_new_one() {
     );
 
     assert_eq!(
-        open_remote_port(
-            &mut scene.remote_state,
-            Some(first_port.remote_listen_address),
-            &build_unread_executable_watch(),
-            &scene.router_events_sender,
-        ),
+        scene.open_port(first_port.remote_listen_address),
         Ok((first_port.clone(), RemotePortChange::Kept))
     );
     assert_serves(&scene.remote_state, Some(&first_port));
     assert_eq!(scene.get_watch_number(), first_watch_number + 1);
+}
+
+#[test]
+fn a_watch_that_ends_keeps_an_open_port_that_the_config_file_does_not_name() {
+    let mut scene = PortScene::with_open_port();
+    let first_port = scene.first_port.clone();
+    write_koshi_config(&scene.config_directory, "version 2\n");
+
+    scene.serve_notice(AddressNotice::WatchEnded {
+        watch_error: "the socket closed".to_string(),
+    });
+
+    assert_serves(&scene.remote_state, Some(&first_port));
+}
+
+#[test]
+fn a_new_watch_keeps_the_open_port_when_the_certificate_file_cannot_be_read() {
+    let mut scene = PortScene::with_open_port();
+    let first_port = scene.first_port.clone();
+    let first_watch_number = scene.get_watch_number();
+    scene.serve_notice(AddressNotice::WatchEnded {
+        watch_error: "the socket closed".to_string(),
+    });
+    std::fs::write(
+        CertificateFile::resolve_certificate_file_path(
+            &scene.runtime_directory.path().join("data"),
+        ),
+        b"unreadable certificate",
+    )
+    .expect("write an unreadable certificate");
+
+    assert_eq!(
+        scene.open_port(first_port.remote_listen_address),
+        Ok((first_port.clone(), RemotePortChange::Kept))
+    );
+    assert_serves(&scene.remote_state, Some(&first_port));
+    assert_eq!(scene.get_watch_number(), first_watch_number + 1);
+}
+
+#[test]
+fn a_new_watch_closes_the_open_port_when_its_address_is_absent() {
+    let mut scene = PortScene::with_open_port();
+    let first_watch_number = scene.get_watch_number();
+    scene.serve_notice(AddressNotice::WatchEnded {
+        watch_error: "the socket closed".to_string(),
+    });
+    let absent_address = scene.remove_open_address();
+
+    assert_eq!(
+        scene.open_port(absent_address),
+        Err(
+            "192.0.2.1 is not an address of this machine now; turn on the network that has it"
+                .to_string()
+        )
+    );
+    scene.assert_closed(absent_address, &RemotePortClosedReason::AddressAbsent);
+    assert_eq!(scene.get_watch_number(), first_watch_number + 1);
+}
+
+#[test]
+fn a_failed_open_on_port_0_keeps_the_port_number_of_the_closed_port() {
+    let mut scene = PortScene::with_open_port();
+    let absent_address = SocketAddr::from(([192, 0, 2, 1], 49152));
+    scene.close_port_on(absent_address);
+
+    scene
+        .open_port(SocketAddr::new(absent_address.ip(), 0))
+        .expect_err("the address is absent");
+
+    scene.assert_closed(absent_address, &RemotePortClosedReason::AddressAbsent);
+}
+
+#[test]
+fn an_open_on_port_0_takes_the_port_number_of_the_closed_port() {
+    let mut scene = PortScene::with_closed_port();
+    let first_port = scene.first_port.clone();
+
+    assert_eq!(
+        scene.open_port(SocketAddr::new(first_port.remote_listen_address.ip(), 0)),
+        Ok((first_port.clone(), RemotePortChange::Opened))
+    );
+    assert_serves(&scene.remote_state, Some(&first_port));
+}
+
+#[test]
+fn an_open_on_port_0_takes_a_free_port_while_another_socket_holds_the_closed_one() {
+    let mut scene = PortScene::with_closed_port();
+    let held_address = scene.first_port.remote_listen_address;
+    let _holding_listener = TcpListener::bind(held_address).expect("hold the closed port");
+
+    let (opened_port, port_change) = scene
+        .open_port(SocketAddr::new(held_address.ip(), 0))
+        .expect("a free port opens");
+
+    assert_eq!(port_change, RemotePortChange::Opened);
+    assert_eq!(opened_port.remote_listen_address.ip(), held_address.ip());
+    assert_ne!(opened_port.remote_listen_address, held_address);
+    assert_serves(&scene.remote_state, Some(&opened_port));
 }
 
 #[test]
@@ -441,7 +562,7 @@ fn opening_an_absent_address_follows_it_only_when_remote_access_is_on() {
             is_enabled
         );
         assert_eq!(
-            remote_state.does_remote_port_keep_router_running(),
+            remote_state.should_remote_port_keep_router_running(),
             is_enabled
         );
     }
@@ -453,13 +574,9 @@ fn a_move_that_fails_keeps_the_watch_of_the_open_port() {
     let first_port = scene.first_port.clone();
     let watch_number = scene.get_watch_number();
 
-    open_remote_port(
-        &mut scene.remote_state,
-        Some(SocketAddr::from(([192, 0, 2, 1], 7654))),
-        &build_unread_executable_watch(),
-        &scene.router_events_sender,
-    )
-    .expect_err("the address is absent");
+    scene
+        .open_port(SocketAddr::from(([192, 0, 2, 1], 7654)))
+        .expect_err("the address is absent");
 
     assert_serves(&scene.remote_state, Some(&first_port));
     assert_eq!(scene.get_watch_number(), watch_number);
@@ -468,13 +585,13 @@ fn a_move_that_fails_keeps_the_watch_of_the_open_port() {
 #[test]
 fn a_closed_port_keeps_the_router_running_only_while_a_watch_can_open_it() {
     let mut scene = PortScene::with_open_port();
-    assert!(scene.remote_state.does_remote_port_keep_router_running());
+    assert!(scene.remote_state.should_remote_port_keep_router_running());
 
     scene.remote_state.remote_port_state = RemotePortState::Closed {
         listen_address: scene.first_port.remote_listen_address,
         closed_reason: RemotePortClosedReason::AddressAbsent,
     };
-    assert!(scene.remote_state.does_remote_port_keep_router_running());
+    assert!(scene.remote_state.should_remote_port_keep_router_running());
 
     for address_watch_state in [
         AddressWatchState::Unneeded,
@@ -483,7 +600,7 @@ fn a_closed_port_keeps_the_router_running_only_while_a_watch_can_open_it() {
         },
     ] {
         scene.remote_state.address_watch_state = address_watch_state;
-        assert!(!scene.remote_state.does_remote_port_keep_router_running());
+        assert!(!scene.remote_state.should_remote_port_keep_router_running());
     }
 }
 
@@ -519,7 +636,8 @@ fn a_port_that_reopens_still_counts_the_attempts_made_before() {
         .map(|_| connect_with_tls().expect("an attempt under the limit is served"))
         .collect();
 
-    scene.serve_notice(AddressNotice::AddressRemoved);
+    scene.close_port_on(first_port.remote_listen_address);
+    scene.serve_notice(AddressNotice::AddressesChanged);
 
     assert_eq!(
         scene

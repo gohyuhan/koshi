@@ -5,7 +5,7 @@
 
 use super::*;
 
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -66,54 +66,40 @@ fn dropping_a_watch_on_another_thread_ends_its_notices() {
 mod unix_tests {
     use super::*;
 
-    use std::cell::RefCell;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::{UnixDatagram, UnixStream};
 
     use nix::errno::Errno;
 
-    use crate::address_watch::unix_watch::{send_waiting_notices, NoticeSocket, PlatformWatch};
+    use crate::address_watch::unix_watch::{read_waiting_messages, NoticeSocket, PlatformWatch};
 
-    /// The notice of an invented message: `removed` and `changed` give theirs, and
-    /// every other text gives none.
-    fn read_text_notice(message_bytes: &[u8]) -> Option<AddressNotice> {
-        match message_bytes {
-            b"removed" => Some(AddressNotice::AddressRemoved),
-            b"changed" => Some(AddressNotice::AddressesChanged),
-            _ => None,
-        }
+    /// Whether an invented message is `changed`.
+    fn is_change_text(message_bytes: &[u8]) -> bool {
+        message_bytes == b"changed"
     }
 
-    /// Run [`send_waiting_notices`] over `receive_answers`, one for each receive.
-    /// Gives its result, the notices it sent, and how many answers it left.
-    fn send_scripted_notices(
-        receive_answers: &[nix::Result<&[u8]>],
-    ) -> (io::Result<()>, Vec<AddressNotice>, usize) {
+    /// Run [`read_waiting_messages`] over `receive_answers`, one for each
+    /// receive. Gives its result, and how many answers it left.
+    fn read_scripted_messages(receive_answers: &[nix::Result<&[u8]>]) -> (io::Result<bool>, usize) {
         let mut remaining_answers = receive_answers.iter();
-        let sent_notices = RefCell::new(Vec::new());
-        let send_result = send_waiting_notices(
+        let read_result = read_waiting_messages(
             |message_buffer| {
                 let message_bytes = (*remaining_answers.next().expect("a receive answer"))?;
                 message_buffer[..message_bytes.len()].copy_from_slice(message_bytes);
                 Ok(message_bytes.len())
             },
-            read_text_notice,
-            &|address_notice| sent_notices.borrow_mut().push(address_notice),
+            is_change_text,
         );
-        (
-            send_result,
-            sent_notices.into_inner(),
-            remaining_answers.len(),
-        )
+        (read_result, remaining_answers.len())
     }
 
-    /// Start a watch that reads `socket` with [`read_text_notice`].
+    /// Start a watch that reads `socket` with [`is_change_text`].
     fn start_text_watch(socket: OwnedFd) -> (PlatformWatch, Receiver<AddressNotice>) {
         let (notice_sender, notice_receiver) = mpsc::channel();
         let platform_watch = PlatformWatch::from_notice_sockets(
             vec![NoticeSocket {
                 socket,
-                read_notice: |message_bytes, _| read_text_notice(message_bytes),
+                is_address_change: |message_bytes, _| is_change_text(message_bytes),
             }],
             parse_ip_address("192.0.2.77"),
             move |address_notice| {
@@ -125,83 +111,72 @@ mod unix_tests {
     }
 
     #[test]
-    fn every_waiting_message_gives_its_notice_until_none_waits() {
-        let (send_result, sent_notices, remaining_answer_count) = send_scripted_notices(&[
-            Ok(b"changed"),
-            Err(Errno::EINTR),
-            Ok(b"another address"),
-            Ok(b"removed"),
-            Err(Errno::EAGAIN),
-            Ok(b"changed"),
-        ]);
-        send_result.expect("the messages are read");
-        assert_eq!(
-            sent_notices,
-            [
-                AddressNotice::AddressesChanged,
-                AddressNotice::AddressRemoved
-            ]
-        );
-        assert_eq!(remaining_answer_count, 1);
+    fn a_change_in_any_waiting_message_counts_and_every_message_is_read() {
+        for (receive_answers, has_address_change) in [
+            (
+                vec![
+                    Ok(b"changed".as_slice()),
+                    Err(Errno::EINTR),
+                    Ok(b"another address"),
+                    Err(Errno::EAGAIN),
+                ],
+                true,
+            ),
+            (vec![Ok(b"another address"), Err(Errno::EAGAIN)], false),
+            (vec![Err(Errno::EAGAIN)], false),
+        ] {
+            let (read_result, remaining_answer_count) = read_scripted_messages(&receive_answers);
+            assert_eq!(
+                read_result.expect("the messages are read"),
+                has_address_change,
+                "{receive_answers:?}"
+            );
+            assert_eq!(remaining_answer_count, 0, "{receive_answers:?}");
+        }
     }
 
     #[test]
-    fn dropped_messages_give_one_removal_after_the_last_waiting_message() {
-        let (send_result, sent_notices, remaining_answer_count) = send_scripted_notices(&[
+    fn dropped_messages_count_as_a_change() {
+        let (read_result, remaining_answer_count) = read_scripted_messages(&[
             Err(Errno::ENOBUFS),
-            Ok(b"changed"),
-            Err(Errno::ENOBUFS),
-            Ok(b"changed"),
+            Ok(b"another address"),
             Err(Errno::EAGAIN),
         ]);
-        send_result.expect("the messages are read");
-        assert_eq!(
-            sent_notices,
-            [
-                AddressNotice::AddressesChanged,
-                AddressNotice::AddressesChanged,
-                AddressNotice::AddressRemoved
-            ]
-        );
+        assert!(read_result.expect("the messages are read"));
         assert_eq!(remaining_answer_count, 0);
     }
 
     #[test]
     fn another_receive_error_ends_the_read() {
-        let (send_result, sent_notices, remaining_answer_count) =
-            send_scripted_notices(&[Ok(b"changed"), Err(Errno::EBADF), Ok(b"changed")]);
+        let (read_result, remaining_answer_count) =
+            read_scripted_messages(&[Ok(b"changed"), Err(Errno::EBADF), Ok(b"changed")]);
         assert_eq!(
-            send_result.expect_err("the socket failed").raw_os_error(),
+            read_result.expect_err("the socket failed").raw_os_error(),
             Some(libc::EBADF)
         );
-        assert_eq!(sent_notices, [AddressNotice::AddressesChanged]);
         assert_eq!(remaining_answer_count, 1);
     }
 
     #[test]
     fn a_message_of_no_bytes_ends_the_read() {
-        let (send_result, sent_notices, _) = send_scripted_notices(&[Ok(b"")]);
+        let (read_result, _) = read_scripted_messages(&[Ok(b"")]);
         assert_eq!(
-            send_result.expect_err("the socket closed").kind(),
+            read_result.expect_err("the socket closed").kind(),
             io::ErrorKind::UnexpectedEof
         );
-        assert_eq!(sent_notices, []);
     }
 
     #[test]
-    fn a_watch_sends_the_notice_of_each_message_until_it_drops() {
+    fn a_watch_sends_a_notice_for_a_change_alone_until_it_drops() {
         let (watched_socket, system_socket) = UnixDatagram::pair().expect("a socket pair");
         let (platform_watch, notice_receiver) = start_text_watch(watched_socket.into());
-        for (message_text, expected_notice) in [
-            ("removed", AddressNotice::AddressRemoved),
-            ("changed", AddressNotice::AddressesChanged),
-        ] {
-            system_socket
-                .send(message_text.as_bytes())
-                .expect("send the message");
+        for _ in 0..2 {
+            for message_bytes in [b"another address".as_slice(), b"changed"] {
+                system_socket.send(message_bytes).expect("send the message");
+            }
             assert_eq!(
                 notice_receiver.recv_timeout(NOTICE_WAIT_DURATION),
-                Ok(expected_notice)
+                Ok(AddressNotice::AddressesChanged)
             );
         }
         drop(platform_watch);
@@ -237,7 +212,7 @@ mod linux_tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixDatagram;
 
-    use crate::address_watch::platform::{attach_local_route_filter, read_netlink_notice};
+    use crate::address_watch::platform::{attach_local_route_filter, is_netlink_address_change};
 
     /// One netlink attribute with its padding.
     fn build_attribute(attribute_type: u16, attribute_value: &[u8]) -> Vec<u8> {
@@ -308,22 +283,18 @@ mod linux_tests {
     }
 
     #[test]
-    fn a_local_route_that_covers_the_address_gives_its_notice() {
+    fn a_local_route_that_covers_the_address_counts() {
         for (destination, prefix_length, followed_address) in [
             ([192, 0, 2, 77], 32, "192.0.2.77"),
             ([127, 0, 0, 0], 8, "127.0.0.2"),
             ([192, 0, 2, 76], 31, "192.0.2.77"),
             ([0, 0, 0, 0], 0, "192.0.2.77"),
         ] {
-            for (message_type, expected_notice) in [
-                (libc::RTM_NEWROUTE, AddressNotice::AddressesChanged),
-                (libc::RTM_DELROUTE, AddressNotice::AddressRemoved),
-            ] {
+            for message_type in [libc::RTM_NEWROUTE, libc::RTM_DELROUTE] {
                 let route_message =
                     build_route_message(message_type, libc::RTN_LOCAL, destination, prefix_length);
-                assert_eq!(
-                    read_netlink_notice(&route_message, parse_ip_address(followed_address)),
-                    Some(expected_notice),
+                assert!(
+                    is_netlink_address_change(&route_message, parse_ip_address(followed_address)),
                     "{destination:?}/{prefix_length} and {followed_address}"
                 );
             }
@@ -331,7 +302,7 @@ mod linux_tests {
     }
 
     #[test]
-    fn a_local_route_of_another_address_gives_no_notice() {
+    fn a_local_route_of_another_address_does_not_count() {
         for (destination, prefix_length) in [
             ([192, 0, 2, 78], 32),
             ([192, 0, 2, 78], 31),
@@ -340,9 +311,8 @@ mod linux_tests {
             for message_type in [libc::RTM_NEWROUTE, libc::RTM_DELROUTE] {
                 let route_message =
                     build_route_message(message_type, libc::RTN_LOCAL, destination, prefix_length);
-                assert_eq!(
-                    read_netlink_notice(&route_message, parse_ip_address("192.0.2.77")),
-                    None,
+                assert!(
+                    !is_netlink_address_change(&route_message, parse_ip_address("192.0.2.77")),
                     "{destination:?}/{prefix_length}"
                 );
             }
@@ -350,12 +320,9 @@ mod linux_tests {
     }
 
     #[test]
-    fn an_ipv6_address_message_gives_the_notice_of_the_interface_address() {
+    fn an_ipv6_address_message_counts_for_the_interface_address() {
         let followed_ip_address = parse_ip_address("2001:db8::77");
-        for (message_type, expected_notice) in [
-            (libc::RTM_NEWADDR, AddressNotice::AddressesChanged),
-            (libc::RTM_DELADDR, AddressNotice::AddressRemoved),
-        ] {
+        for message_type in [libc::RTM_NEWADDR, libc::RTM_DELADDR] {
             for (address_attributes, is_followed_address) in [
                 (vec![(libc::IFA_ADDRESS, "2001:db8::77")], true),
                 (vec![(libc::IFA_ADDRESS, "2001:db8::78")], false),
@@ -375,11 +342,11 @@ mod linux_tests {
                 ),
             ] {
                 assert_eq!(
-                    read_netlink_notice(
+                    is_netlink_address_change(
                         &build_address_message(message_type, &address_attributes),
                         followed_ip_address
                     ),
-                    is_followed_address.then(|| expected_notice.clone()),
+                    is_followed_address,
                     "{address_attributes:?}"
                 );
             }
@@ -387,49 +354,45 @@ mod linux_tests {
     }
 
     #[test]
-    fn a_message_of_another_type_or_family_gives_no_notice() {
+    fn a_message_of_another_type_or_family_does_not_count() {
         let route_message =
             build_route_message(libc::RTM_DELROUTE, libc::RTN_LOCAL, [192, 0, 2, 77], 32);
-        assert_eq!(
-            read_netlink_notice(&route_message, parse_ip_address("2001:db8::77")),
-            None
-        );
+        assert!(!is_netlink_address_change(
+            &route_message,
+            parse_ip_address("2001:db8::77")
+        ));
         let address_message =
             build_address_message(libc::RTM_DELADDR, &[(libc::IFA_ADDRESS, "2001:db8::77")]);
-        assert_eq!(
-            read_netlink_notice(&address_message, parse_ip_address("192.0.2.77")),
-            None
-        );
-        assert_eq!(
-            read_netlink_notice(
-                &build_message(libc::RTM_NEWLINK, &[0; 16]),
-                parse_ip_address("192.0.2.77")
-            ),
-            None
-        );
+        assert!(!is_netlink_address_change(
+            &address_message,
+            parse_ip_address("192.0.2.77")
+        ));
+        assert!(!is_netlink_address_change(
+            &build_message(libc::RTM_NEWLINK, &[0; 16]),
+            parse_ip_address("192.0.2.77")
+        ));
     }
 
     #[test]
-    fn a_message_cut_at_any_byte_gives_a_removal() {
+    fn a_message_cut_at_any_byte_counts() {
         for (whole_message, followed_address) in [
             (
-                build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 77], 32),
+                build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 78], 32),
                 "192.0.2.77",
             ),
             (
-                build_address_message(libc::RTM_NEWADDR, &[(libc::IFA_ADDRESS, "2001:db8::77")]),
+                build_address_message(libc::RTM_NEWADDR, &[(libc::IFA_ADDRESS, "2001:db8::78")]),
                 "2001:db8::77",
             ),
         ] {
             let followed_ip_address = parse_ip_address(followed_address);
-            assert_eq!(
-                read_netlink_notice(&whole_message, followed_ip_address),
-                Some(AddressNotice::AddressesChanged)
-            );
+            assert!(!is_netlink_address_change(
+                &whole_message,
+                followed_ip_address
+            ));
             for byte_count in 0..whole_message.len() {
-                assert_eq!(
-                    read_netlink_notice(&whole_message[..byte_count], followed_ip_address),
-                    Some(AddressNotice::AddressRemoved),
+                assert!(
+                    is_netlink_address_change(&whole_message[..byte_count], followed_ip_address),
                     "{followed_address} cut to {byte_count} bytes"
                 );
             }
@@ -437,13 +400,13 @@ mod linux_tests {
     }
 
     #[test]
-    fn a_message_whose_fields_do_not_fit_gives_a_removal() {
+    fn a_message_whose_fields_do_not_fit_counts() {
         let followed_ip_address = parse_ip_address("192.0.2.77");
         let mut long_prefix_message =
-            build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 77], 32);
+            build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 78], 32);
         long_prefix_message[17] = 33;
         let mut empty_attribute_message =
-            build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 77], 32);
+            build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [192, 0, 2, 78], 32);
         empty_attribute_message[28..30].copy_from_slice(&0u16.to_ne_bytes());
         let mut no_destination_message =
             build_route_message(libc::RTM_NEWROUTE, libc::RTN_LOCAL, [0; 4], 0);
@@ -453,9 +416,8 @@ mod linux_tests {
             empty_attribute_message,
             no_destination_message,
         ] {
-            assert_eq!(
-                read_netlink_notice(&malformed_message, followed_ip_address),
-                Some(AddressNotice::AddressRemoved),
+            assert!(
+                is_netlink_address_change(&malformed_message, followed_ip_address),
                 "{malformed_message:?}"
             );
         }
@@ -505,7 +467,9 @@ mod linux_tests {
 mod macos_tests {
     use super::*;
 
-    use crate::address_watch::platform::{read_kernel_event_notice, read_route_message_notice};
+    use crate::address_watch::platform::{
+        is_kernel_event_address_change, is_route_message_address_change,
+    };
 
     /// One kernel event with the code `event_code` about `event_address`: the
     /// event header, the interface `lo0`, then the address as the family of
@@ -535,95 +499,61 @@ mod macos_tests {
     }
 
     #[test]
-    fn a_deleted_address_gives_a_removal_only_for_the_followed_address() {
-        for (followed_address, other_address) in [
-            ("192.0.2.77", "192.0.2.78"),
-            ("2001:db8::77", "2001:db8::78"),
+    fn every_event_counts_but_an_ipv4_port_in_use() {
+        for (event_code, followed_address, is_address_change) in [
+            (1, "192.0.2.77", true),
+            (1, "2001:db8::77", true),
+            (3, "192.0.2.77", true),
+            (3, "2001:db8::77", true),
+            (8, "192.0.2.77", false),
+            (8, "2001:db8::77", true),
         ] {
-            let followed_ip_address = parse_ip_address(followed_address);
             assert_eq!(
-                read_kernel_event_notice(
-                    &build_kernel_event(3, followed_address),
-                    followed_ip_address
-                ),
-                Some(AddressNotice::AddressRemoved)
-            );
-            assert_eq!(
-                read_kernel_event_notice(
-                    &build_kernel_event(3, other_address),
-                    followed_ip_address
-                ),
-                Some(AddressNotice::AddressesChanged)
-            );
-        }
-    }
-
-    #[test]
-    fn an_added_address_gives_a_change() {
-        for followed_address in ["192.0.2.77", "2001:db8::77"] {
-            assert_eq!(
-                read_kernel_event_notice(
-                    &build_kernel_event(1, followed_address),
+                is_kernel_event_address_change(
+                    &build_kernel_event(event_code, followed_address),
                     parse_ip_address(followed_address)
                 ),
-                Some(AddressNotice::AddressesChanged)
+                is_address_change,
+                "event {event_code} of {followed_address}"
             );
         }
     }
 
     #[test]
-    fn the_port_in_use_event_gives_no_notice_for_ipv4_alone() {
-        assert_eq!(
-            read_kernel_event_notice(
-                &build_kernel_event(8, "192.0.2.77"),
-                parse_ip_address("192.0.2.77")
-            ),
-            None
-        );
-        assert_eq!(
-            read_kernel_event_notice(
-                &build_kernel_event(8, "2001:db8::77"),
-                parse_ip_address("2001:db8::77")
-            ),
-            Some(AddressNotice::AddressesChanged)
-        );
-    }
-
-    #[test]
-    fn an_event_that_ends_too_early_gives_a_change() {
-        for followed_address in ["192.0.2.77", "2001:db8::77"] {
-            let whole_event = build_kernel_event(3, followed_address);
-            for byte_count in [0, 23, 24, 51] {
-                assert_eq!(
-                    read_kernel_event_notice(
-                        &whole_event[..byte_count],
-                        parse_ip_address(followed_address)
-                    ),
-                    Some(AddressNotice::AddressesChanged),
-                    "{followed_address} cut to {byte_count} bytes"
-                );
-            }
+    fn an_event_that_ends_before_its_code_counts() {
+        let whole_event = build_kernel_event(8, "192.0.2.77");
+        for byte_count in [0, 20, 23] {
+            assert!(
+                is_kernel_event_address_change(
+                    &whole_event[..byte_count],
+                    parse_ip_address("192.0.2.77")
+                ),
+                "cut to {byte_count} bytes"
+            );
         }
     }
 
     #[test]
-    fn a_route_message_gives_a_change_for_a_new_address_alone() {
+    fn a_route_message_counts_for_a_new_address_alone() {
         let followed_ip_address = parse_ip_address("2001:db8::77");
-        for (message_type, expected_notice) in [
-            (libc::RTM_NEWADDR, Some(AddressNotice::AddressesChanged)),
-            (libc::RTM_DELADDR, None),
-            (libc::RTM_ADD, None),
+        for (message_type, is_address_change) in [
+            (libc::RTM_NEWADDR, true),
+            (libc::RTM_DELADDR, false),
+            (libc::RTM_ADD, false),
         ] {
             let message_type = u8::try_from(message_type).expect("a one-byte type");
             assert_eq!(
-                read_route_message_notice(&[20, 0, 5, message_type, 0, 0], followed_ip_address),
-                expected_notice
+                is_route_message_address_change(
+                    &[20, 0, 5, message_type, 0, 0],
+                    followed_ip_address
+                ),
+                is_address_change
             );
         }
-        assert_eq!(
-            read_route_message_notice(&[20, 0, 5], followed_ip_address),
-            None
-        );
+        assert!(!is_route_message_address_change(
+            &[20, 0, 5],
+            followed_ip_address
+        ));
     }
 }
 
@@ -631,12 +561,10 @@ mod macos_tests {
 mod windows_tests {
     use super::*;
 
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        MibAddInstance, MibDeleteInstance, MibParameterNotification, MIB_UNICASTIPADDRESS_ROW,
-    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_UNICASTIPADDRESS_ROW;
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    use crate::address_watch::windows_watch::read_row_notice;
+    use crate::address_watch::windows_watch::is_row_of_address;
 
     /// One address row that holds `row_address` and no other field.
     fn build_address_row(row_address: &str) -> MIB_UNICASTIPADDRESS_ROW {
@@ -656,49 +584,25 @@ mod windows_tests {
     }
 
     #[test]
-    fn a_row_of_the_followed_address_gives_the_notice_of_its_type() {
-        for followed_address in ["192.0.2.77", "2001:db8::77"] {
-            for (notification_type, expected_notice) in [
-                (MibParameterNotification, AddressNotice::AddressesChanged),
-                (MibAddInstance, AddressNotice::AddressesChanged),
-                (MibDeleteInstance, AddressNotice::AddressRemoved),
-            ] {
-                assert_eq!(
-                    read_row_notice(
-                        &build_address_row(followed_address),
-                        notification_type,
-                        parse_ip_address(followed_address)
-                    ),
-                    Some(expected_notice),
-                    "{followed_address} and type {notification_type}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_row_of_another_address_gives_no_notice() {
-        for (row_address, followed_address) in [
-            ("192.0.2.78", "192.0.2.77"),
-            ("2001:db8::78", "2001:db8::77"),
+    fn a_row_counts_for_its_own_address_alone() {
+        for (row_address, other_address) in [
+            ("192.0.2.77", "192.0.2.78"),
+            ("2001:db8::77", "2001:db8::78"),
         ] {
-            assert_eq!(
-                read_row_notice(
-                    &build_address_row(row_address),
-                    MibDeleteInstance,
-                    parse_ip_address(followed_address)
-                ),
-                None
-            );
+            let address_row = build_address_row(row_address);
+            assert!(is_row_of_address(
+                &address_row,
+                parse_ip_address(row_address)
+            ));
+            assert!(!is_row_of_address(
+                &address_row,
+                parse_ip_address(other_address)
+            ));
         }
-        assert_eq!(
-            read_row_notice(
-                &MIB_UNICASTIPADDRESS_ROW::default(),
-                MibDeleteInstance,
-                parse_ip_address("192.0.2.77")
-            ),
-            None
-        );
+        assert!(!is_row_of_address(
+            &MIB_UNICASTIPADDRESS_ROW::default(),
+            parse_ip_address("192.0.2.77")
+        ));
     }
 }
 
@@ -763,48 +667,82 @@ fn run_loopback_address_command(ip_address: IpAddr, is_added: bool) -> Output {
         .expect("run the address command")
 }
 
-/// Wait for `expected_notice`, sent while the address was usable when
-/// `is_usable_address_required` is `true`. Every other notice is passed over.
-fn wait_for_notice(
-    notice_receiver: &Receiver<(AddressNotice, bool)>,
-    expected_notice: &AddressNotice,
-    is_usable_address_required: bool,
-) {
+/// Wait for a notice that comes while a socket can bind the followed address.
+/// The receiver gets whether one can with each notice.
+fn wait_for_usable_address(notice_receiver: &Receiver<(AddressNotice, bool)>) {
     let wait_end = Instant::now() + NOTICE_WAIT_DURATION;
     loop {
         let (address_notice, is_usable) = notice_receiver
             .recv_timeout(wait_end.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|receive_error| panic!("no {expected_notice:?} came: {receive_error}"));
-        if address_notice == *expected_notice && (is_usable || !is_usable_address_required) {
+            .expect("a notice comes while the address is usable");
+        assert_eq!(address_notice, AddressNotice::AddressesChanged);
+        if is_usable {
             return;
         }
     }
 }
 
-/// Start a watch of `watched_ip_address` while its address `ip_address` comes to
-/// the loopback interface, goes, and comes again. Each time it comes, a notice
-/// arrives while a socket can bind it.
+/// Follow `watched_ip_address` while its address `ip_address` comes to the
+/// loopback interface, goes, and comes again. A notice arrives for each change.
 fn check_watch_follows_loopback_address(watched_ip_address: IpAddr, ip_address: IpAddr) {
     let socket_address = SocketAddr::new(ip_address, 0);
     assert!(
         !is_address_usable(socket_address),
         "{ip_address} is an address of this machine before the test"
     );
-    let (notice_sender, notice_receiver) = mpsc::channel();
-    let _address_watch = AddressWatch::start(watched_ip_address, move |address_notice| {
-        let _ = notice_sender.send((address_notice, is_address_usable(socket_address)));
-    })
-    .expect("start the watch");
+    let start_watch = || {
+        let (notice_sender, notice_receiver) = mpsc::channel();
+        let address_watch = AddressWatch::start(watched_ip_address, move |address_notice| {
+            let _ = notice_sender.send((address_notice, is_address_usable(socket_address)));
+        })
+        .expect("start the watch");
+        (address_watch, notice_receiver)
+    };
 
+    let (first_watch, first_notice_receiver) = start_watch();
     let loopback_address = LoopbackAddress::add(ip_address);
-    wait_for_notice(&notice_receiver, &AddressNotice::AddressesChanged, true);
+    wait_for_usable_address(&first_notice_receiver);
+    drop(first_watch);
 
+    // This watch starts after the address came: its first notice is the removal.
+    let (_second_watch, second_notice_receiver) = start_watch();
     drop(loopback_address);
-    wait_for_notice(&notice_receiver, &AddressNotice::AddressRemoved, false);
+    let (address_notice, _) = second_notice_receiver
+        .recv_timeout(NOTICE_WAIT_DURATION)
+        .expect("a notice comes for the removal");
+    assert_eq!(address_notice, AddressNotice::AddressesChanged);
     assert!(!is_address_usable(socket_address));
 
     let _loopback_address = LoopbackAddress::add(ip_address);
-    wait_for_notice(&notice_receiver, &AddressNotice::AddressesChanged, true);
+    wait_for_usable_address(&second_notice_receiver);
+}
+
+/// Listen on `ip_address` of the loopback interface while the address goes and
+/// comes again. The same listener accepts a connection before and after.
+fn check_listener_outlives_its_address(ip_address: IpAddr) {
+    let loopback_address = LoopbackAddress::add(ip_address);
+    wait_until_usable(ip_address);
+    let tcp_listener = TcpListener::bind((ip_address, 0)).expect("listen on the address");
+    let listen_address = tcp_listener.local_addr().expect("the listener address");
+    TcpStream::connect_timeout(&listen_address, NOTICE_WAIT_DURATION)
+        .expect("the listener answers before its address goes");
+
+    drop(loopback_address);
+    assert!(!is_address_usable(listen_address));
+
+    let _loopback_address = LoopbackAddress::add(ip_address);
+    wait_until_usable(ip_address);
+    TcpStream::connect_timeout(&listen_address, NOTICE_WAIT_DURATION)
+        .expect("the listener answers after its address comes back");
+}
+
+/// Wait until a socket can bind `ip_address`, which this machine has.
+fn wait_until_usable(ip_address: IpAddr) {
+    let wait_end = Instant::now() + NOTICE_WAIT_DURATION;
+    while !is_address_usable(SocketAddr::new(ip_address, 0)) {
+        assert!(Instant::now() < wait_end, "{ip_address} stays unusable");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -821,4 +759,12 @@ fn a_watch_follows_an_ipv4_address_that_comes_and_goes() {
 fn a_watch_follows_an_ipv6_address_that_comes_and_goes() {
     let ip_address = parse_ip_address("2001:db8::77");
     check_watch_follows_loopback_address(ip_address, ip_address);
+}
+
+#[test]
+#[ignore = "adds 192.0.2.79 and 2001:db8::79 to the loopback interface: run it as root or administrator"]
+fn a_listener_answers_again_when_its_address_comes_back() {
+    for address_text in ["192.0.2.79", "2001:db8::79"] {
+        check_listener_outlives_its_address(parse_ip_address(address_text));
+    }
 }
