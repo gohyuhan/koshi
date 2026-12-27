@@ -1673,13 +1673,15 @@ mod admission_answers {
                     AdmissionAsk::Admit {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(should_admit_connection.then_some(
-                            RemoteConnectionAdmission {
-                                scope: TokenScope::HostWide,
-                                granted_identity: "ada".to_string(),
-                                remote_connection_id: 7,
-                            },
-                        ));
+                        let _ = response_sender.send(
+                            should_admit_connection
+                                .then_some(RemoteConnectionAdmission {
+                                    scope: TokenScope::HostWide,
+                                    granted_identity: "ada".to_string(),
+                                    remote_connection_id: 7,
+                                })
+                                .ok_or(AdmissionRefusal::NotAdmitted),
+                        );
                     }
                     AdmissionAsk::ListRows {
                         response_sender, ..
@@ -1694,12 +1696,12 @@ mod admission_answers {
                     AdmissionAsk::AdmitTransfer {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(TransferRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::AdmitForward {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::StartInviteCollect { response_sender } => {
                         let _ = response_sender.send(Err(CollectRefusal::NoInvite));
@@ -1721,8 +1723,7 @@ mod admission_answers {
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..
                     } => {
-                        let _ = response_sender
-                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..
@@ -1775,12 +1776,21 @@ mod admission_answers {
     /// Returns the address the client dials and the fingerprint of the
     /// certificate the listener presents.
     fn start_test_remote_listener(should_admit_connection: bool) -> TestRemoteListener {
+        start_test_remote_listener_with_dispatcher(spawn_test_admission_dispatcher(
+            should_admit_connection,
+        ))
+    }
+
+    /// [`start_test_remote_listener`], with the dispatcher that
+    /// `dispatcher_events_sender` leads to.
+    fn start_test_remote_listener_with_dispatcher(
+        dispatcher_events_sender: Sender<RouterEvent>,
+    ) -> TestRemoteListener {
         let (listener, tls_config, certificate_fingerprint) = bind_test_tls_listener();
         let remote_listen_address = listener
             .local_addr()
             .expect("read the bound address")
             .to_string();
-        let dispatcher_events_sender = spawn_test_admission_dispatcher(should_admit_connection);
 
         std::thread::spawn(move || {
             let (accepted_socket, _) = listener.accept().expect("the listener accepts the client");
@@ -1919,6 +1929,115 @@ mod admission_answers {
         }
     }
 
+    /// A dispatcher that answers every admission question with
+    /// `admission_refusal`, or one that is gone for `None`.
+    fn spawn_refusing_test_dispatcher(
+        admission_refusal: Option<AdmissionRefusal>,
+    ) -> Sender<RouterEvent> {
+        let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
+        let Some(admission_refusal) = admission_refusal else {
+            return dispatcher_events_sender;
+        };
+        std::thread::spawn(move || {
+            while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
+            {
+                match admission_ask {
+                    AdmissionAsk::Admit {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(admission_refusal));
+                    }
+                    AdmissionAsk::AdmitTransfer {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(admission_refusal));
+                    }
+                    AdmissionAsk::AdmitForward {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(admission_refusal));
+                    }
+                    AdmissionAsk::AdmitFileService {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(admission_refusal));
+                    }
+                    _ => panic!("only an admission is asked for"),
+                }
+            }
+        });
+        dispatcher_events_sender
+    }
+
+    #[test]
+    fn every_opening_frame_gets_the_sentence_of_its_refusal() {
+        let opening_frames = [
+            build_remote_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "secret"),
+            build_transfer_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "ticket"),
+            build_forward_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "secret"),
+            RemoteClientFrame::FileServiceHello {
+                minimum_remote_version: REMOTE_PROTOCOL_VERSION,
+                maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+                connection_token: ConnectionToken::from_secret("secret"),
+            },
+        ];
+        for (admission_refusal, message, remote_protocol_version) in [
+            (
+                Some(AdmissionRefusal::NotAdmitted),
+                REMOTE_REFUSED,
+                Some(REMOTE_PROTOCOL_VERSION),
+            ),
+            (
+                Some(AdmissionRefusal::ConnectionLimitReached),
+                CONNECTION_LIMIT_MESSAGE,
+                None,
+            ),
+            (
+                Some(AdmissionRefusal::NotServed),
+                CONNECTION_NOT_SERVED_MESSAGE,
+                None,
+            ),
+            (
+                Some(AdmissionRefusal::RouterRestarting),
+                ROUTER_RESTARTING_MESSAGE,
+                None,
+            ),
+            (None, CONNECTION_NOT_SERVED_MESSAGE, None),
+        ] {
+            for opening_frame in &opening_frames {
+                assert_eq!(
+                    request_test_remote_listener(
+                        &start_test_remote_listener_with_dispatcher(
+                            spawn_refusing_test_dispatcher(admission_refusal),
+                        ),
+                        opening_frame,
+                    ),
+                    RemoteServerFrame::Refused {
+                        message: message.to_string(),
+                        remote_protocol_version,
+                        server_remote_protocol_versions: None,
+                    },
+                    "{admission_refusal:?} for {opening_frame:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_invite_presented_to_a_router_that_stops_can_be_used_again() {
+        assert_eq!(
+            request_test_remote_listener(
+                &start_test_remote_listener_with_dispatcher(spawn_refusing_test_dispatcher(None)),
+                &build_redeem_invite(REMOTE_PROTOCOL_VERSION, TEST_TOKEN_HASH, None),
+            ),
+            RemoteServerFrame::Refused {
+                message: CONNECTION_NOT_SERVED_MESSAGE.to_string(),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: None,
+            }
+        );
+    }
+
     #[test]
     fn a_forward_hello_with_an_unknown_credential_gets_the_refusal_an_unknown_secret_gets() {
         let unknown_secret_answer = request_test_remote_listener(
@@ -2000,8 +2119,7 @@ mod admission_answers {
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..
                     } => {
-                        let _ = response_sender
-                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::AdmitForward {
                         forward_return,
@@ -2080,7 +2198,7 @@ mod admission_answers {
                         };
                         let _ = response_sender.send(match admission {
                             Some(forward_admission) => Ok(forward_admission),
-                            None => Err(ForwardRefusal::NotAdmitted),
+                            None => Err(AdmissionRefusal::NotAdmitted),
                         });
                         next_connection_id += 1;
                     }
@@ -2126,12 +2244,12 @@ mod admission_answers {
                     AdmissionAsk::Admit {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(None);
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::AdmitTransfer {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(TransferRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::ListRows {
                         response_sender, ..
@@ -2416,8 +2534,12 @@ mod admission_answers {
         // This dispatcher admits every secret, and the answer is still the
         // version refusal: no secret is read from that Hello.
         let test_remote_listener = start_test_remote_listener(true);
-        let (mut tls_reader, mut tls_writer) = tls::connect_tls_stream(
-            &test_remote_listener.remote_listen_address,
+        let tls::ReachedTlsStream {
+            mut tls_reader,
+            mut tls_writer,
+            ..
+        } = tls::connect_first_tls_stream(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             REMOTE_DIAL_TIMEOUT_DURATION,
         )
@@ -2570,7 +2692,7 @@ mod admission_answers {
         assert!(remote_connection_stream
             .nodelay()
             .expect("read TCP_NODELAY"));
-        let _ = response_sender.send(None);
+        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
         let _ = client_thread.join();
     }
 
@@ -2962,8 +3084,8 @@ mod admission_answers {
                 .expect("the bytes go out");
             drop(handshaking_stream);
             drop(
-                tls::connect_tls_stream(
-                    &test_remote_listener.remote_listen_address,
+                tls::connect_first_tls_stream(
+                    std::slice::from_ref(&test_remote_listener.remote_listen_address),
                     &test_remote_listener.certificate_fingerprint,
                     REMOTE_DIAL_TIMEOUT_DURATION,
                 )
@@ -3018,8 +3140,8 @@ mod admission_answers {
             }
         );
 
-        let dropped_dial = tls::connect_tls_stream(
-            &test_remote_listener.remote_listen_address,
+        let dropped_dial = tls::connect_first_tls_stream(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             REMOTE_DIAL_TIMEOUT_DURATION,
         );
@@ -3062,8 +3184,8 @@ mod admission_answers {
         );
         request_refusal();
 
-        let dropped_dial = tls::connect_tls_stream(
-            &test_remote_listener.remote_listen_address,
+        let dropped_dial = tls::connect_first_tls_stream(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
             &test_remote_listener.certificate_fingerprint,
             REMOTE_DIAL_TIMEOUT_DURATION,
         );
@@ -3471,7 +3593,7 @@ mod bridge_round_trip {
                     AdmissionAsk::Admit {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Some(RemoteConnectionAdmission {
+                        let _ = response_sender.send(Ok(RemoteConnectionAdmission {
                             scope: TokenScope::HostWide,
                             granted_identity: "ada".to_string(),
                             remote_connection_id: 7,
@@ -3502,7 +3624,7 @@ mod bridge_round_trip {
                     AdmissionAsk::AdmitForward {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(ForwardRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::StartInviteCollect { response_sender } => {
                         let _ = response_sender.send(Err(CollectRefusal::NoInvite));
@@ -3520,8 +3642,7 @@ mod bridge_round_trip {
                     AdmissionAsk::AdmitFileService {
                         response_sender, ..
                     } => {
-                        let _ = response_sender
-                            .send(Err(super::FileServiceAdmissionRefusal::NotAdmitted));
+                        let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
                     }
                     AdmissionAsk::RegisterForward {
                         response_sender, ..

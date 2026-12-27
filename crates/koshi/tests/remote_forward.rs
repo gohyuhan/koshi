@@ -34,7 +34,7 @@ use koshi_ipc::remote_wire::{
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequestKind, RouterResult, SessionSelector,
 };
-use koshi_ipc::tls::connect_tls_stream;
+use koshi_ipc::tls::{connect_first_tls_stream, ReachedTlsStream};
 use koshi_ipc::transport::{build_frame_halves, Connection};
 use koshi_link::forward_client::carrier::AttachedForwardCarrier;
 use koshi_link::forward_client::listener::StartForwardError;
@@ -342,8 +342,12 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
 
     // The attach connection carries session frames only: its first frame
     // after the attach reads as a session answer.
-    let (attach_reader_stream, attach_writer_stream) = connect_tls_stream(
-        &test_session.listener_address.to_string(),
+    let ReachedTlsStream {
+        tls_reader: attach_reader_stream,
+        tls_writer: attach_writer_stream,
+        ..
+    } = connect_first_tls_stream(
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         TEST_DIAL_TIMEOUT_DURATION,
     )

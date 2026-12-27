@@ -414,8 +414,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
     assert_eq!(
         detail,
         "the server desk.local:7654 did not admit the connection: the token expired, was \
-         revoked, or was never granted on that machine, or that machine already serves as many \
-         remote connections as it admits. `koshi invite --list` on that machine shows when each \
+         revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each \
          grant expires or was revoked. to get access again, run `koshi invite` there, \
          then `koshi join --invite` on this machine"
     );
@@ -507,12 +506,64 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     assert_eq!(
         detail,
         "the server desk.local:7654 did not admit the connection: the token expired, was \
-         revoked, or was never granted on that machine, that machine already serves as many \
-         remote connections as it admits, or it runs koshi 0.3.0 or 0.4.0, which cannot read \
+         revoked, or was never granted on that machine, or that machine runs koshi 0.3.0 or 0.4.0, which cannot read \
          this koshi's request. `koshi invite --list` on that machine shows when each grant \
          expires or was revoked. to get access again, run `koshi invite` there, \
          then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi \
          there"
+    );
+}
+
+#[test]
+fn a_refusal_that_says_nothing_against_the_secret_lets_the_next_dial_run() {
+    for refusal_message in [
+        remote_wire::CONNECTION_LIMIT_MESSAGE,
+        remote_wire::CONNECTION_NOT_SERVED_MESSAGE,
+        ROUTER_RESTARTING_MESSAGE,
+    ] {
+        let server_frame = RemoteServerFrame::Refused {
+            message: refusal_message.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        };
+
+        let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+            .expect_err("a refusal is not a welcome");
+
+        let DialError::Unreachable(CliError::Runtime { detail }) = refusal else {
+            panic!("the next dial may succeed, got {refusal:?}");
+        };
+        assert_eq!(
+            detail,
+            format!("{refusal_message} (server desk.local:7654)")
+        );
+    }
+}
+
+#[test]
+fn a_transfer_connection_a_full_server_refuses_does_not_say_that_the_attach_ended() {
+    let refusal = read_transfer_connection_answers(
+        &mut build_frame_reader(Vec::new()),
+        RemoteServerFrame::Refused {
+            message: remote_wire::CONNECTION_LIMIT_MESSAGE.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        },
+        "desk.local:7654",
+        &build_transfer_session_selector(),
+        |_| panic!("no wait is reported"),
+    )
+    .expect_err("a full server refuses");
+
+    let DialError::Unreachable(CliError::Runtime { detail }) = refusal else {
+        panic!("the next dial may succeed, got {refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "{} (server desk.local:7654)",
+            remote_wire::CONNECTION_LIMIT_MESSAGE
+        )
     );
 }
 

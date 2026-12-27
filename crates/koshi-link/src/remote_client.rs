@@ -171,7 +171,8 @@ pub struct RemoteLink {
 /// Why one dial did not hand back a connection.
 #[derive(Debug)]
 pub enum DialError {
-    /// The path to the server failed, and dialling again can succeed.
+    /// The path to the server failed, or the server cannot take the connection
+    /// at this moment, and dialling again can succeed.
     Unreachable(CliError),
     /// The server's router answered that it is restarting into a new build,
     /// or the session refused the request with `Restarting` while it replaces
@@ -1198,8 +1199,9 @@ fn build_input_ended_error() -> CliError {
 /// certificate passed the check, before `connection_token` is sent.
 ///
 /// # Errors
-/// [`DialError::Unreachable`] when the connection could not be opened or the
-/// exchange ran out of time. [`DialError::Refused`] when every address
+/// [`DialError::Unreachable`] when the connection could not be opened, when the
+/// exchange ran out of time, and for a refusal that a later dial may not get
+/// ([`remote_wire::is_retryable_refusal`]). [`DialError::Refused`] when every address
 /// presented a certificate that is not the expected one, the server did not
 /// admit the secret, the remote protocol version it settled on is one this
 /// build does not speak, or it answered something else.
@@ -1287,14 +1289,16 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
 
 /// `Ok(())` when `remote_server_frame` is a `Welcome` carrying a remote
 /// protocol version between [`MIN_REMOTE_PROTOCOL_VERSION`] and
-/// [`REMOTE_PROTOCOL_VERSION`], else the [`DialError::Refused`] to report.
+/// [`REMOTE_PROTOCOL_VERSION`], else the [`DialError`] to report:
+/// [`DialError::Unreachable`] for a refusal that a later dial may not get
+/// ([`remote_wire::is_retryable_refusal`]), and [`DialError::Refused`] for every
+/// other frame.
 ///
 /// A `Refused` frame carrying
 /// [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED) gives a refusal
 /// that names these causes, in this order, and the steps for them:
 ///
-/// - The token expired, was revoked, or was never granted on that machine, or
-///   that machine already serves as many remote connections as it admits:
+/// - The token expired, was revoked, or was never granted on that machine:
 ///   `koshi invite --list` there shows when each grant expires or was revoked.
 ///   Run `koshi invite` there, then `koshi join --invite` on this machine.
 /// - Only when the frame carries no `remote_protocol_version`: that machine
@@ -1350,14 +1354,12 @@ fn validate_remote_server_answer(
         } if refusal_message == remote_wire::REMOTE_REFUSED => {
             let (refusal_causes, previous_release_step) = match remote_protocol_version {
                 Some(_) => (
-                    "the token expired, was revoked, or was never granted on that machine, or \
-                     that machine already serves as many remote connections as it admits",
+                    "the token expired, was revoked, or was never granted on that machine",
                     "",
                 ),
                 None => (
-                    "the token expired, was revoked, or was never granted on that machine, that \
-                     machine already serves as many remote connections as it admits, or it runs \
-                     koshi 0.3.0 or 0.4.0, which cannot read this koshi's request",
+                    "the token expired, was revoked, or was never granted on that machine, or \
+                     that machine runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request",
                     ". if that machine runs koshi 0.3.0 or 0.4.0, update koshi there",
                 ),
             };
@@ -1368,6 +1370,14 @@ fn validate_remote_server_answer(
                      revoked. to get access again, run `koshi invite` there, then `koshi join --invite` \
                      on this machine{previous_release_step}"
                 ),
+            }))
+        }
+        RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        } if remote_wire::is_retryable_refusal(refusal_message) => {
+            Err(DialError::Unreachable(CliError::Runtime {
+                detail: format!("{refusal_message} (server {server_address})"),
             }))
         }
         RemoteServerFrame::Refused {
@@ -1934,7 +1944,8 @@ pub fn open_ticket_transfer_connection(
 /// transfer connection: the attach that holds its ticket has ended`.
 ///
 /// # Errors
-/// [`DialError::Unreachable`] when a frame could not be read.
+/// [`DialError::Unreachable`] when a frame could not be read, and for a refusal of
+/// a server that is full or could not serve the connection.
 /// [`DialError::Restarting`] for a refusal carrying
 /// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] for every other
 /// refusal, a `Welcome` naming a version this build does not speak, any other

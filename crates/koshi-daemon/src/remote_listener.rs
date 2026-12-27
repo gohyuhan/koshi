@@ -15,7 +15,8 @@
 //! registered until this listener reports it ended. A revoke shuts a
 //! registered connection's socket, attached or not. The router holds at most
 //! [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-//! registrations and refuses the connections that arrive over that count.
+//! registrations. A caller that would be admitted over that count is refused with
+//! [`CONNECTION_LIMIT_MESSAGE`](koshi_ipc::remote_wire::CONNECTION_LIMIT_MESSAGE).
 //!
 //! The TLS handshake, the frame the caller opens with, and the refusal naming
 //! both version ranges finish inside `ADMISSION_WINDOW_DURATION`, counted from
@@ -59,6 +60,10 @@
 //! [`InviteRefused`](koshi_ipc::remote_wire::RemoteServerFrame::InviteRefused),
 //! and a Tailscale device that gets no code with
 //! [`CollectRefused`](koshi_ipc::remote_wire::RemoteServerFrame::CollectRefused).
+//! A caller whose secret could not be checked, or whose connection could not be
+//! served, is refused with
+//! [`CONNECTION_NOT_SERVED_MESSAGE`](koshi_ipc::remote_wire::CONNECTION_NOT_SERVED_MESSAGE),
+//! whatever its secret is.
 //! Every other refusal but the one naming both version ranges is
 //! [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED). The refusal
 //! of a secret also carries the remote protocol version settled from the
@@ -113,9 +118,9 @@ use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
-    RemoteSessionRow, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
-    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
-    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteSessionRow, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
+    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
+    RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
     SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
@@ -171,8 +176,8 @@ pub(crate) enum AdmissionAsk {
         connection_token: ConnectionToken,
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
-        /// Where the answer goes. `None` refuses the connection.
-        response_sender: Sender<Option<RemoteConnectionAdmission>>,
+        /// Where the answer goes.
+        response_sender: Sender<Result<RemoteConnectionAdmission, AdmissionRefusal>>,
     },
     /// List the sessions an admitted scope reaches.
     ListRows {
@@ -211,7 +216,7 @@ pub(crate) enum AdmissionAsk {
         /// minted the ticket, shut it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<TransferAdmission, TransferRefusal>>,
+        response_sender: Sender<Result<TransferAdmission, AdmissionRefusal>>,
     },
     /// What a presented forward credential reaches. A credential that
     /// reaches a whole-machine grant registers this connection with the
@@ -224,7 +229,7 @@ pub(crate) enum AdmissionAsk {
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<ForwardAdmission, ForwardRefusal>>,
+        response_sender: Sender<Result<ForwardAdmission, AdmissionRefusal>>,
     },
     /// What a presented file service secret reaches. A secret that reaches
     /// a whole-machine grant registers this connection with the router as
@@ -235,7 +240,7 @@ pub(crate) enum AdmissionAsk {
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<FileServiceAdmission, FileServiceAdmissionRefusal>>,
+        response_sender: Sender<Result<FileServiceAdmission, AdmissionRefusal>>,
     },
     /// Turn an invite into a grant for the device that uses it. The connection
     /// is not registered.
@@ -398,40 +403,21 @@ pub(crate) struct FileServiceAdmission {
     pub(crate) claimed_link_generation: u64,
 }
 
-/// Why the dispatcher refused a file service secret.
+/// Why the dispatcher admitted no connection for a presented secret, transfer
+/// ticket or forward credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileServiceAdmissionRefusal {
-    /// The secret reaches no whole-machine grant, or the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
+pub(crate) enum AdmissionRefusal {
+    /// The secret, ticket or credential reaches nothing that this kind of
+    /// connection needs. The caller gets [`REMOTE_REFUSED`].
     NotAdmitted,
-    /// The router has decided to restart into a new build. The caller gets
-    /// [`ROUTER_RESTARTING_MESSAGE`].
-    RouterRestarting,
-}
-
-/// Why the dispatcher refused a forward credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ForwardRefusal {
-    /// The credential reaches no whole-machine grant, or the router holds
+    /// The caller would be admitted, and the router holds
     /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
-    NotAdmitted,
-    /// The router has decided to restart into a new build. The caller gets
-    /// [`ROUTER_RESTARTING_MESSAGE`].
-    RouterRestarting,
-}
-
-/// Why the dispatcher refused a transfer ticket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransferRefusal {
-    /// No live attach holds the ticket, or the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
-    NotAdmitted,
+    /// connections. The caller gets [`CONNECTION_LIMIT_MESSAGE`].
+    ConnectionLimitReached,
+    /// The grants could not be read, what serves the connection could not be
+    /// made, or the dispatcher is gone. The caller gets
+    /// [`CONNECTION_NOT_SERVED_MESSAGE`].
+    NotServed,
     /// The router has decided to restart into a new build. The caller gets
     /// [`ROUTER_RESTARTING_MESSAGE`].
     RouterRestarting,
@@ -1265,15 +1251,19 @@ fn serve_remote_connection(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
-    let Some(Some(admitted_connection)) = admission_response else {
-        send_refusal_message(
-            &mut writer,
-            REMOTE_REFUSED,
-            Some(agreed_remote_protocol_version),
-            compute_refusal_deadline(admission_deadline),
-        );
-        return;
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotServed));
+    let admitted_connection = match admission_response {
+        Ok(admitted_connection) => admitted_connection,
+        Err(admission_refusal) => {
+            send_admission_refusal(
+                &mut writer,
+                admission_refusal,
+                agreed_remote_protocol_version,
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
     };
 
     // The caller leaves the admission window and the count of its address, and
@@ -1331,9 +1321,8 @@ struct TransferHelloOpening {
 ///
 /// A range that does not overlap gets the refusal naming both ranges. A ticket
 /// no live attach holds gets the refusal an unknown secret gets: the same
-/// sentence, [`REMOTE_REFUSED`], and the settled version. A ticket that
-/// arrives while the router is about to restart gets
-/// [`ROUTER_RESTARTING_MESSAGE`].
+/// sentence, [`REMOTE_REFUSED`], and the settled version. Every other refusal
+/// gets the sentence that [`AdmissionRefusal`] names.
 ///
 /// An admitted ticket leaves the admission window and the count of its address,
 /// as an admitted secret does ([`PeerAddressRateTable::record_admission`]). A
@@ -1379,23 +1368,15 @@ fn serve_transfer_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotServed));
     let transfer_admission = match admission_response {
-        Some(Ok(transfer_admission)) => transfer_admission,
-        Some(Err(TransferRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(transfer_admission) => transfer_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(TransferRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
@@ -1519,8 +1500,8 @@ fn install_forward_control_handler(
 /// A range that does not overlap gets the refusal naming both ranges. A
 /// credential that reaches no whole-machine grant gets the refusal an
 /// unknown secret gets: the same sentence, [`REMOTE_REFUSED`], and the
-/// settled version. A credential that arrives while the router is about to
-/// restart gets [`ROUTER_RESTARTING_MESSAGE`].
+/// settled version. Every other refusal gets the sentence that
+/// [`AdmissionRefusal`] names.
 ///
 /// When serving ends, the engine goes back to the dispatcher on
 /// [`AdmissionAsk::ForwardConnectionEnded`] before the ended report: the
@@ -1570,23 +1551,15 @@ fn serve_forward_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotServed));
     let forward_admission = match admission_response {
-        Some(Ok(forward_admission)) => forward_admission,
-        Some(Err(ForwardRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(forward_admission) => forward_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(ForwardRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
@@ -1708,8 +1681,8 @@ struct FileServiceHelloOpening {
 /// A range that does not overlap gets the refusal naming both ranges. A
 /// secret that reaches no whole-machine grant gets the refusal an unknown
 /// secret gets: the same sentence, [`REMOTE_REFUSED`], and the settled
-/// version. A secret that arrives while the router is about to restart
-/// gets [`ROUTER_RESTARTING_MESSAGE`].
+/// version. Every other refusal gets the sentence that [`AdmissionRefusal`]
+/// names.
 ///
 /// A dropped link ends the connection. No engine goes back to the
 /// dispatcher.
@@ -1750,23 +1723,15 @@ fn serve_file_service_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotServed));
     let file_service_admission = match admission_response {
-        Some(Ok(file_service_admission)) => file_service_admission,
-        Some(Err(FileServiceAdmissionRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(file_service_admission) => file_service_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(FileServiceAdmissionRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
@@ -1836,9 +1801,10 @@ struct RedeemInviteOpening {
 /// connection closes after the answer.
 ///
 /// A range that does not overlap gets the refusal naming both ranges. A hash
-/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`]. A redeemed
-/// invite takes this connection out of the count of its address, and a refused
-/// one stays counted as a failed attempt.
+/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`], and a gone
+/// dispatcher gives [`CONNECTION_NOT_SERVED_MESSAGE`]. A redeemed invite takes
+/// this connection out of the count of its address, and a refused one stays
+/// counted as a failed attempt.
 fn serve_redeem_invite(
     mut writer: TlsWriter,
     redeem_invite_opening: RedeemInviteOpening,
@@ -1870,16 +1836,21 @@ fn serve_redeem_invite(
             .previous_token_hash
             .as_deref()
             .is_none_or(is_token_hash_text);
-    let redeem_answer = if has_valid_hashes {
-        ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
-            AdmissionAsk::RedeemInvite {
-                redeem_request,
-                response_sender,
-            }
-        })
-    } else {
-        None
-    };
+    if !has_valid_hashes {
+        send_admission_refusal(
+            &mut writer,
+            AdmissionRefusal::NotAdmitted,
+            agreed_remote_protocol_version,
+            compute_refusal_deadline(admission_deadline),
+        );
+        return;
+    }
+    let redeem_answer = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::RedeemInvite {
+            redeem_request,
+            response_sender,
+        }
+    });
     match redeem_answer {
         Some(Ok(())) => {
             drop(admission_slot);
@@ -1899,10 +1870,10 @@ fn serve_redeem_invite(
                 &RemoteServerFrame::InviteRefused { invite_refusal },
             );
         }
-        None => send_refusal_message(
+        None => send_admission_refusal(
             &mut writer,
-            REMOTE_REFUSED,
-            Some(agreed_remote_protocol_version),
+            AdmissionRefusal::NotServed,
+            agreed_remote_protocol_version,
             compute_refusal_deadline(admission_deadline),
         ),
     }
@@ -2685,6 +2656,25 @@ fn ask_router_dispatcher<Response>(
 /// already passed.
 fn send_refusal_with_deadline(writer: &mut (impl Write + Deadlined), refusal_deadline: Instant) {
     send_refusal_message(writer, REMOTE_REFUSED, None, refusal_deadline);
+}
+
+/// Write the [`RemoteServerFrame::Refused`] frame of `admission_refusal`, as
+/// [`AdmissionRefusal`] states, giving the write until `refusal_deadline`.
+/// [`REMOTE_REFUSED`] goes out with `settled_remote_protocol_version`, and every
+/// other sentence without it.
+fn send_admission_refusal(
+    writer: &mut (impl Write + Deadlined),
+    admission_refusal: AdmissionRefusal,
+    settled_remote_protocol_version: u32,
+    refusal_deadline: Instant,
+) {
+    let (refusal_message, refusal_version) = match admission_refusal {
+        AdmissionRefusal::NotAdmitted => (REMOTE_REFUSED, Some(settled_remote_protocol_version)),
+        AdmissionRefusal::ConnectionLimitReached => (CONNECTION_LIMIT_MESSAGE, None),
+        AdmissionRefusal::NotServed => (CONNECTION_NOT_SERVED_MESSAGE, None),
+        AdmissionRefusal::RouterRestarting => (ROUTER_RESTARTING_MESSAGE, None),
+    };
+    send_refusal_message(writer, refusal_message, refusal_version, refusal_deadline);
 }
 
 /// Write one [`RemoteServerFrame::Refused`] frame carrying `refusal_message`

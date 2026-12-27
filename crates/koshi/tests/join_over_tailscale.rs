@@ -18,7 +18,10 @@ use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
     resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
 };
-use koshi_ipc::remote_wire::{RemoteServerFrame, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED};
+use koshi_ipc::remote_wire::{
+    RemoteServerFrame, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE,
+    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+};
 use koshi_test_support::tcp_port::find_unassigned_port;
 use tempfile::TempDir;
 
@@ -297,8 +300,7 @@ fn a_new_invite_brings_back_a_device_whose_access_ended_also_from_the_local_netw
         build_failed_output(
             &format!(
                 "the server {local_address} did not admit the connection: the token expired, was \
-                 revoked, or was never granted on that machine, or that machine already serves as \
-                 many remote connections as it admits. `koshi invite --list` on that machine \
+                 revoked, or was never granted on that machine. `koshi invite --list` on that machine \
                  shows when each grant expires or was revoked. to get access again, run `koshi \
                  invite` there, then `koshi join --invite` on this machine\n  {}",
                 build_no_invite_text("desk")
@@ -314,6 +316,35 @@ fn a_new_invite_brings_back_a_device_whose_access_ended_also_from_the_local_netw
     assert_ne!(rejoined_desk.connection_token, saved_desk.connection_token);
     assert_eq!(rejoined_desk.added_at, saved_desk.added_at);
     laptop.assert_desk_admits_the_secret();
+}
+
+#[test]
+fn a_saved_server_that_is_full_or_could_not_check_the_secret_is_asked_for_no_invite() {
+    for refusal_message in [CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE] {
+        let (server_address, certificate_fingerprint) =
+            spawn_stand_in_remote_server(vec![RemoteServerFrame::Refused {
+                message: refusal_message.to_string(),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: None,
+            }]);
+        let laptop = Laptop::new();
+        let saved_desk = build_saved_server(
+            "desk",
+            server_address.clone(),
+            Some(certificate_fingerprint),
+        );
+        write_saved_server_store(laptop.home_directory.path(), vec![saved_desk.clone()]);
+
+        assert_eq!(
+            laptop.join("desk"),
+            build_failed_output(
+                &format!("{refusal_message} (server {server_address})"),
+                CliExitCode::RuntimeAction
+            )
+        );
+        assert_eq!(laptop.count_tailscale_runs(), 0, "no invite was looked for");
+        assert_eq!(laptop.load_saved_server(), saved_desk);
+    }
 }
 
 #[test]
@@ -577,6 +608,30 @@ fn a_join_in_a_terminal_opens_the_named_session_of_the_device() {
     wait_for_client_count(&runtime_directory, session_id, 1, || {
         terminal_join.read_terminal_text()
     });
+}
+
+#[test]
+fn a_join_that_names_a_session_asks_for_it_when_the_device_lists_none() {
+    let desk = Desk::start_with_invite();
+    let laptop = Laptop::new();
+
+    let mut terminal_join = start_terminal_koshi_command(
+        laptop.home_directory.path(),
+        &["join", "--remote", &desk.format_server_reference(), "web"],
+        &[
+            ("PATH", build_tailscale_search_path().as_os_str()),
+            (
+                TAILSCALE_DIRECTORY_VARIABLE_NAME,
+                laptop.home_directory.path().as_ref() as &OsStr,
+            ),
+        ],
+    );
+
+    terminal_join.wait_for_terminal_text("the token saved for the server");
+    assert_eq!(
+        terminal_join.wait_for_exit().code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
 }
 
 #[test]

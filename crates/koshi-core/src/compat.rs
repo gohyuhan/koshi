@@ -261,6 +261,13 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// with `the session did not answer`. A `v0.5.0` listener refuses it with
 /// `this server did not admit the connection`, and a `v0.5.0` dialer reads
 /// both sentences the same way.
+///
+/// In 4, a secret that the listener admits while it holds as many connections as
+/// it can is refused with `this server holds as many remote connections as it can;
+/// try again when one of them ends`, and a connection that the listener could not
+/// check or serve with `this server could not check or serve the connection; try
+/// again`. In 3 and older, both are refused with `this server did not admit the
+/// connection`.
 pub const REMOTE_PROTOCOL: Surface = Surface {
     surface_name: "remote protocol",
     minimum_version: 4,

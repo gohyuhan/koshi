@@ -295,8 +295,7 @@ fn a_saved_server_that_refuses_its_secret_names_the_commands_that_let_this_machi
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
             "koshi: the server {server_address} did not admit the connection: the token \
-             expired, was revoked, or was never granted on that machine, or that machine already \
-             serves as many remote connections as it admits. `koshi invite --list` on that \
+             expired, was revoked, or was never granted on that machine. `koshi invite --list` on that \
              machine shows when each grant expires or was revoked. to get access again, run \
              `koshi invite` there, then `koshi join --invite` on this machine\n"
         )

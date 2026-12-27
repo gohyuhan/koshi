@@ -100,9 +100,8 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
             "koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi \
              invite` on that machine, then `koshi join --invite` on this one\n\
              koshi: gate: the server {refusing_server_address} did not admit the connection: \
-             the token expired, was revoked, or was never granted on that machine, that machine \
-             already serves as many remote connections as it admits, or it runs koshi 0.3.0 or \
-             0.4.0, which cannot read this koshi's request. `koshi invite --list` on that \
+             the token expired, was revoked, or was never granted on that machine, or that \
+             machine runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request. `koshi invite --list` on that \
              machine shows when each grant expires or was revoked. to get access again, run \
              `koshi invite` there, then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi there; its sessions are not \
              listed\n\

@@ -128,9 +128,9 @@ fn the_fingerprint_is_the_sha256_as_sixty_four_lowercase_hex_characters() {
 fn the_expected_fingerprint_is_taken_and_every_other_one_is_refused() {
     let expected_certificate_fingerprint =
         compute_certificate_fingerprint(b"the first certificate");
-    let fingerprint_verifier = FingerprintVerifier::from_expected_certificate_fingerprint(
+    let fingerprint_verifier = FingerprintVerifier::from_optional_certificate_fingerprint(Some(
         &expected_certificate_fingerprint,
-    );
+    ));
     assert_eq!(
         fingerprint_verifier.get_presented_certificate_fingerprint(),
         None
@@ -142,9 +142,9 @@ fn the_expected_fingerprint_is_taken_and_every_other_one_is_refused() {
         Some(expected_certificate_fingerprint.clone())
     );
 
-    let fingerprint_verifier = FingerprintVerifier::from_expected_certificate_fingerprint(
+    let fingerprint_verifier = FingerprintVerifier::from_optional_certificate_fingerprint(Some(
         &expected_certificate_fingerprint,
-    );
+    ));
     let verification_error = verify_test_certificate(&fingerprint_verifier, b"another certificate")
         .expect_err("another certificate is refused");
     assert_eq!(
@@ -165,7 +165,7 @@ fn the_expected_fingerprint_is_taken_and_every_other_one_is_refused() {
 fn a_port_nothing_listens_on_refuses_the_dial_and_names_the_way_to_open_it() {
     let server_address = find_unassigned_loopback_address();
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -549,7 +549,7 @@ fn addresses_are_dialled_with_the_two_families_taking_turns() {
 #[test]
 fn expired_hostname_dial_stops_before_the_system_lookup() {
     let server_address = "host.invalid:1";
-    let failure = connect_tls_stream(
+    let failure = dial_tls_stream(
         server_address,
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         Duration::ZERO,
@@ -569,7 +569,7 @@ fn a_dial_with_no_time_left_times_out_before_it_connects() {
     // A zero timeout ends the dial before it opens a socket.
     let server_address = "127.0.0.1:1";
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         server_address,
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         Duration::ZERO,
@@ -613,7 +613,7 @@ fn a_server_that_answers_nothing_ends_the_dial_at_the_deadline() {
     let server_address = listener.local_addr().expect("read the bound address");
 
     let handshake_started_at = Instant::now();
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         SHORT_TIMEOUT_DURATION,
@@ -649,7 +649,7 @@ fn a_server_that_sends_one_byte_at_a_time_ends_the_dial_at_the_deadline() {
     });
 
     let handshake_started_at = Instant::now();
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         SHORT_TIMEOUT_DURATION,
@@ -747,7 +747,7 @@ fn negotiate_key_exchange_group(
             .map(|key_exchange_group| key_exchange_group.name())
     });
 
-    let (_reader, _writer) = connect_tls_stream(
+    let (_reader, _writer) = dial_tls_stream(
         &server_address.to_string(),
         certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -788,7 +788,7 @@ fn a_dial_to_a_server_that_offers_only_classical_key_exchange_fails_the_handshak
         .map_err(|handshake_error| handshake_error.to_string())
     });
 
-    let dial_result = connect_tls_stream(
+    let dial_result = dial_tls_stream(
         &server_address.to_string(),
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -835,7 +835,9 @@ fn a_server_built_on_the_remote_provider_refuses_a_client_that_offers_only_class
         .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(
-            FingerprintVerifier::from_expected_certificate_fingerprint(&certificate_fingerprint),
+            FingerprintVerifier::from_optional_certificate_fingerprint(Some(
+                &certificate_fingerprint,
+            )),
         ))
         .with_no_client_auth();
     let client_connection =
@@ -903,7 +905,7 @@ fn frames_cross_a_loopback_stream_both_ways_once_the_expected_certificate_is_sho
         (opening_frame, requested_frame)
     });
 
-    let (reader, writer) = connect_tls_stream(
+    let (reader, writer) = dial_tls_stream(
         &server_address.to_string(),
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -974,7 +976,7 @@ fn a_peer_that_drips_after_the_handshake_ends_a_read_at_the_readers_deadline() {
         send_test_drip_bytes(&mut socket, build_test_tls_record_header(0x17));
     });
 
-    let (mut reader, writer) = connect_tls_stream(
+    let (mut reader, writer) = dial_tls_stream(
         &server_address.to_string(),
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -1028,7 +1030,7 @@ fn a_server_presenting_another_certificate_than_the_expected_one_is_refused() {
     // The fingerprint of a certificate this server does not hold.
     let expected_certificate_fingerprint =
         compute_certificate_fingerprint(b"a certificate from another machine");
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         &expected_certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -1099,7 +1101,7 @@ fn a_server_presenting_the_expected_certificate_without_its_private_key_is_refus
         );
     });
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         &presented_certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -1184,7 +1186,7 @@ fn a_dial_offers_tls_1_3_alone() {
         (record_header[0], record_body)
     });
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -1988,7 +1990,7 @@ fn a_burst_larger_than_one_socket_read_arrives_whole() {
             .expect("the burst is written");
     });
 
-    let (mut reader, _writer) = connect_tls_stream(
+    let (mut reader, _writer) = dial_tls_stream(
         &server_address.to_string(),
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2052,7 +2054,7 @@ fn the_provider_offers_the_hybrid_group_first_and_the_classical_ones_after() {
 
 #[test]
 fn an_address_with_no_port_is_a_lookup_failure_and_no_connection_is_made() {
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         "127.0.0.1",
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2075,7 +2077,7 @@ fn an_address_with_no_port_is_a_lookup_failure_and_no_connection_is_made() {
 
 #[test]
 fn an_address_whose_port_is_not_a_number_is_a_lookup_failure() {
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         "127.0.0.1:seven",
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2102,7 +2104,7 @@ fn a_server_that_hangs_up_during_the_handshake_is_a_connection_closed_during_it(
         let _ = listener.accept();
     });
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2300,7 +2302,22 @@ fn a_deadline_ahead_sets_only_the_named_socket_timeout_to_the_time_left() {
     );
 }
 
-/// The client configuration [`connect_tls_stream`] builds, with a verifier that expects
+/// The two halves of the stream that [`connect_first_tls_stream`] opens to the one
+/// address `server_address`.
+fn dial_tls_stream(
+    server_address: &str,
+    expected_certificate_fingerprint: &str,
+    connection_timeout: Duration,
+) -> Result<(TlsReader, TlsWriter), IpcError> {
+    connect_first_tls_stream(
+        &[server_address.to_string()],
+        expected_certificate_fingerprint,
+        connection_timeout,
+    )
+    .map(|reached_stream| (reached_stream.tls_reader, reached_stream.tls_writer))
+}
+
+/// The client configuration [`connect_first_tls_stream`] builds, with a verifier that expects
 /// [`UNMATCHED_CERTIFICATE_FINGERPRINT`].
 fn build_test_client_config() -> ClientConfig {
     ClientConfig::builder_with_provider(build_crypto_provider())
@@ -2308,9 +2325,9 @@ fn build_test_client_config() -> ClientConfig {
         .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(
-            FingerprintVerifier::from_expected_certificate_fingerprint(
+            FingerprintVerifier::from_optional_certificate_fingerprint(Some(
                 UNMATCHED_CERTIFICATE_FINGERPRINT,
-            ),
+            )),
         ))
         .with_no_client_auth()
 }
@@ -2613,7 +2630,7 @@ fn a_peer_that_closes_the_stream_cleanly_reads_as_end_of_stream_every_time() {
             }
         });
 
-    let (mut reader, _writer) = connect_tls_stream(
+    let (mut reader, _writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2642,7 +2659,7 @@ fn a_peer_that_drops_the_socket_without_closing_the_stream_is_an_unexpected_eof_
     let (server_address, server_thread) =
         serve_after_tls_handshake(server_config, |_tls_connection, socket| drop(socket));
 
-    let (mut reader, _writer) = connect_tls_stream(
+    let (mut reader, _writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2675,7 +2692,7 @@ fn bytes_that_do_not_decrypt_end_the_read_with_invalid_data() {
                 .expect("the TLS record bytes are written");
         });
 
-    let (mut reader, _writer) = connect_tls_stream(
+    let (mut reader, _writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2710,7 +2727,7 @@ fn one_write_takes_at_most_sixty_four_kib_and_write_all_delivers_the_rest() {
             received_bytes
         });
 
-    let (_reader, mut writer) = connect_tls_stream(
+    let (_reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2749,7 +2766,7 @@ fn a_write_after_a_write_that_ran_out_of_time_still_takes_bytes() {
             received.len()
         });
 
-    let (reader, mut writer) = connect_tls_stream(
+    let (reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2791,7 +2808,7 @@ fn a_write_to_a_peer_that_does_not_read_ends_at_the_writers_deadline() {
             drop(socket);
         });
 
-    let (_reader, mut writer) = connect_tls_stream(
+    let (_reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2833,7 +2850,7 @@ fn a_write_to_a_peer_that_stopped_reading_ends_one_idle_timeout_after_the_last_b
             let _ = given_up_receiver.recv_timeout(LOOPBACK_TIMEOUT_DURATION * 3);
             drop(socket);
         });
-    let (_reader, mut writer) = connect_tls_stream(
+    let (_reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -2957,7 +2974,7 @@ fn a_write_that_runs_out_of_time_on_windows_closes_the_connection() {
             let _ = given_up_receiver.recv_timeout(LOOPBACK_TIMEOUT_DURATION * 3);
             drop(socket);
         });
-    let (mut reader, mut writer) = connect_tls_stream(
+    let (mut reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3031,7 +3048,7 @@ fn a_read_whose_bytes_arrive_within_the_idle_timeout_of_each_other_is_read_whole
             socket
         });
 
-    let (mut reader, _writer) = connect_tls_stream(
+    let (mut reader, _writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3069,7 +3086,7 @@ fn each_socket_write_waits_at_most_the_earlier_of_the_deadline_and_the_idle_time
             let _ = written_receiver.recv_timeout(LOOPBACK_TIMEOUT_DURATION);
             drop(socket);
         });
-    let (_reader, mut writer) = connect_tls_stream(
+    let (_reader, mut writer) = dial_tls_stream(
         &server_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3180,7 +3197,7 @@ fn both_ends_writing_more_than_a_slow_link_holds_at_once_deliver_every_byte_both
             split_tls_stream(tls_connection, socket).expect("split the loopback stream")
         });
     let slow_link_address = start_slow_link_to(&server_address);
-    let (mut client_reader, mut client_writer) = connect_tls_stream(
+    let (mut client_reader, mut client_writer) = dial_tls_stream(
         &slow_link_address,
         &certificate_fingerprint,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3410,7 +3427,7 @@ fn a_server_whose_bytes_are_not_a_handshake_is_a_handshake_failure_carrying_its_
         let _ = socket.read_to_end(&mut remaining_bytes);
     });
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3452,7 +3469,7 @@ fn a_server_that_answers_the_client_hello_with_handshake_failure_refused_the_key
         let _ = socket.read_to_end(&mut remaining_bytes);
     });
 
-    let ipc_error = connect_tls_stream(
+    let ipc_error = dial_tls_stream(
         &server_address.to_string(),
         UNMATCHED_CERTIFICATE_FINGERPRINT,
         LOOPBACK_TIMEOUT_DURATION,
@@ -3474,9 +3491,9 @@ fn the_expected_fingerprint_is_compared_byte_for_byte() {
     let lowercase_certificate_fingerprint =
         compute_certificate_fingerprint(b"the first certificate");
     let uppercase_certificate_fingerprint = lowercase_certificate_fingerprint.to_uppercase();
-    let fingerprint_verifier = FingerprintVerifier::from_expected_certificate_fingerprint(
+    let fingerprint_verifier = FingerprintVerifier::from_optional_certificate_fingerprint(Some(
         &uppercase_certificate_fingerprint,
-    );
+    ));
 
     let verification_error =
         verify_test_certificate(&fingerprint_verifier, b"the first certificate")
@@ -3497,9 +3514,9 @@ fn the_expected_fingerprint_is_compared_byte_for_byte() {
 
 #[test]
 fn a_verifier_remembers_the_last_certificate_it_was_shown() {
-    let fingerprint_verifier = FingerprintVerifier::from_expected_certificate_fingerprint(
+    let fingerprint_verifier = FingerprintVerifier::from_optional_certificate_fingerprint(Some(
         &compute_certificate_fingerprint(b"the second certificate"),
-    );
+    ));
     verify_test_certificate(&fingerprint_verifier, b"the first certificate")
         .expect_err("a certificate other than the expected one is refused");
     verify_test_certificate(&fingerprint_verifier, b"the second certificate")

@@ -3868,34 +3868,38 @@ pub fn connect_for_listing(
 /// Returns once the terminal has left the
 /// session.
 ///
-/// `false`, with nothing attached, when the server runs no session that this
-/// machine reaches.
+/// A `selector` goes to the server with no listing before it. With `None`, the
+/// sessions are listed, and the answer is `false`, with nothing attached, when the
+/// server runs no session that this machine reaches.
 ///
 /// # Errors
-/// Those of [`connect_for_listing`] and [`attach_remote_session`].
+/// Those of [`attach_remote_session`], and with no `selector` those of
+/// [`connect_for_listing`].
 pub fn attach_joined_server(
     joined_server: SavedServer,
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<bool, CliError> {
-    let (mut server_connection, saved_server) = connect_for_listing(&joined_server)?;
-    let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
-    drop(server_connection);
-    if remote_session_rows.is_empty() {
-        return Ok(false);
-    }
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
-        None => select_remote_session(
-            &remote_client::format_saved_server_label(&saved_server),
-            &remote_session_rows,
-        )?,
+        None => {
+            let (mut server_connection, _) = connect_for_listing(&joined_server)?;
+            let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
+            drop(server_connection);
+            if remote_session_rows.is_empty() {
+                return Ok(false);
+            }
+            select_remote_session(
+                &remote_client::format_saved_server_label(&joined_server),
+                &remote_session_rows,
+            )?
+        }
     };
     attach_home(
         Home::Remote {
             saved_server_handle: SavedServerHandle::from_user_store(
-                saved_server.server_addresses,
-                saved_server.certificate_fingerprint,
+                joined_server.server_addresses,
+                joined_server.certificate_fingerprint,
             )?,
         },
         session_selector,

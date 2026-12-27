@@ -8320,7 +8320,7 @@ fn an_admitted_secret_is_registered_with_its_scope_and_stamped_in_the_store() {
 
     assert_eq!(
         connection_admission,
-        Some(RemoteConnectionAdmission {
+        Ok(RemoteConnectionAdmission {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: 0,
@@ -8382,7 +8382,7 @@ fn an_admission_carries_the_grant_identity_as_label_text() {
             &connection_token,
             caller_stream
         ),
-        Some(RemoteConnectionAdmission {
+        Ok(RemoteConnectionAdmission {
             scope: TokenScope::HostWide,
             granted_identity: "Bob Smith[2J".to_string(),
             remote_connection_id: 0,
@@ -8449,7 +8449,7 @@ fn an_admission_reads_the_store_and_does_not_write_it() {
             &connection_token,
             caller_stream
         ),
-        Some(RemoteConnectionAdmission {
+        Ok(RemoteConnectionAdmission {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: 0,
@@ -8598,7 +8598,7 @@ fn a_secret_the_store_does_not_hold_admits_nothing_and_writes_nothing() {
             &ConnectionToken::generate(),
             caller_stream
         ),
-        None,
+        Err(AdmissionRefusal::NotAdmitted),
         "a secret no token record holds reaches nothing"
     );
 
@@ -8648,7 +8648,7 @@ fn an_expired_secret_admits_nothing_and_writes_nothing() {
             &connection_token,
             caller_stream
         ),
-        None,
+        Err(AdmissionRefusal::NotAdmitted),
         "a secret whose grant expired reaches nothing"
     );
 
@@ -8682,7 +8682,7 @@ fn a_machine_with_no_token_store_admits_no_remote_connection() {
             &ConnectionToken::generate(),
             caller_stream,
         ),
-        None
+        Err(AdmissionRefusal::NotServed)
     );
 
     assert_eq!(
@@ -8717,7 +8717,7 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
         );
         assert_eq!(
             connection_admission,
-            Some(RemoteConnectionAdmission {
+            Ok(RemoteConnectionAdmission {
                 scope: TokenScope::HostWide,
                 granted_identity: "alice".to_string(),
                 remote_connection_id: admission_index as u64,
@@ -8739,7 +8739,7 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
             &connection_token,
             caller_stream,
         ),
-        None,
+        Err(AdmissionRefusal::ConnectionLimitReached),
         "a good secret arriving at a full list is refused"
     );
     drop(served_stream);
@@ -8786,7 +8786,7 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
             &connection_token,
             caller_stream,
         ),
-        None
+        Err(AdmissionRefusal::ConnectionLimitReached)
     );
     drop(served_stream);
 
@@ -8817,7 +8817,7 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
     drop(served_stream);
     assert_eq!(
         connection_admission,
-        Some(RemoteConnectionAdmission {
+        Ok(RemoteConnectionAdmission {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: MAX_LIVE_REMOTE_CONNECTION_COUNT as u64,
@@ -8954,13 +8954,14 @@ fn opening_another_address_moves_the_listener_and_keeps_an_accepted_connection()
     let first_port = open_remote_port_on_a_free_port(&mut remote_state, &router_events_sender);
     let first_address = first_port.remote_listen_address;
     // A handshake that ends proves that the router accepted the connection.
-    let (accepted_reader, _accepted_writer) = tls::connect_tls_stream(
-        &first_address.to_string(),
+    let accepted_tls_stream = tls::connect_first_tls_stream(
+        &[first_address.to_string()],
         &first_port.certificate_fingerprint,
         DIAL_TIMEOUT_DURATION,
     )
     .expect("the first port serves");
-    let mut accepted_stream = accepted_reader
+    let mut accepted_stream = accepted_tls_stream
+        .tls_reader
         .try_clone_socket()
         .expect("the socket is duplicated");
 
@@ -10989,7 +10990,7 @@ fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
 
     assert_eq!(
         admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
-        Err(TransferRefusal::NotAdmitted)
+        Err(AdmissionRefusal::NotAdmitted)
     );
     assert_eq!(remote_state.admitted_remote_connections.len(), 1);
     assert_eq!(remote_state.next_remote_connection_id, 1);
@@ -11012,12 +11013,145 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
 
     assert_eq!(
         admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
-        Err(TransferRefusal::NotAdmitted)
+        Err(AdmissionRefusal::ConnectionLimitReached)
     );
     assert_eq!(
         remote_state.admitted_remote_connections.len(),
         MAX_LIVE_REMOTE_CONNECTION_COUNT
     );
+}
+
+#[test]
+fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
+    raise_router_test_file_descriptor_limit();
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
+    let session_scoped_token = grant_token_for_test(
+        &token_store_path,
+        "bob",
+        TokenScope::Session(SessionId::new()),
+    );
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut held_caller_streams = Vec::new();
+    while remote_state.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
+        let (_transfer_admission, caller_stream) =
+            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+        held_caller_streams.push(caller_stream);
+    }
+    let next_remote_connection_id = remote_state.next_remote_connection_id;
+
+    for (connection_token, listing_refusal, whole_machine_refusal) in [
+        (
+            granted_token,
+            AdmissionRefusal::ConnectionLimitReached,
+            AdmissionRefusal::ConnectionLimitReached,
+        ),
+        (
+            session_scoped_token,
+            AdmissionRefusal::ConnectionLimitReached,
+            AdmissionRefusal::NotAdmitted,
+        ),
+        (
+            ConnectionToken::generate(),
+            AdmissionRefusal::NotAdmitted,
+            AdmissionRefusal::NotAdmitted,
+        ),
+    ] {
+        assert_eq!(
+            admit_remote_token(
+                Some(&token_store_path),
+                &mut remote_state,
+                &connection_token,
+                build_loopback_connection_pair().0,
+            ),
+            Err(listing_refusal)
+        );
+        assert_eq!(
+            forward_admission_refusal(
+                &mut remote_state,
+                Some(&token_store_path),
+                ForwardCredential::GrantSecret(connection_token.clone()),
+            ),
+            whole_machine_refusal
+        );
+        assert_eq!(
+            remote_state
+                .admit_file_service_connection(
+                    Some(&token_store_path),
+                    connection_token,
+                    build_loopback_connection_pair().0,
+                )
+                .map(|file_service_admission| file_service_admission.remote_connection_id),
+            Err(whole_machine_refusal)
+        );
+    }
+    for (presented_ticket, ticket_refusal) in [
+        (transfer_ticket, AdmissionRefusal::ConnectionLimitReached),
+        (ConnectionToken::generate(), AdmissionRefusal::NotAdmitted),
+    ] {
+        assert_eq!(
+            forward_admission_refusal(
+                &mut remote_state,
+                None,
+                ForwardCredential::TransferTicket(presented_ticket.clone()),
+            ),
+            ticket_refusal
+        );
+        assert_eq!(
+            remote_state
+                .admit_transfer_ticket(&presented_ticket, build_loopback_connection_pair().0)
+                .map(|transfer_admission| transfer_admission.remote_connection_id),
+            Err(ticket_refusal)
+        );
+    }
+    assert_eq!(
+        remote_state.admitted_remote_connections.len(),
+        MAX_LIVE_REMOTE_CONNECTION_COUNT
+    );
+    assert_eq!(
+        remote_state.next_remote_connection_id,
+        next_remote_connection_id
+    );
+}
+
+#[test]
+fn a_secret_is_not_called_refused_while_the_token_store_cannot_be_read() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
+    std::fs::write(&token_store_path, "not a token store").expect("the store is broken");
+    let mut remote_state = build_no_remote_state();
+
+    assert_eq!(
+        admit_remote_token(
+            Some(&token_store_path),
+            &mut remote_state,
+            &granted_token,
+            build_loopback_connection_pair().0,
+        ),
+        Err(AdmissionRefusal::NotServed)
+    );
+    assert_eq!(
+        forward_admission_refusal(
+            &mut remote_state,
+            Some(&token_store_path),
+            ForwardCredential::GrantSecret(granted_token.clone()),
+        ),
+        AdmissionRefusal::NotServed
+    );
+    assert_eq!(
+        remote_state
+            .admit_file_service_connection(
+                Some(&token_store_path),
+                granted_token,
+                build_loopback_connection_pair().0,
+            )
+            .map(|file_service_admission| file_service_admission.remote_connection_id),
+        Err(AdmissionRefusal::NotServed)
+    );
+    assert!(remote_state.admitted_remote_connections.is_empty());
 }
 
 #[test]
@@ -11103,7 +11237,7 @@ fn an_attach_that_ends_shuts_every_transfer_connection_its_ticket_opened() {
         remote_state
             .admit_transfer_ticket(&transfer_ticket, served_stream)
             .map(|transfer_admission| transfer_admission.remote_connection_id),
-        Err(TransferRefusal::NotAdmitted),
+        Err(AdmissionRefusal::NotAdmitted),
         "the ended attach's ticket admits nothing more"
     );
 }
@@ -11218,7 +11352,7 @@ fn forward_admission_refusal(
     remote_state: &mut RemoteState,
     token_store_path: Option<&Path>,
     forward_credential: ForwardCredential,
-) -> ForwardRefusal {
+) -> AdmissionRefusal {
     match remote_state.admit_forward_connection(
         token_store_path,
         forward_credential,
@@ -11247,7 +11381,7 @@ fn a_forward_admission_refuses_an_unknown_secret_and_a_session_scoped_one() {
             Some(&token_store_path),
             ForwardCredential::GrantSecret(ConnectionToken::from_secret("unknownSecret")),
         ),
-        ForwardRefusal::NotAdmitted
+        AdmissionRefusal::NotAdmitted
     );
     assert_eq!(
         forward_admission_refusal(
@@ -11255,7 +11389,7 @@ fn a_forward_admission_refuses_an_unknown_secret_and_a_session_scoped_one() {
             Some(&token_store_path),
             ForwardCredential::GrantSecret(session_scoped_token),
         ),
-        ForwardRefusal::NotAdmitted
+        AdmissionRefusal::NotAdmitted
     );
     assert!(remote_state.admitted_remote_connections.is_empty());
 }
@@ -11415,7 +11549,7 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
             None,
             ForwardCredential::TransferTicket(transfer_ticket),
         ),
-        ForwardRefusal::NotAdmitted
+        AdmissionRefusal::NotAdmitted
     );
 }
 

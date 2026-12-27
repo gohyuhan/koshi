@@ -86,13 +86,18 @@
 //!
 //! Every [`Refused`](crate::remote_wire::RemoteServerFrame::Refused) carries the
 //! same sentence,
-//! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but three: a remote
+//! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but five: a remote
 //! protocol range that does not overlap; an attach that arrives while the
 //! router is about to restart into a new build, which carries
 //! [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE);
-//! and an attach to a session the secret reaches that does not answer, which
+//! an attach to a session the secret reaches that does not answer, which
 //! carries
-//! [`SESSION_NOT_ANSWERING_MESSAGE`](crate::remote_wire::SESSION_NOT_ANSWERING_MESSAGE).
+//! [`SESSION_NOT_ANSWERING_MESSAGE`](crate::remote_wire::SESSION_NOT_ANSWERING_MESSAGE);
+//! a secret that the server admits while it holds as many connections as it
+//! can, which carries
+//! [`CONNECTION_LIMIT_MESSAGE`](crate::remote_wire::CONNECTION_LIMIT_MESSAGE);
+//! and a connection that the server could not check or serve, which carries
+//! [`CONNECTION_NOT_SERVED_MESSAGE`](crate::remote_wire::CONNECTION_NOT_SERVED_MESSAGE).
 
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -105,7 +110,7 @@ use crate::error::IpcError;
 use crate::invite_code::InviteCode;
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::{CollectRefusal, InviteRefusal};
-use crate::router::SessionSelector;
+use crate::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use crate::tls::{self, ReachedTlsStream};
 use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
@@ -172,10 +177,40 @@ pub const MAX_ADMISSION_COUNT: usize = 64;
 /// A remote protocol range that does not overlap carries
 /// [`format_version_refusal`] instead, an attach that arrives while the
 /// router is about to restart carries
-/// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE),
-/// and an attach to a session that does not answer carries
-/// [`SESSION_NOT_ANSWERING_MESSAGE`].
+/// [`ROUTER_RESTARTING_MESSAGE`],
+/// an attach to a session that does not answer carries
+/// [`SESSION_NOT_ANSWERING_MESSAGE`], an admitted secret on a full server
+/// carries [`CONNECTION_LIMIT_MESSAGE`], and a connection that the server could
+/// not check or serve carries [`CONNECTION_NOT_SERVED_MESSAGE`].
 pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
+
+/// The sentence a caller gets when its secret is admitted and the server
+/// already holds as many remote connections as it can. A caller whose secret is
+/// not admitted gets [`REMOTE_REFUSED`] from a full server too.
+pub const CONNECTION_LIMIT_MESSAGE: &str =
+    "this server holds as many remote connections as it can; try again when one of them ends";
+
+/// The sentence a caller gets when the server could not read its grants, could
+/// not make what serves the connection, or is stopping. It says nothing about the
+/// secret.
+pub const CONNECTION_NOT_SERVED_MESSAGE: &str =
+    "this server could not check or serve the connection; try again";
+
+/// Whether `refusal_message` is a refusal that says nothing against the secret, and
+/// that the same dial may not get again: [`CONNECTION_LIMIT_MESSAGE`],
+/// [`CONNECTION_NOT_SERVED_MESSAGE`] and
+/// [`ROUTER_RESTARTING_MESSAGE`].
+///
+/// [`REMOTE_REFUSED`] gives `false`.
+#[must_use]
+pub fn is_retryable_refusal(refusal_message: &str) -> bool {
+    [
+        CONNECTION_LIMIT_MESSAGE,
+        CONNECTION_NOT_SERVED_MESSAGE,
+        ROUTER_RESTARTING_MESSAGE,
+    ]
+    .contains(&refusal_message)
+}
 
 /// The sentence an admitted caller gets when the session its Attach names,
 /// which its secret reaches, cannot be opened: the session's endpoint file
@@ -184,10 +219,7 @@ pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
 pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 
 /// The refusal a caller gets when no remote protocol version suits both ends,
-/// naming this server's range, then the caller's, then the next step. One of
-/// the three refusals that are not [`REMOTE_REFUSED`]; the others are
-/// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE) and
-/// [`SESSION_NOT_ANSWERING_MESSAGE`].
+/// naming this server's range, then the caller's, then the next step.
 ///
 /// Example — a caller speaking 2 to 2 against a build speaking 4 to 4 reads
 /// `"this server speaks remote protocol versions 4 to 4 and your koshi speaks
@@ -423,10 +455,12 @@ pub enum RemoteServerFrame {
     Refused {
         /// [`REMOTE_REFUSED`]; the sentence [`format_version_refusal`] builds
         /// when no remote protocol version suits both ends;
-        /// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE)
-        /// for an attach that arrives while the router is about to restart; or
+        /// [`ROUTER_RESTARTING_MESSAGE`]
+        /// for an attach that arrives while the router is about to restart;
         /// [`SESSION_NOT_ANSWERING_MESSAGE`] for an attach to a session that
-        /// does not answer.
+        /// does not answer; [`CONNECTION_LIMIT_MESSAGE`] for an admitted secret
+        /// on a full server; or [`CONNECTION_NOT_SERVED_MESSAGE`] for a
+        /// connection that the server could not check or serve.
         message: String,
         /// The remote protocol version the server settled from the Hello
         /// before it refused the secret, or `None` on every other refusal.

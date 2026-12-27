@@ -1617,8 +1617,16 @@ desk` then takes the new invite. `desk` must present the certificate that
 `laptop` saved. If no invite waits, the message gives both reasons:
 
 ```text
-koshi: the server 100.101.102.103:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine already serves as many remote connections as it admits. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine
+koshi: the server 100.101.102.103:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine
   desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here
+```
+
+koshi asks for a new invite only when `desk` refuses the access of `laptop`. If
+`desk` is full, or cannot check the access, the message says so, and `laptop` keeps
+the access that it has:
+
+```text
+koshi: this server holds as many remote connections as it can; try again when one of them ends (server 100.101.102.103:7654)
 ```
 
 Only `koshi join` takes an invite. Every other command with `--remote` needs a
@@ -1843,7 +1851,7 @@ that is not the expected one, a port where nothing listens, or a connection
 closed during the TLS handshake:
 
 ```text
-koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine already serves as many remote connections as it admits. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
+koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
 ```
 
 The serving machine sends the same refusal for each of these causes, and the
