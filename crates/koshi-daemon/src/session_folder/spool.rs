@@ -259,6 +259,11 @@ impl Spool {
         Ok(())
     }
 
+    /// Whether an app has unfinished writes to a file.
+    pub(crate) fn has_spooled_write(&self) -> bool {
+        !super::lock(&self.files_by_path).is_empty()
+    }
+
     fn find_file(&self, path_names: &[String]) -> Option<Arc<SpoolFile>> {
         self.files_by_path
             .lock()

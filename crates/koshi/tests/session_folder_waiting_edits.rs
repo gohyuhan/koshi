@@ -190,6 +190,15 @@ impl EditedFolder {
         );
     }
 
+    /// Assert that no answer left a file of its own in the state folder.
+    fn assert_no_whole_edit_file(&self) {
+        let whole_edits_path = self.folder.state_folder_path().join("whole-edits");
+        let left_file_count = std::fs::read_dir(&whole_edits_path)
+            .expect("the folder of the answers lists")
+            .count();
+        assert_eq!(left_file_count, 0);
+    }
+
     fn read_desk_file(&self, file_name: &str) -> Vec<u8> {
         std::fs::read(self.subject_folder.join(file_name)).expect("the desk file reads")
     }
@@ -241,6 +250,7 @@ fn overwrite_replaces_the_changed_file_with_the_whole_edited_file() {
 
     edited_folder.assert_applied(&WaitingEditAnswer::Overwrite);
 
+    edited_folder.assert_no_whole_edit_file();
     edited_folder.wait_for_empty_outbox();
     assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
     edited_folder.folder.close();
@@ -281,6 +291,7 @@ fn an_edit_whose_other_bytes_are_held_nowhere_stays_and_changes_nothing_on_desk(
             matches!(answer_result, Err(SessionFolderError::EditIncomplete)),
             "{answer_result:?}"
         );
+        edited_folder.assert_no_whole_edit_file();
     }
     edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
     assert_eq!(
@@ -292,6 +303,98 @@ fn an_edit_whose_other_bytes_are_held_nowhere_stays_and_changes_nothing_on_desk(
         .join("report (laptop).txt")
         .exists());
     edited_folder.folder.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_that_the_outbox_cannot_store_leaves_no_new_file_on_desk() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (edited_folder, waiting_edit_answer, created_file_name, waiting_state) in [
+        (
+            EditedFolder::build_changed(true),
+            WaitingEditAnswer::SaveCopy,
+            "report (laptop).txt",
+            OutboxEntryState::ChangedOnDesk,
+        ),
+        (
+            EditedFolder::build_gone(),
+            WaitingEditAnswer::CreateAgain,
+            "report.txt",
+            OutboxEntryState::GoneFromDesk,
+        ),
+    ] {
+        let outbox_path = edited_folder.folder.state_folder_path().join("outbox");
+        let set_outbox_mode = |unix_mode| {
+            std::fs::set_permissions(&outbox_path, std::fs::Permissions::from_mode(unix_mode))
+                .expect("the mode of the outbox is set");
+        };
+
+        set_outbox_mode(0o500);
+        let answer_result = edited_folder.answer(&waiting_edit_answer);
+        set_outbox_mode(0o700);
+
+        assert!(
+            matches!(answer_result, Err(SessionFolderError::StateFolder(_))),
+            "{answer_result:?}"
+        );
+        assert!(!edited_folder
+            .subject_folder
+            .join(created_file_name)
+            .exists());
+        edited_folder.wait_for_state(&waiting_state);
+        edited_folder.assert_applied(&waiting_edit_answer);
+        edited_folder.wait_for_empty_outbox();
+        assert_eq!(
+            edited_folder.read_desk_file(created_file_name),
+            EDITED_BYTES
+        );
+        edited_folder.folder.close();
+    }
+}
+
+#[test]
+fn a_rename_ends_with_an_error_when_desk_cannot_be_reached_and_the_edit_stays() {
+    let mut edited_folder = EditedFolder::open_with_edit(true);
+    let subject_entry_id =
+        lookup_subject_entry(&edited_folder.folder, &edited_folder.subject_folder);
+    edited_folder.test_session.end_router();
+    wait_for_signal(&edited_folder.signal_receiver, |session_folder_signal| {
+        *session_folder_signal == SessionFolderSignal::ReachabilityChanged
+    });
+    let path_names = edited_folder.path_names.clone();
+    let file_entry_id = edited_folder.file_entry_id;
+    let folder = std::sync::Arc::new(edited_folder.folder);
+    let (rename_sender, rename_receiver) = mpsc::channel();
+    let renaming_folder = std::sync::Arc::clone(&folder);
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let rename_result =
+                renaming_folder.rename_entry(file_entry_id, subject_entry_id, "renamed.txt", None);
+            let _ = rename_sender.send(rename_result);
+        }
+    });
+
+    for _ in 0..2 {
+        let rename_result = rename_receiver
+            .recv_timeout(WAIT_DURATION)
+            .expect("the rename ends");
+        assert!(
+            matches!(
+                rename_result,
+                Err(SessionFolderError::EditIncomplete | SessionFolderError::Unreachable)
+            ),
+            "{rename_result:?}"
+        );
+    }
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, path_names);
+    assert_eq!(
+        outbox_entries[0].outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+    folder.close();
 }
 
 #[test]
@@ -624,13 +727,16 @@ fn receive_changes(edited_folder: &EditedFolder) -> Receiver<SessionMachineChang
 
 /// Wait for one change for each of `expected_changes`, a path and what changed
 /// there, in that order. Skips the changes outside the home of the edited
-/// file's machine, and a change that repeats the one before it.
+/// file's machine, a change that repeats the one before it, and a change of the
+/// attributes of the folder that holds the edited file. Desk reports the last
+/// one at any time after an entry of that folder comes or goes.
 fn assert_next_changes(
     edited_folder: &EditedFolder,
     change_receiver: &Receiver<SessionMachineChange>,
     expected_changes: &[(&Path, SessionMachineChangeKind)],
 ) {
     let home_path_names = path_names_of(edited_folder.test_session.server_home_directory.path());
+    let subject_path_names = path_names_of(&edited_folder.subject_folder);
     let mut previous_change: Option<SessionMachineChange> = None;
     for (changed_path, change_kind) in expected_changes {
         let mut path_names = path_names_of(changed_path);
@@ -639,8 +745,13 @@ fn assert_next_changes(
             let change = change_receiver
                 .recv_timeout(WAIT_DURATION)
                 .expect("the folder sends the change");
+            let is_subject_attributes_change = change.change_kind
+                == SessionMachineChangeKind::AttributesChanged
+                && subject_path_names.split_last()
+                    == Some((&change.entry_name, change.folder_path_names.as_slice()));
             if change.folder_path_names.starts_with(&home_path_names)
                 && previous_change.as_ref() != Some(&change)
+                && !is_subject_attributes_change
             {
                 break change;
             }
@@ -774,7 +885,11 @@ fn an_edit_that_an_app_writes_again_waits_for_the_app_to_save() {
         .folder
         .write_file_range(edited_folder.file_entry_id, 0, b"W")
         .expect("the app writes again");
-    for waiting_edit_answer in [WaitingEditAnswer::Overwrite, WaitingEditAnswer::SaveCopy] {
+    for waiting_edit_answer in [
+        WaitingEditAnswer::Overwrite,
+        WaitingEditAnswer::SaveCopy,
+        WaitingEditAnswer::Discard,
+    ] {
         let answer_result = edited_folder.answer(&waiting_edit_answer);
         assert!(
             matches!(answer_result, Err(SessionFolderError::EditInUse)),

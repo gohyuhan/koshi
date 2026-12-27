@@ -188,7 +188,7 @@ pub struct UnixModeAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryStateAnswer {
     /// The entry at the path. `None` when the folder holds no such entry.
-    pub entry: Option<EntryAttributesAnswer>,
+    pub entry_attributes_answer: Option<EntryAttributesAnswer>,
     /// The folder that holds the entry. A root is its own folder.
     pub parent_folder: FolderWatchState,
 }
@@ -540,7 +540,7 @@ impl FileServiceConnection {
         deadline: Instant,
     ) -> Result<EntryAttributesAnswer, FileServiceCallError> {
         self.read_entry_state_until(path_names, deadline)?
-            .entry
+            .entry_attributes_answer
             .ok_or(FileServiceCallError::Refused(FileServiceRefusal::NotFound))
     }
 
@@ -566,14 +566,14 @@ impl FileServiceConnection {
                 attributes,
                 parent_folder: Some(parent_folder),
             } => Ok(EntryStateAnswer {
-                entry: Some(EntryAttributesAnswer {
+                entry_attributes_answer: Some(EntryAttributesAnswer {
                     entry_name,
                     attributes,
                 }),
                 parent_folder: *parent_folder,
             }),
             FileServiceAnswer::EntryAbsent { parent_folder } => Ok(EntryStateAnswer {
-                entry: None,
+                entry_attributes_answer: None,
                 parent_folder,
             }),
             unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),

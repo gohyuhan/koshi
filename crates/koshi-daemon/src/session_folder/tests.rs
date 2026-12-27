@@ -2351,3 +2351,357 @@ fn replacing_rename_removes_replaced_exclusive_create_verifier() {
             .exists());
     }
 }
+
+/// Write `edit_bytes` at `start_offset_byte_count` of the file `path_names`,
+/// which has 4 bytes at `version-1`, and move every spooled write to the
+/// outbox in `outbox_state`.
+fn store_outbox_edit(
+    folder: &SessionFolder,
+    path_names: &[String],
+    start_offset_byte_count: u64,
+    edit_bytes: &[u8],
+    outbox_state: &OutboxEntryState,
+) {
+    folder
+        .shared
+        .spool
+        .write(
+            path_names,
+            "version-1",
+            4,
+            start_offset_byte_count,
+            edit_bytes,
+        )
+        .expect("the edit lands");
+    folder
+        .shared
+        .spool
+        .drain(|finished_write| {
+            folder
+                .shared
+                .outbox
+                .merge_finished_write(finished_write, outbox_state.clone())
+                .map(|_| ())
+                .map_err(|_| ())
+        })
+        .map_err(|_| ())
+        .expect("the spool drains");
+}
+
+#[test]
+fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_again() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path_names = vec!["notes.txt".to_string()];
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        6,
+        b"Z",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+    let outbox_entry = folder.list_outbox_entries()[0].clone();
+    let (outbox_claim, snapshot) = folder
+        .claim_finished_edit(&outbox_entry)
+        .expect("the answer claims the edit");
+    folder
+        .check_edit_unchanged(&outbox_entry, &snapshot)
+        .expect("no app wrote");
+
+    folder
+        .shared
+        .spool
+        .write(&path_names, "version-1", 4, 0, b"QQQQ")
+        .expect("an app writes again");
+
+    let kept_path = state_directory.path().join("kept.txt");
+    let mut kept_file = std::fs::File::create(&kept_path).expect("the kept file is made");
+    folder
+        .copy_whole_edit(&snapshot, &mut kept_file)
+        .expect("the claimed edit copies");
+    assert_eq!(
+        std::fs::read(&kept_path).expect("the kept file reads"),
+        b"bXbb\0\0Z"
+    );
+    let uncovered_write = folder
+        .collect_uncovered_ranges(outbox_entry.entry_number, &snapshot)
+        .expect("the other bytes are read");
+    assert_eq!(
+        uncovered_write
+            .finished_write
+            .range_bytes()
+            .expect("the other bytes read"),
+        b"bbb"
+    );
+    let whole_edits_path = folder.shared.state_folder_path.join("whole-edits");
+    assert_eq!(
+        sorted_entry_names(&whole_edits_path),
+        [format!("{}.data", outbox_entry.entry_number)]
+    );
+    drop(uncovered_write);
+    assert_eq!(sorted_entry_names(&whole_edits_path), Vec::<String>::new());
+
+    let spooled_check = folder.check_edit_unchanged(&outbox_entry, &snapshot);
+    assert!(
+        matches!(spooled_check, Err(SessionFolderError::EditInUse)),
+        "{spooled_check:?}"
+    );
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        0,
+        b"W",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+    assert_eq!(folder.shared.spool.describe(&path_names), None);
+    let saved_check = folder.check_edit_unchanged(&outbox_entry, &snapshot);
+    assert!(
+        matches!(saved_check, Err(SessionFolderError::EditInUse)),
+        "{saved_check:?}"
+    );
+    drop(outbox_claim);
+    folder.close();
+}
+
+#[test]
+fn open_removes_the_whole_edit_logs_that_a_killed_process_left() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let whole_edits_path = server_state_folder_path(state_directory.path()).join("whole-edits");
+    std::fs::create_dir_all(&whole_edits_path).expect("the old folder is made");
+    std::fs::write(whole_edits_path.join("7.data"), b"left over").expect("the old log is made");
+
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+
+    assert!(!whole_edits_path.exists());
+    folder.close();
+}
+
+#[test]
+fn has_unsent_edit_is_true_for_a_spooled_a_waiting_and_a_claimed_edit() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path_names = vec!["notes.txt".to_string()];
+    assert!(!folder.has_unsent_edit());
+
+    folder
+        .shared
+        .spool
+        .write(&path_names, "version-1", 4, 0, b"A")
+        .expect("the edit lands");
+    assert!(folder.has_unsent_edit());
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"B",
+        &OutboxEntryState::WaitingToSend,
+    );
+    assert!(folder.has_unsent_edit());
+
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    let state_claim = folder
+        .shared
+        .outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the claim stands");
+    let revision = folder
+        .shared
+        .outbox
+        .snapshot(entry_number)
+        .expect("the entry reads")
+        .revision;
+    assert!(folder
+        .shared
+        .outbox
+        .set_claimed_entry_state_if_revision(state_claim, revision, OutboxEntryState::ChangedOnDesk)
+        .expect("the state is set"));
+    assert!(!folder.has_unsent_edit());
+    let outbox_claim = folder
+        .shared
+        .outbox
+        .claim_entry(entry_number, &OutboxEntryState::ChangedOnDesk)
+        .expect("the claim stands");
+    assert!(folder.has_unsent_edit());
+    drop(outbox_claim);
+    assert!(!folder.has_unsent_edit());
+    folder.close();
+}
+
+/// Queue one read-ahead call for the block `block_index` of `path_names` at
+/// `version-1`, with its claim. No thread takes it: every thread place counts
+/// as taken.
+fn queue_read_ahead_call(folder: &SessionFolder, path_names: &[String], block_index: u64) {
+    let fetch_key = RangeFetchKey {
+        path_names: path_names.to_vec(),
+        file_version: "version-1".to_string(),
+        block_index,
+    };
+    let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
+    read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
+    lock(&folder.shared.in_flight_range_fetches).insert(fetch_key.clone());
+    read_ahead_calls.waiting_calls.push_back(ReadAheadCall {
+        fetch_keys: vec![fetch_key],
+        byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
+    });
+}
+
+#[test]
+fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let old_path = vec!["old.txt".to_string()];
+    for block_index in 0..64 {
+        queue_read_ahead_call(&folder, &old_path, block_index);
+    }
+
+    let new_path = vec!["new.txt".to_string()];
+    let file_length_bytes = 100 * RANGE_CACHE_BLOCK_BYTE_COUNT;
+    for read_block_index in 0..2 {
+        folder.shared.start_read_ahead(
+            &new_path,
+            "version-1",
+            file_length_bytes,
+            read_block_index..read_block_index + 1,
+        );
+    }
+
+    let waiting_blocks: Vec<(String, u64)> = lock(&folder.shared.read_ahead_calls)
+        .waiting_calls
+        .iter()
+        .flat_map(|waiting_call| &waiting_call.fetch_keys)
+        .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
+        .collect();
+    let expected_blocks: Vec<(String, u64)> = (1..64)
+        .map(|block_index| ("old.txt".to_string(), block_index))
+        .chain((2..6).map(|block_index| ("new.txt".to_string(), block_index)))
+        .collect();
+    assert_eq!(waiting_blocks, expected_blocks);
+    let mut claimed_blocks: Vec<(String, u64)> = lock(&folder.shared.in_flight_range_fetches)
+        .iter()
+        .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
+        .collect();
+    claimed_blocks.sort();
+    let mut expected_claims = expected_blocks;
+    expected_claims.sort();
+    assert_eq!(claimed_blocks, expected_claims);
+    folder.close();
+}
+
+#[test]
+fn a_read_runs_the_waiting_read_ahead_call_that_holds_its_block() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let path_names = vec!["notes.txt".to_string()];
+    let file_length_bytes = 2 * RANGE_CACHE_BLOCK_BYTE_COUNT;
+    folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .expect("the fake desk answers");
+    queue_read_ahead_call(&folder, &path_names, 0);
+    queue_read_ahead_call(&folder, &path_names, 1);
+    let mut read_bytes = vec![0; 4];
+
+    let read_outcome = folder
+        .read_version_blocks(
+            &FileVersionRange {
+                path_names: &path_names,
+                file_version: "version-1",
+                file_length_bytes,
+                byte_range: 0..4,
+            },
+            &[],
+            &mut read_bytes,
+            Instant::now(),
+        )
+        .expect("the read lands");
+
+    assert_eq!(
+        read_outcome,
+        VersionReadOutcome::Read {
+            skipped_ranges: Vec::new()
+        }
+    );
+    assert_eq!(read_bytes, b"bbbb");
+    assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 1);
+    let waiting_block_indexes: Vec<u64> = lock(&folder.shared.read_ahead_calls)
+        .waiting_calls
+        .iter()
+        .map(|waiting_call| waiting_call.fetch_keys[0].block_index)
+        .collect();
+    assert_eq!(waiting_block_indexes, [1]);
+    folder.close();
+}
+
+impl SessionFolder {
+    /// Give the file `path_names` an edit that no app finished.
+    pub(crate) fn write_unfinished_test_edit(&self, path_names: &[String]) {
+        self.shared
+            .spool
+            .write(path_names, "version-1", 4, 0, b"A")
+            .expect("the edit lands");
+    }
+}
+
+#[test]
+fn a_rename_forgets_the_failed_send_of_an_earlier_rename_once_desk_answers() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    let path_names = vec!["notes.txt".to_string()];
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        0,
+        b"A",
+        &OutboxEntryState::WaitingToSend,
+    );
+    folder.shared.outbox.note_every_send_failed();
+
+    let rename_result = folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None);
+
+    assert!(
+        matches!(rename_result, Err(SessionFolderError::OutboxEntrySending)),
+        "{rename_result:?}"
+    );
+    assert!(!folder.shared.outbox.has_failed_send_under(&path_names));
+    folder.close();
+}

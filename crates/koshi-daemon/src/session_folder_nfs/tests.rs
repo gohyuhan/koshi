@@ -47,6 +47,45 @@ fn build_null_call_record(transaction_id: u32) -> Vec<u8> {
         .collect()
 }
 
+/// The record of a call of this account that renames `notes.txt` in the root
+/// folder to `new.text`, with its record mark.
+fn build_rename_call_record(transaction_id: u32) -> Vec<u8> {
+    // SAFETY: geteuid has no preconditions.
+    let user_id = unsafe { libc::geteuid() };
+    let mut call_bytes: Vec<u8> = [
+        transaction_id,
+        0,
+        2,
+        100_003,
+        3,
+        14,
+        1,
+        20,
+        0,
+        0,
+        user_id,
+        0,
+        0,
+        0,
+        0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_be_bytes)
+    .collect();
+    for (name_length, entry_name) in [(9_u32, b"notes.txt\0\0\0"), (8, b"new.text\0\0\0\0")] {
+        call_bytes.extend(8_u32.to_be_bytes());
+        call_bytes.extend(1_u64.to_be_bytes());
+        call_bytes.extend(name_length.to_be_bytes());
+        call_bytes.extend(&entry_name[..name_length.next_multiple_of(4) as usize]);
+    }
+    let call_byte_count = u32::try_from(call_bytes.len()).expect("the call is short");
+    [
+        (call_byte_count | LAST_FRAGMENT_BIT).to_be_bytes().to_vec(),
+        call_bytes,
+    ]
+    .concat()
+}
+
 /// The transaction id of the next reply on `client_stream`.
 fn read_reply_transaction_id(client_stream: &mut UnixStream) -> u32 {
     let mut length_bytes = [0u8; 4];
@@ -143,4 +182,33 @@ fn a_record_in_parts_or_past_the_limit_ends_the_connection() {
             .expect("the record mark is sent");
         assert_eq!(NfsConnection::new(server_stream).read_record(), None);
     }
+}
+
+#[test]
+fn a_rename_that_waits_for_desk_holds_no_worker_of_the_connection() {
+    let test_directory = tempfile::tempdir().expect("a test folder");
+    let folder = open_test_folder(test_directory.path());
+    folder.write_unfinished_test_edit(&["notes.txt".to_string()]);
+    let shared = Arc::new(SharedServer::new(Arc::clone(&folder), 42));
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("a socket pair");
+    let connection = Arc::new(NfsConnection::new(server_stream));
+    start_connection_workers(&connection, &shared).expect("the workers start");
+
+    let rename_count = u32::try_from(NFS_WORKER_COUNT).expect("the count fits");
+    for transaction_id in 1..=rename_count {
+        client_stream
+            .write_all(&build_rename_call_record(transaction_id))
+            .expect("the rename is sent");
+    }
+    let null_transaction_id = rename_count + 1;
+    client_stream
+        .write_all(&build_null_call_record(null_transaction_id))
+        .expect("the null call is sent");
+
+    assert_eq!(
+        read_reply_transaction_id(&mut client_stream),
+        null_transaction_id
+    );
+    connection.close();
+    folder.close();
 }

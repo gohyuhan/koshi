@@ -330,7 +330,7 @@ impl Client {
     ///
     /// Example: `p3 on desk asks to read your clipboard, and koshi could not ask
     /// you: 255 questions wait in this terminal`.
-    fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
+    pub(crate) fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
         self.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
@@ -574,30 +574,26 @@ impl Client {
     /// place of an earlier question about that edit. The entry queues a toast
     /// preview while toasts are on and the center is closed.
     ///
-    /// Posts that koshi could not ask
-    /// ([`post_unasked_question`](Self::post_unasked_question)) in its place
-    /// while
+    /// Returns `false`, and posts nothing, while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
-    /// entries ask a question.
+    /// other entries ask a question.
+    #[must_use]
     pub(crate) fn post_waiting_edit_notification(
         &mut self,
         text: &str,
         entry_number: u64,
         waiting_edit_question: WaitingEditQuestion,
         created_at: SystemTime,
-    ) {
+    ) -> bool {
         self.remove_waiting_edit_notification(entry_number);
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        let is_question_posted = self.notification_history.post_waiting_edit_entry(
+        self.notification_history.post_waiting_edit_entry(
             text,
             entry_number,
             waiting_edit_question,
             created_at,
             should_show_toasts,
-        );
-        if !is_question_posted {
-            self.post_unasked_question(text, created_at);
-        }
+        )
     }
 
     /// Remove the entry that asks about the waiting edit `entry_number`.

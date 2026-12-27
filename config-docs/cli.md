@@ -2179,6 +2179,15 @@ leaves the edit where it is. In the notification center, `y` gives the first
 answer, and `n` gives the last answer that is not a `Discard`. Only a click
 discards an edit.
 
+While an app has unsaved changes in the file, every answer except `Send`,
+`Show` and `Keep` changes nothing, and the card comes back. Close the file in
+the app, then answer again.
+
+Some apps save a new file and rename it over the old one. The rename waits until
+the server has the new file. If the server cannot be reached, the app gets an
+error for the rename, and the new file stays on your machine until the server
+takes it.
+
 ## Versions
 
 | Command | Result |

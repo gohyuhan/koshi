@@ -5658,6 +5658,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 break leave_after_quit(uplink);
             }
         }
+        uplink.apply_waiting_edit_answers(client);
         // Every pass ends here, whether or not it drew a frame: the events it
         // handled may have moved the viewer after that frame was drawn.
         screen.set_cell_size(cell_size_query.get_current_cell_size());
@@ -5673,7 +5674,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         }
         uplink.note_session_name(last_mouse_frame.as_ref());
         uplink.apply_download_answers(client);
-        uplink.apply_waiting_edit_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
         if let Some(started_save_thread) = remote_action_question::start_remote_action_save(

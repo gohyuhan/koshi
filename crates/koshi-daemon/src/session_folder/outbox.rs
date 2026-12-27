@@ -187,6 +187,9 @@ struct OutboxEntry {
     log: Mutex<WriteLog>,
     revision: AtomicU64,
     is_claimed: AtomicBool,
+    /// Whether the last send of the entry failed, and no rename asked for
+    /// another one since.
+    has_failed_send: AtomicBool,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
 }
@@ -364,6 +367,7 @@ impl Outbox {
                     log: Mutex::new(log),
                     revision: AtomicU64::new(1),
                     is_claimed: AtomicBool::new(false),
+                    has_failed_send: AtomicBool::new(false),
                     meta_file_path,
                     data_file_path,
                 }),
@@ -471,6 +475,15 @@ impl Outbox {
         Ok(())
     }
 
+    /// Every entry whose files read, in entry-number order.
+    fn list_readable_entries(&self) -> Vec<Arc<OutboxEntry>> {
+        lock(&self.index)
+            .entries_by_number
+            .values()
+            .cloned()
+            .collect()
+    }
+
     fn find_entry(&self, entry_number: u64) -> Option<Arc<OutboxEntry>> {
         lock(&self.index)
             .entries_by_number
@@ -533,6 +546,7 @@ impl Outbox {
             log: Mutex::new(log),
             revision: AtomicU64::new(0),
             is_claimed: AtomicBool::new(false),
+            has_failed_send: AtomicBool::new(false),
             meta_file_path,
             data_file_path,
         });
@@ -588,12 +602,8 @@ impl Outbox {
     /// Every readable outbox entry, ordered by entry number, plus the
     /// unreadable entries.
     pub(crate) fn list_entries(&self) -> Vec<OutboxEntrySummary> {
-        let outbox_entries: Vec<Arc<OutboxEntry>> = lock(&self.index)
-            .entries_by_number
-            .values()
-            .cloned()
-            .collect();
-        let mut summaries: Vec<OutboxEntrySummary> = outbox_entries
+        let mut summaries: Vec<OutboxEntrySummary> = self
+            .list_readable_entries()
             .into_iter()
             .map(|outbox_entry| {
                 let meta = outbox_entry
@@ -761,9 +771,8 @@ impl Outbox {
     /// `new_base_version` and whose length is `new_base_file_length_bytes`:
     /// add the ranges of `uncovered_write` to its log and mark it waiting to
     /// send. `uncovered_write` holds every range of the edit's file that the
-    /// log does not cover, so the entry covers its whole file afterwards.
-    /// Returns `false` and changes nothing when the entry's revision is not
-    /// `expected_revision`.
+    /// log does not cover, so the entry covers its whole file afterwards. The
+    /// caller holds the path guards.
     ///
     /// # Errors
     /// [`OutboxError::NotFound`] for an unknown entry number, and a log or a
@@ -771,17 +780,13 @@ impl Outbox {
     pub(crate) fn move_whole_edit_to_base(
         &self,
         entry_number: u64,
-        expected_revision: u64,
         uncovered_write: &FinishedWrite,
         new_path_names: &[String],
         new_base_version: &str,
         new_base_file_length_bytes: u64,
-    ) -> Result<bool, OutboxError> {
+    ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        if outbox_entry.revision.load(Ordering::SeqCst) != expected_revision {
-            return Ok(false);
-        }
         let previous_meta = lock(&outbox_entry.meta).clone();
         let updated_meta = OutboxMeta {
             path_names: new_path_names.to_vec(),
@@ -809,7 +814,7 @@ impl Outbox {
         drop(index);
         sync_directory(&self.folder_path)?;
         self.report_change();
-        Ok(true)
+        Ok(())
     }
 
     /// Mark every waiting entry as needing the person's choice.
@@ -921,20 +926,68 @@ impl Outbox {
             .collect()
     }
 
-    /// Remove one claimed entry and its files when its revision is still
-    /// `expected_revision`. Returns whether the entry was removed.
-    pub(crate) fn remove_entry_if_revision(
-        &self,
-        entry_number: u64,
-        expected_revision: u64,
-    ) -> Result<bool, OutboxError> {
-        let _mutation_guard = lock(&self.mutation_lock);
-        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        if outbox_entry.revision.load(Ordering::SeqCst) != expected_revision {
-            return Ok(false);
+    /// Whether the entry `entry_number` stands and took no save since
+    /// `revision`.
+    pub(crate) fn is_entry_at_revision(&self, entry_number: u64, revision: u64) -> bool {
+        self.find_entry(entry_number)
+            .is_some_and(|outbox_entry| outbox_entry.revision.load(Ordering::SeqCst) == revision)
+    }
+
+    /// Whether an entry waits to be sent, or a claim or reservation holds one.
+    pub(crate) fn has_unsent_entry(&self) -> bool {
+        self.list_readable_entries().iter().any(|outbox_entry| {
+            outbox_entry.is_claimed.load(Ordering::SeqCst)
+                || lock(&outbox_entry.meta).outbox_state == OutboxEntryState::WaitingToSend
+        })
+    }
+
+    /// Record that the last send of the entry `entry_number` failed, and wake
+    /// each [`wait_for_claim_end`](Self::wait_for_claim_end) that runs.
+    pub(crate) fn note_failed_send(&self, entry_number: u64) {
+        if let Some(outbox_entry) = self.find_entry(entry_number) {
+            outbox_entry.has_failed_send.store(true, Ordering::SeqCst);
         }
-        self.remove_entry_unlocked(entry_number)?;
-        Ok(true)
+        self.wake_claim_waiters();
+    }
+
+    /// [`note_failed_send`](Self::note_failed_send) of each entry that waits to
+    /// be sent.
+    pub(crate) fn note_every_send_failed(&self) {
+        for outbox_entry in self.list_readable_entries() {
+            if lock(&outbox_entry.meta).outbox_state == OutboxEntryState::WaitingToSend {
+                outbox_entry.has_failed_send.store(true, Ordering::SeqCst);
+            }
+        }
+        self.wake_claim_waiters();
+    }
+
+    /// Whether the last send of an entry under `path_names` failed.
+    pub(crate) fn has_failed_send_under(&self, path_names: &[String]) -> bool {
+        self.list_readable_entries().iter().any(|outbox_entry| {
+            outbox_entry.has_failed_send.load(Ordering::SeqCst)
+                && lock(&outbox_entry.meta).path_names.starts_with(path_names)
+        })
+    }
+
+    /// Forget each failed send of an entry under `path_names`. Returns whether
+    /// there was one.
+    pub(crate) fn clear_failed_sends_under(&self, path_names: &[String]) -> bool {
+        let mut has_cleared_failure = false;
+        for outbox_entry in self.list_readable_entries() {
+            if lock(&outbox_entry.meta).path_names.starts_with(path_names) {
+                has_cleared_failure |= outbox_entry.has_failed_send.swap(false, Ordering::SeqCst);
+            }
+        }
+        has_cleared_failure
+    }
+
+    /// Remove the entry that `outbox_claim` holds, and its files.
+    pub(crate) fn remove_claimed_entry(
+        &self,
+        outbox_claim: &OutboxClaim,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        self.remove_entry_unlocked(outbox_claim.outbox_entry.entry_number)
     }
 
     /// Remove one entry and its files. Returns [`OutboxError::Sending`]

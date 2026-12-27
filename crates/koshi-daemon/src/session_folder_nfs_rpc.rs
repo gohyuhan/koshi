@@ -32,6 +32,10 @@ const SYSTEM_ACCOUNT_USER_ID: u32 = 0;
 /// tells an app about the change. No call here reads, lists or writes a file.
 const SYSTEM_ACCOUNT_PROCEDURES: [u32; 4] = [1, 3, 4, 18];
 
+/// The NFS procedures that can wait for the send of an edit: `SETATTR`,
+/// `REMOVE`, `RMDIR` and `RENAME`.
+const SEND_WAIT_PROCEDURES: [u32; 4] = [2, 12, 13, 14];
+
 const NFS3_OK: u32 = 0;
 const NFS3ERR_PERM: u32 = 1;
 const NFS3ERR_NOENT: u32 = 2;
@@ -249,6 +253,21 @@ pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
         return 0;
     }
     u64::from_be_bytes(verifier_bytes)
+}
+
+/// Whether `record_bytes` is an NFS call of one of [`SEND_WAIT_PROCEDURES`].
+pub(crate) fn can_wait_for_send(record_bytes: &[u8]) -> bool {
+    let mut reader = XdrReader::new(record_bytes);
+    let mut header_fields = [0u32; 6];
+    for header_field in &mut header_fields {
+        let Ok(field_value) = reader.read_u32() else {
+            return false;
+        };
+        *header_field = field_value;
+    }
+    let [_transaction_id, _message_type, _rpc_version, program, _version, procedure] =
+        header_fields;
+    program == NFS_PROGRAM && SEND_WAIT_PROCEDURES.contains(&procedure)
 }
 
 /// The reply to one request record, or `None` for a record that gets no reply:

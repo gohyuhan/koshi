@@ -1012,3 +1012,124 @@ fn a_folder_with_stored_edits_that_did_not_open_posts_a_warning() {
         )]
     );
 }
+
+/// `edit_count` edits of `docs/report.pdf` that each ask a question, numbered
+/// from 0.
+fn build_asking_edits(edit_count: u64) -> Vec<WaitingEdit> {
+    (0..edit_count)
+        .map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice))
+        .collect()
+}
+
+/// The entry number of each question that `client` holds, oldest first.
+fn list_asked_entry_numbers(client: &Client) -> Vec<u64> {
+    list_waiting_questions(client)
+        .into_iter()
+        .map(|(entry_number, _)| entry_number)
+        .collect()
+}
+
+/// The text of each `Warning` that `client` holds, oldest first.
+fn list_warning_texts(client: &Client) -> Vec<String> {
+    list_posted_entries(client)
+        .into_iter()
+        .filter(|(severity, _)| *severity == NotificationSeverity::Warning)
+        .map(|(_, warning_text)| warning_text)
+        .collect()
+}
+
+#[test]
+fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
+    let mut test_follow = TestFollow::build();
+    for _ in 0..2 {
+        test_follow.take_change(build_test_change(build_asking_edits(257)));
+        test_follow
+            .uplink
+            .apply_waiting_edit_answers(&mut test_follow.client);
+        assert_eq!(
+            list_asked_entry_numbers(&test_follow.client),
+            (0..255).collect::<Vec<u64>>()
+        );
+    }
+    assert_eq!(
+        list_warning_texts(&test_follow.client),
+        [
+            "report.pdf has an edit that desk does not have. Send it, discard it, or show it \
+             first, and koshi could not ask you: 255 questions wait in this terminal"
+        ]
+    );
+
+    let mut waiting_edits = build_asking_edits(257);
+    waiting_edits.remove(0);
+    test_follow.take_change(build_test_change(waiting_edits));
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (1..256).collect::<Vec<u64>>()
+    );
+
+    let mut waiting_edits = build_asking_edits(256);
+    waiting_edits.drain(..2);
+    test_follow.take_change(build_test_change(waiting_edits));
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (2..256).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn a_question_that_comes_back_to_a_full_terminal_waits_for_a_place() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_test_change(build_asking_edits(256)));
+    test_follow.client.remove_waiting_edit_notification(0);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    test_follow.uplink.handle_session_folder_report(
+        &mut test_follow.client,
+        SessionFolderReport::AnswerEnded {
+            waiting_edit: build_test_edit(0, WaitingEditState::NeedsChoice),
+            answer_result: Err("desk is not reachable".to_string()),
+        },
+    );
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (1..256).collect::<Vec<u64>>()
+    );
+
+    test_follow.client.remove_waiting_edit_notification(1);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (2..256).chain([0]).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn an_edit_whose_file_moved_is_asked_about_under_its_new_name() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_waiting_edit(WaitingEditState::NeedsChoice);
+    let mut moved_edit = build_test_edit(7, WaitingEditState::NeedsChoice);
+    moved_edit.path_names[1] = "summary.pdf".to_string();
+    test_follow.take_change(build_test_change(vec![moved_edit]));
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        vec![(7, WaitingEditQuestion::SendEdit)]
+    );
+    assert_eq!(
+        list_posted_entries(&test_follow.client),
+        vec![(
+            NotificationSeverity::Info,
+            "summary.pdf has an edit that desk does not have. Send it, discard it, or show it \
+             first"
+                .to_string()
+        )]
+    );
+}

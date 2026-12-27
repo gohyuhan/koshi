@@ -2,6 +2,9 @@
 
 use super::*;
 
+use koshi_ipc::protocol::ConnectionToken;
+use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
+
 fn create_test_unlinked_file(directory: &Path, file_name: &str) -> UnlinkedFile {
     let backing_path = directory.join(file_name);
     let file = fs::OpenOptions::new()
@@ -81,4 +84,46 @@ fn mountinfo_path_decodes_octal_escapes() {
         decode_mountinfo_path("/home/user/koshi/my\\040folder"),
         b"/home/user/koshi/my folder".to_vec()
     );
+}
+
+#[test]
+fn a_change_runs_on_its_own_thread_only_while_an_edit_is_unsent() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let saved_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: ServerAddresses::from_single_address("127.0.0.1:1".to_string()),
+        last_reached_address: None,
+        connection_token: ConnectionToken::from_secret("a secret"),
+        certificate_fingerprint: Some("aa".repeat(32)),
+        added_at: UNIX_EPOCH,
+        last_used_at: None,
+        pending_join: None,
+    };
+    let folder = Arc::new(
+        SessionFolder::open(test_directory.path(), &saved_server).expect("the folder opens"),
+    );
+    let file_system = SharedFileSystem(Arc::new(SessionFolderFileSystem {
+        folder: Arc::clone(&folder),
+        change_replay: Arc::new(ChangeReplay::default()),
+        directory_entries_by_handle: Mutex::new(HashMap::new()),
+        next_directory_handle: AtomicU64::new(1),
+        file_handles_by_id: Mutex::new(HashMap::new()),
+        next_file_handle: AtomicU64::new(1),
+        unlinked_file_directory: test_directory.path().to_path_buf(),
+        next_unlinked_file_number: AtomicU64::new(1),
+    }));
+    let find_change_thread = || {
+        let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
+        file_system.run_change(move |_| {
+            let _ = thread_sender.send(std::thread::current().id());
+        });
+        thread_receiver
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the change runs")
+    };
+
+    assert_eq!(find_change_thread(), std::thread::current().id());
+    folder.write_unfinished_test_edit(&["notes.txt".to_string()]);
+    assert_ne!(find_change_thread(), std::thread::current().id());
+    folder.close();
 }

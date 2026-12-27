@@ -406,3 +406,16 @@ fn unmount_removes_exclusive_create_verifiers() {
         .exists());
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
+
+#[test]
+fn only_a_change_of_the_nfs_program_can_wait_for_a_send() {
+    let waiting_procedures: Vec<u32> = (0..=21)
+        .filter(|procedure| can_wait_for_send(&build_nfs_rpc_record(1, *procedure, 501)))
+        .collect();
+    assert_eq!(waiting_procedures, [2, 12, 13, 14]);
+
+    let mut mount_record = build_nfs_rpc_record(1, 2, 501);
+    mount_record[12..16].copy_from_slice(&MOUNT_PROGRAM.to_be_bytes());
+    assert!(!can_wait_for_send(&mount_record));
+    assert!(!can_wait_for_send(&build_nfs_rpc_record(1, 14, 501)[..20]));
+}

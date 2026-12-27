@@ -924,3 +924,50 @@ fn outbox_reservation_refuses_while_an_entry_claim_sends() {
         .expect("the removal applies");
     assert!(outbox.is_empty());
 }
+
+#[test]
+fn a_failed_send_wakes_the_waiters_and_stands_until_a_rename_asks_again() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox =
+        std::sync::Arc::new(Outbox::open(temp_directory.path()).expect("the outbox opens"));
+    let finished_write = finished_write(temp_directory.path());
+    let path_names = finished_write.path_names.clone();
+    let (entry_number, _) = outbox
+        .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+        .expect("the entry lands");
+    let other_path = vec!["another file".to_string()];
+    assert!(!outbox.has_failed_send_under(&path_names));
+    assert!(!outbox.clear_failed_sends_under(&path_names));
+
+    for note_failure in [
+        (|outbox, entry_number| Outbox::note_failed_send(outbox, entry_number)) as fn(&Outbox, u64),
+        |outbox, _| outbox.note_every_send_failed(),
+    ] {
+        let seen_claim_end_count = outbox.read_claim_end_count();
+        let waiting_outbox = std::sync::Arc::clone(&outbox);
+        let waiter = std::thread::spawn(move || {
+            waiting_outbox.wait_for_claim_end(seen_claim_end_count, None)
+        });
+        note_failure(&outbox, entry_number);
+        assert!(waiter.join().expect("the waiter ends"));
+        assert!(outbox.has_failed_send_under(&path_names));
+        assert!(outbox.has_failed_send_under(&[]));
+        assert!(!outbox.has_failed_send_under(&other_path));
+        assert!(!outbox.clear_failed_sends_under(&other_path));
+        assert!(outbox.clear_failed_sends_under(&path_names));
+        assert!(!outbox.has_failed_send_under(&path_names));
+    }
+
+    let state_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the claim stands");
+    let revision = outbox
+        .snapshot(entry_number)
+        .expect("the entry reads")
+        .revision;
+    assert!(outbox
+        .set_claimed_entry_state_if_revision(state_claim, revision, OutboxEntryState::ChangedOnDesk)
+        .expect("the state is set"));
+    outbox.note_every_send_failed();
+    assert!(!outbox.has_failed_send_under(&path_names));
+}

@@ -12,9 +12,11 @@
 //! 4. A follow that the router ends starts again at once. When that one gives
 //!    no change, the thread waits until the router's endpoint file changes.
 //! 5. An edit that waits for a person posts one question. The question goes
-//!    when the edit goes or its state changes, also when another terminal
-//!    answered it.
-//! 6. An answer goes to the router on a connection of its own. An answer that
+//!    when the edit goes, or its path or state changes, also when another
+//!    terminal answered it.
+//! 6. A question that finds no place among the other questions of the terminal
+//!    posts one `Warning`, and is asked once a place is free.
+//! 7. An answer goes to the router on a connection of its own. An answer that
 //!    fails posts a `Warning`, and the question comes back.
 //!
 //! Example: `report.pdf` changed on `desk` while this terminal had no
@@ -91,9 +93,12 @@ pub(super) struct SessionFolderFollow {
     incoming_sender: mpsc::SyncSender<Incoming>,
     /// Every waiting edit of the last change.
     waiting_edits: Vec<WaitingEdit>,
-    /// The state of each waiting edit that this terminal posted a question or
-    /// a notice about, by entry number.
-    posted_state_by_entry_number: BTreeMap<u64, WaitingEditState>,
+    /// Each waiting edit that this terminal posted a question or a notice
+    /// about, as the post showed it, by entry number.
+    posted_edit_by_entry_number: BTreeMap<u64, WaitingEdit>,
+    /// Each question that found no place, with its text, by the entry number of
+    /// its edit.
+    unasked_question_by_entry_number: BTreeMap<u64, (String, WaitingEditQuestion)>,
     /// What the last change said about the server.
     is_server_reachable: bool,
     /// The router connection of the follow thread.
@@ -236,7 +241,8 @@ impl SessionFolderFollow {
             runtime_directory,
             incoming_sender,
             waiting_edits: Vec::new(),
-            posted_state_by_entry_number: BTreeMap::new(),
+            posted_edit_by_entry_number: BTreeMap::new(),
+            unasked_question_by_entry_number: BTreeMap::new(),
             is_server_reachable: true,
             router_connection_slot: Arc::default(),
             _endpoint_file_watch: None,
@@ -283,8 +289,8 @@ impl SessionFolderFollow {
 
     /// Show `session_folder_change` of the folder of `server_reference`:
     ///
-    /// - remove the question of each edit that no longer waits or whose state
-    ///   changed;
+    /// - remove the question of each edit that no longer waits, or whose path or
+    ///   state changed;
     /// - post one question for each edit that waits for a person;
     /// - while the server is not reachable, post one notice for each edit that
     ///   waits for it, and one notice when no edit waits;
@@ -301,34 +307,28 @@ impl SessionFolderFollow {
             is_server_reachable,
             folder_event,
         } = session_folder_change;
-        self.posted_state_by_entry_number
-            .retain(|entry_number, posted_state| {
-                let is_unchanged = waiting_edits.iter().any(|waiting_edit| {
-                    waiting_edit.entry_number == *entry_number
-                        && waiting_edit.edit_state == *posted_state
-                });
+        let waiting_edit_by_entry_number: BTreeMap<u64, &WaitingEdit> = waiting_edits
+            .iter()
+            .map(|waiting_edit| (waiting_edit.entry_number, waiting_edit))
+            .collect();
+        self.posted_edit_by_entry_number
+            .retain(|entry_number, posted_edit| {
+                let is_unchanged =
+                    waiting_edit_by_entry_number.get(entry_number) == Some(&&*posted_edit);
                 if !is_unchanged {
                     client.remove_waiting_edit_notification(*entry_number);
+                    self.unasked_question_by_entry_number.remove(entry_number);
                 }
                 is_unchanged
             });
-        self.waiting_edits = waiting_edits;
-        for waiting_edit in &self.waiting_edits {
+        for waiting_edit in &waiting_edits {
             let entry_number = waiting_edit.entry_number;
-            if self
-                .posted_state_by_entry_number
-                .contains_key(&entry_number)
-            {
+            if self.posted_edit_by_entry_number.contains_key(&entry_number) {
                 continue;
             }
             let is_posted = match build_waiting_edit_question(waiting_edit, server_reference) {
                 Some((question_text, waiting_edit_question)) => {
-                    client.post_waiting_edit_notification(
-                        &question_text,
-                        entry_number,
-                        waiting_edit_question,
-                        SystemTime::now(),
-                    );
+                    self.post_question(client, entry_number, question_text, waiting_edit_question);
                     true
                 }
                 None if !is_server_reachable => {
@@ -344,10 +344,11 @@ impl SessionFolderFollow {
                 None => false,
             };
             if is_posted {
-                self.posted_state_by_entry_number
-                    .insert(entry_number, waiting_edit.edit_state.clone());
+                self.posted_edit_by_entry_number
+                    .insert(entry_number, waiting_edit.clone());
             }
         }
+        self.waiting_edits = waiting_edits;
         let is_connection_lost = self.is_server_reachable && !is_server_reachable;
         self.is_server_reachable = is_server_reachable;
         if let (true, true, Some(mount_path)) = (
@@ -423,7 +424,7 @@ impl SessionFolderFollow {
     /// Post the question about the waiting edit `entry_number` again, in the
     /// place of the one that shows. Does nothing for an edit that no longer
     /// waits for a person.
-    fn ask_again(&self, client: &mut Client, entry_number: u64) {
+    fn ask_again(&mut self, client: &mut Client, entry_number: u64) {
         let server_reference = resolve_server_reference(&self.saved_server_handle);
         let waiting_question = self
             .waiting_edits
@@ -431,12 +432,49 @@ impl SessionFolderFollow {
             .find(|waiting_edit| waiting_edit.entry_number == entry_number)
             .and_then(|waiting_edit| build_waiting_edit_question(waiting_edit, &server_reference));
         if let Some((question_text, waiting_edit_question)) = waiting_question {
-            client.post_waiting_edit_notification(
-                &question_text,
-                entry_number,
-                waiting_edit_question,
+            self.post_question(client, entry_number, question_text, waiting_edit_question);
+        }
+    }
+
+    /// Post `waiting_edit_question` with `question_text` about the waiting edit
+    /// `entry_number`. A question that finds no place posts a `Warning`, and
+    /// waits for [`post_unasked_questions`](Self::post_unasked_questions).
+    fn post_question(
+        &mut self,
+        client: &mut Client,
+        entry_number: u64,
+        question_text: String,
+        waiting_edit_question: WaitingEditQuestion,
+    ) {
+        let posted_at = SystemTime::now();
+        let is_asked = client.post_waiting_edit_notification(
+            &question_text,
+            entry_number,
+            waiting_edit_question.clone(),
+            posted_at,
+        );
+        if !is_asked {
+            client.post_unasked_question(&question_text, posted_at);
+            self.unasked_question_by_entry_number
+                .insert(entry_number, (question_text, waiting_edit_question));
+        }
+    }
+
+    /// Post each question that found no place, lowest entry number first, up to
+    /// the first one that finds none again.
+    fn post_unasked_questions(&mut self, client: &mut Client) {
+        while let Some(unasked_question) = self.unasked_question_by_entry_number.first_entry() {
+            let (question_text, waiting_edit_question) = unasked_question.get();
+            let is_asked = client.post_waiting_edit_notification(
+                question_text,
+                *unasked_question.key(),
+                waiting_edit_question.clone(),
                 SystemTime::now(),
             );
+            if !is_asked {
+                return;
+            }
+            unasked_question.remove();
         }
     }
 
@@ -550,7 +588,8 @@ impl Uplink {
     }
 
     /// Send each answer to a waiting edit that `client` gave since the last
-    /// call.
+    /// call. Then ask each question that found no place before, while there is
+    /// one.
     pub(super) fn apply_waiting_edit_answers(&mut self, client: &mut Client) {
         let Some(session_folder_follow) = &mut self.session_folder_follow else {
             return;
@@ -558,6 +597,7 @@ impl Uplink {
         for (entry_number, waiting_edit_choice) in client.take_waiting_edit_answers() {
             session_folder_follow.send_answer(client, entry_number, waiting_edit_choice);
         }
+        session_folder_follow.post_unasked_questions(client);
     }
 }
 

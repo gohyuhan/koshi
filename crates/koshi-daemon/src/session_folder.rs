@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -76,6 +76,27 @@ const WHOLE_EDITS_FOLDER_NAME: &str = "whole-edits";
 
 /// The most bytes of a waiting edit's file read at once.
 const WHOLE_EDIT_CHUNK_BYTE_COUNT: u64 = 1024 * 1024;
+
+/// The file of the log one answer to a waiting edit writes. Dropping it
+/// deletes the file.
+struct WholeEditLogFile {
+    file_path: PathBuf,
+}
+
+impl Drop for WholeEditLogFile {
+    fn drop(&mut self) {
+        if let Err(remove_error) = std::fs::remove_file(&self.file_path) {
+            tracing::warn!(%remove_error, "the log of an answer to a waiting edit was not removed");
+        }
+    }
+}
+
+/// Every range of an edit's file that the edit's log does not cover.
+struct UncoveredWrite {
+    finished_write: FinishedWrite,
+    /// Holds the file that `finished_write` reads.
+    _log_file: WholeEditLogFile,
+}
 
 /// What a session folder tells its router.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +235,10 @@ const MAX_READ_AHEAD_CALL_BLOCK_COUNT: usize = 8;
 /// The most read-ahead calls that run at one time.
 const MAX_READ_AHEAD_CALL_COUNT: usize = 8;
 
+/// The most read-ahead calls that wait for a thread: one full window for each
+/// of 8 files.
+const MAX_WAITING_READ_AHEAD_CALL_COUNT: usize = 64;
+
 /// One entry a lookup found: its id and its attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundEntry {
@@ -281,7 +306,8 @@ pub enum SessionFolderError {
     /// file while the answer ran. Nothing changed.
     EditInUse,
     /// The cache does not hold every byte of the file that the edit did not
-    /// change, and desk no longer has that version.
+    /// change, and desk no longer has that version. A rename also gives it when
+    /// desk did not take the edit of the renamed file.
     EditIncomplete,
     /// The local store holds no file with that path.
     LocalFileNotFound,
@@ -480,6 +506,15 @@ pub(super) fn map_path_under(
     mapped
 }
 
+/// Delete the folder `folder_path` with everything in it. A missing folder
+/// changes nothing.
+fn remove_folder_if_present(folder_path: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(folder_path) {
+        Err(remove_error) if remove_error.kind() != io::ErrorKind::NotFound => Err(remove_error),
+        _ => Ok(()),
+    }
+}
+
 /// Write `file_bytes` to `file_path` in a new file mode 0600 on Unix.
 fn write_private_file(file_path: &Path, file_bytes: &[u8]) -> io::Result<()> {
     let mut create_options = std::fs::OpenOptions::new();
@@ -645,16 +680,13 @@ impl SharedSessionFolder {
             "nfs-create-verifiers",
             WHOLE_EDITS_FOLDER_NAME,
         ] {
-            let folder_path = self.state_folder_path.join(folder_name);
-            match std::fs::remove_dir_all(&folder_path) {
-                Ok(()) => {}
-                Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
-                Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
-            }
+            remove_folder_if_present(&self.state_folder_path.join(folder_name))
+                .map_err(SessionFolderError::StateFolder)?;
         }
         lock(&self.mount_lifetime).note_unmounted();
         Ok(())
     }
+
     /// The latched grant refusal, when the slot holds one. A
     /// latched refusal answers every call at once and serves no
     /// kept state.
@@ -955,7 +987,9 @@ impl SharedSessionFolder {
 
     /// Note that an app reads `read_blocks` of one file version, and start the
     /// calls for the blocks that [`ReadAhead`] names. A block that the cache
-    /// holds or that another call fetches gets no call.
+    /// holds or that another call fetches gets no call. When more than
+    /// [`MAX_WAITING_READ_AHEAD_CALL_COUNT`] calls wait, the oldest ones go,
+    /// and their blocks are free for another call.
     fn start_read_ahead(
         self: &Arc<Self>,
         path_names: &[String],
@@ -973,6 +1007,7 @@ impl SharedSessionFolder {
             return;
         }
         let mut waiting_calls: Vec<ReadAheadCall> = Vec::new();
+        let mut read_ahead_calls = lock(&self.read_ahead_calls);
         {
             let mut claims = lock(&self.in_flight_range_fetches);
             for block_index in window {
@@ -1008,8 +1043,14 @@ impl SharedSessionFolder {
                 }
             }
         }
-        let mut read_ahead_calls = lock(&self.read_ahead_calls);
         read_ahead_calls.waiting_calls.extend(waiting_calls);
+        let dropped_call_count = read_ahead_calls
+            .waiting_calls
+            .len()
+            .saturating_sub(MAX_WAITING_READ_AHEAD_CALL_COUNT);
+        for dropped_call in read_ahead_calls.waiting_calls.drain(..dropped_call_count) {
+            self.finish_range_fetch_blocks(&dropped_call.fetch_keys);
+        }
         read_ahead_calls
             .thread_handles
             .retain(|thread_handle| !thread_handle.is_finished());
@@ -1040,9 +1081,7 @@ impl SharedSessionFolder {
         }
     }
 
-    /// Run the waiting read-ahead calls until none is left. A call starts only
-    /// while a connection stands and the folder is open. A failed call leaves
-    /// its blocks for the read that needs them.
+    /// Run the waiting read-ahead calls until none is left.
     fn run_read_ahead_calls(self: &Arc<Self>) {
         loop {
             let read_ahead_call = {
@@ -1055,19 +1094,49 @@ impl SharedSessionFolder {
                     }
                 }
             };
-            let has_live_connection =
-                matches!(&*lock(&self.connection_slot), ConnectionSlot::Live { .. });
-            if has_live_connection && !self.is_closed.load(Ordering::SeqCst) {
-                let call_start = Instant::now();
-                let _ = self.fetch_missing_run(
-                    &read_ahead_call.fetch_keys[0],
-                    read_ahead_call.byte_count,
-                    call_start,
-                );
-                lock(&self.read_ahead).note_call_duration(call_start.elapsed());
-            }
-            self.finish_range_fetch_blocks(&read_ahead_call.fetch_keys);
+            self.run_read_ahead_call(&read_ahead_call, Instant::now());
         }
+    }
+
+    /// Fetch the blocks of `read_ahead_call` into the cache, inside the wait
+    /// window that began at `call_start`. The call runs only while a connection
+    /// stands and the folder is open. A failed call leaves its blocks for the
+    /// read that needs them.
+    fn run_read_ahead_call(self: &Arc<Self>, read_ahead_call: &ReadAheadCall, call_start: Instant) {
+        let has_live_connection =
+            matches!(&*lock(&self.connection_slot), ConnectionSlot::Live { .. });
+        if has_live_connection && !self.is_closed.load(Ordering::SeqCst) {
+            let fetch_start = Instant::now();
+            let _ = self.fetch_missing_run(
+                &read_ahead_call.fetch_keys[0],
+                read_ahead_call.byte_count,
+                call_start,
+            );
+            lock(&self.read_ahead).note_call_duration(fetch_start.elapsed());
+        }
+        self.finish_range_fetch_blocks(&read_ahead_call.fetch_keys);
+    }
+
+    /// Run the read-ahead call that holds the block `fetch_key` on this thread,
+    /// when that call still waits for a thread. Returns whether it did.
+    fn run_waiting_read_ahead_call(
+        self: &Arc<Self>,
+        fetch_key: &RangeFetchKey,
+        call_start: Instant,
+    ) -> bool {
+        let read_ahead_call = {
+            let mut read_ahead_calls = lock(&self.read_ahead_calls);
+            let call_index = read_ahead_calls
+                .waiting_calls
+                .iter()
+                .position(|waiting_call| waiting_call.fetch_keys.contains(fetch_key));
+            call_index.and_then(|call_index| read_ahead_calls.waiting_calls.remove(call_index))
+        };
+        let Some(read_ahead_call) = read_ahead_call else {
+            return false;
+        };
+        self.run_read_ahead_call(&read_ahead_call, call_start);
+        true
     }
 
     /// Join every read-ahead thread. The caller closed the folder.
@@ -1289,12 +1358,10 @@ fn classify_root_kind_failure(call_error: &FileServiceCallError) -> RootKindFail
     }
 }
 
-/// The watch reader loop of one connection: read watch records
-/// and apply each to the kept entries, dropping the cached blocks
-/// of every path the record names. Then hand the change to the
-/// change events. The watch socket holds no
-/// read timeout; the engine closes it when the link ends, so
-/// the reader ends at EOF.
+/// The watch reader loop of one connection: read watch records, apply each to
+/// the kept entries, and hand the change to the change events. The cached
+/// blocks of every version stay. The watch socket holds no read timeout. The
+/// engine closes it when the link ends, and the reader ends at EOF.
 fn run_watch_reader(
     shared: Arc<SharedSessionFolder>,
     connection: Arc<FileServiceConnection>,
@@ -1467,6 +1534,8 @@ impl SessionFolder {
             Err(read_error) => return Err(SessionFolderError::StateFolder(read_error)),
         }
         koshi_paths::ensure_private_directory(&state_folder_path)
+            .map_err(SessionFolderError::StateFolder)?;
+        remove_folder_if_present(&state_folder_path.join(WHOLE_EDITS_FOLDER_NAME))
             .map_err(SessionFolderError::StateFolder)?;
         let ids_file_path = state_folder_path.join("ids");
         let id_table = IdTable::open(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
@@ -2451,14 +2520,22 @@ impl SessionFolder {
 
     /// Rename the entry `entry_id` names into `new_parent_entry_id` under
     /// `new_entry_name`. An edit of the entry that desk does not have is sent
-    /// first, and the rename waits for it for `send_wait_limit` at most. `None`
-    /// waits with no limit.
+    /// first, and the rename waits for the end of that send, for
+    /// `send_wait_limit` at most. `None` waits with no limit of its own. The
+    /// edit of a failed send stays in the outbox.
+    ///
+    /// Example: an app saves `notes.txt.new` and renames it to `notes.txt` while
+    /// desk is not reachable. The dial ends after 10 seconds, and the rename
+    /// gives `EditIncomplete`.
     ///
     /// # Errors
     /// - [`SessionFolderError::OutboxEntrySending`] when `send_wait_limit`
     ///   passes.
-    /// - [`SessionFolderError::EditIncomplete`] when the rename replaces a file
-    ///   and desk did not take an edit of the entry.
+    /// - [`SessionFolderError::EditIncomplete`] when a send of an edit of the
+    ///   entry failed after the rename began, and when the rename replaces a
+    ///   file and desk did not take an edit of the entry.
+    /// - [`SessionFolderError::Unreachable`] when an earlier send of an edit of
+    ///   the entry failed and desk still does not answer.
     /// - The errors of [`Self::create_file`].
     pub fn rename_entry(
         &self,
@@ -2468,9 +2545,43 @@ impl SessionFolder {
         send_wait_limit: Option<Duration>,
     ) -> Result<FoundEntry, SessionFolderError> {
         self.sync_file(entry_id)?;
+        self.retry_failed_sends(entry_id)?;
         self.run_after_sends(send_wait_limit, || {
-            self.rename_sent_entry(entry_id, new_parent_entry_id, new_entry_name)
+            let rename_result =
+                self.rename_sent_entry(entry_id, new_parent_entry_id, new_entry_name);
+            let has_failed_send =
+                matches!(rename_result, Err(SessionFolderError::OutboxEntrySending))
+                    && self
+                        .shared
+                        .outbox
+                        .has_failed_send_under(&self.resolve_entry_path_names(entry_id)?);
+            if has_failed_send {
+                return Err(SessionFolderError::EditIncomplete);
+            }
+            rename_result
         })
+    }
+
+    /// Start a new send of each edit under the entry `entry_id` whose last send
+    /// failed, once desk answers.
+    ///
+    /// # Errors
+    /// The connection errors of the module rules.
+    fn retry_failed_sends(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.outbox.clear_failed_sends_under(&path_names) {
+            self.shared.ensure_live_connection(Instant::now())?;
+            self.shared.wake_outbox_sender();
+        }
+        Ok(())
+    }
+
+    /// Whether an app has unfinished writes to a file, an edit waits to be sent
+    /// to desk, or a send or an answer holds an edit. A rename, a delete or a
+    /// mode change can wait for one of these.
+    pub fn has_unsent_edit(&self) -> bool {
+        self.shared.spool.has_spooled_write() || self.shared.outbox.has_unsent_entry()
     }
 
     /// [`rename_entry`](Self::rename_entry), with no wait: gives
@@ -2684,9 +2795,10 @@ impl SessionFolder {
     /// [`build_waiting_edits`] took.
     ///
     /// `Overwrite`, `SaveCopy`, `CreateAgain` and `KeepOnViewer` need the
-    /// whole file: they read each byte that the edit did not change from the
-    /// cache, or from desk while it still has the version the edit started
-    /// from. The first three then wait for the outbox sender.
+    /// whole file, as it was when the answer began: they read each byte that
+    /// the edit did not change from the cache, or from desk while it still has
+    /// the version the edit started from. The first three then wait for the
+    /// outbox sender.
     ///
     /// # Errors
     /// - [`SessionFolderError::OutboxEntryNotFound`] when no entry has that
@@ -2696,7 +2808,8 @@ impl SessionFolder {
     /// - [`SessionFolderError::OutboxEntrySending`] while a save or another
     ///   answer holds the entry.
     /// - [`SessionFolderError::EditInUse`] when an app has unfinished writes to
-    ///   the file, or saved it while this ran.
+    ///   the file, or saved it while this ran. `Send` and `Show` do not give
+    ///   it. Nothing changed on either machine.
     /// - [`SessionFolderError::EditIncomplete`] when a byte the edit did not
     ///   change is held nowhere.
     /// - The refused, connection and state folder errors of the module rules.
@@ -2726,6 +2839,13 @@ impl SessionFolder {
             }
             WaitingEditAnswer::Discard => {
                 let _path_guard = self.shared.spool.path_guard(path_names);
+                let is_readable = !matches!(
+                    outbox_entry.outbox_state,
+                    OutboxEntryState::Unreadable { .. }
+                );
+                if is_readable && self.shared.spool.describe(path_names).is_some() {
+                    return Err(SessionFolderError::EditInUse);
+                }
                 outbox
                     .remove_entry(entry_number)
                     .map_err(outbox_error_to_session)?;
@@ -2804,12 +2924,41 @@ impl SessionFolder {
         Ok((outbox_claim, snapshot))
     }
 
+    /// Check that no app wrote to the file of `outbox_entry` after `snapshot`.
+    /// The caller holds the path guard.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::EditInUse`] when a spooled write of the file waits,
+    /// and when the entry took another save.
+    fn check_edit_unchanged(
+        &self,
+        outbox_entry: &OutboxEntrySummary,
+        snapshot: &outbox::OutboxSnapshot,
+    ) -> Result<(), SessionFolderError> {
+        let has_spooled_write = self
+            .shared
+            .spool
+            .describe(&outbox_entry.path_names)
+            .is_some();
+        if has_spooled_write
+            || !self
+                .shared
+                .outbox
+                .is_entry_at_revision(outbox_entry.entry_number, snapshot.revision)
+        {
+            return Err(SessionFolderError::EditInUse);
+        }
+        Ok(())
+    }
+
     /// Give `outbox_entry` its whole file, base it on the file that
     /// `waiting_edit_answer` names, and wake the sender: the changed file for
     /// `Overwrite`, a new file beside it for `SaveCopy`, and a new file at the
     /// same path for `CreateAgain`. An `Overwrite` of a file that is gone moves
     /// the entry to `GoneFromDesk`, and a `CreateAgain` of a file that is there
-    /// again moves it to `ChangedOnDesk`.
+    /// again moves it to `ChangedOnDesk`. No app writes to the folder from the
+    /// check of the edit until the entry has its new base. A created file goes
+    /// again when the entry cannot take it as its base.
     fn send_whole_edit(
         &self,
         outbox_entry: &OutboxEntrySummary,
@@ -2820,6 +2969,9 @@ impl SessionFolder {
         let uncovered_write =
             self.collect_uncovered_ranges(outbox_entry.entry_number, &snapshot)?;
         let path_names = &outbox_entry.path_names;
+        self.shared.ensure_live_connection(Instant::now())?;
+        let _path_guards = self.shared.spool.lock_all_path_guards();
+        self.check_edit_unchanged(outbox_entry, &snapshot)?;
         let new_base_result = match waiting_edit_answer {
             WaitingEditAnswer::SaveCopy => self.create_copy_file(path_names, copy_label),
             WaitingEditAnswer::CreateAgain => self
@@ -2850,20 +3002,18 @@ impl SessionFolder {
             return Ok(WaitingEditOutcome::Applied);
         }
         let (new_path_names, new_base_attributes) = new_base_result?;
-        let is_moved = self
-            .shared
-            .outbox
-            .move_whole_edit_to_base(
-                outbox_entry.entry_number,
-                snapshot.revision,
-                &uncovered_write,
-                &new_path_names,
-                &new_base_attributes.file_version,
-                new_base_attributes.file_length_bytes,
-            )
-            .map_err(outbox_error_to_session)?;
-        if !is_moved {
-            return Err(SessionFolderError::EditInUse);
+        let move_result = self.shared.outbox.move_whole_edit_to_base(
+            outbox_entry.entry_number,
+            &uncovered_write.finished_write,
+            &new_path_names,
+            &new_base_attributes.file_version,
+            new_base_attributes.file_length_bytes,
+        );
+        if let Err(move_error) = move_result {
+            if !matches!(waiting_edit_answer, WaitingEditAnswer::Overwrite) {
+                self.delete_created_file(&new_path_names, &new_base_attributes.file_version);
+            }
+            return Err(outbox_error_to_session(move_error));
         }
         drop(outbox_claim);
         if new_path_names != *path_names {
@@ -2881,7 +3031,7 @@ impl SessionFolder {
         outbox_entry: &OutboxEntrySummary,
         download_directory: &Path,
     ) -> Result<WaitingEditOutcome, SessionFolderError> {
-        let (_outbox_claim, snapshot) = self.claim_finished_edit(outbox_entry)?;
+        let (outbox_claim, snapshot) = self.claim_finished_edit(outbox_entry)?;
         let file_name = outbox_entry
             .path_names
             .last()
@@ -2889,22 +3039,14 @@ impl SessionFolder {
         let (kept_path, mut kept_file) = create_kept_file(download_directory, file_name)
             .map_err(SessionFolderError::StateFolder)?;
         let keep_result = self
-            .copy_whole_edit(
-                &outbox_entry.path_names,
-                snapshot.finished_write.file_length_bytes,
-                &mut kept_file,
-            )
+            .copy_whole_edit(&snapshot, &mut kept_file)
             .and_then(|()| {
-                let is_removed = self
-                    .shared
+                let _path_guard = self.shared.spool.path_guard(&outbox_entry.path_names);
+                self.check_edit_unchanged(outbox_entry, &snapshot)?;
+                self.shared
                     .outbox
-                    .remove_entry_if_revision(outbox_entry.entry_number, snapshot.revision)
-                    .map_err(outbox_error_to_session)?;
-                if is_removed {
-                    Ok(())
-                } else {
-                    Err(SessionFolderError::EditInUse)
-                }
+                    .remove_claimed_entry(&outbox_claim)
+                    .map_err(outbox_error_to_session)
             });
         drop(kept_file);
         match keep_result {
@@ -2921,149 +3063,167 @@ impl SessionFolder {
         }
     }
 
-    /// Write the file `path_names` as it reads with its waiting edit, `0` to
-    /// `file_length_bytes`, to `kept_file`, and sync it.
+    /// Write the whole file of the edit of `snapshot` to the empty file
+    /// `kept_file`, and sync it.
+    ///
+    /// # Errors
+    /// The errors of [`Self::read_unchanged_chunks`], and a failed write.
     fn copy_whole_edit(
         &self,
-        path_names: &[String],
-        file_length_bytes: u64,
+        snapshot: &outbox::OutboxSnapshot,
         kept_file: &mut std::fs::File,
     ) -> Result<(), SessionFolderError> {
-        let mut chunk_bytes = Vec::new();
-        let mut copied_byte_count = 0;
-        while copied_byte_count < file_length_bytes {
-            chunk_bytes.clear();
-            let chunk_byte_count =
-                WHOLE_EDIT_CHUNK_BYTE_COUNT.min(file_length_bytes - copied_byte_count);
-            self.read_whole_edit_chunk(
-                path_names,
-                copied_byte_count,
-                chunk_byte_count,
-                &mut chunk_bytes,
-            )?;
+        let edited_file = &snapshot.finished_write;
+        kept_file
+            .set_len(edited_file.file_length_bytes)
+            .map_err(build_viewer_disk_error)?;
+        self.read_unchanged_chunks(snapshot, |start_offset_byte_count, chunk_bytes| {
             kept_file
-                .write_all(&chunk_bytes)
+                .seek(SeekFrom::Start(start_offset_byte_count))
+                .and_then(|_| kept_file.write_all(chunk_bytes))
+                .map_err(build_viewer_disk_error)
+        })?;
+        for changed_range in &edited_file.snapshot.ranges {
+            let mut changed_bytes =
+                RangeSource::new(&edited_file.data_file, std::slice::from_ref(changed_range));
+            kept_file
+                .seek(SeekFrom::Start(changed_range.start_offset_byte_count))
+                .and_then(|_| io::copy(&mut changed_bytes, kept_file))
                 .map_err(build_viewer_disk_error)?;
-            copied_byte_count += chunk_byte_count;
         }
         kept_file.sync_all().map_err(build_viewer_disk_error)
     }
 
-    /// Append the `byte_count` bytes at `start_offset_byte_count` of the file
-    /// `path_names`, as it reads with its waiting edit, to `output_bytes`.
+    /// Give `take_chunk` each byte that the file of `snapshot` has from the
+    /// version its edit started from: the offset of a chunk, and its bytes, at
+    /// most [`WHOLE_EDIT_CHUNK_BYTE_COUNT`]. A range past the length of that
+    /// version gives nothing.
     ///
     /// # Errors
-    /// [`SessionFolderError::EditIncomplete`] when desk no longer has the
-    /// version the edit started from and the cache does not hold the bytes,
-    /// [`SessionFolderError::EditInUse`] when the file got shorter, and the
-    /// errors of [`Self::read_file_range`].
-    fn read_whole_edit_chunk(
+    /// [`SessionFolderError::EditIncomplete`] when desk no longer has that
+    /// version and the cache does not hold the bytes, the connection errors of
+    /// the module rules, and the errors of `take_chunk`.
+    fn read_unchanged_chunks(
         &self,
-        path_names: &[String],
-        start_offset_byte_count: u64,
-        byte_count: u64,
-        output_bytes: &mut Vec<u8>,
+        snapshot: &outbox::OutboxSnapshot,
+        mut take_chunk: impl FnMut(u64, &[u8]) -> Result<(), SessionFolderError>,
     ) -> Result<(), SessionFolderError> {
-        let previous_byte_count = output_bytes.len() as u64;
-        self.read_path_range_at(
-            path_names,
-            start_offset_byte_count,
-            byte_count,
-            output_bytes,
-            Instant::now(),
-        )
-        .map_err(|read_error| match read_error {
-            SessionFolderError::Refused(
-                FileServiceRefusal::Changed | FileServiceRefusal::NotFound,
-            ) => SessionFolderError::EditIncomplete,
-            read_error => read_error,
-        })?;
-        if output_bytes.len() as u64 != previous_byte_count + byte_count {
-            return Err(SessionFolderError::EditInUse);
+        let base_file_length_bytes = snapshot.meta.base_file_length_bytes;
+        let mut chunk_bytes = Vec::new();
+        for unchanged_range in list_unchanged_ranges(snapshot) {
+            let read_end = unchanged_range.end.min(base_file_length_bytes);
+            let mut chunk_start = unchanged_range.start;
+            while chunk_start < read_end {
+                let chunk_end = read_end.min(chunk_start + WHOLE_EDIT_CHUNK_BYTE_COUNT);
+                chunk_bytes.resize((chunk_end - chunk_start) as usize, 0);
+                self.read_base_version_range(
+                    &snapshot.meta,
+                    chunk_start..chunk_end,
+                    &mut chunk_bytes,
+                )?;
+                take_chunk(chunk_start, &chunk_bytes)?;
+                chunk_start = chunk_end;
+            }
         }
         Ok(())
     }
 
+    /// Write the bytes `byte_range` of the version that the edit of
+    /// `outbox_meta` started from to `output_slice`, inside one wait window. No
+    /// local edit goes into them.
+    ///
+    /// # Errors
+    /// The errors of [`Self::read_unchanged_chunks`].
+    fn read_base_version_range(
+        &self,
+        outbox_meta: &outbox::OutboxMeta,
+        byte_range: std::ops::Range<u64>,
+        output_slice: &mut [u8],
+    ) -> Result<(), SessionFolderError> {
+        let call_start = Instant::now();
+        let version_range = FileVersionRange {
+            path_names: &outbox_meta.path_names,
+            file_version: &outbox_meta.base_version,
+            file_length_bytes: outbox_meta.base_file_length_bytes,
+            byte_range,
+        };
+        loop {
+            match self.read_version_blocks(&version_range, &[], output_slice, call_start) {
+                Ok(VersionReadOutcome::Read { .. }) => return Ok(()),
+                Ok(VersionReadOutcome::LinkChanged) => {}
+                Ok(VersionReadOutcome::VersionChanged)
+                | Err(SessionFolderError::Refused(FileServiceRefusal::NotFound)) => {
+                    return Err(SessionFolderError::EditIncomplete)
+                }
+                Err(read_error) => return Err(read_error),
+            }
+        }
+    }
+
     /// Every range of the file of `snapshot` that its log does not cover, in a
     /// log of its own under `whole-edits` in the state folder. A range past the
-    /// length the edit started from holds zeros.
+    /// length the edit started from holds zeros. The log's file goes with the
+    /// answer.
     fn collect_uncovered_ranges(
         &self,
         entry_number: u64,
         snapshot: &outbox::OutboxSnapshot,
-    ) -> Result<FinishedWrite, SessionFolderError> {
-        let path_names = &snapshot.meta.path_names;
+    ) -> Result<UncoveredWrite, SessionFolderError> {
         let file_length_bytes = snapshot.finished_write.file_length_bytes;
         let base_file_length_bytes = snapshot.meta.base_file_length_bytes;
         let whole_edits_path = self.shared.state_folder_path.join(WHOLE_EDITS_FOLDER_NAME);
         koshi_paths::ensure_private_directory(&whole_edits_path)
             .map_err(SessionFolderError::StateFolder)?;
-        let mut uncovered_log =
-            WriteLog::create(whole_edits_path.join(format!("{entry_number}.data")))
-                .map_err(SessionFolderError::StateFolder)?;
-        let covered_ranges = snapshot
-            .finished_write
-            .snapshot
-            .written_ranges()
-            .into_iter()
-            .map(|written_range| {
-                written_range.start_offset_byte_count
-                    ..written_range.start_offset_byte_count + written_range.byte_count
-            })
-            .collect();
-        let mut chunk_bytes = Vec::new();
-        for uncovered_range in list_uncovered_ranges(covered_ranges, file_length_bytes) {
-            let mut start_offset_byte_count = uncovered_range.start;
-            while start_offset_byte_count < uncovered_range.end {
-                if start_offset_byte_count >= base_file_length_bytes {
-                    uncovered_log
-                        .commit_append(
-                            |log| {
-                                log.append_zero_range(
-                                    start_offset_byte_count,
-                                    uncovered_range.end - start_offset_byte_count,
-                                    &whole_edits_path,
-                                )
-                            },
-                            || Ok(()),
+        let log_file = WholeEditLogFile {
+            file_path: whole_edits_path.join(format!("{entry_number}.data")),
+        };
+        let mut uncovered_log = WriteLog::create(log_file.file_path.clone())
+            .map_err(SessionFolderError::StateFolder)?;
+        self.read_unchanged_chunks(snapshot, |start_offset_byte_count, chunk_bytes| {
+            uncovered_log
+                .commit_append(
+                    |log| {
+                        log.append_write(
+                            start_offset_byte_count,
+                            chunk_bytes,
+                            file_length_bytes,
+                            &whole_edits_path,
                         )
-                        .map_err(write_log_error_to_session)?;
-                    break;
-                }
-                let chunk_byte_count = WHOLE_EDIT_CHUNK_BYTE_COUNT
-                    .min(uncovered_range.end.min(base_file_length_bytes) - start_offset_byte_count);
-                chunk_bytes.clear();
-                self.read_whole_edit_chunk(
-                    path_names,
-                    start_offset_byte_count,
-                    chunk_byte_count,
-                    &mut chunk_bytes,
-                )?;
-                uncovered_log
-                    .commit_append(
-                        |log| {
-                            log.append_write(
-                                start_offset_byte_count,
-                                &chunk_bytes,
-                                file_length_bytes,
-                                &whole_edits_path,
-                            )
-                        },
-                        || Ok(()),
-                    )
-                    .map_err(write_log_error_to_session)?;
-                start_offset_byte_count += chunk_byte_count;
+                    },
+                    || Ok(()),
+                )
+                .map_err(write_log_error_to_session)
+        })?;
+        for unchanged_range in list_unchanged_ranges(snapshot) {
+            let zero_start = unchanged_range.start.max(base_file_length_bytes);
+            if zero_start >= unchanged_range.end {
+                continue;
             }
+            uncovered_log
+                .commit_append(
+                    |log| {
+                        log.append_zero_range(
+                            zero_start,
+                            unchanged_range.end - zero_start,
+                            &whole_edits_path,
+                        )
+                    },
+                    || Ok(()),
+                )
+                .map_err(write_log_error_to_session)?;
         }
-        Ok(FinishedWrite {
-            path_names: path_names.clone(),
-            base_version: snapshot.meta.base_version.clone(),
-            base_file_length_bytes,
-            file_length_bytes,
-            snapshot: uncovered_log.snapshot(),
-            data_file: uncovered_log
-                .try_clone_data_file()
-                .map_err(SessionFolderError::StateFolder)?,
+        Ok(UncoveredWrite {
+            finished_write: FinishedWrite {
+                path_names: snapshot.meta.path_names.clone(),
+                base_version: snapshot.meta.base_version.clone(),
+                base_file_length_bytes,
+                file_length_bytes,
+                snapshot: uncovered_log.snapshot(),
+                data_file: uncovered_log
+                    .try_clone_data_file()
+                    .map_err(SessionFolderError::StateFolder)?,
+            },
+            _log_file: log_file,
         })
     }
 
@@ -3115,6 +3275,25 @@ impl SessionFolder {
             ));
         }
         Ok(attributes)
+    }
+
+    /// Delete the file that an answer created at `path_names` on desk, while it
+    /// still has `file_version`. A delete that fails goes to the log at warn
+    /// level.
+    fn delete_created_file(&self, path_names: &[String], file_version: &str) {
+        let LiveConnection { connection, .. } = match self
+            .shared
+            .ensure_live_connection(Instant::now())
+        {
+            Ok(live_connection) => live_connection,
+            Err(dial_error) => {
+                tracing::warn!("a file that an answer created stays on the server: {dial_error}");
+                return;
+            }
+        };
+        if let Err(delete_error) = connection.delete_entry(path_names, file_version) {
+            tracing::warn!("a file that an answer created stays on the server: {delete_error}");
+        }
     }
 
     /// Create an empty file at `path_names` on desk, and each folder above it
@@ -3756,10 +3935,10 @@ impl SessionFolder {
                 .read_entry_state_until(path, call_start + UNREACHABLE_READ_WAIT_DURATION);
             match answer {
                 Ok(answer) => {
-                    let (stored_path, attributes) = match answer.entry {
-                        Some(entry) => (
-                            stored_entry_path_names(path, &entry.entry_name),
-                            Some(entry.attributes),
+                    let (stored_path, attributes) = match answer.entry_attributes_answer {
+                        Some(entry_attributes_answer) => (
+                            stored_entry_path_names(path, &entry_attributes_answer.entry_name),
+                            Some(entry_attributes_answer.attributes),
                         ),
                         None => (path.to_vec(), None),
                     };
@@ -3990,7 +4169,6 @@ impl SessionFolder {
         output_bytes: &mut Vec<u8>,
         call_start: Instant,
     ) -> Result<(), SessionFolderError> {
-        const MAX_BLOCKS_PER_FETCH: u64 = 16;
         const MAX_ONE_VERSION_ATTEMPT_COUNT: u32 = 2;
         let original_length = output_bytes.len();
         if self.shared.local_store.lookup(path_names).is_some() {
@@ -4013,7 +4191,6 @@ impl SessionFolder {
                 return Err(SessionFolderError::Unreachable);
             }
             let mut covered_ranges: Vec<std::ops::Range<u64>> = Vec::new();
-            let mut skipped_ranges: Vec<std::ops::Range<u64>> = Vec::new();
             let local_edits_from_guard = {
                 let _path_guard = self.shared.spool.path_guard(path_names);
                 match self.describe_local_edits(path_names) {
@@ -4100,147 +4277,40 @@ impl SessionFolder {
                     ))
                 })?;
             output_bytes.resize(original_length + desired_byte_count, 0);
-            let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
-            let mut block_index = start_offset_byte_count / block_size;
-            let base_last_block = if start_offset_byte_count < base_end_byte {
-                Some((base_end_byte - 1) / block_size)
-            } else {
-                None
-            };
-            if let (None, Some(last_block)) = (&edits, base_last_block) {
+            if let (None, true) = (&edits, start_offset_byte_count < base_end_byte) {
                 self.shared.start_read_ahead(
                     path_names,
                     version,
                     base_length,
-                    block_index..last_block + 1,
+                    start_offset_byte_count / RANGE_CACHE_BLOCK_BYTE_COUNT
+                        ..base_end_byte.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT),
                 );
             }
-            while base_last_block.is_some_and(|last_block| block_index <= last_block) {
-                let last_block = base_last_block.unwrap_or(block_index);
-                if self.shared.is_closed.load(Ordering::SeqCst)
-                    || self.shared.is_past_deadline(call_start)
-                {
-                    return Err(SessionFolderError::Unreachable);
-                }
-                let block_start_offset_byte_count = block_index * block_size;
-                let expected_bytes = block_size.min(base_length - block_start_offset_byte_count);
-                let block_end_offset_byte_count =
-                    block_start_offset_byte_count.saturating_add(expected_bytes);
-                let needed_start_byte_count =
-                    block_start_offset_byte_count.max(start_offset_byte_count);
-                let needed_end_byte_count = block_end_offset_byte_count.min(base_end_byte);
-                if is_byte_range_covered(
-                    &merged_covered_ranges,
-                    needed_start_byte_count,
-                    needed_end_byte_count,
-                ) {
-                    skipped_ranges.push(needed_start_byte_count..needed_end_byte_count);
-                    block_index += 1;
-                    continue;
-                }
-                if let Some(bytes) = self.shared.range_cache.read_block(
+            let read_outcome = self.read_version_blocks(
+                &FileVersionRange {
                     path_names,
-                    version,
-                    block_index,
-                    expected_bytes,
-                ) {
-                    copy_block_intersection(
-                        &mut output_bytes[original_length..],
-                        start_offset_byte_count,
-                        &bytes,
-                        block_start_offset_byte_count,
-                        start_offset_byte_count,
-                        base_end_byte,
-                    );
-                    block_index += 1;
-                    continue;
-                }
-                let mut claims = lock(&self.shared.in_flight_range_fetches);
-                let mut keys = Vec::new();
-                for fetch_block_index in
-                    block_index..=last_block.min(block_index + MAX_BLOCKS_PER_FETCH - 1)
-                {
-                    let fetch_block_start_offset_byte_count = fetch_block_index * block_size;
-                    let fetch_block_expected_byte_count =
-                        block_size.min(base_length - fetch_block_start_offset_byte_count);
-                    let fetch_block_end_offset_byte_count = fetch_block_start_offset_byte_count
-                        .saturating_add(fetch_block_expected_byte_count);
-                    let fetch_needed_start_byte_count =
-                        fetch_block_start_offset_byte_count.max(start_offset_byte_count);
-                    let fetch_needed_end_byte_count =
-                        fetch_block_end_offset_byte_count.min(base_end_byte);
-                    if is_byte_range_covered(
-                        &merged_covered_ranges,
-                        fetch_needed_start_byte_count,
-                        fetch_needed_end_byte_count,
-                    ) {
-                        break;
-                    }
-                    let key = RangeFetchKey {
-                        path_names: path_names.to_vec(),
-                        file_version: version.to_string(),
-                        block_index: fetch_block_index,
-                    };
-                    if claims.contains(&key)
-                        || self
-                            .shared
-                            .range_cache
-                            .has_block(path_names, version, fetch_block_index)
-                    {
-                        break;
-                    }
-                    claims.insert(key.clone());
-                    keys.push(key);
-                }
-                if keys.is_empty() {
-                    let key = RangeFetchKey {
-                        path_names: path_names.to_vec(),
-                        file_version: version.to_string(),
-                        block_index,
-                    };
-                    if claims.contains(&key) && !self.shared.is_closed.load(Ordering::SeqCst) {
-                        drop(
-                            self.shared
-                                .in_flight_range_fetches_changed
-                                .wait_timeout(claims, self.shared.remaining_wait(call_start))
-                                .unwrap_or_else(|poison| poison.into_inner()),
-                        );
-                    }
-                    continue;
-                }
-                drop(claims);
-                let count = (keys.len() as u64 * block_size)
-                    .min(base_length - block_start_offset_byte_count);
-                let fetch_outcome = self.shared.fetch_missing_run(&keys[0], count, call_start);
-                self.shared.finish_range_fetch_blocks(&keys);
-                let bytes = match fetch_outcome? {
-                    RangeFetchOutcome::Fetched(bytes) => bytes,
-                    RangeFetchOutcome::LinkChanged => continue 'attempt,
-                    RangeFetchOutcome::VersionChanged => match &edits {
-                        None => continue 'attempt,
-                        Some(expected_edits) => {
-                            let _path_guard = self.shared.spool.path_guard(path_names);
-                            if self.describe_local_edits(path_names).as_ref()
-                                == Some(expected_edits)
-                            {
-                                return Err(SessionFolderError::Refused(
-                                    FileServiceRefusal::Changed,
-                                ));
-                            }
-                            continue 'attempt;
+                    file_version: version,
+                    file_length_bytes: base_length,
+                    byte_range: start_offset_byte_count..base_end_byte,
+                },
+                &merged_covered_ranges,
+                &mut output_bytes[original_length..],
+                call_start,
+            )?;
+            let skipped_ranges = match read_outcome {
+                VersionReadOutcome::Read { skipped_ranges } => skipped_ranges,
+                VersionReadOutcome::LinkChanged => continue 'attempt,
+                VersionReadOutcome::VersionChanged => match &edits {
+                    None => continue 'attempt,
+                    Some(expected_edits) => {
+                        let _path_guard = self.shared.spool.path_guard(path_names);
+                        if self.describe_local_edits(path_names).as_ref() == Some(expected_edits) {
+                            return Err(SessionFolderError::Refused(FileServiceRefusal::Changed));
                         }
-                    },
-                };
-                copy_block_intersection(
-                    &mut output_bytes[original_length..],
-                    start_offset_byte_count,
-                    &bytes,
-                    block_start_offset_byte_count,
-                    start_offset_byte_count,
-                    base_end_byte,
-                );
-                block_index += keys.len() as u64;
-            }
+                        continue 'attempt;
+                    }
+                },
+            };
             let skipped_ranges = merge_covered_ranges(skipped_ranges);
             let output_slice =
                 &mut output_bytes[original_length..original_length + desired_byte_count];
@@ -4257,6 +4327,154 @@ impl SessionFolder {
                 }
             }
             return Ok(());
+        }
+    }
+
+    /// Write the bytes `version_range` names to the start of `output_slice`,
+    /// from the cache, and from desk for each block the cache does not hold. A
+    /// block whose wanted bytes all stand in `covered_ranges`, which is sorted
+    /// and merged, is not read: its wanted range goes into `skipped_ranges`.
+    ///
+    /// # Errors
+    /// The refused and connection errors of the module rules.
+    fn read_version_blocks(
+        &self,
+        version_range: &FileVersionRange<'_>,
+        covered_ranges: &[std::ops::Range<u64>],
+        output_slice: &mut [u8],
+        call_start: Instant,
+    ) -> Result<VersionReadOutcome, SessionFolderError> {
+        const MAX_BLOCKS_PER_FETCH: u64 = 16;
+        let FileVersionRange {
+            path_names,
+            file_version,
+            file_length_bytes,
+            byte_range,
+        } = version_range;
+        let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
+        let block_byte_range = |block_index: u64| {
+            let block_start = block_index * block_size;
+            block_start..(block_start + block_size).min(*file_length_bytes)
+        };
+        let find_wanted_range = |block_index: u64| {
+            let block_range = block_byte_range(block_index);
+            block_range.start.max(byte_range.start)..block_range.end.min(byte_range.end)
+        };
+        let build_fetch_key = |block_index: u64| RangeFetchKey {
+            path_names: path_names.to_vec(),
+            file_version: file_version.to_string(),
+            block_index,
+        };
+        let mut skipped_ranges = Vec::new();
+        if byte_range.is_empty() {
+            return Ok(VersionReadOutcome::Read { skipped_ranges });
+        }
+        let mut block_index = byte_range.start / block_size;
+        let end_block_index = byte_range.end.div_ceil(block_size);
+        while block_index < end_block_index {
+            if self.shared.is_closed.load(Ordering::SeqCst)
+                || self.shared.is_past_deadline(call_start)
+            {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let block_range = block_byte_range(block_index);
+            let wanted_range = find_wanted_range(block_index);
+            if is_byte_range_covered(covered_ranges, wanted_range.start, wanted_range.end) {
+                skipped_ranges.push(wanted_range);
+                block_index += 1;
+                continue;
+            }
+            if let Some(block_bytes) = self.shared.range_cache.read_block(
+                path_names,
+                file_version,
+                block_index,
+                block_range.end - block_range.start,
+            ) {
+                copy_block_intersection(
+                    output_slice,
+                    byte_range.start,
+                    &block_bytes,
+                    block_range.start,
+                    byte_range.start,
+                    byte_range.end,
+                );
+                block_index += 1;
+                continue;
+            }
+            let mut fetch_keys = Vec::new();
+            let mut claims = lock(&self.shared.in_flight_range_fetches);
+            for fetch_block_index in
+                block_index..end_block_index.min(block_index + MAX_BLOCKS_PER_FETCH)
+            {
+                let fetch_wanted_range = find_wanted_range(fetch_block_index);
+                let fetch_key = build_fetch_key(fetch_block_index);
+                if is_byte_range_covered(
+                    covered_ranges,
+                    fetch_wanted_range.start,
+                    fetch_wanted_range.end,
+                ) || claims.contains(&fetch_key)
+                    || self.shared.range_cache.has_block(
+                        path_names,
+                        file_version,
+                        fetch_block_index,
+                    )
+                {
+                    break;
+                }
+                claims.insert(fetch_key.clone());
+                fetch_keys.push(fetch_key);
+            }
+            drop(claims);
+            if fetch_keys.is_empty() {
+                self.wait_for_claimed_block(&build_fetch_key(block_index), call_start);
+                continue;
+            }
+            let last_block_range = block_byte_range(block_index + fetch_keys.len() as u64 - 1);
+            let fetch_outcome = self.shared.fetch_missing_run(
+                &fetch_keys[0],
+                last_block_range.end - block_range.start,
+                call_start,
+            );
+            self.shared.finish_range_fetch_blocks(&fetch_keys);
+            let fetched_bytes = match fetch_outcome? {
+                RangeFetchOutcome::Fetched(fetched_bytes) => fetched_bytes,
+                RangeFetchOutcome::LinkChanged => return Ok(VersionReadOutcome::LinkChanged),
+                RangeFetchOutcome::VersionChanged => return Ok(VersionReadOutcome::VersionChanged),
+            };
+            copy_block_intersection(
+                output_slice,
+                byte_range.start,
+                &fetched_bytes,
+                block_range.start,
+                byte_range.start,
+                byte_range.end,
+            );
+            block_index += fetch_keys.len() as u64;
+        }
+        Ok(VersionReadOutcome::Read { skipped_ranges })
+    }
+
+    /// Wait until the call that fetches the block `fetch_key` ends, until the
+    /// wait window that began at `call_start` ends at most. A read-ahead call
+    /// that still waits for a thread runs on this thread instead. Returns at
+    /// once for a block that no call fetches, and in a closed folder.
+    fn wait_for_claimed_block(&self, fetch_key: &RangeFetchKey, call_start: Instant) {
+        let is_claimed = lock(&self.shared.in_flight_range_fetches).contains(fetch_key);
+        if !is_claimed
+            || self
+                .shared
+                .run_waiting_read_ahead_call(fetch_key, call_start)
+        {
+            return;
+        }
+        let claims = lock(&self.shared.in_flight_range_fetches);
+        if claims.contains(fetch_key) && !self.shared.is_closed.load(Ordering::SeqCst) {
+            drop(
+                self.shared
+                    .in_flight_range_fetches_changed
+                    .wait_timeout(claims, self.shared.remaining_wait(call_start))
+                    .unwrap_or_else(|poison| poison.into_inner()),
+            );
         }
     }
 
@@ -4360,6 +4578,30 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         Ok(true)
     }
+}
+
+/// Bytes of one version of a file on desk.
+struct FileVersionRange<'a> {
+    path_names: &'a [String],
+    file_version: &'a str,
+    /// The length of the file at `file_version`.
+    file_length_bytes: u64,
+    /// The wanted bytes. It ends at `file_length_bytes` at the latest.
+    byte_range: std::ops::Range<u64>,
+}
+
+/// How a read of one version of a file ended.
+#[derive(Debug, PartialEq, Eq)]
+enum VersionReadOutcome {
+    /// Every wanted byte outside `skipped_ranges` is read.
+    Read {
+        /// The ranges that the covered ranges of the caller hold.
+        skipped_ranges: Vec<std::ops::Range<u64>>,
+    },
+    /// The connection generation or the path stamp changed.
+    LinkChanged,
+    /// Desk has another version of the file.
+    VersionChanged,
 }
 
 /// The outcome of one range fetch from desk.
@@ -4544,6 +4786,22 @@ fn build_viewer_disk_error(write_error: io::Error) -> SessionFolderError {
     SessionFolderError::StateFolder(write_error)
 }
 
+/// The ranges of the file of `snapshot` that its edit did not change, in offset
+/// order.
+fn list_unchanged_ranges(snapshot: &outbox::OutboxSnapshot) -> Vec<std::ops::Range<u64>> {
+    let changed_ranges = snapshot
+        .finished_write
+        .snapshot
+        .written_ranges()
+        .into_iter()
+        .map(|written_range| {
+            written_range.start_offset_byte_count
+                ..written_range.start_offset_byte_count + written_range.byte_count
+        })
+        .collect();
+    list_uncovered_ranges(changed_ranges, snapshot.finished_write.file_length_bytes)
+}
+
 /// The parts of `0..file_length_bytes` that no range of `covered_ranges`
 /// holds, in offset order. `covered_ranges` is in offset order without
 /// overlaps. `[2..4]` in a file of 6 bytes gives `[0..2, 4..6]`.
@@ -4596,7 +4854,8 @@ fn write_log_error_to_session(error: WriteLogError) -> SessionFolderError {
 
 /// The body of the outbox sender thread. Each pass dials desk again when a
 /// connection ended since the last pass, then sends every entry that waits to
-/// be sent.
+/// be sent. A dial that desk does not answer ends the pass, and counts as a
+/// failed send of every entry that waits.
 fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
     let mut watched_generation = *lock(&shared.sender_wake);
     loop {
@@ -4629,6 +4888,11 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
                     ) {
                         tracing::warn!("an outbox send stopped: {error}");
                     }
+                    if shared.is_server_unreachable.load(Ordering::SeqCst) {
+                        shared.outbox.note_every_send_failed();
+                        break;
+                    }
+                    shared.outbox.note_failed_send(outbox_entry.entry_number);
                 }
             }
         }
