@@ -667,16 +667,21 @@ fn run_loopback_address_command(ip_address: IpAddr, is_added: bool) -> Output {
         .expect("run the address command")
 }
 
-/// Wait for a notice that comes while a socket can bind the followed address.
-/// The receiver gets whether one can with each notice.
-fn wait_for_usable_address(notice_receiver: &Receiver<(AddressNotice, bool)>) {
+/// Wait for a notice sent while the followed address was usable, or while it was
+/// not when `is_usable_expected` is `false`. The receiver gets whether it was
+/// with each notice.
+fn wait_for_notice(notice_receiver: &Receiver<(AddressNotice, bool)>, is_usable_expected: bool) {
     let wait_end = Instant::now() + NOTICE_WAIT_DURATION;
     loop {
         let (address_notice, is_usable) = notice_receiver
             .recv_timeout(wait_end.saturating_duration_since(Instant::now()))
-            .expect("a notice comes while the address is usable");
+            .unwrap_or_else(|receive_error| {
+                panic!(
+                    "no notice came with a usable address of {is_usable_expected}: {receive_error}"
+                )
+            });
         assert_eq!(address_notice, AddressNotice::AddressesChanged);
-        if is_usable {
+        if is_usable == is_usable_expected {
             return;
         }
     }
@@ -701,20 +706,26 @@ fn check_watch_follows_loopback_address(watched_ip_address: IpAddr, ip_address: 
 
     let (first_watch, first_notice_receiver) = start_watch();
     let loopback_address = LoopbackAddress::add(ip_address);
-    wait_for_usable_address(&first_notice_receiver);
+    wait_for_notice(&first_notice_receiver, true);
     drop(first_watch);
 
-    // This watch starts after the address came: its first notice is the removal.
     let (_second_watch, second_notice_receiver) = start_watch();
     drop(loopback_address);
-    let (address_notice, _) = second_notice_receiver
-        .recv_timeout(NOTICE_WAIT_DURATION)
-        .expect("a notice comes for the removal");
-    assert_eq!(address_notice, AddressNotice::AddressesChanged);
+    if cfg!(target_os = "linux") && ip_address.is_ipv4() {
+        // Linux reports a removed IPv4 address before a bind to it fails. The
+        // watch started after the address came, and gets no notice of another
+        // address: its first notice is the removal.
+        let (address_notice, _) = second_notice_receiver
+            .recv_timeout(NOTICE_WAIT_DURATION)
+            .expect("a notice comes for the removal");
+        assert_eq!(address_notice, AddressNotice::AddressesChanged);
+    } else {
+        wait_for_notice(&second_notice_receiver, false);
+    }
     assert!(!is_address_usable(socket_address));
 
     let _loopback_address = LoopbackAddress::add(ip_address);
-    wait_for_usable_address(&second_notice_receiver);
+    wait_for_notice(&second_notice_receiver, true);
 }
 
 /// Listen on `ip_address` of the loopback interface while the address goes and
