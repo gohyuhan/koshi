@@ -444,6 +444,53 @@ fn an_app_makes_renames_and_deletes_files_and_folders_on_desk() {
 
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn an_app_changes_modes_on_desk_and_a_program_it_saves_stays_a_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |entry_path: &Path, unix_mode: u32| {
+        std::fs::set_permissions(entry_path, std::fs::Permissions::from_mode(unix_mode))
+            .expect("the mode is set");
+    };
+    let mode_of = |entry_path: &Path| {
+        std::fs::metadata(entry_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let desk_file = subject_folder.join("run.sh");
+    write_file(&desk_file, b"exit 0");
+    set_mode(&desk_file, 0o755);
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    let mounted_file = mounted_folder.join("run.sh");
+    assert_eq!(mode_of(&mounted_file), 0o644);
+
+    set_mode(&mounted_file, 0o600);
+    assert_eq!(mode_of(&desk_file), 0o700);
+    assert_eq!(mode_of(&mounted_file), 0o600);
+
+    let deleted_file_path = mounted_folder.join("deleted.txt");
+    let deleted_file = std::fs::File::create(&deleted_file_path).expect("the file is made");
+    std::fs::remove_file(&deleted_file_path).expect("the file goes");
+    deleted_file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .expect("the mode of the open file is set");
+
+    let new_file_path = mounted_folder.join("run.sh.new");
+    std::fs::write(&new_file_path, b"exit 1").expect("the new file is taken");
+    set_mode(&new_file_path, 0o600);
+    std::fs::rename(&new_file_path, &mounted_file).expect("the rename is taken");
+    wait_for_value(&b"exit 1".to_vec(), || {
+        std::fs::read(&desk_file).expect("the desk file reads")
+    });
+    assert_eq!(mode_of(&desk_file), 0o700);
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
 fn a_large_file_reads_and_saves_with_the_same_bytes() {
     let test_session = start_session_folder_test_session();
     let (subject_folder, _) = make_subject_folder(&test_session);

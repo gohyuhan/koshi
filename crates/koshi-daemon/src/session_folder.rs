@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use koshi_ipc::file_service::CreatedLinkTarget;
+use koshi_ipc::file_service::{select_readable_execute_bits, CreatedLinkTarget};
 use koshi_ipc::file_service::{
     FileEntryKind, FileServiceAttributes, FileServiceEntry, FileServiceRefusal, FolderWatchState,
 };
@@ -98,6 +98,14 @@ pub enum SessionFolderSignal {
 
 /// Takes each [`SessionFolderSignal`] of one session folder.
 pub type SessionFolderSignalListener = Arc<dyn Fn(SessionFolderSignal) + Send + Sync>;
+
+/// The last file with an execute bit that a rename moved away from its name.
+struct MovedProgram {
+    /// The name it had: names from a root.
+    path_names: Vec<String>,
+    unix_mode: u32,
+    moved_at: Instant,
+}
 
 /// One rename whose remote call may already have completed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +200,10 @@ pub const ROOT_ENTRY_ID: u64 = id_table::ROOT_ENTRY_ID;
 /// How long a call whose answer the viewer does not hold waits for
 /// desk: 10 seconds from the call's start.
 const UNREACHABLE_READ_WAIT_DURATION: Duration = Duration::from_secs(10);
+
+/// How long a new file takes the execute bits of the file that a rename moved
+/// away from its name: 15 seconds.
+const MOVED_PROGRAM_DURATION: Duration = Duration::from_secs(15);
 
 /// The text of the `format` file in state format 1.
 const STATE_FOLDER_FORMAT_TEXT: &str = "1\n";
@@ -431,6 +443,7 @@ struct SharedSessionFolder {
     is_closed: AtomicBool,
     state_folder_path: PathBuf,
     pending_rename: Mutex<Option<PendingRename>>,
+    last_moved_program: Mutex<Option<MovedProgram>>,
     rename_operation_lock: Mutex<()>,
     spool: Spool,
     outbox: Outbox,
@@ -1499,6 +1512,7 @@ impl SessionFolder {
             is_closed: AtomicBool::new(false),
             state_folder_path: state_folder_path.clone(),
             pending_rename: Mutex::new(pending_rename),
+            last_moved_program: Mutex::new(None),
             rename_operation_lock: Mutex::new(()),
             spool,
             outbox,
@@ -2025,6 +2039,103 @@ impl SessionFolder {
         Ok(())
     }
 
+    /// Set the permission bits of the file or folder `entry_id` names. An edit
+    /// that desk does not have stays unsent and keeps its base. While a send of
+    /// the entry runs, the call waits for `send_wait_limit` at most. `None`
+    /// waits with no limit.
+    ///
+    /// # Errors
+    /// - [`SessionFolderError::OutboxEntrySending`] when `send_wait_limit`
+    ///   passes.
+    /// - The errors of [`Self::create_file`].
+    pub fn set_unix_mode(
+        &self,
+        entry_id: u64,
+        unix_mode: u32,
+        send_wait_limit: Option<Duration>,
+    ) -> Result<(), SessionFolderError> {
+        self.run_after_sends(send_wait_limit, || {
+            self.set_unclaimed_entry_mode(entry_id, unix_mode)
+        })
+    }
+
+    /// [`set_unix_mode`](Self::set_unix_mode), with no wait: gives
+    /// [`SessionFolderError::OutboxEntrySending`] while a send of the entry runs.
+    fn set_unclaimed_entry_mode(
+        &self,
+        entry_id: u64,
+        unix_mode: u32,
+    ) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let path_names = self.resolve_entry_path_names(entry_id)?;
+        if self.shared.local_store.lookup(&path_names).is_some() {
+            return self
+                .shared
+                .local_store
+                .set_unix_mode(&path_names, unix_mode)
+                .map_err(local_store_error_to_session);
+        }
+        let call_start = Instant::now();
+        loop {
+            if let Some(grant_refusal) = self.shared.grant_refusal_error() {
+                return Err(grant_refusal);
+            }
+            if self.shared.is_past_deadline(call_start) {
+                return Err(SessionFolderError::Unreachable);
+            }
+            let LiveConnection {
+                connection,
+                connection_generation,
+            } = self.shared.ensure_live_connection(call_start)?;
+            let started = lock(&self.shared.kept_entries).read_stamp();
+            let _path_guard = self.shared.spool.path_guard(&path_names);
+            let outbox_reservation = self
+                .shared
+                .outbox
+                .reserve_entry(&path_names)
+                .map_err(outbox_error_to_session)?;
+            let answer = match connection.set_unix_mode(&path_names, unix_mode) {
+                Ok(answer) => answer,
+                Err(FileServiceCallError::Refused(refusal)) => {
+                    return Err(SessionFolderError::Refused(refusal));
+                }
+                Err(call_error) => {
+                    drop(outbox_reservation);
+                    if let Some(session_error) = self.shared.handle_call_error(
+                        call_error,
+                        connection_generation,
+                        &connection,
+                    ) {
+                        return Err(session_error);
+                    }
+                    continue;
+                }
+            };
+            let new_version = &answer.attributes.file_version;
+            if let Some(replaced_version) = &answer.replaced_version {
+                self.shared
+                    .spool
+                    .replace_base_version(&path_names, replaced_version, new_version)
+                    .map_err(SessionFolderError::StateFolder)?;
+                self.shared
+                    .outbox
+                    .replace_reserved_base_version(
+                        &outbox_reservation,
+                        replaced_version,
+                        new_version,
+                    )
+                    .map_err(outbox_error_to_session)?;
+            }
+            let mut kept = lock(&self.shared.kept_entries);
+            let can_apply = kept.can_apply(&path_names, connection_generation, started);
+            kept.mark_attributes_unknown(&path_names);
+            if can_apply {
+                kept.store_entry_attributes(&path_names, answer.attributes);
+            }
+            return Ok(());
+        }
+    }
+
     /// Create an empty regular file in row `parent_entry_id`.
     /// Viewer-own names such as `.DS_Store` are created in the
     /// local store.
@@ -2059,12 +2170,29 @@ impl SessionFolder {
                 attributes: self.present_attributes(&path_names, attributes),
             });
         }
-        let attributes = self.create_server_file(&path_names, unix_mode)?;
+        let created_mode = unix_mode | self.find_moved_execute_bits(&path_names, unix_mode);
+        let attributes = self.create_server_file(&path_names, created_mode)?;
         let entry_id = self.assign_entry_id(parent_entry_id, entry_name)?;
         Ok(FoundEntry {
             entry_id,
             attributes: self.present_attributes(&path_names, attributes),
         })
+    }
+
+    /// The execute bits a new file `path_names` with `unix_mode` takes from the
+    /// file that a rename moved away from that name in the last
+    /// [`MOVED_PROGRAM_DURATION`]: each one whose read bit `unix_mode` holds.
+    /// 0 without such a file.
+    fn find_moved_execute_bits(&self, path_names: &[String], unix_mode: u32) -> u32 {
+        match &*lock(&self.shared.last_moved_program) {
+            Some(moved_program)
+                if moved_program.path_names == path_names
+                    && moved_program.moved_at.elapsed() < MOVED_PROGRAM_DURATION =>
+            {
+                select_readable_execute_bits(moved_program.unix_mode, unix_mode)
+            }
+            _ => 0,
+        }
     }
 
     /// Create an empty folder in row `parent_entry_id`.
@@ -3256,6 +3384,14 @@ impl SessionFolder {
         started: u64,
         outbox_reservation: outbox::OutboxSubtreeReservation,
     ) -> Result<(), SessionFolderError> {
+        if attributes.entry_kind == FileEntryKind::RegularFile && attributes.unix_mode & 0o111 != 0
+        {
+            *lock(&self.shared.last_moved_program) = Some(MovedProgram {
+                path_names: pending_rename.from_path_names.clone(),
+                unix_mode: attributes.unix_mode,
+                moved_at: Instant::now(),
+            });
+        }
         {
             let mut kept = lock(&self.shared.kept_entries);
             if kept.can_apply(

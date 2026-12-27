@@ -174,6 +174,16 @@ pub struct EntryAttributesAnswer {
     pub attributes: FileServiceAttributes,
 }
 
+/// What desk answered to a mode change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixModeAnswer {
+    /// The entry's attributes after the change.
+    pub attributes: FileServiceAttributes,
+    /// The entry's version before the change. `None` when the length or the
+    /// modified time changed during the call.
+    pub replaced_version: Option<String>,
+}
+
 /// What desk answered about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryStateAnswer {
@@ -859,6 +869,35 @@ impl FileServiceConnection {
         })
     }
 
+    /// Set the permission bits of the entry at `path_names`, by the rules of
+    /// [`FileServiceCall::SetUnixMode`].
+    ///
+    /// # Errors
+    /// [`FileServiceCallError`] for every way the call ends without
+    /// its answer.
+    pub fn set_unix_mode(
+        &self,
+        path_names: &[String],
+        unix_mode: u32,
+    ) -> Result<UnixModeAnswer, FileServiceCallError> {
+        match self.run_simple_call(
+            &FileServiceCall::SetUnixMode {
+                path_names: path_names.to_vec(),
+                unix_mode,
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )? {
+            FileServiceAnswer::UnixModeSet {
+                attributes,
+                replaced_version,
+            } => Ok(UnixModeAnswer {
+                attributes,
+                replaced_version,
+            }),
+            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+        }
+    }
+
     /// Create one symbolic link at `path_names`. Returns the new
     /// entry's attributes.
     ///
@@ -1222,6 +1261,7 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
         FileServiceAnswer::RangeHead { .. } => "RangeHead",
         FileServiceAnswer::RangeTrailer { .. } => "RangeTrailer",
         FileServiceAnswer::LinkTarget { .. } => "LinkTarget",
+        FileServiceAnswer::UnixModeSet { .. } => "UnixModeSet",
         FileServiceAnswer::Saved { .. } => "Saved",
         FileServiceAnswer::Deleted => "Deleted",
         FileServiceAnswer::Refused { .. } => "Refused",

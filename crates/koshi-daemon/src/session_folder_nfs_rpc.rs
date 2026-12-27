@@ -509,10 +509,18 @@ fn handle_nfs_call(
             }
             let has_time_change =
                 sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
-            if has_time_change || (sattr.mode.is_some() && mode_request.is_none()) {
+            if has_time_change {
                 writer.write_u32(NFS3ERR_NOTSUPP);
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
+            }
+            if let Some(unix_mode) = sattr.mode.filter(|_| mode_request.is_none()) {
+                if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, Some(SEND_WAIT_LIMIT))
+                {
+                    writer.write_u32(session_folder_error_status(&error));
+                    writer.write_wcc(Some(&before_attributes), None);
+                    return Some(writer.into_bytes());
+                }
             }
             if let Some(new_size) = sattr.size.filter(|_| size_request.is_none()) {
                 if let Err(error) = folder.truncate_file(entry_id, new_size) {

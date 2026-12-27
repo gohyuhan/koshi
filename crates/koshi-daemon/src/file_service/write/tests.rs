@@ -792,6 +792,191 @@ fn a_rename_collision_answers_exists_and_a_matching_replace_succeeds() {
     assert!(!from_path.exists());
 }
 
+#[cfg(unix)]
+fn set_mode(entry_path: &Path, unix_mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(entry_path, std::fs::Permissions::from_mode(unix_mode))
+        .expect("the mode is set");
+}
+
+#[cfg(unix)]
+fn mode_of(entry_path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(entry_path)
+        .expect("the metadata reads")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn ask_for_mode(
+    test_server: &WriteTestServer,
+    entry_path: &Path,
+    unix_mode: u32,
+) -> Option<FileServiceAnswer> {
+    exchange_call(
+        &test_server.server,
+        &FileServiceCall::SetUnixMode {
+            path_names: path_names_of(entry_path, &[]),
+            unix_mode,
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_keeps_the_execute_bits_that_the_viewer_does_not_see() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "run.sh", b"exit 0");
+    for (mode_before, requested_mode, mode_after) in [
+        (0o644, 0o600, 0o600),
+        (0o600, 0o644, 0o644),
+        (0o755, 0o644, 0o755),
+        (0o711, 0o600, 0o711),
+        (0o755, 0o600, 0o700),
+        (0o755, 0o444, 0o555),
+        (0o644, 0o755, 0o755),
+        (0o755, 0o000, 0o000),
+    ] {
+        set_mode(&file_path, mode_before);
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        let Some(FileServiceAnswer::UnixModeSet { attributes, .. }) = answer else {
+            panic!("{mode_before:o} with {requested_mode:o} answered {answer:?}");
+        };
+        assert_eq!(
+            (attributes.unix_mode, mode_of(&file_path)),
+            (mode_after, mode_after),
+            "{mode_before:o} with {requested_mode:o}"
+        );
+    }
+
+    let folder_path = directory.path().join("folder");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    set_mode(&folder_path, 0o755);
+    ask_for_mode(&test_server, &folder_path, 0o700);
+    assert_eq!(mode_of(&folder_path), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_keeps_or_clears_a_special_bit_and_never_adds_one() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_path = directory.path().join("shared");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    set_mode(&folder_path, 0o1755);
+    ask_for_mode(&test_server, &folder_path, 0o1777);
+    assert_eq!(mode_of(&folder_path), 0o1777);
+    ask_for_mode(&test_server, &folder_path, 0o755);
+    assert_eq!(mode_of(&folder_path), 0o755);
+
+    let file_path = make_file(directory.path(), "tool", b"tool");
+    set_mode(&file_path, 0o755);
+    for special_bit in [0o4000, 0o2000, 0o1000] {
+        assert_eq!(
+            ask_for_mode(&test_server, &file_path, special_bit | 0o644),
+            refused_answer(FileServiceRefusal::PermissionDenied)
+        );
+        assert_eq!(mode_of(&file_path), 0o755);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_of_a_link_is_refused_and_leaves_its_target() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let target_path = make_file(directory.path(), "target.txt", b"target");
+    set_mode(&target_path, 0o644);
+    let link_path = directory.path().join("link");
+    std::os::unix::fs::symlink(&target_path, &link_path).expect("the link makes");
+    assert_eq!(
+        ask_for_mode(&test_server, &link_path, 0o600),
+        refused_answer(FileServiceRefusal::PermissionDenied)
+    );
+    assert_eq!(mode_of(&target_path), 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_nothing() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    set_mode(&file_path, 0o644);
+    let path_names = path_names_of(&file_path, &[]);
+    let first_version = version_of(&path_names);
+    std::thread::sleep(FILE_SYSTEM_CLOCK_TICK_WAIT);
+    for (requested_mode, is_version_kept) in [(0o644, true), (0o600, false)] {
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        let Some(FileServiceAnswer::UnixModeSet {
+            attributes,
+            replaced_version,
+        }) = answer
+        else {
+            panic!("{requested_mode:o} answered {answer:?}");
+        };
+        assert_eq!(replaced_version.as_ref(), Some(&first_version));
+        assert_eq!(attributes.file_version, version_of(&path_names));
+        assert_eq!(attributes.file_version == first_version, is_version_kept);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mode_without_a_write_bit_makes_a_file_read_only_and_a_write_bit_ends_that() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    for (requested_mode, is_read_only) in
+        [(0o644, false), (0o444, true), (0o400, true), (0o600, false)]
+    {
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        assert!(
+            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            "{answer:?}"
+        );
+        let permissions = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions();
+        assert_eq!(permissions.readonly(), is_read_only, "{requested_mode:o}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaces_a_program_gets_its_execute_bits() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    for (moved_mode, replaced_mode, mode_after) in [
+        (0o644, 0o755, 0o755),
+        (0o600, 0o755, 0o700),
+        (0o644, 0o644, 0o644),
+        (0o755, 0o644, 0o755),
+    ] {
+        let from_path = make_file(directory.path(), "new.tmp", b"new");
+        let to_path = make_file(directory.path(), "run.sh", b"old");
+        set_mode(&from_path, moved_mode);
+        set_mode(&to_path, replaced_mode);
+        let to_names = path_names_of(&to_path, &[]);
+        let answer = exchange_call(
+            &test_server.server,
+            &FileServiceCall::Rename {
+                from_path_names: path_names_of(&from_path, &[]),
+                to_path_names: to_names.clone(),
+                replaced_version: Some(version_of(&to_names)),
+            },
+        );
+        assert_eq!(answer, attributes_answer(&to_path));
+        assert_eq!(
+            mode_of(&to_path),
+            mode_after,
+            "{moved_mode:o} over {replaced_mode:o}"
+        );
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn a_rename_that_only_changes_case_succeeds() {

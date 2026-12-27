@@ -671,6 +671,10 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
             path_names: name_list(&["dir"]),
             unix_mode: 0o777,
         },
+        FileServiceCall::SetUnixMode {
+            path_names: name_list(&["run.sh"]),
+            unix_mode: 0o755,
+        },
         FileServiceCall::CreateLink {
             path_names: name_list(&["link"]),
             link_target: CreatedLinkTarget::Relative {

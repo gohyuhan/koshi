@@ -313,6 +313,13 @@ fn dispatch_call(
             write::serve_create_folder_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
+        FileServiceCall::SetUnixMode {
+            path_names,
+            unix_mode,
+        } => serve_name_change_outcome(
+            write::serve_set_unix_mode_call(&server.write_context, path_names, *unix_mode),
+            stream_socket,
+        ),
         FileServiceCall::CreateLink {
             path_names,
             link_target,

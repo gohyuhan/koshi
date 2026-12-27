@@ -1,6 +1,6 @@
 //! File service writes and name changes: the commit gate, change
 //! folders, and the serving of `WriteSessionFile`, `CreateFile`,
-//! `CreateFolder`, `CreateLink`, `Delete` and `Rename`.
+//! `CreateFolder`, `SetUnixMode`, `CreateLink`, `Delete` and `Rename`.
 //!
 //! Every change call checks its whole path with
 //! [`validate_path_names`] before any lookup, opens the parent folder
@@ -17,8 +17,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 
 use koshi_ipc::file_service::{
-    validate_written_ranges, CreatedLinkTarget, FileServiceAnswer, FileServiceRefusal,
-    NotWritableReason, WrittenRange,
+    select_readable_execute_bits, validate_written_ranges, CreatedLinkTarget, FileServiceAnswer,
+    FileServiceRefusal, NotWritableReason, WrittenRange,
 };
 
 use super::write_journal::{JournaledWriteStep, RecordedFileIdentity, ReplayOutcome, WriteJournal};
@@ -1449,6 +1449,162 @@ pub(crate) fn serve_create_folder_call(
     })
 }
 
+/// The mode an entry of mode `current_mode` gets from a `SetUnixMode` call
+/// that asks for `requested_mode`, by the rules of
+/// [`FileServiceCall::SetUnixMode`](koshi_ipc::file_service::FileServiceCall::SetUnixMode).
+fn compute_changed_mode(entry_kind: FileEntryKind, current_mode: u32, requested_mode: u32) -> u32 {
+    let kept_special_bits = current_mode & requested_mode & 0o7000;
+    let changed_mode = (requested_mode & 0o777) | kept_special_bits;
+    if entry_kind != FileEntryKind::RegularFile {
+        return changed_mode;
+    }
+    let mode_the_viewer_sees = current_mode & !0o111;
+    if changed_mode == mode_the_viewer_sees {
+        return current_mode;
+    }
+    changed_mode | select_readable_execute_bits(current_mode, requested_mode)
+}
+
+/// Serve one `SetUnixMode` call. An entry that already has the mode is not
+/// written.
+///
+/// A link, a socket, a FIFO and a device answer `PermissionDenied`, and so
+/// does a mode that adds a set-user-id, set-group-id or sticky bit.
+pub(crate) fn serve_set_unix_mode_call(
+    write_context: &FileServiceWriteContext,
+    path_names: &[String],
+    unix_mode: u32,
+) -> CallServeOutcome {
+    let change_target = match resolve_change_target(path_names) {
+        Ok(change_target) => change_target,
+        Err(refusal) => return CallServeOutcome::Refused(refusal),
+    };
+    let entry_stat = match find_entry_in_change_folder(
+        &change_target.change_folder,
+        &change_target.entry_name,
+    ) {
+        Ok(entry_stat) => entry_stat,
+        Err(refusal) => return CallServeOutcome::Refused(refusal),
+    };
+    if !matches!(
+        entry_stat.entry_kind,
+        FileEntryKind::RegularFile | FileEntryKind::Directory
+    ) {
+        return CallServeOutcome::Refused(FileServiceRefusal::PermissionDenied);
+    }
+    let _commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
+        Ok(permit) => permit,
+        Err(outcome) => return outcome,
+    };
+    match set_verified_entry_mode(&change_target, &entry_stat.identity_key, unix_mode) {
+        Ok(answer) => CallServeOutcome::Answered(answer),
+        Err(refusal) => CallServeOutcome::Refused(refusal),
+    }
+}
+
+/// Look at the entry again, set its mode, and answer its attributes.
+fn set_verified_entry_mode(
+    change_target: &ChangeTarget,
+    identity_key: &str,
+    requested_mode: u32,
+) -> Result<FileServiceAnswer, FileServiceRefusal> {
+    let change_folder = &change_target.change_folder;
+    let entry_name = &change_target.entry_name;
+    let previous_stat = verify_entry_unchanged(change_folder, entry_name, identity_key, None)?;
+    let has_new_special_bit = requested_mode & 0o7000 & !previous_stat.unix_mode != 0;
+    if has_new_special_bit {
+        return Err(FileServiceRefusal::PermissionDenied);
+    }
+    let changed_mode = compute_changed_mode(
+        previous_stat.entry_kind,
+        previous_stat.unix_mode,
+        requested_mode,
+    );
+    if changed_mode != previous_stat.unix_mode {
+        set_mode_in_change_folder(change_folder, entry_name, &previous_stat, changed_mode)?;
+    }
+    let current_stat = verify_entry_unchanged(change_folder, entry_name, identity_key, None)?;
+    let has_same_content = current_stat.file_length_bytes == previous_stat.file_length_bytes
+        && current_stat.modified_time_unix_ns == previous_stat.modified_time_unix_ns;
+    Ok(FileServiceAnswer::UnixModeSet {
+        attributes: current_stat.attributes(),
+        replaced_version: has_same_content.then_some(previous_stat.file_version),
+    })
+}
+
+/// Set the permission bits of the entry `entry_name`. A link is not followed.
+#[cfg(unix)]
+fn set_mode_in_change_folder(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    _entry_stat: &EntryStat,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    use std::os::fd::AsRawFd;
+    let entry_c_string =
+        c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
+    // SAFETY: the folder handle is open and the name ends at a NUL.
+    let chmod_result = unsafe {
+        libc::fchmodat(
+            change_folder.folder.as_raw_fd(),
+            entry_c_string.as_ptr(),
+            unix_mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if chmod_result != 0 {
+        return Err(map_unix_change_error(&io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Make the file `entry_name` read-only when `unix_mode` holds no write bit,
+/// and writable when it holds one. A folder does not change.
+#[cfg(windows)]
+fn set_mode_in_change_folder(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    entry_stat: &EntryStat,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    let is_read_only = entry_stat.unix_mode & 0o222 == 0;
+    let should_be_read_only = unix_mode & 0o222 == 0;
+    if entry_stat.entry_kind == FileEntryKind::Directory || is_read_only == should_be_read_only {
+        return Ok(());
+    }
+    let opened_file = open_relative_to_folder(
+        &change_folder.folder,
+        entry_name,
+        false,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
+    let opened_stat = windows_entry_stat_of_file(&opened_file)?;
+    if opened_stat.identity_key != entry_stat.identity_key {
+        return Err(FileServiceRefusal::Changed);
+    }
+    let mut permissions = opened_file
+        .metadata()
+        .map_err(map_io_error_to_refusal)?
+        .permissions();
+    permissions.set_readonly(should_be_read_only);
+    opened_file
+        .set_permissions(permissions)
+        .map_err(map_io_error_to_refusal)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_mode_in_change_folder(
+    _change_folder: &ChangeFolder,
+    _entry_name: &str,
+    _entry_stat: &EntryStat,
+    _unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    Err(FileServiceRefusal::IoError {
+        error_detail: "no mode change on this platform".to_string(),
+    })
+}
+
 /// Serve one `CreateLink` call.
 pub(crate) fn serve_create_link_call(
     write_context: &FileServiceWriteContext,
@@ -1968,7 +2124,39 @@ pub(crate) fn serve_rename_call(
     if is_source_name_standing && from_path_names != to_path_names {
         return CallServeOutcome::Refused(FileServiceRefusal::RenameUnsupportedByFileSystem);
     }
+    if let (Some(_), Some(replaced_stat)) = (replaced_version, &destination_stat) {
+        give_replaced_execute_bits(&destination_target, &source_stat, replaced_stat);
+    }
     attributes_answer_for_path(to_path_names)
+}
+
+/// Give the file that a rename moved to `destination_target` the execute bits
+/// of the file it replaced, each one whose read bit it has. A failure leaves
+/// the mode as it is.
+fn give_replaced_execute_bits(
+    destination_target: &ChangeTarget,
+    moved_stat: &EntryStat,
+    replaced_stat: &EntryStat,
+) {
+    let is_file_over_file = moved_stat.entry_kind == FileEntryKind::RegularFile
+        && replaced_stat.entry_kind == FileEntryKind::RegularFile;
+    if !is_file_over_file {
+        return;
+    }
+    let moved_mode = moved_stat.unix_mode;
+    let mode_with_execute_bits =
+        moved_mode | select_readable_execute_bits(replaced_stat.unix_mode, moved_mode);
+    if mode_with_execute_bits == moved_mode {
+        return;
+    }
+    if let Err(refusal) = set_mode_in_change_folder(
+        &destination_target.change_folder,
+        &destination_target.entry_name,
+        moved_stat,
+        mode_with_execute_bits,
+    ) {
+        tracing::warn!(?refusal, "a replaced file's execute bits were not kept");
+    }
 }
 
 /// One `Rename` call after its checks: both held targets, their path

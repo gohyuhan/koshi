@@ -156,6 +156,20 @@ pub enum FileServiceCall {
         /// The permission bits the caller asks for.
         unix_mode: u32,
     },
+    /// Set the permission bits of one regular file or one folder.
+    ///
+    /// The viewer sees no execute bit of a file. A file keeps each execute
+    /// bit whose read bit `unix_mode` holds, and `0o644` on a file with the
+    /// mode `0o755` changes nothing. A set-user-id, set-group-id or sticky
+    /// bit stays when `unix_mode` holds it, and a call that adds one is
+    /// refused. A Windows serving machine makes a file read-only when
+    /// `unix_mode` holds no write bit, and changes nothing else.
+    SetUnixMode {
+        /// The entry's path: names from a root.
+        path_names: Vec<String>,
+        /// The permission bits the caller asks for.
+        unix_mode: u32,
+    },
     /// Create one symbolic link.
     CreateLink {
         /// The link's path: names from a root.
@@ -178,6 +192,9 @@ pub enum FileServiceCall {
     /// renamed after a look finds no entry at the destination name: an
     /// empty folder that another program makes there in between is
     /// replaced.
+    ///
+    /// A regular file that replaces a regular file gets the execute bits of
+    /// the file it replaces, each one whose read bit it has.
     Rename {
         /// The entry's path: names from a root.
         from_path_names: Vec<String>,
@@ -291,6 +308,14 @@ pub enum FileServiceAnswer {
         /// when the target names no place inside the session folder
         /// space.
         contained_link_target_names: Option<Vec<String>>,
+    },
+    /// Answers `SetUnixMode`.
+    UnixModeSet {
+        /// The entry's attributes after the call.
+        attributes: FileServiceAttributes,
+        /// The entry's version before the call. `None` when the length or
+        /// the modified time changed during the call.
+        replaced_version: Option<String>,
     },
     /// Answers `WriteSessionFile`.
     Saved {
@@ -547,6 +572,14 @@ pub struct FileServiceEntry {
     pub entry_name: String,
     /// The entry's attributes.
     pub attributes: FileServiceAttributes,
+}
+
+/// The execute bits of `file_mode` whose read bit `read_mode` holds:
+/// `0o755` with `0o644` gives `0o111`, and with `0o600` gives `0o100`.
+#[must_use]
+pub fn select_readable_execute_bits(file_mode: u32, read_mode: u32) -> u32 {
+    let readable_execute_bits = (read_mode & 0o444) >> 2;
+    file_mode & readable_execute_bits
 }
 
 /// Write one file service record to `writer`: a 4-byte big-endian

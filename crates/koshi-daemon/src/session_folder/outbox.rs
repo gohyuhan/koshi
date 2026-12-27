@@ -952,6 +952,40 @@ impl Outbox {
         self.remove_entry_unlocked(entry_number)
     }
 
+    /// Reserve the outbox entry of the file `path_names` against sends. Returns
+    /// [`OutboxError::Sending`] when it already has a claim or reservation.
+    pub(crate) fn reserve_entry(
+        &self,
+        path_names: &[String],
+    ) -> Result<OutboxSubtreeReservation, OutboxError> {
+        self.reserve_entries(|entry_path_names| entry_path_names == path_names)
+    }
+
+    /// Move each reserved edit that started from `replaced_version` to
+    /// `new_version`, which has the same bytes.
+    pub(crate) fn replace_reserved_base_version(
+        &self,
+        reservation: &OutboxSubtreeReservation,
+        replaced_version: &str,
+        new_version: &str,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        for outbox_entry in &reservation.entries {
+            let mut meta = lock(&outbox_entry.meta);
+            if meta.base_version != replaced_version {
+                continue;
+            }
+            let mut updated_meta = meta.clone();
+            updated_meta.base_version = new_version.to_string();
+            write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
+            *meta = updated_meta;
+            drop(meta);
+            sync_directory(&self.folder_path)?;
+            self.report_change();
+        }
+        Ok(())
+    }
+
     /// Reserve every outbox entry under `path_names` against sends.
     /// Returns [`OutboxError::Sending`] when an affected entry already
     /// has a claim or reservation.

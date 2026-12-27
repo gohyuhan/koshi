@@ -684,6 +684,36 @@ impl SessionFolderFileSystem {
             .map(|open_file_handle| open_file_handle.attributes.clone())
     }
 
+    /// A handle of the file `entry_id` when an app deleted the file and holds it
+    /// open.
+    fn find_unlinked_file_handle(&self, entry_id: u64) -> Option<FileHandle> {
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .find(|(_, open_file_handle)| {
+                open_file_handle.entry_id == entry_id
+                    && open_file_handle.unlinked_contents.is_some()
+            })
+            .map(|(file_handle, _)| FileHandle(*file_handle))
+    }
+
+    /// Set the mode that each handle of the deleted open file `entry_id` shows.
+    /// A handle shows no execute bit.
+    fn set_unlinked_file_mode(&self, entry_id: u64, unix_mode: u32) {
+        for open_file_handle in self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values_mut()
+        {
+            if open_file_handle.entry_id == entry_id && open_file_handle.unlinked_contents.is_some()
+            {
+                open_file_handle.attributes.unix_mode = unix_mode & 0o666;
+            }
+        }
+    }
+
     fn create_unlinked_file(&self) -> Result<UnlinkedFile, Errno> {
         let file_number = self
             .next_unlinked_file_number
@@ -1018,7 +1048,7 @@ impl Filesystem for SessionFolderFileSystem {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        file_handle: Option<FileHandle>,
         crtime: Option<SystemTime>,
         chgtime: Option<SystemTime>,
         bkuptime: Option<SystemTime>,
@@ -1033,8 +1063,7 @@ impl Filesystem for SessionFolderFileSystem {
             }
             return;
         }
-        let has_unsupported_attribute = mode.is_some()
-            || uid.is_some()
+        let has_unsupported_attribute = uid.is_some()
             || gid.is_some()
             || atime.is_some()
             || mtime.is_some()
@@ -1048,7 +1077,10 @@ impl Filesystem for SessionFolderFileSystem {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
-        if let Some(contents) = _fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
+        let file_handle = file_handle.or_else(|| self.find_unlinked_file_handle(ino.0));
+        if let Some(contents) =
+            file_handle.and_then(|file_handle| self.unlinked_contents(file_handle))
+        {
             let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
             if let Some(new_size) = size {
                 if let Err(error) = contents.truncate(new_size) {
@@ -1064,8 +1096,11 @@ impl Filesystem for SessionFolderFileSystem {
                 }
             };
             drop(contents);
+            if let Some(unix_mode) = mode {
+                self.set_unlinked_file_mode(ino.0, unix_mode);
+            }
             let Some(mut attributes) =
-                _fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
+                file_handle.and_then(|file_handle| self.file_handle_attributes(file_handle))
             else {
                 reply.error(Errno::ESTALE);
                 return;
@@ -1073,6 +1108,12 @@ impl Filesystem for SessionFolderFileSystem {
             attributes.file_length_bytes = file_length_bytes;
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
+        }
+        if let Some(unix_mode) = mode {
+            if let Err(error) = self.folder.set_unix_mode(ino.0, unix_mode & 0o7777, None) {
+                reply.error(session_folder_error_to_errno(error));
+                return;
+            }
         }
         if let Some(new_size) = size {
             if let Err(error) = self.folder.truncate_file(ino.0, new_size) {

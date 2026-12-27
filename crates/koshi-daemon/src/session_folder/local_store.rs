@@ -409,6 +409,26 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Set the mode of a local file to `unix_mode` with no execute bits.
+    pub(crate) fn set_unix_mode(
+        &self,
+        path_names: &[String],
+        unix_mode: u32,
+    ) -> Result<(), LocalStoreError> {
+        let local_file = self
+            .find_file(path_names)
+            .ok_or(LocalStoreError::NotFound)?;
+        let mut meta = local_file
+            .meta
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut updated_meta = meta.clone();
+        updated_meta.unix_mode = unix_mode & 0o666;
+        write_local_meta_file(&local_file.meta_file_path, &updated_meta)?;
+        *meta = updated_meta;
+        Ok(())
+    }
+
     /// Truncate or extend a local file to `new_length`.
     pub(crate) fn truncate(
         &self,

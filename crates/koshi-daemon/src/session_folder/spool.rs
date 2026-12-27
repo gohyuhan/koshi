@@ -577,6 +577,22 @@ impl Spool {
         sync_directory(&self.folder_path)
     }
 
+    /// Move the edits of `path_names` that started from `replaced_version` to
+    /// `new_version`, which has the same bytes. The caller holds the path guard.
+    pub(super) fn replace_base_version(
+        &self,
+        path_names: &[String],
+        replaced_version: &str,
+        new_version: &str,
+    ) -> io::Result<()> {
+        match self.describe(path_names) {
+            Some(spooled) if spooled.base_version == replaced_version => {
+                self.rebase_after_save(path_names, new_version)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The outbox owns the saved bytes. The spool holds only newer
     /// edits and keeps the length they started from.
     pub(super) fn rebase_after_save(

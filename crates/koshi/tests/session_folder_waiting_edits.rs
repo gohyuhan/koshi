@@ -479,6 +479,93 @@ fn an_edit_that_desk_did_not_take_replaces_no_other_file() {
 }
 
 #[test]
+fn a_mode_change_of_an_open_file_does_not_make_its_edit_a_conflict() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+    edited_folder
+        .folder
+        .set_unix_mode(edited_folder.file_entry_id, 0o600, None)
+        .expect("the mode is set");
+
+    edited_folder.save_edit();
+
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+    edited_folder.folder.close();
+}
+
+#[test]
+fn a_mode_change_that_makes_a_file_writable_lets_its_refused_edit_through() {
+    let edited_folder = EditedFolder::build_refused();
+    edited_folder
+        .folder
+        .set_unix_mode(edited_folder.file_entry_id, 0o644, None)
+        .expect("the mode is set");
+
+    edited_folder.assert_applied(&WaitingEditAnswer::Send);
+
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+    edited_folder.folder.close();
+}
+
+#[test]
+fn a_mode_change_does_not_hide_the_change_of_another_person() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+    write_file(&edited_folder.file_path, CHANGED_DESK_BYTES);
+    edited_folder
+        .folder
+        .set_unix_mode(edited_folder.file_entry_id, 0o600, None)
+        .expect("the mode is set");
+
+    edited_folder.save_edit();
+
+    edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
+    assert_eq!(
+        edited_folder.read_desk_file("report.txt"),
+        CHANGED_DESK_BYTES
+    );
+    edited_folder.folder.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_stays_a_program_when_an_editor_moves_it_away_and_writes_it_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let edited_folder = EditedFolder::open_with_edit_after(true, |file_path| {
+        std::fs::set_permissions(file_path, std::fs::Permissions::from_mode(0o755))
+            .expect("the mode is set");
+    });
+    let folder = &edited_folder.folder;
+    let subject_entry_id = lookup_subject_entry(folder, &edited_folder.subject_folder);
+    folder
+        .rename_entry(
+            edited_folder.file_entry_id,
+            subject_entry_id,
+            "report.txt~",
+            None,
+        )
+        .expect("the old file moves away");
+
+    let new_file = folder
+        .create_file(subject_entry_id, "report.txt", 0o644)
+        .expect("the new file is made");
+    let other_file = folder
+        .create_file(subject_entry_id, "other.txt", 0o644)
+        .expect("the other file is made");
+
+    assert_eq!(new_file.attributes.unix_mode & 0o111, 0);
+    assert_eq!(other_file.attributes.unix_mode & 0o111, 0);
+    let is_program = |file_name: &str| {
+        let file_path = edited_folder.subject_folder.join(file_name);
+        let metadata = std::fs::metadata(file_path).expect("the metadata reads");
+        metadata.permissions().mode() & 0o100 != 0
+    };
+    assert!(is_program("report.txt"));
+    assert!(!is_program("other.txt"));
+    folder.close();
+}
+
+#[test]
 fn a_file_that_is_being_sent_can_be_deleted() {
     let edited_folder = EditedFolder::open_with_edit(true);
     edited_folder.save_edit();
