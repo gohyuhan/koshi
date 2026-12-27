@@ -22,6 +22,7 @@ use super::super::tests::{
 };
 use super::super::{load_or_create_certificate, AdmittedRemoteConnection, RemoteConnectionRole};
 use super::*;
+use crate::router::remote_port::RemotePortState;
 
 /// The token store of one test, and the remote state of the router that owns it.
 struct InviteRouter {
@@ -107,7 +108,7 @@ impl InviteRouter {
             .expect("the certificate is made");
         let serving_listener = open_test_remote_listener(&certificate_file, &mpsc::channel().0);
         let remote_port = build_remote_port(&serving_listener);
-        self.remote_state.serving_remote_listener = Some(serving_listener);
+        self.remote_state.remote_port_state = RemotePortState::Open(serving_listener);
         remote_port
     }
 

@@ -442,8 +442,7 @@ fn find_config_file_note(
             save_error: save_error.clone(),
         }),
         RemoteAddressSave::Unneeded(remote_listen_setting) => {
-            if is_router_on_named_address(remote_listen_setting, Some(remote_listen_address), true)
-            {
+            if is_router_on_named_address(remote_listen_setting, Some(remote_listen_address)) {
                 return None;
             }
             Some(RemoteListenNote::FileChanged {
@@ -457,27 +456,20 @@ fn find_config_file_note(
 /// Whether the address of the running router is the one `remote_listen_setting`,
 /// the `remote-listen` line of a `koshi.kdl`, names.
 ///
-/// `router_listen_address` is the address the router listens on while
-/// `is_listening` holds, and else the one it read when it started, or `None` for
-/// a router that has none.
+/// `router_listen_address` is the address of the router's port, open or closed,
+/// or `None` for a router that has none.
 ///
-/// A line matches an open port as [`is_bound_to_configured_address`] states, and
-/// the address a router read at its start when both are equal. A file with no
-/// line matches a router that has no address. A line that is not valid never
-/// matches.
+/// A line matches an address as [`is_bound_to_configured_address`] states. A
+/// file with no line matches a router that has no address. A line that is not
+/// valid never matches.
 pub(crate) fn is_router_on_named_address(
     remote_listen_setting: &RemoteListenSetting,
     router_listen_address: Option<SocketAddr>,
-    is_listening: bool,
 ) -> bool {
     match (remote_listen_setting, router_listen_address) {
         (RemoteListenSetting::Unset, None) => true,
         (RemoteListenSetting::Address(named_address), Some(router_listen_address)) => {
-            if is_listening {
-                is_bound_to_configured_address(router_listen_address, *named_address)
-            } else {
-                *named_address == router_listen_address
-            }
+            is_bound_to_configured_address(router_listen_address, *named_address)
         }
         _ => false,
     }

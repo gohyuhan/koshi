@@ -503,11 +503,11 @@ pub(crate) struct BoundRemoteListener {
     /// What the port presents.
     identity: RemoteListenerIdentity,
     /// Sends the accept loop what it needs to start: the sender of the
-    /// router's dispatcher and the router's watch of its program file.
-    /// Dropping this without sending ends the waiting thread. Fields drop in
-    /// the order they are declared, so this drops before `accept_thread` joins
-    /// that thread.
-    dispatcher_sender: Sender<(Sender<RouterEvent>, Arc<ExecutableWatch>)>,
+    /// router's dispatcher, the router's watch of its program file, and the
+    /// limits of the router. Dropping this without sending ends the waiting
+    /// thread. Fields drop in the order they are declared, so this drops before
+    /// `accept_thread` joins that thread.
+    dispatcher_sender: Sender<(Sender<RouterEvent>, Arc<ExecutableWatch>, AdmissionLimits)>,
     /// The accept thread, which holds the port.
     accept_thread: RemoteAcceptThread,
 }
@@ -568,11 +568,12 @@ pub(crate) fn bind_remote_listener(
     listen_address.set_port(tcp_listener.local_addr()?.port());
     let (listener, accept_stop) = StoppableTcpListener::from_tcp_listener(tcp_listener)?;
     let (dispatcher_sender, dispatcher_receiver) =
-        mpsc::channel::<(Sender<RouterEvent>, Arc<ExecutableWatch>)>();
+        mpsc::channel::<(Sender<RouterEvent>, Arc<ExecutableWatch>, AdmissionLimits)>();
     let thread_handle = std::thread::Builder::new()
         .name("koshi-remote-accept".to_string())
         .spawn(move || {
-            let Ok((dispatcher_events_sender, executable_watch)) = dispatcher_receiver.recv()
+            let Ok((dispatcher_events_sender, executable_watch, admission_limits)) =
+                dispatcher_receiver.recv()
             else {
                 return;
             };
@@ -581,6 +582,7 @@ pub(crate) fn bind_remote_listener(
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
+                &admission_limits,
             );
         })?;
     Ok(BoundRemoteListener {
@@ -599,21 +601,45 @@ impl BoundRemoteListener {
     /// begins accepting connections and gives each its own thread;
     /// `dispatcher_events_sender` carries those threads' questions to the
     /// router's dispatcher, and each connection served runs a check of
-    /// `executable_watch`, as [`check_router_executable_file`] states.
+    /// `executable_watch`, as [`check_router_executable_file`] states. The
+    /// connections count in `admission_limits`.
     ///
     /// Cannot fail.
     pub(crate) fn start_serving(
         self,
         dispatcher_events_sender: Sender<RouterEvent>,
         executable_watch: Arc<ExecutableWatch>,
+        admission_limits: AdmissionLimits,
     ) -> ServingRemoteListener {
-        let _ = self
-            .dispatcher_sender
-            .send((dispatcher_events_sender, executable_watch));
+        let _ = self.dispatcher_sender.send((
+            dispatcher_events_sender,
+            executable_watch,
+            admission_limits,
+        ));
         ServingRemoteListener {
             listen_address: self.listen_address,
             identity: self.identity,
             _accept_thread: self.accept_thread,
+        }
+    }
+}
+
+/// What the accept loops of one router count, across every listener that it
+/// opens. Clones share the counts.
+#[derive(Clone)]
+pub(crate) struct AdmissionLimits {
+    /// The attempts of each peer address.
+    peer_address_rate_table: Arc<Mutex<PeerAddressRateTable>>,
+    /// How many connections wait to present a secret.
+    admission_count: Arc<AtomicUsize>,
+}
+
+impl AdmissionLimits {
+    /// Limits that count nothing yet.
+    pub(crate) fn new() -> AdmissionLimits {
+        AdmissionLimits {
+            peer_address_rate_table: Arc::new(Mutex::new(PeerAddressRateTable::new())),
+            admission_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -647,15 +673,19 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 /// without waiting for the peer to acknowledge the write before it. A socket
 /// that refuses it is closed and not counted, with a warning at most once per
 /// warning interval ([`WarningRateLimiter`]).
-/// Each connection given a thread runs a check of `executable_watch` first.
+/// Each connection given a thread runs a check of `executable_watch` first. The
+/// connections of every listener that shares `admission_limits` count together.
 fn run_remote_accept_loop(
     listener: &StoppableTcpListener,
     tls_config: &Arc<ServerConfig>,
     dispatcher_events_sender: &Sender<RouterEvent>,
     executable_watch: &Arc<ExecutableWatch>,
+    admission_limits: &AdmissionLimits,
 ) {
-    let peer_address_rate_table = Arc::new(Mutex::new(PeerAddressRateTable::new()));
-    let admission_count = Arc::new(AtomicUsize::new(0));
+    let AdmissionLimits {
+        peer_address_rate_table,
+        admission_count,
+    } = admission_limits;
     let mut full_admission_warning = WarningRateLimiter::new();
     let mut accept_failure_warning = WarningRateLimiter::new();
     let mut nodelay_failure_warning = WarningRateLimiter::new();
@@ -686,7 +716,7 @@ fn run_remote_accept_loop(
             continue;
         }
         let current_time = Instant::now();
-        let Some(admission_slot) = AdmissionSlot::enter_admission(&admission_count) else {
+        let Some(admission_slot) = AdmissionSlot::enter_admission(admission_count) else {
             if full_admission_warning.record_warning_if_due(current_time) {
                 tracing::warn!(
                     "{MAX_ADMISSION_COUNT} remote connections are waiting to present a secret; \
@@ -722,7 +752,7 @@ fn run_remote_accept_loop(
             }
         };
         let counted_attempt = CountedAttempt {
-            peer_address_rate_table: Arc::clone(&peer_address_rate_table),
+            peer_address_rate_table: Arc::clone(peer_address_rate_table),
             peer_ip_address,
             window_started_at,
             verified_connection_count,

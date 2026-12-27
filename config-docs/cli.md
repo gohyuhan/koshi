@@ -1493,7 +1493,22 @@ old one again. If another program took the port in between, no port is open. The
 message then says `the port did not open` and names both failures. Run `koshi
 invite` again once the port is free.
 
-The router keeps running while the port is open, with no session running too.
+When the line names one address, such as a Tailscale address, the port follows that
+address while the router runs. If this machine does not have the address, the port
+waits. It opens when the network that has the address turns on, and closes when that
+network turns off. You run no command, and the port number stays the same. While the
+address is absent, `koshi invite` prints:
+
+```text
+koshi: remote access is on, and the port did not open: 192.0.2.20 is not an address of this machine now; turn on the network that has it. Run `koshi invite` once that is fixed. No invite was made.
+```
+
+Before a closed port opens by itself, the router reads `koshi.kdl` again. The port
+opens only when the `remote-listen` line still names its address. When the line is
+gone, names another address, or cannot be read, the port stays closed.
+
+The router keeps running while the port is open or waits for its address, with no
+session running too.
 
 The `remote-listen` line decides the addresses in the code:
 
@@ -2219,7 +2234,7 @@ The checks run in this order:
 | `router` | Whether a router answers on its control socket within 5 seconds |
 | `session directory` | Where sessions are advertised, and who may reach that directory |
 | `remote access` | `koshi.kdl`'s remote listen address, and how many access grants still stand |
-| `remote listener` | The address the running router read when it started, whether it serves on it, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
+| `remote listener` | The address of the running router's remote port, whether the port is open or why it is closed, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
 | `remote connections` | How many open connections the running router holds from another machine |
 | `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 | `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |
@@ -2264,18 +2279,23 @@ It never reads `fail`. Its reasons:
 | `the router serves 0.0.0.0:7654 with the certificate fingerprint sha256:3f6a…` | `ok` | - |
 | ``remote access is off, so nothing is listening; `koshi invite` opens 0.0.0.0:7654`` | `ok` | - |
 | ``the router read no remote listen address when it started, so nothing is listening; `koshi invite` opens a port`` | `ok` | - |
-| `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started` | `warn` | `run: koshi invite` |
+| `192.0.2.20 is not an address of this machine now; the port opens when it is` | `warn` | `turn on the network that has this address. Tailscale in userspace mode never gives it to the machine; then set remote-listen to 127.0.0.1:7654 and run: koshi invite` |
+| `192.0.2.20 is not an address of this machine now, and the port does not follow it: Too many open files (os error 24)` | `warn` | `turn on the network that has this address, then run: koshi invite` |
+| `the remote listener could not open 0.0.0.0:7654: Address already in use (os error 48)` | `warn` | `fix that, then run: koshi invite` |
+| `the koshi.kdl of the router does not name 192.0.2.20:7654 now` | `warn` | `run: koshi invite` |
+| `the router serves 192.0.2.20:7654 with the certificate fingerprint sha256:3f6a…; the port does not follow its address: Too many open files (os error 24)` | `warn` | `run: koshi invite` |
+| `remote access is on, and nothing is listening on 0.0.0.0:7654: the router could not open it when it started`, from a koshi 0.5.0 to 0.7.0 router | `warn` | `run: koshi invite` |
 | `the router serves 0.0.0.0:7654 and names no certificate fingerprint`, from a koshi 0.5.0 router | `warn` | `run: koshi restart-servers` |
 | `the running router did not answer, so this is not known` | `warn` | `follow the router row's help, then run: koshi doctor` |
 
 The fingerprint is the one a code of `koshi invite` carries and `koshi remote list`
 prints on the other machine. When `koshi.kdl` names another
-address than the router's, the row is `warn`. The router's address is the one it
-listens on, or the one it read when it started while nothing listens. The reason
+address than the router's, the row is `warn`. The router's address is the one its
+port is open on, or the one the port opens on. The reason
 names the file and both addresses, after the fingerprint while the router
 serves. Example: `/home/user/.config/koshi/koshi.kdl names the remote listen
-address 127.0.0.1:7654, and the running router read no remote listen address
-from it when it started`, with the help `run: koshi invite`. When the file
+address 127.0.0.1:7654, and the running router has no remote listen address`,
+with the help `run: koshi invite`. When the file
 names no address any more, the help is `run: koshi restart-servers`, which
 closes the port. When the line is not valid, or the file cannot be read or
 parsed, the reason says what is wrong, and the help reads `fix the problem in

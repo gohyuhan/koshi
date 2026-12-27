@@ -33,7 +33,7 @@ use koshi_ipc::tls::format_certificate_fingerprint;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::remote_access::is_router_on_named_address;
-use koshi_ipc::router::RemoteListenSetting;
+use koshi_ipc::router::{RemoteListenSetting, RemotePortClosedReason};
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -375,7 +375,6 @@ impl DoctorContext {
                 let is_mismatch = !is_router_on_named_address(
                     &remote_listen_setting,
                     remote_access_status.remote_listen_address,
-                    remote_access_status.is_listening,
                 );
                 let remote_config_mismatch = is_mismatch.then(|| match router_config_file_path {
                     Some(router_config_file_path) => ConfigMismatch::FileChanged {
@@ -1045,7 +1044,16 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
         return DoctorOutcome::build_warning_outcome(mismatch_reason, &mismatch_help);
     }
     if let Some(serving_description) = serving_description {
-        return DoctorOutcome::build_success_outcome(serving_description);
+        return match &remote_access_status.address_watch_error {
+            Some(watch_error) => DoctorOutcome::build_warning_outcome(
+                format!(
+                    "{serving_description}; the port does not follow its address: {}",
+                    sanitize_reported_text(watch_error)
+                ),
+                "run: koshi invite",
+            ),
+            None => DoctorOutcome::build_success_outcome(serving_description),
+        };
     }
     let Some(remote_listen_address) = remote_access_status.remote_listen_address else {
         return DoctorOutcome::build_success_outcome(
@@ -1063,6 +1071,26 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
         );
     }
     if remote_access_status.is_remote_access_enabled {
+        return build_closed_port_outcome(remote_listen_address, remote_access_status);
+    }
+    DoctorOutcome::build_success_outcome(format!(
+        "remote access is off, so nothing is listening; `koshi invite` opens \
+         {remote_listen_address}"
+    ))
+}
+
+/// The `warn` outcome of [`check_remote_listen_address`] for a router whose port
+/// on `remote_listen_address` is closed while remote access is on: the
+/// [`RemoteAccessStatus::closed_reason`], and the step that opens the port.
+///
+/// A port that waits for its address says so. Example: `192.0.2.20 is not an
+/// address of this machine now; the port opens when it is`. A router that gives
+/// no reason, such as a koshi 0.5.0 router, tried the port when it started.
+fn build_closed_port_outcome(
+    remote_listen_address: SocketAddr,
+    remote_access_status: &RemoteAccessStatus,
+) -> DoctorOutcome {
+    let Some(closed_reason) = &remote_access_status.closed_reason else {
         return DoctorOutcome::build_warning_outcome(
             format!(
                 "remote access is on, and nothing is listening on {remote_listen_address}: the \
@@ -1070,11 +1098,35 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
             ),
             "run: koshi invite",
         );
+    };
+    let closed_fact =
+        sanitize_reported_text(&closed_reason.format_with_address(remote_listen_address));
+    match (closed_reason, &remote_access_status.address_watch_error) {
+        (RemotePortClosedReason::AddressAbsent, None) => DoctorOutcome::build_warning_outcome(
+            format!("{closed_fact}; the port opens when it is"),
+            &format!(
+                "turn on the network that has this address. Tailscale in userspace mode never \
+                 gives it to the machine; then set remote-listen to 127.0.0.1:{} and run: koshi \
+                 invite",
+                remote_listen_address.port()
+            ),
+        ),
+        (RemotePortClosedReason::AddressAbsent, Some(watch_error)) => {
+            DoctorOutcome::build_warning_outcome(
+                format!(
+                    "{closed_fact}, and the port does not follow it: {}",
+                    sanitize_reported_text(watch_error)
+                ),
+                "turn on the network that has this address, then run: koshi invite",
+            )
+        }
+        (RemotePortClosedReason::AddressNotNamed, _) => {
+            DoctorOutcome::build_warning_outcome(closed_fact, "run: koshi invite")
+        }
+        (RemotePortClosedReason::OpenFailed { .. }, _) => {
+            DoctorOutcome::build_warning_outcome(closed_fact, "fix that, then run: koshi invite")
+        }
     }
-    DoctorOutcome::build_success_outcome(format!(
-        "remote access is off, so nothing is listening; `koshi invite` opens \
-         {remote_listen_address}"
-    ))
 }
 
 fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {

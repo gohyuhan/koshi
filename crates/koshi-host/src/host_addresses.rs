@@ -7,6 +7,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
+#[cfg(windows)]
+pub(crate) use platform::decode_socket_address;
+
 #[cfg(test)]
 mod tests;
 
@@ -251,7 +254,7 @@ mod platform {
     /// # Safety
     /// `socket_address_pointer` is null or points at
     /// `socket_address_byte_count` readable bytes.
-    unsafe fn decode_socket_address(
+    pub(crate) unsafe fn decode_socket_address(
         socket_address_pointer: *const SOCKADDR,
         socket_address_byte_count: i32,
     ) -> Option<IpAddr> {

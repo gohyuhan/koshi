@@ -40,7 +40,8 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_program_file_path, IncomingRouterResponse,
-    RouterRequest, RouterRequestKind, RouterResult, ROUTER_RESTARTING_MESSAGE,
+    RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult,
+    ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::transport::{
     compute_remaining_duration_until, Connection, FrameReader, FrameWriter, CONNECT_WAIT_DURATION,
@@ -420,8 +421,7 @@ pub fn restart_running_router(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAccessStatus {
     /// The IP address and port the router listens on. With no port open, the
-    /// one it read from `koshi.kdl` when it started, or `None` when that file
-    /// named none.
+    /// one the port opens on, or `None` when the router has none.
     pub remote_listen_address: Option<SocketAddr>,
     /// The `koshi.kdl` the router read when it started, or `None`
     /// when the router names none: a router with no config directory, and a
@@ -431,6 +431,12 @@ pub struct RemoteAccessStatus {
     pub is_remote_access_enabled: bool,
     /// Whether the router holds the port right now.
     pub is_listening: bool,
+    /// Why the port is closed while remote access is on, or `None` when the
+    /// router names no reason.
+    pub closed_reason: Option<RemotePortClosedReason>,
+    /// Why the port does not follow its address, or `None` when the router
+    /// names no error.
+    pub address_watch_error: Option<String>,
     /// The fingerprint of the certificate the open listener presents, as 64
     /// lowercase hex characters, or `None` when the router names none.
     pub certificate_fingerprint: Option<String>,
@@ -498,6 +504,8 @@ pub fn query_running_router_remote_status(
             config_file_path,
             is_remote_access_enabled,
             is_listening,
+            closed_reason,
+            address_watch_error,
             certificate_fingerprint,
             remote_connection_count,
         })) => {
@@ -506,7 +514,9 @@ pub fn query_running_router_remote_status(
                 config_file_path,
                 is_remote_access_enabled,
                 is_listening,
-                certificate_fingerprint,
+                closed_reason: closed_reason.map(|closed_reason| *closed_reason),
+                address_watch_error: address_watch_error.map(String::from),
+                certificate_fingerprint: certificate_fingerprint.map(String::from),
                 remote_connection_count,
             })
         }

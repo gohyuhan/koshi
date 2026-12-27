@@ -262,7 +262,7 @@ pub(super) fn collect_invite(
     read_current_time: fn() -> SystemTime,
     now: Instant,
 ) -> Result<(ConnectionToken, RemotePort), CollectRefusal> {
-    let Some(serving_listener) = &remote_state.serving_remote_listener else {
+    let Some(serving_listener) = remote_state.remote_port_state.get_open_listener() else {
         tracing::warn!("a Tailscale device could not collect its invite: no remote port is open");
         return Err(CollectRefusal::CodeNotMade);
     };

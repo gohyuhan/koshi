@@ -1628,6 +1628,7 @@ fn a_remote_connection_makes_the_restart_due_when_the_program_file_holds_another
             &tls_config,
             &router_events_sender,
             &executable_watch,
+            &AdmissionLimits::new(),
         );
     });
 
@@ -1846,6 +1847,7 @@ mod admission_answers {
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
+                &AdmissionLimits::new(),
             );
         });
 
@@ -2387,6 +2389,7 @@ mod admission_answers {
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
+                &AdmissionLimits::new(),
             );
         });
 
@@ -2773,6 +2776,7 @@ mod admission_answers {
                 &tls_config,
                 &dispatcher_events_sender,
                 &executable_watch,
+                &AdmissionLimits::new(),
             );
         });
         let client_thread = std::thread::spawn(move || {

@@ -93,6 +93,45 @@ pub enum RemoteListenSetting {
     },
 }
 
+/// Why the remote port of a router is closed while remote access is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemotePortClosedReason {
+    /// The `koshi.kdl` of the router does not name the address of the port, or
+    /// cannot be read.
+    AddressNotNamed,
+    /// This machine does not have the IP address of the port.
+    AddressAbsent,
+    /// The port could not be opened for another cause.
+    OpenFailed {
+        /// The cause, with no closing period, such as `Address already in use (os
+        /// error 48)`.
+        open_error: String,
+    },
+}
+
+impl RemotePortClosedReason {
+    /// This reason for a port on `listen_address`, with no closing period.
+    ///
+    /// Example: `192.0.2.20:7654` gives `192.0.2.20 is not an address of this
+    /// machine now`, or `the remote listener could not open 192.0.2.20:7654:
+    /// Address already in use (os error 48)`.
+    #[must_use]
+    pub fn format_with_address(&self, listen_address: SocketAddr) -> String {
+        match self {
+            RemotePortClosedReason::AddressNotNamed => {
+                format!("the koshi.kdl of the router does not name {listen_address} now")
+            }
+            RemotePortClosedReason::AddressAbsent => format!(
+                "{} is not an address of this machine now",
+                listen_address.ip()
+            ),
+            RemotePortClosedReason::OpenFailed { open_error } => {
+                format!("the remote listener could not open {listen_address}: {open_error}")
+            }
+        }
+    }
+}
+
 /// The `koshi.kdl` a router reads, once it served one
 /// [`RouterRequestKind::OpenConfiguredRemotePort`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,9 +490,9 @@ pub enum RouterResult {
     /// remote access is set to.
     RemoteStatus {
         /// The IP address and port the listener is open on, such as
-        /// `192.0.2.20:7654`. While `is_listening` is `false`, the address
-        /// this router read from `koshi.kdl` when it started, or `None` when
-        /// that file named none.
+        /// `192.0.2.20:7654`. While `is_listening` is `false`, the address the
+        /// port opens on, which `koshi.kdl` named when this router started or
+        /// at the last `koshi invite`, or `None` when this router has none.
         remote_listen_address: Option<SocketAddr>,
         /// The `koshi.kdl` this router reads its listen address from, such
         /// as `/home/user/.config/koshi/koshi.kdl`, or `None` when this router
@@ -464,14 +503,20 @@ pub enum RouterResult {
         /// Whether the operator has switched remote access on. This is the
         /// answer they gave, which outlives any one run.
         is_remote_access_enabled: bool,
-        /// Whether this router is holding the port right now. `is_remote_access_enabled` with this
-        /// `false` means the answer was given and the port could not be taken this start —
-        /// something else is on the address.
+        /// Whether this router is holding the port right now.
         is_listening: bool,
+        /// Why the port is closed while remote access is on. `None` while the
+        /// port is open or off, and from a koshi 0.5.0 to 0.7.0 router, which
+        /// leaves the field out.
+        closed_reason: Option<Box<RemotePortClosedReason>>,
+        /// Why the port does not follow its address, or `None` when it does or
+        /// has no single address. A koshi 0.5.0 to 0.7.0 router leaves the
+        /// field out, which reads as `None`.
+        address_watch_error: Option<Box<str>>,
         /// The fingerprint of the certificate the remote listener presents,
         /// as 64 lowercase hex characters, or `None` while the listener is
         /// not open.
-        certificate_fingerprint: Option<String>,
+        certificate_fingerprint: Option<Box<str>>,
         /// How many connections from another machine this router holds
         /// admitted right now, whether they have attached to a session or
         /// not.
