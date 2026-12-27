@@ -29,21 +29,21 @@ fn make_shared(state_directory: &Path, write_verifier: u64) -> SharedServer {
         pending_join: None,
     };
     let folder = SessionFolder::open(state_directory, &saved_server).expect("open folder");
-    SharedServer::new(Arc::new(folder), 2049, write_verifier)
+    SharedServer::new(Arc::new(folder), write_verifier)
 }
 
 fn write_u32(bytes: &mut Vec<u8>, encoded_number: u32) {
     bytes.extend_from_slice(&encoded_number.to_be_bytes());
 }
 
-fn build_null_rpc_record(transaction_id: u32, user_id: u32) -> Vec<u8> {
+fn build_nfs_rpc_record(transaction_id: u32, procedure: u32, user_id: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     write_u32(&mut bytes, transaction_id);
     write_u32(&mut bytes, 0);
     write_u32(&mut bytes, RPC_VERSION);
     write_u32(&mut bytes, NFS_PROGRAM);
     write_u32(&mut bytes, NFS_VERSION);
-    write_u32(&mut bytes, 0);
+    write_u32(&mut bytes, procedure);
     write_u32(&mut bytes, 1);
     let machine_name = "host";
     let body_length = 4 + 4 + padded_length(machine_name.len()) + 4 + 4 + 4;
@@ -63,34 +63,80 @@ fn build_null_rpc_record(transaction_id: u32, user_id: u32) -> Vec<u8> {
 }
 
 #[test]
-fn rpc_null_with_matching_account_user_succeeds() {
+fn a_null_call_of_every_account_is_answered() {
     let directory = make_temp_directory();
     let shared = make_shared(&directory, 42);
-    let account_user_id = current_user_id();
-    let reply =
-        handle_rpc_record(&build_null_rpc_record(7, account_user_id), &shared).expect("a reply");
-    let mut reader = XdrReader::new(&reply);
-    assert_eq!(reader.read_u32().expect("xid"), 7);
-    assert_eq!(reader.read_u32().expect("reply stat"), 1);
-    assert_eq!(reader.read_u32().expect("accepted stat"), 0);
-    assert_eq!(reader.read_u32().expect("verifier flavor"), 0);
-    assert_eq!(reader.read_u32().expect("verifier length"), 0);
-    assert_eq!(reader.read_u32().expect("accept stat"), 0);
+    for user_id in [current_user_id(), 0, current_user_id().wrapping_add(1)] {
+        assert_eq!(
+            handle_rpc_record(&build_nfs_rpc_record(7, NULL_PROCEDURE, user_id), &shared),
+            Some(encode_success_reply(7, &[])),
+            "{user_id}"
+        );
+    }
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
 #[test]
-fn rpc_null_with_other_account_user_is_denied() {
+fn every_other_call_of_another_account_is_denied() {
     let directory = make_temp_directory();
     let shared = make_shared(&directory, 42);
-    let account_user_id = current_user_id();
-    let other_user_id = account_user_id.wrapping_add(1);
-    let reply =
-        handle_rpc_record(&build_null_rpc_record(9, other_user_id), &shared).expect("a reply");
-    let mut reader = XdrReader::new(&reply);
-    assert_eq!(reader.read_u32().expect("xid"), 9);
-    assert_eq!(reader.read_u32().expect("reply stat"), 1);
-    assert_eq!(reader.read_u32().expect("auth stat"), 1);
+    let other_user_id = current_user_id().wrapping_add(1);
+    for procedure in 1..=21 {
+        let reply = handle_rpc_record(&build_nfs_rpc_record(9, procedure, other_user_id), &shared)
+            .expect("a reply");
+        let mut reader = XdrReader::new(&reply);
+        let reply_words: Vec<u32> = std::iter::from_fn(|| reader.read_u32().ok()).collect();
+        assert_eq!(reply_words, [9, 1, 1, 1, 1], "{procedure}");
+    }
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn the_system_account_reads_attributes_and_nothing_else() {
+    let list_allowed_procedures = |caller_user_id| -> Vec<u32> {
+        (0..=21)
+            .filter(|procedure| is_procedure_allowed(*procedure, caller_user_id, 501))
+            .collect()
+    };
+    assert_eq!(
+        list_allowed_procedures(SYSTEM_ACCOUNT_USER_ID),
+        [0, 1, 3, 4, 18]
+    );
+    assert_eq!(list_allowed_procedures(501), (0..=21).collect::<Vec<u32>>());
+    assert_eq!(list_allowed_procedures(502), [0]);
+}
+
+#[test]
+fn the_mount_program_gives_the_root_handle_to_the_system_account() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 42);
+    let mut record = build_nfs_rpc_record(3, 1, 0);
+    record[12..16].copy_from_slice(&MOUNT_PROGRAM.to_be_bytes());
+    write_u32(&mut record, 1);
+    record.extend_from_slice(b"/\0\0\0");
+    let mut expected_result = XdrWriter::new();
+    expected_result.write_u32(NFS3_OK);
+    expected_result.write_fh(ROOT_ENTRY_ID);
+    expected_result.write_u32(1);
+    expected_result.write_u32(1);
+    assert_eq!(
+        handle_rpc_record(&record, &shared),
+        Some(encode_success_reply(3, &expected_result.into_bytes()))
+    );
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn another_rpc_version_is_refused_with_the_version_the_server_takes() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 42);
+    let mut record = build_nfs_rpc_record(4, 1, current_user_id());
+    record[8..12].copy_from_slice(&3u32.to_be_bytes());
+    let expected_reply: Vec<u8> = [4u32, 1, 1, 0, 2, 2]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    assert_eq!(handle_rpc_record(&record, &shared), Some(expected_reply));
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
@@ -114,38 +160,177 @@ fn write_verifier_differs_between_state_folders() {
     fs::remove_dir_all(second_directory).expect("remove second temp directory");
 }
 
-#[test]
-fn replay_mark_is_consumed_once_and_only_by_matching_request() {
-    let directory = make_temp_directory();
-    let shared = make_shared(&directory, 42);
-    add_replay_mark(
-        &shared,
-        ReplayMark::SetattrSize {
-            entry_id: 9,
-            size: 12,
+fn size_mark(entry_id: u64) -> ReplayMark {
+    ReplayMark::SetattrSize { entry_id, size: 12 }
+}
+
+fn delete_mark(entry_name: &str) -> ReplayMark {
+    ReplayMark::Delete {
+        parent_entry_id: ROOT_ENTRY_ID,
+        entry_name: entry_name.to_string(),
+        entry_id: 9,
+        last_attributes: FileServiceAttributes {
+            entry_kind: FileEntryKind::RegularFile,
+            file_length_bytes: 5,
+            file_version: "v1".to_string(),
+            entry_identity_key: "9".to_string(),
+            unix_mode: 0o644,
+            modified_time_unix_ns: 0,
         },
+    }
+}
+
+fn take_mark(shared: &SharedServer, expected_mark: &ReplayMark) -> Option<MarkedRequest> {
+    take_replay_mark(shared, |mark| mark == expected_mark)
+}
+
+/// The first word of the result of the call `procedure` with `arguments`: its
+/// NFS status.
+fn read_call_status(shared: &SharedServer, procedure: u32, arguments: XdrWriter) -> u32 {
+    let mut record = build_nfs_rpc_record(5, procedure, current_user_id());
+    record.extend_from_slice(&arguments.into_bytes());
+    let reply = handle_rpc_record(&record, shared).expect("a reply");
+    let mut reader = XdrReader::new(&reply);
+    let reply_header: Vec<u32> = (0..6).filter_map(|_| reader.read_u32().ok()).collect();
+    assert_eq!(reply_header, [5, 1, 0, 0, 0, 0]);
+    reader.read_u32().expect("a status")
+}
+
+fn write_name_arguments(entry_name: &str) -> XdrWriter {
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(ROOT_ENTRY_ID);
+    arguments.write_string(entry_name);
+    arguments
+}
+
+#[test]
+fn a_mark_stands_while_its_call_runs_and_one_equal_request_takes_it() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 1);
+    run_marked_call(&shared, size_mark(9), || {
+        assert_eq!(take_mark(&shared, &size_mark(8)), None);
+        assert_eq!(
+            take_mark(&shared, &size_mark(9)),
+            Some(MarkedRequest::Running)
+        );
+        assert_eq!(take_mark(&shared, &size_mark(9)), None);
+        Ok(())
+    })
+    .expect("the call succeeds");
+    run_marked_call(&shared, size_mark(9), || Ok(())).expect("the call succeeds");
+    assert_eq!(take_mark(&shared, &size_mark(9)), None);
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn a_failed_call_leaves_a_mark_only_when_the_system_stopped_waiting() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 1);
+    for (error_kind, expected_request) in [
+        (io::ErrorKind::TimedOut, Some(MarkedRequest::Abandoned)),
+        (io::ErrorKind::Interrupted, Some(MarkedRequest::Abandoned)),
+        (io::ErrorKind::NotFound, None),
+        (io::ErrorKind::PermissionDenied, None),
+    ] {
+        let call_error = run_marked_call(&shared, size_mark(9), || Err(error_kind.into()))
+            .expect_err("the call fails");
+        assert_eq!(call_error.kind(), error_kind);
+        assert_eq!(take_mark(&shared, &size_mark(9)), expected_request);
+        assert_eq!(take_mark(&shared, &size_mark(9)), None);
+    }
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn a_request_of_an_abandoned_call_is_asked_again_and_changes_nothing() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 1);
+    let abandon = |mark| {
+        run_marked_call(&shared, mark, || Err(io::ErrorKind::TimedOut.into()))
+            .expect_err("the call fails");
+    };
+    abandon(delete_mark("notes.md"));
+    assert_eq!(
+        read_call_status(&shared, 12, write_name_arguments("notes.md")),
+        NFS3ERR_JUKEBOX
     );
-    assert!(!take_replay_mark(&shared, |mark| {
-        *mark
-            == ReplayMark::SetattrSize {
-                entry_id: 9,
-                size: 11,
-            }
-    }));
-    assert!(take_replay_mark(&shared, |mark| {
-        *mark
-            == ReplayMark::SetattrSize {
-                entry_id: 9,
-                size: 12,
-            }
-    }));
-    assert!(!take_replay_mark(&shared, |mark| {
-        *mark
-            == ReplayMark::SetattrSize {
-                entry_id: 9,
-                size: 12,
-            }
-    }));
+    abandon(delete_mark("notes.md"));
+    let mut rename_arguments = write_name_arguments("notes.md");
+    rename_arguments.write_fh(ROOT_ENTRY_ID);
+    rename_arguments.write_string(".nfs.00000001.0002");
+    assert_eq!(
+        read_call_status(&shared, 14, rename_arguments),
+        NFS3ERR_JUKEBOX
+    );
+    abandon(size_mark(9));
+    let mut size_arguments = XdrWriter::new();
+    size_arguments.write_fh(9);
+    for word in [0, 0, 0, 1, 0, 12, 0, 0, 0] {
+        size_arguments.write_u32(word);
+    }
+    assert_eq!(
+        read_call_status(&shared, 2, size_arguments),
+        NFS3ERR_JUKEBOX
+    );
+    assert!(lock_replay_marks(&shared).is_empty());
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn a_replayed_delete_shows_the_entry_until_its_request_and_deletes_nothing() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 1);
+    let is_shown = || {
+        let by_name = find_entry_in_deletion(&shared, |parent_entry_id, entry_name, _| {
+            parent_entry_id == ROOT_ENTRY_ID && entry_name == "notes.md"
+        });
+        by_name.is_some_and(|found| found.entry_id == 9)
+            && read_shown_attributes(&shared, 9)
+                .is_ok_and(|attributes| attributes.file_length_bytes == 5)
+    };
+    run_marked_call(&shared, delete_mark("notes.md"), || {
+        assert!(is_shown());
+        assert_eq!(
+            read_call_status(&shared, 12, write_name_arguments("notes.md")),
+            NFS3_OK
+        );
+        assert!(!is_shown());
+        Ok(())
+    })
+    .expect("the call succeeds");
+    run_marked_call(&shared, delete_mark("notes.md"), || {
+        let mut rename_arguments = write_name_arguments("notes.md");
+        rename_arguments.write_fh(ROOT_ENTRY_ID);
+        rename_arguments.write_string(".nfs.00000001.0002");
+        assert_eq!(
+            read_call_status(&shared, 14, rename_arguments),
+            NFS3ERR_NOENT
+        );
+        assert!(!is_shown());
+        Ok(())
+    })
+    .expect("the call succeeds");
+    run_marked_call(&shared, delete_mark("notes.md"), || Ok(())).expect("the call succeeds");
+    assert!(!is_shown());
+    fs::remove_dir_all(directory).expect("remove temp directory");
+}
+
+#[test]
+fn the_abandoned_marks_stay_bounded_and_the_oldest_goes_first() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 1);
+    for entry_id in 0..=MAX_REPLAY_MARK_COUNT as u64 {
+        run_marked_call(&shared, size_mark(entry_id), || {
+            Err(io::ErrorKind::TimedOut.into())
+        })
+        .expect_err("the call fails");
+    }
+    assert_eq!(lock_replay_marks(&shared).len(), MAX_REPLAY_MARK_COUNT);
+    assert_eq!(take_mark(&shared, &size_mark(0)), None);
+    assert_eq!(
+        take_mark(&shared, &size_mark(MAX_REPLAY_MARK_COUNT as u64)),
+        Some(MarkedRequest::Abandoned)
+    );
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
@@ -219,29 +404,5 @@ fn unmount_removes_exclusive_create_verifiers() {
         .state_folder_path()
         .join("nfs-create-verifiers")
         .exists());
-    fs::remove_dir_all(directory).expect("remove temp directory");
-}
-
-#[test]
-fn replay_mark_count_stays_bounded() {
-    let directory = make_temp_directory();
-    let shared = make_shared(&directory, 42);
-    for entry_id in 0..(MAX_REPLAY_MARK_COUNT as u64 + 1) {
-        add_replay_mark(&shared, ReplayMark::SetattrSize { entry_id, size: 12 });
-    }
-    assert!(!take_replay_mark(&shared, |mark| {
-        *mark
-            == ReplayMark::SetattrSize {
-                entry_id: 0,
-                size: 12,
-            }
-    }));
-    assert!(take_replay_mark(&shared, |mark| {
-        *mark
-            == ReplayMark::SetattrSize {
-                entry_id: MAX_REPLAY_MARK_COUNT as u64,
-                size: 12,
-            }
-    }));
     fs::remove_dir_all(directory).expect("remove temp directory");
 }

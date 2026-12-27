@@ -101,6 +101,7 @@ pub(super) fn exchange_listing(
         server,
         &FileServiceCall::ListFolder {
             path_names: path_names.to_vec(),
+            maximum_entry_count: None,
         },
     );
     let mut listed_folders: Vec<ListedFolder> = Vec::new();
@@ -136,7 +137,11 @@ pub(super) fn exchange_listing(
             }
             FileServiceAnswer::FolderListed {
                 folder_path_names,
-                change_watch_number,
+                folder:
+                    FolderWatchState {
+                        change_watch_number,
+                        ..
+                    },
             } => {
                 if let Some(last_folder) = listed_folders.last_mut() {
                     if last_folder.folder_path_names == folder_path_names {
@@ -407,12 +412,10 @@ fn read_attributes_carries_the_kind_and_length_of_each_entry_kind() {
             path_names: path_names_of(&test_directory.path().join("missing.txt"), &[]),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         missing_answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+        FileServiceAnswer::EntryAbsent { .. }
+    ));
 }
 
 #[test]
@@ -425,12 +428,7 @@ fn read_attributes_of_a_missing_path_answers_not_found() {
             path_names: path_names_of(&test_directory.path().join("missing"), &[]),
         },
     );
-    assert_eq!(
-        answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+    assert!(matches!(answer, FileServiceAnswer::EntryAbsent { .. }));
 }
 
 #[test]
@@ -1036,12 +1034,10 @@ fn wrong_case_name_is_not_found_for_every_call_kind() {
             path_names: wrong_case_file_names.clone(),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         attributes_answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+        FileServiceAnswer::EntryAbsent { .. }
+    ));
     let (range_head, range_bytes, _) = exchange_range(&server, &wrong_case_file_names, 0, 4);
     assert_eq!(
         range_head,

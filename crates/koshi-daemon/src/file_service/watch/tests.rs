@@ -12,7 +12,8 @@ use super::*;
 use crate::file_service::tests::{connected_pair, path_names_of};
 use koshi_ipc::file_service::{
     read_file_service_record, write_file_service_record, EntryChangeKind, FileEntryKind,
-    FileServiceAnswer, FileServiceCall, FileServiceWatchRecord,
+    FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
+    FolderWatchState,
 };
 use koshi_ipc::forward_stream::StreamSocket;
 
@@ -70,6 +71,7 @@ fn list_folder_watch_number(
         &mut client_end,
         &FileServiceCall::ListFolder {
             path_names: served_names,
+            maximum_entry_count: None,
         },
     )
     .expect("the listing call writes");
@@ -79,11 +81,8 @@ fn list_folder_watch_number(
         let answer: FileServiceAnswer =
             read_file_service_record(&mut client_end).expect("the listing record reads");
         match answer {
-            FileServiceAnswer::FolderListed {
-                change_watch_number,
-                ..
-            } => {
-                found_number = change_watch_number;
+            FileServiceAnswer::FolderListed { folder, .. } => {
+                found_number = folder.change_watch_number;
             }
             FileServiceAnswer::ListingEnd | FileServiceAnswer::Refused { .. } => break,
             _ => {}
@@ -189,27 +188,41 @@ fn a_created_file_arrives_as_entry_changed_with_attributes() {
     let server = create_watch_test_server(128);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
     let watch_number = list_folder_watch_number(&server, &folder_names).expect("the watch number");
+    // The create and the write of the two bytes are two changes. The record of
+    // the first can carry the length 0 or 2, and a record after the write
+    // carries 2.
     std::fs::write(directory.path().join("made.txt"), b"hi").expect("the file writes");
-    let record = read_watch_record_until(
+    let mut change_kinds = Vec::new();
+    let whole_file_record = read_watch_record_until(
         &mut watch_client,
-        "the created entry",
-        |record| matches!(record, FileServiceWatchRecord::EntryChanged { entry_name, change_kind: EntryChangeKind::Created, .. } if entry_name == "made.txt"),
+        "the created entry with its two bytes",
+        |record| match record {
+            FileServiceWatchRecord::EntryChanged {
+                entry_name,
+                change_kind,
+                attributes,
+                ..
+            } if entry_name == "made.txt" => {
+                change_kinds.push(*change_kind);
+                attributes
+                    .as_ref()
+                    .is_some_and(|attributes| attributes.file_length_bytes == 2)
+            }
+            _ => false,
+        },
     );
-    match record {
+    assert_eq!(change_kinds.first(), Some(&EntryChangeKind::Created));
+    match whole_file_record {
         FileServiceWatchRecord::EntryChanged {
             watch_number: seen_number,
             folder_path_names: seen_folder,
-            entry_name,
-            change_kind,
             attributes,
+            ..
         } => {
             assert_eq!(seen_number, watch_number);
             assert_eq!(seen_folder, folder_names);
-            assert_eq!(entry_name, "made.txt");
-            assert_eq!(change_kind, EntryChangeKind::Created);
             let attributes = attributes.expect("the attributes stand");
             assert_eq!(attributes.entry_kind, FileEntryKind::RegularFile);
-            assert_eq!(attributes.file_length_bytes, 2);
         }
         other_record => panic!("the record is {other_record:?}"),
     }
@@ -358,6 +371,7 @@ fn list_folder_watch_numbers(
         &mut client_end,
         &FileServiceCall::ListFolder {
             path_names: served_names,
+            maximum_entry_count: None,
         },
     )
     .expect("the listing writes");
@@ -367,10 +381,9 @@ fn list_folder_watch_numbers(
         let answer: FileServiceAnswer =
             read_file_service_record(&mut client_end).expect("the listing record reads");
         match answer {
-            FileServiceAnswer::FolderListed {
-                change_watch_number,
-                ..
-            } => watch_numbers.push(change_watch_number),
+            FileServiceAnswer::FolderListed { folder, .. } => {
+                watch_numbers.push(folder.change_watch_number)
+            }
             FileServiceAnswer::ListingEnd => break,
             FileServiceAnswer::Refused { refusal } => panic!("the listing is refused: {refusal:?}"),
             _ => {}
@@ -562,6 +575,7 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
                     break;
                 }
             }
+            FileServiceWatchRecord::FolderChanged { .. } => {}
             FileServiceWatchRecord::WatchEnded { .. } => {
                 panic!("a watch ended with no WatchesLost: {record:?}");
             }
@@ -701,7 +715,7 @@ fn a_parent_watch_sees_a_watched_child_folder_change() {
             folder_path_names,
             entry_name,
             change_kind,
-            attributes: _,
+            ..
         } => {
             assert_eq!(seen_number, parent_number);
             assert_eq!(folder_path_names, parent_names);
@@ -827,13 +841,22 @@ fn unwatching_an_old_watch_keeps_a_newer_watch_of_the_same_folder() {
     let write_context = create_write_context(None, commits_ended_sender);
     let first_server = create_call_server(&watch_registry, &write_context);
     let second_server = create_call_server(&watch_registry, &write_context);
-    let (first_client, first_thread) = start_watch_stream(&first_server);
+    let (mut first_client, first_thread) = start_watch_stream(&first_server);
     let (mut second_client, second_thread) = start_watch_stream(&second_server);
     let first_number =
         list_folder_watch_number(&first_server, &folder_names).expect("the first number");
     let second_number =
         list_folder_watch_number(&second_server, &folder_names).expect("the second number");
-    watch_registry.remove_folder_watch(&first_server, &folder_names, Some(first_number));
+    watch_registry.end_folder_watch(&first_server, &folder_names, Some(first_number));
+    let ended_record: FileServiceWatchRecord =
+        read_file_service_record(&mut first_client).expect("the end of the first watch reads");
+    assert_eq!(
+        ended_record,
+        FileServiceWatchRecord::WatchEnded {
+            watch_number: first_number,
+            folder_path_names: folder_names.clone(),
+        }
+    );
     assert_eq!(
         watch_registry
             .locked_registry
@@ -929,5 +952,211 @@ fn a_listing_right_after_the_watch_stream_opens_gets_a_watch_number() {
             .as_ref()
             .map(|connection_watches| connection_watches.connection_number),
         None
+    );
+}
+
+/// Read the entry at `path_names` through one call.
+fn read_attributes_answer(
+    server: &Arc<FileServiceCallServer>,
+    path_names: &[String],
+) -> FileServiceAnswer {
+    let (mut client_end, server_end) = connected_pair();
+    let served_server = Arc::clone(server);
+    let server_thread = std::thread::spawn(move || {
+        serve_one_call(&served_server, server_end);
+    });
+    write_file_service_record(
+        &mut client_end,
+        &FileServiceCall::ReadAttributes {
+            path_names: path_names.to_vec(),
+        },
+    )
+    .expect("the attributes call writes");
+    let _ = client_end.shutdown_write();
+    let answer = read_file_service_record(&mut client_end).expect("the answer reads");
+    server_thread.join().expect("the call thread ends");
+    answer
+}
+
+#[test]
+fn an_attribute_answer_watches_the_folder_of_the_entry_and_carries_its_attributes() {
+    let directory = TempDir::new().expect("the directory makes");
+    std::fs::write(directory.path().join("kept.txt"), b"hi").expect("the file writes");
+    let folder_names = path_names_of(directory.path(), &[]);
+    let (_, folder_attributes) =
+        super::super::read_entry_attributes(&folder_names).expect("the folder attributes read");
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+
+    let kept_names = path_names_of(directory.path(), &["kept.txt"]);
+    let (_, kept_attributes) =
+        super::super::read_entry_attributes(&kept_names).expect("the file attributes read");
+    let parent_folder = FolderWatchState {
+        folder_attributes,
+        change_watch_number: Some(1),
+    };
+    assert_eq!(
+        read_attributes_answer(&server, &kept_names),
+        FileServiceAnswer::Attributes {
+            entry_name: "kept.txt".to_string(),
+            attributes: kept_attributes,
+            parent_folder: Some(Box::new(parent_folder.clone())),
+        }
+    );
+    assert_eq!(
+        read_attributes_answer(&server, &path_names_of(directory.path(), &["made.txt"])),
+        FileServiceAnswer::EntryAbsent { parent_folder }
+    );
+    assert_eq!(
+        read_attributes_answer(
+            &server,
+            &path_names_of(directory.path(), &["missing", "made.txt"])
+        ),
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFound
+        }
+    );
+
+    std::fs::write(directory.path().join("made.txt"), b"hi").expect("the file writes");
+    let record = read_watch_record_until(
+        &mut watch_client,
+        "the created entry",
+        |record| matches!(record, FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == "made.txt"),
+    );
+    let FileServiceWatchRecord::EntryChanged {
+        watch_number,
+        folder_path_names,
+        folder_attributes: Some(changed_folder_attributes),
+        ..
+    } = record
+    else {
+        panic!("the record is {record:?}");
+    };
+    assert_eq!(watch_number, 1);
+    assert_eq!(folder_path_names, folder_names);
+    let (_, present_folder_attributes) =
+        super::super::read_entry_attributes(&folder_names).expect("the folder attributes read");
+    assert_eq!(changed_folder_attributes, present_folder_attributes);
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    watch_thread.join().expect("the watch stream ends");
+}
+
+#[test]
+fn a_root_answers_itself_as_its_watched_folder() {
+    let server = create_watch_test_server(128);
+    let (watch_client, watch_thread) = start_watch_stream(&server);
+    let root_names = if cfg!(windows) {
+        vec!["C".to_string()]
+    } else {
+        Vec::new()
+    };
+    let FileServiceAnswer::Attributes {
+        attributes,
+        parent_folder,
+        ..
+    } = read_attributes_answer(&server, &root_names)
+    else {
+        panic!("the root has no attributes");
+    };
+    assert_eq!(attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(
+        parent_folder,
+        Some(Box::new(FolderWatchState {
+            folder_attributes: attributes,
+            change_watch_number: Some(1),
+        }))
+    );
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    watch_thread.join().expect("the watch stream ends");
+}
+
+#[test]
+fn a_folder_with_more_entries_than_the_limit_is_refused_with_no_watch() {
+    let directory = TempDir::new().expect("the directory makes");
+    for entry_index in 0..3 {
+        std::fs::write(directory.path().join(entry_index.to_string()), b"x")
+            .expect("the file writes");
+    }
+    let folder_names = path_names_of(directory.path(), &[]);
+    let server = create_watch_test_server(128);
+    let (watch_client, watch_thread) = start_watch_stream(&server);
+    let list_with_limit = |maximum_entry_count| {
+        let (mut client_end, server_end) = connected_pair();
+        let served_server = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || {
+            serve_one_call(&served_server, server_end);
+        });
+        write_file_service_record(
+            &mut client_end,
+            &FileServiceCall::ListFolder {
+                path_names: folder_names.clone(),
+                maximum_entry_count: Some(maximum_entry_count),
+            },
+        )
+        .expect("the listing call writes");
+        let _ = client_end.shutdown_write();
+        let first_answer: FileServiceAnswer =
+            read_file_service_record(&mut client_end).expect("the first record reads");
+        while read_file_service_record::<FileServiceAnswer>(&mut client_end).is_ok() {}
+        server_thread.join().expect("the call thread ends");
+        first_answer
+    };
+    assert_eq!(
+        list_with_limit(2),
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::TooManyEntries
+        }
+    );
+    assert!(server
+        .watch_registry
+        .locked_registry
+        .lock()
+        .expect("the registry lock")
+        .registry_state
+        .folder_watch_by_folder_names
+        .is_empty());
+    let FileServiceAnswer::FolderEntries { entries, .. } = list_with_limit(3) else {
+        panic!("a folder at the limit is refused");
+    };
+    assert_eq!(entries.len(), 3);
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    watch_thread.join().expect("the watch stream ends");
+}
+
+#[test]
+fn a_repeated_content_change_waits_in_the_queue_once() {
+    let change_of = |entry_name: &str, change_kind| QueuedChange::Entry {
+        watch_number: 1,
+        folder_path_names: vec!["folder".to_string()],
+        entry_name: entry_name.to_string(),
+        change_kind,
+    };
+    let change_queue = ConnectionChangeQueue::new();
+    for (entry_name, change_kind) in [
+        ("busy.log", EntryChangeKind::ContentChanged),
+        ("busy.log", EntryChangeKind::ContentChanged),
+        ("busy.log", EntryChangeKind::AttributesChanged),
+        ("other", EntryChangeKind::ContentChanged),
+        ("busy.log", EntryChangeKind::ContentChanged),
+        ("made", EntryChangeKind::Created),
+        ("made", EntryChangeKind::Created),
+    ] {
+        change_queue.push_change(change_of(entry_name, change_kind));
+    }
+    let queued_changes: Vec<QueuedChange> =
+        change_queue.lock_queue().queued_changes.drain(..).collect();
+    assert_eq!(
+        queued_changes,
+        [
+            change_of("busy.log", EntryChangeKind::ContentChanged),
+            change_of("busy.log", EntryChangeKind::AttributesChanged),
+            change_of("other", EntryChangeKind::ContentChanged),
+            change_of("busy.log", EntryChangeKind::ContentChanged),
+            change_of("made", EntryChangeKind::Created),
+            change_of("made", EntryChangeKind::Created),
+        ]
     );
 }

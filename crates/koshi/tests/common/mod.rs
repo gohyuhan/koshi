@@ -5,6 +5,7 @@
 //! a test pane runs.
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
+//! [`session_folder_desk`] starts a desk router and opens session folders on it.
 //! [`link_relay`] delays, holds or drops the bytes between a viewer and the
 //! router's remote port.
 //! [`tailscale_stand_in`] gives koshi a `tailscale` that prints the status a test
@@ -28,6 +29,7 @@
 pub mod in_process_session;
 pub mod link_relay;
 pub mod session_connection;
+pub mod session_folder_desk;
 pub mod tailscale_stand_in;
 #[cfg(unix)]
 pub mod terminal_client;

@@ -917,6 +917,15 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
         RouterRequestKind::CloseSessionFolder {
             server_reference: String::new(),
         },
+        RouterRequestKind::FollowSessionFolder {
+            server_reference: String::new(),
+        },
+        RouterRequestKind::AnswerWaitingEdit {
+            server_reference: String::new(),
+            entry_number: 1,
+            path_names: Vec::new(),
+            waiting_edit_answer: crate::session_folder::WaitingEditAnswer::Send,
+        },
     ]
 }
 
@@ -989,6 +998,13 @@ fn sample_router_results() -> Vec<RouterResult> {
             mount_path: std::path::PathBuf::new(),
         },
         RouterResult::SessionFolderClosed,
+        RouterResult::SessionFolderChanged(crate::session_folder::SessionFolderChange {
+            mount_path: None,
+            waiting_edits: Vec::new(),
+            is_server_reachable: true,
+            folder_event: None,
+        }),
+        RouterResult::WaitingEditAnswered(crate::session_folder::WaitingEditOutcome::Applied),
         RouterResult::Error(crate::protocol::IpcErrorPayload {
             code: crate::protocol::IpcErrorCode::BadToken,
             message: String::new(),

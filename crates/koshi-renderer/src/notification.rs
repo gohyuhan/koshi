@@ -63,7 +63,7 @@ use koshi_core::geometry::{Point, Rect, Size};
 use koshi_core::ids::PaneId;
 use koshi_core::notification::{
     NotificationEntry, NotificationId, NotificationSeverity, NotificationSource,
-    NotificationSubject,
+    NotificationSubject, WaitingEditQuestion,
 };
 use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::Style;
@@ -174,11 +174,55 @@ pub enum QuestionAnswer {
     /// ` Deny`: keep the server of the attachment from acting on this
     /// machine.
     DenyRemoteActions,
+    /// An answer to a waiting edit of the session folder.
+    WaitingEdit(WaitingEditChoice),
+}
+
+/// One answer to a waiting edit of a session folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitingEditChoice {
+    /// ` Send`: send the edit to the server.
+    Send,
+    /// ` Discard`, ` Discard mine` or ` Drop`: delete the edit.
+    Discard,
+    /// ` Show`: show the edit's details, and ask again.
+    Show,
+    /// ` Overwrite <server>` or ` Mine`: replace the server's file with the
+    /// edit.
+    Overwrite,
+    /// ` Save mine as <file>` or ` Both`: save the edit beside the server's
+    /// file.
+    SaveCopy,
+    /// ` Create it again` or ` Create`: create the server's file with the
+    /// edit.
+    CreateAgain,
+    /// ` Keep it on this machine` or ` Keep`: save the edit in the download
+    /// folder of this machine.
+    KeepOnViewer,
+    /// ` Keep`: change nothing.
+    Leave,
+}
+
+impl WaitingEditChoice {
+    /// The compact text of the choice's control, one blank column first. The
+    /// texts of one question fit in 17 columns.
+    fn get_compact_control_text(self) -> &'static str {
+        match self {
+            WaitingEditChoice::Send => " Send",
+            WaitingEditChoice::Discard => " Drop",
+            WaitingEditChoice::Show => " Show",
+            WaitingEditChoice::Overwrite => " Mine",
+            WaitingEditChoice::SaveCopy => " Both",
+            WaitingEditChoice::CreateAgain => " Create",
+            WaitingEditChoice::KeepOnViewer | WaitingEditChoice::Leave => " Keep",
+        }
+    }
 }
 
 impl QuestionAnswer {
     /// The text of the answer's control, one blank column first: ` Save`,
-    /// ` Decline`, ` Open`, ` Always`, ` Allow once`, ` Allow` or ` Deny`.
+    /// ` Decline`, ` Open`, ` Always`, ` Allow once`, ` Allow`, ` Deny`, or the
+    /// compact text of a waiting edit choice.
     #[must_use]
     pub fn get_control_text(self) -> &'static str {
         match self {
@@ -193,6 +237,9 @@ impl QuestionAnswer {
             QuestionAnswer::DenyClipboardRead => " Deny",
             QuestionAnswer::AllowRemoteActions => " Allow",
             QuestionAnswer::DenyRemoteActions => " Deny",
+            QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
+                waiting_edit_choice.get_compact_control_text()
+            }
         }
     }
 }
@@ -216,47 +263,64 @@ pub enum QuestionKind {
     ClipboardRead,
     /// Whether the server of the attachment may act on this machine.
     RemoteActions,
+    /// What becomes of an edit that waits in the session folder.
+    WaitingEdit(WaitingEditQuestion),
 }
 
 impl QuestionKind {
-    /// The text of `question_answer`'s control for this question.
+    /// The text of `question_answer`'s control for this question: the full text
+    /// when the full texts of every answer fit in `available_column_count`, and
+    /// the compact text otherwise.
     ///
-    /// A viewer socket request uses the full ` Always for <server>` label
-    /// when every answer fits in `available_column_count`. Otherwise it uses
-    /// ` Yes`, ` Always` and ` Deny`.
+    /// Example: a viewer socket request of `desk` shows ` Allow once Always for
+    /// desk Deny` in 36 columns, and ` Yes Always Deny` in 17.
     #[must_use]
     pub fn get_answer_control_text_for_column_count(
         &self,
         question_answer: QuestionAnswer,
         available_column_count: u16,
-    ) -> std::borrow::Cow<'static, str> {
+    ) -> Cow<'static, str> {
+        let full_column_count: usize = self
+            .list_answers()
+            .iter()
+            .map(|listed_answer| {
+                usize::from(get_text_width(
+                    &self.format_full_answer_text(*listed_answer),
+                ))
+            })
+            .sum();
+        if full_column_count <= usize::from(available_column_count) {
+            self.format_full_answer_text(question_answer)
+        } else {
+            Cow::Borrowed(self.get_compact_answer_text(question_answer))
+        }
+    }
+
+    /// The full text of `question_answer`'s control for this question. A text
+    /// that names a server or a file holds that name, such as ` Always for
+    /// desk` and ` Save mine as report (laptop).pdf`.
+    fn format_full_answer_text(&self, question_answer: QuestionAnswer) -> Cow<'static, str> {
         match (self, question_answer) {
             (
                 QuestionKind::ViewerSocket { server_reference },
                 QuestionAnswer::AlwaysShareSocket,
-            ) if !self.has_compact_viewer_socket_answers(available_column_count) => {
-                std::borrow::Cow::Owned(format!(" Always for {server_reference}"))
-            }
-            (QuestionKind::ViewerSocket { .. }, QuestionAnswer::AllowOnce)
-                if self.has_compact_viewer_socket_answers(available_column_count) =>
-            {
-                std::borrow::Cow::Borrowed(" Yes")
-            }
-            _ => std::borrow::Cow::Borrowed(question_answer.get_control_text()),
+            ) => Cow::Owned(format!(" Always for {server_reference}")),
+            (
+                QuestionKind::WaitingEdit(waiting_edit_question),
+                QuestionAnswer::WaitingEdit(waiting_edit_choice),
+            ) => format_full_waiting_edit_choice_text(waiting_edit_question, waiting_edit_choice),
+            _ => Cow::Borrowed(question_answer.get_control_text()),
         }
     }
 
-    fn has_compact_viewer_socket_answers(&self, available_column_count: u16) -> bool {
-        let QuestionKind::ViewerSocket { server_reference } = self else {
-            return false;
-        };
-        let full_column_count =
-            usize::from(get_text_width(QuestionAnswer::AllowOnce.get_control_text()))
-                + usize::from(get_text_width(&format!(" Always for {server_reference}")))
-                + usize::from(get_text_width(
-                    QuestionAnswer::DenyShareSocket.get_control_text(),
-                ));
-        full_column_count > usize::from(available_column_count)
+    /// The compact text of `question_answer`'s control for this question:
+    /// ` Yes` for the `AllowOnce` of a viewer socket request, and
+    /// [`QuestionAnswer::get_control_text`] for every other answer.
+    fn get_compact_answer_text(&self, question_answer: QuestionAnswer) -> &'static str {
+        match (self, question_answer) {
+            (QuestionKind::ViewerSocket { .. }, QuestionAnswer::AllowOnce) => " Yes",
+            _ => question_answer.get_control_text(),
+        }
     }
 
     /// The answers, left to right: `SaveDownload` and `DeclineDownload` for
@@ -265,8 +329,9 @@ impl QuestionKind {
     /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
     /// A clipboard read request offers `AllowOnce` and `DenyClipboardRead`.
     /// `RemoteActions` offers `AllowRemoteActions` and `DenyRemoteActions`.
-    /// The first answer accepts what the question asks, and the last one
-    /// refuses it.
+    /// `WaitingEdit` offers the choices that
+    /// `list_waiting_edit_answers` gives. The first answer accepts what the
+    /// question asks, and never deletes an edit.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
@@ -292,7 +357,24 @@ impl QuestionKind {
                 QuestionAnswer::AllowRemoteActions,
                 QuestionAnswer::DenyRemoteActions,
             ],
+            QuestionKind::WaitingEdit(waiting_edit_question) => {
+                list_waiting_edit_answers(waiting_edit_question)
+            }
         }
+    }
+
+    /// The answer that refuses what the question asks: the last answer that
+    /// does not delete an edit. The question about an unreadable edit gives
+    /// `Leave`, which is also its first answer.
+    #[must_use]
+    pub fn get_declining_answer(&self) -> Option<QuestionAnswer> {
+        self.list_answers()
+            .iter()
+            .rev()
+            .find(|question_answer| {
+                **question_answer != QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard)
+            })
+            .copied()
     }
 
     /// Each answer of `question_kind` with the column its control text
@@ -306,7 +388,7 @@ impl QuestionKind {
         &self,
         box_start_column: u16,
         controls_end_column: u16,
-    ) -> Vec<(QuestionAnswer, u16, std::borrow::Cow<'static, str>)> {
+    ) -> Vec<(QuestionAnswer, u16, Cow<'static, str>)> {
         let available_column_count =
             controls_end_column.saturating_sub(box_start_column.saturating_add(2));
         let labels: Vec<_> = self
@@ -1051,7 +1133,8 @@ impl NotificationCenterEntry {
             | NotificationSubject::ViewerSocketRequest { .. }
             | NotificationSubject::ClipboardReadRequest { .. }
             | NotificationSubject::RemoteActionRequest
-            | NotificationSubject::ClickedFile => {
+            | NotificationSubject::ClickedFile
+            | NotificationSubject::WaitingEdit { .. } => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -1933,7 +2016,8 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 /// URL scheme, `Open` for every other open request and for a clicked file, `ViewerSocket` for a
 /// viewer socket request, `ClipboardRead` for a clipboard read request,
 /// `RemoteActions` for the question whether the server may act on this
-/// machine, and `None` for an entry that asks nothing.
+/// machine, `WaitingEdit` for a waiting edit of the session folder, and `None`
+/// for an entry that asks nothing.
 #[must_use]
 pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<QuestionKind> {
     match notification_subject {
@@ -1954,7 +2038,72 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
         }),
         NotificationSubject::ClipboardReadRequest { .. } => Some(QuestionKind::ClipboardRead),
         NotificationSubject::RemoteActionRequest => Some(QuestionKind::RemoteActions),
+        NotificationSubject::WaitingEdit {
+            waiting_edit_question,
+            ..
+        } => Some(QuestionKind::WaitingEdit(waiting_edit_question.clone())),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
+    }
+}
+
+/// The answers of `waiting_edit_question`, left to right.
+fn list_waiting_edit_answers(
+    waiting_edit_question: &WaitingEditQuestion,
+) -> &'static [QuestionAnswer] {
+    match waiting_edit_question {
+        WaitingEditQuestion::SendEdit => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Send),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Show),
+        ],
+        WaitingEditQuestion::ReplaceChangedFile { .. } => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Overwrite),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::SaveCopy),
+        ],
+        WaitingEditQuestion::RestoreDeletedFile => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::CreateAgain),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::KeepOnViewer),
+        ],
+        WaitingEditQuestion::KeepRefusedEdit => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::KeepOnViewer),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Show),
+        ],
+        WaitingEditQuestion::KeepUnreadableEdit => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Leave),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+        ],
+    }
+}
+
+/// The full control text of `waiting_edit_choice` for `waiting_edit_question`,
+/// one blank column first.
+fn format_full_waiting_edit_choice_text(
+    waiting_edit_question: &WaitingEditQuestion,
+    waiting_edit_choice: WaitingEditChoice,
+) -> Cow<'static, str> {
+    match (waiting_edit_question, waiting_edit_choice) {
+        (
+            WaitingEditQuestion::ReplaceChangedFile {
+                server_reference, ..
+            },
+            WaitingEditChoice::Overwrite,
+        ) => Cow::Owned(format!(" Overwrite {server_reference}")),
+        (
+            WaitingEditQuestion::ReplaceChangedFile { copy_file_name, .. },
+            WaitingEditChoice::SaveCopy,
+        ) => Cow::Owned(format!(" Save mine as {copy_file_name}")),
+        (
+            WaitingEditQuestion::ReplaceChangedFile { .. }
+            | WaitingEditQuestion::RestoreDeletedFile,
+            WaitingEditChoice::Discard,
+        ) => Cow::Borrowed(" Discard mine"),
+        (_, WaitingEditChoice::Discard) => Cow::Borrowed(" Discard"),
+        (_, WaitingEditChoice::CreateAgain) => Cow::Borrowed(" Create it again"),
+        (_, WaitingEditChoice::KeepOnViewer) => Cow::Borrowed(" Keep it on this machine"),
+        (_, waiting_edit_choice) => Cow::Borrowed(waiting_edit_choice.get_compact_control_text()),
     }
 }
 
@@ -1973,7 +2122,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
 pub(crate) fn list_card_question_answer_columns(
     body_rect: Rect,
     question_kind: &QuestionKind,
-) -> impl Iterator<Item = (QuestionAnswer, Range<u16>, std::borrow::Cow<'static, str>)> + '_ {
+) -> impl Iterator<Item = (QuestionAnswer, Range<u16>, Cow<'static, str>)> + '_ {
     let controls_end_column = (body_rect.origin.column + body_rect.size.column_count)
         .saturating_sub(BORDER_END_COLUMN_COUNT + 1);
     question_kind
@@ -2001,7 +2150,7 @@ pub(crate) fn list_card_question_answer_columns(
 pub(crate) fn list_toast_question_answer_rects(
     toast_rect: Rect,
     question_kind: &QuestionKind,
-) -> impl Iterator<Item = (QuestionAnswer, Rect, std::borrow::Cow<'static, str>)> + '_ {
+) -> impl Iterator<Item = (QuestionAnswer, Rect, Cow<'static, str>)> + '_ {
     let close_rect = compute_toast_close_rect(toast_rect);
     question_kind
         .list_answer_controls(toast_rect.origin.column, close_rect.origin.column)

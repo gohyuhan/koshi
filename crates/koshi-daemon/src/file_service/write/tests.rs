@@ -530,6 +530,7 @@ fn attributes_answer(file_path: &Path) -> Option<FileServiceAnswer> {
     Some(FileServiceAnswer::Attributes {
         entry_name,
         attributes,
+        parent_folder: None,
     })
 }
 
@@ -1451,6 +1452,58 @@ impl Drop for VirtualDiskGuard {
             .arg(&self.detach_script_path)
             .status();
     }
+}
+
+/// Write four bytes into a new file of `folder_path` as a save does, hold the
+/// written handle for 3 seconds, and check that the version read before its
+/// close is the version of the file after it. FAT32 keeps times in steps of 2
+/// seconds.
+#[cfg(windows)]
+fn assert_close_keeps_the_saved_version(folder_path: &Path) {
+    let file_path = make_file(folder_path, "held.txt", b"abcdefghij");
+    let staging_directory = TempDir::new().expect("the staging directory makes");
+    let staging_path = make_file(staging_directory.path(), "write.staging", b"WXYZ");
+    let mut staging_file = File::open(&staging_path).expect("the staging file opens");
+    let mut target_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file_path)
+        .expect("the target opens");
+    apply_in_place_ranges(
+        &mut target_file,
+        &mut staging_file,
+        &[WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4,
+        }],
+        10,
+    )
+    .expect("the ranges write");
+    let saved_version = file_version_of_opened_file(&target_file).expect("the version reads");
+    std::thread::sleep(Duration::from_secs(3));
+    drop(target_file);
+    assert_eq!(version_of(&path_names_of(&file_path, &[])), saved_version);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_saved_version_stays_when_the_written_handle_closes_later_on_ntfs() {
+    let directory = TempDir::new().expect("the directory makes");
+    assert_close_keeps_the_saved_version(directory.path());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs admin for a virtual disk; run by the virtual disk CI step"]
+fn virtual_disk_fat32_saved_version_stays_when_the_written_handle_closes_later() {
+    let directory = TempDir::new().expect("the directory makes");
+    let (drive_letter, _virtual_disk_guard) =
+        attach_windows_virtual_disk(directory.path(), 64, "fat32");
+    assert_close_keeps_the_saved_version(Path::new(&format!("{drive_letter}:\\")));
 }
 
 #[cfg(windows)]

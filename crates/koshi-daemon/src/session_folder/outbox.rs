@@ -9,14 +9,17 @@
 //! data file to `<n>.data`, then removes the spool meta file. An entry
 //! whose stored state is `Unreadable` lists with its stored path names
 //! and opens no log. A send claim holds an entry while its bytes stream
-//! to desk; discard refuses during that claim.
+//! to desk; discard refuses during that claim. The change listener runs after
+//! each change of an entry once the folder opened.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use koshi_ipc::file_service::{FileServiceRefusal, NotWritableReason};
 use serde::{Deserialize, Serialize};
 
 use super::lock;
@@ -31,16 +34,16 @@ use super::write_log::{WriteLog, WriteLogError};
 pub enum OutboxEntryState {
     /// The sender may send the entry.
     WaitingToSend,
-    /// The next attach asks `[Send] [Discard] [Show]`.
+    /// Each attached terminal asks `[Send] [Discard] [Show]`.
     NeedsChoice,
     /// Desk's file changed since the base version: ask whether to
-    /// overwrite it, save this copy under another name, or discard.
+    /// overwrite it, discard this copy, or save it under another name.
     ChangedOnDesk,
-    /// Desk's file is gone: ask whether to create it again, keep it on
-    /// this machine, or discard.
+    /// Desk's file is gone: ask whether to create it again, discard this
+    /// copy, or keep it on this machine.
     GoneFromDesk,
     /// Desk refused the save with a reason. The entry stays in the
-    /// outbox. An `OutboxAnswer::Send` moves the entry back to
+    /// outbox. A `WaitingEditAnswer::Send` moves the entry back to
     /// `WaitingToSend` when `refusal_reason.can_succeed_when_sent_again()`
     /// is true.
     Refused {
@@ -79,6 +82,24 @@ pub enum SaveRefusalReason {
 }
 
 impl SaveRefusalReason {
+    /// The reason that stands for `refusal`.
+    pub fn from_refusal(refusal: FileServiceRefusal) -> SaveRefusalReason {
+        match refusal {
+            FileServiceRefusal::NotWritable { reason } => match reason {
+                NotWritableReason::NoWriteAccess => SaveRefusalReason::NoWriteAccess,
+                NotWritableReason::ReadOnlyFileSystem => SaveRefusalReason::ReadOnlyFileSystem,
+                NotWritableReason::NoSpace => SaveRefusalReason::NoSpace,
+                NotWritableReason::HeldOpenByAnotherProgram => {
+                    SaveRefusalReason::HeldOpenByAnotherProgram
+                }
+                NotWritableReason::RestorePending => SaveRefusalReason::RestorePending,
+            },
+            FileServiceRefusal::PermissionDenied => SaveRefusalReason::PermissionDenied,
+            FileServiceRefusal::InvalidWrittenRanges => SaveRefusalReason::TooLargeForOneRequest,
+            _ => SaveRefusalReason::OtherRefusal,
+        }
+    }
+
     /// The reason sentence shown to the person.
     pub fn describe(self) -> &'static str {
         match self {
@@ -91,7 +112,7 @@ impl SaveRefusalReason {
             SaveRefusalReason::TooLargeForOneRequest => {
                 "the edit cannot fit in one file service request"
             }
-            SaveRefusalReason::OtherRefusal => "desk refused the save",
+            SaveRefusalReason::OtherRefusal => "the server refused the save",
         }
     }
 
@@ -136,10 +157,7 @@ pub(crate) enum OutboxError {
     /// The requested entry number is not held.
     NotFound,
     /// The person's answer does not apply to the entry's state.
-    WrongState {
-        /// The entry's state when the answer arrived.
-        current_state: OutboxEntryState,
-    },
+    WrongState,
     /// The entry is claimed by a send or a reservation and cannot be changed.
     Sending,
     /// The filesystem operation failed.
@@ -173,15 +191,32 @@ struct OutboxEntry {
     data_file_path: PathBuf,
 }
 
-/// One send claim of an outbox entry. The claim holds `is_claimed`
-/// true until it drops.
-pub(crate) struct OutboxSendClaim {
+/// One claim of an outbox entry, for a send or for an answer that reads the
+/// whole file. The claim holds `is_claimed` true until it drops.
+pub(crate) struct OutboxClaim {
     outbox_entry: Arc<OutboxEntry>,
+    claim_end_counter: Arc<ClaimEndCounter>,
 }
 
-impl Drop for OutboxSendClaim {
+impl Drop for OutboxClaim {
     fn drop(&mut self) {
         self.outbox_entry.is_claimed.store(false, Ordering::SeqCst);
+        self.claim_end_counter.count_claim_end();
+    }
+}
+
+/// Counts the claims and reservations that ended, and wakes the threads that
+/// wait for the next one.
+#[derive(Default)]
+struct ClaimEndCounter {
+    claim_end_count: Mutex<u64>,
+    claim_ended: Condvar,
+}
+
+impl ClaimEndCounter {
+    fn count_claim_end(&self) {
+        *lock(&self.claim_end_count) += 1;
+        self.claim_ended.notify_all();
     }
 }
 
@@ -189,6 +224,7 @@ impl Drop for OutboxSendClaim {
 /// The reservation holds `is_claimed` true on each entry until it drops.
 pub(crate) struct OutboxSubtreeReservation {
     entries: Vec<Arc<OutboxEntry>>,
+    claim_end_counter: Arc<ClaimEndCounter>,
 }
 
 impl OutboxSubtreeReservation {
@@ -219,6 +255,7 @@ impl Drop for OutboxSubtreeReservation {
         for outbox_entry in &self.entries {
             outbox_entry.is_claimed.store(false, Ordering::SeqCst);
         }
+        self.claim_end_counter.count_claim_end();
     }
 }
 
@@ -228,6 +265,9 @@ struct OutboxIndex {
     number_by_path: BTreeMap<Vec<String>, u64>,
 }
 
+/// Takes every entry of the outbox after a change.
+pub(crate) type OutboxChangeListener = Box<dyn Fn(Vec<OutboxEntrySummary>) + Send + Sync>;
+
 /// The outbox of one session folder.
 pub(crate) struct Outbox {
     folder_path: PathBuf,
@@ -236,6 +276,8 @@ pub(crate) struct Outbox {
 
     mutation_lock: Mutex<()>,
     next_entry_number: Mutex<u64>,
+    change_listener: OnceLock<OutboxChangeListener>,
+    claim_end_counter: Arc<ClaimEndCounter>,
 }
 
 impl Outbox {
@@ -334,7 +376,24 @@ impl Outbox {
 
             mutation_lock: Mutex::new(()),
             next_entry_number: Mutex::new(highest_entry_number + 1),
+            change_listener: OnceLock::new(),
+            claim_end_counter: Arc::default(),
         })
+    }
+
+    /// Hand every entry to `change_listener` after each change of an entry
+    /// from here on. A second call changes nothing.
+    pub(crate) fn set_change_listener(&self, change_listener: OutboxChangeListener) {
+        let _ = self.change_listener.set(change_listener);
+    }
+
+    /// Hand every entry to the change listener, when one is set. The caller
+    /// holds `mutation_lock` and no other lock, so the listener gets one list
+    /// per change, in the order of the changes.
+    fn report_change(&self) {
+        if let Some(change_listener) = self.change_listener.get() {
+            change_listener(self.list_entries());
+        }
     }
 
     /// Move unreadable spool file pairs into entries that list as
@@ -447,6 +506,7 @@ impl Outbox {
             let revision =
                 self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state)?;
             sync_directory(&self.folder_path)?;
+            self.report_change();
             return Ok((outbox_entry.entry_number, revision));
         }
         let entry_number = {
@@ -492,6 +552,7 @@ impl Outbox {
         index.entries_by_number.insert(entry_number, outbox_entry);
         drop(index);
         sync_directory(&self.folder_path)?;
+        self.report_change();
         Ok((entry_number, revision))
     }
 
@@ -592,11 +653,12 @@ impl Outbox {
         })
     }
 
-    /// Set one entry's state when its revision is still
-    /// `expected_revision`. Returns whether the state changed.
-    pub(crate) fn set_entry_state_if_revision(
+    /// Set the state of the claimed entry when its revision is still
+    /// `expected_revision`, and end the claim. A caller that sees the new state
+    /// can claim the entry at once. Returns whether the state changed.
+    pub(crate) fn set_claimed_entry_state_if_revision(
         &self,
-        entry_number: u64,
+        outbox_claim: OutboxClaim,
         expected_revision: u64,
         outbox_state: OutboxEntryState,
     ) -> Result<bool, OutboxError> {
@@ -604,7 +666,7 @@ impl Outbox {
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let Some(outbox_entry) = self.find_entry(entry_number) else {
+        let Some(outbox_entry) = self.find_entry(outbox_claim.outbox_entry.entry_number) else {
             return Ok(false);
         };
         if outbox_entry.revision.load(Ordering::SeqCst) != expected_revision {
@@ -618,7 +680,10 @@ impl Outbox {
         updated_meta.outbox_state = outbox_state;
         write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
+        drop(meta);
+        drop(outbox_claim);
         sync_directory(&self.folder_path)?;
+        self.report_change();
         Ok(true)
     }
 
@@ -642,15 +707,15 @@ impl Outbox {
             _ => false,
         };
         if !can_wait_to_send {
-            return Err(OutboxError::WrongState {
-                current_state: meta.outbox_state.clone(),
-            });
+            return Err(OutboxError::WrongState);
         }
         let mut updated_meta = meta.clone();
         updated_meta.outbox_state = OutboxEntryState::WaitingToSend;
         write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
+        drop(meta);
         sync_directory(&self.folder_path)?;
+        self.report_change();
         Ok(())
     }
 
@@ -688,7 +753,63 @@ impl Outbox {
             *meta = updated_meta;
         }
         sync_directory(&self.folder_path)?;
+        self.report_change();
         Ok(false)
+    }
+
+    /// Give one claimed entry the file `new_path_names`, whose version is
+    /// `new_base_version` and whose length is `new_base_file_length_bytes`:
+    /// add the ranges of `uncovered_write` to its log and mark it waiting to
+    /// send. `uncovered_write` holds every range of the edit's file that the
+    /// log does not cover, so the entry covers its whole file afterwards.
+    /// Returns `false` and changes nothing when the entry's revision is not
+    /// `expected_revision`.
+    ///
+    /// # Errors
+    /// [`OutboxError::NotFound`] for an unknown entry number, and a log or a
+    /// meta file that cannot be written.
+    pub(crate) fn move_whole_edit_to_base(
+        &self,
+        entry_number: u64,
+        expected_revision: u64,
+        uncovered_write: &FinishedWrite,
+        new_path_names: &[String],
+        new_base_version: &str,
+        new_base_file_length_bytes: u64,
+    ) -> Result<bool, OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        if outbox_entry.revision.load(Ordering::SeqCst) != expected_revision {
+            return Ok(false);
+        }
+        let previous_meta = lock(&outbox_entry.meta).clone();
+        let updated_meta = OutboxMeta {
+            path_names: new_path_names.to_vec(),
+            base_version: new_base_version.to_string(),
+            base_file_length_bytes: new_base_file_length_bytes,
+            file_length_bytes: previous_meta.file_length_bytes,
+            outbox_state: OutboxEntryState::WaitingToSend,
+        };
+        lock(&outbox_entry.log).commit_append(
+            |log| {
+                uncovered_write.snapshot.copy_into_write_log(
+                    &uncovered_write.data_file,
+                    log,
+                    &self.folder_path,
+                )
+            },
+            || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
+        )?;
+        *lock(&outbox_entry.meta) = updated_meta;
+        let mut index = lock(&self.index);
+        index.number_by_path.remove(&previous_meta.path_names);
+        index
+            .number_by_path
+            .insert(new_path_names.to_vec(), entry_number);
+        drop(index);
+        sync_directory(&self.folder_path)?;
+        self.report_change();
+        Ok(true)
     }
 
     /// Mark every waiting entry as needing the person's choice.
@@ -722,12 +843,16 @@ impl Outbox {
         Ok(())
     }
 
-    /// Claim one waiting entry for a send. Returns [`OutboxError::NotFound`]
-    /// for an unknown entry number, [`OutboxError::WrongState`] when the
-    /// entry does not wait to send, and [`OutboxError::Sending`] when
-    /// another send or reservation holds the entry. The claim clears
-    /// `is_claimed` when it drops.
-    pub(crate) fn claim_send(&self, entry_number: u64) -> Result<OutboxSendClaim, OutboxError> {
+    /// Claim one entry in the state `expected_state`. Returns
+    /// [`OutboxError::NotFound`] for an unknown entry number,
+    /// [`OutboxError::WrongState`] when the entry is in another state, and
+    /// [`OutboxError::Sending`] when another claim or reservation holds the
+    /// entry. The claim clears `is_claimed` when it drops.
+    pub(crate) fn claim_entry(
+        &self,
+        entry_number: u64,
+        expected_state: &OutboxEntryState,
+    ) -> Result<OutboxClaim, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
@@ -735,16 +860,81 @@ impl Outbox {
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
         {
             let meta = lock(&outbox_entry.meta);
-            if meta.outbox_state != OutboxEntryState::WaitingToSend {
-                return Err(OutboxError::WrongState {
-                    current_state: meta.outbox_state.clone(),
-                });
+            if meta.outbox_state != *expected_state {
+                return Err(OutboxError::WrongState);
             }
         }
         if outbox_entry.is_claimed.swap(true, Ordering::SeqCst) {
             return Err(OutboxError::Sending);
         }
-        Ok(OutboxSendClaim { outbox_entry })
+        Ok(OutboxClaim {
+            outbox_entry,
+            claim_end_counter: Arc::clone(&self.claim_end_counter),
+        })
+    }
+
+    /// The number of claims and reservations that ended, for
+    /// [`wait_for_claim_end`](Self::wait_for_claim_end).
+    pub(crate) fn read_claim_end_count(&self) -> u64 {
+        *lock(&self.claim_end_counter.claim_end_count)
+    }
+
+    /// Wait until a claim or reservation ends after
+    /// [`read_claim_end_count`](Self::read_claim_end_count) gave
+    /// `seen_claim_end_count`. Returns `false` when `wait_deadline` passes first.
+    pub(crate) fn wait_for_claim_end(
+        &self,
+        seen_claim_end_count: u64,
+        wait_deadline: Option<Instant>,
+    ) -> bool {
+        let mut claim_end_count = lock(&self.claim_end_counter.claim_end_count);
+        while *claim_end_count == seen_claim_end_count {
+            let wait_duration = match wait_deadline {
+                Some(wait_deadline) => wait_deadline.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            };
+            if wait_duration.is_zero() {
+                return false;
+            }
+            claim_end_count = self
+                .claim_end_counter
+                .claim_ended
+                .wait_timeout(claim_end_count, wait_duration)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// Make each [`wait_for_claim_end`](Self::wait_for_claim_end) that runs
+    /// return `true`.
+    pub(crate) fn wake_claim_waiters(&self) {
+        self.claim_end_counter.count_claim_end();
+    }
+
+    /// The states of the entries under `path_names`.
+    pub(crate) fn list_states_under(&self, path_names: &[String]) -> Vec<OutboxEntryState> {
+        self.list_entries()
+            .into_iter()
+            .filter(|outbox_entry| outbox_entry.path_names.starts_with(path_names))
+            .map(|outbox_entry| outbox_entry.outbox_state)
+            .collect()
+    }
+
+    /// Remove one claimed entry and its files when its revision is still
+    /// `expected_revision`. Returns whether the entry was removed.
+    pub(crate) fn remove_entry_if_revision(
+        &self,
+        entry_number: u64,
+        expected_revision: u64,
+    ) -> Result<bool, OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        if outbox_entry.revision.load(Ordering::SeqCst) != expected_revision {
+            return Ok(false);
+        }
+        self.remove_entry_unlocked(entry_number)?;
+        Ok(true)
     }
 
     /// Remove one entry and its files. Returns [`OutboxError::Sending`]
@@ -849,6 +1039,7 @@ impl Outbox {
                 .insert(new_path_names.clone(), outbox_entry.entry_number);
         }
         sync_directory(&self.folder_path)?;
+        self.report_change();
         Ok(())
     }
 
@@ -906,6 +1097,7 @@ impl Outbox {
         }
         Ok(OutboxSubtreeReservation {
             entries: matching_entries,
+            claim_end_counter: Arc::clone(&self.claim_end_counter),
         })
     }
 
@@ -918,6 +1110,9 @@ impl Outbox {
             let mut index = lock(&self.index);
             index.number_by_path.remove(&meta.path_names);
             index.entries_by_number.remove(&entry_number);
+            drop(index);
+            drop(meta);
+            self.report_change();
             return Ok(());
         }
         let is_unreadable_entry = self
@@ -936,6 +1131,7 @@ impl Outbox {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .retain(|summary| summary.entry_number != entry_number);
+        self.report_change();
         Ok(())
     }
 

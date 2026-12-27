@@ -526,7 +526,7 @@ pub enum CarriedSocket {
         /// The descriptor number.
         descriptor: i32,
     },
-    /// A listening loopback TCP descriptor for a session folder's NFS
+    /// A listening Unix socket descriptor for a session folder's NFS
     /// server. Unix only.
     #[cfg(unix)]
     UnixNfsListener {

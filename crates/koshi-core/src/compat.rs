@@ -126,6 +126,12 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `InviteCreated` and `InvitesCancelled` answers, and the
 /// `FindTailscaleDevice` request and its `TailscaleDeviceFound` answer.
 ///
+/// Version 4 adds the session folder requests: `OpenSessionFolder`,
+/// `CloseSessionFolder`, `FollowSessionFolder` and `AnswerWaitingEdit`, with
+/// their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`
+/// and `WaitingEditAnswered` answers. A `FollowSessionFolder` gets one
+/// `SessionFolderChanged` at once and one per change.
+///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
 /// `v0.5.0` router leaves it out, and a `v0.5.0` caller ignores it.

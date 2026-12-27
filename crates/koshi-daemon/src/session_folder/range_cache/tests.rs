@@ -253,33 +253,6 @@ fn reopened_cache_finds_blocks_by_path_and_version() {
     assert_eq!(index_byte_total(&reopened_cache), MIN_BLOCK_COST_BYTES);
 }
 
-#[test]
-fn delete_path_blocks_removes_only_that_paths_blocks() {
-    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
-    test_cache
-        .cache
-        .put_block(&["a.txt".to_string()], "v1", 0, &block_bytes(0x6a, 8))
-        .expect("the first block stores");
-    test_cache
-        .cache
-        .put_block(&["b.txt".to_string()], "v1", 0, &block_bytes(0x6b, 8))
-        .expect("the second block stores");
-    test_cache.cache.delete_path_blocks(&["a.txt".to_string()]);
-    assert_eq!(
-        test_cache
-            .cache
-            .read_block(&["a.txt".to_string()], "v1", 0, 8),
-        None
-    );
-    assert_eq!(
-        test_cache
-            .cache
-            .read_block(&["b.txt".to_string()], "v1", 0, 8),
-        Some(block_bytes(0x6b, 8))
-    );
-    assert_eq!(file_names_in(&test_cache.cache_folder_path).len(), 1);
-}
-
 #[cfg(unix)]
 #[test]
 fn cache_write_fails_in_read_only_folder_and_leaves_no_block() {
@@ -357,7 +330,7 @@ fn recovery_drops_partial_duplicate_and_oversized_headers() {
 }
 
 #[test]
-fn tiny_files_consume_space_and_subtree_removal_preserves_siblings() {
+fn tiny_files_consume_space() {
     let test_cache = open_test_cache(2 * MIN_BLOCK_COST_BYTES);
     let cache = &test_cache.cache;
     for name in ["old", "a", "ab"] {
@@ -366,14 +339,13 @@ fn tiny_files_consume_space_and_subtree_removal_preserves_siblings() {
             .unwrap();
     }
     assert_eq!(index_byte_total(cache), 2 * MIN_BLOCK_COST_BYTES);
-    cache.delete_path_blocks(&["a".into()]);
     assert_eq!(
         cache.read_block(&["old".into(), "file".into()], "v1", 0, 1),
         None
     );
     assert_eq!(
         cache.read_block(&["a".into(), "file".into()], "v1", 0, 1),
-        None
+        Some(b"x".to_vec())
     );
     assert_eq!(
         cache.read_block(&["ab".into(), "file".into()], "v1", 0, 1),

@@ -10,9 +10,9 @@ fn folder_unmounts_only_when_idle_with_empty_outbox() {
     lifetime.note_first_use(start);
     assert!(lifetime.is_mounted());
     assert!(lifetime.should_attempt_unmount(start + Duration::from_secs(600), true));
-    lifetime.attach_terminal(start);
+    lifetime.set_attached_terminal_count(1, start);
     assert!(!lifetime.should_attempt_unmount(start + Duration::from_secs(601), true));
-    lifetime.detach_terminal(start + Duration::from_secs(10));
+    lifetime.set_attached_terminal_count(0, start + Duration::from_secs(10));
     assert!(!lifetime.should_attempt_unmount(start + Duration::from_secs(609), true));
     assert!(!lifetime.should_attempt_unmount(start + Duration::from_secs(610), false));
     assert!(lifetime.should_attempt_unmount(start + Duration::from_secs(610), true));
@@ -24,11 +24,21 @@ fn folder_unmounts_only_when_idle_with_empty_outbox() {
 }
 
 #[test]
-fn grant_end_forces_unmount_of_mounted_folder() {
+fn the_idle_time_starts_when_the_last_of_two_terminals_detaches() {
     let start = Instant::now();
     let mut lifetime = SessionFolderMountLifetime::new(10);
-    lifetime.attach_terminal(start);
-    assert!(lifetime.should_force_unmount_on_grant_end());
-    lifetime.note_unmounted();
-    assert!(!lifetime.should_force_unmount_on_grant_end());
+    lifetime.note_first_use(start);
+    lifetime.set_attached_terminal_count(2, start);
+    lifetime.set_attached_terminal_count(1, start + Duration::from_secs(5));
+    assert_eq!(lifetime.next_idle_unmount_at(true), None);
+    lifetime.set_attached_terminal_count(0, start + Duration::from_secs(20));
+    assert_eq!(
+        lifetime.next_idle_unmount_at(true),
+        Some(start + Duration::from_secs(620))
+    );
+    lifetime.set_attached_terminal_count(0, start + Duration::from_secs(300));
+    assert_eq!(
+        lifetime.next_idle_unmount_at(true),
+        Some(start + Duration::from_secs(620))
+    );
 }

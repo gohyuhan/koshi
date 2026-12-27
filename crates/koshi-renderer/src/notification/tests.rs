@@ -834,6 +834,13 @@ fn only_a_question_s_toast_holds_more_than_2_text_rows() {
         ),
         (Some(NotificationSubject::RemoteActionRequest), 12),
         (Some(NotificationSubject::ClickedFile), 12),
+        (
+            Some(NotificationSubject::WaitingEdit {
+                entry_number: 7,
+                waiting_edit_question: WaitingEditQuestion::SendEdit,
+            }),
+            12,
+        ),
     ] {
         assert_eq!(
             NotificationToastContent::Entry(&build_entry_about(subject.clone()))
@@ -1924,6 +1931,208 @@ fn the_remote_action_answers_fit_a_toast_and_a_card_of_the_center_s_narrowest_bo
             (QuestionAnswer::DenyRemoteActions, 72..76),
         ]
     );
+}
+
+/// A question about a waiting edit, its answers from left to right, their full
+/// texts, and their compact texts.
+type WaitingEditQuestionCase = (
+    WaitingEditQuestion,
+    Vec<WaitingEditChoice>,
+    Vec<&'static str>,
+    Vec<&'static str>,
+);
+
+/// Every question about a waiting edit.
+fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
+    vec![
+        (
+            WaitingEditQuestion::SendEdit,
+            vec![
+                WaitingEditChoice::Send,
+                WaitingEditChoice::Discard,
+                WaitingEditChoice::Show,
+            ],
+            vec![" Send", " Discard", " Show"],
+            vec![" Send", " Drop", " Show"],
+        ),
+        (
+            WaitingEditQuestion::ReplaceChangedFile {
+                server_reference: "desk".to_string(),
+                copy_file_name: "report (laptop).pdf".to_string(),
+            },
+            vec![
+                WaitingEditChoice::Overwrite,
+                WaitingEditChoice::Discard,
+                WaitingEditChoice::SaveCopy,
+            ],
+            vec![
+                " Overwrite desk",
+                " Discard mine",
+                " Save mine as report (laptop).pdf",
+            ],
+            vec![" Mine", " Drop", " Both"],
+        ),
+        (
+            WaitingEditQuestion::RestoreDeletedFile,
+            vec![
+                WaitingEditChoice::CreateAgain,
+                WaitingEditChoice::Discard,
+                WaitingEditChoice::KeepOnViewer,
+            ],
+            vec![
+                " Create it again",
+                " Discard mine",
+                " Keep it on this machine",
+            ],
+            vec![" Create", " Drop", " Keep"],
+        ),
+        (
+            WaitingEditQuestion::KeepRefusedEdit,
+            vec![
+                WaitingEditChoice::KeepOnViewer,
+                WaitingEditChoice::Discard,
+                WaitingEditChoice::Show,
+            ],
+            vec![" Keep it on this machine", " Discard", " Show"],
+            vec![" Keep", " Drop", " Show"],
+        ),
+        (
+            WaitingEditQuestion::KeepUnreadableEdit,
+            vec![WaitingEditChoice::Leave, WaitingEditChoice::Discard],
+            vec![" Keep", " Discard"],
+            vec![" Keep", " Drop"],
+        ),
+    ]
+}
+
+#[test]
+fn each_waiting_edit_question_shows_its_full_answers_with_room_and_compact_ones_without() {
+    for (waiting_edit_question, waiting_edit_choices, full_texts, compact_texts) in
+        list_waiting_edit_questions()
+    {
+        let question_kind = find_question_kind(&NotificationSubject::WaitingEdit {
+            entry_number: 7,
+            waiting_edit_question: waiting_edit_question.clone(),
+        })
+        .expect("a waiting edit asks a question");
+        assert_eq!(
+            question_kind,
+            QuestionKind::WaitingEdit(waiting_edit_question)
+        );
+        let question_answers: Vec<QuestionAnswer> = waiting_edit_choices
+            .into_iter()
+            .map(QuestionAnswer::WaitingEdit)
+            .collect();
+        assert_eq!(question_kind.list_answers(), question_answers);
+
+        let full_column_count: u16 = full_texts.iter().map(|text| get_text_width(text)).sum();
+        for (available_column_count, expected_texts) in [
+            (full_column_count, full_texts),
+            (full_column_count - 1, compact_texts),
+        ] {
+            let shown_texts: Vec<String> = question_answers
+                .iter()
+                .map(|question_answer| {
+                    question_kind
+                        .get_answer_control_text_for_column_count(
+                            *question_answer,
+                            available_column_count,
+                        )
+                        .into_owned()
+                })
+                .collect();
+            assert_eq!(shown_texts, expected_texts, "{available_column_count}");
+        }
+    }
+}
+
+#[test]
+fn accepting_or_declining_a_waiting_edit_question_never_deletes_the_edit() {
+    let accepting_and_declining_choices: Vec<_> = list_waiting_edit_questions()
+        .into_iter()
+        .map(|(waiting_edit_question, ..)| {
+            let question_kind = QuestionKind::WaitingEdit(waiting_edit_question);
+            (
+                question_kind.list_answers().first().copied(),
+                question_kind.get_declining_answer(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        accepting_and_declining_choices,
+        [
+            (WaitingEditChoice::Send, WaitingEditChoice::Show),
+            (WaitingEditChoice::Overwrite, WaitingEditChoice::SaveCopy),
+            (
+                WaitingEditChoice::CreateAgain,
+                WaitingEditChoice::KeepOnViewer
+            ),
+            (WaitingEditChoice::KeepOnViewer, WaitingEditChoice::Show),
+            (WaitingEditChoice::Leave, WaitingEditChoice::Leave),
+        ]
+        .map(|(accepting_choice, declining_choice)| {
+            (
+                Some(QuestionAnswer::WaitingEdit(accepting_choice)),
+                Some(QuestionAnswer::WaitingEdit(declining_choice)),
+            )
+        })
+    );
+}
+
+#[test]
+fn every_other_question_is_declined_with_its_last_answer() {
+    for question_kind in [
+        QuestionKind::Download,
+        QuestionKind::Open,
+        QuestionKind::OpenOrTrustScheme,
+        QuestionKind::ViewerSocket {
+            server_reference: "desk".to_string(),
+        },
+        QuestionKind::ClipboardRead,
+        QuestionKind::RemoteActions,
+    ] {
+        assert_eq!(
+            question_kind.get_declining_answer(),
+            question_kind.list_answers().last().copied(),
+            "{question_kind:?}"
+        );
+    }
+}
+
+#[test]
+fn the_waiting_edit_answers_fit_a_card_of_the_center_s_narrowest_body() {
+    let card_rect = build_test_rect(57, 4, 22, 17);
+    assert_eq!(
+        list_test_card_answer_columns(
+            card_rect,
+            QuestionKind::WaitingEdit(WaitingEditQuestion::RestoreDeletedFile)
+        ),
+        vec![
+            (
+                QuestionAnswer::WaitingEdit(WaitingEditChoice::CreateAgain),
+                60..66
+            ),
+            (
+                QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
+                67..71
+            ),
+            (
+                QuestionAnswer::WaitingEdit(WaitingEditChoice::KeepOnViewer),
+                72..76
+            ),
+        ]
+    );
+    for (waiting_edit_question, waiting_edit_choices, ..) in list_waiting_edit_questions() {
+        assert_eq!(
+            list_test_card_answer_columns(
+                card_rect,
+                QuestionKind::WaitingEdit(waiting_edit_question.clone())
+            )
+            .len(),
+            waiting_edit_choices.len(),
+            "{waiting_edit_question:?}"
+        );
+    }
 }
 
 #[test]

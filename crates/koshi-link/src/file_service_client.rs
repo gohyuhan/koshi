@@ -21,8 +21,8 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
-    MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    FileServiceRefusal, FolderWatchState, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT,
+    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -174,6 +174,15 @@ pub struct EntryAttributesAnswer {
     pub attributes: FileServiceAttributes,
 }
 
+/// What desk answered about one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStateAnswer {
+    /// The entry at the path. `None` when the folder holds no such entry.
+    pub entry: Option<EntryAttributesAnswer>,
+    /// The folder that holds the entry. A root is its own folder.
+    pub parent_folder: FolderWatchState,
+}
+
 /// One folder of a listing answer, whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedFolder {
@@ -183,9 +192,8 @@ pub struct ListedFolder {
     pub entries: Vec<FileServiceEntry>,
     /// Names in this folder the wire cannot carry, in read order.
     pub unrepresentable_entry_names: Vec<String>,
-    /// The number of the change watch on this folder for this
-    /// connection, or `None` when no watch stands on the folder.
-    pub change_watch_number: Option<u64>,
+    /// The folder itself: its own attributes and its change watch.
+    pub folder: FolderWatchState,
 }
 
 /// What one finished byte range read delivered.
@@ -521,6 +529,22 @@ impl FileServiceConnection {
         path_names: &[String],
         deadline: Instant,
     ) -> Result<EntryAttributesAnswer, FileServiceCallError> {
+        self.read_entry_state_until(path_names, deadline)?
+            .entry
+            .ok_or(FileServiceCallError::Refused(FileServiceRefusal::NotFound))
+    }
+
+    /// Read what stands at `path_names`, and the folder that holds it, within
+    /// the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on
+    /// expiry. A path whose folder does not stand is refused with `NotFound`.
+    pub fn read_entry_state_until(
+        &self,
+        path_names: &[String],
+        deadline: Instant,
+    ) -> Result<EntryStateAnswer, FileServiceCallError> {
         match self.run_simple_call(
             &FileServiceCall::ReadAttributes {
                 path_names: path_names.to_vec(),
@@ -530,9 +554,17 @@ impl FileServiceConnection {
             FileServiceAnswer::Attributes {
                 entry_name,
                 attributes,
-            } => Ok(EntryAttributesAnswer {
-                entry_name,
-                attributes,
+                parent_folder: Some(parent_folder),
+            } => Ok(EntryStateAnswer {
+                entry: Some(EntryAttributesAnswer {
+                    entry_name,
+                    attributes,
+                }),
+                parent_folder: *parent_folder,
+            }),
+            FileServiceAnswer::EntryAbsent { parent_folder } => Ok(EntryStateAnswer {
+                entry: None,
+                parent_folder,
             }),
             unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
         }
@@ -554,11 +586,14 @@ impl FileServiceConnection {
         self.list_folder_until(
             path_names,
             has_drive_roots,
+            None,
             Instant::now() + CALL_TIMEOUT_DURATION,
         )
     }
 
-    /// Run [`Self::list_folder`] within the caller's deadline.
+    /// Run [`Self::list_folder`] within the caller's deadline. A folder with
+    /// more than `maximum_entry_count` entries is refused with
+    /// `TooManyEntries`; `None` lists a folder of every size.
     ///
     /// # Errors
     /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
@@ -566,12 +601,14 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         has_drive_roots: bool,
+        maximum_entry_count: Option<u64>,
         deadline: Instant,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
         let canonical_path_names = canonical_requested_path(path_names, has_drive_roots)?;
         let call_stream = self.open_call_stream(
             &FileServiceCall::ListFolder {
                 path_names: canonical_path_names.clone(),
+                maximum_entry_count,
             },
             deadline,
         )?;
@@ -1128,7 +1165,7 @@ fn read_listing(
             }
             FileServiceAnswer::FolderListed {
                 folder_path_names,
-                change_watch_number,
+                folder,
             } => {
                 let is_requested_folder = listed_folders.is_empty();
                 let folder_entry_count = pending_entries.len() + pending_names.len();
@@ -1156,7 +1193,7 @@ fn read_listing(
                 stored_names.clear();
                 listed_folders.push(ListedFolder {
                     folder_path_names,
-                    change_watch_number,
+                    folder,
                     entries: std::mem::take(&mut pending_entries),
                     unrepresentable_entry_names: std::mem::take(&mut pending_names),
                 });
@@ -1178,6 +1215,7 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
     let variant_name = match answer {
         FileServiceAnswer::Roots { .. } => "Roots",
         FileServiceAnswer::Attributes { .. } => "Attributes",
+        FileServiceAnswer::EntryAbsent { .. } => "EntryAbsent",
         FileServiceAnswer::FolderEntries { .. } => "FolderEntries",
         FileServiceAnswer::FolderListed { .. } => "FolderListed",
         FileServiceAnswer::ListingEnd => "ListingEnd",

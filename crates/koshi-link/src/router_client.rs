@@ -22,8 +22,9 @@
 //! file carries waits until the file carries another token or cannot be read,
 //! for up to 5 seconds, and runs once more.
 //!
-//! Three asks never start one: restarting the running router, reading its
-//! build version, and reading what its remote access is set to.
+//! Four asks never start one: restarting the running router, reading its
+//! build version, reading what its remote access is set to, and following a
+//! session folder ([`follow_session_folder`]).
 //! Each opens one connection, or a second one after a Hello refused for its
 //! connection token, and reports back when the last connect finds no router
 //! running.
@@ -43,8 +44,10 @@ use koshi_ipc::router::{
     RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult,
     ROUTER_RESTARTING_MESSAGE,
 };
+use koshi_ipc::session_folder::SessionFolderChange;
 use koshi_ipc::transport::{
-    compute_remaining_duration_until, Connection, FrameReader, FrameWriter, CONNECT_WAIT_DURATION,
+    compute_remaining_duration_until, Connection, ConnectionCloser, FrameReader, FrameWriter,
+    CONNECT_WAIT_DURATION,
 };
 
 use crate::error::CliError;
@@ -292,6 +295,77 @@ pub fn format_router_kill_command(router_process_id: u32) -> String {
         format!("taskkill /PID {router_process_id} /F")
     } else {
         format!("kill {router_process_id}")
+    }
+}
+
+/// Follow the session folder of the server `server_reference`: hand each
+/// [`SessionFolderChange`] that the running router sends to `take_change`,
+/// until the connection ends or `take_change` returns `false`. The first
+/// change is the folder's state. Starts no router, and waits for a change
+/// with no limit.
+///
+/// `register_connection_closer` gets a handle that ends the follow from another
+/// thread, before anything is sent. When it returns `false`, nothing is sent
+/// and the follow ends. A connection that the router refuses for its token is
+/// opened once more, and `register_connection_closer` runs for each connection.
+///
+/// `Ok` means that no router runs, or that one of the two calls returned
+/// `false`.
+///
+/// # Errors
+/// [`CliError::IpcUnavailable`] when the router refuses the follow, and when the
+/// connection ends or fails. A router that ends or restarts closes the
+/// connection.
+pub fn follow_session_folder(
+    runtime_directory: &Path,
+    server_reference: &str,
+    mut register_connection_closer: impl FnMut(ConnectionCloser) -> bool,
+    mut take_change: impl FnMut(SessionFolderChange) -> bool,
+) -> Result<(), CliError> {
+    let follow_request_kind = RouterRequestKind::FollowSessionFolder {
+        server_reference: server_reference.to_string(),
+    };
+    let follow_exchange =
+        run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
+            let connection_closer = connection
+                .create_connection_closer()
+                .map_err(build_ipc_unavailable_error)?;
+            if !register_connection_closer(connection_closer) {
+                return Ok(Some(()));
+            }
+            let Some((mut response_reader, mut request_writer)) =
+                send_router_hello(connection, router_endpoint, None)?
+            else {
+                return Ok(None);
+            };
+            if let Err(ipc_error) = send_router_request(&mut request_writer, &follow_request_kind) {
+                return find_failure_before_hello_answer(ipc_error, None);
+            }
+            if receive_router_hello_answer(&mut response_reader, None)?.is_none() {
+                return Ok(None);
+            }
+            loop {
+                match receive_router_result(&mut response_reader, None)? {
+                    RouterResult::SessionFolderChanged(session_folder_change) => {
+                        if !take_change(session_folder_change) {
+                            return Ok(Some(()));
+                        }
+                    }
+                    RouterResult::Error(refusal) => {
+                        return Err(CliError::IpcUnavailable {
+                            detail: refusal.message,
+                        });
+                    }
+                    unexpected_result => {
+                        return Err(talk::ROUTER_PEER_WORDS
+                            .build_unexpected_reply_error(&unexpected_result));
+                    }
+                }
+            }
+        })?;
+    match follow_exchange {
+        Some((_, follow_result)) => follow_result,
+        None => Ok(()),
     }
 }
 

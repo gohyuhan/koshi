@@ -92,6 +92,14 @@ pub fn is_tcp_peer_owned_by_current_user(peer_socket: &TcpStream) -> bool {
     }
 }
 
+/// Whether the peer of `peer_socket` is the system account, user id `0`. The
+/// kernel connects as this account. macOS only.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn is_unix_peer_owned_by_system_account(peer_socket: &std::os::unix::net::UnixStream) -> bool {
+    macos_adapter::read_unix_peer_user_id(peer_socket) == Some(0)
+}
+
 /// Whether the peer of `peer_socket` runs as the current user. Unix only.
 #[cfg(unix)]
 #[must_use]
@@ -900,6 +908,15 @@ mod macos_adapter {
     pub(super) fn is_unix_peer_owned_by_current_user(
         peer_socket: &std::os::unix::net::UnixStream,
     ) -> bool {
+        // SAFETY: `geteuid` reads no memory and takes no arguments.
+        read_unix_peer_user_id(peer_socket) == Some(unsafe { libc::geteuid() })
+    }
+
+    /// The effective user id of the peer when it connected. `None` when the
+    /// socket reports none.
+    pub(super) fn read_unix_peer_user_id(
+        peer_socket: &std::os::unix::net::UnixStream,
+    ) -> Option<u32> {
         let mut peer_credentials = libc::xucred {
             cr_version: 0,
             cr_uid: 0,
@@ -917,8 +934,7 @@ mod macos_adapter {
                 &mut credentials_byte_count,
             )
         };
-        // SAFETY: `geteuid` reads no memory and takes no arguments.
-        getsockopt_result == 0 && peer_credentials.cr_uid == unsafe { libc::geteuid() }
+        (getsockopt_result == 0).then_some(peer_credentials.cr_uid)
     }
 
     pub(super) fn list_listening_tcp_ports_of_processes(

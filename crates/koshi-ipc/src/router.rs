@@ -7,7 +7,10 @@
 //! the router. An exchange is one
 //! [`RouterRequest`](crate::router::RouterRequest) and the
 //! [`RouterResponse`](crate::router::RouterResponse) answering it, framed by
-//! [`transport`](crate::transport) exactly like the session protocol.
+//! [`transport`](crate::transport) exactly like the session protocol. A
+//! [`FollowSessionFolder`](crate::router::RouterRequestKind::FollowSessionFolder)
+//! is answered once at once and once per change, until either end closes the
+//! connection.
 //!
 //! Every connection opens with
 //! [`Hello`](crate::router::RouterRequestKind::Hello), checked by
@@ -34,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::handshake::{GateWords, VersionGate};
 use crate::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use crate::remote_tokens::{TokenEntry, TokenScope};
+use crate::session_folder::{SessionFolderChange, WaitingEditAnswer, WaitingEditOutcome};
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
 /// The highest control-plane protocol version this build speaks, and the one
@@ -345,6 +349,28 @@ pub enum RouterRequestKind {
         /// The saved server, by name or address.
         server_reference: String,
     },
+    /// Report the session folder of one saved server now and after each change,
+    /// until either end closes the connection. The connection takes no request
+    /// after this one. While it is open, it counts as one terminal attached to
+    /// the server, and the folder does not unmount when idle.
+    FollowSessionFolder {
+        /// The saved server, by name or address.
+        server_reference: String,
+    },
+    /// Apply a person's answer to one edit that waits in the session folder of
+    /// one saved server.
+    AnswerWaitingEdit {
+        /// The saved server, by name or address.
+        server_reference: String,
+        /// The number of the edit's outbox entry.
+        entry_number: u64,
+        /// The file's path on the server, as the
+        /// [`WaitingEdit`](crate::session_folder::WaitingEdit) gave it. An
+        /// entry that names another path refuses the answer.
+        path_names: Vec<String>,
+        /// The answer.
+        waiting_edit_answer: WaitingEditAnswer,
+    },
 }
 
 impl RouterRequestKind {
@@ -381,6 +407,8 @@ impl RouterRequestKind {
             RouterRequestKind::CloseForward { .. } => "CloseForward",
             RouterRequestKind::OpenSessionFolder { .. } => "OpenSessionFolder",
             RouterRequestKind::CloseSessionFolder { .. } => "CloseSessionFolder",
+            RouterRequestKind::FollowSessionFolder { .. } => "FollowSessionFolder",
+            RouterRequestKind::AnswerWaitingEdit { .. } => "AnswerWaitingEdit",
         }
     }
 }
@@ -576,6 +604,11 @@ pub enum RouterResult {
     },
     /// Answers [`RouterRequestKind::CloseSessionFolder`]: the folder is unmounted.
     SessionFolderClosed,
+    /// Answers [`RouterRequestKind::FollowSessionFolder`], once at once and
+    /// once after each change.
+    SessionFolderChanged(SessionFolderChange),
+    /// Answers [`RouterRequestKind::AnswerWaitingEdit`]: the answer applied.
+    WaitingEditAnswered(WaitingEditOutcome),
     /// The request was refused.
     Error(IpcErrorPayload),
 }
@@ -791,6 +824,8 @@ impl WireVariants for RouterRequestKind {
         "CloseForward",
         "OpenSessionFolder",
         "CloseSessionFolder",
+        "FollowSessionFolder",
+        "AnswerWaitingEdit",
     ];
 }
 
@@ -821,6 +856,8 @@ impl WireVariants for RouterResult {
         "ForwardsClosed",
         "SessionFolderOpened",
         "SessionFolderClosed",
+        "SessionFolderChanged",
+        "WaitingEditAnswered",
         "Error",
     ];
 }
@@ -845,6 +882,8 @@ impl WireName for RouterResult {
             RouterResult::ForwardsClosed { .. } => "ForwardsClosed",
             RouterResult::SessionFolderOpened { .. } => "SessionFolderOpened",
             RouterResult::SessionFolderClosed => "SessionFolderClosed",
+            RouterResult::SessionFolderChanged(_) => "SessionFolderChanged",
+            RouterResult::WaitingEditAnswered(_) => "WaitingEditAnswered",
             RouterResult::Error(_) => "Error",
         }
     }

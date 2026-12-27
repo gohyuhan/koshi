@@ -9,7 +9,7 @@ mod common;
 
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use koshi_link::file_service_client::{
     dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
 };
 
+use common::session_folder_desk::{path_names_of, write_file};
 use common::{
     build_short_test_directory, connect_to_router, create_session, grant_device_access,
     resolve_log_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
@@ -162,54 +163,6 @@ fn dial(
         &test_session.certificate_fingerprint,
         connection_token,
     )
-}
-
-/// The path names of `path` from its root.
-fn path_names_of(path: &Path) -> Vec<String> {
-    let (parent_path, final_name) = match (path.parent(), path.file_name()) {
-        (Some(parent_path), Some(final_name)) => (
-            parent_path.to_path_buf(),
-            Some(final_name.to_string_lossy().into_owned()),
-        ),
-        _ => (path.to_path_buf(), None),
-    };
-    let canonical_parent_path = std::fs::canonicalize(&parent_path).unwrap_or(parent_path);
-    let mut path_names = component_names_of(&canonical_parent_path);
-    if let Some(final_name) = final_name {
-        path_names.push(final_name);
-    }
-    path_names
-}
-
-/// The stored names of `path`'s components, from a canonical path.
-fn component_names_of(path: &Path) -> Vec<String> {
-    let mut path_names: Vec<String> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix_component) => {
-                let prefix_text = prefix_component.as_os_str().to_string_lossy();
-                let drive_text = prefix_text.strip_prefix("\\\\?\\").unwrap_or(&prefix_text);
-                let mut drive_text_chars = drive_text.chars();
-                if let (Some(drive_letter), Some(':')) =
-                    (drive_text_chars.next(), drive_text_chars.next())
-                {
-                    if drive_text_chars.next().is_none() {
-                        path_names.push(drive_letter.to_ascii_uppercase().to_string());
-                    }
-                }
-            }
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => path_names.push("..".to_string()),
-            Component::Normal(name) => {
-                path_names.push(name.to_string_lossy().into_owned());
-            }
-        }
-    }
-    path_names
-}
-
-fn write_file(path: &Path, content_bytes: &[u8]) {
-    std::fs::write(path, content_bytes).expect("the test file writes");
 }
 
 /// Poll calls on `connection` until one ends with a connection error.
@@ -1026,6 +979,7 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
     assert_eq!(listed_folders.len(), 1);
     assert_eq!(listed_folders[0].folder_path_names, folder_names);
     let watch_number = listed_folders[0]
+        .folder
         .change_watch_number
         .expect("the listing carries a watch number");
     write_file(&folder_path.join("made.txt"), b"hi");
@@ -1039,6 +993,7 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
             entry_name,
             change_kind,
             attributes,
+            ..
         } = record
         {
             if entry_name == "made.txt" && change_kind == EntryChangeKind::Created {

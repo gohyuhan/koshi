@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use koshi_ipc::file_service::{
     read_file_service_record_with_cap, validate_path_names, write_file_service_record,
     FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, FileServiceStreamKind, MAX_CALL_RECORD_BYTE_COUNT,
+    FileServiceRefusal, FileServiceStreamKind, FolderWatchState, MAX_CALL_RECORD_BYTE_COUNT,
     MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
@@ -239,17 +239,14 @@ fn dispatch_call(
             },
         ),
         FileServiceCall::ReadAttributes { path_names } => {
-            let (entry_name, attributes) = read_entry_attributes(path_names)?;
-            write_answer(
-                stream_socket,
-                &FileServiceAnswer::Attributes {
-                    entry_name,
-                    attributes,
-                },
-            )
+            let answer = answer_read_attributes_call(server, path_names)?;
+            write_answer(stream_socket, &answer)
         }
-        FileServiceCall::ListFolder { path_names } => {
-            match serve_list_folder_call(server, path_names, stream_socket) {
+        FileServiceCall::ListFolder {
+            path_names,
+            maximum_entry_count,
+        } => {
+            match serve_list_folder_call(server, path_names, *maximum_entry_count, stream_socket) {
                 ListServeOutcome::Answered | ListServeOutcome::StreamEnded => Ok(()),
                 ListServeOutcome::Refused(refusal) => Err(refusal),
             }
@@ -429,6 +426,38 @@ fn resolve_entry_path(path_names: &[String]) -> Result<ResolvedEntryPath, FileSe
     }
 }
 
+/// Open the folder that holds the entry at `path_names`, for traversal, and
+/// answer it with its stored names. A root answers itself. The entry itself
+/// can be missing.
+///
+/// # Errors
+/// The errors of [`resolve_entry_path`] for the folder.
+fn open_parent_folder(path_names: &[String]) -> Result<(Vec<String>, File), FileServiceRefusal> {
+    let drive_letter = validate_path_names(path_names, has_drive_roots())?;
+    let folder_path_names = parent_path_names(path_names);
+    #[cfg(unix)]
+    {
+        let _ = drive_letter;
+        let folder_file = open_searched_folder_unix(&folder_path_names)?;
+        Ok((folder_path_names, folder_file))
+    }
+    #[cfg(windows)]
+    {
+        let drive_letter = drive_letter.ok_or(FileServiceRefusal::InvalidName)?;
+        let folder_file = open_searched_folder_windows(drive_letter, &folder_path_names[1..])?;
+        let mut stored_path_names = folder_path_names;
+        stored_path_names[0] = drive_letter.to_string();
+        Ok((stored_path_names, folder_file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (drive_letter, folder_path_names);
+        Err(FileServiceRefusal::IoError {
+            error_detail: "no folder open on this platform".to_string(),
+        })
+    }
+}
+
 /// The parent name list of `path_names`. The root is its own parent on a
 /// drive machine; the empty list is its own parent on a one-root
 /// machine.
@@ -546,36 +575,33 @@ fn refuse_for_open_error(open_error: &io::Error) -> FileServiceRefusal {
 /// Walk `path_names` from a held root handle. Unix only.
 #[cfg(unix)]
 fn resolve_entry_path_unix(path_names: &[String]) -> Result<ResolvedEntryPath, FileServiceRefusal> {
-    let root_access = if path_names.is_empty() {
-        libc::O_RDONLY
-    } else {
-        FOLDER_SEARCH_ACCESS
-    };
-    let root_folder = open_root_folder(root_access)?;
-    if path_names.is_empty() {
+    let Some((final_name, middle_path_names)) = path_names.split_last() else {
         return Ok(ResolvedEntryPath {
-            parent_folder: root_folder,
+            parent_folder: open_root_folder(libc::O_RDONLY)?,
             stored_path_names: Vec::new(),
             entry_name: None,
         });
-    }
-    let (middle_path_names, final_path_names) = path_names.split_at(path_names.len() - 1);
-    let final_name = &final_path_names[0];
-    let mut current_folder = root_folder;
-    let mut stored_path_names: Vec<String> = Vec::new();
-    for middle_name in middle_path_names {
-        check_stored_name_unix(&current_folder, middle_name)?;
-        current_folder =
-            open_child_folder_unix(&current_folder, middle_name, FOLDER_SEARCH_ACCESS)?;
-        stored_path_names.push(middle_name.clone());
-    }
-    check_stored_name_unix(&current_folder, final_name)?;
-    stored_path_names.push(final_name.clone());
+    };
+    let parent_folder = open_searched_folder_unix(middle_path_names)?;
+    check_stored_name_unix(&parent_folder, final_name)?;
     Ok(ResolvedEntryPath {
-        parent_folder: current_folder,
-        stored_path_names,
+        parent_folder,
+        stored_path_names: path_names.to_vec(),
         entry_name: Some(final_name.clone()),
     })
+}
+
+/// Open the folder at `folder_path_names` for traversal, from a held root
+/// handle, confirming the stored name at every level. Unix only.
+#[cfg(unix)]
+fn open_searched_folder_unix(folder_path_names: &[String]) -> Result<File, FileServiceRefusal> {
+    let mut current_folder = open_root_folder(FOLDER_SEARCH_ACCESS)?;
+    for folder_name in folder_path_names {
+        check_stored_name_unix(&current_folder, folder_name)?;
+        current_folder =
+            open_child_folder_unix(&current_folder, folder_name, FOLDER_SEARCH_ACCESS)?;
+    }
+    Ok(current_folder)
 }
 
 /// Confirm that `requested_name` in `parent_folder` is the stored
@@ -966,9 +992,9 @@ fn resolve_entry_path_windows(
     let Some(drive_letter) = drive_letter else {
         return Err(FileServiceRefusal::InvalidName);
     };
-    let root_folder = open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES)?;
     let mut stored_path_names = vec![drive_letter.to_string()];
-    if path_names.len() == 1 {
+    let Some((final_name, middle_path_names)) = path_names[1..].split_last() else {
+        let root_folder = open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES)?;
         let entry_handle = root_folder.try_clone().map_err(map_io_error_to_refusal)?;
         return Ok(ResolvedEntryPath {
             parent_folder: root_folder,
@@ -976,27 +1002,35 @@ fn resolve_entry_path_windows(
             entry_name: None,
             entry_handle,
         });
-    }
-    let (middle_path_names, final_path_names) = path_names[1..].split_at(path_names.len() - 2);
-    let final_name = &final_path_names[0];
-    let mut current_folder = root_folder;
-    for middle_name in middle_path_names {
-        let child_folder =
-            open_child_folder_windows(&current_folder, middle_name, FILE_READ_ATTRIBUTES)?;
-        check_stored_name_of_handle(&child_folder, middle_name)?;
-        current_folder = child_folder;
-        stored_path_names.push(middle_name.clone());
-    }
+    };
+    let parent_folder = open_searched_folder_windows(drive_letter, middle_path_names)?;
     let entry_handle =
-        open_relative_to_folder(&current_folder, final_name, false, FILE_READ_ATTRIBUTES)?;
+        open_relative_to_folder(&parent_folder, final_name, false, FILE_READ_ATTRIBUTES)?;
     check_stored_name_of_handle(&entry_handle, final_name)?;
-    stored_path_names.push(final_name.clone());
+    stored_path_names.extend_from_slice(&path_names[1..]);
     Ok(ResolvedEntryPath {
-        parent_folder: current_folder,
+        parent_folder,
         stored_path_names,
         entry_name: Some(final_name.clone()),
         entry_handle,
     })
+}
+
+/// Open the folder that `folder_names` names under the root of
+/// `drive_letter`, confirming the stored name at every level. Windows only.
+#[cfg(windows)]
+fn open_searched_folder_windows(
+    drive_letter: char,
+    folder_names: &[String],
+) -> Result<File, FileServiceRefusal> {
+    let mut current_folder = open_drive_root_folder(drive_letter, FILE_READ_ATTRIBUTES)?;
+    for folder_name in folder_names {
+        let child_folder =
+            open_child_folder_windows(&current_folder, folder_name, FILE_READ_ATTRIBUTES)?;
+        check_stored_name_of_handle(&child_folder, folder_name)?;
+        current_folder = child_folder;
+    }
+    Ok(current_folder)
 }
 
 /// Open a child folder with `desired_access` relative to `parent_folder`.
@@ -1776,6 +1810,70 @@ fn read_entry_attributes(
     Ok((entry_name, entry_stat.attributes()))
 }
 
+/// The attributes of one open folder.
+///
+/// # Errors
+/// The mapped refusal of the read failure.
+fn read_open_folder_attributes(
+    folder_file: &File,
+) -> Result<FileServiceAttributes, FileServiceRefusal> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let unix_entry_stat =
+            stat_held_folder(folder_file.as_raw_fd()).map_err(map_io_error_to_refusal)?;
+        Ok(entry_stat_from_unix_stat(&unix_entry_stat).attributes())
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_entry_stat_of_file(folder_file)?.attributes())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = folder_file;
+        Err(FileServiceRefusal::IoError {
+            error_detail: "no entry stat on this platform".to_string(),
+        })
+    }
+}
+
+/// Answer one `ReadAttributes` call. The call watches the entry's folder for
+/// the connection, reads the folder's own attributes, then reads the entry. A
+/// root is its own folder.
+///
+/// # Errors
+/// The errors of [`resolve_entry_path`]. A missing entry in a folder that
+/// stands answers `EntryAbsent` instead of an error.
+fn answer_read_attributes_call(
+    server: &FileServiceCallServer,
+    path_names: &[String],
+) -> Result<FileServiceAnswer, FileServiceRefusal> {
+    let (folder_path_names, folder_file) = open_parent_folder(path_names)?;
+    let watch_registry = &server.watch_registry;
+    let change_watch_number = watch_registry
+        .add_folder_watches(
+            server,
+            &[(folder_path_names, &folder_file)],
+            watch_registry.take_listing_start_sequence(),
+        )
+        .first()
+        .copied()
+        .flatten();
+    let parent_folder = FolderWatchState {
+        folder_attributes: read_open_folder_attributes(&folder_file)?,
+        change_watch_number,
+    };
+    match read_entry_attributes(path_names) {
+        Ok((entry_name, attributes)) => Ok(FileServiceAnswer::Attributes {
+            entry_name,
+            attributes,
+            parent_folder: Some(Box::new(parent_folder)),
+        }),
+        Err(FileServiceRefusal::NotFound) => Ok(FileServiceAnswer::EntryAbsent { parent_folder }),
+        Err(refusal) => Err(refusal),
+    }
+}
+
 /// One outcome of reading one folder entry.
 #[derive(Debug)]
 enum FolderEntryOutcome {
@@ -2225,17 +2323,25 @@ enum ListServeOutcome {
 ///
 /// # Behaviour by state
 /// - The path names no folder: `NotFolder`, before any record.
+/// - The folder holds more than `maximum_entry_count` entries:
+///   `TooManyEntries`, before any watch and any record.
 /// - A subfolder cannot be opened or fits not: it is absent from the
 ///   answer. Its own first listing answers for it.
 fn serve_list_folder_call(
     server: &FileServiceCallServer,
     path_names: &[String],
+    maximum_entry_count: Option<u64>,
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
     let (folder_path_names, folder_file) = match open_listed_folder(path_names) {
         Ok(listed_folder) => listed_folder,
         Err(refusal) => return ListServeOutcome::Refused(refusal),
     };
+    if maximum_entry_count.is_some_and(|entry_count| {
+        has_more_entries(&watch::build_watch_path(&folder_path_names), entry_count)
+    }) {
+        return ListServeOutcome::Refused(FileServiceRefusal::TooManyEntries);
+    }
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
         && server.is_recently_listed(&parent_path_names(&folder_path_names));
@@ -2250,12 +2356,18 @@ fn serve_list_folder_call(
         .first()
         .copied()
         .flatten();
-    let entry_iterator = match read_folder_entries(folder_file) {
-        Ok(entry_iterator) => entry_iterator,
+    let opened_listing = read_open_folder_attributes(&folder_file)
+        .and_then(|folder_attributes| Ok((folder_attributes, read_folder_entries(folder_file)?)));
+    let (folder_attributes, entry_iterator) = match opened_listing {
+        Ok(opened_listing) => opened_listing,
         Err(refusal) => {
-            watch_registry.remove_folder_watch(server, &folder_path_names, requested_watch_number);
+            watch_registry.end_folder_watch(server, &folder_path_names, requested_watch_number);
             return ListServeOutcome::Refused(refusal);
         }
+    };
+    let requested_folder = FolderWatchState {
+        folder_attributes,
+        change_watch_number: requested_watch_number,
     };
     let mut folders_to_list = VecDeque::new();
     let mut remaining_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
@@ -2267,7 +2379,7 @@ fn serve_list_folder_call(
         &mut remaining_entry_count,
     )
     .is_err()
-        || write_folder_listed(stream_socket, &folder_path_names, requested_watch_number).is_err()
+        || write_folder_listed(stream_socket, &folder_path_names, requested_folder).is_err()
     {
         return ListServeOutcome::StreamEnded;
     }
@@ -2296,19 +2408,19 @@ fn serve_list_folder_call(
         for ((stored_names, subfolder_file), subfolder_watch_number) in
             opened_folders.into_iter().zip(batch_watch_numbers)
         {
-            let collected_entries = read_folder_entries(subfolder_file).map(|subfolder_entries| {
-                subfolder_entries
-                    .take(remaining_entry_count + 1)
-                    .collect::<Result<Vec<_>, _>>()
-            });
-            let entries = match collected_entries {
-                Ok(Ok(entries)) if entries.len() <= remaining_entry_count => entries,
+            let collected_folder =
+                read_open_folder_attributes(&subfolder_file).and_then(|folder_attributes| {
+                    let entries = read_folder_entries(subfolder_file)?
+                        .take(remaining_entry_count + 1)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((folder_attributes, entries))
+                });
+            let (folder_attributes, entries) = match collected_folder {
+                Ok(collected_folder) if collected_folder.1.len() <= remaining_entry_count => {
+                    collected_folder
+                }
                 _ => {
-                    watch_registry.remove_folder_watch(
-                        server,
-                        &stored_names,
-                        subfolder_watch_number,
-                    );
+                    watch_registry.end_folder_watch(server, &stored_names, subfolder_watch_number);
                     continue;
                 }
             };
@@ -2331,8 +2443,15 @@ fn serve_list_folder_call(
                 &mut unbudgeted_entry_count,
             )
             .is_err()
-                || write_folder_listed(stream_socket, &stored_names, subfolder_watch_number)
-                    .is_err()
+                || write_folder_listed(
+                    stream_socket,
+                    &stored_names,
+                    FolderWatchState {
+                        folder_attributes,
+                        change_watch_number: subfolder_watch_number,
+                    },
+                )
+                .is_err()
             {
                 return ListServeOutcome::StreamEnded;
             }
@@ -2349,15 +2468,24 @@ fn serve_list_folder_call(
 fn write_folder_listed(
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],
-    change_watch_number: Option<u64>,
+    folder: FolderWatchState,
 ) -> Result<(), FileServiceRefusal> {
     write_answer(
         stream_socket,
         &FileServiceAnswer::FolderListed {
             folder_path_names: folder_path_names.to_vec(),
-            change_watch_number,
+            folder,
         },
     )
+}
+
+/// Whether the folder at `folder_path` holds more than `entry_count` names.
+/// Reads at most `entry_count` + 1 names and no attributes. A folder that
+/// cannot be read answers `false`.
+fn has_more_entries(folder_path: &Path, entry_count: u64) -> bool {
+    let entry_count = usize::try_from(entry_count).unwrap_or(usize::MAX);
+    std::fs::read_dir(folder_path)
+        .is_ok_and(|mut folder_entries| folder_entries.nth(entry_count).is_some())
 }
 
 /// Open one folder for listing through its stored names, following no

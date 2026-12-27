@@ -201,6 +201,216 @@ fn answer_router_connection(
     router_request.request_kind
 }
 
+/// The state of a folder with no waiting edit, mounted at `mount_path`.
+fn build_test_folder_change(mount_path: &str) -> SessionFolderChange {
+    SessionFolderChange {
+        mount_path: Some(PathBuf::from(mount_path)),
+        waiting_edits: Vec::new(),
+        is_server_reachable: true,
+        folder_event: None,
+    }
+}
+
+/// Bind the router's address in `runtime_directory` and serve one follow:
+/// answer the Hello, answer the request behind it with each of
+/// `follow_results`, then hang up when `should_hang_up`, and wait for the
+/// caller to hang up otherwise. Hands back the kind of the request behind the
+/// Hello.
+fn spawn_followed_router(
+    runtime_directory: &Path,
+    follow_results: Vec<RouterResult>,
+    should_hang_up: bool,
+) -> JoinHandle<RouterRequestKind> {
+    let router_listener = Listener::bind(&compute_router_socket_address(runtime_directory))
+        .expect("bind the stand-in router");
+    write_router_endpoint_file(runtime_directory, "secret");
+    std::thread::spawn(move || {
+        let mut router_connection = router_listener.accept().expect("accept the caller");
+        let hello_request: RouterRequest = router_connection.recv().expect("read the hello");
+        router_connection
+            .send(&RouterResponse {
+                request_id: Some(hello_request.request_id),
+                answer_result: build_hello_result("9.9.9"),
+            })
+            .expect("send the hello reply");
+        let follow_request: RouterRequest = router_connection.recv().expect("read the follow");
+        for answer_result in follow_results {
+            router_connection
+                .send(&RouterResponse {
+                    request_id: Some(follow_request.request_id),
+                    answer_result,
+                })
+                .expect("send the change");
+        }
+        if !should_hang_up {
+            close_connection_after_peer_hangs_up(router_connection);
+        }
+        follow_request.request_kind
+    })
+}
+
+/// What following `desk` gives, with the mount path of each change it took.
+/// The follow ends itself once it took `max_change_count` changes.
+fn follow_test_folder(
+    runtime_directory: &Path,
+    max_change_count: usize,
+) -> (Result<(), String>, Vec<Option<PathBuf>>) {
+    let mut taken_mount_paths = Vec::new();
+    let follow_result = follow_session_folder(
+        runtime_directory,
+        "desk",
+        |_| true,
+        |session_folder_change| {
+            taken_mount_paths.push(session_folder_change.mount_path);
+            taken_mount_paths.len() < max_change_count
+        },
+    );
+    (
+        follow_result.map_err(|follow_error| follow_error.to_string()),
+        taken_mount_paths,
+    )
+}
+
+#[test]
+fn a_follow_hands_over_every_change_until_the_router_hangs_up() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_thread = spawn_followed_router(
+        runtime_directory.path(),
+        vec![
+            RouterResult::SessionFolderChanged(build_test_folder_change("/a")),
+            RouterResult::SessionFolderChanged(build_test_folder_change("/b")),
+        ],
+        true,
+    );
+
+    let (follow_result, taken_mount_paths) = follow_test_folder(runtime_directory.path(), 9);
+
+    assert!(follow_result.is_err());
+    assert_eq!(
+        taken_mount_paths,
+        vec![Some(PathBuf::from("/a")), Some(PathBuf::from("/b"))]
+    );
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        RouterRequestKind::FollowSessionFolder {
+            server_reference: "desk".to_string()
+        }
+    );
+}
+
+#[test]
+fn a_follow_ends_and_hangs_up_once_its_caller_takes_no_more_changes() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_thread = spawn_followed_router(
+        runtime_directory.path(),
+        vec![RouterResult::SessionFolderChanged(
+            build_test_folder_change("/a"),
+        )],
+        false,
+    );
+
+    assert_eq!(
+        follow_test_folder(runtime_directory.path(), 1),
+        (Ok(()), vec![Some(PathBuf::from("/a"))])
+    );
+    router_thread.join().expect("the stand-in router exits");
+}
+
+#[test]
+fn a_refused_follow_and_an_answer_of_another_kind_end_the_follow_with_their_text() {
+    for (follow_answer, expected_text) in [
+        (
+            RouterResult::Error(IpcErrorPayload {
+                code: IpcErrorCode::RequestFailed,
+                message: "no saved server is named desk".to_string(),
+            }),
+            "no saved server is named desk",
+        ),
+        (
+            RouterResult::Restarting,
+            "the router answered with an unexpected Restarting reply",
+        ),
+    ] {
+        let runtime_directory = build_test_runtime_directory();
+        let router_thread =
+            spawn_followed_router(runtime_directory.path(), vec![follow_answer], false);
+        let (follow_result, taken_mount_paths) = follow_test_folder(runtime_directory.path(), 9);
+        let follow_error_text = follow_result.expect_err("the follow ends with an error");
+        assert!(
+            follow_error_text.contains(expected_text),
+            "{follow_error_text}"
+        );
+        assert_eq!(taken_mount_paths, Vec::new());
+        router_thread.join().expect("the stand-in router exits");
+    }
+}
+
+#[test]
+fn a_follow_with_no_router_running_takes_nothing_and_starts_none() {
+    let runtime_directory = build_test_runtime_directory();
+    assert_eq!(
+        follow_test_folder(runtime_directory.path(), 9),
+        (Ok(()), Vec::new())
+    );
+    assert!(!resolve_router_endpoint_path(runtime_directory.path()).exists());
+}
+
+#[test]
+fn a_closed_connection_ends_a_follow_that_waits_for_a_change() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_thread = spawn_followed_router(
+        runtime_directory.path(),
+        vec![RouterResult::SessionFolderChanged(
+            build_test_folder_change("/a"),
+        )],
+        false,
+    );
+    let (closer_sender, closer_receiver) = std::sync::mpsc::channel();
+    let (change_sender, change_receiver) = std::sync::mpsc::channel();
+    let followed_directory = runtime_directory.path().to_path_buf();
+    let follow_thread = std::thread::spawn(move || {
+        follow_session_folder(
+            &followed_directory,
+            "desk",
+            |connection_closer| closer_sender.send(connection_closer).is_ok(),
+            |session_folder_change| change_sender.send(session_folder_change).is_ok(),
+        )
+        .is_err()
+    });
+    change_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the follow takes the first change");
+
+    closer_receiver
+        .recv()
+        .expect("the follow registers its connection")
+        .close();
+
+    assert!(follow_thread.join().expect("the follow thread ends"));
+    router_thread.join().expect("the stand-in router exits");
+}
+
+#[test]
+fn a_follow_whose_caller_ended_first_sends_nothing() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_socket_address = compute_router_socket_address(runtime_directory.path());
+    let router_listener = Listener::bind(&router_socket_address).expect("bind the stand-in router");
+    write_router_endpoint_file(runtime_directory.path(), "secret");
+    let router_thread = std::thread::spawn(move || {
+        let mut router_connection = router_listener.accept().expect("accept the caller");
+        router_connection.recv::<RouterRequest>().is_err()
+    });
+
+    let follow_result =
+        follow_session_folder(runtime_directory.path(), "desk", |_| false, |_| true);
+
+    assert_eq!(
+        follow_result.map_err(|follow_error| follow_error.to_string()),
+        Ok(())
+    );
+    assert!(router_thread.join().expect("the stand-in router exits"));
+}
+
 #[test]
 fn an_answer_comes_back_exactly_as_the_router_sent_it() {
     let runtime_directory = build_test_runtime_directory();

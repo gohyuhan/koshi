@@ -659,6 +659,10 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
                 },
             ],
         },
+        FileServiceCall::ListFolder {
+            path_names: name_list(&["home"]),
+            maximum_entry_count: Some(2048),
+        },
         FileServiceCall::CreateFile {
             path_names: name_list(&["a.txt"]),
             unix_mode: 0o666,
@@ -705,18 +709,46 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
 
 #[test]
 fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
+    let attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 3,
+        file_version: "v1".into(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 0,
+        entry_identity_key: "identity-1".to_string(),
+    };
     let answers = vec![
+        FileServiceAnswer::Attributes {
+            entry_name: "a.txt".into(),
+            attributes: attributes.clone(),
+            parent_folder: Some(Box::new(FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: Some(3),
+            })),
+        },
+        FileServiceAnswer::EntryAbsent {
+            parent_folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: None,
+            },
+        },
         FileServiceAnswer::Saved {
             new_version: "v2".into(),
         },
         FileServiceAnswer::Deleted,
         FileServiceAnswer::FolderListed {
             folder_path_names: name_list(&["home"]),
-            change_watch_number: Some(7),
+            folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: Some(7),
+            },
         },
         FileServiceAnswer::FolderListed {
             folder_path_names: name_list(&["home"]),
-            change_watch_number: None,
+            folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: None,
+            },
         },
     ];
     for answer in answers {
@@ -727,6 +759,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
         assert_eq!(back, answer);
     }
     let refusals = vec![
+        FileServiceRefusal::TooManyEntries,
         FileServiceRefusal::Exists,
         FileServiceRefusal::NotEmpty,
         FileServiceRefusal::CrossDevice,
@@ -754,14 +787,6 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             read_file_service_record(&mut Cursor::new(bytes)).expect("read");
         assert_eq!(back, answer);
     }
-    let attributes = FileServiceAttributes {
-        entry_kind: FileEntryKind::RegularFile,
-        file_length_bytes: 3,
-        file_version: "v1".into(),
-        unix_mode: 0o644,
-        modified_time_unix_ns: 0,
-        entry_identity_key: "identity-1".to_string(),
-    };
     let records = vec![
         FileServiceWatchRecord::EntryChanged {
             watch_number: 7,
@@ -769,6 +794,12 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "a.txt".into(),
             change_kind: EntryChangeKind::Created,
             attributes: Some(attributes.clone()),
+            folder_attributes: Some(attributes.clone()),
+        },
+        FileServiceWatchRecord::FolderChanged {
+            watch_number: 7,
+            folder_path_names: name_list(&["home"]),
+            folder_attributes: Some(attributes.clone()),
         },
         FileServiceWatchRecord::EntryChanged {
             watch_number: 7,
@@ -776,6 +807,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "a.txt".into(),
             change_kind: EntryChangeKind::Removed,
             attributes: None,
+            folder_attributes: None,
         },
         FileServiceWatchRecord::WatchEnded {
             watch_number: 7,
@@ -803,6 +835,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "x".into(),
             change_kind: kind,
             attributes: None,
+            folder_attributes: None,
         };
         let mut bytes: Vec<u8> = Vec::new();
         write_file_service_record(&mut bytes, &record).expect("write");

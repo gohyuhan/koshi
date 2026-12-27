@@ -227,7 +227,7 @@ fn listing_rejects_a_duplicate_folder() {
             &mut wire,
             &FileServiceAnswer::FolderListed {
                 folder_path_names: vec![],
-                change_watch_number: None,
+                folder: make_unwatched_folder(),
             },
         )
         .unwrap();
@@ -236,6 +236,13 @@ fn listing_rejects_a_duplicate_folder() {
         read_listing(wire.as_slice(), &[]).err(),
         Some(malformed_answer("invalid or repeated listed folder"))
     );
+}
+
+fn make_unwatched_folder() -> FolderWatchState {
+    FolderWatchState {
+        folder_attributes: listed_entry(String::new()).attributes,
+        change_watch_number: None,
+    }
 }
 
 fn listed_entry(entry_name: String) -> FileServiceEntry {
@@ -291,7 +298,7 @@ fn listing_accepts_a_requested_folder_larger_than_the_subtree_limit() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -309,7 +316,7 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -324,7 +331,7 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: subfolder_names,
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -356,7 +363,7 @@ fn listing_accepts_a_drive_root_answer_with_a_canonical_drive_letter() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: drive_path_names.clone(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();

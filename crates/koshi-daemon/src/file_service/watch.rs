@@ -86,12 +86,17 @@ pub(crate) struct FileServiceWatchRegistry {
 }
 
 /// One queued change of one connection.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QueuedChange {
     Entry {
         watch_number: u64,
         folder_path_names: Vec<String>,
         entry_name: String,
         change_kind: EntryChangeKind,
+    },
+    Folder {
+        watch_number: u64,
+        folder_path_names: Vec<String>,
     },
     WatchEnded {
         watch_number: u64,
@@ -131,10 +136,24 @@ impl ConnectionChangeQueue {
             .unwrap_or_else(|poison_error| poison_error.into_inner())
     }
 
-    /// Queue one change. A full queue clears and reads lost.
+    /// Queue one change. A full queue clears and reads lost. A content or
+    /// attribute change equal to the last queued one adds nothing: the entry
+    /// is read when the record of the queued change is sent.
     fn push_change(&self, queued_change: QueuedChange) {
         let mut queue_state = self.lock_queue();
         if queue_state.is_ended {
+            return;
+        }
+        let is_name_change = matches!(
+            queued_change,
+            QueuedChange::Entry {
+                change_kind: EntryChangeKind::Created
+                    | EntryChangeKind::Removed
+                    | EntryChangeKind::Renamed,
+                ..
+            }
+        );
+        if !is_name_change && queue_state.queued_changes.back() == Some(&queued_change) {
             return;
         }
         if queue_state.queued_changes.len() >= MAX_QUEUED_CHANGE_COUNT {
@@ -987,11 +1006,11 @@ impl FileServiceWatchRegistry {
         }
     }
 
-    /// Remove this connection's watch number on one folder. The system
-    /// watch goes when no connection holds the folder any more. A
-    /// `watch_number` that no longer stands on the folder removes
-    /// nothing.
-    pub(crate) fn remove_folder_watch(
+    /// Remove this connection's watch number on one folder, and queue
+    /// `WatchEnded` to the connection. The system watch goes when no
+    /// connection holds the folder any more. A `watch_number` that no
+    /// longer stands on the folder removes nothing.
+    pub(crate) fn end_folder_watch(
         &self,
         server: &FileServiceCallServer,
         folder_path_names: &[String],
@@ -1008,13 +1027,14 @@ impl FileServiceWatchRegistry {
             }
         };
         let mut locked_registry = self.lock_registry();
-        if !locked_registry
+        let Some(change_queue) = locked_registry
             .registry_state
             .change_queue_by_connection_number
-            .contains_key(&connection_number)
-        {
+            .get(&connection_number)
+            .cloned()
+        else {
             return;
-        }
+        };
         let Some(folder_watch) = locked_registry
             .registry_state
             .folder_watch_by_folder_names
@@ -1031,9 +1051,15 @@ impl FileServiceWatchRegistry {
                 return;
             }
         }
-        folder_watch
+        if let Some(ended_watch_number) = folder_watch
             .watch_number_by_connection_number
-            .remove(&connection_number);
+            .remove(&connection_number)
+        {
+            change_queue.push_change(QueuedChange::WatchEnded {
+                watch_number: ended_watch_number,
+                folder_path_names: folder_path_names.to_vec(),
+            });
+        }
         if !folder_watch.watch_number_by_connection_number.is_empty() {
             return;
         }
@@ -1068,11 +1094,40 @@ impl FileServiceWatchRegistry {
         }
     }
 
+    /// Queue one change to every connection that watches the folder at
+    /// `watch_path`. `build_change` takes the connection's watch number and
+    /// the folder's names. The caller holds the registry lock.
+    fn queue_folder_change_locked(
+        registry_state: &WatchRegistryState,
+        watch_path: &Path,
+        build_change: impl Fn(u64, Vec<String>) -> QueuedChange,
+    ) {
+        let Some(folder_path_names) = registry_state.folder_names_by_watch_path.get(watch_path)
+        else {
+            return;
+        };
+        let Some(folder_watch) = registry_state
+            .folder_watch_by_folder_names
+            .get(folder_path_names)
+        else {
+            return;
+        };
+        for (connection_number, watch_number) in &folder_watch.watch_number_by_connection_number {
+            if let Some(change_queue) = registry_state
+                .change_queue_by_connection_number
+                .get(connection_number)
+            {
+                change_queue.push_change(build_change(*watch_number, folder_path_names.clone()));
+            }
+        }
+    }
+
     /// Handle one drained raw event under the registry lock. An error
     /// or a rescan event marks every queue lost. An event on path P
     /// is an `EntryChanged` on the watch of parent(P), when one
-    /// stands. A remove or a rename of a watched folder itself then
-    /// ends its folder watch.
+    /// stands. A content or attribute event on a watched folder itself is a
+    /// `FolderChanged` on its own watch. A remove or a rename of a watched
+    /// folder itself then ends its folder watch.
     fn handle_raw_event(&self, event_result: notify::Result<Event>) {
         let event = match event_result {
             Ok(event) if event.flag() != Some(Flag::Rescan) => event,
@@ -1090,41 +1145,29 @@ impl FileServiceWatchRegistry {
                         .file_name()
                         .and_then(|entry_name| entry_name.to_str()),
                 ) {
-                    if let Some(folder_path_names) = locked_registry
-                        .registry_state
-                        .folder_names_by_watch_path
-                        .get(parent_path)
-                        .cloned()
-                    {
-                        let ended_changes: Vec<(u64, u64)> = locked_registry
-                            .registry_state
-                            .folder_watch_by_folder_names
-                            .get(&folder_path_names)
-                            .map(|folder_watch| {
-                                folder_watch
-                                    .watch_number_by_connection_number
-                                    .iter()
-                                    .map(|(connection_number, watch_number)| {
-                                        (*connection_number, *watch_number)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for (connection_number, watch_number) in ended_changes {
-                            if let Some(change_queue) = locked_registry
-                                .registry_state
-                                .change_queue_by_connection_number
-                                .get(&connection_number)
-                            {
-                                change_queue.push_change(QueuedChange::Entry {
-                                    watch_number,
-                                    folder_path_names: folder_path_names.clone(),
-                                    entry_name: entry_name.to_string(),
-                                    change_kind,
-                                });
-                            }
-                        }
-                    }
+                    Self::queue_folder_change_locked(
+                        &locked_registry.registry_state,
+                        parent_path,
+                        |watch_number, folder_path_names| QueuedChange::Entry {
+                            watch_number,
+                            folder_path_names,
+                            entry_name: entry_name.to_string(),
+                            change_kind,
+                        },
+                    );
+                }
+                if matches!(
+                    change_kind,
+                    EntryChangeKind::ContentChanged | EntryChangeKind::AttributesChanged
+                ) {
+                    Self::queue_folder_change_locked(
+                        &locked_registry.registry_state,
+                        event_path,
+                        |watch_number, folder_path_names| QueuedChange::Folder {
+                            watch_number,
+                            folder_path_names,
+                        },
+                    );
                 }
             }
             let should_end_folder_watch = matches!(
@@ -1364,10 +1407,19 @@ fn run_watch_writer(
                 change_kind,
             }) => FileServiceWatchRecord::EntryChanged {
                 watch_number,
+                folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
                 attributes: read_entry_attributes_for_watch(&folder_path_names, &entry_name),
                 folder_path_names,
                 entry_name,
                 change_kind,
+            },
+            Some(QueuedChange::Folder {
+                watch_number,
+                folder_path_names,
+            }) => FileServiceWatchRecord::FolderChanged {
+                watch_number,
+                folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
+                folder_path_names,
             },
             Some(QueuedChange::WatchEnded {
                 watch_number,
@@ -1382,6 +1434,11 @@ fn run_watch_writer(
             return;
         }
     }
+}
+
+fn read_folder_attributes_for_watch(folder_path_names: &[String]) -> Option<FileServiceAttributes> {
+    let resolved = resolve_entry_path(folder_path_names).ok()?;
+    Some(stat_entry(&resolved).ok()?.attributes())
 }
 
 fn read_entry_attributes_for_watch(

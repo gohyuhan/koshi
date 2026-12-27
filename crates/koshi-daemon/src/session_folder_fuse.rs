@@ -1,14 +1,19 @@
 //! The Linux FUSE file system over one `SessionFolder`.
+//!
+//! One thread repeats each change of the session machine on the mount, and the
+//! system raises its change events for those calls. The file system knows that
+//! thread by the thread id of a request, answers it from what the folder shows
+//! and sends nothing to the session machine.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,10 +26,14 @@ use fuser::{
 };
 use koshi_ipc::file_service::{
     CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
-    FileServiceWatchRecord,
 };
 
-use crate::session_folder::{SessionFolder, SessionFolderError};
+use crate::session_folder::{
+    FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
+};
+use crate::session_folder_change_replay::{
+    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, to_c_name,
+};
 
 const ENTRY_TTL: Duration = Duration::from_secs(1);
 const ROOT_INODE: u64 = 1;
@@ -84,7 +93,10 @@ impl MountedSessionFolder {
         Ok(koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor })
     }
 
-    /// Unmount from outside the FUSE thread, then let the session end.
+    /// Unmount from outside the FUSE threads, then wait for them. With
+    /// `is_forced`, the folder leaves its path while an app holds a file of
+    /// it. The FUSE threads then end once the app closes that file, and this
+    /// does not wait for them.
     pub fn unmount_with_system_command(&mut self, is_forced: bool) -> io::Result<()> {
         if self.background.is_none() && self.fuse_descriptor.is_none() {
             return Ok(());
@@ -98,11 +110,21 @@ impl MountedSessionFolder {
                 "fusermount3 exited with {command_status}"
             )));
         }
-        if let Some(background) = self.background.take() {
-            background.join()?;
-        }
         self.fuse_descriptor = None;
-        Ok(())
+        let Some(background) = self.background.take() else {
+            return Ok(());
+        };
+        if !is_forced {
+            return background.join();
+        }
+        std::thread::Builder::new()
+            .name("koshi-session-folder-end".to_string())
+            .spawn(move || {
+                if let Err(end_error) = background.join() {
+                    tracing::warn!(%end_error, "a session folder ended with an error");
+                }
+            })
+            .map(|_| ())
     }
 
     /// Wait for the watch thread after the session folder closed its watch
@@ -156,7 +178,7 @@ impl std::fmt::Display for SessionFolderMountError {
             Self::RootAttributes(error) => {
                 write!(
                     formatter,
-                    "the session folder root could not be read: {error:?}"
+                    "the session folder root could not be read: {error}"
                 )
             }
             Self::AlreadyMounted => write!(formatter, "the session folder is already mounted"),
@@ -166,9 +188,21 @@ impl std::fmt::Display for SessionFolderMountError {
 
 impl std::error::Error for SessionFolderMountError {}
 
-/// Detach a mount left by the previous router process.
+/// List the session folder mounts under `session_folders_directory`.
+pub fn list_mounted_session_folder_paths(
+    session_folders_directory: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo")?;
+    let mut mount_paths = parse_koshi_mount_paths(&mountinfo_text);
+    mount_paths.retain(|mount_path| mount_path.starts_with(session_folders_directory));
+    Ok(mount_paths)
+}
+
+/// Detach the session folder mount at `mount_path` that the previous router
+/// process left. A path that holds no such mount changes nothing.
 pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
-    if !is_mount_point(mount_path)? {
+    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo")?;
+    if !parse_koshi_mount_paths(&mountinfo_text).contains(&mount_path.to_path_buf()) {
         return Ok(());
     }
     let command_status = std::process::Command::new("fusermount3")
@@ -184,18 +218,25 @@ pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn is_mount_point(mount_path: &Path) -> io::Result<bool> {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    let mount_path_bytes = mount_path.as_os_str().as_bytes();
-    for mountinfo_line in mountinfo.lines() {
-        let Some(mount_point_field) = mountinfo_line.split_whitespace().nth(4) else {
-            continue;
-        };
-        if decode_mountinfo_path(mount_point_field).as_slice() == mount_path_bytes {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The mount paths of the FUSE mounts of koshi in `mountinfo_text`, the text
+/// of `/proc/self/mountinfo`. A line of another file system type gives nothing.
+///
+/// Example: `92 28 0:55 / /home/user/koshi/desk rw,nodev - fuse.koshi koshi rw`
+/// gives `/home/user/koshi/desk`.
+fn parse_koshi_mount_paths(mountinfo_text: &str) -> Vec<PathBuf> {
+    mountinfo_text
+        .lines()
+        .filter_map(|mountinfo_line| {
+            let (mount_fields, file_system_fields) = mountinfo_line.split_once(" - ")?;
+            if file_system_fields.split(' ').next() != Some("fuse.koshi") {
+                return None;
+            }
+            let mount_point_field = mount_fields.split(' ').nth(4)?;
+            Some(PathBuf::from(OsString::from_vec(decode_mountinfo_path(
+                mount_point_field,
+            ))))
+        })
+        .collect()
 }
 
 fn decode_mountinfo_path(mount_point_field: &str) -> Vec<u8> {
@@ -241,7 +282,7 @@ pub fn has_fusermount3() -> bool {
 pub fn mount_session_folder(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
-    watch_records: Receiver<FileServiceWatchRecord>,
+    changes: Receiver<SessionMachineChange>,
 ) -> Result<MountedSessionFolder, SessionFolderMountError> {
     if !has_fusermount3() {
         return Err(SessionFolderMountError::MissingFusermount3);
@@ -265,8 +306,10 @@ pub fn mount_session_folder(
     }
     koshi_paths::ensure_private_directory(&unlinked_file_directory)
         .map_err(SessionFolderMountError::Mount)?;
+    let change_replay = Arc::new(ChangeReplay::default());
     let file_system = SessionFolderFileSystem {
         folder: Arc::clone(&session_folder),
+        change_replay: Arc::clone(&change_replay),
         directory_entries_by_handle: Mutex::new(HashMap::new()),
         next_directory_handle: AtomicU64::new(1),
         file_handles_by_id: Mutex::new(HashMap::new()),
@@ -297,10 +340,17 @@ pub fn mount_session_folder(
     let background = session.spawn().map_err(SessionFolderMountError::Mount)?;
     session_folder.note_mounted(std::time::Instant::now());
     let watch_folder = Arc::clone(&session_folder);
+    let watch_mount_path = mount_path.clone();
     let watch_thread = std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_watch_loop(watch_folder, notifier, watch_records);
+            run_watch_loop(
+                &watch_folder,
+                &watch_mount_path,
+                &change_replay,
+                &notifier,
+                changes,
+            );
         })
         .map_err(SessionFolderMountError::Mount)?;
     Ok(MountedSessionFolder {
@@ -313,32 +363,209 @@ pub fn mount_session_folder(
     })
 }
 
+/// What the thread of [`run_watch_loop`] does now.
+#[derive(Default)]
+struct ChangeReplay {
+    /// The id of the thread, as a FUSE request names it. `0` before it starts.
+    thread_id: AtomicU32,
+    /// The entry whose name the thread sees as it was before the change.
+    replayed_entry: Mutex<Option<ReplayedEntry>>,
+}
+
+/// An entry as the replay thread sees it while it makes or removes the entry.
+#[derive(Clone)]
+struct ReplayedEntry {
+    parent_entry_id: u64,
+    entry_name: String,
+    /// `None` before the thread makes the entry.
+    shown_entry: Option<FoundEntry>,
+}
+
+impl ChangeReplay {
+    fn is_replay_request(&self, request: &Request) -> bool {
+        request.pid() == self.thread_id.load(Ordering::SeqCst)
+    }
+
+    /// The replayed entry, for a request of the replay thread.
+    fn find_replayed_entry(&self, request: &Request) -> Option<ReplayedEntry> {
+        if !self.is_replay_request(request) {
+            return None;
+        }
+        self.lock_replayed_entry().clone()
+    }
+
+    /// Run `replay_call` with `replayed_entry` standing until it ends.
+    fn run_with_entry(
+        &self,
+        replayed_entry: ReplayedEntry,
+        replay_call: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        *self.lock_replayed_entry() = Some(replayed_entry);
+        let call_result = replay_call();
+        *self.lock_replayed_entry() = None;
+        call_result
+    }
+
+    fn lock_replayed_entry(&self) -> std::sync::MutexGuard<'_, Option<ReplayedEntry>> {
+        self.replayed_entry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Repeat each of `changes` on the mount, in their order, until the sender of
+/// the changes is gone. A change whose calls fail raises no event.
 fn run_watch_loop(
-    folder: Arc<SessionFolder>,
-    notifier: Notifier,
-    watch_records: Receiver<FileServiceWatchRecord>,
+    folder: &SessionFolder,
+    mount_path: &Path,
+    change_replay: &ChangeReplay,
+    notifier: &Notifier,
+    changes: Receiver<SessionMachineChange>,
 ) {
-    while let Ok(watch_record) = watch_records.recv() {
-        match watch_record {
-            FileServiceWatchRecord::EntryChanged {
-                folder_path_names,
-                entry_name,
-                ..
-            } => {
-                let mut path_names = folder_path_names;
-                path_names.push(entry_name);
-                if let Some(entry_id) = folder.known_entry_id_for_path(&path_names) {
-                    let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
-                }
-            }
-            FileServiceWatchRecord::WatchEnded { .. } => {
-                let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
-            }
-            FileServiceWatchRecord::WatchesLost => {
-                let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
-            }
+    // SAFETY: gettid has no preconditions. A thread id is above 0.
+    let thread_id = unsafe { libc::gettid() } as u32;
+    change_replay.thread_id.store(thread_id, Ordering::SeqCst);
+    while let Ok(change) = changes.recv() {
+        if let Some(entry_id) = folder.known_entry_id_for_path(&change.build_path_names()) {
+            let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
+        }
+        if let Err(replay_error) = replay_change(folder, mount_path, change_replay, &change) {
+            tracing::debug!(%replay_error, "a change on the session machine raised no change event");
         }
     }
+}
+
+/// Repeat `change` on the mount:
+///
+/// - A new file, folder or link: make it. A name that the system knows
+///   already is as for new bytes or new attributes.
+/// - New bytes: set the file to the length it has, or as for new attributes
+///   when the file does not open for writing.
+/// - New attributes: set the entry to the times it has.
+/// - A removed entry: delete it.
+fn replay_change(
+    folder: &SessionFolder,
+    mount_path: &Path,
+    change_replay: &ChangeReplay,
+    change: &SessionMachineChange,
+) -> io::Result<()> {
+    let folder_descriptor = open_replay_folder(mount_path, &change.folder_path_names)?;
+    let entry_name = &change.entry_name;
+    let build_replayed_entry = |shown_entry| -> io::Result<ReplayedEntry> {
+        Ok(ReplayedEntry {
+            parent_entry_id: read_entry_metadata(&folder_descriptor)?.ino(),
+            entry_name: entry_name.clone(),
+            shown_entry,
+        })
+    };
+    match &change.change_kind {
+        SessionMachineChangeKind::Created { entry_kind } => {
+            let create_result = change_replay.run_with_entry(build_replayed_entry(None)?, || {
+                create_entry(&folder_descriptor, entry_name, *entry_kind)
+            });
+            if create_result.is_ok() {
+                return Ok(());
+            }
+            match entry_kind {
+                FileEntryKind::RegularFile => set_present_length(&folder_descriptor, entry_name),
+                _ => set_present_times(&folder_descriptor, entry_name),
+            }
+        }
+        SessionMachineChangeKind::ContentChanged => {
+            set_present_length(&folder_descriptor, entry_name)
+                .or_else(|_| set_present_times(&folder_descriptor, entry_name))
+        }
+        SessionMachineChangeKind::AttributesChanged => {
+            set_present_times(&folder_descriptor, entry_name)
+        }
+        SessionMachineChangeKind::Removed { last_attributes } => {
+            let mut replayed_entry = build_replayed_entry(None)?;
+            let entry_id = *folder
+                .assign_listed_entry_ids(
+                    replayed_entry.parent_entry_id,
+                    std::slice::from_ref(entry_name),
+                )
+                .map_err(io::Error::other)?
+                .first()
+                .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
+            replayed_entry.shown_entry = Some(FoundEntry {
+                entry_id,
+                attributes: last_attributes.clone(),
+            });
+            let is_folder = last_attributes.entry_kind == FileEntryKind::Directory;
+            change_replay.run_with_entry(replayed_entry, || {
+                remove_replay_entry(&folder_descriptor, entry_name, is_folder)
+            })
+        }
+    }
+}
+
+/// Make the file, folder or link `entry_name`.
+///
+/// # Errors
+/// `Unsupported` for an entry of another kind, and the error of the call.
+fn create_entry(
+    folder_descriptor: &OwnedFd,
+    entry_name: &str,
+    entry_kind: FileEntryKind,
+) -> io::Result<()> {
+    let c_name = to_c_name(entry_name)?;
+    match entry_kind {
+        FileEntryKind::RegularFile => {
+            let created_file = open_replay_entry(
+                folder_descriptor,
+                entry_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            )?;
+            created_file.set_len(created_file.metadata()?.len())
+        }
+        // SAFETY: the descriptor is open and the name is NUL-terminated.
+        FileEntryKind::Directory => check_call(unsafe {
+            libc::mkdirat(folder_descriptor.as_raw_fd(), c_name.as_ptr(), 0o700)
+        }),
+        // SAFETY: the descriptor is open, and the target and the name are
+        // NUL-terminated.
+        FileEntryKind::SymbolicLink => check_call(unsafe {
+            libc::symlinkat(
+                c".".as_ptr(),
+                folder_descriptor.as_raw_fd(),
+                c_name.as_ptr(),
+            )
+        }),
+        _ => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+/// Set the file `entry_name` to the length it has.
+fn set_present_length(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
+    let changed_file = open_replay_entry(folder_descriptor, entry_name, libc::O_WRONLY)?;
+    changed_file.set_len(changed_file.metadata()?.len())
+}
+
+/// Set the entry `entry_name` to the modification time it has. A link is not
+/// followed.
+fn set_present_times(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
+    let entry = open_replay_entry(folder_descriptor, entry_name, libc::O_PATH)?;
+    let metadata = entry.metadata()?;
+    let modified_time = libc::timespec {
+        tv_sec: metadata.mtime(),
+        tv_nsec: metadata.mtime_nsec(),
+    };
+    let entry_name = to_c_name(entry_name)?;
+    // SAFETY: the descriptor is open, the name is NUL-terminated, and the
+    // times are two values.
+    check_call(unsafe {
+        libc::utimensat(
+            folder_descriptor.as_raw_fd(),
+            entry_name.as_ptr(),
+            [modified_time; 2].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })
+}
+
+fn read_entry_metadata(entry_descriptor: &OwnedFd) -> io::Result<fs::Metadata> {
+    fs::File::from(entry_descriptor.try_clone()?).metadata()
 }
 
 #[derive(Clone)]
@@ -415,6 +642,7 @@ struct OpenFileHandle {
 
 struct SessionFolderFileSystem {
     folder: Arc<SessionFolder>,
+    change_replay: Arc<ChangeReplay>,
     directory_entries_by_handle: Mutex<HashMap<u64, Vec<DirectoryReplyEntry>>>,
     next_directory_handle: AtomicU64,
     file_handles_by_id: Mutex<HashMap<u64, OpenFileHandle>>,
@@ -706,7 +934,7 @@ impl Filesystem for SessionFolderFileSystem {
         Ok(())
     }
 
-    fn lookup(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -714,6 +942,23 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
+        let replayed_entry = self
+            .change_replay
+            .find_replayed_entry(request)
+            .filter(|replayed| {
+                replayed.parent_entry_id == parent.0 && replayed.entry_name == entry_name
+            });
+        if let Some(replayed_entry) = replayed_entry {
+            match replayed_entry.shown_entry {
+                Some(shown) => reply.entry(
+                    &Duration::ZERO,
+                    &file_attr(shown.entry_id, &shown.attributes),
+                    Generation(0),
+                ),
+                None => reply.error(Errno::ENOENT),
+            }
+            return;
+        }
         match self.folder.lookup_entry(parent.0, &entry_name) {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
@@ -724,7 +969,16 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn getattr(&self, _request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let shown_entry = self
+            .change_replay
+            .find_replayed_entry(request)
+            .and_then(|replayed| replayed.shown_entry)
+            .filter(|shown| shown.entry_id == ino.0);
+        if let Some(shown_entry) = shown_entry {
+            reply.attr(&Duration::ZERO, &file_attr(ino.0, &shown_entry.attributes));
+            return;
+        }
         if let Some(contents) = fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
             let file_length_bytes = match contents
                 .lock()
@@ -755,7 +1009,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn setattr(
         &self,
-        _request: &Request,
+        request: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -772,6 +1026,13 @@ impl Filesystem for SessionFolderFileSystem {
         should_kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        if self.change_replay.is_replay_request(request) {
+            match self.read_file_attributes(ino.0) {
+                Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
+                Err(errno) => reply.error(errno),
+            }
+            return;
+        }
         let has_unsupported_attribute = mode.is_some()
             || uid.is_some()
             || gid.is_some()
@@ -876,7 +1137,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn mkdir(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -892,7 +1153,12 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         let unix_mode = (mode & !umask) & 0o777;
-        match self.folder.create_folder(parent.0, &entry_name, unix_mode) {
+        let make_result = if self.change_replay.is_replay_request(request) {
+            self.folder.lookup_entry(parent.0, &entry_name)
+        } else {
+            self.folder.create_folder(parent.0, &entry_name, unix_mode)
+        };
+        match make_result {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
                 &file_attr(found.entry_id, &found.attributes),
@@ -902,7 +1168,7 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn unlink(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -910,6 +1176,10 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
+        if self.change_replay.is_replay_request(request) {
+            reply.ok();
+            return;
+        }
         match self.folder.lookup_entry(parent.0, &entry_name) {
             Ok(found) => {
                 let contents = match self.capture_open_file_contents(found.entry_id) {
@@ -919,7 +1189,7 @@ impl Filesystem for SessionFolderFileSystem {
                         return;
                     }
                 };
-                match self.folder.delete_entry(found.entry_id) {
+                match self.folder.delete_entry(found.entry_id, None) {
                     Ok(()) => {
                         self.mark_open_handles_unlinked(found.entry_id, contents);
                         reply.ok();
@@ -931,7 +1201,7 @@ impl Filesystem for SessionFolderFileSystem {
         }
     }
 
-    fn rmdir(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -939,6 +1209,10 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
+        if self.change_replay.is_replay_request(request) {
+            reply.ok();
+            return;
+        }
         match self.folder.lookup_entry(parent.0, &entry_name) {
             Ok(found) => {
                 if !matches!(found.attributes.entry_kind, FileEntryKind::Directory) {
@@ -952,7 +1226,7 @@ impl Filesystem for SessionFolderFileSystem {
                         return;
                     }
                 };
-                match self.folder.delete_entry(found.entry_id) {
+                match self.folder.delete_entry(found.entry_id, None) {
                     Ok(()) => {
                         self.mark_open_handles_unlinked(found.entry_id, contents);
                         reply.ok();
@@ -966,7 +1240,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn symlink(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
@@ -1004,7 +1278,12 @@ impl Filesystem for SessionFolderFileSystem {
                     .collect(),
             }
         };
-        match self.folder.create_link(parent.0, &entry_name, &link_target) {
+        let make_result = if self.change_replay.is_replay_request(request) {
+            self.folder.lookup_entry(parent.0, &entry_name)
+        } else {
+            self.folder.create_link(parent.0, &entry_name, &link_target)
+        };
+        match make_result {
             Ok(found) => reply.entry(
                 &ENTRY_TTL,
                 &file_attr(found.entry_id, &found.attributes),
@@ -1069,7 +1348,7 @@ impl Filesystem for SessionFolderFileSystem {
                 };
                 match self
                     .folder
-                    .rename_entry(found.entry_id, newparent.0, &new_entry_name)
+                    .rename_entry(found.entry_id, newparent.0, &new_entry_name, None)
                 {
                     Ok(_) => {
                         if let Some(replaced_entry_id) = replaced_entry_id {
@@ -1179,13 +1458,13 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn flush(
         &self,
-        _request: &Request,
+        request: &Request,
         ino: INodeNo,
         fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        if self.unlinked_contents(fh).is_some() {
+        if self.change_replay.is_replay_request(request) || self.unlinked_contents(fh).is_some() {
             reply.ok();
             return;
         }
@@ -1337,7 +1616,7 @@ impl Filesystem for SessionFolderFileSystem {
 
     fn create(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -1355,7 +1634,12 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         let unix_mode = (mode & !umask) & 0o777;
-        match self.folder.create_file(parent.0, &entry_name, unix_mode) {
+        let make_result = if self.change_replay.is_replay_request(request) {
+            self.folder.lookup_entry(parent.0, &entry_name)
+        } else {
+            self.folder.create_file(parent.0, &entry_name, unix_mode)
+        };
+        match make_result {
             Ok(found) => {
                 let file_handle =
                     self.register_file_handle(found.entry_id, found.attributes.clone());

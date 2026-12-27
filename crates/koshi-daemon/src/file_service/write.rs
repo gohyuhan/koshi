@@ -1327,7 +1327,8 @@ fn apply_prepared_commit(
 }
 
 /// Write each staging range at its offset in `target_file`, set its
-/// length, and sync it.
+/// length, and sync it. On Windows, closing `target_file` then leaves its
+/// last write time as the sync set it.
 fn apply_in_place_ranges(
     target_file: &mut File,
     staging_file: &mut File,
@@ -1346,7 +1347,45 @@ fn apply_in_place_ranges(
         staging_offset_byte_count += written_range.byte_count;
     }
     target_file.set_len(file_length_bytes)?;
-    target_file.sync_all()
+    target_file.sync_all()?;
+    #[cfg(windows)]
+    keep_last_write_time_at_close(target_file)?;
+    Ok(())
+}
+
+/// Tell the file system not to set the last write time of `written_file`
+/// again through this handle. FAT32 sets that time a second time when a
+/// handle that wrote closes. `written_file` needs `FILE_WRITE_ATTRIBUTES`.
+///
+/// # Errors
+/// The operating system error of `SetFileTime`.
+#[cfg(windows)]
+fn keep_last_write_time_at_close(written_file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+
+    // `SetFileTime` reads this value as "do not update this time through this
+    // handle".
+    let kept_file_time = FILETIME {
+        dwLowDateTime: u32::MAX,
+        dwHighDateTime: u32::MAX,
+    };
+    // SAFETY: the handle is open for as long as `written_file` lives. The two
+    // null pointers name times that stay, and `kept_file_time` outlives the
+    // call.
+    let is_time_kept = unsafe {
+        SetFileTime(
+            written_file.as_raw_handle(),
+            std::ptr::null(),
+            std::ptr::null(),
+            &raw const kept_file_time,
+        )
+    };
+    if is_time_kept == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
@@ -1354,6 +1393,7 @@ fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
         Ok((entry_name, attributes)) => CallServeOutcome::Answered(FileServiceAnswer::Attributes {
             entry_name,
             attributes,
+            parent_folder: None,
         }),
         Err(refusal) => CallServeOutcome::Refused(refusal),
     }

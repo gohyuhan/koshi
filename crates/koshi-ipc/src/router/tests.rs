@@ -731,6 +731,15 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         RouterRequestKind::CloseSessionFolder {
             server_reference: String::new(),
         },
+        RouterRequestKind::FollowSessionFolder {
+            server_reference: String::new(),
+        },
+        RouterRequestKind::AnswerWaitingEdit {
+            server_reference: String::new(),
+            entry_number: 1,
+            path_names: Vec::new(),
+            waiting_edit_answer: crate::session_folder::WaitingEditAnswer::Send,
+        },
     ];
     let results = [
         (
@@ -823,6 +832,19 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             "SessionFolderOpened",
         ),
         (RouterResult::SessionFolderClosed, "SessionFolderClosed"),
+        (
+            RouterResult::SessionFolderChanged(crate::session_folder::SessionFolderChange {
+                mount_path: None,
+                waiting_edits: Vec::new(),
+                is_server_reachable: true,
+                folder_event: None,
+            }),
+            "SessionFolderChanged",
+        ),
+        (
+            RouterResult::WaitingEditAnswered(crate::session_folder::WaitingEditOutcome::Applied),
+            "WaitingEditAnswered",
+        ),
         (
             RouterResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::MalformedRequest,

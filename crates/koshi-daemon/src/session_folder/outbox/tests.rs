@@ -63,8 +63,15 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
     assert_eq!(summaries[0].entry_number, entry_number);
     assert_eq!(summaries[0].outbox_state, OutboxEntryState::NeedsChoice);
 
+    let outbox_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::NeedsChoice)
+        .expect("the entry claims");
     assert!(outbox
-        .set_entry_state_if_revision(entry_number, revision, OutboxEntryState::ChangedOnDesk)
+        .set_claimed_entry_state_if_revision(
+            outbox_claim,
+            revision,
+            OutboxEntryState::ChangedOnDesk
+        )
         .expect("the state changes"));
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert_eq!(snapshot.meta.outbox_state, OutboxEntryState::ChangedOnDesk);
@@ -442,6 +449,66 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
 }
 
 #[test]
+fn an_entry_that_shows_its_new_state_can_be_claimed_at_once() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox =
+        std::sync::Arc::new(Outbox::open(temp_directory.path()).expect("the outbox opens"));
+    let (entry_number, revision) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    let send_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the send claims the entry");
+    let answering_outbox = std::sync::Arc::clone(&outbox);
+    let answer_thread = std::thread::spawn(move || {
+        while answering_outbox.list_entries()[0].outbox_state != OutboxEntryState::ChangedOnDesk {
+            std::hint::spin_loop();
+        }
+        answering_outbox
+            .claim_entry(entry_number, &OutboxEntryState::ChangedOnDesk)
+            .is_ok()
+    });
+    assert!(outbox
+        .set_claimed_entry_state_if_revision(send_claim, revision, OutboxEntryState::ChangedOnDesk)
+        .expect("the state changes"));
+    assert!(answer_thread.join().expect("the answer thread ends"));
+}
+
+#[test]
+fn a_wait_for_a_claim_end_ends_with_the_claim_a_wake_or_its_deadline() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox =
+        std::sync::Arc::new(Outbox::open(temp_directory.path()).expect("the outbox opens"));
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    let send_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the claim stands");
+    let first_count = outbox.read_claim_end_count();
+    assert!(!outbox.wait_for_claim_end(first_count, Some(Instant::now())));
+    let start_waiter = |seen_claim_end_count| {
+        let waiting_outbox = std::sync::Arc::clone(&outbox);
+        std::thread::spawn(move || waiting_outbox.wait_for_claim_end(seen_claim_end_count, None))
+    };
+
+    let claim_waiter = start_waiter(first_count);
+    drop(send_claim);
+    assert!(claim_waiter.join().expect("the waiter ends"));
+
+    let close_waiter = start_waiter(outbox.read_claim_end_count());
+    outbox.wake_claim_waiters();
+    assert!(close_waiter.join().expect("the waiter ends"));
+    assert!(outbox.wait_for_claim_end(first_count, None));
+}
+
+#[test]
 fn remove_entry_refuses_while_a_send_is_claimed() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
@@ -451,7 +518,9 @@ fn remove_entry_refuses_while_a_send_is_claimed() {
             OutboxEntryState::WaitingToSend,
         )
         .expect("the entry lands");
-    let send_claim = outbox.claim_send(entry_number).expect("the claim stands");
+    let send_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the claim stands");
     match outbox.remove_entry(entry_number) {
         Err(OutboxError::Sending) => {}
         other => panic!("expected Sending, got {other:?}"),
@@ -478,7 +547,9 @@ fn remove_entry_succeeds_after_the_send_claim_drops() {
             OutboxEntryState::WaitingToSend,
         )
         .expect("the entry lands");
-    let send_claim = outbox.claim_send(entry_number).expect("the claim stands");
+    let send_claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the claim stands");
     drop(send_claim);
     outbox
         .remove_entry(entry_number)
@@ -496,7 +567,7 @@ fn remove_entry_succeeds_after_the_send_claim_drops() {
 }
 
 #[test]
-fn claim_send_refuses_a_removed_entry() {
+fn claim_entry_refuses_a_removed_entry() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
     let (entry_number, _) = outbox
@@ -508,14 +579,14 @@ fn claim_send_refuses_a_removed_entry() {
     outbox
         .remove_entry(entry_number)
         .expect("the entry discards");
-    match outbox.claim_send(entry_number) {
+    match outbox.claim_entry(entry_number, &OutboxEntryState::WaitingToSend) {
         Err(OutboxError::NotFound) => {}
         _ => panic!("expected NotFound"),
     }
 }
 
 #[test]
-fn claim_send_refuses_a_needs_choice_entry() {
+fn claim_entry_refuses_another_state() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
     let (entry_number, _) = outbox
@@ -524,12 +595,10 @@ fn claim_send_refuses_a_needs_choice_entry() {
             OutboxEntryState::NeedsChoice,
         )
         .expect("the entry lands");
-    match outbox.claim_send(entry_number) {
-        Err(OutboxError::WrongState { current_state }) => {
-            assert_eq!(current_state, OutboxEntryState::NeedsChoice);
-        }
-        _ => panic!("expected WrongState"),
-    }
+    assert!(matches!(
+        outbox.claim_entry(entry_number, &OutboxEntryState::WaitingToSend),
+        Err(OutboxError::WrongState)
+    ));
 }
 
 #[test]
@@ -580,12 +649,10 @@ fn send_answer_refuses_a_too_large_refusal() {
             too_large_state.clone(),
         )
         .expect("the entry lands");
-    match outbox.mark_entry_waiting_to_send(entry_number) {
-        Err(OutboxError::WrongState { current_state }) => {
-            assert_eq!(current_state, too_large_state);
-        }
-        other => panic!("expected WrongState, got {other:?}"),
-    }
+    assert!(matches!(
+        outbox.mark_entry_waiting_to_send(entry_number),
+        Err(OutboxError::WrongState)
+    ));
     assert_eq!(
         outbox
             .snapshot(entry_number)
@@ -606,12 +673,10 @@ fn send_answer_refuses_changed_on_desk() {
             OutboxEntryState::ChangedOnDesk,
         )
         .expect("the entry lands");
-    match outbox.mark_entry_waiting_to_send(entry_number) {
-        Err(OutboxError::WrongState { current_state }) => {
-            assert_eq!(current_state, OutboxEntryState::ChangedOnDesk);
-        }
-        other => panic!("expected WrongState, got {other:?}"),
-    }
+    assert!(matches!(
+        outbox.mark_entry_waiting_to_send(entry_number),
+        Err(OutboxError::WrongState)
+    ));
     assert_eq!(
         outbox
             .snapshot(entry_number)
@@ -644,7 +709,10 @@ fn save_refusal_reason_describes_every_variant() {
             SaveRefusalReason::TooLargeForOneRequest,
             "the edit cannot fit in one file service request",
         ),
-        (SaveRefusalReason::OtherRefusal, "desk refused the save"),
+        (
+            SaveRefusalReason::OtherRefusal,
+            "the server refused the save",
+        ),
     ];
     for (refusal_reason, expected_text) in &cases {
         assert_eq!(refusal_reason.describe(), *expected_text);
@@ -704,7 +772,7 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
         .reserve_rename(&source_path, &destination_path)
         .expect("the rename reserves");
     assert!(matches!(
-        outbox.claim_send(source_entry),
+        outbox.claim_entry(source_entry, &OutboxEntryState::WaitingToSend),
         Err(OutboxError::Sending)
     ));
     assert!(matches!(
@@ -836,13 +904,15 @@ fn outbox_reservation_refuses_while_an_entry_claim_sends() {
             OutboxEntryState::WaitingToSend,
         )
         .expect("the entry lands");
-    let claim = outbox.claim_send(entry_number).expect("the entry claims");
+    let claim = outbox
+        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the entry claims");
     assert!(matches!(
         outbox.reserve_remove_subtree(&path),
         Err(OutboxError::Sending)
     ));
     assert!(matches!(
-        outbox.claim_send(entry_number),
+        outbox.claim_entry(entry_number, &OutboxEntryState::WaitingToSend),
         Err(OutboxError::Sending)
     ));
     drop(claim);

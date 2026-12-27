@@ -772,7 +772,7 @@ fn build_test_rejoin_claim() -> RejoinClaim {
 
 /// A session on this machine, which is the home every report test below uses
 /// unless it names the remote one.
-fn build_local_home() -> Home {
+pub(super) fn build_local_home() -> Home {
     Home::Local {
         runtime_directory: PathBuf::from("/tmp/koshi-test"),
         owner_user_id: None,
@@ -4265,6 +4265,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         can_find_pane_links: false,
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
+        session_folder_follow: None,
     }
 }
 
@@ -4307,6 +4308,7 @@ fn build_test_control_socket() -> TestControlSocket {
             can_find_pane_links: false,
             session_os_family: OsFamily::Posix,
             waiting_link_click: None,
+            session_folder_follow: None,
         },
     }
 }
@@ -13971,6 +13973,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         can_find_pane_links: false,
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
+        session_folder_follow: None,
     };
     let quit_started_at = Instant::now();
 

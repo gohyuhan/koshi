@@ -60,6 +60,22 @@ fn unmount_carried_mount_accepts_a_path_that_is_not_mounted() {
 }
 
 #[test]
+fn only_the_fuse_mounts_of_koshi_are_listed_with_their_decoded_paths() {
+    let mountinfo_text = "28 1 0:25 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+        92 28 0:55 / /home/user/koshi/desk rw,nodev - fuse.koshi koshi rw\n\
+        93 28 0:56 / /home/user/koshi/my\\040desk rw,nodev shared:7 master:1 - fuse.koshi koshi rw\n\
+        94 28 0:57 / /home/user/koshi/other rw,nodev - fuse.sshfs other: rw\n\
+        95 28 0:58 / /home/user/fuse.koshi rw - tmpfs tmpfs rw\n";
+    assert_eq!(
+        parse_koshi_mount_paths(mountinfo_text),
+        vec![
+            PathBuf::from("/home/user/koshi/desk"),
+            PathBuf::from("/home/user/koshi/my desk"),
+        ]
+    );
+}
+
+#[test]
 fn mountinfo_path_decodes_octal_escapes() {
     assert_eq!(
         decode_mountinfo_path("/home/user/koshi/my\\040folder"),

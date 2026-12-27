@@ -104,6 +104,10 @@ pub enum FileServiceCall {
     ListFolder {
         /// The folder's path: names from a root.
         path_names: Vec<String>,
+        /// The most entries the folder may hold. A folder with more
+        /// answers [`FileServiceRefusal::TooManyEntries`]. `None` lists a
+        /// folder of every size.
+        maximum_entry_count: Option<u64>,
     },
     /// Read one byte range of one regular file.
     ReadRange {
@@ -232,6 +236,15 @@ pub enum FileServiceAnswer {
         entry_name: String,
         /// The entry's attributes.
         attributes: FileServiceAttributes,
+        /// The folder that holds the entry. A root is its own folder. `None`
+        /// in the answer to every call but `ReadAttributes`.
+        parent_folder: Option<Box<FolderWatchState>>,
+    },
+    /// Answers `ReadAttributes` when the folder of the path stands and holds
+    /// no entry under the stored name.
+    EntryAbsent {
+        /// The folder that holds no such entry.
+        parent_folder: FolderWatchState,
     },
     /// One record of a `ListFolder` answer: at most
     /// [`MAX_LISTED_NAME_COUNT_PER_RECORD`] names of one folder across
@@ -251,11 +264,8 @@ pub enum FileServiceAnswer {
     FolderListed {
         /// The folder: names from a root.
         folder_path_names: Vec<String>,
-        /// The number of the change watch on the folder for this
-        /// connection. `None` when no watch stands, no watch
-        /// stream stands, the limit leaves no place, or the file
-        /// system is not trusted.
-        change_watch_number: Option<u64>,
+        /// The folder itself.
+        folder: FolderWatchState,
     },
     /// Closes a `ListFolder` answer.
     ListingEnd,
@@ -296,6 +306,20 @@ pub enum FileServiceAnswer {
     },
 }
 
+/// One folder that an answer about its entries names. The serving side
+/// installs the change watch first, then reads the folder's own attributes,
+/// then reads the entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderWatchState {
+    /// The folder's own attributes.
+    pub folder_attributes: FileServiceAttributes,
+    /// The number of the change watch on the folder for this
+    /// connection. `None` when no watch stands, no watch
+    /// stream stands, the limit leaves no place, or the file
+    /// system is not trusted.
+    pub change_watch_number: Option<u64>,
+}
+
 /// Why the serving side refused one call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileServiceRefusal {
@@ -308,6 +332,9 @@ pub enum FileServiceRefusal {
     NotFound,
     /// The path names no folder where a folder is required.
     NotFolder,
+    /// The folder holds more entries than `maximum_entry_count` of the
+    /// `ListFolder` call.
+    TooManyEntries,
     /// The path names no regular file where a regular file is required.
     NotRegularFile,
     /// The path names no symbolic link where a link is required.
@@ -382,6 +409,19 @@ pub enum FileServiceWatchRecord {
         /// The entry's attributes. `None` when the entry does not
         /// stand or cannot be read at the moment the router reads it.
         attributes: Option<FileServiceAttributes>,
+        /// The watched folder's own attributes, read before the entry's.
+        /// `None` when the folder cannot be read at that moment.
+        folder_attributes: Option<FileServiceAttributes>,
+    },
+    /// The attributes of a watched folder itself changed.
+    FolderChanged {
+        /// The watch number from the listing.
+        watch_number: u64,
+        /// The watched folder: names from a root.
+        folder_path_names: Vec<String>,
+        /// The folder's own attributes. `None` when the folder cannot be
+        /// read at the moment the router reads it.
+        folder_attributes: Option<FileServiceAttributes>,
     },
     /// The watch on one folder ended.
     WatchEnded {

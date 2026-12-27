@@ -72,6 +72,7 @@ use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
 use koshi_renderer::file_upload_card::FileUploadCardButton;
+use koshi_renderer::notification::WaitingEditChoice;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::region::solve_core_regions;
 use koshi_renderer::snapshot::{
@@ -593,6 +594,10 @@ pub struct Client {
     /// last took them, oldest first: the request number and the answer.
     queued_viewer_socket_answers: Vec<(u64, ViewerSocketAnswer)>,
     queued_clipboard_read_answers: Vec<(u64, ClipboardReadAnswer)>,
+    /// The answers to waiting edits of the session folder queued since the
+    /// attach loop last took them, oldest first: the entry number of the edit
+    /// and the choice.
+    queued_waiting_edit_answers: Vec<(u64, WaitingEditChoice)>,
     /// The answer to the question whether the server of this attachment may
     /// act on this machine, given since the attach loop last took it.
     answered_can_server_act_on_viewer: Option<bool>,
@@ -674,6 +679,7 @@ impl Client {
             queued_viewer_open_answers: Vec::new(),
             queued_viewer_socket_answers: Vec::new(),
             queued_clipboard_read_answers: Vec::new(),
+            queued_waiting_edit_answers: Vec::new(),
             answered_can_server_act_on_viewer: None,
             answered_should_open_clicked_file: None,
             reported_is_terminal_focused: None,
@@ -1896,6 +1902,19 @@ impl Client {
     #[must_use]
     pub fn get_client_config(&self) -> &ClientConfig {
         &self.client_config
+    }
+
+    /// The folder this viewer saves received files in: `download-folder`, else
+    /// the download folder of the OS
+    /// ([`koshi_paths::resolve_download_directory`]). `None` when neither is
+    /// set.
+    #[must_use]
+    pub(crate) fn find_download_directory(&self) -> Option<std::path::PathBuf> {
+        self.client_config
+            .file_transfer
+            .download_directory
+            .clone()
+            .or_else(koshi_paths::resolve_download_directory)
     }
 
     /// Record that the viewer shares `variable_name` with the remote server

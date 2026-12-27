@@ -283,6 +283,7 @@ mod pane_download;
 mod pane_link_click;
 mod paste_upload;
 mod remote_action_question;
+mod session_folder_follow;
 mod viewer_config_watch;
 mod viewer_open_request;
 mod viewer_socket_request;
@@ -2373,6 +2374,9 @@ enum Incoming {
         /// added.
         trust_failure_detail: Option<String>,
     },
+    /// What a thread of the session folder reported, boxed
+    /// ([`Uplink::handle_session_folder_report`]).
+    SessionFolder(Box<session_folder_follow::SessionFolderReport>),
     /// A session file that a person clicked did not open.
     ClickedFileOpenFailed {
         /// Why it did not open, for that person.
@@ -2628,6 +2632,9 @@ struct Uplink {
     /// mouse actions of a pass stay in the pile at the pass's end. A new
     /// connection starts with none.
     waiting_link_click: Option<pane_link_click::WaitingLinkClick>,
+    /// The session folder of the server, or `None` when this terminal follows
+    /// none. It lives across links.
+    session_folder_follow: Option<session_folder_follow::SessionFolderFollow>,
 }
 
 /// One item the writer thread writes: a numbered JSON request, or one viewer
@@ -4418,6 +4425,11 @@ fn attach_once(
         can_find_pane_links: client_origin.has_whole_machine_grant(),
         session_os_family,
         waiting_link_click: None,
+        session_folder_follow: session_folder_follow::start_session_folder_follow(
+            home,
+            client_origin,
+            &incoming_sender,
+        ),
     };
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     let saved_server = find_home_saved_server(home);
@@ -5399,6 +5411,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 Incoming::ClickedFileOpenFailed { failure_text } => {
                     pane_link_click::post_clicked_file_failure(client, &failure_text);
                 }
+                Incoming::SessionFolder(session_folder_report) => {
+                    uplink.handle_session_folder_report(client, *session_folder_report);
+                }
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
             }
@@ -5658,6 +5673,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         }
         uplink.note_session_name(last_mouse_frame.as_ref());
         uplink.apply_download_answers(client);
+        uplink.apply_waiting_edit_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
         if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
@@ -5787,6 +5803,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ImageOutputReady
         | Incoming::ViewerOpenFinished { .. }
         | Incoming::ClickedFileOpenFailed { .. }
+        | Incoming::SessionFolder(_)
         | Incoming::ViewerSocketFrame { .. }
         | Incoming::ViewerSocketLocalBytes { .. }
         | Incoming::ViewerSocketLocalEnded { .. }
@@ -7123,6 +7140,9 @@ fn run_without_link<B: Backend, W: Write>(
             }
             Incoming::ClickedFileOpenFailed { failure_text } => {
                 pane_link_click::post_clicked_file_failure(client, &failure_text);
+            }
+            Incoming::SessionFolder(session_folder_report) => {
+                uplink.handle_session_folder_report(client, *session_folder_report);
             }
             Incoming::PasteUpload(paste_upload_event) => {
                 uplink.handle_paste_upload_event(client, paste_upload_event);

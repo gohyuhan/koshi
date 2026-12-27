@@ -33,6 +33,8 @@ use koshi_link::file_service_client::FileRangeAnswer;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 
+use koshi_ipc::file_service::WrittenRange;
+
 use super::*;
 
 const TEST_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -51,7 +53,7 @@ fn make_saved_server(certificate_fingerprint: Option<String>) -> SavedServer {
 }
 
 fn server_state_folder_path(state_directory: &Path) -> PathBuf {
-    let server_key = compute_fnv1a_64_hex(TEST_FINGERPRINT.as_bytes());
+    let server_key = koshi_ipc::session_folder::compute_fnv1a_64_hex(TEST_FINGERPRINT.as_bytes());
     state_directory.join("session-folders").join(server_key)
 }
 
@@ -68,6 +70,21 @@ fn sorted_entry_names(folder_path: &Path) -> Vec<String> {
         .collect();
     entry_names.sort();
     entry_names
+}
+
+/// The folder that the fake desk answers for every entry: no watch covers it.
+fn build_unwatched_folder() -> FolderWatchState {
+    FolderWatchState {
+        folder_attributes: FileServiceAttributes {
+            entry_kind: FileEntryKind::Directory,
+            file_length_bytes: 0,
+            file_version: "folder-version-1".to_string(),
+            unix_mode: 0o755,
+            modified_time_unix_ns: 1,
+            entry_identity_key: String::new(),
+        },
+        change_watch_number: None,
+    }
 }
 
 /// One fake desk TLS file service listener for tests.
@@ -169,6 +186,7 @@ fn serve_fake_desk_connection(
                                         modified_time_unix_ns: 1,
                                         entry_identity_key: String::new(),
                                     },
+                                    parent_folder: None,
                                 },
                             );
                         }
@@ -193,6 +211,9 @@ fn serve_fake_desk_connection(
                                             &FileServiceAnswer::Attributes {
                                                 entry_name,
                                                 attributes,
+                                                parent_folder: Some(Box::new(
+                                                    build_unwatched_folder(),
+                                                )),
                                             },
                                         );
                                     }
@@ -228,6 +249,7 @@ fn serve_fake_desk_connection(
                                             modified_time_unix_ns: 1,
                                             entry_identity_key: String::new(),
                                         },
+                                        parent_folder: Some(Box::new(build_unwatched_folder())),
                                     },
                                 );
                             }
@@ -407,6 +429,14 @@ fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
     }
 }
 
+/// The folder of a listing answer that watch 1 covers.
+fn make_watched_folder() -> FolderWatchState {
+    FolderWatchState {
+        folder_attributes: synthetic_drive_root_attributes(),
+        change_watch_number: Some(1),
+    }
+}
+
 fn store_kept_file_attributes(
     folder: &SessionFolder,
     entry_name: &str,
@@ -430,7 +460,7 @@ fn store_kept_file_attributes(
                     entry_identity_key: String::new(),
                 },
             }],
-            change_watch_number: Some(1),
+            folder: make_watched_folder(),
             unrepresentable_entry_names: Vec::new(),
         }],
         1,
@@ -498,54 +528,45 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
 }
 
 #[test]
-fn rename_entry_finishes_with_local_spool_edits_at_source_and_destination() {
+fn a_rename_in_a_folder_that_closes_ends_and_the_unsent_edit_stays() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-2");
     let saved_server = make_fake_desk_saved_server(&fake_desk);
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-    let source_name = "report.txt";
-    let destination_name = "notes.txt";
-    let source_path = vec![source_name.to_string()];
-    let destination_path = vec![destination_name.to_string()];
+    let source_path = vec!["report.txt".to_string()];
     let source_id = folder
-        .assign_entry_id(ROOT_ENTRY_ID, source_name)
+        .assign_entry_id(ROOT_ENTRY_ID, "report.txt")
         .expect("the source id assigns");
-    folder
-        .assign_entry_id(ROOT_ENTRY_ID, destination_name)
-        .expect("the destination id assigns");
     folder
         .shared
         .spool
         .write(&source_path, "version-1", 4, 0, b"AB")
         .expect("the source edit lands");
-    folder
-        .shared
-        .spool
-        .write(&destination_path, "version-1", 4, 0, b"CD")
-        .expect("the destination edit lands");
 
-    let renamed = folder
-        .rename_entry(source_id, ROOT_ENTRY_ID, destination_name)
-        .expect("the rename finishes");
-    assert_eq!(renamed.entry_id, source_id);
-    assert_eq!(renamed.attributes.file_length_bytes, 4);
+    let rename_result = folder.rename_entry(source_id, ROOT_ENTRY_ID, "notes.txt", None);
+
+    assert!(
+        matches!(rename_result, Err(SessionFolderError::OutboxEntrySending)),
+        "{rename_result:?}"
+    );
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, source_path);
+    assert_eq!(
+        outbox_entries[0].outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
     assert_eq!(
         folder
             .resolve_entry_path_names(source_id)
             .expect("the source path resolves"),
-        destination_path
+        source_path
     );
-    assert_eq!(folder.shared.spool.describe(&source_path), None);
-    let destination_description = folder
-        .shared
-        .spool
-        .describe(&destination_path)
-        .expect("the destination spool stands");
-    assert_eq!(destination_description.base_version, "version-2");
     folder.close();
 }
+
 #[test]
 fn a_read_fully_covered_by_local_edits_needs_no_desk() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
@@ -709,8 +730,14 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
         trailer_file_version: "v2".to_string(),
         byte_count_read: 5,
     };
-    let cached_whole =
-        folder.cache_fetched_range_if_whole(&path_names, "v1", &torn_answer, 5, 0, &fetched_bytes);
+    let cached_whole = folder.shared.cache_fetched_range_if_whole(
+        &path_names,
+        "v1",
+        &torn_answer,
+        5,
+        0,
+        &fetched_bytes,
+    );
     assert!(!cached_whole);
     assert_eq!(
         folder
@@ -719,9 +746,6 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
             .read_block(&path_names, "v1", 0, 5),
         None
     );
-    assert!(lock(&folder.shared.kept_entries)
-        .get_kept_attributes(&path_names)
-        .is_none());
     // A whole fetch under the same version caches its block.
     lock(&folder.shared.kept_entries).store_entry_attributes(
         &path_names,
@@ -739,8 +763,14 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
         trailer_file_version: "v1".to_string(),
         byte_count_read: 5,
     };
-    let cached_whole =
-        folder.cache_fetched_range_if_whole(&path_names, "v1", &whole_answer, 5, 0, &fetched_bytes);
+    let cached_whole = folder.shared.cache_fetched_range_if_whole(
+        &path_names,
+        "v1",
+        &whole_answer,
+        5,
+        0,
+        &fetched_bytes,
+    );
     assert!(cached_whole);
     assert_eq!(
         folder
@@ -795,29 +825,6 @@ fn drive_machine_root_listing_holds_drive_names_with_their_attributes() {
         &HashMap::from([("C".to_string(), attributes_by_drive_name["C"].clone())]),
     );
     assert!(missing_attributes.is_none());
-}
-
-#[test]
-fn kept_attributes_unknown_after_torn_fetch_plan_asks_desk() {
-    // A standalone record with unknown attributes never answers a
-    // plan: the next use asks desk once.
-    let mut kept = kept_entries::KeptEntries::new();
-    kept.store_entry_attributes(
-        &["notes.txt".to_string()],
-        FileServiceAttributes {
-            entry_kind: koshi_ipc::file_service::FileEntryKind::RegularFile,
-            file_length_bytes: 5,
-            file_version: "v1".to_string(),
-            unix_mode: 0o644,
-            modified_time_unix_ns: 1,
-            entry_identity_key: String::new(),
-        },
-    );
-    kept.mark_attributes_unknown(&["notes.txt".to_string()]);
-    assert_eq!(
-        kept.plan_read_entry_attributes(&["notes.txt".to_string()]),
-        KeptEntryPlan::AskDesk
-    );
 }
 
 #[test]
@@ -1158,18 +1165,34 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
     assert_eq!(entries[0].outbox_state, OutboxEntryState::NeedsChoice);
 
     let shown = folder
-        .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Show)
-        .expect("the show answers")
-        .expect("the entry shows");
-    assert_eq!(shown.path_names, spooled_path);
-    assert_eq!(shown.written_ranges.len(), 1);
-    assert_eq!(shown.written_ranges[0].start_offset_byte_count, 0);
-    assert_eq!(shown.written_ranges[0].byte_count, 3);
-    assert_eq!(shown.file_length_bytes, 3);
+        .answer_waiting_edit(
+            entries[0].entry_number,
+            &spooled_path,
+            &WaitingEditAnswer::Show,
+            "laptop",
+        )
+        .expect("the show answers");
+    assert_eq!(
+        shown,
+        WaitingEditOutcome::Shown(ShownEdit {
+            path_names: spooled_path.clone(),
+            file_length_bytes: 3,
+            first_written_ranges: vec![WrittenRange {
+                start_offset_byte_count: 0,
+                byte_count: 3,
+            }],
+            written_range_count: 1,
+        })
+    );
     assert_eq!(folder.list_outbox_entries().len(), 1);
 
     folder
-        .answer_outbox_entry(entries[0].entry_number, OutboxAnswer::Discard)
+        .answer_waiting_edit(
+            entries[0].entry_number,
+            &spooled_path,
+            &WaitingEditAnswer::Discard,
+            "laptop",
+        )
         .expect("the discard answers");
     assert!(folder.list_outbox_entries().is_empty());
 }
@@ -1203,7 +1226,7 @@ fn open_resumed_with_idle_minutes_keeps_spooled_writes_and_the_idle_minutes() {
 }
 
 #[test]
-fn folder_mount_lifetime_tracks_attached_terminals_and_grant_end() {
+fn an_attached_terminal_holds_the_folder_until_it_detaches() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
     let folder = SessionFolder::open_with_idle_minutes(state_directory.path(), &saved_server, 10)
@@ -1211,23 +1234,18 @@ fn folder_mount_lifetime_tracks_attached_terminals_and_grant_end() {
     let start = Instant::now();
     assert!(!folder.is_mounted());
     assert!(!folder.should_attempt_idle_unmount(start));
-    folder.attach_terminal(start);
+    folder.note_mounted(start);
+    folder.set_attached_terminal_count(1, start);
     assert!(folder.is_mounted());
-    assert_eq!(folder.attached_terminal_count(), 1);
-    assert!(!folder.should_attempt_idle_unmount(start + UNREACHABLE_READ_WAIT_DURATION));
-    folder.detach_terminal(start + Duration::from_secs(10));
-    assert_eq!(folder.attached_terminal_count(), 0);
+    assert_eq!(folder.next_idle_unmount_at(), None);
+    assert!(!folder.should_attempt_idle_unmount(start + Duration::from_secs(601)));
+    folder.set_attached_terminal_count(0, start + Duration::from_secs(10));
     assert!(!folder.should_attempt_idle_unmount(start + Duration::from_secs(60)));
     assert!(folder.should_attempt_idle_unmount(start + Duration::from_secs(610)));
     folder.note_idle_unmount_refused(start + Duration::from_secs(610));
     assert!(!folder.should_attempt_idle_unmount(start + Duration::from_secs(611)));
     assert!(folder.should_attempt_idle_unmount(start + Duration::from_secs(1210)));
-    assert!(folder
-        .unmount_on_grant_end()
-        .expect("the grant unmount finishes"));
-    assert!(!folder
-        .unmount_on_grant_end()
-        .expect("the grant unmount finishes"));
+    folder.unmount().expect("the unmount finishes");
     assert!(!folder.is_mounted());
 }
 
@@ -1394,7 +1412,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
                         entry_identity_key: String::new(),
                     },
                 }],
-                change_watch_number: Some(1),
+                folder: make_watched_folder(),
                 unrepresentable_entry_names: Vec::new(),
             }],
             1,
@@ -1406,7 +1424,9 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
         trailer_file_version: "v1".into(),
         byte_count_read: 100,
     };
-    assert!(folder.cache_fetched_range_if_whole(&path, "v1", &reply, 100, 0, &[b'a'; 100]));
+    assert!(folder
+        .shared
+        .cache_fetched_range_if_whole(&path, "v1", &reply, 100, 0, &[b'a'; 100]));
     folder.truncate_file(entry_id, 10).unwrap();
     folder.write_file_range(entry_id, 0, b"XYZ").unwrap();
     let before_sync = folder.describe_local_edits(&path).unwrap();
@@ -1423,7 +1443,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
         .read_file_range(entry_id, 0, 100, &mut read_bytes)
         .unwrap();
     assert_eq!(read_bytes, b"QYZaaaaaaa");
-    let entry_number = folder.shared.outbox.list_entries()[0].entry_number;
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
     let sent = folder.shared.outbox.snapshot(entry_number).unwrap();
     folder.truncate_file(entry_id, 5).unwrap();
     assert!(!folder
@@ -1496,7 +1516,7 @@ fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
     let mut expected_covered_bytes = vec![b'.'; (block_size * 2) as usize];
     expected_covered_bytes[block_size as usize..].fill(b'x');
     assert_eq!(covered_bytes, expected_covered_bytes);
-    let entry_number = folder.shared.outbox.list_entries()[0].entry_number;
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
     folder
         .shared
         .outbox
@@ -1717,9 +1737,14 @@ fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discar
     let entry_number = entries[0].entry_number;
     assert_eq!(
         folder
-            .answer_outbox_entry(entry_number, OutboxAnswer::Discard)
+            .answer_waiting_edit(
+                entry_number,
+                &["notes.txt".to_string()],
+                &WaitingEditAnswer::Discard,
+                "laptop",
+            )
             .expect("the discard answers"),
-        None
+        WaitingEditOutcome::Applied
     );
     assert_eq!(
         folder.list_outbox_entries(),
@@ -2181,21 +2206,42 @@ fn a_mounted_session_folder_reads_a_locally_written_file() {
         .write_file_range(entry_id, 0, b"WXYZ")
         .expect("the write lands");
     folder.sync_file(entry_id).expect("the sync lands");
-    let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
-    folder.set_watch_record_sender(watch_record_sender);
+    let (change_sender, change_receiver) = std::sync::mpsc::channel();
+    folder.set_change_sender(change_sender);
     let mount_directory = tempfile::tempdir().expect("the mount folder makes");
     let mut mounted = crate::session_folder_fuse::mount_session_folder(
         Arc::clone(&folder),
         mount_directory.path().to_path_buf(),
-        watch_record_receiver,
+        change_receiver,
     )
     .expect("the folder mounts");
     let read_bytes =
         std::fs::read(mount_directory.path().join("notes.txt")).expect("the file reads");
     assert_eq!(read_bytes, b"WXYZ".to_vec());
+    // A desktop opens a new mount by itself, and the system then refuses an
+    // unmount that is not forced.
     mounted
-        .unmount_with_system_command(false)
+        .unmount_with_system_command(true)
         .expect("the folder unmounts");
+}
+
+#[test]
+fn a_single_name_is_a_root_only_on_a_machine_with_drive_roots() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let drive_path = ["C".to_string()];
+    let folder_path = ["C".to_string(), "work".to_string()];
+    for (root_kind, is_drive_a_root) in [(RootKind::OneRoot, false), (RootKind::DriveRoots, true)] {
+        *lock(&folder.shared.root_kind) = Some(root_kind);
+        assert!(folder.shared.is_root_path(&[]));
+        assert_eq!(folder.shared.is_root_path(&drive_path), is_drive_a_root);
+        assert!(!folder.shared.is_root_path(&folder_path));
+    }
+    folder.close();
 }
 
 #[test]

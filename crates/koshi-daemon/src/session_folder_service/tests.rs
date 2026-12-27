@@ -33,7 +33,7 @@ fn build_saved_server(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn state_folder_key_for_fingerprint(certificate_fingerprint: &str) -> String {
-    crate::file_service::write_journal::compute_fnv1a_64_hex(certificate_fingerprint.as_bytes())
+    koshi_ipc::session_folder::compute_fnv1a_64_hex(certificate_fingerprint.as_bytes())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -213,4 +213,134 @@ fn the_idle_minutes_come_from_a_block_that_names_the_server_or_any_of_its_addres
             "the block names {block_server_reference}"
         );
     }
+}
+
+/// The data directory of a machine that saved `desk` and `archive`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_data_directory_with_two_servers() -> tempfile::TempDir {
+    let data_directory = tempfile::tempdir().expect("the temp folder makes");
+    let mut server_store = koshi_ipc::remote_servers::ServerStore::new();
+    for (server_name, server_address, certificate_fingerprint) in [
+        ("desk", "desk.server:7654", "aa".repeat(32)),
+        ("archive", "archive.server:7654", "bb".repeat(32)),
+    ] {
+        server_store
+            .save_server(build_saved_server(
+                Some(server_name),
+                server_address,
+                &certificate_fingerprint,
+            ))
+            .expect("the store takes the server");
+    }
+    server_store
+        .write_server_store_to_path(&koshi_ipc::remote_servers::resolve_server_store_path(
+            data_directory.path(),
+        ))
+        .expect("the store is written");
+    data_directory
+}
+
+/// The state of a folder that is not mounted, with `folder_event`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_closed_folder_change(folder_event: Option<SessionFolderEvent>) -> SessionFolderChange {
+    SessionFolderChange {
+        mount_path: None,
+        waiting_edits: Vec::new(),
+        is_server_reachable: true,
+        folder_event,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_saved_event(file_name: &str) -> SessionFolderEvent {
+    SessionFolderEvent::EditSaved {
+        path_names: vec![file_name.to_string()],
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_follower_gets_the_state_at_once_and_only_the_changes_of_its_own_server() {
+    let data_directory = build_data_directory_with_two_servers();
+    let mut service = SessionFolderService::default();
+    let (desk_sender, desk_receiver) = std::sync::mpsc::sync_channel(8);
+    let (archive_sender, archive_receiver) = std::sync::mpsc::sync_channel(8);
+    let desk_follower_number = service
+        .add_folder_follower(data_directory.path(), "desk", desk_sender, Instant::now())
+        .expect("desk is saved");
+    let archive_follower_number = service
+        .add_folder_follower(
+            data_directory.path(),
+            "archive.server:7654",
+            archive_sender,
+            Instant::now(),
+        )
+        .expect("archive is saved");
+    assert_ne!(desk_follower_number, archive_follower_number);
+
+    let desk_identity = service.folder_followers[0].server_identity.clone();
+    service.send_folder_change(&desk_identity, Some(build_saved_event("a.txt")));
+    service.remove_folder_follower(desk_follower_number, Instant::now());
+    service.send_folder_change(&desk_identity, Some(build_saved_event("b.txt")));
+
+    assert_eq!(
+        desk_receiver.iter().collect::<Vec<_>>(),
+        [
+            build_closed_folder_change(None),
+            build_closed_folder_change(Some(build_saved_event("a.txt"))),
+        ]
+    );
+    assert_eq!(
+        archive_receiver.try_iter().collect::<Vec<_>>(),
+        [build_closed_folder_change(None)]
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_follower_that_reads_too_slowly_is_dropped_and_another_one_stays() {
+    let data_directory = build_data_directory_with_two_servers();
+    let mut service = SessionFolderService::default();
+    let (slow_sender, slow_receiver) = std::sync::mpsc::sync_channel(1);
+    let (quick_sender, quick_receiver) = std::sync::mpsc::sync_channel(8);
+    for change_sender in [slow_sender, quick_sender] {
+        service
+            .add_folder_follower(data_directory.path(), "desk", change_sender, Instant::now())
+            .expect("desk is saved");
+    }
+
+    let desk_identity = service.folder_followers[0].server_identity.clone();
+    service.send_folder_change(&desk_identity, Some(build_saved_event("a.txt")));
+
+    assert_eq!(service.folder_followers.len(), 1);
+    assert_eq!(
+        slow_receiver.iter().collect::<Vec<_>>(),
+        [build_closed_folder_change(None)]
+    );
+    assert_eq!(
+        quick_receiver.try_iter().collect::<Vec<_>>(),
+        [
+            build_closed_folder_change(None),
+            build_closed_folder_change(Some(build_saved_event("a.txt"))),
+        ]
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_follow_of_a_server_that_is_not_saved_is_refused() {
+    let data_directory = build_data_directory_with_two_servers();
+    let mut service = SessionFolderService::default();
+    let (change_sender, change_receiver) = std::sync::mpsc::sync_channel(1);
+    assert_eq!(
+        service.add_folder_follower(
+            data_directory.path(),
+            "printer",
+            change_sender,
+            Instant::now()
+        ),
+        Err("no saved server is named printer".to_string())
+    );
+    assert_eq!(service.folder_followers.len(), 0);
+    assert_eq!(change_receiver.iter().count(), 0);
 }

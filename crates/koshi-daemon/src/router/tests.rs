@@ -11712,6 +11712,37 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
 }
 
 #[test]
+fn a_ticket_of_a_one_session_attach_opens_no_forward_connection() {
+    let mut remote_state = build_remote_state_admitting_one_connection();
+    remote_state.admitted_remote_connections[0].has_whole_machine_grant = false;
+    let session_opening = remote_state
+        .open_remote_session(
+            0,
+            LocatedSession {
+                runtime_directory: PathBuf::from("/home/user/runtime"),
+                session_id: SessionId::new(),
+            },
+            RemoteLocatePurpose::Attach,
+            None,
+        )
+        .expect("the attach opens its session");
+    let transfer_ticket = session_opening
+        .remote_caller
+        .transfer_ticket
+        .expect("the attach mints its ticket");
+
+    assert_eq!(
+        forward_admission_refusal(
+            &mut remote_state,
+            None,
+            ForwardCredential::TransferTicket(transfer_ticket),
+        ),
+        AdmissionRefusal::NotAdmitted
+    );
+    assert_eq!(remote_state.admitted_remote_connections.len(), 1);
+}
+
+#[test]
 fn a_revoke_ends_a_live_and_an_away_forward_connection() {
     let revoked_token_hash = "h".repeat(64);
     let live_engine = ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)

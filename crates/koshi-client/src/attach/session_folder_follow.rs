@@ -1,0 +1,809 @@
+//! The session folder of the server this terminal is attached to, as this
+//! terminal shows it.
+//!
+//! 1. An attachment to a server with a grant for the whole machine starts one
+//!    thread, on Linux and macOS.
+//! 2. When the state folder of the server holds an edit that the server does
+//!    not have, the thread asks the router to open the session folder.
+//! 3. The thread follows the folder on a connection to the router
+//!    ([`follow_session_folder`]). The router counts one attached terminal per
+//!    follow. Each change reaches the attach loop as
+//!    [`Incoming::SessionFolder`].
+//! 4. A follow that the router ends starts again at once. When that one gives
+//!    no change, the thread waits until the router's endpoint file changes.
+//! 5. An edit that waits for a person posts one question. The question goes
+//!    when the edit goes or its state changes, also when another terminal
+//!    answered it.
+//! 6. An answer goes to the router on a connection of its own. An answer that
+//!    fails posts a `Warning`, and the question comes back.
+//!
+//! Example: `report.pdf` changed on `desk` while this terminal had no
+//! connection. The question reads `desk's report.pdf changed since you opened
+//! it. Yours can replace it, or be saved as report (laptop).pdf`, with
+//! `Overwrite desk`, `Discard mine` and `Save mine as report (laptop).pdf`.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::SystemTime;
+
+use koshi_core::byte_count::format_byte_count;
+use koshi_core::client::ClientOrigin;
+use koshi_core::notification::{NotificationSeverity, WaitingEditQuestion};
+use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
+use koshi_ipc::session_folder::{
+    has_stored_edits, resolve_session_folder_state_path, SessionFolderChange, SessionFolderEvent,
+    ShownEdit, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditState,
+};
+use koshi_ipc::transport::ConnectionCloser;
+use koshi_link::config_watch::{ConfigFileWatch, WatchedConfigFiles};
+use koshi_link::ipc_client;
+use koshi_link::remote_client::SavedServerHandle;
+use koshi_link::router_client::{follow_session_folder, submit_router_request};
+use koshi_link::talk::ROUTER_PEER_WORDS;
+use koshi_renderer::notification::WaitingEditChoice;
+
+use super::{Home, Incoming, Uplink};
+use crate::Client;
+
+#[cfg(test)]
+mod tests;
+
+/// What a thread of the session folder reports to the attach loop.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionFolderReport {
+    /// The router sent a change of the folder.
+    FolderChanged {
+        /// The server as the follow named it, such as `desk`.
+        server_reference: String,
+        /// The change.
+        session_folder_change: SessionFolderChange,
+    },
+    /// The folder holds an edit that the server does not have, and did not
+    /// open.
+    StoredEditsNotOpened {
+        /// The server, such as `desk`.
+        server_reference: String,
+        /// Why the folder did not open.
+        failure_text: String,
+    },
+    /// The router answered an answer to a waiting edit, or the ask failed.
+    AnswerEnded {
+        /// The edit as this terminal knew it when the person answered.
+        waiting_edit: WaitingEdit,
+        /// What the answer did, or why it did not apply.
+        answer_result: Result<WaitingEditOutcome, String>,
+    },
+}
+
+/// The session folder of one attachment. Dropping it ends its follow thread
+/// and does not wait for it.
+pub(super) struct SessionFolderFollow {
+    /// Names the server for each ask.
+    saved_server_handle: SavedServerHandle,
+    /// The folder that holds the router's endpoint file.
+    runtime_directory: PathBuf,
+    /// The attach loop's channel.
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    /// Every waiting edit of the last change.
+    waiting_edits: Vec<WaitingEdit>,
+    /// The state of each waiting edit that this terminal posted a question or
+    /// a notice about, by entry number.
+    posted_state_by_entry_number: BTreeMap<u64, WaitingEditState>,
+    /// What the last change said about the server.
+    is_server_reachable: bool,
+    /// The router connection of the follow thread.
+    router_connection_slot: Arc<RouterConnectionSlot>,
+    /// Wakes the follow thread. `None` for a follow with no thread, which only
+    /// a test builds.
+    _endpoint_file_watch: Option<ConfigFileWatch>,
+}
+
+impl Drop for SessionFolderFollow {
+    fn drop(&mut self) {
+        self.router_connection_slot.end();
+    }
+}
+
+/// The handle on the open router connection of a follow thread, shared with
+/// the attach loop.
+#[derive(Default)]
+struct RouterConnectionSlot {
+    slot_state: Mutex<RouterConnectionSlotState>,
+}
+
+#[derive(Default)]
+struct RouterConnectionSlotState {
+    /// Whether the attachment ended.
+    is_ended: bool,
+    /// Closes the open connection, or `None` while none is open.
+    connection_closer: Option<ConnectionCloser>,
+}
+
+impl RouterConnectionSlot {
+    fn lock_state(&self) -> MutexGuard<'_, RouterConnectionSlotState> {
+        self.slot_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold `connection_closer` in the place of an earlier one. Returns
+    /// `false`, and holds nothing, once the slot ended.
+    fn set_connection_closer(&self, connection_closer: ConnectionCloser) -> bool {
+        let mut slot_state = self.lock_state();
+        if slot_state.is_ended {
+            return false;
+        }
+        slot_state.connection_closer = Some(connection_closer);
+        true
+    }
+
+    /// Let go of the connection. Returns whether the slot goes on.
+    fn clear_connection_closer(&self) -> bool {
+        let mut slot_state = self.lock_state();
+        slot_state.connection_closer = None;
+        !slot_state.is_ended
+    }
+
+    /// Close the open connection, and take no other one.
+    fn end(&self) {
+        let mut slot_state = self.lock_state();
+        slot_state.is_ended = true;
+        if let Some(connection_closer) = slot_state.connection_closer.take() {
+            connection_closer.close();
+        }
+    }
+}
+
+/// The router's endpoint file. Each reading sends one wake-up to the follow
+/// thread.
+struct WatchedRouterEndpointFile {
+    endpoint_file_path: PathBuf,
+    endpoint_change_sender: mpsc::Sender<()>,
+}
+
+impl WatchedConfigFiles for WatchedRouterEndpointFile {
+    fn list_watched_file_paths(&self) -> Vec<PathBuf> {
+        vec![self.endpoint_file_path.clone()]
+    }
+
+    fn reload_config_files(&mut self, watch_failure_texts: Vec<String>) -> bool {
+        for watch_failure_text in &watch_failure_texts {
+            tracing::warn!("the session folder follow: {watch_failure_text}");
+        }
+        self.endpoint_change_sender.send(()).is_ok()
+    }
+}
+
+/// Start the follow of the session folder of `home`'s server. `None` when one
+/// of these holds:
+///
+/// - `home` is this machine;
+/// - `client_origin`, the session's record of this client, says the client's
+///   secret does not open the whole machine;
+/// - this machine mounts no session folder, as on Windows;
+/// - this machine has no runtime directory, or a thread does not start. Both go
+///   to the log at warn level.
+pub(super) fn start_session_folder_follow(
+    home: &Home,
+    client_origin: ClientOrigin,
+    incoming_sender: &mpsc::SyncSender<Incoming>,
+) -> Option<SessionFolderFollow> {
+    let can_mount_session_folder = cfg!(any(target_os = "linux", target_os = "macos"));
+    if !can_mount_session_folder || !client_origin.has_whole_machine_grant() {
+        return None;
+    }
+    let Home::Remote {
+        saved_server_handle,
+    } = home
+    else {
+        return None;
+    };
+    let runtime_directory = match ipc_client::resolve_runtime_directory() {
+        Ok(runtime_directory) => runtime_directory,
+        Err(runtime_directory_error) => {
+            tracing::warn!(%runtime_directory_error, "this terminal does not follow the session folder");
+            return None;
+        }
+    };
+    match SessionFolderFollow::start(
+        saved_server_handle.clone(),
+        runtime_directory,
+        koshi_paths::resolve_data_directory(),
+        incoming_sender.clone(),
+    ) {
+        Ok(session_folder_follow) => Some(session_folder_follow),
+        Err(spawn_error) => {
+            tracing::warn!(%spawn_error, "this terminal does not follow the session folder");
+            None
+        }
+    }
+}
+
+impl SessionFolderFollow {
+    /// A follow with no thread, of a folder with no waiting edit.
+    fn without_thread(
+        saved_server_handle: SavedServerHandle,
+        runtime_directory: PathBuf,
+        incoming_sender: mpsc::SyncSender<Incoming>,
+    ) -> Self {
+        SessionFolderFollow {
+            saved_server_handle,
+            runtime_directory,
+            incoming_sender,
+            waiting_edits: Vec::new(),
+            posted_state_by_entry_number: BTreeMap::new(),
+            is_server_reachable: true,
+            router_connection_slot: Arc::default(),
+            _endpoint_file_watch: None,
+        }
+    }
+
+    /// Start the follow thread `koshi-session-folder-follow` and the watch on
+    /// the router's endpoint file in `runtime_directory`. Stored edits are
+    /// looked up under `data_directory`.
+    ///
+    /// # Errors
+    /// The error of a thread that could not be started.
+    fn start(
+        saved_server_handle: SavedServerHandle,
+        runtime_directory: PathBuf,
+        data_directory: Option<PathBuf>,
+        incoming_sender: mpsc::SyncSender<Incoming>,
+    ) -> std::io::Result<Self> {
+        let mut session_folder_follow = SessionFolderFollow::without_thread(
+            saved_server_handle,
+            runtime_directory,
+            incoming_sender,
+        );
+        let (endpoint_change_sender, endpoint_change_receiver) = mpsc::channel();
+        let follow_worker = FollowWorker {
+            saved_server_handle: session_folder_follow.saved_server_handle.clone(),
+            runtime_directory: session_folder_follow.runtime_directory.clone(),
+            data_directory,
+            incoming_sender: session_folder_follow.incoming_sender.clone(),
+            router_connection_slot: Arc::clone(&session_folder_follow.router_connection_slot),
+        };
+        thread::Builder::new()
+            .name("koshi-session-folder-follow".to_string())
+            .spawn(move || follow_worker.run(&endpoint_change_receiver))?;
+        session_folder_follow._endpoint_file_watch =
+            Some(ConfigFileWatch::start(WatchedRouterEndpointFile {
+                endpoint_file_path: resolve_router_endpoint_path(
+                    &session_folder_follow.runtime_directory,
+                ),
+                endpoint_change_sender,
+            })?);
+        Ok(session_folder_follow)
+    }
+
+    /// Show `session_folder_change` of the folder of `server_reference`:
+    ///
+    /// - remove the question of each edit that no longer waits or whose state
+    ///   changed;
+    /// - post one question for each edit that waits for a person;
+    /// - while the server is not reachable, post one notice for each edit that
+    ///   waits for it, and one notice when no edit waits;
+    /// - post what the change says happened.
+    fn apply_folder_change(
+        &mut self,
+        client: &mut Client,
+        server_reference: &str,
+        session_folder_change: SessionFolderChange,
+    ) {
+        let SessionFolderChange {
+            mount_path,
+            waiting_edits,
+            is_server_reachable,
+            folder_event,
+        } = session_folder_change;
+        self.posted_state_by_entry_number
+            .retain(|entry_number, posted_state| {
+                let is_unchanged = waiting_edits.iter().any(|waiting_edit| {
+                    waiting_edit.entry_number == *entry_number
+                        && waiting_edit.edit_state == *posted_state
+                });
+                if !is_unchanged {
+                    client.remove_waiting_edit_notification(*entry_number);
+                }
+                is_unchanged
+            });
+        self.waiting_edits = waiting_edits;
+        for waiting_edit in &self.waiting_edits {
+            let entry_number = waiting_edit.entry_number;
+            if self
+                .posted_state_by_entry_number
+                .contains_key(&entry_number)
+            {
+                continue;
+            }
+            let is_posted = match build_waiting_edit_question(waiting_edit, server_reference) {
+                Some((question_text, waiting_edit_question)) => {
+                    client.post_waiting_edit_notification(
+                        &question_text,
+                        entry_number,
+                        waiting_edit_question,
+                        SystemTime::now(),
+                    );
+                    true
+                }
+                None if !is_server_reachable => {
+                    post_info(
+                        client,
+                        &format!(
+                            "{}: an edit waits for {server_reference}",
+                            format_edit_file_name(&waiting_edit.path_names)
+                        ),
+                    );
+                    true
+                }
+                None => false,
+            };
+            if is_posted {
+                self.posted_state_by_entry_number
+                    .insert(entry_number, waiting_edit.edit_state.clone());
+            }
+        }
+        let is_connection_lost = self.is_server_reachable && !is_server_reachable;
+        self.is_server_reachable = is_server_reachable;
+        if let (true, true, Some(mount_path)) = (
+            is_connection_lost,
+            self.waiting_edits.is_empty(),
+            mount_path,
+        ) {
+            post_info(
+                client,
+                &format!(
+                    "{server_reference} is not reachable; {server_reference}'s files wait in {}",
+                    mount_path.display()
+                ),
+            );
+        }
+        match folder_event {
+            Some(SessionFolderEvent::EditSaved { path_names }) => post_info(
+                client,
+                &format!(
+                    "{} → {server_reference} · saved",
+                    format_edit_file_name(&path_names)
+                ),
+            ),
+            Some(SessionFolderEvent::GrantEnded { waiting_edit_count }) => post_warning(
+                client,
+                &format_grant_ended_text(server_reference, waiting_edit_count),
+            ),
+            None => {}
+        }
+    }
+
+    /// Show the end of an answer to `waiting_edit`. The question comes back
+    /// after an answer that failed and after `Show`, while the edit waits.
+    fn apply_ended_answer(
+        &mut self,
+        client: &mut Client,
+        waiting_edit: &WaitingEdit,
+        answer_result: Result<WaitingEditOutcome, String>,
+    ) {
+        let should_ask_again = match answer_result {
+            Ok(WaitingEditOutcome::Applied) => false,
+            Ok(WaitingEditOutcome::KeptOnViewer { kept_path }) => {
+                post_info(
+                    client,
+                    &format!(
+                        "{} is kept at {}",
+                        format_edit_file_name(&waiting_edit.path_names),
+                        kept_path.display()
+                    ),
+                );
+                false
+            }
+            Ok(WaitingEditOutcome::Shown(shown_edit)) => {
+                post_info(client, &format_shown_edit_text(&shown_edit));
+                true
+            }
+            Err(failure_text) => {
+                post_warning(
+                    client,
+                    &format!(
+                        "{}: {failure_text}",
+                        format_edit_file_name(&waiting_edit.path_names)
+                    ),
+                );
+                true
+            }
+        };
+        if should_ask_again {
+            self.ask_again(client, waiting_edit.entry_number);
+        }
+    }
+
+    /// Post the question about the waiting edit `entry_number` again, in the
+    /// place of the one that shows. Does nothing for an edit that no longer
+    /// waits for a person.
+    fn ask_again(&self, client: &mut Client, entry_number: u64) {
+        let server_reference = resolve_server_reference(&self.saved_server_handle);
+        let waiting_question = self
+            .waiting_edits
+            .iter()
+            .find(|waiting_edit| waiting_edit.entry_number == entry_number)
+            .and_then(|waiting_edit| build_waiting_edit_question(waiting_edit, &server_reference));
+        if let Some((question_text, waiting_edit_question)) = waiting_question {
+            client.post_waiting_edit_notification(
+                &question_text,
+                entry_number,
+                waiting_edit_question,
+                SystemTime::now(),
+            );
+        }
+    }
+
+    /// Send `waiting_edit_choice` for the waiting edit `entry_number` to the
+    /// router, on a thread that reports [`SessionFolderReport::AnswerEnded`].
+    /// `Leave`, and an edit that no longer waits, send nothing.
+    fn send_answer(
+        &mut self,
+        client: &mut Client,
+        entry_number: u64,
+        waiting_edit_choice: WaitingEditChoice,
+    ) {
+        let Some(waiting_edit) = self
+            .waiting_edits
+            .iter()
+            .find(|waiting_edit| waiting_edit.entry_number == entry_number)
+            .cloned()
+        else {
+            return;
+        };
+        let waiting_edit_answer = match waiting_edit_choice {
+            WaitingEditChoice::Send => WaitingEditAnswer::Send,
+            WaitingEditChoice::Discard => WaitingEditAnswer::Discard,
+            WaitingEditChoice::Show => WaitingEditAnswer::Show,
+            WaitingEditChoice::Overwrite => WaitingEditAnswer::Overwrite,
+            WaitingEditChoice::SaveCopy => WaitingEditAnswer::SaveCopy,
+            WaitingEditChoice::CreateAgain => WaitingEditAnswer::CreateAgain,
+            WaitingEditChoice::KeepOnViewer => {
+                let Some(download_directory) = client.find_download_directory() else {
+                    let failure_text = "this machine has no download folder; set download-folder \
+                                        in koshi.kdl"
+                        .to_string();
+                    self.apply_ended_answer(client, &waiting_edit, Err(failure_text));
+                    return;
+                };
+                WaitingEditAnswer::KeepOnViewer { download_directory }
+            }
+            WaitingEditChoice::Leave => return,
+        };
+        let answered_edit = waiting_edit.clone();
+        let saved_server_handle = self.saved_server_handle.clone();
+        let runtime_directory = self.runtime_directory.clone();
+        let incoming_sender = self.incoming_sender.clone();
+        let spawn_result = thread::Builder::new()
+            .name("koshi-waiting-edit-answer".to_string())
+            .spawn(move || {
+                let answer_request_kind = RouterRequestKind::AnswerWaitingEdit {
+                    server_reference: resolve_server_reference(&saved_server_handle),
+                    entry_number,
+                    path_names: answered_edit.path_names.clone(),
+                    waiting_edit_answer,
+                };
+                let answer_result =
+                    match submit_router_request(&runtime_directory, answer_request_kind) {
+                        Ok(RouterResult::WaitingEditAnswered(waiting_edit_outcome)) => {
+                            Ok(waiting_edit_outcome)
+                        }
+                        Ok(RouterResult::Error(refusal)) => Err(refusal.message),
+                        Ok(unexpected_result) => Err(ROUTER_PEER_WORDS
+                            .build_unexpected_reply_error(&unexpected_result)
+                            .to_string()),
+                        Err(router_error) => Err(router_error.to_string()),
+                    };
+                let _ = incoming_sender.send(Incoming::SessionFolder(Box::new(
+                    SessionFolderReport::AnswerEnded {
+                        waiting_edit: answered_edit,
+                        answer_result,
+                    },
+                )));
+            });
+        if let Err(spawn_error) = spawn_result {
+            self.apply_ended_answer(client, &waiting_edit, Err(spawn_error.to_string()));
+        }
+    }
+}
+
+impl Uplink {
+    /// Show `session_folder_report` on `client`.
+    pub(super) fn handle_session_folder_report(
+        &mut self,
+        client: &mut Client,
+        session_folder_report: SessionFolderReport,
+    ) {
+        let Some(session_folder_follow) = &mut self.session_folder_follow else {
+            return;
+        };
+        match session_folder_report {
+            SessionFolderReport::FolderChanged {
+                server_reference,
+                session_folder_change,
+            } => session_folder_follow.apply_folder_change(
+                client,
+                &server_reference,
+                session_folder_change,
+            ),
+            SessionFolderReport::StoredEditsNotOpened {
+                server_reference,
+                failure_text,
+            } => post_warning(
+                client,
+                &format!(
+                    "{server_reference} does not have all your edits, and its folder did not \
+                     open: {failure_text}. They wait in the session folder's outbox"
+                ),
+            ),
+            SessionFolderReport::AnswerEnded {
+                waiting_edit,
+                answer_result,
+            } => session_folder_follow.apply_ended_answer(client, &waiting_edit, answer_result),
+        }
+    }
+
+    /// Send each answer to a waiting edit that `client` gave since the last
+    /// call.
+    pub(super) fn apply_waiting_edit_answers(&mut self, client: &mut Client) {
+        let Some(session_folder_follow) = &mut self.session_folder_follow else {
+            return;
+        };
+        for (entry_number, waiting_edit_choice) in client.take_waiting_edit_answers() {
+            session_folder_follow.send_answer(client, entry_number, waiting_edit_choice);
+        }
+    }
+}
+
+/// What the follow thread works with.
+struct FollowWorker {
+    saved_server_handle: SavedServerHandle,
+    runtime_directory: PathBuf,
+    data_directory: Option<PathBuf>,
+    incoming_sender: mpsc::SyncSender<Incoming>,
+    router_connection_slot: Arc<RouterConnectionSlot>,
+}
+
+impl FollowWorker {
+    /// The body of the follow thread, as the [module documentation](self)
+    /// states. Each message of `endpoint_change_receiver` starts a follow, and
+    /// several that wait start one. Returns once its sender is gone.
+    fn run(&self, endpoint_change_receiver: &mpsc::Receiver<()>) {
+        self.open_folder_with_stored_edits();
+        while endpoint_change_receiver.recv().is_ok() {
+            while endpoint_change_receiver.try_recv().is_ok() {}
+            while self.follow_until_connection_ends() {}
+        }
+    }
+
+    /// Ask the router to open the session folder when its state folder holds an
+    /// edit that the server does not have. Starts a router when none runs. A
+    /// folder that does not open is reported.
+    fn open_folder_with_stored_edits(&self) {
+        let Some(data_directory) = &self.data_directory else {
+            return;
+        };
+        let Ok(saved_server) = self.saved_server_handle.refresh_saved_server() else {
+            return;
+        };
+        let Some(certificate_fingerprint) = &saved_server.certificate_fingerprint else {
+            return;
+        };
+        let state_folder_path =
+            resolve_session_folder_state_path(data_directory, certificate_fingerprint);
+        if !has_stored_edits(&state_folder_path) {
+            return;
+        }
+        let server_reference = saved_server.get_server_reference().to_string();
+        let open_result = submit_router_request(
+            &self.runtime_directory,
+            RouterRequestKind::OpenSessionFolder {
+                server_reference: server_reference.clone(),
+            },
+        );
+        let failure_text = match open_result {
+            Ok(RouterResult::SessionFolderOpened { .. }) => return,
+            Ok(RouterResult::Error(refusal)) => refusal.message,
+            Ok(unexpected_result) => ROUTER_PEER_WORDS
+                .build_unexpected_reply_error(&unexpected_result)
+                .to_string(),
+            Err(router_error) => router_error.to_string(),
+        };
+        self.send_report(SessionFolderReport::StoredEditsNotOpened {
+            server_reference,
+            failure_text,
+        });
+    }
+
+    /// Follow the folder until the connection ends. Returns whether to follow
+    /// it again at once: this follow gave a change, and the attachment goes on.
+    fn follow_until_connection_ends(&self) -> bool {
+        let Ok(saved_server) = self.saved_server_handle.refresh_saved_server() else {
+            return false;
+        };
+        let server_reference = saved_server.get_server_reference();
+        let mut has_taken_change = false;
+        let follow_result = follow_session_folder(
+            &self.runtime_directory,
+            server_reference,
+            |connection_closer| {
+                self.router_connection_slot
+                    .set_connection_closer(connection_closer)
+            },
+            |session_folder_change| {
+                has_taken_change = true;
+                self.send_report(SessionFolderReport::FolderChanged {
+                    server_reference: server_reference.to_string(),
+                    session_folder_change,
+                })
+            },
+        );
+        let is_attached = self.router_connection_slot.clear_connection_closer();
+        if let Err(follow_error) = follow_result {
+            tracing::debug!(%follow_error, "a session folder follow ended");
+        }
+        has_taken_change && is_attached
+    }
+
+    /// Hand `session_folder_report` to the attach loop. Returns whether the
+    /// loop took it.
+    fn send_report(&self, session_folder_report: SessionFolderReport) -> bool {
+        self.incoming_sender
+            .send(Incoming::SessionFolder(Box::new(session_folder_report)))
+            .is_ok()
+    }
+}
+
+/// The name of the server of `saved_server_handle` now, or its first known
+/// address when the store gives no such server.
+fn resolve_server_reference(saved_server_handle: &SavedServerHandle) -> String {
+    match saved_server_handle.refresh_saved_server() {
+        Ok(saved_server) => saved_server.get_server_reference().to_string(),
+        Err(_) => saved_server_handle
+            .list_known_addresses()
+            .get_first_address()
+            .to_string(),
+    }
+}
+
+/// The question about `waiting_edit` of the folder of `server_reference`, with
+/// its text. `None` for an edit that waits for the server.
+fn build_waiting_edit_question(
+    waiting_edit: &WaitingEdit,
+    server_reference: &str,
+) -> Option<(String, WaitingEditQuestion)> {
+    let file_name = format_edit_file_name(&waiting_edit.path_names);
+    match &waiting_edit.edit_state {
+        WaitingEditState::WaitingToSend => None,
+        WaitingEditState::NeedsChoice => Some((
+            format!(
+                "{file_name} has an edit that {server_reference} does not have. Send it, discard \
+                 it, or show it first"
+            ),
+            WaitingEditQuestion::SendEdit,
+        )),
+        WaitingEditState::ChangedOnServer { copy_file_name } => Some((
+            format!(
+                "{server_reference}'s {file_name} changed since you opened it. Yours can replace \
+                 it, or be saved as {copy_file_name}"
+            ),
+            WaitingEditQuestion::ReplaceChangedFile {
+                server_reference: sanitize_reported_text(server_reference),
+                copy_file_name: sanitize_reported_text(copy_file_name),
+            },
+        )),
+        WaitingEditState::GoneFromServer => Some((
+            format!(
+                "{server_reference}'s {file_name} is gone. Yours can create it again, or be kept \
+                 on this machine"
+            ),
+            WaitingEditQuestion::RestoreDeletedFile,
+        )),
+        WaitingEditState::Refused {
+            reason_text,
+            can_send_again,
+        } => {
+            let refusal_text = format!(
+                "{server_reference} could not save {file_name}: {reason_text}. Your edit waits in \
+                 the session folder's outbox"
+            );
+            Some(if *can_send_again {
+                (
+                    format!("{refusal_text}. Send it again, discard it, or show it first"),
+                    WaitingEditQuestion::SendEdit,
+                )
+            } else {
+                (
+                    format!(
+                        "{refusal_text}. Keep it on this machine, discard it, or show it first"
+                    ),
+                    WaitingEditQuestion::KeepRefusedEdit,
+                )
+            })
+        }
+        WaitingEditState::Unreadable { reason_text } => Some((
+            format!(
+                "the edit of {file_name} that waits for {server_reference} does not read: \
+                 {reason_text}. Keep it in the session folder's outbox, or discard it"
+            ),
+            WaitingEditQuestion::KeepUnreadableEdit,
+        )),
+    }
+}
+
+/// The name of the file at `path_names`, such as `report.pdf`, or `a file` for
+/// an empty path.
+fn format_edit_file_name(path_names: &[String]) -> &str {
+    path_names.last().map_or("a file", String::as_str)
+}
+
+/// The details of `shown_edit`: `docs/report.pdf: 2.4 MB with your edit;
+/// changed: 4.1 KB from byte 0, 512 B from byte 1200000, and 3 more parts`. An
+/// edit with no changed part reads `docs/report.pdf: 0 B with your edit; only
+/// the length changed`.
+fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
+    let length_text = format!(
+        "{}: {} with your edit",
+        shown_edit.path_names.join("/"),
+        format_byte_count(shown_edit.file_length_bytes)
+    );
+    if shown_edit.first_written_ranges.is_empty() {
+        return format!("{length_text}; only the length changed");
+    }
+    let mut changed_parts: Vec<String> = shown_edit
+        .first_written_ranges
+        .iter()
+        .map(|written_range| {
+            format!(
+                "{} from byte {}",
+                format_byte_count(written_range.byte_count),
+                written_range.start_offset_byte_count
+            )
+        })
+        .collect();
+    let unlisted_part_count = shown_edit
+        .written_range_count
+        .saturating_sub(changed_parts.len());
+    match unlisted_part_count {
+        0 => {}
+        1 => changed_parts.push("and 1 more part".to_string()),
+        _ => changed_parts.push(format!("and {unlisted_part_count} more parts")),
+    }
+    format!("{length_text}; changed: {}", changed_parts.join(", "))
+}
+
+/// What the end of the grant means for `waiting_edit_count` edits.
+fn format_grant_ended_text(server_reference: &str, waiting_edit_count: usize) -> String {
+    let edit_text = match waiting_edit_count {
+        0 => "its files no longer show here".to_string(),
+        1 => "your edit waits in the session folder's outbox".to_string(),
+        _ => format!("your {waiting_edit_count} edits wait in the session folder's outbox"),
+    };
+    format!("{server_reference} no longer accepts this terminal; {edit_text}")
+}
+
+/// Post `text` from koshi at `Info`, arriving now.
+fn post_info(client: &mut Client, text: &str) {
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        text,
+        NonZeroU32::MIN,
+        SystemTime::now(),
+    );
+}
+
+/// Post `text` from koshi at `Warning`, arriving now.
+fn post_warning(client: &mut Client, text: &str) {
+    client.post_core_notification(
+        NotificationSeverity::Warning,
+        text,
+        NonZeroU32::MIN,
+        SystemTime::now(),
+    );
+}

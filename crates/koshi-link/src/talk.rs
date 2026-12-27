@@ -49,7 +49,7 @@ pub const SESSION_PEER_WORDS: PeerWords = PeerWords {
 };
 
 /// The router, on the router's socket.
-pub(crate) const ROUTER_PEER_WORDS: PeerWords = PeerWords {
+pub const ROUTER_PEER_WORDS: PeerWords = PeerWords {
     peer: "router",
     version_label: "control-plane protocol version",
     protocol_surface: koshi_core::compat::CONTROL_PROTOCOL,

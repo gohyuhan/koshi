@@ -8,13 +8,13 @@
 //! deleted. Blocks are written to a `.new` file and renamed into
 //! place, with no `fsync`.
 //!
-//! The cache index lock covers the map, the stamp and path
-//! indexes, and byte reservations. No lock stands across a disk
+//! The cache index lock covers the map, the stamp index, and byte
+//! reservations. No lock stands across a disk
 //! read or write. A put reserves its bytes in the index under the
 //! same lock as its eviction, so concurrent puts never pass the
 //! limit; a failed write releases the reservation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,15 +55,13 @@ struct CachedBlockFile {
 }
 
 /// The cache index: every block file by key, the bytes they hold,
-/// the bytes reserved by puts in flight, and the stamp and path
-/// indexes beside the key map.
+/// the bytes reserved by puts in flight, and the stamp index beside the
+/// key map.
 #[derive(Default)]
 struct CacheIndex {
     block_by_key: HashMap<CacheBlockKey, CachedBlockFile>,
     /// Block keys by use stamp, smallest stamp first.
     block_key_by_stamp: BTreeMap<u64, CacheBlockKey>,
-    /// Block keys by their file's path names.
-    block_keys_by_path: BTreeMap<Vec<String>, HashSet<CacheBlockKey>>,
     /// Bytes of indexed block files.
     byte_count_on_disk: u64,
     /// Bytes reserved by puts that have not landed yet.
@@ -85,10 +83,6 @@ impl CacheIndex {
         self.byte_count_on_disk += block_file.byte_count;
         self.block_key_by_stamp
             .insert(block_file.last_use_stamp, block_key.clone());
-        self.block_keys_by_path
-            .entry(block_key.path_names.clone())
-            .or_default()
-            .insert(block_key.clone());
         self.block_by_key.insert(block_key, block_file);
     }
 
@@ -99,12 +93,6 @@ impl CacheIndex {
         self.byte_count_on_disk -= removed_block.byte_count;
         self.block_key_by_stamp
             .remove(&removed_block.last_use_stamp);
-        if let Some(path_block_keys) = self.block_keys_by_path.get_mut(&block_key.path_names) {
-            path_block_keys.remove(block_key);
-            if path_block_keys.is_empty() {
-                self.block_keys_by_path.remove(&block_key.path_names);
-            }
-        }
         Some(removed_block)
     }
 
@@ -115,12 +103,6 @@ impl CacheIndex {
         let block_key = self.block_key_by_stamp.remove(&least_recently_used_stamp)?;
         let block_file = self.block_by_key.remove(&block_key)?;
         self.byte_count_on_disk -= block_file.byte_count;
-        if let Some(path_block_keys) = self.block_keys_by_path.get_mut(&block_key.path_names) {
-            path_block_keys.remove(&block_key);
-            if path_block_keys.is_empty() {
-                self.block_keys_by_path.remove(&block_key.path_names);
-            }
-        }
         Some((block_key, block_file))
     }
 
@@ -135,23 +117,6 @@ impl CacheIndex {
         block_file.last_use_stamp = new_stamp;
         self.block_key_by_stamp.remove(&previous_stamp);
         self.block_key_by_stamp.insert(new_stamp, block_key.clone());
-    }
-
-    /// Remove and return every block file of one path.
-    fn take_path_blocks(&mut self, path_names: &[String]) -> Vec<CachedBlockFile> {
-        let Some(path_block_keys) = self.block_keys_by_path.remove(path_names) else {
-            return Vec::new();
-        };
-        let mut removed_blocks: Vec<CachedBlockFile> = Vec::new();
-        for block_key in &path_block_keys {
-            if let Some(removed_block) = self.block_by_key.remove(block_key) {
-                self.byte_count_on_disk -= removed_block.byte_count;
-                self.block_key_by_stamp
-                    .remove(&removed_block.last_use_stamp);
-                removed_blocks.push(removed_block);
-            }
-        }
-        removed_blocks
     }
 }
 
@@ -502,32 +467,6 @@ impl RangeCache {
         }
         self.space_changed.notify_all();
         Ok(())
-    }
-
-    /// Delete the blocks at this path and under it.
-    pub(crate) fn delete_path_blocks(&self, path_names: &[String]) {
-        let removed_blocks = {
-            let mut index = self
-                .index
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let paths: Vec<_> = index
-                .block_keys_by_path
-                .range(path_names.to_vec()..)
-                .take_while(|(candidate, _)| candidate.starts_with(path_names))
-                .map(|(candidate, _)| candidate.clone())
-                .collect();
-            let removed_blocks: Vec<_> = paths
-                .iter()
-                .flat_map(|path| index.take_path_blocks(path))
-                .collect();
-            drop(index);
-            self.space_changed.notify_all();
-            removed_blocks
-        };
-        for removed_block in removed_blocks {
-            self.unlink_block_file(&removed_block.file_name);
-        }
     }
 
     /// Drop one index entry when it still names `file_name`.

@@ -2,19 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-/// List the mount paths of the loopback NFS mounts in `mount_text`, the
-/// output of `/sbin/mount`, that lie under `home_directory/koshi`.
+/// List the mount paths of the NFS mounts over a Unix socket in `mount_text`,
+/// the output of `/sbin/mount`, that lie under `session_folders_directory`.
 ///
-/// `127.0.0.1:/ on /home/user/koshi/desk (nfs, nodev)` with home
-/// directory `/home/user` gives `/home/user/koshi/desk`. A line with
+/// `</run/koshi/folder-1f.sock>:/ on /home/user/koshi/desk (nfs, nodev)` with
+/// `/home/user/koshi` gives `/home/user/koshi/desk`. A line with
 /// another mount source, no ` (` options part, or a path outside
-/// `home_directory/koshi` gives nothing.
+/// `session_folders_directory` gives nothing.
 pub(crate) fn parse_mounted_session_folder_paths(
     mount_text: &str,
-    home_directory: &Path,
+    session_folders_directory: &Path,
 ) -> Vec<PathBuf> {
-    let koshi_mount_root = home_directory.join("koshi");
-    let mount_source = "127.0.0.1:/ on ";
+    let mount_source = ".sock>:/ on ";
     let mut mount_paths = Vec::new();
     for mount_line in mount_text.lines() {
         let Some(source_start) = mount_line.find(mount_source) else {
@@ -25,7 +24,7 @@ pub(crate) fn parse_mounted_session_folder_paths(
             continue;
         };
         let mount_path = PathBuf::from(&mount_description[..options_start]);
-        if mount_path.starts_with(&koshi_mount_root) {
+        if mount_path.starts_with(session_folders_directory) {
             mount_paths.push(mount_path);
         }
     }
