@@ -8,9 +8,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use koshi_ipc::remote_wire::{
-    CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, REMOTE_REFUSED,
-};
 use koshi_link::forward_client::port_lock::ForwardPortLock;
 
 use super::*;
@@ -529,38 +526,6 @@ fn a_lost_attach_link_clears_the_retry_and_schedules_none_after_a_failure() {
         forward_worker.link_retry.is_none(),
         "no retry dials while the attach link is down"
     );
-}
-
-#[test]
-fn only_a_failure_that_the_same_dial_can_pass_is_retryable() {
-    let transport_failure = CarrierForwardError::Dial(ForwardDialError::Transport(
-        koshi_ipc::error::IpcError::Disconnected,
-    ));
-    assert!(is_retryable_failure(&transport_failure));
-    assert!(is_retryable_failure(&CarrierForwardError::LinkDropped));
-    assert!(is_retryable_failure(&CarrierForwardError::Dial(
-        ForwardDialError::ConnectionClosed
-    )));
-    assert!(is_retryable_failure(&CarrierForwardError::Start(
-        StartForwardError::LinkDropped
-    )));
-    for (refusal_message, is_retryable) in [
-        (CONNECTION_LIMIT_MESSAGE, true),
-        (CONNECTION_NOT_SERVED_MESSAGE, true),
-        (REMOTE_REFUSED, false),
-    ] {
-        assert_eq!(
-            is_retryable_failure(&CarrierForwardError::Refused(refusal_message.to_string())),
-            is_retryable,
-            "{refusal_message}"
-        );
-    }
-    assert!(!is_retryable_failure(&CarrierForwardError::Dial(
-        ForwardDialError::UnexpectedFrame
-    )));
-    assert!(!is_retryable_failure(&CarrierForwardError::Start(
-        StartForwardError::EndedAtStart
-    )));
 }
 
 /// The next report `incoming_receiver` takes within

@@ -26,9 +26,9 @@ use koshi_ipc::router::DEFAULT_REMOTE_LISTEN_PORT;
 use super::dial_stage::{format_dial_stage_text, DialStage};
 use super::{
     build_ambiguous_saved_server_error, build_saved_server_not_found_error, classify_dial_failure,
-    format_saved_server_label, format_unexpected_remote_answer, is_secret_shaped,
-    is_server_address, load_saved_server_store, validate_remote_server_answer, DialError,
-    DIAL_TIMEOUT_DURATION,
+    format_join_arguments, format_saved_server_label, format_unexpected_remote_answer,
+    is_secret_shaped, is_server_address, load_saved_server_store, validate_remote_server_answer,
+    DialError, DIAL_TIMEOUT_DURATION,
 };
 use crate::error::CliError;
 use crate::progress_line::ProgressLine;
@@ -43,8 +43,8 @@ const CODE_STEP_TEXT: &str =
 /// What a word that names no saved server leads to in the tailnet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TailscaleServerMatch {
-    /// A saved server that has a Tailscale address of the device under another
-    /// name.
+    /// A saved server that has a Tailscale address of the device, its own or one
+    /// of a pending join, under another name.
     Saved(Box<SavedServer>),
     /// A device that this machine saved no server for.
     NotSaved(TailscaleServer),
@@ -56,8 +56,9 @@ pub struct TailscaleServer {
     /// What a message calls the device: the name of its saved server, else its
     /// machine name, else the word the person typed.
     server_label: String,
-    /// The word after `koshi join --remote` that leads to the device.
-    server_reference: String,
+    /// The words after `koshi join --remote` that lead to the device and to the
+    /// session the person named ([`format_join_arguments`]).
+    join_arguments: String,
     /// The machine name of the device, or `None` when Tailscale gives none.
     machine_name: Option<String>,
     /// Each Tailscale address of the device with the port to dial, as
@@ -88,10 +89,13 @@ struct SavedAccess {
 /// `server_reference` is a machine name, a whole name or a Tailscale address, with
 /// `:<port>` behind it for a port other than [`DEFAULT_REMOTE_LISTEN_PORT`]. A
 /// machine name and an address name only a device with the owner of this machine.
+/// `session_argument` is the session the person named, for the commands that a
+/// message prints.
 ///
 /// Example: `desk` gives port 7654 of the device `desk`, and `desk:41234` gives
 /// port 41234 of it. When a server is saved as `office` at that address and port,
-/// it is the answer.
+/// it is the answer. An address that only a pending join of `office` holds counts
+/// too.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when the word leads to no device, to this machine, to
@@ -99,13 +103,21 @@ struct SavedAccess {
 /// status. Without Tailscale, it is the refusal of
 /// [`build_saved_server_not_found_error`]. [`CliError::IpcUnavailable`] when the
 /// saved-server store cannot be read.
-pub fn find_tailscale_server(server_reference: &str) -> Result<TailscaleServerMatch, CliError> {
+pub fn find_tailscale_server(
+    server_reference: &str,
+    session_argument: Option<&str>,
+) -> Result<TailscaleServerMatch, CliError> {
     if is_secret_shaped(server_reference) {
         return Err(build_saved_server_not_found_error(server_reference));
     }
     let status_result = read_status_with_progress(server_reference);
     let (_, saved_server_store) = load_saved_server_store()?;
-    find_server_in_status(status_result, server_reference, &saved_server_store)
+    find_server_in_status(
+        status_result,
+        server_reference,
+        session_argument,
+        &saved_server_store,
+    )
 }
 
 /// Read the status of the Tailscale on this machine to find `server_reference`,
@@ -130,6 +142,7 @@ fn read_status_with_progress(
 fn find_server_in_status(
     status_result: Result<TailscaleStatus, TailscaleStatusError>,
     server_reference: &str,
+    session_argument: Option<&str>,
     saved_server_store: &ServerStore,
 ) -> Result<TailscaleServerMatch, CliError> {
     let reported_reference = sanitize_reported_text(server_reference);
@@ -171,7 +184,11 @@ fn find_server_in_status(
                         &devices,
                         "this machine",
                         "To join it",
-                        |dns_name| format!("koshi join --remote {}", join_port(dns_name, port)),
+                        |dns_name| {
+                            let join_arguments =
+                                format_join_arguments(&join_port(dns_name, port), session_argument);
+                            format!("koshi join --remote {join_arguments}")
+                        },
                     )
                     .map_or_else(build_code_refusal, |detail| {
                         CliError::InvalidArgs { detail }
@@ -183,8 +200,7 @@ fn find_server_in_status(
         .iter()
         .filter(|saved_server| {
             saved_server
-                .server_addresses
-                .list_addresses()
+                .list_addresses_in_dial_order()
                 .iter()
                 .any(|server_address| {
                     find_device_at_address(&status, server_address) == Some((device, port))
@@ -203,9 +219,16 @@ fn find_server_in_status(
     let server_label = device
         .get_machine_name()
         .map_or(reported_reference.clone(), str::to_string);
-    build_tailscale_server(&status, device, port, server_label, server_reference, None)
-        .map(TailscaleServerMatch::NotSaved)
-        .map_err(build_code_refusal)
+    build_tailscale_server(
+        &status,
+        device,
+        port,
+        server_label,
+        format_join_arguments(server_reference, session_argument),
+        None,
+    )
+    .map(TailscaleServerMatch::NotSaved)
+    .map_err(build_code_refusal)
 }
 
 /// The device of the tailnet that `saved_server` leads to, to ask it for a new
@@ -215,20 +238,26 @@ fn find_server_in_status(
 /// The device is the first one that an address of `saved_server` leads to, in dial
 /// order. The address that refused the secret can be another one, such as an
 /// address of the local network. The device must present the saved certificate.
+/// `session_argument` is the session the person named, for the commands that a
+/// message prints.
 ///
 /// `None` when Tailscale gives no status or has no network interface, when no
 /// address leads to a device, and for a server with no saved fingerprint.
 #[must_use]
-pub fn find_tailscale_server_of_saved(saved_server: &SavedServer) -> Option<TailscaleServer> {
+pub fn find_tailscale_server_of_saved(
+    saved_server: &SavedServer,
+    session_argument: Option<&str>,
+) -> Option<TailscaleServer> {
     saved_server.certificate_fingerprint.as_ref()?;
     let status = read_status_with_progress(saved_server.get_server_reference()).ok()?;
-    find_saved_server_in_status(&status, saved_server)
+    find_saved_server_in_status(&status, saved_server, session_argument)
 }
 
 /// [`find_tailscale_server_of_saved`] with the status given.
 fn find_saved_server_in_status(
     status: &TailscaleStatus,
     saved_server: &SavedServer,
+    session_argument: Option<&str>,
 ) -> Option<TailscaleServer> {
     let saved_access = SavedAccess {
         certificate_fingerprint: saved_server.certificate_fingerprint.clone()?,
@@ -243,7 +272,7 @@ fn find_saved_server_in_status(
         device,
         port,
         format_saved_server_label(saved_server),
-        saved_server.get_server_reference(),
+        format_join_arguments(saved_server.get_server_reference(), session_argument),
         Some(saved_access),
     )
     .ok()
@@ -260,7 +289,7 @@ fn build_tailscale_server(
     device: &TailscaleDevice,
     port: u16,
     server_label: String,
-    server_reference: &str,
+    join_arguments: String,
     saved_access: Option<SavedAccess>,
 ) -> Result<TailscaleServer, String> {
     let this_device = &status.this_device;
@@ -280,7 +309,7 @@ fn build_tailscale_server(
     };
     Ok(TailscaleServer {
         server_label,
-        server_reference: sanitize_reported_text(server_reference),
+        join_arguments,
         machine_name: device.get_machine_name().map(str::to_string),
         server_addresses: device
             .ip_addresses
@@ -463,14 +492,14 @@ fn format_collect_refusal(
 ) -> String {
     let TailscaleServer {
         server_label,
-        server_reference,
+        join_arguments,
         this_device_name,
         ..
     } = tailscale_server;
     match collect_refusal {
         CollectRefusal::NoInvite => format!(
             "{server_label} has no invite for {this_device_name}; run `koshi invite --tailscale \
-             {this_device_name}` on {server_label}, then `koshi join --remote {server_reference}` \
+             {this_device_name}` on {server_label}, then `koshi join --remote {join_arguments}` \
              here"
         ),
         CollectRefusal::InviteUsed => format!(
@@ -489,7 +518,7 @@ fn format_collect_refusal(
         ),
         CollectRefusal::CodeNotMade => format!(
             "{server_label} could not make the code: its koshi restarts, or could not save it. The \
-             invite still waits; run `koshi join --remote {server_reference}` again"
+             invite still waits; run `koshi join --remote {join_arguments}` again"
         ),
     }
 }

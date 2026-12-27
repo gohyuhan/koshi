@@ -157,6 +157,26 @@ pub fn format_saved_server_label(saved_server: &SavedServer) -> String {
     remove_refused_characters(saved_server.get_server_reference())
 }
 
+/// The words after `koshi join --remote` in a command that a message prints:
+/// `server_reference`, then `session_argument` when the person named a session.
+/// Every character [`remove_refused_characters`] removes is taken out.
+///
+/// Example: `desk` with no session gives `desk`, and `desk` with `web` gives
+/// `desk web`.
+#[must_use]
+pub fn format_join_arguments(server_reference: &str, session_argument: Option<&str>) -> String {
+    let server_word = remove_refused_characters(server_reference);
+    match session_argument {
+        Some(session_argument) => {
+            format!(
+                "{server_word} {}",
+                remove_refused_characters(session_argument)
+            )
+        }
+        None => server_word,
+    }
+}
+
 /// An open connection to a server, past the secret exchange.
 #[derive(Debug)]
 pub struct RemoteLink {

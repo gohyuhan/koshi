@@ -107,6 +107,7 @@ fn find_server_on_laptop(
     find_server_in_status(
         parse_status_json(status_json),
         server_reference,
+        None,
         &saved_server_store,
     )
     .map_err(|lookup_error| lookup_error.to_string())
@@ -116,7 +117,7 @@ fn find_server_on_laptop(
 fn build_desk(server_reference: &str, port: u16) -> TailscaleServer {
     TailscaleServer {
         server_label: "desk".to_string(),
-        server_reference: server_reference.to_string(),
+        join_arguments: server_reference.to_string(),
         machine_name: Some("desk".to_string()),
         server_addresses: vec![
             format!("100.101.102.103:{port}"),
@@ -198,6 +199,86 @@ fn a_saved_server_at_the_address_and_port_of_the_device_is_the_answer_under_any_
         find_server_on_laptop(&build_status_json(), "desk", vec![other_port_server]),
         Ok(TailscaleServerMatch::NotSaved(build_desk("desk", 7654))),
         "another port is the koshi of another account"
+    );
+}
+
+#[test]
+fn a_saved_server_with_the_address_of_the_device_in_a_pending_join_is_the_answer() {
+    let mut saved_server_store = ServerStore {
+        saved_servers: vec![build_saved_server("office", &["192.0.2.20:7654"])],
+        ..ServerStore::new()
+    };
+    let office = saved_server_store.save_pending_join(
+        &InviteCode {
+            invite_addresses: vec![InviteAddress::IpAddress(
+                "100.101.102.103".parse().expect("an address literal"),
+            )],
+            ..build_collected_code()
+        },
+        None,
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(
+        office.server_addresses.list_addresses(),
+        ["192.0.2.20:7654"],
+        "the address of the code waits in the pending join"
+    );
+
+    assert_eq!(
+        find_server_on_laptop(
+            &build_status_json(),
+            "desk",
+            saved_server_store.saved_servers
+        ),
+        Ok(TailscaleServerMatch::Saved(Box::new(office)))
+    );
+}
+
+#[test]
+fn a_command_that_a_refusal_prints_keeps_the_session_the_person_named() {
+    let Ok(TailscaleServerMatch::NotSaved(desk)) = find_server_in_status(
+        parse_status_json(&build_status_json()),
+        "desk",
+        Some("web"),
+        &ServerStore::new(),
+    ) else {
+        panic!("the word leads to the device");
+    };
+    assert_eq!(
+        format_collect_refusal(CollectRefusal::NoInvite, &desk),
+        "desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then \
+         `koshi join --remote desk web` here"
+    );
+    assert_eq!(
+        format_collect_refusal(CollectRefusal::CodeNotMade, &desk),
+        "desk could not make the code: its koshi restarts, or could not save it. The invite still \
+         waits; run `koshi join --remote desk web` again"
+    );
+
+    assert_eq!(
+        find_server_in_status(
+            parse_status_json(&build_status_json()),
+            "tower",
+            Some("web"),
+            &ServerStore::new(),
+        )
+        .expect_err("a device of another owner needs its whole name")
+        .to_string(),
+        "invalid arguments: tower (eve@example.com) and this machine do not have the same owner \
+         in Tailscale. To join it, give its whole name: `koshi join --remote \
+         tower.other-tailnet.ts.net web`"
+    );
+
+    let status = parse_status_json(&build_status_json()).expect("the status is readable");
+    assert_eq!(
+        find_saved_server_in_status(
+            &status,
+            &build_saved_server("office", &["100.101.102.103:7654"]),
+            Some("web"),
+        )
+        .expect("the saved server leads to the device")
+        .join_arguments,
+        "office web"
     );
 }
 
@@ -303,6 +384,7 @@ fn a_machine_with_no_tailscale_gives_the_refusal_of_an_unknown_server() {
             find_server_in_status(
                 Err(TailscaleStatusError::NotInstalled),
                 server_reference,
+                None,
                 &ServerStore::new()
             )
             .expect_err("nothing answers to the word")
@@ -320,10 +402,10 @@ fn a_saved_server_leads_to_its_device_by_any_address_with_the_saved_fingerprint(
     saved_server.last_reached_address = Some("192.0.2.20:7654".to_string());
 
     assert_eq!(
-        find_saved_server_in_status(&status, &saved_server),
+        find_saved_server_in_status(&status, &saved_server, None),
         Some(TailscaleServer {
             server_label: "office".to_string(),
-            server_reference: "office".to_string(),
+            join_arguments: "office".to_string(),
             saved_access: Some(SavedAccess {
                 certificate_fingerprint: DESK_FINGERPRINT.to_string(),
                 token_hash: hash_connection_token(&saved_server.connection_token),
@@ -332,13 +414,17 @@ fn a_saved_server_leads_to_its_device_by_any_address_with_the_saved_fingerprint(
         })
     );
     assert_eq!(
-        find_saved_server_in_status(&status, &build_saved_server("office", &["192.0.2.20:7654"])),
+        find_saved_server_in_status(
+            &status,
+            &build_saved_server("office", &["192.0.2.20:7654"]),
+            None
+        ),
         None,
         "no address of it is in the tailnet"
     );
     saved_server.certificate_fingerprint = None;
     assert_eq!(
-        find_saved_server_in_status(&status, &saved_server),
+        find_saved_server_in_status(&status, &saved_server, None),
         None,
         "a server with no fingerprint is not asked"
     );

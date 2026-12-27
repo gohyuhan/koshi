@@ -130,7 +130,7 @@ pub fn run_join_with_remote(
     };
     let saved_server = match find_saved_server(server_reference)? {
         Some(saved_server) => saved_server,
-        None => match find_tailscale_server(server_reference)? {
+        None => match find_tailscale_server(server_reference, session_argument)? {
             TailscaleServerMatch::Saved(saved_server) => *saved_server,
             TailscaleServerMatch::NotSaved(tailscale_server) => {
                 let (invite_code, reached_address) = collect_tailscale_invite(&tailscale_server)?;
@@ -157,7 +157,8 @@ pub fn run_join_with_remote(
         Err(DialError::Refused(access_refusal @ CliError::AccessRefused { .. })) => access_refusal,
         Err(dial_error) => return Err(dial_error.into()),
     };
-    let Some(tailscale_server) = find_tailscale_server_of_saved(&saved_server) else {
+    let Some(tailscale_server) = find_tailscale_server_of_saved(&saved_server, session_argument)
+    else {
         return Err(access_refusal);
     };
     let (invite_code, reached_address) =
@@ -227,7 +228,7 @@ pub fn run_join_with_invite(
 ///
 /// `more_address` is an address of the server, as `host:port`, beside the ones the
 /// code holds. Without a terminal, nothing opens, and one line names the command
-/// that opens the sessions.
+/// that opens the sessions, or the session that `session_argument` names.
 ///
 /// # Errors
 /// As [`run_join_with_invite`] states for the time after the code is read.
@@ -237,13 +238,14 @@ fn join_and_open(
     session_argument: Option<&str>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
-    let (joined_server, held_server_name) = join_server(invite_code, more_address)?;
+    let (joined_server, held_server_name) =
+        join_server(invite_code, more_address, session_argument)?;
     let server_label = format_saved_server_label(&joined_server);
     let is_terminal_present = io::stdin().is_terminal() && io::stdout().is_terminal();
     let join_next_step = if is_terminal_present {
         JoinNextStep::Opening
     } else {
-        JoinNextStep::Attach
+        JoinNextStep::Attach { session_argument }
     };
     print!(
         "{}",
@@ -276,14 +278,16 @@ fn is_code_of_this_machine(invite_code: &InviteCode) -> bool {
 
 /// Save the server of `invite_code`, print the saved servers that become part of
 /// it, and use the code there. `more_address` is an address of the server beside
-/// the ones the code holds. Gives the server as it is saved then, and the name
-/// the code asked for when another saved server holds it.
+/// the ones the code holds. `session_argument` is the session the person named, for
+/// the command that an unanswered join prints. Gives the server as it is saved
+/// then, and the name the code asked for when another saved server holds it.
 ///
 /// # Errors
 /// As [`run_join_with_invite`] states.
 fn join_server(
     invite_code: &InviteCode,
     more_address: Option<&str>,
+    session_argument: Option<&str>,
 ) -> Result<(SavedServer, Option<String>), CliError> {
     let (pending_server, merging_server_labels) = update_saved_server_store(|server_store| {
         let pending_server =
@@ -313,7 +317,11 @@ fn join_server(
         Err(PendingJoinError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
             detail,
         }))) => Err(CliError::IpcUnavailable {
-            detail: output::render_unanswered_join(&detail, &pending_server_label),
+            detail: output::render_unanswered_join(
+                &detail,
+                &pending_server_label,
+                session_argument,
+            ),
         }),
         Err(pending_join_error) => Err(DialError::from(pending_join_error).into()),
     }

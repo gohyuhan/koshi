@@ -16,12 +16,13 @@ use koshi_core::forward::{
 };
 use koshi_ipc::forward_stream::ForwardConnectEnd;
 use koshi_ipc::protocol::{ConnectionToken, ForwardStartOutcome};
-use koshi_ipc::remote_wire::{is_retryable_refusal, ForwardCredential};
-use koshi_link::forward_client::carrier::{AttachedForwardCarrier, CarrierForwardError};
+use koshi_ipc::remote_wire::ForwardCredential;
+use koshi_link::forward_client::carrier::{
+    AttachedForwardCarrier, CarrierForwardError, FIRST_LINK_RETRY_DELAY, MAX_LINK_RETRY_DELAY,
+};
 use koshi_link::forward_client::format_forward_register_refusal;
 use koshi_link::forward_client::listener::StartForwardError;
 use koshi_link::forward_client::port_lock::wait_for_forward_port_release;
-use koshi_link::forward_client::ForwardDialError;
 
 use super::automatic_forward::{
     build_automatic_listen_end, AutomaticForwardBook, AutomaticForwardTrigger, AutomaticStartStep,
@@ -36,14 +37,6 @@ mod tests;
 /// The failure sentence of a start or a close that has no ticket to
 /// present.
 const NO_TICKET_TEXT: &str = "this terminal holds no ticket to carry a forward";
-
-/// The wait after the first retryable failure before the worker tries the
-/// failed starts and closes again: 1 second.
-const FIRST_LINK_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// The longest wait between two link retries: 30 seconds. Each wait
-/// after a retry that failed is twice the one before, up to this.
-const MAX_LINK_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// One job the attach loop queues on the forward worker.
 #[derive(Debug)]
@@ -355,6 +348,7 @@ impl ForwardWorker {
                 }
                 ForwardWorkerJob::NoteAttachLinkLost => {
                     self.is_attach_link_up = false;
+                    self.carrier.note_attach_link_lost();
                     self.link_retry = None;
                 }
                 ForwardWorkerJob::NoteForwardLinkRestored => {
@@ -535,7 +529,7 @@ impl ForwardWorker {
     /// End on the router each record in `pending_close_forward_ids`, in
     /// order. The first close that fails stops the walk, and its record id
     /// and every one after it stay queued for the next reconcile. Returns
-    /// whether that failure is retryable ([`is_retryable_failure`]).
+    /// whether that failure is retryable ([`CarrierForwardError::is_retryable`]).
     fn close_pending_router_records(&mut self, credential: Option<&ForwardCredential>) -> bool {
         let Some(credential) = credential else {
             return false;
@@ -549,7 +543,7 @@ impl ForwardWorker {
                     "forward {forward_id} did not close on the router ({carrier_error}); \
                      the next reconcile closes it"
                 );
-                return is_retryable_failure(&carrier_error);
+                return carrier_error.is_retryable();
             }
             self.pending_close_forward_ids.pop_front();
         }
@@ -564,7 +558,7 @@ impl ForwardWorker {
     /// failure on the link marks that port and every queued port
     /// link-failed, sends the notice that names them when one of them was
     /// not marked yet, and stops the walk. Returns whether that failure was
-    /// retryable ([`is_retryable_failure`]).
+    /// retryable ([`CarrierForwardError::is_retryable`]).
     fn start_automatic_forwards(&mut self, credential: Option<&ForwardCredential>) -> bool {
         loop {
             let starting_port = match self.automatic_forward_book.take_next_start() {
@@ -646,7 +640,7 @@ impl ForwardWorker {
                     {
                         self.send_report(ForwardWorkerReport::Notice(notice));
                     }
-                    return is_retryable_failure(&carrier_error);
+                    return carrier_error.is_retryable();
                 }
             }
         }
@@ -748,36 +742,5 @@ impl Drop for ForwardWorker {
     /// Take the worker off every port release wait it is listed on.
     fn drop(&mut self) {
         self.remove_port_release_waits();
-    }
-}
-
-/// Whether the same dial can succeed after `carrier_error`: a failed connect, TLS
-/// handshake or opening frame, a closed connection, a dropped link, or a refusal
-/// that says nothing against the credential ([`is_retryable_refusal`]). Every
-/// other refusal from the server, a frame no forward dial expects, and a refused
-/// bind or registration give `false`.
-fn is_retryable_failure(carrier_error: &CarrierForwardError) -> bool {
-    match carrier_error {
-        CarrierForwardError::Dial(
-            ForwardDialError::Transport(_) | ForwardDialError::ConnectionClosed,
-        )
-        | CarrierForwardError::LinkDropped
-        | CarrierForwardError::Start(StartForwardError::LinkDropped | StartForwardError::Closed) => {
-            true
-        }
-        CarrierForwardError::Refused(message)
-        | CarrierForwardError::Dial(ForwardDialError::Refused { message }) => {
-            is_retryable_refusal(message)
-        }
-        CarrierForwardError::Dial(
-            ForwardDialError::UnexpectedFrame | ForwardDialError::LinkNotDropped,
-        )
-        | CarrierForwardError::Start(
-            StartForwardError::BindRefused(_)
-            | StartForwardError::RegisterRefused(_)
-            | StartForwardError::EndedAtStart
-            | StartForwardError::ListenPortLocked { .. }
-            | StartForwardError::PortLockFailed { .. },
-        ) => false,
     }
 }

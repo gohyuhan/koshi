@@ -2,17 +2,23 @@
 //! shell command: the forward connection it dials, the listeners it
 //! holds, and the return or fresh dial that follows a dropped link.
 //!
-//! Restores are driven by events, never by polling: a watcher thread
-//! blocks on the forward link's own drop event, then waits on a
-//! credential slot for a usable credential — a fresh ticket from a
-//! restored attach, or, for a grant secret, the attach client's own
-//! restart poll interval. A grant secret is read from the saved server
-//! again before each restore. `note_link_restored`
-//! sets the slot and attempts the same restore synchronously. Every
-//! dial, restore, start, list and close runs under one operation lock,
-//! and a credential generation is consumed only by an attempt that
-//! engaged the return. No call holds the listeners lock across a round
-//! trip to the router.
+//! A watcher thread restores the link: it blocks on the forward link's
+//! own drop event, then waits on a credential slot for a usable
+//! credential: a fresh ticket from a restored attach, or the standing
+//! credential once its pause passes. The pause of a grant secret is the
+//! attach client's own restart poll interval. A ticket is presented again
+//! only while its attach stands
+//! ([`AttachedForwardCarrier::note_attach_link_lost`]). Its pause is
+//! [`FIRST_LINK_RETRY_DELAY`] and doubles up to [`MAX_LINK_RETRY_DELAY`],
+//! and a ticket that the server refused for good waits for the next
+//! attach. A grant secret is read from the saved server again before each
+//! restore.
+//!
+//! `note_link_restored` sets the slot and attempts the same restore
+//! synchronously. Every dial, restore, start, list and close runs under
+//! one operation lock, and a credential generation is consumed only by an
+//! attempt that engaged the return. No call holds the listeners lock
+//! across a round trip to the router.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardListenEnd};
-use koshi_ipc::remote_wire::ForwardCredential;
+use koshi_ipc::remote_wire::{is_retryable_refusal, ForwardCredential};
 
 use super::listener::{
     bind_viewer_listen_end, take_viewer_port_lock, ActiveForwardListeners, ForwardConnectionHolder,
@@ -35,6 +41,17 @@ use crate::remote_client::{
     prepare_saved_server, SavedServerHandle, REMOTE_RESTART_POLL_INTERVAL_DURATION,
 };
 
+#[cfg(test)]
+mod tests;
+
+/// The pause before the first retry of a forward dial that failed for a
+/// reason that can pass ([`CarrierForwardError::is_retryable`]).
+pub const FIRST_LINK_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The longest pause between two of those retries. Each failed retry
+/// doubles the pause up to this one.
+pub const MAX_LINK_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 /// Why the carrier could not start or restore one forward.
 #[derive(Debug)]
 pub enum CarrierForwardError {
@@ -46,6 +63,41 @@ pub enum CarrierForwardError {
     Start(StartForwardError),
     /// The link dropped before the answer landed.
     LinkDropped,
+}
+
+impl CarrierForwardError {
+    /// Whether the same dial can succeed after this error: a failed connect,
+    /// TLS handshake or opening frame, a closed connection, a dropped link, or
+    /// a refusal that says nothing against the credential
+    /// ([`is_retryable_refusal`]). Every other refusal from the server, a frame
+    /// no forward dial expects, and a refused bind or registration give
+    /// `false`.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            CarrierForwardError::Dial(
+                ForwardDialError::Transport(_) | ForwardDialError::ConnectionClosed,
+            )
+            | CarrierForwardError::LinkDropped
+            | CarrierForwardError::Start(
+                StartForwardError::LinkDropped | StartForwardError::Closed,
+            ) => true,
+            CarrierForwardError::Refused(message)
+            | CarrierForwardError::Dial(ForwardDialError::Refused { message }) => {
+                is_retryable_refusal(message)
+            }
+            CarrierForwardError::Dial(
+                ForwardDialError::UnexpectedFrame | ForwardDialError::LinkNotDropped,
+            )
+            | CarrierForwardError::Start(
+                StartForwardError::BindRefused(_)
+                | StartForwardError::RegisterRefused(_)
+                | StartForwardError::EndedAtStart
+                | StartForwardError::ListenPortLocked { .. }
+                | StartForwardError::PortLockFailed { .. },
+            ) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for CarrierForwardError {
@@ -108,8 +160,26 @@ struct CredentialSlotState {
     generation: u64,
     /// The latest generation an engaged restore consumed.
     consumed_generation: u64,
+    /// Whether the attach whose ticket a restore presents stands.
+    is_attach_link_up: bool,
     /// Whether the carrier ended.
     is_stopped: bool,
+}
+
+impl CredentialSlotState {
+    /// How long a wait lasts before it gives the standing credential again:
+    /// [`REMOTE_RESTART_POLL_INTERVAL_DURATION`] for a grant secret, and
+    /// `ticket_retry_delay` for a ticket whose attach stands. `None` waits for
+    /// a new credential.
+    fn compute_retry_delay(&self, ticket_retry_delay: Option<Duration>) -> Option<Duration> {
+        match &self.credential {
+            Some(ForwardCredential::GrantSecret(_)) => Some(REMOTE_RESTART_POLL_INTERVAL_DURATION),
+            Some(ForwardCredential::TransferTicket(_)) if self.is_attach_link_up => {
+                ticket_retry_delay
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The credential a watcher thread waits on, set by every dial and
@@ -126,6 +196,7 @@ impl CredentialSlot {
                 credential: None,
                 generation: 0,
                 consumed_generation: 0,
+                is_attach_link_up: true,
                 is_stopped: false,
             }),
             changed: Condvar::new(),
@@ -157,6 +228,16 @@ impl CredentialSlot {
         }
     }
 
+    /// Set whether the attach whose ticket a restore presents stands. Every
+    /// running wait computes its pause again.
+    fn set_attach_link_up(&self, is_attach_link_up: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .is_attach_link_up = is_attach_link_up;
+        self.changed.notify_all();
+    }
+
     /// Stop the slot: every wait returns `None`.
     fn stop(&self) {
         let mut state = self
@@ -176,14 +257,15 @@ impl CredentialSlot {
             .is_stopped
     }
 
-    /// Wait for a credential newer than `after_generation`, or — when
-    /// `retry_after` stands — for that pause to pass with the standing
-    /// credential, the attach client's restart schedule. Returns the
-    /// credential and its generation, or `None` when stopped.
+    /// Wait for a credential newer than `after_generation`, or for the pause
+    /// of the standing one to pass
+    /// ([`CredentialSlotState::compute_retry_delay`] with
+    /// `ticket_retry_delay`). Returns the credential and its generation, or
+    /// `None` when stopped.
     fn wait_for_credential(
         &self,
         after_generation: u64,
-        retry_after: Option<Duration>,
+        ticket_retry_delay: Option<Duration>,
     ) -> Option<(ForwardCredential, u64)> {
         let mut state = self
             .state
@@ -198,11 +280,11 @@ impl CredentialSlot {
                     return Some((credential.clone(), state.generation));
                 }
             }
-            match retry_after {
-                Some(retry_after) => {
+            match state.compute_retry_delay(ticket_retry_delay) {
+                Some(retry_delay) => {
                     let (wait_guard, wait_outcome) = self
                         .changed
-                        .wait_timeout(state, retry_after)
+                        .wait_timeout(state, retry_delay)
                         .unwrap_or_else(|poison_error| poison_error.into_inner());
                     state = wait_guard;
                     if state.is_stopped {
@@ -226,20 +308,6 @@ impl CredentialSlot {
                         .unwrap_or_else(|poison_error| poison_error.into_inner());
                 }
             }
-        }
-    }
-
-    /// How long a watcher waits before retrying a standing credential:
-    /// the restart poll interval for a grant secret; a ticket waits for the
-    /// next attach to set a new one.
-    fn retry_after_for_watch(&self) -> Option<Duration> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        match &state.credential {
-            Some(ForwardCredential::GrantSecret(_)) => Some(REMOTE_RESTART_POLL_INTERVAL_DURATION),
-            _ => None,
         }
     }
 }
@@ -529,8 +597,14 @@ impl CarrierInner {
 
 /// The watcher body: block on the forward link's drop event, wait for
 /// a usable credential, restore, and report each change of state once.
+///
+/// A ticket is presented again after a pause: [`FIRST_LINK_RETRY_DELAY`] after
+/// a restore that landed and after the first failure of a new ticket, then
+/// twice the last pause, at most [`MAX_LINK_RETRY_DELAY`]. A failure that is not
+/// retryable ([`CarrierForwardError::is_retryable`]) waits for a new ticket.
 fn run_link_watcher(inner: Arc<CarrierInner>) {
     let mut last_engaged_generation: u64 = 0;
+    let mut ticket_retry_delay = Some(FIRST_LINK_RETRY_DELAY);
     let mut has_reported_failure = false;
     loop {
         if inner.slot.is_stopped() {
@@ -548,10 +622,9 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
         if inner.slot.is_stopped() {
             return;
         }
-        let retry_after = inner.slot.retry_after_for_watch();
         let Some((credential, generation)) = inner
             .slot
-            .wait_for_credential(last_engaged_generation, retry_after)
+            .wait_for_credential(last_engaged_generation, ticket_retry_delay)
         else {
             return;
         };
@@ -559,6 +632,7 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
         match inner.restore_with_credential(credential, generation) {
             Ok(RestoreOutcome::Restored) => {
                 last_engaged_generation = generation;
+                ticket_retry_delay = Some(FIRST_LINK_RETRY_DELAY);
                 if has_reported_failure {
                     inner.report("koshi forward: the forward link is back".to_string());
                     has_reported_failure = false;
@@ -574,6 +648,14 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
             }
             Ok(RestoreOutcome::AlreadyLive) => {}
             Err(carrier_error) => {
+                ticket_retry_delay = if !carrier_error.is_retryable() {
+                    None
+                } else if generation == last_engaged_generation {
+                    ticket_retry_delay
+                        .map(|retry_delay| (retry_delay * 2).min(MAX_LINK_RETRY_DELAY))
+                } else {
+                    Some(FIRST_LINK_RETRY_DELAY)
+                };
                 last_engaged_generation = generation;
                 if !has_reported_failure {
                     inner.report(format!("koshi forward: {carrier_error}"));
@@ -771,19 +853,26 @@ impl AttachedForwardCarrier {
             .stop_viewer_listeners(listen_end)
     }
 
+    /// Note that the attach whose ticket this carrier presents lost its link.
+    /// The watcher presents that ticket no second time until
+    /// [`note_link_restored`](Self::note_link_restored).
+    pub fn note_attach_link_lost(&self) {
+        self.inner.slot.set_attach_link_up(false);
+    }
+
     /// Restore the carrier after its attach link returned, presenting
     /// `credential` again. Sets the credential slot for the watcher
     /// and attempts the same restore synchronously.
     ///
     /// # Errors
     /// [`CarrierForwardError`] naming the refusal or the dial failure
-    /// of the synchronous attempt. A failure the watcher retries is a
-    /// failure here too, and the watcher keeps the generation for its
-    /// next event only when this attempt engaged it.
+    /// of the synchronous attempt. The watcher tries again after a
+    /// failure that is retryable ([`CarrierForwardError::is_retryable`]).
     pub fn note_link_restored(
         &self,
         credential: ForwardCredential,
     ) -> Result<(), CarrierForwardError> {
+        self.inner.slot.set_attach_link_up(true);
         let generation = self.inner.slot.set_credential(credential.clone());
         if self.inner.holder.current_connection().is_none() {
             return Ok(());

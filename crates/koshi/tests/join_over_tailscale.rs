@@ -9,7 +9,7 @@
 mod common;
 
 use std::ffi::OsStr;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
 use koshi_core::command::CliExitCode;
@@ -23,6 +23,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
 use koshi_test_support::tcp_port::find_unassigned_port;
+use serde_json::json;
 use tempfile::TempDir;
 
 use common::tailscale_stand_in::{
@@ -282,15 +283,32 @@ fn a_new_invite_brings_back_a_device_whose_access_ended_also_from_the_local_netw
         laptop.join(&desk.format_server_reference()),
         build_joined_output()
     );
-    // The address of the local network answers first, and no device of the
-    // tailnet holds it.
+    // Only the address of the local network answers, and no device of the
+    // tailnet holds it. The other one leads to the device `desk`, and `desk`
+    // listens on no IPv6 address.
+    let mut desk_device = build_device_json(
+        "nDesk",
+        "desk.example-tailnet.ts.net.",
+        Ipv4Addr::LOCALHOST,
+        BOB_USER_ID,
+    );
+    desk_device["TailscaleIPs"] = json!([Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST]);
+    write_tailscale_status(
+        laptop.home_directory.path(),
+        "Running",
+        &build_device_json(
+            "nLaptop",
+            "laptop.example-tailnet.ts.net.",
+            Ipv4Addr::LOCALHOST,
+            BOB_USER_ID,
+        ),
+        &desk_device,
+    );
     let mut saved_desk = laptop.load_saved_server();
     let local_address = format!("localhost:{}", desk.port);
-    saved_desk.server_addresses = ServerAddresses::try_from(vec![
-        local_address.clone(),
-        format!("127.0.0.1:{}", desk.port),
-    ])
-    .expect("two addresses");
+    saved_desk.server_addresses =
+        ServerAddresses::try_from(vec![local_address.clone(), format!("[::1]:{}", desk.port)])
+            .expect("two addresses");
     saved_desk.last_reached_address = Some(local_address.clone());
     write_saved_server_store(laptop.home_directory.path(), vec![saved_desk.clone()]);
     desk.run_koshi_well(&["invite", "--revoke", "laptop"]);
@@ -410,6 +428,59 @@ fn a_code_that_ended_before_desk_answered_does_not_stop_a_new_invite() {
     assert_eq!(laptop.join("desk"), build_joined_output());
     assert_eq!(laptop.load_saved_server().pending_join, None);
     laptop.assert_desk_admits_the_secret();
+}
+
+#[test]
+fn a_code_that_waits_in_a_saved_server_is_used_when_its_device_is_named() {
+    let desk = Desk::start_with_invite();
+    desk.run_koshi_well(&["invite", "--cancel"]);
+    let waiting_code = InviteCode {
+        invite_addresses: vec![InviteAddress::IpAddress(Ipv4Addr::LOCALHOST.into())],
+        ..parse_invite_code(&desk.run_koshi_well(&["invite"]).standard_output)
+            .expect("the printed code reads")
+    };
+    let laptop = Laptop::new();
+    let mut server_store = ServerStore {
+        saved_servers: vec![build_saved_server(
+            "office",
+            "127.0.0.1:1".to_string(),
+            Some(waiting_code.certificate_fingerprint.clone()),
+        )],
+        ..ServerStore::new()
+    };
+    server_store.save_pending_join(&waiting_code, None, SystemTime::UNIX_EPOCH);
+    write_saved_server_store(laptop.home_directory.path(), server_store.saved_servers);
+
+    let server_reference = desk.format_server_reference();
+    assert_eq!(
+        laptop.join(&server_reference),
+        build_failed_output(
+            &format!("no session is reachable on {server_reference}"),
+            CliExitCode::RuntimeAction
+        ),
+        "desk took the code of office and runs no session"
+    );
+
+    let saved_office = laptop.load_saved_server();
+    assert_eq!(saved_office.server_name.as_deref(), Some("office"));
+    assert_eq!(saved_office.pending_join, None);
+}
+
+#[test]
+fn a_join_with_no_terminal_names_the_command_for_the_session_the_person_named() {
+    let desk = Desk::start_with_invite();
+    let laptop = Laptop::new();
+
+    assert_eq!(
+        laptop.run_koshi(&["join", "--remote", &desk.format_server_reference(), "web"]),
+        KoshiRunOutput {
+            standard_output: "Saved desk. Run `koshi join --remote desk web` to open that \
+                              session.\n"
+                .to_string(),
+            standard_error: String::new(),
+            exit_code: Some(0),
+        }
+    );
 }
 
 #[test]

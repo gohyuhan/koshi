@@ -1604,9 +1604,14 @@ koshi looks for `SERVER` in this order:
 1. A saved server with that name or address. koshi does not run Tailscale.
 2. A device of the tailnet. koshi runs `tailscale status --json` once. If a saved
    server has an address and the port of that device, koshi connects to that saved
-   server, whatever its name is.
+   server, whatever its name is. An address of a code that still waits for its
+   answer counts too, and koshi finishes that join.
 3. If the device is not saved, koshi asks it for the invite. Then it joins as with a
    code. The server is saved under the machine name of the device.
+
+A session can be named too: `koshi join --remote desk web` opens `web` after the
+join. With no terminal, koshi saves the server and prints the command with the
+session: ``Saved desk. Run `koshi join --remote desk web` to open that session.``
 
 The join saves every address that `desk` gives. Later joins do not need Tailscale
 when another saved address of `desk` answers.
