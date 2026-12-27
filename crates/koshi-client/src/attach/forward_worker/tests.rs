@@ -528,30 +528,6 @@ fn a_lost_attach_link_clears_the_retry_and_schedules_none_after_a_failure() {
     );
 }
 
-#[test]
-fn only_transport_failures_count_as_transport_failures() {
-    let transport_failure = CarrierForwardError::Dial(ForwardDialError::Transport(
-        koshi_ipc::error::IpcError::Disconnected,
-    ));
-    assert!(is_transport_failure(&transport_failure));
-    assert!(is_transport_failure(&CarrierForwardError::LinkDropped));
-    assert!(is_transport_failure(&CarrierForwardError::Dial(
-        ForwardDialError::ConnectionClosed
-    )));
-    assert!(is_transport_failure(&CarrierForwardError::Start(
-        StartForwardError::LinkDropped
-    )));
-    assert!(!is_transport_failure(&CarrierForwardError::Refused(
-        "the ticket expired".to_string()
-    )));
-    assert!(!is_transport_failure(&CarrierForwardError::Dial(
-        ForwardDialError::UnexpectedFrame
-    )));
-    assert!(!is_transport_failure(&CarrierForwardError::Start(
-        StartForwardError::EndedAtStart
-    )));
-}
-
 /// The next report `incoming_receiver` takes within
 /// `MAX_JOB_WAIT_DURATION`.
 fn receive_report(incoming_receiver: &Receiver<Incoming>) -> ForwardWorkerReport {

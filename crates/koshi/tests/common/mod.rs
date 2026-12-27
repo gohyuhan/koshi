@@ -7,6 +7,8 @@
 //! process. [`session_connection`] speaks to a session server either way.
 //! [`link_relay`] delays, holds or drops the bytes between a viewer and the
 //! router's remote port.
+//! [`tailscale_stand_in`] gives koshi a `tailscale` that prints the status a test
+//! wrote.
 //! `terminal_client` runs a `koshi` command on a pseudo terminal.
 //! [`RouterStartedByClient`] ends a router that such a command started.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
@@ -26,6 +28,7 @@
 pub mod in_process_session;
 pub mod link_relay;
 pub mod session_connection;
+pub mod tailscale_stand_in;
 #[cfg(unix)]
 pub mod terminal_client;
 #[cfg(windows)]

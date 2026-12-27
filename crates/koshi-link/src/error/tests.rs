@@ -136,6 +136,13 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             1,
         ),
         (
+            CliError::AccessRefused {
+                detail: "this code ended".into(),
+            },
+            "this code ended",
+            1,
+        ),
+        (
             CliError::Update {
                 detail: "the download stopped halfway".into(),
             },

@@ -459,7 +459,7 @@ run `koshi join --invite` on the device and paste the code.
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
 | `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
 | `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
-| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names |
+| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names, or on a device of your tailnet that invited this one |
 | `koshi list-sessions --remote <SERVER>` | List the sessions on that server |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote edit <SERVER>` | Change one saved server's name or addresses |

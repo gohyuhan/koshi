@@ -1,5 +1,12 @@
-//! The `koshi join --invite` command: take the code that `koshi invite` printed on
-//! another machine, save that machine as a server, and open its sessions.
+//! The `koshi join` forms that reach another machine.
+//!
+//! `koshi join --remote desk` opens the sessions of a saved server. When `desk` is
+//! a device of the tailnet that is not saved, or that lets this machine in no
+//! more, the command collects the invite that waits there for this machine, and
+//! then joins with it as with a typed code.
+//!
+//! `koshi join --invite` takes the code that `koshi invite` printed on
+//! another machine, saves that machine as a server, and opens its sessions.
 //!
 //! The code is typed at a prompt that does not show it, or read from standard
 //! input when that is not a terminal. The server is saved before anything is
@@ -22,10 +29,13 @@ use koshi_ipc::tls::compute_certificate_fingerprint;
 use koshi_link::config::LoadedAppConfig;
 use koshi_link::error::CliError;
 use koshi_link::progress_line::ProgressLine;
+use koshi_link::rejoin_claim::RejoinClaim;
 use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
 use koshi_link::remote_client::{
-    complete_pending_join, format_saved_server_label, is_server_address, prompt_invite_code,
-    read_piped_invite_code, update_saved_server_store, DialError, PendingJoinError,
+    collect_tailscale_invite, complete_pending_join, find_saved_server, find_tailscale_server,
+    find_tailscale_server_of_saved, format_saved_server_label, is_server_address,
+    prompt_invite_code, read_piped_invite_code, update_saved_server_store, DialError,
+    PendingJoinError, TailscaleServerMatch,
 };
 
 use crate::output::{self, JoinNextStep};
@@ -82,6 +92,89 @@ pub fn parse_previous_attach_arguments(
     })
 }
 
+/// Join a session on the machine that `server_reference` names in this terminal.
+/// `session_argument` names the session, and `None` picks one.
+///
+/// 1. A saved server that answers to `server_reference` is the one to connect to,
+///    and Tailscale is not asked.
+/// 2. With no such server, the device of the tailnet that the word names is looked
+///    up ([`find_tailscale_server`]). A saved server at its address is the one to
+///    connect to. A device that is not saved gives its invite.
+/// 3. When the server lets this machine in no more, and an address of it leads to a
+///    device of the tailnet, that device is asked for a new invite.
+///
+/// With `KOSHI_REJOIN_CLIENT_ID` and `KOSHI_REJOIN_TOKEN` set and a
+/// `session_argument`, the terminal comes back to its session
+/// ([`attach::return_to_remote_session`]), and none of these steps runs.
+///
+/// # Errors
+/// [`CliError::AccessRefused`] for a server that lets this machine in no more and
+/// gives no new invite, with the reason of each. What [`find_tailscale_server`],
+/// [`collect_tailscale_invite`], [`attach::connect_for_listing`],
+/// [`attach::attach_remote_session`] and [`attach::attach_joined_server`] give.
+pub fn run_join_with_remote(
+    server_reference: &str,
+    session_argument: Option<&str>,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    let rejoin_claim_reading = match (RejoinClaim::from_env(), session_argument) {
+        (Ok(Some(rejoin_claim)), Some(session_argument)) => {
+            return attach::return_to_remote_session(
+                server_reference,
+                session_argument,
+                loaded_app_config,
+                rejoin_claim,
+            )
+        }
+        (rejoin_claim_reading, _) => rejoin_claim_reading,
+    };
+    let saved_server = match find_saved_server(server_reference)? {
+        Some(saved_server) => saved_server,
+        None => match find_tailscale_server(server_reference, session_argument)? {
+            TailscaleServerMatch::Saved(saved_server) => *saved_server,
+            TailscaleServerMatch::NotSaved(tailscale_server) => {
+                let (invite_code, reached_address) = collect_tailscale_invite(&tailscale_server)?;
+                return join_and_open(
+                    &invite_code,
+                    Some(&reached_address),
+                    session_argument,
+                    loaded_app_config,
+                );
+            }
+        },
+    };
+    let access_refusal = match attach::connect_for_listing(&saved_server) {
+        Ok((server_connection, saved_server)) => {
+            return attach::attach_remote_session(
+                server_connection,
+                saved_server,
+                server_reference,
+                session_argument,
+                loaded_app_config,
+                rejoin_claim_reading,
+            )
+        }
+        Err(DialError::Refused(access_refusal @ CliError::AccessRefused { .. })) => access_refusal,
+        Err(dial_error) => return Err(dial_error.into()),
+    };
+    let Some(tailscale_server) = find_tailscale_server_of_saved(&saved_server, session_argument)
+    else {
+        return Err(access_refusal);
+    };
+    let (invite_code, reached_address) =
+        collect_tailscale_invite(&tailscale_server).map_err(|collect_error| {
+            CliError::AccessRefused {
+                detail: format!("{access_refusal}\n  {collect_error}"),
+            }
+        })?;
+    join_and_open(
+        &invite_code,
+        Some(&reached_address),
+        session_argument,
+        loaded_app_config,
+    )
+}
+
 /// Join the machine whose invite code the person gives, then open its sessions
 /// in this terminal.
 ///
@@ -99,8 +192,9 @@ pub fn parse_previous_attach_arguments(
 /// [`CliError::InvalidArgs`] for a `typed_address` that is no address and for
 /// input that ends before a whole code. [`CliError::Runtime`] for a text that is
 /// no code of the format this build reads, for a code that this user made on this
-/// machine, and for a refusal of the server. What [`complete_pending_join`] gives
-/// for a server that did not answer. Every error of
+/// machine, and for a server that could not save the join.
+/// [`CliError::AccessRefused`] for every other refusal of the server. What
+/// [`complete_pending_join`] gives for a server that did not answer. Every error of
 /// [`attach::attach_joined_server`].
 pub fn run_join_with_invite(
     typed_address: Option<&str>,
@@ -115,8 +209,7 @@ pub fn run_join_with_invite(
             ),
         });
     }
-    let is_input_terminal = io::stdin().is_terminal();
-    let invite_code = if is_input_terminal {
+    let invite_code = if io::stdin().is_terminal() {
         prompt_invite_code("Paste the code from `koshi invite`: ")?
     } else {
         read_piped_invite_code(io::stdin().lock())?
@@ -127,13 +220,32 @@ pub fn run_join_with_invite(
                 .to_string(),
         });
     }
-    let (joined_server, held_server_name) = join_server(&invite_code, typed_address)?;
+    join_and_open(&invite_code, typed_address, None, loaded_app_config)
+}
+
+/// Join the server of `invite_code`, print what is saved, and open the session
+/// that `session_argument` names, or one that the person picks for `None`.
+///
+/// `more_address` is an address of the server, as `host:port`, beside the ones the
+/// code holds. Without a terminal, nothing opens, and one line names the command
+/// that opens the sessions, or the session that `session_argument` names.
+///
+/// # Errors
+/// As [`run_join_with_invite`] states for the time after the code is read.
+fn join_and_open(
+    invite_code: &InviteCode,
+    more_address: Option<&str>,
+    session_argument: Option<&str>,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    let (joined_server, held_server_name) =
+        join_server(invite_code, more_address, session_argument)?;
     let server_label = format_saved_server_label(&joined_server);
-    let is_terminal_present = is_input_terminal && io::stdout().is_terminal();
+    let is_terminal_present = io::stdin().is_terminal() && io::stdout().is_terminal();
     let join_next_step = if is_terminal_present {
         JoinNextStep::Opening
     } else {
-        JoinNextStep::Attach
+        JoinNextStep::Attach { session_argument }
     };
     print!(
         "{}",
@@ -142,7 +254,7 @@ pub fn run_join_with_invite(
     if !is_terminal_present {
         return Ok(());
     }
-    if !attach::attach_joined_server(joined_server, loaded_app_config)? {
+    if !attach::attach_joined_server(joined_server, session_argument, loaded_app_config)? {
         print!("{}", output::render_server_without_session(&server_label));
     }
     Ok(())
@@ -165,18 +277,21 @@ fn is_code_of_this_machine(invite_code: &InviteCode) -> bool {
 }
 
 /// Save the server of `invite_code`, print the saved servers that become part of
-/// it, and use the code there. Gives the server as it is saved then, and the name
-/// the code asked for when another saved server holds it.
+/// it, and use the code there. `more_address` is an address of the server beside
+/// the ones the code holds. `session_argument` is the session the person named, for
+/// the command that an unanswered join prints. Gives the server as it is saved
+/// then, and the name the code asked for when another saved server holds it.
 ///
 /// # Errors
 /// As [`run_join_with_invite`] states.
 fn join_server(
     invite_code: &InviteCode,
-    typed_address: Option<&str>,
+    more_address: Option<&str>,
+    session_argument: Option<&str>,
 ) -> Result<(SavedServer, Option<String>), CliError> {
     let (pending_server, merging_server_labels) = update_saved_server_store(|server_store| {
         let pending_server =
-            server_store.save_pending_join(invite_code, typed_address, SystemTime::now());
+            server_store.save_pending_join(invite_code, more_address, SystemTime::now());
         let merging_server_labels = list_other_servers_of_machine(server_store, &pending_server);
         Ok((pending_server, merging_server_labels))
     })?;
@@ -202,7 +317,11 @@ fn join_server(
         Err(PendingJoinError::Unanswered(DialError::Unreachable(CliError::IpcUnavailable {
             detail,
         }))) => Err(CliError::IpcUnavailable {
-            detail: output::render_unanswered_join(&detail, &pending_server_label),
+            detail: output::render_unanswered_join(
+                &detail,
+                &pending_server_label,
+                session_argument,
+            ),
         }),
         Err(pending_join_error) => Err(DialError::from(pending_join_error).into()),
     }

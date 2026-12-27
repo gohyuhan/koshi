@@ -10,7 +10,8 @@ use std::net::IpAddr;
 use koshi_core::text::{is_shareable_host_name, sanitize_reported_text};
 use koshi_host::host_addresses::list_host_addresses;
 use koshi_host::tailscale_status::{
-    TailscaleDevice, TailscaleDeviceLookupError, TailscaleStatus, TailscaleStatusError,
+    format_unclear_device_refusal, TailscaleDeviceLookupError, TailscaleStatus,
+    TailscaleStatusError,
 };
 use koshi_ipc::invite_addresses::{
     list_host_addresses_for_listen_address, list_invite_addresses, InviteAddressError,
@@ -58,18 +59,22 @@ pub(crate) fn find_invited_device(
                 )),
                 TailscaleDeviceLookupError::ThisMachine => format!("{device_word} is this machine"),
                 TailscaleDeviceLookupError::NeedsWholeName { devices } => {
-                    describe_unclear_device(&device_word, &devices, &machine_name)
-                        .unwrap_or_else(build_code_refusal)
+                    format_unclear_device_refusal(
+                        &device_word,
+                        &devices,
+                        &machine_name,
+                        "To let it in",
+                        |dns_name| format!("--tailscale {dns_name}"),
+                    )
+                    .unwrap_or_else(build_code_refusal)
                 }
             }
         })?;
     let this_device = &status.this_device;
-    let server_name = if device.has_same_owner_as(this_device) {
-        this_device.get_machine_name()
-    } else {
-        this_device.dns_name.as_deref()
-    };
-    let Some(server_name) = server_name.filter(|_| !this_device.ip_addresses.is_empty()) else {
+    let Some(server_name) = this_device
+        .find_name_on_device(device)
+        .filter(|_| !this_device.ip_addresses.is_empty())
+    else {
         return Err(build_code_refusal(format!(
             "Tailscale gives {machine_name} no name or no address"
         )));
@@ -83,41 +88,6 @@ pub(crate) fn find_invited_device(
         server_name: server_name.to_string(),
         server_ip_addresses: this_device.ip_addresses.clone(),
     })
-}
-
-/// The refusal of `device_word`, which can mean each of `devices` and names none
-/// of them, with the whole names to type.
-///
-/// # Errors
-/// The fact alone, when none of `devices` has a whole name.
-fn describe_unclear_device(
-    device_word: &str,
-    devices: &[&TailscaleDevice],
-    machine_name: &str,
-) -> Result<String, String> {
-    let device_fact = match devices {
-        [device] => {
-            let owner_note = match &device.owner_login_name {
-                Some(owner_login_name) => format!(" ({owner_login_name})"),
-                None => String::new(),
-            };
-            format!(
-                "{device_word}{owner_note} and {machine_name} do not have the same owner in Tailscale"
-            )
-        }
-        _ => format!("several Tailscale devices are named {device_word}"),
-    };
-    let whole_names: Vec<&str> = devices
-        .iter()
-        .filter_map(|device| device.dns_name.as_deref())
-        .collect();
-    if whole_names.is_empty() {
-        return Err(device_fact);
-    }
-    Ok(format!(
-        "{device_fact}. To let it in, give its whole name: `--tailscale {}`",
-        whole_names.join("` or `--tailscale ")
-    ))
 }
 
 /// The node id of the Tailscale device that a connection comes from.

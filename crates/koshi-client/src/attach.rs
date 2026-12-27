@@ -3752,74 +3752,81 @@ pub fn attach_selected_session(
     )
 }
 
-/// Join a session on the machine `server` names in this terminal.
+/// Bring this terminal back to a session on another machine after a restart into
+/// another koshi build.
 ///
-/// `server` is either the name this machine saved that server under or the
-/// `host:port` it listens on.
+/// `server_addresses_text` is the addresses of a saved server, separated by
+/// commas, and the attachment follows the saved server that holds any of them.
+/// When several do, it is the one with the fingerprint that
+/// `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT` holds. `selector` names the session.
+/// The first attach asks for the client that `rejoin_claim` names. A dial that
+/// reaches no address, and one that meets a server or a session of an older
+/// release, goes out again: after 2 seconds, then 4, 8, and 8, for up to 120
+/// seconds, and for up to 30 seconds with an older release.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] when `server_addresses_text` is not a
+/// [`ServerAddresses`], and what ends the attachment.
+pub fn return_to_remote_session(
+    server_addresses_text: &str,
+    selector: &str,
+    loaded_app_config: LoadedAppConfig,
+    rejoin_claim: RejoinClaim,
+) -> Result<(), CliError> {
+    let server_addresses = ServerAddresses::try_from(
+        server_addresses_text
+            .split(',')
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|addresses_error| CliError::InvalidArgs {
+        detail: addresses_error.to_string(),
+    })?;
+    attach_home(
+        Home::Remote {
+            saved_server_handle: SavedServerHandle::from_user_store(
+                server_addresses,
+                read_rejoin_certificate_fingerprint(),
+            )?,
+        },
+        build_session_selector(selector),
+        koshi_paths::resolve_config_directory().as_deref(),
+        loaded_app_config,
+        Ok(Some(rejoin_claim)),
+    )
+}
+
+/// Join a session on `saved_server` in this terminal. `server_connection` is an
+/// open connection to it, from [`connect_for_listing`]. It carries one listing at
+/// most, and the attachment dials its own.
 ///
 /// `selector` is a `session-<uuid>` id, a bare UUID, or a session display name,
 /// and the server resolves it against the sessions this machine's secret
 /// reaches. `None` lists those sessions instead: one is taken straight away,
-/// and more than one is printed as a numbered list to answer on stdin. Nothing
-/// here creates a session.
+/// and more than one is printed as a numbered list to answer on stdin.
+/// `server_reference` names the server in that list. Nothing here creates a
+/// session.
 ///
 /// `loaded_app_config` is the `koshi.kdl` the caller read at this process's
-/// start. The first attachment runs on it.
-///
-/// With `KOSHI_REJOIN_CLIENT_ID` and `KOSHI_REJOIN_TOKEN` set
-/// ([`RejoinClaim::from_env`]) and a `selector`, this terminal comes back after
-/// a restart into another koshi build. `server` is
-/// then the addresses of a saved server, separated by commas, and the
-/// attachment follows the saved server that holds any of them. When several do,
-/// it is the one with the fingerprint that `KOSHI_REJOIN_CERTIFICATE_FINGERPRINT`
-/// holds. The first attach asks for that client. A dial that reaches no address, and one that meets a
-/// server or a session of an older release, goes out again: after 2 seconds,
-/// then 4, 8, and 8, for up to 120 seconds, and for up to 30 seconds with an
-/// older release.
-/// Variables that do not read log one warning, and the attach takes a new
-/// client.
+/// start. The first attachment runs on it. `rejoin_claim_reading` is what
+/// [`RejoinClaim::from_env`] gave. Variables that do not read log one warning, and
+/// the attach takes a new client.
 ///
 /// # Errors
-/// [`CliError::Runtime`] when the server does not admit the secret, and when
-/// nothing this secret reaches is running on it. [`CliError::IpcUnavailable`]
-/// when the certificate it presents is not the expected one.
-/// [`CliError::InvalidArgs`] when `server` names no saved server or more than one,
-/// when that server holds no fingerprint, and when the addresses of a terminal
-/// that comes back are not a [`ServerAddresses`].
+/// [`CliError::Runtime`] when nothing this secret reaches is running on the
+/// server, and what ends the attachment.
 pub fn attach_remote_session(
-    server: &str,
+    mut server_connection: RemoteLink,
+    saved_server: SavedServer,
+    server_reference: &str,
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
+    rejoin_claim_reading: Result<Option<RejoinClaim>, CliError>,
 ) -> Result<(), CliError> {
-    let rejoin_claim_reading = RejoinClaim::from_env();
-    let config_directory = koshi_paths::resolve_config_directory();
-    if let (Ok(Some(_)), Some(selector)) = (&rejoin_claim_reading, selector) {
-        let server_addresses =
-            ServerAddresses::try_from(server.split(',').map(str::to_string).collect::<Vec<_>>())
-                .map_err(|addresses_error| CliError::InvalidArgs {
-                    detail: addresses_error.to_string(),
-                })?;
-        let certificate_fingerprint = read_rejoin_certificate_fingerprint();
-        return attach_home(
-            Home::Remote {
-                saved_server_handle: SavedServerHandle::from_user_store(
-                    server_addresses,
-                    certificate_fingerprint,
-                )?,
-            },
-            build_session_selector(selector),
-            config_directory.as_deref(),
-            loaded_app_config,
-            rejoin_claim_reading,
-        );
-    }
-    let saved_server = remote_client::resolve_server(server)?;
-    // This connection carries one listing. The attachment below dials its own.
-    let (mut server_connection, saved_server) = connect_for_listing(&saved_server)?;
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
         None => select_remote_session(
-            server,
+            server_reference,
             &remote_client::list_remote_sessions(&mut server_connection)?,
         )?,
     };
@@ -3833,7 +3840,7 @@ pub fn attach_remote_session(
             )?,
         },
         session_selector,
-        config_directory.as_deref(),
+        koshi_paths::resolve_config_directory().as_deref(),
         loaded_app_config,
         rejoin_claim_reading,
     )
@@ -3841,45 +3848,58 @@ pub fn attach_remote_session(
 
 /// Connect to `saved_server`, for a listing of its sessions, as [`remote_client::connect_saved_server`] states. A progress line
 /// on standard error names the stage of the dial.
-fn connect_for_listing(saved_server: &SavedServer) -> Result<(RemoteLink, SavedServer), CliError> {
+///
+/// # Errors
+/// What [`remote_client::connect_saved_server`] gives.
+pub fn connect_for_listing(
+    saved_server: &SavedServer,
+) -> Result<(RemoteLink, SavedServer), DialError> {
     let mut dial_progress_line = ProgressLine::from_stderr();
-    Ok(remote_client::connect_saved_server(
+    remote_client::connect_saved_server(
         saved_server,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
         None,
         Some(&mut dial_progress_line),
-    )?)
+    )
 }
 
 /// Join a session on `joined_server`, a saved server that just let this machine
-/// in, in this terminal, as [`attach_remote_session`] does with no session named.
+/// in, in this terminal, as [`attach_remote_session`] does with `selector`.
 /// Returns once the terminal has left the
 /// session.
 ///
-/// `false`, with nothing attached, when the server runs no session that this
-/// machine reaches.
+/// A `selector` goes to the server with no listing before it. With `None`, the
+/// sessions are listed, and the answer is `false`, with nothing attached, when the
+/// server runs no session that this machine reaches.
 ///
 /// # Errors
-/// Those of [`attach_remote_session`].
+/// Those of [`attach_remote_session`], and with no `selector` those of
+/// [`connect_for_listing`].
 pub fn attach_joined_server(
     joined_server: SavedServer,
+    selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<bool, CliError> {
-    let (mut server_connection, saved_server) = connect_for_listing(&joined_server)?;
-    let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
-    drop(server_connection);
-    if remote_session_rows.is_empty() {
-        return Ok(false);
-    }
-    let session_selector = select_remote_session(
-        &remote_client::format_saved_server_label(&saved_server),
-        &remote_session_rows,
-    )?;
+    let session_selector = match selector {
+        Some(selector) => build_session_selector(selector),
+        None => {
+            let (mut server_connection, _) = connect_for_listing(&joined_server)?;
+            let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
+            drop(server_connection);
+            if remote_session_rows.is_empty() {
+                return Ok(false);
+            }
+            select_remote_session(
+                &remote_client::format_saved_server_label(&joined_server),
+                &remote_session_rows,
+            )?
+        }
+    };
     attach_home(
         Home::Remote {
             saved_server_handle: SavedServerHandle::from_user_store(
-                saved_server.server_addresses,
-                saved_server.certificate_fingerprint,
+                joined_server.server_addresses,
+                joined_server.certificate_fingerprint,
             )?,
         },
         session_selector,

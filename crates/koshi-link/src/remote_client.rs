@@ -20,6 +20,10 @@
 //! a forward or a folder uses it, and gives the addresses the store holds at
 //! the moment of each dial.
 //!
+//! [`find_tailscale_server`] finds a server that is not saved among the devices of
+//! the Tailscale on this machine, and [`collect_tailscale_invite`] gets the invite
+//! that waits there for this machine.
+//!
 //! From an open link a caller lists the sessions the secret reaches, attaches
 //! to one, submits one command to one, or asks one to describe itself.
 //! [`list_saved_server_session_rows`] asks every saved server at once and
@@ -153,6 +157,26 @@ pub fn format_saved_server_label(saved_server: &SavedServer) -> String {
     remove_refused_characters(saved_server.get_server_reference())
 }
 
+/// The words after `koshi join --remote` in a command that a message prints:
+/// `server_reference`, then `session_argument` when the person named a session.
+/// Every character [`remove_refused_characters`] removes is taken out.
+///
+/// Example: `desk` with no session gives `desk`, and `desk` with `web` gives
+/// `desk web`.
+#[must_use]
+pub fn format_join_arguments(server_reference: &str, session_argument: Option<&str>) -> String {
+    let server_word = remove_refused_characters(server_reference);
+    match session_argument {
+        Some(session_argument) => {
+            format!(
+                "{server_word} {}",
+                remove_refused_characters(session_argument)
+            )
+        }
+        None => server_word,
+    }
+}
+
 /// An open connection to a server, past the secret exchange.
 #[derive(Debug)]
 pub struct RemoteLink {
@@ -167,7 +191,8 @@ pub struct RemoteLink {
 /// Why one dial did not hand back a connection.
 #[derive(Debug)]
 pub enum DialError {
-    /// The path to the server failed, and dialling again can succeed.
+    /// The path to the server failed, or the server cannot take the connection
+    /// at this moment, and dialling again can succeed.
     Unreachable(CliError),
     /// The server's router answered that it is restarting into a new build,
     /// or the session refused the request with `Restarting` while it replaces
@@ -587,15 +612,24 @@ fn build_saved_server_store_error(ipc_error: IpcError) -> CliError {
 /// [`CliError::InvalidArgs`] when the selector matches no record or more than
 /// one. [`CliError::IpcUnavailable`] when the saved-server store cannot be read.
 pub fn resolve_server(server_selector_text: &str) -> Result<SavedServer, CliError> {
+    find_saved_server(server_selector_text)?
+        .ok_or_else(|| build_saved_server_not_found_error(server_selector_text))
+}
+
+/// The saved server that `server_selector_text` names, as [`resolve_server`]
+/// states, or `None` when it matches no record.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] when the selector matches more than one record.
+/// [`CliError::IpcUnavailable`] when the saved-server store cannot be read.
+pub fn find_saved_server(server_selector_text: &str) -> Result<Option<SavedServer>, CliError> {
     let (_, saved_server_store) = load_saved_server_store()?;
     match saved_server_store.find_saved_server(server_selector_text) {
-        SavedServerLookup::Saved(saved_server) => Ok(saved_server.clone()),
+        SavedServerLookup::Saved(saved_server) => Ok(Some(saved_server.clone())),
         SavedServerLookup::Ambiguous => {
             Err(build_ambiguous_saved_server_error(server_selector_text))
         }
-        SavedServerLookup::NotSaved => {
-            Err(build_saved_server_not_found_error(server_selector_text))
-        }
+        SavedServerLookup::NotSaved => Ok(None),
     }
 }
 
@@ -1185,8 +1219,9 @@ fn build_input_ended_error() -> CliError {
 /// certificate passed the check, before `connection_token` is sent.
 ///
 /// # Errors
-/// [`DialError::Unreachable`] when the connection could not be opened or the
-/// exchange ran out of time. [`DialError::Refused`] when every address
+/// [`DialError::Unreachable`] when the connection could not be opened, when the
+/// exchange ran out of time, and for a refusal that a later dial may not get
+/// ([`remote_wire::is_retryable_refusal`]). [`DialError::Refused`] when every address
 /// presented a certificate that is not the expected one, the server did not
 /// admit the secret, the remote protocol version it settled on is one this
 /// build does not speak, or it answered something else.
@@ -1274,14 +1309,16 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
 
 /// `Ok(())` when `remote_server_frame` is a `Welcome` carrying a remote
 /// protocol version between [`MIN_REMOTE_PROTOCOL_VERSION`] and
-/// [`REMOTE_PROTOCOL_VERSION`], else the [`DialError::Refused`] to report.
+/// [`REMOTE_PROTOCOL_VERSION`], else the [`DialError`] to report:
+/// [`DialError::Unreachable`] for a refusal that a later dial may not get
+/// ([`remote_wire::is_retryable_refusal`]), and [`DialError::Refused`] for every
+/// other frame.
 ///
 /// A `Refused` frame carrying
 /// [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED) gives a refusal
 /// that names these causes, in this order, and the steps for them:
 ///
-/// - The token expired, was revoked, or was never granted on that machine, or
-///   that machine already serves as many remote connections as it admits:
+/// - The token expired, was revoked, or was never granted on that machine:
 ///   `koshi invite --list` there shows when each grant expires or was revoked.
 ///   Run `koshi invite` there, then `koshi join --invite` on this machine.
 /// - Only when the frame carries no `remote_protocol_version`: that machine
@@ -1300,6 +1337,7 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
 /// Any other refusal message is the server's own sentence, filtered by
 /// [`sanitize_reported_text`], with `server_address` after it.
 ///
+/// A `Refused` frame carrying `REMOTE_REFUSED` gives [`CliError::AccessRefused`].
 /// The refusal of a server that runs a newer release carries
 /// [`CliError::OutdatedKoshi`], and of one that runs an older release
 /// [`CliError::OutdatedServer`]. Every other refusal built here carries
@@ -1336,24 +1374,30 @@ fn validate_remote_server_answer(
         } if refusal_message == remote_wire::REMOTE_REFUSED => {
             let (refusal_causes, previous_release_step) = match remote_protocol_version {
                 Some(_) => (
-                    "the token expired, was revoked, or was never granted on that machine, or \
-                     that machine already serves as many remote connections as it admits",
+                    "the token expired, was revoked, or was never granted on that machine",
                     "",
                 ),
                 None => (
-                    "the token expired, was revoked, or was never granted on that machine, that \
-                     machine already serves as many remote connections as it admits, or it runs \
-                     koshi 0.3.0 or 0.4.0, which cannot read this koshi's request",
+                    "the token expired, was revoked, or was never granted on that machine, or \
+                     that machine runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request",
                     ". if that machine runs koshi 0.3.0 or 0.4.0, update koshi there",
                 ),
             };
-            Err(DialError::Refused(CliError::Runtime {
+            Err(DialError::Refused(CliError::AccessRefused {
                 detail: format!(
                     "the server {server_address} did not admit the connection: {refusal_causes}. \
                      `koshi invite --list` on that machine shows when each grant expires or was \
                      revoked. to get access again, run `koshi invite` there, then `koshi join --invite` \
                      on this machine{previous_release_step}"
                 ),
+            }))
+        }
+        RemoteServerFrame::Refused {
+            message: refusal_message,
+            ..
+        } if remote_wire::is_retryable_refusal(refusal_message) => {
+            Err(DialError::Unreachable(CliError::Runtime {
+                detail: format!("{refusal_message} (server {server_address})"),
             }))
         }
         RemoteServerFrame::Refused {
@@ -1920,7 +1964,8 @@ pub fn open_ticket_transfer_connection(
 /// transfer connection: the attach that holds its ticket has ended`.
 ///
 /// # Errors
-/// [`DialError::Unreachable`] when a frame could not be read.
+/// [`DialError::Unreachable`] when a frame could not be read, and for a refusal of
+/// a server that is full or could not serve the connection.
 /// [`DialError::Restarting`] for a refusal carrying
 /// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] for every other
 /// refusal, a `Welcome` naming a version this build does not speak, any other
@@ -2696,8 +2741,13 @@ fn format_unexpected_remote_answer(server_address: &str, remote_frame_name: &str
 mod console_key_reader;
 pub mod dial_stage;
 mod pending_join;
+mod tailscale_join;
 
 pub use pending_join::{complete_pending_join, prepare_saved_server, PendingJoinError};
+pub use tailscale_join::{
+    collect_tailscale_invite, find_tailscale_server, find_tailscale_server_of_saved,
+    TailscaleServer, TailscaleServerMatch,
+};
 
 #[cfg(test)]
 mod tests;

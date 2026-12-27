@@ -15,7 +15,8 @@
 //! registered until this listener reports it ended. A revoke shuts a
 //! registered connection's socket, attached or not. The router holds at most
 //! [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-//! registrations and refuses the connections that arrive over that count.
+//! registrations. A caller that would be admitted over that count is refused with
+//! [`CONNECTION_LIMIT_MESSAGE`](koshi_ipc::remote_wire::CONNECTION_LIMIT_MESSAGE).
 //!
 //! The TLS handshake, the frame the caller opens with, and the refusal naming
 //! both version ranges finish inside `ADMISSION_WINDOW_DURATION`, counted from
@@ -50,7 +51,9 @@
 //! Every refusal closes the connection. An admitted caller whose attach
 //! arrives while the router is about to restart into a new build is refused
 //! with [`ROUTER_RESTARTING_MESSAGE`](koshi_ipc::router::ROUTER_RESTARTING_MESSAGE),
-//! whatever its selector names. An admitted caller whose attach names a
+//! whatever its selector names. A caller that opens a transfer, forward or file
+//! service connection at that time, and that would be admitted, gets the same
+//! refusal. An admitted caller whose attach names a
 //! session its secret reaches, and that session cannot be opened, is refused
 //! with [`SESSION_NOT_ANSWERING_MESSAGE`](koshi_ipc::remote_wire::SESSION_NOT_ANSWERING_MESSAGE).
 //! A caller that opens with the Hello of koshi 0.3.0 or 0.4.0 gets the
@@ -59,6 +62,10 @@
 //! [`InviteRefused`](koshi_ipc::remote_wire::RemoteServerFrame::InviteRefused),
 //! and a Tailscale device that gets no code with
 //! [`CollectRefused`](koshi_ipc::remote_wire::RemoteServerFrame::CollectRefused).
+//! A caller whose secret could not be checked, whatever that secret is, and a
+//! caller that would be admitted and whose connection could not be served, are
+//! refused with
+//! [`CONNECTION_NOT_SERVED_MESSAGE`](koshi_ipc::remote_wire::CONNECTION_NOT_SERVED_MESSAGE).
 //! Every other refusal but the one naming both version ranges is
 //! [`REMOTE_REFUSED`](koshi_ipc::remote_wire::REMOTE_REFUSED). The refusal
 //! of a secret also carries the remote protocol version settled from the
@@ -113,9 +120,9 @@ use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
-    RemoteSessionRow, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
-    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
-    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteSessionRow, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
+    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
+    RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
     SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
@@ -171,8 +178,8 @@ pub(crate) enum AdmissionAsk {
         connection_token: ConnectionToken,
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
-        /// Where the answer goes. `None` refuses the connection.
-        response_sender: Sender<Option<RemoteConnectionAdmission>>,
+        /// Where the answer goes.
+        response_sender: Sender<Result<RemoteConnectionAdmission, AdmissionRefusal>>,
     },
     /// List the sessions an admitted scope reaches.
     ListRows {
@@ -211,7 +218,7 @@ pub(crate) enum AdmissionAsk {
         /// minted the ticket, shut it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<TransferAdmission, TransferRefusal>>,
+        response_sender: Sender<Result<TransferAdmission, AdmissionRefusal>>,
     },
     /// What a presented forward credential reaches. A credential that
     /// reaches a whole-machine grant registers this connection with the
@@ -224,7 +231,7 @@ pub(crate) enum AdmissionAsk {
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<ForwardAdmission, ForwardRefusal>>,
+        response_sender: Sender<Result<ForwardAdmission, AdmissionRefusal>>,
     },
     /// What a presented file service secret reaches. A secret that reaches
     /// a whole-machine grant registers this connection with the router as
@@ -235,7 +242,7 @@ pub(crate) enum AdmissionAsk {
         /// The connection's socket. A revoke shuts it.
         remote_connection_stream: TcpStream,
         /// Where the answer goes.
-        response_sender: Sender<Result<FileServiceAdmission, FileServiceAdmissionRefusal>>,
+        response_sender: Sender<Result<FileServiceAdmission, AdmissionRefusal>>,
     },
     /// Turn an invite into a grant for the device that uses it. The connection
     /// is not registered.
@@ -398,43 +405,40 @@ pub(crate) struct FileServiceAdmission {
     pub(crate) claimed_link_generation: u64,
 }
 
-/// Why the dispatcher refused a file service secret.
+/// Why the dispatcher admitted no connection for a presented secret, transfer
+/// ticket or forward credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FileServiceAdmissionRefusal {
-    /// The secret reaches no whole-machine grant, or the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
+pub(crate) enum AdmissionRefusal {
+    /// The secret, ticket or credential reaches nothing that this kind of
+    /// connection needs. The caller gets [`REMOTE_REFUSED`].
     NotAdmitted,
-    /// The router has decided to restart into a new build. The caller gets
-    /// [`ROUTER_RESTARTING_MESSAGE`].
+    /// The grants could not be read, or the dispatcher is gone. The secret,
+    /// ticket or credential was not checked. The caller gets
+    /// [`CONNECTION_NOT_SERVED_MESSAGE`].
+    NotChecked,
+    /// The caller would be admitted, and the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
+    /// connections. The caller gets [`CONNECTION_LIMIT_MESSAGE`].
+    ConnectionLimitReached,
+    /// The caller would be admitted, and what serves the connection could not be
+    /// made. The caller gets [`CONNECTION_NOT_SERVED_MESSAGE`].
+    NotServed,
+    /// The caller would be admitted, and the router has decided to restart into
+    /// a new build. The caller gets [`ROUTER_RESTARTING_MESSAGE`].
     RouterRestarting,
 }
 
-/// Why the dispatcher refused a forward credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ForwardRefusal {
-    /// The credential reaches no whole-machine grant, or the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
-    NotAdmitted,
-    /// The router has decided to restart into a new build. The caller gets
-    /// [`ROUTER_RESTARTING_MESSAGE`].
-    RouterRestarting,
-}
-
-/// Why the dispatcher refused a transfer ticket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransferRefusal {
-    /// No live attach holds the ticket, or the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
-    /// connections. The caller gets [`REMOTE_REFUSED`], as for a secret the
-    /// router does not admit.
-    NotAdmitted,
-    /// The router has decided to restart into a new build. The caller gets
-    /// [`ROUTER_RESTARTING_MESSAGE`].
-    RouterRestarting,
+impl AdmissionRefusal {
+    /// Whether the secret, ticket or credential was checked and reaches what
+    /// this kind of connection needs.
+    fn is_caller_verified(self) -> bool {
+        match self {
+            AdmissionRefusal::NotAdmitted | AdmissionRefusal::NotChecked => false,
+            AdmissionRefusal::ConnectionLimitReached
+            | AdmissionRefusal::NotServed
+            | AdmissionRefusal::RouterRestarting => true,
+        }
+    }
 }
 
 /// Why the dispatcher refused a remote attach.
@@ -631,8 +635,9 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 }
 
 /// Accept connections until the listener's stop runs, and give each its own
-/// thread, dropping the ones from an address that already counts [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections
-/// not admitted inside [`RATE_WINDOW_DURATION`], and the ones that arrive
+/// thread, dropping the ones from an address that already counts
+/// [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections with no verified caller inside
+/// [`RATE_WINDOW_DURATION`], and the ones that arrive
 /// while [`MAX_ADMISSION_COUNT`] connections are already waiting to present a
 /// secret. A connection dropped for a full admission window does not count
 /// against its address. A failed accept is reported at most once inside
@@ -696,11 +701,11 @@ fn run_remote_accept_loop(
             .lock()
             .expect("peer address rate table")
             .decide_attempt(peer_ip_address, current_time);
-        let (window_started_at, admitted_connection_count) = match attempt_decision {
+        let (window_started_at, verified_connection_count) = match attempt_decision {
             PeerAddressAttemptDecision::Serve {
                 window_started_at,
-                admitted_connection_count,
-            } => (window_started_at, admitted_connection_count),
+                verified_connection_count,
+            } => (window_started_at, verified_connection_count),
             PeerAddressAttemptDecision::DropAndSay => {
                 tracing::warn!(
                     %peer_ip_address,
@@ -720,7 +725,7 @@ fn run_remote_accept_loop(
             peer_address_rate_table: Arc::clone(&peer_address_rate_table),
             peer_ip_address,
             window_started_at,
-            admitted_connection_count,
+            verified_connection_count,
         };
         check_router_executable_file(executable_watch, dispatcher_events_sender);
         let tls_config = Arc::clone(tls_config);
@@ -749,8 +754,8 @@ struct CountedAttempt {
     peer_ip_address: IpAddr,
     /// When the window the connection is counted in opened.
     window_started_at: Instant,
-    /// How many connections that window had admitted when this one was served.
-    admitted_connection_count: u32,
+    /// How many verified callers that window had when this one was served.
+    verified_connection_count: u32,
 }
 
 impl CountedAttempt {
@@ -764,18 +769,18 @@ impl CountedAttempt {
             .mark_attempt_failed(
                 self.peer_ip_address,
                 self.window_started_at,
-                self.admitted_connection_count,
+                self.verified_connection_count,
             );
     }
 
     /// Take this connection, which [`mark_failed`](Self::mark_failed) counted,
-    /// out of the count at its admission, as
-    /// [`PeerAddressRateTable::record_admission`] states.
-    fn record_admission(self) {
+    /// out of the count once its caller is verified, as
+    /// [`PeerAddressRateTable::record_verified_caller`] states.
+    fn record_verified_caller(self) {
         self.peer_address_rate_table
             .lock()
             .expect("peer address rate table")
-            .record_admission(self.peer_ip_address, self.window_started_at);
+            .record_verified_caller(self.peer_ip_address, self.window_started_at);
     }
 }
 
@@ -820,8 +825,8 @@ enum PeerAddressAttemptDecision {
     Serve {
         /// When the window the attempt is counted in opened.
         window_started_at: Instant,
-        /// How many connections that window has admitted.
-        admitted_connection_count: u32,
+        /// How many verified callers that window has.
+        verified_connection_count: u32,
     },
     /// Drop it, and log that the address crossed its limit. This is the first
     /// attempt over the limit in this window.
@@ -833,18 +838,20 @@ enum PeerAddressAttemptDecision {
 
 /// What one address has done inside the window it opened.
 struct PeerAddressRateWindow {
-    /// How many connections from that address were served since the last
-    /// admission, or since `window_started_at` when there was none, and are not
-    /// failed. Each one is still open with nothing read from it, or hung up
+    /// How many connections from that address were served since its last
+    /// verified caller, or since `window_started_at` when there was none, and are
+    /// not failed. Each one is still open with nothing read from it, or hung up
     /// before it sent anything.
     silent_attempt_count: u32,
     /// How many connections from that address sent something, timed out or broke
-    /// the TLS handshake since `window_started_at`, and were not admitted. An
-    /// admission leaves the other ones counted.
+    /// the TLS handshake since `window_started_at`, and whose caller was not
+    /// verified. A verified caller leaves the other ones counted.
     failed_attempt_count: u32,
-    /// How many connections from that address were admitted since
-    /// `window_started_at`.
-    admitted_connection_count: u32,
+    /// How many connections from that address came from a verified caller since
+    /// `window_started_at`: admitted, given or collecting an invite, or refused
+    /// for a reason that says nothing against the caller
+    /// ([`AdmissionRefusal::is_caller_verified`]).
+    verified_connection_count: u32,
     /// Whether a dropped attempt from that address was logged inside this
     /// window.
     is_limit_reported: bool,
@@ -852,7 +859,8 @@ struct PeerAddressRateWindow {
     window_started_at: Instant,
 }
 
-/// How many connections each address has opened lately and not had admitted.
+/// How many connections each address has opened lately whose caller is not
+/// verified.
 ///
 /// Bounded at [`MAX_RATE_TABLE_ENTRY_COUNT`]. Every check first drops the
 /// addresses whose window has passed; a check that still finds the table full
@@ -881,11 +889,11 @@ impl PeerAddressRateTable {
     /// dropped in silence.
     ///
     /// Example — with [`MAX_UNADMITTED_ATTEMPT_COUNT`] at 10 and no
-    /// connection admitted, attempts 1 to 10 from one address are
+    /// verified caller, attempts 1 to 10 from one address are
     /// [`PeerAddressAttemptDecision::Serve`], attempt 11 is
     /// [`PeerAddressAttemptDecision::DropAndSay`], and attempts 12 onward are
     /// [`PeerAddressAttemptDecision::DropInSilence`] until the window passes
-    /// or [`record_admission`](Self::record_admission) lowers the count.
+    /// or [`record_verified_caller`](Self::record_verified_caller) lowers the count.
     fn decide_attempt(
         &mut self,
         peer_ip_address: IpAddr,
@@ -919,7 +927,7 @@ impl PeerAddressRateTable {
             .or_insert(PeerAddressRateWindow {
                 silent_attempt_count: 0,
                 failed_attempt_count: 0,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
                 is_limit_reported: false,
                 window_started_at: current_time,
             });
@@ -929,7 +937,7 @@ impl PeerAddressRateTable {
             peer_address_rate_window.silent_attempt_count += 1;
             return PeerAddressAttemptDecision::Serve {
                 window_started_at: peer_address_rate_window.window_started_at,
-                admitted_connection_count: peer_address_rate_window.admitted_connection_count,
+                verified_connection_count: peer_address_rate_window.verified_connection_count,
             };
         }
         if peer_address_rate_window.is_limit_reported {
@@ -940,38 +948,39 @@ impl PeerAddressRateTable {
     }
 
     /// Count one served connection from `peer_ip_address` as failed instead of
-    /// silent. `window_started_at` and `admitted_connection_count` are the ones
+    /// silent. `window_started_at` and `verified_connection_count` are the ones
     /// [`PeerAddressAttemptDecision::Serve`] gave it. A connection served before
-    /// the last admission already left the silent count, and joins the failed
-    /// one alone. Nothing changes when the window it was counted in has passed.
+    /// the last verified caller already left the silent count, and joins the
+    /// failed one alone. Nothing changes when the window it was counted in has passed.
     fn mark_attempt_failed(
         &mut self,
         peer_ip_address: IpAddr,
         window_started_at: Instant,
-        admitted_connection_count: u32,
+        verified_connection_count: u32,
     ) {
         let Some(peer_address_rate_window) =
             self.find_window_mut(peer_ip_address, window_started_at)
         else {
             return;
         };
-        if peer_address_rate_window.admitted_connection_count == admitted_connection_count {
+        if peer_address_rate_window.verified_connection_count == verified_connection_count {
             peer_address_rate_window.silent_attempt_count -= 1;
         }
         peer_address_rate_window.failed_attempt_count += 1;
     }
 
-    /// Take one admitted connection from `peer_ip_address` out of the failed
-    /// count, where [`mark_attempt_failed`](Self::mark_attempt_failed) put it,
+    /// Take one connection of a verified caller from `peer_ip_address` out of the
+    /// failed count, where [`mark_attempt_failed`](Self::mark_attempt_failed) put it,
     /// and set the silent count of that address to zero. Every other failed
     /// connection stays counted. Nothing changes when the window opened at
     /// `window_started_at` has passed.
     ///
     /// Example — a client that dials two addresses of this machine closes one
     /// connection and is admitted on the other. Both leave the count. A
+    /// connection refused with [`CONNECTION_LIMIT_MESSAGE`] leaves it too. A
     /// connection from the same address that presented a wrong secret stays in
     /// it.
-    fn record_admission(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
+    fn record_verified_caller(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
         let Some(peer_address_rate_window) =
             self.find_window_mut(peer_ip_address, window_started_at)
         else {
@@ -979,7 +988,7 @@ impl PeerAddressRateTable {
         };
         peer_address_rate_window.failed_attempt_count -= 1;
         peer_address_rate_window.silent_attempt_count = 0;
-        peer_address_rate_window.admitted_connection_count += 1;
+        peer_address_rate_window.verified_connection_count += 1;
     }
 
     /// The window of `peer_ip_address` that opened at `window_started_at`, or
@@ -1053,8 +1062,8 @@ enum PreviousReleaseRemoteClientFrame {
 /// is dropped the moment the secret is admitted. `counted_attempt` counts this
 /// connection against its address. A caller that hangs up before it sends a
 /// byte stays silent in that count. Every other caller is marked failed before
-/// it is answered, and leaves the count the moment its secret is admitted
-/// ([`PeerAddressRateTable::record_admission`]).
+/// it is answered, and leaves the count the moment it is verified, admitted or
+/// not ([`PeerAddressRateTable::record_verified_caller`]).
 ///
 /// On Unix the thread blocks SIGPIPE on its own signal mask; a write to a peer
 /// that hung up returns an error whatever the process-wide disposition is.
@@ -1265,21 +1274,26 @@ fn serve_remote_connection(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
-    let Some(Some(admitted_connection)) = admission_response else {
-        send_refusal_message(
-            &mut writer,
-            REMOTE_REFUSED,
-            Some(agreed_remote_protocol_version),
-            compute_refusal_deadline(admission_deadline),
-        );
-        return;
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotChecked));
+    let admitted_connection = match admission_response {
+        Ok(admitted_connection) => admitted_connection,
+        Err(admission_refusal) => {
+            send_admission_refusal(
+                &mut writer,
+                counted_attempt,
+                admission_refusal,
+                agreed_remote_protocol_version,
+                compute_refusal_deadline(admission_deadline),
+            );
+            return;
+        }
     };
 
     // The caller leaves the admission window and the count of its address, and
     // the silent connections of that address leave the count with it.
     drop(admission_slot);
-    counted_attempt.record_admission();
+    counted_attempt.record_verified_caller();
 
     // Both halves lose their deadlines. Each socket read and write then waits
     // at most ADMITTED_FRAME_TIMEOUT_DURATION for a byte.
@@ -1331,12 +1345,11 @@ struct TransferHelloOpening {
 ///
 /// A range that does not overlap gets the refusal naming both ranges. A ticket
 /// no live attach holds gets the refusal an unknown secret gets: the same
-/// sentence, [`REMOTE_REFUSED`], and the settled version. A ticket that
-/// arrives while the router is about to restart gets
-/// [`ROUTER_RESTARTING_MESSAGE`].
+/// sentence, [`REMOTE_REFUSED`], and the settled version. Every other refusal
+/// gets the sentence that [`AdmissionRefusal`] names.
 ///
 /// An admitted ticket leaves the admission window and the count of its address,
-/// as an admitted secret does ([`PeerAddressRateTable::record_admission`]). A
+/// as an admitted secret does ([`PeerAddressRateTable::record_verified_caller`]). A
 /// connection over its grant's [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] gets one
 /// [`RemoteServerFrame::TransferWaiting`] and waits for a free place. Then the
 /// `Welcome` goes out, and the bridge carries the connection, timed by the
@@ -1379,30 +1392,23 @@ fn serve_transfer_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotChecked));
     let transfer_admission = match admission_response {
-        Some(Ok(transfer_admission)) => transfer_admission,
-        Some(Err(TransferRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(transfer_admission) => transfer_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(TransferRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                counted_attempt,
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
         }
     };
     drop(admission_slot);
-    counted_attempt.record_admission();
+    counted_attempt.record_verified_caller();
 
     let mut reader = reader;
     reader.set_deadline(None);
@@ -1519,8 +1525,8 @@ fn install_forward_control_handler(
 /// A range that does not overlap gets the refusal naming both ranges. A
 /// credential that reaches no whole-machine grant gets the refusal an
 /// unknown secret gets: the same sentence, [`REMOTE_REFUSED`], and the
-/// settled version. A credential that arrives while the router is about to
-/// restart gets [`ROUTER_RESTARTING_MESSAGE`].
+/// settled version. Every other refusal gets the sentence that
+/// [`AdmissionRefusal`] names.
 ///
 /// When serving ends, the engine goes back to the dispatcher on
 /// [`AdmissionAsk::ForwardConnectionEnded`] before the ended report: the
@@ -1570,30 +1576,23 @@ fn serve_forward_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotChecked));
     let forward_admission = match admission_response {
-        Some(Ok(forward_admission)) => forward_admission,
-        Some(Err(ForwardRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(forward_admission) => forward_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(ForwardRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                counted_attempt,
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
         }
     };
     drop(admission_slot);
-    counted_attempt.record_admission();
+    counted_attempt.record_verified_caller();
 
     reader.set_deadline(None);
     writer.set_deadline(None);
@@ -1708,8 +1707,8 @@ struct FileServiceHelloOpening {
 /// A range that does not overlap gets the refusal naming both ranges. A
 /// secret that reaches no whole-machine grant gets the refusal an unknown
 /// secret gets: the same sentence, [`REMOTE_REFUSED`], and the settled
-/// version. A secret that arrives while the router is about to restart
-/// gets [`ROUTER_RESTARTING_MESSAGE`].
+/// version. Every other refusal gets the sentence that [`AdmissionRefusal`]
+/// names.
 ///
 /// A dropped link ends the connection. No engine goes back to the
 /// dispatcher.
@@ -1750,30 +1749,23 @@ fn serve_file_service_hello(
             remote_connection_stream: registered_stream,
             response_sender,
         }
-    });
+    })
+    .unwrap_or(Err(AdmissionRefusal::NotChecked));
     let file_service_admission = match admission_response {
-        Some(Ok(file_service_admission)) => file_service_admission,
-        Some(Err(FileServiceAdmissionRefusal::RouterRestarting)) => {
-            send_refusal_message(
+        Ok(file_service_admission) => file_service_admission,
+        Err(admission_refusal) => {
+            send_admission_refusal(
                 &mut writer,
-                ROUTER_RESTARTING_MESSAGE,
-                None,
-                compute_refusal_deadline(admission_deadline),
-            );
-            return;
-        }
-        Some(Err(FileServiceAdmissionRefusal::NotAdmitted)) | None => {
-            send_refusal_message(
-                &mut writer,
-                REMOTE_REFUSED,
-                Some(agreed_remote_protocol_version),
+                counted_attempt,
+                admission_refusal,
+                agreed_remote_protocol_version,
                 compute_refusal_deadline(admission_deadline),
             );
             return;
         }
     };
     drop(admission_slot);
-    counted_attempt.record_admission();
+    counted_attempt.record_verified_caller();
 
     reader.set_deadline(None);
     writer.set_deadline(None);
@@ -1836,9 +1828,10 @@ struct RedeemInviteOpening {
 /// connection closes after the answer.
 ///
 /// A range that does not overlap gets the refusal naming both ranges. A hash
-/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`]. A redeemed
-/// invite takes this connection out of the count of its address, and a refused
-/// one stays counted as a failed attempt.
+/// that is not 64 lowercase hex characters gets [`REMOTE_REFUSED`], and a gone
+/// dispatcher gives [`CONNECTION_NOT_SERVED_MESSAGE`]. A redeemed invite takes
+/// this connection out of the count of its address, and a refused one stays
+/// counted as a failed attempt.
 fn serve_redeem_invite(
     mut writer: TlsWriter,
     redeem_invite_opening: RedeemInviteOpening,
@@ -1870,20 +1863,26 @@ fn serve_redeem_invite(
             .previous_token_hash
             .as_deref()
             .is_none_or(is_token_hash_text);
-    let redeem_answer = if has_valid_hashes {
-        ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
-            AdmissionAsk::RedeemInvite {
-                redeem_request,
-                response_sender,
-            }
-        })
-    } else {
-        None
-    };
+    if !has_valid_hashes {
+        send_admission_refusal(
+            &mut writer,
+            counted_attempt,
+            AdmissionRefusal::NotAdmitted,
+            agreed_remote_protocol_version,
+            compute_refusal_deadline(admission_deadline),
+        );
+        return;
+    }
+    let redeem_answer = ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+        AdmissionAsk::RedeemInvite {
+            redeem_request,
+            response_sender,
+        }
+    });
     match redeem_answer {
         Some(Ok(())) => {
             drop(admission_slot);
-            counted_attempt.record_admission();
+            counted_attempt.record_verified_caller();
             writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
             let _ = send_remote_frame(
                 &mut writer,
@@ -1899,10 +1898,11 @@ fn serve_redeem_invite(
                 &RemoteServerFrame::InviteRefused { invite_refusal },
             );
         }
-        None => send_refusal_message(
+        None => send_admission_refusal(
             &mut writer,
-            REMOTE_REFUSED,
-            Some(agreed_remote_protocol_version),
+            counted_attempt,
+            AdmissionRefusal::NotChecked,
+            agreed_remote_protocol_version,
             compute_refusal_deadline(admission_deadline),
         ),
     }
@@ -1972,7 +1972,7 @@ fn serve_collect_invite(
     match collect_answer {
         Some(Ok((invite_code, _restart_hold))) => {
             drop(admission_slot);
-            counted_attempt.record_admission();
+            counted_attempt.record_verified_caller();
             writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
             let _ = send_remote_frame(
                 &mut writer,
@@ -2685,6 +2685,35 @@ fn ask_router_dispatcher<Response>(
 /// already passed.
 fn send_refusal_with_deadline(writer: &mut (impl Write + Deadlined), refusal_deadline: Instant) {
     send_refusal_message(writer, REMOTE_REFUSED, None, refusal_deadline);
+}
+
+/// Write the [`RemoteServerFrame::Refused`] frame of `admission_refusal`, as
+/// [`AdmissionRefusal`] states, giving the write until `refusal_deadline`.
+/// [`REMOTE_REFUSED`] goes out with `settled_remote_protocol_version`, and every
+/// other sentence without it.
+///
+/// Before the write, a verified caller
+/// ([`AdmissionRefusal::is_caller_verified`]) takes `counted_attempt` out of the
+/// count of its address. Every other caller stays counted.
+fn send_admission_refusal(
+    writer: &mut (impl Write + Deadlined),
+    counted_attempt: CountedAttempt,
+    admission_refusal: AdmissionRefusal,
+    settled_remote_protocol_version: u32,
+    refusal_deadline: Instant,
+) {
+    if admission_refusal.is_caller_verified() {
+        counted_attempt.record_verified_caller();
+    }
+    let (refusal_message, refusal_version) = match admission_refusal {
+        AdmissionRefusal::NotAdmitted => (REMOTE_REFUSED, Some(settled_remote_protocol_version)),
+        AdmissionRefusal::ConnectionLimitReached => (CONNECTION_LIMIT_MESSAGE, None),
+        AdmissionRefusal::NotChecked | AdmissionRefusal::NotServed => {
+            (CONNECTION_NOT_SERVED_MESSAGE, None)
+        }
+        AdmissionRefusal::RouterRestarting => (ROUTER_RESTARTING_MESSAGE, None),
+    };
+    send_refusal_message(writer, refusal_message, refusal_version, refusal_deadline);
 }
 
 /// Write one [`RemoteServerFrame::Refused`] frame carrying `refusal_message`

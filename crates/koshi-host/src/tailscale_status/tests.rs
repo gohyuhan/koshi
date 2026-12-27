@@ -533,6 +533,63 @@ fn an_address_finds_the_other_device_that_holds_it() {
 }
 
 #[test]
+fn a_saved_host_finds_a_device_of_any_owner_by_address_and_of_the_same_owner_by_machine_name() {
+    let status = build_status();
+    let find_node_id_by_host = |host_text: &str| {
+        status
+            .find_device_by_host(host_text)
+            .map(|device| device.node_id.as_str())
+    };
+
+    for (host_text, expected_node_id) in [
+        ("100.101.102.104", Some("nLAPTOP")),
+        ("100.101.102.106", Some("nTABLET")),
+        ("tablet.other-tailnet.ts.net", Some("nTABLET")),
+        ("laptop", Some("nLAPTOP")),
+        ("tablet", None),
+        ("desk", None),
+        ("100.101.102.103", None),
+        ("192.0.2.20", None),
+        ("laptop.local", None),
+    ] {
+        assert_eq!(
+            find_node_id_by_host(host_text),
+            expected_node_id,
+            "{host_text}"
+        );
+    }
+}
+
+#[test]
+fn a_device_has_its_short_name_on_a_device_of_its_owner_and_its_whole_name_elsewhere() {
+    let status = build_status();
+    let find_device = |device_word: &str| {
+        status
+            .find_device_by_word(device_word)
+            .expect("the device is there")
+    };
+
+    assert_eq!(
+        status
+            .this_device
+            .find_name_on_device(find_device("laptop")),
+        Some("desk")
+    );
+    for device_word in [
+        "tablet.other-tailnet.ts.net",
+        "build.example-tailnet.ts.net",
+    ] {
+        assert_eq!(
+            status
+                .this_device
+                .find_name_on_device(find_device(device_word)),
+            Some("desk.example-tailnet.ts.net"),
+            "{device_word}"
+        );
+    }
+}
+
+#[test]
 fn the_status_command_asks_for_json_and_opens_no_window() {
     let status_command = build_status_command("tailscale");
 

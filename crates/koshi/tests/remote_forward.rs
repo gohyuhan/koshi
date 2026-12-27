@@ -34,8 +34,8 @@ use koshi_ipc::remote_wire::{
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequestKind, RouterResult, SessionSelector,
 };
-use koshi_ipc::tls::connect_tls_stream;
-use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_ipc::tls::{connect_first_tls_stream, ReachedTlsStream};
+use koshi_ipc::transport::{build_frame_halves, Connection, FrameReader, FrameWriter};
 use koshi_link::forward_client::carrier::AttachedForwardCarrier;
 use koshi_link::forward_client::listener::StartForwardError;
 use sha2::{Digest, Sha256};
@@ -163,6 +163,8 @@ struct LinkProxy {
     proxied_streams: Arc<Mutex<Vec<TcpStream>>>,
     /// Whether the proxy closes the connections it accepts.
     is_blocked: Arc<AtomicBool>,
+    /// How many connections the proxy closed while it was blocked.
+    closed_connection_count: Arc<AtomicUsize>,
 }
 
 fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
@@ -172,6 +174,8 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
     let registered_streams = Arc::clone(&proxied_streams);
     let is_blocked = Arc::new(AtomicBool::new(false));
     let is_blocked_for_thread = Arc::clone(&is_blocked);
+    let closed_connection_count = Arc::new(AtomicUsize::new(0));
+    let closed_connection_count_for_thread = Arc::clone(&closed_connection_count);
     std::thread::spawn(move || {
         for accepted_stream in listener.incoming() {
             let Ok(viewer_stream) = accepted_stream else {
@@ -179,6 +183,7 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
             };
             if is_blocked_for_thread.load(Ordering::SeqCst) {
                 drop(viewer_stream);
+                closed_connection_count_for_thread.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
             let Ok(router_stream) = TcpStream::connect(router_address) else {
@@ -203,6 +208,7 @@ fn start_link_proxy(router_address: SocketAddr) -> LinkProxy {
         proxy_address,
         proxied_streams,
         is_blocked,
+        closed_connection_count,
     }
 }
 
@@ -333,17 +339,20 @@ fn read_program_to_end(
     let _ = received_sender.send(read_outcome);
 }
 
-#[test]
-fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
-    let mut test_session = start_forward_test_session();
-    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
-    let echo_port = start_echo_server();
-    let proxy = start_link_proxy(test_session.listener_address);
-
-    // The attach connection carries session frames only: its first frame
-    // after the attach reads as a session answer.
-    let (attach_reader_stream, attach_writer_stream) = connect_tls_stream(
-        &test_session.listener_address.to_string(),
+/// Attach to the session of `test_session` with `granted_token`, and read up to
+/// the session's answer to the hello. Hands back the two halves of the attach
+/// connection and the transfer ticket the router minted. The ticket admits
+/// while the connection stands.
+fn attach_to_test_session(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+) -> (FrameReader, FrameWriter, ConnectionToken) {
+    let ReachedTlsStream {
+        tls_reader: attach_reader_stream,
+        tls_writer: attach_writer_stream,
+        ..
+    } = connect_first_tls_stream(
+        &[test_session.listener_address.to_string()],
         &test_session.certificate_fingerprint,
         TEST_DIAL_TIMEOUT_DURATION,
     )
@@ -372,7 +381,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
         other_frame => panic!("want the welcome frame, got {other_frame:?}"),
     }
     attach_frame_reader.set_deadline(None);
-    let (mut attach_frame_reader, _attach_frame_writer) = attach_remote_session(
+    let (mut attach_frame_reader, attach_frame_writer) = attach_remote_session(
         RemoteLink {
             frame_reader: attach_frame_reader,
             frame_writer: attach_frame_writer,
@@ -386,15 +395,29 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     let bridged_frame: RemoteServerFrame = attach_frame_reader
         .recv()
         .expect("the router bridges the attach");
-    match bridged_frame {
-        RemoteServerFrame::Bridged { transfer_ticket } => {
-            assert!(transfer_ticket.is_some(), "the attach mints its ticket");
-        }
-        other_frame => panic!("want the bridged frame, got {other_frame:?}"),
-    }
+    let RemoteServerFrame::Bridged {
+        transfer_ticket: Some(transfer_ticket),
+    } = bridged_frame
+    else {
+        panic!("want the bridged frame with the ticket of the attach, got {bridged_frame:?}");
+    };
     let _hello_answer: IpcResponse = attach_frame_reader
         .recv()
         .expect("the session answers its hello");
+    (attach_frame_reader, attach_frame_writer, transfer_ticket)
+}
+
+#[test]
+fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+
+    // The attach connection carries session frames only: its first frame
+    // after the attach reads as a session answer.
+    let (mut attach_frame_reader, _attach_frame_writer, _transfer_ticket) =
+        attach_to_test_session(&test_session, &granted_token);
     let forward_connection: ForwardConnection = dial_forward_connection(
         &[proxy.proxy_address.to_string()],
         &test_session.certificate_fingerprint,
@@ -1095,6 +1118,53 @@ fn the_drop_watcher_reports_each_forward_link_it_brings_back() {
         restored_receiver.recv_timeout(Duration::from_secs(15)),
         Ok(()),
         "the watcher brought the cut link back and reported it"
+    );
+}
+
+#[test]
+fn a_ticket_brings_its_forward_link_back_after_failed_dials_and_after_each_drop() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let (_attach_frame_reader, _attach_frame_writer, transfer_ticket) =
+        attach_to_test_session(&test_session, &granted_token);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
+    let (restored_sender, restored_receiver) = mpsc::channel::<()>();
+    carrier.set_link_restored_reporter(Arc::new(move || {
+        let _ = restored_sender.send(());
+    }));
+    carrier
+        .start_forward(
+            ForwardCredential::TransferTicket(transfer_ticket),
+            ForwardDirection::ViewerListen,
+            &loopback_listen_end(0),
+            &tcp_connect_end(echo_port),
+        )
+        .expect("the viewer listener starts");
+
+    proxy.set_blocked(true);
+    proxy.cut();
+    let failed_dial_deadline = Instant::now() + WAIT_DURATION;
+    while proxy.closed_connection_count.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < failed_dial_deadline,
+            "the ticket is presented again after a dial that failed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    proxy.set_blocked(false);
+    assert_eq!(
+        restored_receiver.recv_timeout(WAIT_DURATION),
+        Ok(()),
+        "the link is back once the server answers again"
+    );
+
+    proxy.cut();
+    assert_eq!(
+        restored_receiver.recv_timeout(WAIT_DURATION),
+        Ok(()),
+        "the same ticket brings a second dropped link back"
     );
 }
 

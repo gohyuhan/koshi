@@ -627,7 +627,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // With `--remote` the session is resolved and joined on the named
         // machine; a pane identity on this one is not read.
         if let Some(server_reference) = &cli.remote_server_reference {
-            return attach::attach_remote_session(
+            return join::run_join_with_remote(
                 server_reference,
                 session_argument.as_deref(),
                 loaded_app_config,

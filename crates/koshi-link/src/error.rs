@@ -57,6 +57,11 @@ pub enum CliError {
     /// every one this koshi speaks.
     #[error("{detail}")]
     OutdatedServer { detail: String },
+    /// The server on another machine let this machine in no more: it did not
+    /// admit the saved secret, or it refused the code of a join. A new invite of
+    /// that server can give access again.
+    #[error("{detail}")]
+    AccessRefused { detail: String },
     /// The session is replacing its process image: it refused the request with
     /// [`IpcErrorCode::Restarting`](koshi_ipc::protocol::IpcErrorCode::Restarting),
     /// or no endpoint file advertises it while its resume file is young. The
@@ -128,8 +133,8 @@ fn format_rejection_message(reason: RejectReason, help: Option<&str>) -> String 
 /// that koshi 0.1.0 to 0.4.0 started, a session that is restarting, a session
 /// or a router that did not answer in time, or a session that took a request
 /// and gave no answer exits 4, and a runtime error, a koshi or a server on
-/// another machine that is too old, a rejected command, or a failed update
-/// exits 1.
+/// another machine that is too old, a server that lets this machine in no more,
+/// a rejected command, or a failed update exits 1.
 impl From<&CliError> for CliExitCode {
     fn from(cli_error: &CliError) -> Self {
         match cli_error {
@@ -151,6 +156,7 @@ impl From<&CliError> for CliExitCode {
             CliError::Runtime { .. }
             | CliError::OutdatedKoshi { .. }
             | CliError::OutdatedServer { .. }
+            | CliError::AccessRefused { .. }
             | CliError::CommandRejected { .. }
             | CliError::Update { .. } => CliExitCode::RuntimeAction,
             CliError::Interrupted { .. } => CliExitCode::Interrupted,

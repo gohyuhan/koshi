@@ -460,7 +460,8 @@ pub enum CliCommand {
     },
     /// Join a running session in this terminal, as a second window onto it. With
     /// `--invite`, first take the code that `koshi invite` printed on another
-    /// machine and save that machine.
+    /// machine and save that machine. `--remote DEVICE` does the same with the
+    /// invite that `koshi invite --tailscale` left there for this machine.
     Join {
         /// Session to join, by id or name; without one, pick from the sessions
         /// running for this user and on the saved servers.

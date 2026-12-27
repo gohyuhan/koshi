@@ -1202,7 +1202,7 @@ exits 0.
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
 | `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
 | `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
-| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names |
+| `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names, or on a device of your tailnet that invited this one |
 | `koshi list-sessions --remote <SERVER>` | List the sessions on that server |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote edit <SERVER>` | Change one saved server's name or addresses |
@@ -1339,6 +1339,10 @@ port stays as it is and no invite is made:
 
 A Tailscale that is not installed, not connected, or gives no answer in 5 seconds
 is named too, with the same way out.
+
+On `laptop`, one command does the rest. It finds `desk` in the tailnet, takes the
+invite, saves `desk` and opens its sessions
+([Joining a Tailscale device](#joining-a-tailscale-device)).
 
 ### Seeing and stopping access
 
@@ -1582,6 +1586,75 @@ If that machine already gave this one access and only its answer was lost, a
 code that is unknown, ended or used by another device is not refused. The join
 finishes, and this machine keeps that access.
 
+### Joining a Tailscale device
+
+After `koshi invite --tailscale laptop` on `desk`, run this on `laptop`:
+
+```text
+koshi join --remote desk
+Saved desk. Opening its sessions.
+```
+
+`SERVER` is the machine name, the whole name or the Tailscale address of the
+device, as for `--tailscale`. A port other than 7654 goes behind it:
+`desk:41234`. `koshi invite --tailscale` prints the exact command.
+
+koshi looks for `SERVER` in this order:
+
+1. A saved server with that name or address. koshi does not run Tailscale.
+2. A device of the tailnet. koshi runs `tailscale status --json` once. If a saved
+   server has an address and the port of that device, koshi connects to that saved
+   server, whatever its name is. An address of a code that still waits for its
+   answer counts too, and koshi finishes that join.
+3. If the device is not saved, koshi asks it for the invite. Then it joins as with a
+   code. The server is saved under the machine name of the device.
+
+A session can be named too: `koshi join --remote desk web` opens `web` after the
+join. With no terminal, koshi saves the server and prints the command with the
+session: ``Saved desk. Run `koshi join --remote desk web` to open that session.``
+
+The join saves every address that `desk` gives. Later joins do not need Tailscale
+when another saved address of `desk` answers.
+
+When `desk` no longer lets `laptop` in, for example because the access ran out,
+run `koshi invite --tailscale laptop` on `desk` again. The same `koshi join --remote
+desk` then takes the new invite. `desk` must present the certificate that
+`laptop` saved. If no invite waits, the message gives both reasons:
+
+```text
+koshi: the server 100.101.102.103:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine
+  desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here
+```
+
+koshi asks for a new invite only when `desk` refuses the access of `laptop`. If
+`desk` is full, or cannot check the access, the message says so, and `laptop` keeps
+the access that it has:
+
+```text
+koshi: this server holds as many remote connections as it can; try again when one of them ends (server 100.101.102.103:7654)
+```
+
+Only `koshi join` takes an invite. Every other command with `--remote` needs a
+saved server.
+
+The first connection to a device that is not saved has no saved certificate to
+compare. koshi sends no secret on it, and closes it with nothing sent when it does
+not leave from a Tailscale address of this machine. The code must name the
+certificate that the device presented. Every later connection compares the saved
+certificate.
+
+| Case | Message |
+|---|---|
+| No saved server and no device has that name | `` no saved server and no Tailscale device is named desk; run `koshi remote list` or `tailscale status` `` |
+| The device has another owner, or a tag | `` desk (eve@example.com) and this machine do not have the same owner in Tailscale. To join it, give its whole name: `koshi join --remote desk.other-tailnet.ts.net` `` |
+| The name is this machine | `` laptop is this machine; run `koshi join` to open its sessions `` |
+| Tailscale is not connected | `` desk is not saved, and Tailscale is not running. To join with a code instead, run `koshi invite` on that machine, then `koshi join --invite` on this one `` |
+| No invite waits for this machine | `` desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here `` |
+| This machine used the invite, and has no saved secret of it | `` laptop used its invite already. To join again, run `koshi invite --tailscale laptop` on desk. If that use was not yours, `koshi invite --list` on desk names the device, and `koshi invite --revoke` stops its access `` |
+| `desk` runs an older koshi | `the koshi on desk cannot read the request for an invite: it runs an older release than this koshi 0.8.0. update koshi on desk` |
+
+When Tailscale is not installed, a server that is not saved gets the refusal below.
+
 ### Connecting to another machine
 
 `--remote` names a saved server, by its name or by one of its addresses.
@@ -1609,7 +1682,8 @@ The session is usable while the question waits. The answer goes into
 `koshi.kdl` on this machine
 ([koshi.md](koshi.md#the-question-at-the-first-join)).
 
-A server that is not saved is refused, and nothing is dialled:
+A server that is not saved is refused, and nothing is dialled. `koshi join` first
+looks for it [in the tailnet](#joining-a-tailscale-device):
 
 ```text
 koshi: invalid arguments: laptop.local:7654 is not saved; run `koshi invite` on that machine, then `koshi join --invite` on this one
@@ -1635,12 +1709,14 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. When a secret is admitted, its
+in 60 seconds that were not admitted. When a secret is accepted, its
 connection leaves that count, and so does every connection from that address
 that sent nothing, such as the ones a server with several addresses does not
-use. A connection that presented a wrong secret stays counted for the 60
-seconds. The connecting side cannot tell these
-cases apart, nor tell them from another program on that port that closes the
+use. The connection leaves the count too when the machine accepts the secret
+and then refuses the connection, because it holds as many remote connections as
+it can or because its koshi is about to restart. A connection that presented a
+wrong secret stays counted for the 60 seconds. The connecting side cannot tell
+these cases apart, nor tell them from another program on that port that closes the
 connection. The refusal names all of them:
 
 ```text
@@ -1782,7 +1858,7 @@ that is not the expected one, a port where nothing listens, or a connection
 closed during the TLS handshake:
 
 ```text
-koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine already serves as many remote connections as it admits. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
+koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
 ```
 
 The serving machine sends the same refusal for each of these causes, and the

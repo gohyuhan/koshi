@@ -27,7 +27,7 @@ use koshi_ipc::remote_wire::{
     RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
-use koshi_ipc::tls::connect_tls_stream;
+use koshi_ipc::tls::{connect_first_tls_stream, ReachedTlsStream};
 use koshi_ipc::transfer::{DownloadOfferUpdate, TransferId};
 use koshi_ipc::transport::Connection;
 use koshi_link::download_offer_client::{
@@ -574,8 +574,12 @@ fn read_answer_bytes_to(
     shared_session: &SharedSession,
     opening_frame: &RemoteClientFrame,
 ) -> Vec<u8> {
-    let (mut tls_reader, mut tls_writer) = connect_tls_stream(
-        &shared_session.listener_address.to_string(),
+    let ReachedTlsStream {
+        mut tls_reader,
+        mut tls_writer,
+        ..
+    } = connect_first_tls_stream(
+        &[shared_session.listener_address.to_string()],
         &shared_session.certificate_fingerprint,
         Duration::from_secs(10),
     )

@@ -20,7 +20,11 @@ use koshi_ipc::remote_servers::{
     resolve_server_store_path, PendingInvite, PendingJoin, SavedServer, ServerAddresses,
     ServerStore,
 };
-use koshi_ipc::remote_wire::{RemoteClientFrame, RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
+use koshi_ipc::remote_wire::{
+    RemoteClientFrame, RemoteServerFrame, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE,
+    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+};
+use koshi_ipc::router::ROUTER_RESTARTING_MESSAGE;
 use koshi_ipc::tls::{
     build_remote_crypto_provider, compute_certificate_fingerprint, run_tls_handshake,
     split_tls_stream,
@@ -90,6 +94,7 @@ fn serve_fake_desk_connection(
     range_read_count: Arc<AtomicUsize>,
     range_version: Arc<Mutex<String>>,
     path_attributes: Arc<Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>>,
+    first_refusal_message: Arc<Mutex<Option<String>>>,
 ) {
     let server_connection =
         ServerConnection::new(server_config).expect("the fake desk server connection makes");
@@ -112,6 +117,14 @@ fn serve_fake_desk_connection(
         return;
     };
     if !matches!(opening_frame, RemoteClientFrame::FileServiceHello { .. }) {
+        return;
+    }
+    if let Some(message) = lock(&first_refusal_message).take() {
+        let _ = frame_writer.send(&RemoteServerFrame::Refused {
+            message,
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        });
         return;
     }
     if frame_writer
@@ -302,6 +315,17 @@ fn spawn_fake_desk_with_path_attributes(
     range_version: &str,
     path_attributes: HashMap<Vec<String>, Option<FileServiceAttributes>>,
 ) -> FakeDeskServer {
+    spawn_fake_desk_with_first_refusal(range_version, path_attributes, None)
+}
+
+/// A fake desk that refuses its first file service connection with
+/// `first_refusal_message`, and admits every later one. `None` admits every one.
+fn spawn_fake_desk_with_first_refusal(
+    range_version: &str,
+    path_attributes: HashMap<Vec<String>, Option<FileServiceAttributes>>,
+    first_refusal_message: Option<&str>,
+) -> FakeDeskServer {
+    let first_refusal_message = Arc::new(Mutex::new(first_refusal_message.map(str::to_string)));
     let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
         .expect("the fake desk certificate generates");
     let certificate_der_bytes = generated_certificate.cert.der().to_vec();
@@ -342,6 +366,7 @@ fn spawn_fake_desk_with_path_attributes(
                     let connection_range_read_count = Arc::clone(&thread_range_read_count);
                     let connection_range_version = Arc::clone(&range_version);
                     let connection_path_attributes = Arc::clone(&path_attributes);
+                    let connection_first_refusal_message = Arc::clone(&first_refusal_message);
                     std::thread::spawn(move || {
                         serve_fake_desk_connection(
                             socket,
@@ -349,6 +374,7 @@ fn spawn_fake_desk_with_path_attributes(
                             connection_range_read_count,
                             connection_range_version,
                             connection_path_attributes,
+                            connection_first_refusal_message,
                         );
                     });
                 }
@@ -966,6 +992,40 @@ fn a_folder_that_dials_past_a_dead_address_saves_the_one_it_reached() {
         Some(fake_desk.address.clone())
     );
     folder.close();
+}
+
+#[test]
+fn a_refusal_that_says_nothing_against_the_secret_does_not_latch() {
+    for (first_refusal_message, is_latched) in [
+        (CONNECTION_LIMIT_MESSAGE, false),
+        (CONNECTION_NOT_SERVED_MESSAGE, false),
+        (ROUTER_RESTARTING_MESSAGE, false),
+        (REMOTE_REFUSED, true),
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_first_refusal(
+            "version-1",
+            HashMap::new(),
+            Some(first_refusal_message),
+        );
+        let folder = SessionFolder::open(
+            state_directory.path(),
+            &make_fake_desk_saved_server(&fake_desk),
+        )
+        .expect("the folder opens");
+
+        let dial_result = folder.shared.ensure_live_connection(Instant::now());
+
+        match dial_result {
+            Ok(_) => assert!(!is_latched, "{first_refusal_message}"),
+            Err(SessionFolderError::GrantRefused { message }) => {
+                assert!(is_latched, "{first_refusal_message}");
+                assert_eq!(message, first_refusal_message);
+            }
+            Err(folder_error) => panic!("{first_refusal_message}: {folder_error}"),
+        }
+        folder.close();
+    }
 }
 
 #[test]

@@ -325,8 +325,7 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_in_a_refused_dial(
         client_error_text,
         format!(
             "koshi: the server {listener_address} did not admit the connection: the token \
-             expired, was revoked, or was never granted on that machine, or that machine already \
-             serves as many remote connections as it admits. `koshi invite --list` on that \
+             expired, was revoked, or was never granted on that machine. `koshi invite --list` on that \
              machine shows when each grant expires or was revoked. to get access again, run \
              `koshi invite` there, then `koshi join --invite` on this machine\n  \
              the session continues without you\n  \

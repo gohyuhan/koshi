@@ -8,9 +8,12 @@
 //! frame shape on it.
 //!
 //! Both sides speak TLS 1.3 only. The dialling side does not use a
-//! certificate authority. Every dial names the fingerprint of the certificate
+//! certificate authority. A dial names the fingerprint of the certificate
 //! the server must present — its sha256, 64 lowercase hex characters — and a
-//! server that presents another certificate ends the handshake. A user reads
+//! server that presents another certificate ends the handshake. One dial can
+//! name none: the one that asks a Tailscale device for an invite and sends no
+//! secret ([`request_invite_collect`](crate::remote_wire::request_invite_collect)).
+//! A user reads
 //! and types a fingerprint as `sha256:` followed by those characters,
 //! [`format_certificate_fingerprint`](crate::tls::format_certificate_fingerprint)'s
 //! form.
@@ -19,11 +22,9 @@
 //! server holds the private key of the certificate it presented.
 //!
 //! [`connect_first_tls_stream`](crate::tls::connect_first_tls_stream) dials a
-//! server that listens on several addresses, and hands back the stream to the
-//! first address whose certificate passed the check.
-//!
-//! [`connect_tls_stream`](crate::tls::connect_tls_stream) dials one address. It
-//! takes one timeout and turns it into one deadline. The connect and the whole
+//! server at one or more addresses, and hands back the stream to the first
+//! address whose certificate passed the check. It takes one timeout and turns it
+//! into one deadline. The connect and the whole
 //! handshake finish inside it, whatever pace the server sends its bytes at. The
 //! two halves come back carrying that same deadline; the opening exchange the
 //! caller makes finishes inside it too. Numeric addresses skip the lookup. The
@@ -814,7 +815,7 @@ pub fn build_crypto_provider() -> Arc<CryptoProvider> {
 /// `X25519MLKEM768` as its only key exchange group. A peer that offers no
 /// `X25519MLKEM768` fails the handshake with the alert `HandshakeFailure`.
 ///
-/// [`connect_tls_stream`] builds its client configuration from this value,
+/// [`connect_first_tls_stream`] builds its client configuration from this value,
 /// and the remote listener its server configuration.
 #[must_use]
 pub fn build_remote_crypto_provider() -> Arc<CryptoProvider> {
@@ -830,7 +831,8 @@ fn get_supported_signature_algorithms() -> WebPkiSupportedAlgorithms {
     build_crypto_provider().signature_verification_algorithms
 }
 
-/// Checks a server's certificate against the fingerprint the dial expects.
+/// Checks a server's certificate against the fingerprint the dial expects, when
+/// it expects one.
 ///
 /// The certificate is never checked against a certificate authority. The
 /// handshake signature is checked in full: the proof that the server holds
@@ -838,21 +840,20 @@ fn get_supported_signature_algorithms() -> WebPkiSupportedAlgorithms {
 #[derive(Debug)]
 pub struct FingerprintVerifier {
     /// The fingerprint the server's certificate must have, as 64 lowercase
-    /// hex characters.
-    expected_certificate_fingerprint: String,
+    /// hex characters. `None` accepts every certificate.
+    expected_certificate_fingerprint: Option<String>,
     /// The fingerprint the server presented, filled in during the handshake.
     presented_certificate_fingerprint: Mutex<Option<String>>,
 }
 
 impl FingerprintVerifier {
     /// A verifier that accepts only a certificate whose fingerprint is
-    /// `expected_certificate_fingerprint`.
-    #[must_use]
-    pub fn from_expected_certificate_fingerprint(
-        expected_certificate_fingerprint: &str,
+    /// `expected_certificate_fingerprint`, or every certificate for `None`.
+    fn from_optional_certificate_fingerprint(
+        expected_certificate_fingerprint: Option<&str>,
     ) -> FingerprintVerifier {
         FingerprintVerifier {
-            expected_certificate_fingerprint: expected_certificate_fingerprint.to_string(),
+            expected_certificate_fingerprint: expected_certificate_fingerprint.map(str::to_string),
             presented_certificate_fingerprint: Mutex::new(None),
         }
     }
@@ -871,8 +872,8 @@ impl FingerprintVerifier {
 impl ServerCertVerifier for FingerprintVerifier {
     /// Records the fingerprint of `end_entity_certificate` as
     /// [`get_presented_certificate_fingerprint`](Self::get_presented_certificate_fingerprint), then
-    /// accepts it when it equals the expected fingerprint byte for byte, and
-    /// refuses it otherwise with `the expected certificate is sha256:<expected>,
+    /// accepts it when no fingerprint is expected or when it equals the expected one
+    /// byte for byte, and refuses it otherwise with `the expected certificate is sha256:<expected>,
     /// the server presented sha256:<presented>`.
     fn verify_server_cert(
         &self,
@@ -889,14 +890,18 @@ impl ServerCertVerifier for FingerprintVerifier {
             .lock()
             .expect("presented certificate fingerprint") =
             Some(presented_certificate_fingerprint.clone());
-        if presented_certificate_fingerprint == self.expected_certificate_fingerprint {
-            return Ok(ServerCertVerified::assertion());
+        match &self.expected_certificate_fingerprint {
+            Some(expected_certificate_fingerprint)
+                if *expected_certificate_fingerprint != presented_certificate_fingerprint =>
+            {
+                Err(rustls::Error::General(format!(
+                    "the expected certificate is {}, the server presented {}",
+                    format_certificate_fingerprint(expected_certificate_fingerprint),
+                    format_certificate_fingerprint(&presented_certificate_fingerprint)
+                )))
+            }
+            _ => Ok(ServerCertVerified::assertion()),
         }
-        Err(rustls::Error::General(format!(
-            "the expected certificate is {}, the server presented {}",
-            format_certificate_fingerprint(&self.expected_certificate_fingerprint),
-            format_certificate_fingerprint(&presented_certificate_fingerprint)
-        )))
     }
 
     fn verify_tls12_signature(
@@ -950,14 +955,24 @@ pub struct ReachedTlsStream {
     pub tls_writer: TlsWriter,
     /// The address the stream reached, as the caller gave it.
     pub reached_address: String,
+    /// The fingerprint of the certificate that the server presented, as 64
+    /// lowercase hex characters.
+    pub certificate_fingerprint: String,
 }
 
 /// Open a TLS 1.3 stream to the first of `server_addresses` that presents the
 /// certificate `expected_certificate_fingerprint` names.
 ///
-/// `server_addresses` holds at least one `host:port`. Each address is dialled
-/// as [`connect_tls_stream`] dials it: the lookup, the connect and the whole
-/// handshake. The dials start in the order of `server_addresses`. The next one
+/// `server_addresses` holds at least one `host:port`. The dial of one address is
+/// the lookup, the connect and the whole handshake. The lookup is the operating
+/// system's own. The addresses it returns are dialled with the two address
+/// families taking turns, starting with the family of the first address, each
+/// dial on its own thread. The next of them starts when the one before it fails,
+/// or 250 ms after it started, whichever comes first. The one that connects first
+/// is used, with `TCP_NODELAY` set on its socket, and every socket that connects
+/// after it is closed.
+///
+/// The dials of several addresses start in the order of the list. The next one
 /// starts when a dial fails, or 250 ms after the one before it started,
 /// whichever comes first. With more than 5 addresses that wait is 1 s divided
 /// by the number of addresses after the first. No dial starts after one stream
@@ -965,33 +980,76 @@ pub struct ReachedTlsStream {
 /// down in both directions, inside its handshake or after it, and no frame is
 /// written on it.
 ///
-/// Every dial shares `connection_timeout`, and both halves carry its deadline.
+/// Every dial shares `connection_timeout`, and both halves carry its deadline
+/// through the opening exchange. [`TlsReader::set_deadline`] and
+/// [`TlsWriter::set_deadline`] with `None` end it once the caller is past that
+/// exchange.
 ///
 /// Example: `192.0.2.20:7654` never answers and `100.101.102.103:7654` does.
 /// The second dial starts 250 ms in, and its stream comes back with
 /// `100.101.102.103:7654` as the reached address.
 ///
 /// # Errors
-/// With one address, what [`connect_tls_stream`] gives. With more,
+/// With one address, the failure of its dial. With more,
 /// [`IpcError::NoServerAddressAnswered`], naming no server and holding the
 /// failure of each address: [`IpcError::ConnectTimedOut`] for an address whose
-/// dial had not ended at the deadline, and what [`connect_tls_stream`] gives
-/// for every other one.
+/// dial had not ended at the deadline.
+///
+/// The dial of one address fails with [`IpcError::ConnectRefused`] when nothing
+/// accepts the connection at the first address the lookup returns and no other
+/// address connects,
+/// [`IpcError::ConnectTimedOut`] when `connection_timeout` names an instant the
+/// clock cannot reach, when no time is left after the lookup, or when no
+/// address connects by the deadline, [`IpcError::TlsHandshakeClosed`] when
+/// the open connection closes before its handshake finishes,
+/// [`IpcError::TlsKeyExchangeRefused`] when the server answers the handshake with
+/// the alert `handshake_failure`, and
+/// [`IpcError::TlsHandshakeFailed`] when the handshake on an open connection
+/// does not finish for another reason, carrying [`run_tls_handshake`]'s own
+/// words. A certificate whose fingerprint is not
+/// `expected_certificate_fingerprint` is [`IpcError::CertificateMismatch`],
+/// naming no saved server.
+/// [`IpcError::Transport`] names the rest: a connect that failed for another
+/// reason, a socket that refuses `TCP_NODELAY`, a stream that did not split,
+/// and the lookup, which reads
+/// `<address> could not be looked up: invalid socket address` for an address
+/// with no port.
 pub fn connect_first_tls_stream(
     server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     connection_timeout: Duration,
 ) -> Result<ReachedTlsStream, IpcError> {
+    connect_first_checked_tls_stream(
+        server_addresses,
+        Some(expected_certificate_fingerprint),
+        connection_timeout,
+    )
+}
+
+/// [`connect_first_tls_stream`], with the first of `server_addresses` that
+/// presents any certificate when `expected_certificate_fingerprint` is `None`.
+/// The caller of such a dial sends no secret on the stream.
+///
+/// # Errors
+/// What [`connect_first_tls_stream`] gives. With `None`, no address fails with
+/// [`IpcError::CertificateMismatch`].
+pub(crate) fn connect_first_checked_tls_stream(
+    server_addresses: &[String],
+    expected_certificate_fingerprint: Option<&str>,
+    connection_timeout: Duration,
+) -> Result<ReachedTlsStream, IpcError> {
     if let [server_address] = server_addresses {
-        let (tls_reader, tls_writer) = connect_tls_stream(
+        let (tls_reader, tls_writer, certificate_fingerprint) = connect_stoppable_tls_stream(
             server_address,
             expected_certificate_fingerprint,
             connection_timeout,
+            None,
         )?;
         return Ok(ReachedTlsStream {
             tls_reader,
             tls_writer,
             reached_address: server_address.clone(),
+            certificate_fingerprint,
         });
     }
     let build_address_failures = |attempt_failures: Vec<Option<IpcError>>| {
@@ -1015,30 +1073,31 @@ pub fn connect_first_tls_stream(
             server_addresses.iter().map(|_| None).collect(),
         ));
     };
-    let certificate_fingerprint = expected_certificate_fingerprint.to_string();
+    let expected_certificate_fingerprint = expected_certificate_fingerprint.map(str::to_string);
     let dial_stops: Vec<Arc<TransferStop>> = server_addresses
         .iter()
         .map(|_| Arc::new(TransferStop::default()))
         .collect();
-    let (address_index, (tls_reader, tls_writer)) = run_staggered_attempts(
-        server_addresses
-            .iter()
-            .cloned()
-            .zip(dial_stops.iter().cloned())
-            .collect(),
-        compute_address_dial_delay(server_addresses.len()),
-        deadline,
-        |thread_start_error| build_transport_error(thread_start_error.to_string()),
-        move |(server_address, dial_stop), remaining_duration| {
-            connect_stoppable_tls_stream(
-                server_address,
-                &certificate_fingerprint,
-                remaining_duration,
-                Some(dial_stop),
-            )
-        },
-    )
-    .map_err(|dial_failure| build_address_failures(dial_failure.attempt_failures))?;
+    let (address_index, (tls_reader, tls_writer, certificate_fingerprint)) =
+        run_staggered_attempts(
+            server_addresses
+                .iter()
+                .cloned()
+                .zip(dial_stops.iter().cloned())
+                .collect(),
+            compute_address_dial_delay(server_addresses.len()),
+            deadline,
+            |thread_start_error| build_transport_error(thread_start_error.to_string()),
+            move |(server_address, dial_stop), remaining_duration| {
+                connect_stoppable_tls_stream(
+                    server_address,
+                    expected_certificate_fingerprint.as_deref(),
+                    remaining_duration,
+                    Some(dial_stop),
+                )
+            },
+        )
+        .map_err(|dial_failure| build_address_failures(dial_failure.attempt_failures))?;
     for (dial_index, dial_stop) in dial_stops.iter().enumerate() {
         if dial_index != address_index {
             dial_stop.stop();
@@ -1048,6 +1107,7 @@ pub fn connect_first_tls_stream(
         tls_reader,
         tls_writer,
         reached_address: server_addresses[address_index].clone(),
+        certificate_fingerprint,
     })
 }
 
@@ -1064,69 +1124,25 @@ fn compute_address_dial_delay(server_address_count: usize) -> Duration {
     CONNECTION_ATTEMPT_DELAY_DURATION.min(ADDRESS_DIALS_START_WITHIN_DURATION / later_dial_count)
 }
 
-/// Open a TLS 1.3 stream to `server_address`, refusing a certificate whose
-/// fingerprint is not `expected_certificate_fingerprint`.
-///
-/// `server_address` is `host:port`. The lookup is the operating system's own.
-/// The addresses it returns are dialled with the two address families taking
-/// turns, starting with the family of the first address, each dial on its own
-/// thread. The next dial starts when the one before it fails, or 250 ms after
-/// it started, whichever comes first. Returns the two halves of the stream to
-/// the address that connected first, with `TCP_NODELAY` set on its socket, and
-/// closes every socket that connects after it.
-///
-/// The name lookup, connect and handshake share `connection_timeout`.
-/// Both halves carry the same deadline through the opening exchange.
-/// [`TlsReader::set_deadline`] and [`TlsWriter::set_deadline`] with `None`
-/// end the window once the caller is past that exchange.
-///
-/// # Errors
-/// [`IpcError::ConnectRefused`] when nothing accepts the connection at the
-/// first address the lookup returns and no other address connects,
-/// [`IpcError::ConnectTimedOut`] when `connection_timeout` names an instant the
-/// clock cannot reach, when no time is left after the lookup, or when no
-/// address connects by the deadline, [`IpcError::TlsHandshakeClosed`] when
-/// the open connection closes before its handshake finishes,
-/// [`IpcError::TlsKeyExchangeRefused`] when the server answers the handshake with
-/// the alert `handshake_failure`, and
-/// [`IpcError::TlsHandshakeFailed`] when the handshake on an open connection
-/// does not finish for another reason, carrying [`run_tls_handshake`]'s own
-/// words. A certificate whose fingerprint is not
-/// `expected_certificate_fingerprint` is [`IpcError::CertificateMismatch`],
-/// naming no saved server.
-/// [`IpcError::Transport`] names the rest: a connect that failed for another
-/// reason, a socket that refuses `TCP_NODELAY`, a stream that did not split,
-/// and the lookup, which reads
-/// `<address> could not be looked up: invalid socket address` for an address
-/// with no port.
-pub fn connect_tls_stream(
-    server_address: &str,
-    expected_certificate_fingerprint: &str,
-    connection_timeout: Duration,
-) -> Result<(TlsReader, TlsWriter), IpcError> {
-    connect_stoppable_tls_stream(
-        server_address,
-        expected_certificate_fingerprint,
-        connection_timeout,
-        None,
-    )
-}
-
-/// [`connect_tls_stream`], with a `dial_stop` that keeps a handle on the
+/// The dial of the one address `server_address`, as [`connect_first_tls_stream`]
+/// states it. `dial_stop`, when given, keeps a handle on the
 /// socket from the moment it connects, before the TLS handshake starts
 /// ([`TransferStop::register_attempt_socket`]). [`TransferStop::stop`] ends the
 /// handshake that waits on the socket at once, and a socket that connects after
 /// the stop is shut down before its handshake.
 ///
+/// `None` for `expected_certificate_fingerprint` accepts every certificate. The
+/// fingerprint of the presented one comes back beside the two halves.
+///
 /// # Errors
-/// What [`connect_tls_stream`] gives, and [`IpcError::Transport`] when the
-/// handle on the socket cannot be made.
+/// What [`connect_first_tls_stream`] gives for one address, and
+/// [`IpcError::Transport`] when the handle on the socket cannot be made.
 fn connect_stoppable_tls_stream(
     server_address: &str,
-    expected_certificate_fingerprint: &str,
+    expected_certificate_fingerprint: Option<&str>,
     connection_timeout: Duration,
     dial_stop: Option<&TransferStop>,
-) -> Result<(TlsReader, TlsWriter), IpcError> {
+) -> Result<(TlsReader, TlsWriter, String), IpcError> {
     let deadline = Instant::now()
         .checked_add(connection_timeout)
         .ok_or_else(|| IpcError::ConnectTimedOut {
@@ -1200,7 +1216,7 @@ fn connect_stoppable_tls_stream(
     }
 
     let certificate_verifier =
-        Arc::new(FingerprintVerifier::from_expected_certificate_fingerprint(
+        Arc::new(FingerprintVerifier::from_optional_certificate_fingerprint(
             expected_certificate_fingerprint,
         ));
     let client_config = ClientConfig::builder_with_provider(build_remote_crypto_provider())
@@ -1230,10 +1246,14 @@ fn connect_stoppable_tls_stream(
 
     if let Err(handshake_error) = run_tls_handshake(&mut tls_connection, &mut socket, deadline) {
         return Err(
-            match certificate_verifier.get_presented_certificate_fingerprint() {
-                Some(presented_certificate_fingerprint)
-                    if presented_certificate_fingerprint != expected_certificate_fingerprint =>
-                {
+            match (
+                expected_certificate_fingerprint,
+                certificate_verifier.get_presented_certificate_fingerprint(),
+            ) {
+                (
+                    Some(expected_certificate_fingerprint),
+                    Some(presented_certificate_fingerprint),
+                ) if presented_certificate_fingerprint != expected_certificate_fingerprint => {
                     IpcError::CertificateMismatch {
                         server_address: server_address.to_string(),
                         expected_certificate_fingerprint: expected_certificate_fingerprint
@@ -1265,7 +1285,10 @@ fn connect_stoppable_tls_stream(
         })?;
     reader.set_deadline(Some(deadline));
     writer.set_deadline(Some(deadline));
-    Ok((reader, writer))
+    let certificate_fingerprint = certificate_verifier
+        .get_presented_certificate_fingerprint()
+        .expect("a finished handshake presented a certificate");
+    Ok((reader, writer, certificate_fingerprint))
 }
 
 /// Whether `handshake_error` carries the TLS alert `handshake_failure` that

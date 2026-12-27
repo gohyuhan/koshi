@@ -61,9 +61,12 @@ fn each_refusal_of_a_join_names_the_cause_and_the_next_step() {
              minutes after it was made: run `koshi join --invite` with it again",
         ),
     ] {
+        let refusal = build_join_refusal(&invite_refusal, "desk");
+        assert_eq!(refusal.to_string(), expected_text);
         assert_eq!(
-            build_join_refusal(&invite_refusal, "desk").to_string(),
-            expected_text
+            matches!(refusal, CliError::AccessRefused { .. }),
+            invite_refusal != InviteRefusal::JoinNotSaved,
+            "a new invite helps after every refusal but {invite_refusal:?}"
         );
     }
 }

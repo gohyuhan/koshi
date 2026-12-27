@@ -35,8 +35,8 @@ fn build_listing_answer_frames(session_rows: Vec<RemoteSessionRow>) -> Vec<Remot
 }
 
 #[test]
-fn a_server_that_is_not_saved_is_refused_by_every_remote_command_with_the_way_to_save_it() {
-    for command_arguments in [&["join"][..], &["list-sessions"][..], &["new-pane"][..]] {
+fn a_server_that_is_not_saved_is_refused_by_every_command_but_join_with_the_way_to_save_it() {
+    for command_arguments in [&["list-sessions"][..], &["new-pane"][..]] {
         for (server_reference, expected_stderr) in [
             (
                 "192.0.2.20:7654",
@@ -295,8 +295,7 @@ fn a_saved_server_that_refuses_its_secret_names_the_commands_that_let_this_machi
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
             "koshi: the server {server_address} did not admit the connection: the token \
-             expired, was revoked, or was never granted on that machine, or that machine already \
-             serves as many remote connections as it admits. `koshi invite --list` on that \
+             expired, was revoked, or was never granted on that machine. `koshi invite --list` on that \
              machine shows when each grant expires or was revoked. to get access again, run \
              `koshi invite` there, then `koshi join --invite` on this machine\n"
         )

@@ -327,8 +327,8 @@ fn a_mutated_length_prefix_is_refused_or_read_and_never_panics() {
     assert_eq!(binary_frame_count, 8);
 }
 
-/// The one refusal that is not [`REMOTE_REFUSED`] names this build's range,
-/// then the caller's, then the step.
+/// The refusal of a version range names this build's range, then the caller's,
+/// then the step.
 #[test]
 fn a_remote_protocol_version_refusal_names_this_builds_range_then_the_callers_then_the_step() {
     assert_eq!(
@@ -352,6 +352,25 @@ fn a_refusal_without_the_server_range_reads_as_none() {
             server_remote_protocol_versions: None,
         }
     );
+}
+
+#[test]
+fn only_a_refusal_that_says_nothing_against_the_secret_is_retryable() {
+    for (refusal_message, is_retryable) in [
+        (CONNECTION_LIMIT_MESSAGE, true),
+        (CONNECTION_NOT_SERVED_MESSAGE, true),
+        (ROUTER_RESTARTING_MESSAGE, true),
+        (REMOTE_REFUSED, false),
+        (SESSION_NOT_ANSWERING_MESSAGE, false),
+        (&format_version_refusal(1, 2), false),
+        ("", false),
+    ] {
+        assert_eq!(
+            is_retryable_refusal(refusal_message),
+            is_retryable,
+            "{refusal_message}"
+        );
+    }
 }
 
 #[test]

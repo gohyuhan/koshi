@@ -60,6 +60,9 @@
 //! [`CollectRefused`](crate::remote_wire::RemoteServerFrame::CollectRefused) with
 //! the reason, and closes the connection. The device then uses the code with a
 //! `RedeemInvite` on a new connection.
+//! [`request_invite_collect`](crate::remote_wire::request_invite_collect) is the
+//! dialling side of it, and the one dial that can accept a certificate with no
+//! fingerprint to compare.
 //!
 //! Once an [`Attach`](crate::remote_wire::RemoteClientFrame::Attach) or an
 //! [`OpenTransfer`](crate::remote_wire::RemoteClientFrame::OpenTransfer) is
@@ -83,14 +86,20 @@
 //!
 //! Every [`Refused`](crate::remote_wire::RemoteServerFrame::Refused) carries the
 //! same sentence,
-//! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but three: a remote
+//! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but five: a remote
 //! protocol range that does not overlap; an attach that arrives while the
 //! router is about to restart into a new build, which carries
 //! [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE);
-//! and an attach to a session the secret reaches that does not answer, which
+//! an attach to a session the secret reaches that does not answer, which
 //! carries
-//! [`SESSION_NOT_ANSWERING_MESSAGE`](crate::remote_wire::SESSION_NOT_ANSWERING_MESSAGE).
+//! [`SESSION_NOT_ANSWERING_MESSAGE`](crate::remote_wire::SESSION_NOT_ANSWERING_MESSAGE);
+//! a secret that the server admits while it holds as many connections as it
+//! can, which carries
+//! [`CONNECTION_LIMIT_MESSAGE`](crate::remote_wire::CONNECTION_LIMIT_MESSAGE);
+//! and a connection that the server could not check or serve, which carries
+//! [`CONNECTION_NOT_SERVED_MESSAGE`](crate::remote_wire::CONNECTION_NOT_SERVED_MESSAGE).
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +110,7 @@ use crate::error::IpcError;
 use crate::invite_code::InviteCode;
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::{CollectRefusal, InviteRefusal};
-use crate::router::SessionSelector;
+use crate::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use crate::tls::{self, ReachedTlsStream};
 use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
@@ -140,11 +149,16 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 
 /// How many connections from one address may be inside the admission window,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
-/// before the server closes the rest before their TLS handshake: 10. An
-/// admission takes out of its address's count the admitted connection and every
-/// connection that sent nothing: one still open, or one the caller closed. A
-/// connection that sent something and was not admitted stays counted until the
-/// window passes.
+/// before the server closes the rest before their TLS handshake: 10.
+///
+/// A connection whose secret, ticket or invite is accepted leaves the count of
+/// its address, and so does every connection from that address that sent
+/// nothing: one still open, or one the caller closed. That holds when the
+/// server then refuses the connection with [`CONNECTION_LIMIT_MESSAGE`], with
+/// [`ROUTER_RESTARTING_MESSAGE`], or with [`CONNECTION_NOT_SERVED_MESSAGE`]
+/// because it could not make what serves the connection. Every other connection
+/// that sent something stays counted until the window passes, one whose secret
+/// the server could not check included.
 pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;
 
 /// How many connections may be inside the server's admission window at once,
@@ -168,10 +182,40 @@ pub const MAX_ADMISSION_COUNT: usize = 64;
 /// A remote protocol range that does not overlap carries
 /// [`format_version_refusal`] instead, an attach that arrives while the
 /// router is about to restart carries
-/// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE),
-/// and an attach to a session that does not answer carries
-/// [`SESSION_NOT_ANSWERING_MESSAGE`].
+/// [`ROUTER_RESTARTING_MESSAGE`],
+/// an attach to a session that does not answer carries
+/// [`SESSION_NOT_ANSWERING_MESSAGE`], an admitted secret on a full server
+/// carries [`CONNECTION_LIMIT_MESSAGE`], and a connection that the server could
+/// not check or serve carries [`CONNECTION_NOT_SERVED_MESSAGE`].
 pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
+
+/// The sentence a caller gets when its secret is admitted and the server
+/// already holds as many remote connections as it can. A caller whose secret is
+/// not admitted gets [`REMOTE_REFUSED`] from a full server too.
+pub const CONNECTION_LIMIT_MESSAGE: &str =
+    "this server holds as many remote connections as it can; try again when one of them ends";
+
+/// The sentence a caller gets when the server could not read its grants, could
+/// not make what serves the connection, or is stopping. It says nothing about the
+/// secret.
+pub const CONNECTION_NOT_SERVED_MESSAGE: &str =
+    "this server could not check or serve the connection; try again";
+
+/// Whether `refusal_message` is a refusal that says nothing against the secret, and
+/// that the same dial may not get again: [`CONNECTION_LIMIT_MESSAGE`],
+/// [`CONNECTION_NOT_SERVED_MESSAGE`] and
+/// [`ROUTER_RESTARTING_MESSAGE`].
+///
+/// [`REMOTE_REFUSED`] gives `false`.
+#[must_use]
+pub fn is_retryable_refusal(refusal_message: &str) -> bool {
+    [
+        CONNECTION_LIMIT_MESSAGE,
+        CONNECTION_NOT_SERVED_MESSAGE,
+        ROUTER_RESTARTING_MESSAGE,
+    ]
+    .contains(&refusal_message)
+}
 
 /// The sentence an admitted caller gets when the session its Attach names,
 /// which its secret reaches, cannot be opened: the session's endpoint file
@@ -180,10 +224,7 @@ pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
 pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 
 /// The refusal a caller gets when no remote protocol version suits both ends,
-/// naming this server's range, then the caller's, then the next step. One of
-/// the three refusals that are not [`REMOTE_REFUSED`]; the others are
-/// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE) and
-/// [`SESSION_NOT_ANSWERING_MESSAGE`].
+/// naming this server's range, then the caller's, then the next step.
 ///
 /// Example — a caller speaking 2 to 2 against a build speaking 4 to 4 reads
 /// `"this server speaks remote protocol versions 4 to 4 and your koshi speaks
@@ -419,10 +460,12 @@ pub enum RemoteServerFrame {
     Refused {
         /// [`REMOTE_REFUSED`]; the sentence [`format_version_refusal`] builds
         /// when no remote protocol version suits both ends;
-        /// [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE)
-        /// for an attach that arrives while the router is about to restart; or
+        /// [`ROUTER_RESTARTING_MESSAGE`]
+        /// for an attach that arrives while the router is about to restart;
         /// [`SESSION_NOT_ANSWERING_MESSAGE`] for an attach to a session that
-        /// does not answer.
+        /// does not answer; [`CONNECTION_LIMIT_MESSAGE`] for an admitted secret
+        /// on a full server; or [`CONNECTION_NOT_SERVED_MESSAGE`] for a
+        /// connection that the server could not check or serve.
         message: String,
         /// The remote protocol version the server settled from the Hello
         /// before it refused the secret, or `None` on every other refusal.
@@ -589,6 +632,7 @@ pub fn open_remote_connection(
         mut tls_reader,
         mut tls_writer,
         reached_address,
+        certificate_fingerprint: _,
     } = tls::connect_first_tls_stream(
         server_addresses,
         expected_certificate_fingerprint,
@@ -618,6 +662,96 @@ pub fn open_remote_connection(
         frame_writer,
         opening_answer,
         reached_address,
+    })
+}
+
+/// The answer to one [`RemoteClientFrame::CollectInvite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteCollectAnswer {
+    /// The one frame the server sent.
+    pub collect_answer: RemoteServerFrame,
+    /// The address the connection reached, one of the addresses dialled.
+    pub reached_address: String,
+    /// The fingerprint of the certificate that the server presented, as 64
+    /// lowercase hex characters.
+    pub certificate_fingerprint: String,
+}
+
+/// Why a [`RemoteClientFrame::CollectInvite`] got no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum InviteCollectError {
+    /// The connection could not be opened, or it ended before the answer.
+    #[error(transparent)]
+    Dial(#[from] IpcError),
+    /// The connection left this machine from an address that is not one of its
+    /// Tailscale addresses. Nothing was sent on it.
+    #[error("the connection to {reached_address} did not go through Tailscale")]
+    NotOverTailscale {
+        /// The address the connection reached.
+        reached_address: String,
+    },
+}
+
+/// Ask the first of `server_addresses` that opens a TLS stream for the invite of
+/// this Tailscale device, and read the one frame it answers.
+///
+/// `server_addresses` holds at least one `host:port`, each with a Tailscale
+/// address of one device. `local_ip_addresses` are the Tailscale addresses of this
+/// machine. A stream that leaves from another address is closed with nothing sent
+/// on it.
+///
+/// With `None` for `expected_certificate_fingerprint`, the server can present any
+/// certificate, and the answer names the one it presented. The frame carries no
+/// secret: `previous_token_hash` is the sha256 of the secret this machine holds on
+/// the server, or `None` when it holds none.
+///
+/// `connection_timeout` bounds the dial, the frame and the answer together.
+///
+/// # Errors
+/// [`InviteCollectError::Dial`] with what [`tls::connect_first_tls_stream`] and
+/// the exchange of the two frames give, and
+/// [`InviteCollectError::NotOverTailscale`].
+pub fn request_invite_collect(
+    server_addresses: &[String],
+    expected_certificate_fingerprint: Option<&str>,
+    local_ip_addresses: &[IpAddr],
+    previous_token_hash: Option<String>,
+    connection_timeout: Duration,
+) -> Result<InviteCollectAnswer, InviteCollectError> {
+    let ReachedTlsStream {
+        mut tls_reader,
+        mut tls_writer,
+        reached_address,
+        certificate_fingerprint,
+    } = tls::connect_first_checked_tls_stream(
+        server_addresses,
+        expected_certificate_fingerprint,
+        connection_timeout,
+    )?;
+    let local_address = tls_reader
+        .try_clone_socket()
+        .and_then(|socket| socket.local_addr())
+        .map_err(|socket_error| IpcError::Transport {
+            error_detail: format!(
+                "the socket to {reached_address} did not give its address: {socket_error}"
+            ),
+        })?;
+    if !local_ip_addresses.contains(&local_address.ip().to_canonical()) {
+        return Err(InviteCollectError::NotOverTailscale { reached_address });
+    }
+    write_message(
+        &mut tls_writer,
+        &RemoteClientFrame::CollectInvite {
+            minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
+            maximum_remote_version: REMOTE_PROTOCOL_VERSION,
+            previous_token_hash,
+        },
+    )?;
+    let collect_answer = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
+    Ok(InviteCollectAnswer {
+        collect_answer,
+        reached_address,
+        certificate_fingerprint,
     })
 }
 

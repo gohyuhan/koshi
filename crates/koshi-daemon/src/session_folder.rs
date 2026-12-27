@@ -28,6 +28,7 @@ use koshi_ipc::file_service::{
 use koshi_ipc::forward_stream::StreamSocket;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_wire::is_retryable_refusal;
 use koshi_link::file_service_client::{
     dial_file_service_connection_until, FileRangeAnswer, FileServiceCallError,
     FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
@@ -223,10 +224,11 @@ pub enum SessionFolderError {
     StaleEntryId,
     /// Desk refused the call.
     Refused(FileServiceRefusal),
-    /// Desk did not answer inside the wait window, or the folder
-    /// is closed.
+    /// Desk did not answer inside the wait window, or answered only
+    /// refusals that a later dial may not get, or the folder is closed.
     Unreachable,
-    /// The server refused the dial itself. Every call after the refusal
+    /// The server refused the dial itself, with a refusal that is not
+    /// [`is_retryable_refusal`]. Every call after the refusal
     /// answers this at once, with no further dial.
     GrantRefused {
         /// The refusal sentence the server sent.
@@ -332,7 +334,8 @@ enum ConnectionSlot {
         connection: Arc<FileServiceConnection>,
         connection_generation: u64,
     },
-    /// The server refused the dial. Latched until the saved server holds
+    /// The server refused the dial, with a refusal that is not
+    /// [`is_retryable_refusal`]. Latched until the saved server holds
     /// another secret than `refused_token`, or a pending join.
     GrantRefused {
         message: String,
@@ -769,7 +772,9 @@ impl SharedSessionFolder {
                         }
                     }
                 }
-                Err(FileServiceDialError::Refused { message }) => {
+                Err(FileServiceDialError::Refused { message })
+                    if !is_retryable_refusal(&message) =>
+                {
                     *lock(&self.connection_slot) = ConnectionSlot::GrantRefused {
                         message: message.clone(),
                         refused_token: connection_token,
