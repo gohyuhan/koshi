@@ -1704,12 +1704,14 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. When a secret is admitted, its
+in 60 seconds that were not admitted. When a secret is accepted, its
 connection leaves that count, and so does every connection from that address
 that sent nothing, such as the ones a server with several addresses does not
-use. A connection that presented a wrong secret stays counted for the 60
-seconds. The connecting side cannot tell these
-cases apart, nor tell them from another program on that port that closes the
+use. The connection leaves the count too when the machine accepts the secret
+and then refuses the connection, because it holds as many remote connections as
+it can or because its koshi is about to restart. A connection that presented a
+wrong secret stays counted for the 60 seconds. The connecting side cannot tell
+these cases apart, nor tell them from another program on that port that closes the
 connection. The refusal names all of them:
 
 ```text

@@ -149,11 +149,16 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 
 /// How many connections from one address may be inside the admission window,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
-/// before the server closes the rest before their TLS handshake: 10. An
-/// admission takes out of its address's count the admitted connection and every
-/// connection that sent nothing: one still open, or one the caller closed. A
-/// connection that sent something and was not admitted stays counted until the
-/// window passes.
+/// before the server closes the rest before their TLS handshake: 10.
+///
+/// A connection whose secret, ticket or invite is accepted leaves the count of
+/// its address, and so does every connection from that address that sent
+/// nothing: one still open, or one the caller closed. That holds when the
+/// server then refuses the connection with [`CONNECTION_LIMIT_MESSAGE`], with
+/// [`ROUTER_RESTARTING_MESSAGE`], or with [`CONNECTION_NOT_SERVED_MESSAGE`]
+/// because it could not make what serves the connection. Every other connection
+/// that sent something stays counted until the window passes, one whose secret
+/// the server could not check included.
 pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;
 
 /// How many connections may be inside the server's admission window at once,

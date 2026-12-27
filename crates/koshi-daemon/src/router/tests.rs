@@ -8682,7 +8682,7 @@ fn a_machine_with_no_token_store_admits_no_remote_connection() {
             &ConnectionToken::generate(),
             caller_stream,
         ),
-        Err(AdmissionRefusal::NotServed)
+        Err(AdmissionRefusal::NotChecked)
     );
 
     assert_eq!(
@@ -10902,7 +10902,7 @@ fn admit_transfer_test_connection(
 ) -> (TransferAdmission, TcpStream) {
     let (caller_stream, served_stream) = build_loopback_connection_pair();
     let transfer_admission = remote_state
-        .admit_transfer_ticket(transfer_ticket, served_stream)
+        .admit_transfer_ticket(false, transfer_ticket, served_stream)
         .expect("the ticket is admitted");
     (transfer_admission, caller_stream)
 }
@@ -10986,7 +10986,7 @@ fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
     let (_caller_stream, served_stream) = build_loopback_connection_pair();
 
     let admission_result =
-        remote_state.admit_transfer_ticket(&ConnectionToken::generate(), served_stream);
+        remote_state.admit_transfer_ticket(false, &ConnectionToken::generate(), served_stream);
 
     assert_eq!(
         admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
@@ -11009,7 +11009,8 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
     }
     let (_caller_stream, served_stream) = build_loopback_connection_pair();
 
-    let admission_result = remote_state.admit_transfer_ticket(&transfer_ticket, served_stream);
+    let admission_result =
+        remote_state.admit_transfer_ticket(false, &transfer_ticket, served_stream);
 
     assert_eq!(
         admission_result.map(|transfer_admission| transfer_admission.remote_connection_id),
@@ -11079,6 +11080,7 @@ fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
         assert_eq!(
             remote_state
                 .admit_file_service_connection(
+                    false,
                     Some(&token_store_path),
                     connection_token,
                     build_loopback_connection_pair().0,
@@ -11101,7 +11103,7 @@ fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
         );
         assert_eq!(
             remote_state
-                .admit_transfer_ticket(&presented_ticket, build_loopback_connection_pair().0)
+                .admit_transfer_ticket(false, &presented_ticket, build_loopback_connection_pair().0)
                 .map(|transfer_admission| transfer_admission.remote_connection_id),
             Err(ticket_refusal)
         );
@@ -11131,7 +11133,7 @@ fn a_secret_is_not_called_refused_while_the_token_store_cannot_be_read() {
             &granted_token,
             build_loopback_connection_pair().0,
         ),
-        Err(AdmissionRefusal::NotServed)
+        Err(AdmissionRefusal::NotChecked)
     );
     assert_eq!(
         forward_admission_refusal(
@@ -11139,19 +11141,102 @@ fn a_secret_is_not_called_refused_while_the_token_store_cannot_be_read() {
             Some(&token_store_path),
             ForwardCredential::GrantSecret(granted_token.clone()),
         ),
-        AdmissionRefusal::NotServed
+        AdmissionRefusal::NotChecked
     );
     assert_eq!(
         remote_state
             .admit_file_service_connection(
+                false,
                 Some(&token_store_path),
                 granted_token,
                 build_loopback_connection_pair().0,
             )
             .map(|file_service_admission| file_service_admission.remote_connection_id),
-        Err(AdmissionRefusal::NotServed)
+        Err(AdmissionRefusal::NotChecked)
     );
     assert!(remote_state.admitted_remote_connections.is_empty());
+}
+
+#[test]
+fn a_pending_restart_is_named_only_to_a_caller_that_would_be_admitted() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(runtime_directory.path());
+    let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut router_sessions = RouterSessions::from_session_registry(SessionRegistry::new());
+    router_sessions.is_restart_pending = true;
+    let mut serve_admission = |admission_question: AdmissionAsk| {
+        serve_remote_admission(
+            runtime_directory.path(),
+            Some(&token_store_path),
+            &mut router_sessions,
+            &mut remote_state,
+            &build_unread_router_events_sender(),
+            admission_question,
+        );
+    };
+
+    for (presented_secret, presented_ticket, expected_refusal) in [
+        (
+            granted_token,
+            transfer_ticket,
+            AdmissionRefusal::RouterRestarting,
+        ),
+        (
+            ConnectionToken::generate(),
+            ConnectionToken::generate(),
+            AdmissionRefusal::NotAdmitted,
+        ),
+    ] {
+        let (transfer_sender, transfer_receiver) = mpsc::channel();
+        serve_admission(AdmissionAsk::AdmitTransfer {
+            transfer_ticket: presented_ticket.clone(),
+            remote_connection_stream: build_loopback_connection_pair().0,
+            response_sender: transfer_sender,
+        });
+        assert_eq!(
+            transfer_receiver
+                .try_recv()
+                .expect("the transfer is answered")
+                .map(|transfer_admission| transfer_admission.remote_connection_id),
+            Err(expected_refusal)
+        );
+        for forward_credential in [
+            ForwardCredential::GrantSecret(presented_secret.clone()),
+            ForwardCredential::TransferTicket(presented_ticket),
+        ] {
+            let (forward_sender, forward_receiver) = mpsc::channel();
+            serve_admission(AdmissionAsk::AdmitForward {
+                forward_credential,
+                forward_return: None,
+                remote_connection_stream: build_loopback_connection_pair().0,
+                response_sender: forward_sender,
+            });
+            assert_eq!(
+                forward_receiver
+                    .try_recv()
+                    .expect("the forward is answered")
+                    .map(|forward_admission| forward_admission.remote_connection_id),
+                Err(expected_refusal)
+            );
+        }
+        let (file_service_sender, file_service_receiver) = mpsc::channel();
+        serve_admission(AdmissionAsk::AdmitFileService {
+            connection_token: presented_secret,
+            remote_connection_stream: build_loopback_connection_pair().0,
+            response_sender: file_service_sender,
+        });
+        assert_eq!(
+            file_service_receiver
+                .try_recv()
+                .expect("the file service connection is answered")
+                .map(|file_service_admission| file_service_admission.remote_connection_id),
+            Err(expected_refusal)
+        );
+    }
+    assert_eq!(remote_state.admitted_remote_connections.len(), 1);
+    assert_eq!(remote_state.next_remote_connection_id, 1);
 }
 
 #[test]
@@ -11235,7 +11320,7 @@ fn an_attach_that_ends_shuts_every_transfer_connection_its_ticket_opened() {
     let (_caller_stream, served_stream) = build_loopback_connection_pair();
     assert_eq!(
         remote_state
-            .admit_transfer_ticket(&transfer_ticket, served_stream)
+            .admit_transfer_ticket(false, &transfer_ticket, served_stream)
             .map(|transfer_admission| transfer_admission.remote_connection_id),
         Err(AdmissionRefusal::NotAdmitted),
         "the ended attach's ticket admits nothing more"
@@ -11354,6 +11439,7 @@ fn forward_admission_refusal(
     forward_credential: ForwardCredential,
 ) -> AdmissionRefusal {
     match remote_state.admit_forward_connection(
+        false,
         token_store_path,
         forward_credential,
         None,
@@ -11403,6 +11489,7 @@ fn a_forward_admission_with_a_whole_machine_secret_registers_a_forward_connectio
 
     let forward_admission = remote_state
         .admit_forward_connection(
+            false,
             Some(&token_store_path),
             ForwardCredential::GrantSecret(granted_token.clone()),
             None,
@@ -11443,6 +11530,7 @@ fn a_return_with_a_token_no_entry_holds_is_a_first_dial() {
 
     let forward_admission = remote_state
         .admit_forward_connection(
+            false,
             Some(&token_store_path),
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
@@ -11479,6 +11567,7 @@ fn a_return_with_an_away_token_takes_that_engine_back() {
 
     let forward_admission = remote_state
         .admit_forward_connection(
+            false,
             Some(&token_store_path),
             ForwardCredential::GrantSecret(granted_token),
             Some(ForwardReturn {
@@ -11522,6 +11611,7 @@ fn a_ticket_of_an_ended_attach_is_refused_and_a_forward_survives_its_attach() {
 
     let forward_admission = remote_state
         .admit_forward_connection(
+            false,
             None,
             ForwardCredential::TransferTicket(transfer_ticket.clone()),
             None,
@@ -11642,6 +11732,7 @@ fn admit_forward_with_return(
 ) -> ForwardAdmission {
     remote_state
         .admit_forward_connection(
+            false,
             Some(token_store_path),
             ForwardCredential::GrantSecret(granted_token.clone()),
             presented_resume_token.map(|forward_resume_token| ForwardReturn {

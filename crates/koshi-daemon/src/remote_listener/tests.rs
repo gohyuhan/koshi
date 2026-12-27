@@ -57,7 +57,7 @@ fn an_address_inside_its_limit_is_served_every_time() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
             },
             "attempt {attempt_index} of {MAX_UNADMITTED_ATTEMPT_COUNT} is inside the limit"
         );
@@ -75,7 +75,7 @@ fn crossing_the_limit_is_logged_once_and_then_dropped_in_silence() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
             }
         );
     }
@@ -105,7 +105,7 @@ fn a_window_that_has_passed_lets_the_same_address_back_in() {
                 .decide_attempt(build_test_caller_ip_address(1), window_started_at),
             PeerAddressAttemptDecision::Serve {
                 window_started_at,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
             }
         );
     }
@@ -129,7 +129,7 @@ fn a_window_that_has_passed_lets_the_same_address_back_in() {
         peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), after_window_end),
         PeerAddressAttemptDecision::Serve {
             window_started_at: after_window_end,
-            admitted_connection_count: 0,
+            verified_connection_count: 0,
         }
     );
 }
@@ -144,7 +144,7 @@ fn each_address_is_counted_on_its_own() {
             peer_address_rate_table.decide_attempt(build_test_caller_ip_address(1), current_time),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
             }
         );
     }
@@ -158,7 +158,7 @@ fn each_address_is_counted_on_its_own() {
         peer_address_rate_table.decide_attempt(build_test_caller_ip_address(2), current_time),
         PeerAddressAttemptDecision::Serve {
             window_started_at: current_time,
-            admitted_connection_count: 0,
+            verified_connection_count: 0,
         }
     );
 }
@@ -257,7 +257,7 @@ fn serve_test_attempt(
         .decide_attempt(peer_ip_address, current_time);
     let PeerAddressAttemptDecision::Serve {
         window_started_at,
-        admitted_connection_count,
+        verified_connection_count,
     } = attempt_decision
     else {
         panic!("the address is inside its limit, and the table answered {attempt_decision:?}");
@@ -266,7 +266,7 @@ fn serve_test_attempt(
         peer_address_rate_table: Arc::clone(peer_address_rate_table),
         peer_ip_address,
         window_started_at,
-        admitted_connection_count,
+        verified_connection_count,
     }
 }
 
@@ -306,7 +306,7 @@ fn an_admission_takes_out_itself_and_the_silent_connections_and_leaves_the_faile
     );
 
     admitted_attempt.mark_failed();
-    admitted_attempt.record_admission();
+    admitted_attempt.record_verified_caller();
 
     assert_eq!(
         get_attempt_counts(&peer_address_rate_table, peer_ip_address),
@@ -324,7 +324,7 @@ fn a_connection_served_before_an_admission_that_fails_after_it_is_counted_once()
     let attempt_that_fails_later = serve_attempt();
     let admitted_attempt = serve_attempt();
     admitted_attempt.mark_failed();
-    admitted_attempt.record_admission();
+    admitted_attempt.record_verified_caller();
     serve_attempt();
 
     attempt_that_fails_later.mark_failed();
@@ -362,14 +362,14 @@ fn silent_and_failed_connections_reach_the_limit_together_and_a_dropped_one_is_n
         assert_eq!(decide_attempt(), PeerAddressAttemptDecision::DropInSilence);
     }
 
-    admitted_attempt.record_admission();
+    admitted_attempt.record_verified_caller();
 
     for attempt_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT - 4 {
         assert_eq!(
             decide_attempt(),
             PeerAddressAttemptDecision::Serve {
                 window_started_at: current_time,
-                admitted_connection_count: 1,
+                verified_connection_count: 1,
             },
             "attempt {attempt_index} after the admission"
         );
@@ -408,7 +408,7 @@ fn a_connection_counted_in_a_window_that_has_passed_changes_nothing_in_the_next_
     serve_next_window_attempt().mark_failed();
 
     failed_attempt.mark_failed();
-    admitted_attempt.record_admission();
+    admitted_attempt.record_verified_caller();
 
     assert_eq!(
         get_attempt_counts(&peer_address_rate_table, peer_ip_address),
@@ -422,7 +422,7 @@ fn a_failure_and_an_admission_of_an_address_the_table_does_not_hold_change_nothi
     let current_time = Instant::now();
 
     peer_address_rate_table.mark_attempt_failed(build_test_caller_ip_address(1), current_time, 0);
-    peer_address_rate_table.record_admission(build_test_caller_ip_address(1), current_time);
+    peer_address_rate_table.record_verified_caller(build_test_caller_ip_address(1), current_time);
 
     assert_eq!(peer_address_rate_table.window_by_peer_ip_address.len(), 0);
 }
@@ -580,7 +580,7 @@ fn an_address_whose_window_is_exactly_over_starts_a_fresh_one() {
                 .decide_attempt(build_test_caller_ip_address(1), window_started_at),
             PeerAddressAttemptDecision::Serve {
                 window_started_at,
-                admitted_connection_count: 0,
+                verified_connection_count: 0,
             }
         );
     }
@@ -604,7 +604,7 @@ fn an_address_whose_window_is_exactly_over_starts_a_fresh_one() {
         ),
         PeerAddressAttemptDecision::Serve {
             window_started_at: window_started_at + RATE_WINDOW_DURATION,
-            admitted_connection_count: 0,
+            verified_connection_count: 0,
         },
         "at exactly {RATE_WINDOW_DURATION:?} the window is over"
     );
@@ -1817,12 +1817,23 @@ mod admission_answers {
     /// [`spawn_test_admission_dispatcher`] starts for `should_admit_connection`.
     /// The program file the accept loop watches does not exist.
     fn start_test_remote_accept_loop(should_admit_connection: bool) -> TestRemoteListener {
+        start_test_remote_accept_loop_with_dispatcher(spawn_test_admission_dispatcher(
+            should_admit_connection,
+        ))
+    }
+
+    /// Serve every TLS connection on loopback with the real
+    /// [`run_remote_accept_loop`] and the dispatcher that reads what
+    /// `dispatcher_events_sender` sends. The program file the accept loop
+    /// watches does not exist.
+    fn start_test_remote_accept_loop_with_dispatcher(
+        dispatcher_events_sender: Sender<RouterEvent>,
+    ) -> TestRemoteListener {
         let (listener, tls_config, certificate_fingerprint) = bind_test_tls_listener();
         let remote_listen_address = listener
             .local_addr()
             .expect("read the bound address")
             .to_string();
-        let dispatcher_events_sender = spawn_test_admission_dispatcher(should_admit_connection);
         let program_directory = build_test_runtime_directory();
         let executable_watch = Arc::new(ExecutableWatch::from_executable_path(
             program_directory.path().join("koshi-that-is-not-there"),
@@ -1969,9 +1980,10 @@ mod admission_answers {
         dispatcher_events_sender
     }
 
-    #[test]
-    fn every_opening_frame_gets_the_sentence_of_its_refusal() {
-        let opening_frames = [
+    /// The four opening frames that ask for an admission: a Hello, a
+    /// `TransferHello`, a `ForwardHello` and a `FileServiceHello`.
+    fn build_admission_opening_frames() -> [RemoteClientFrame; 4] {
+        [
             build_remote_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "secret"),
             build_transfer_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "ticket"),
             build_forward_hello(REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, "secret"),
@@ -1980,7 +1992,101 @@ mod admission_answers {
                 maximum_remote_version: REMOTE_PROTOCOL_VERSION,
                 connection_token: ConnectionToken::from_secret("secret"),
             },
-        ];
+        ]
+    }
+
+    /// Dial `test_remote_listener` with `opening_frame` and check that the
+    /// connection is closed in its TLS handshake.
+    fn assert_dial_is_dropped(
+        test_remote_listener: &TestRemoteListener,
+        opening_frame: &RemoteClientFrame,
+    ) {
+        let dropped_dial_error = remote_wire::open_remote_connection(
+            std::slice::from_ref(&test_remote_listener.remote_listen_address),
+            &test_remote_listener.certificate_fingerprint,
+            opening_frame,
+            REMOTE_DIAL_TIMEOUT_DURATION,
+            None,
+            None,
+            || {},
+        )
+        .expect_err("the dial past the limit gets no answer");
+        let IpcError::TlsHandshakeClosed { server_address } = dropped_dial_error else {
+            panic!("the dial past the limit is closed in its handshake: {dropped_dial_error:?}");
+        };
+        assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
+    #[test]
+    fn verified_callers_that_are_refused_never_use_up_an_address_limit() {
+        for (admission_refusal, message) in [
+            (
+                AdmissionRefusal::ConnectionLimitReached,
+                CONNECTION_LIMIT_MESSAGE,
+            ),
+            (AdmissionRefusal::NotServed, CONNECTION_NOT_SERVED_MESSAGE),
+            (
+                AdmissionRefusal::RouterRestarting,
+                ROUTER_RESTARTING_MESSAGE,
+            ),
+        ] {
+            for opening_frame in &build_admission_opening_frames() {
+                let refusing_listener = start_test_remote_accept_loop_with_dispatcher(
+                    spawn_refusing_test_dispatcher(Some(admission_refusal)),
+                );
+                for dial_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT + 1 {
+                    assert_eq!(
+                        request_test_remote_listener(&refusing_listener, opening_frame),
+                        RemoteServerFrame::Refused {
+                            message: message.to_string(),
+                            remote_protocol_version: None,
+                            server_remote_protocol_versions: None,
+                        },
+                        "dial {dial_index} for {admission_refusal:?} with {opening_frame:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn callers_that_are_not_verified_use_up_an_address_limit() {
+        for (admission_refusal, message, remote_protocol_version) in [
+            (
+                Some(AdmissionRefusal::NotAdmitted),
+                REMOTE_REFUSED,
+                Some(REMOTE_PROTOCOL_VERSION),
+            ),
+            (
+                Some(AdmissionRefusal::NotChecked),
+                CONNECTION_NOT_SERVED_MESSAGE,
+                None,
+            ),
+            (None, CONNECTION_NOT_SERVED_MESSAGE, None),
+        ] {
+            for opening_frame in &build_admission_opening_frames() {
+                let refusing_listener = start_test_remote_accept_loop_with_dispatcher(
+                    spawn_refusing_test_dispatcher(admission_refusal),
+                );
+                for dial_index in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
+                    assert_eq!(
+                        request_test_remote_listener(&refusing_listener, opening_frame),
+                        RemoteServerFrame::Refused {
+                            message: message.to_string(),
+                            remote_protocol_version,
+                            server_remote_protocol_versions: None,
+                        },
+                        "dial {dial_index} for {admission_refusal:?} with {opening_frame:?}"
+                    );
+                }
+                assert_dial_is_dropped(&refusing_listener, opening_frame);
+            }
+        }
+    }
+
+    #[test]
+    fn every_opening_frame_gets_the_sentence_of_its_refusal() {
+        let opening_frames = build_admission_opening_frames();
         for (admission_refusal, message, remote_protocol_version) in [
             (
                 Some(AdmissionRefusal::NotAdmitted),
@@ -1990,6 +2096,11 @@ mod admission_answers {
             (
                 Some(AdmissionRefusal::ConnectionLimitReached),
                 CONNECTION_LIMIT_MESSAGE,
+                None,
+            ),
+            (
+                Some(AdmissionRefusal::NotChecked),
+                CONNECTION_NOT_SERVED_MESSAGE,
                 None,
             ),
             (
@@ -2895,20 +3006,7 @@ mod admission_answers {
                 "dial {dial_index} is answered"
             );
         }
-        let dropped_dial_error = remote_wire::open_remote_connection(
-            std::slice::from_ref(&refusing_listener.remote_listen_address),
-            &refusing_listener.certificate_fingerprint,
-            &redeem_invite_frame,
-            REMOTE_DIAL_TIMEOUT_DURATION,
-            None,
-            None,
-            || {},
-        )
-        .expect_err("the dial past the limit gets no answer");
-        let IpcError::TlsHandshakeClosed { server_address } = dropped_dial_error else {
-            panic!("the dial past the limit is closed in its handshake: {dropped_dial_error:?}");
-        };
-        assert_eq!(server_address, refusing_listener.remote_listen_address);
+        assert_dial_is_dropped(&refusing_listener, &redeem_invite_frame);
     }
 
     /// The collect of an invite naming the remote protocol version
@@ -3004,20 +3102,7 @@ mod admission_answers {
                 "dial {dial_index} is answered"
             );
         }
-        let dropped_dial_error = remote_wire::open_remote_connection(
-            std::slice::from_ref(&test_remote_listener.remote_listen_address),
-            &test_remote_listener.certificate_fingerprint,
-            &collect_invite_frame,
-            REMOTE_DIAL_TIMEOUT_DURATION,
-            None,
-            None,
-            || {},
-        )
-        .expect_err("the dial past the limit gets no answer");
-        let IpcError::TlsHandshakeClosed { server_address } = dropped_dial_error else {
-            panic!("the dial past the limit is closed in its handshake: {dropped_dial_error:?}");
-        };
-        assert_eq!(server_address, test_remote_listener.remote_listen_address);
+        assert_dial_is_dropped(&test_remote_listener, &collect_invite_frame);
     }
 
     #[test]

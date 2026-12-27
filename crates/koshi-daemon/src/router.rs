@@ -1122,13 +1122,17 @@ impl RemoteState {
         })
     }
 
-    /// Whether one more connection can register.
+    /// Whether the connection of a verified caller can register.
     ///
     /// # Errors
+    /// [`AdmissionRefusal::RouterRestarting`] with `is_restart_pending`.
     /// [`AdmissionRefusal::ConnectionLimitReached`] while the router holds
     /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`] connections. The log gets a warning when
     /// `full_capacity_warning` allows one.
-    fn check_connection_limit(&mut self) -> Result<(), AdmissionRefusal> {
+    fn check_can_register(&mut self, is_restart_pending: bool) -> Result<(), AdmissionRefusal> {
+        if is_restart_pending {
+            return Err(AdmissionRefusal::RouterRestarting);
+        }
         if self.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
             return Ok(());
         }
@@ -1153,21 +1157,22 @@ impl RemoteState {
     /// ([`TokenUseWriter::record_token_use`]). A refused secret records no use.
     ///
     /// # Errors
-    /// [`AdmissionRefusal::NotServed`] for a store that cannot be read, with the
+    /// [`AdmissionRefusal::NotChecked`] for a store that cannot be read, with the
     /// reason in the log. [`AdmissionRefusal::NotAdmitted`] for a secret that
-    /// reaches no grant. What [`Self::check_connection_limit`] gives for a secret
-    /// that reaches one.
+    /// reaches no grant. What [`Self::check_can_register`] gives with
+    /// `is_restart_pending` for a secret that reaches one.
     fn admit_grant_secret(
         &mut self,
         token_store_path: Option<&Path>,
         connection_token: &ConnectionToken,
         is_whole_machine_required: bool,
+        is_restart_pending: bool,
     ) -> Result<(String, AdmittedGrant), AdmissionRefusal> {
         let token_store = require_token_store_path(token_store_path)
             .and_then(load_token_store)
             .map_err(|refusal_result| {
                 tracing::warn!(?refusal_result, "a remote secret could not be checked");
-                AdmissionRefusal::NotServed
+                AdmissionRefusal::NotChecked
             })?;
         let used_at = SystemTime::now();
         let admitted_grant = token_store
@@ -1176,7 +1181,7 @@ impl RemoteState {
                 !is_whole_machine_required || admitted_grant.token_scope == TokenScope::HostWide
             })
             .ok_or(AdmissionRefusal::NotAdmitted)?;
-        self.check_connection_limit()?;
+        self.check_can_register(is_restart_pending)?;
         let token_hash = hash_connection_token(connection_token);
         if let Some(token_use_writer) = &self.token_use_writer {
             token_use_writer.record_token_use(token_hash.clone(), used_at);
@@ -1195,9 +1200,11 @@ impl RemoteState {
     ///
     /// # Errors
     /// [`AdmissionRefusal::NotAdmitted`] when no live attach holds the ticket, and
-    /// what [`Self::check_connection_limit`] gives for a ticket that one holds.
+    /// what [`Self::check_can_register`] gives with `is_restart_pending` for a
+    /// ticket that one holds.
     fn admit_transfer_ticket(
         &mut self,
+        is_restart_pending: bool,
         transfer_ticket: &ConnectionToken,
         remote_connection_stream: TcpStream,
     ) -> Result<TransferAdmission, AdmissionRefusal> {
@@ -1219,7 +1226,7 @@ impl RemoteState {
         let has_whole_machine_grant = ticket_attach.has_whole_machine_grant;
         let grant_expires_at = ticket_attach.grant_expires_at;
         let ticket_attach_connection_id = ticket_attach.remote_connection_id;
-        self.check_connection_limit()?;
+        self.check_can_register(is_restart_pending)?;
         let (connection_role, transfer_place_wait) =
             self.assign_transfer_role(&token_hash, Some(ticket_attach_connection_id));
         let remote_connection_id = self.next_remote_connection_id;
@@ -1267,10 +1274,12 @@ impl RemoteState {
     /// # Errors
     /// What [`Self::admit_grant_secret`] gives for a grant secret.
     /// [`AdmissionRefusal::NotAdmitted`] for a ticket that reaches nothing the
-    /// router admits, what [`Self::check_connection_limit`] gives for one that
-    /// does, and [`AdmissionRefusal::NotServed`] when no engine could be made.
+    /// router admits, what [`Self::check_can_register`] gives with
+    /// `is_restart_pending` for one that does, and
+    /// [`AdmissionRefusal::NotServed`] when no engine could be made.
     fn admit_forward_connection(
         &mut self,
+        is_restart_pending: bool,
         token_store_path: Option<&Path>,
         forward_credential: ForwardCredential,
         forward_return: Option<ForwardReturn>,
@@ -1278,8 +1287,12 @@ impl RemoteState {
     ) -> Result<ForwardAdmission, AdmissionRefusal> {
         let (grant_token_hash, granted_identity, grant_expires_at) = match &forward_credential {
             ForwardCredential::GrantSecret(connection_token) => {
-                let (grant_token_hash, admitted_grant) =
-                    self.admit_grant_secret(token_store_path, connection_token, true)?;
+                let (grant_token_hash, admitted_grant) = self.admit_grant_secret(
+                    token_store_path,
+                    connection_token,
+                    true,
+                    is_restart_pending,
+                )?;
                 (
                     grant_token_hash,
                     sanitize_client_label(&admitted_grant.granted_identity),
@@ -1308,7 +1321,7 @@ impl RemoteState {
                     ticket_attach.granted_identity.clone(),
                     ticket_attach.grant_expires_at,
                 );
-                self.check_connection_limit()?;
+                self.check_can_register(is_restart_pending)?;
                 granted
             }
         };
@@ -1445,16 +1458,21 @@ impl RemoteState {
     /// place.
     ///
     /// # Errors
-    /// What [`Self::admit_grant_secret`] gives, and
+    /// What [`Self::admit_grant_secret`] gives with `is_restart_pending`, and
     /// [`AdmissionRefusal::NotServed`] when no engine could be made.
     fn admit_file_service_connection(
         &mut self,
+        is_restart_pending: bool,
         token_store_path: Option<&Path>,
         connection_token: ConnectionToken,
         remote_connection_stream: TcpStream,
     ) -> Result<FileServiceAdmission, AdmissionRefusal> {
-        let (grant_token_hash, admitted_grant) =
-            self.admit_grant_secret(token_store_path, &connection_token, true)?;
+        let (grant_token_hash, admitted_grant) = self.admit_grant_secret(
+            token_store_path,
+            &connection_token,
+            true,
+            is_restart_pending,
+        )?;
         let standing_connection_ids: Vec<u64> = self
             .admitted_remote_connections
             .iter()
@@ -3803,13 +3821,11 @@ fn serve_remote_admission(
             remote_connection_stream,
             response_sender,
         } => {
-            if router_sessions.is_restart_pending {
-                let _ = response_sender.send(Err(AdmissionRefusal::RouterRestarting));
-                return;
-            }
-            let _ = response_sender.send(
-                remote_state.admit_transfer_ticket(&transfer_ticket, remote_connection_stream),
-            );
+            let _ = response_sender.send(remote_state.admit_transfer_ticket(
+                router_sessions.is_restart_pending,
+                &transfer_ticket,
+                remote_connection_stream,
+            ));
         }
         AdmissionAsk::AdmitForward {
             forward_credential,
@@ -3817,11 +3833,8 @@ fn serve_remote_admission(
             remote_connection_stream,
             response_sender,
         } => {
-            if router_sessions.is_restart_pending {
-                let _ = response_sender.send(Err(AdmissionRefusal::RouterRestarting));
-                return;
-            }
             let _ = response_sender.send(remote_state.admit_forward_connection(
+                router_sessions.is_restart_pending,
                 token_store_path,
                 forward_credential,
                 forward_return,
@@ -3833,11 +3846,8 @@ fn serve_remote_admission(
             remote_connection_stream,
             response_sender,
         } => {
-            if router_sessions.is_restart_pending {
-                let _ = response_sender.send(Err(AdmissionRefusal::RouterRestarting));
-                return;
-            }
             let _ = response_sender.send(remote_state.admit_file_service_connection(
+                router_sessions.is_restart_pending,
                 token_store_path,
                 connection_token,
                 remote_connection_stream,
@@ -3945,7 +3955,8 @@ fn serve_remote_admission(
 /// dropped when the listener reports the connection ended.
 ///
 /// # Errors
-/// What [`RemoteState::admit_grant_secret`] gives.
+/// What [`RemoteState::admit_grant_secret`] gives with no restart pending: a
+/// secret is admitted while a restart waits.
 fn admit_remote_token(
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
@@ -3953,7 +3964,7 @@ fn admit_remote_token(
     remote_connection_stream: TcpStream,
 ) -> Result<RemoteConnectionAdmission, AdmissionRefusal> {
     let (token_hash, admitted_grant) =
-        remote_state.admit_grant_secret(token_store_path, connection_token, false)?;
+        remote_state.admit_grant_secret(token_store_path, connection_token, false, false)?;
     let remote_connection_id = remote_state.next_remote_connection_id;
     remote_state.next_remote_connection_id += 1;
     let granted_identity = sanitize_client_label(&admitted_grant.granted_identity);
