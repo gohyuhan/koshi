@@ -1129,59 +1129,45 @@ fn two_hard_links_count_as_two_files_and_a_saved_address_reaches_only_one() {
 }
 
 #[test]
-fn the_router_is_on_the_named_address_by_what_it_listens_on_or_read_when_it_started() {
+fn the_router_is_on_the_named_address_by_the_address_of_its_port() {
     let address_setting = build_address_setting("127.0.0.1:7654");
-    for (remote_listen_setting, router_listen_text, is_listening, is_match) in [
-        (RemoteListenSetting::Unset, None, false, true),
-        (address_setting.clone(), Some("127.0.0.1:7654"), true, true),
+    for (remote_listen_setting, router_listen_text, is_match) in [
+        (RemoteListenSetting::Unset, None, true),
+        (address_setting.clone(), Some("127.0.0.1:7654"), true),
+        (address_setting.clone(), Some("127.0.0.1:0"), false),
         (
             build_address_setting("127.0.0.1:0"),
             Some("127.0.0.1:49152"),
-            true,
             true,
         ),
         (
             build_address_setting("127.0.0.1:0"),
             Some("127.0.0.1:0"),
-            false,
             true,
-        ),
-        (
-            build_address_setting("127.0.0.1:0"),
-            Some("127.0.0.1:7654"),
-            false,
-            false,
         ),
         (
             build_address_setting("[fe80::1%3]:7654"),
             Some("[fe80::1%2]:7654"),
-            true,
             false,
         ),
-        (address_setting, None, false, false),
-        (
-            RemoteListenSetting::Unset,
-            Some("127.0.0.1:7654"),
-            true,
-            false,
-        ),
-        (build_invalid_setting(), Some("127.0.0.1:7654"), true, false),
-        (build_invalid_setting(), None, false, false),
+        (address_setting, None, false),
+        (RemoteListenSetting::Unset, Some("127.0.0.1:7654"), false),
+        (build_invalid_setting(), Some("127.0.0.1:7654"), false),
+        (build_invalid_setting(), None, false),
     ] {
         assert_eq!(
             is_router_on_named_address(
                 &remote_listen_setting,
-                router_listen_text.map(parse_listen_address),
-                is_listening
+                router_listen_text.map(parse_listen_address)
             ),
             is_match,
-            "{remote_listen_setting:?}, {router_listen_text:?}, listening {is_listening}"
+            "{remote_listen_setting:?}, {router_listen_text:?}"
         );
     }
 }
 
 #[test]
-fn a_mismatch_fact_says_what_the_router_listens_on_or_read_when_it_started() {
+fn a_mismatch_fact_says_what_the_router_listens_on_or_has() {
     let router_listen_address = Some(parse_listen_address("127.0.0.1:7654"));
     let file_changed = ConfigMismatch::FileChanged {
         config_file_path: PathBuf::from("router-config/koshi.kdl"),
@@ -1205,8 +1191,8 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_read_when_it_started() {
         (
             &file_changed,
             false,
-            "router-config/koshi.kdl names no remote listen address, and the running router read \
-             the remote listen address 127.0.0.1:7654 from it when it started",
+            "router-config/koshi.kdl names no remote listen address, and the running router has \
+             the remote listen address 127.0.0.1:7654",
         ),
         (
             &unnamed_router_file,
@@ -1218,8 +1204,8 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_read_when_it_started() {
         (
             &unnamed_router_file,
             false,
-            "the running router does not name the koshi.kdl it reads, and read the remote listen \
-             address 127.0.0.1:7654 when it started; this koshi reads koshi-config/koshi.kdl, \
+            "the running router does not name the koshi.kdl it reads, and has the remote listen \
+             address 127.0.0.1:7654; this koshi reads koshi-config/koshi.kdl, \
              which names no remote listen address",
         ),
         (

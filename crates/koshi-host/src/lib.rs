@@ -1,6 +1,7 @@
 //! What koshi reads from the machine it runs on, the processes it starts there,
 //! and the signals it sends to the processes running there.
 //!
+//! [`address_watch`] follows one network address and tells when it changes.
 //! [`process_tree`] reads the running processes and stops them.
 //! [`host_addresses`] reads the network addresses another machine can connect
 //! to. [`program_path`] reads the path of the koshi program this process runs.
@@ -12,6 +13,7 @@
 //! user may run a file. On Windows, `standard_handles` keeps the standard
 //! handles of this process from passing to a child process by inheritance.
 
+pub mod address_watch;
 pub mod clipboard_reader;
 #[cfg(unix)]
 pub mod clipboard_tool;

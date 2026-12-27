@@ -314,26 +314,25 @@ fn resolve_real_config_path(config_file_path: &Path) -> PathBuf {
 }
 
 /// The facts behind `config_mismatch`, with no step and no closing period.
-/// `router_listen_address` is the address the running router listens on while
-/// `is_listening` holds, and else the one it read when it started.
+/// `router_listen_address` is the address of the running router's port, which is
+/// open while `is_listening` holds.
 ///
 /// - [`ConfigMismatch::FileChanged`]: `<path> <setting>, and the running
-///   router listens on <address>`, or `and the running router read
-///   <router address> from it when it started` while nothing listens.
+///   router listens on <router address>`, or `and the running router has
+///   <router address>` while nothing listens.
 /// - [`ConfigMismatch::UnnamedRouterFile`]: `the running router does not name
-///   the koshi.kdl it reads, and listens on <address>`, or `and read <router
-///   address> when it started` while nothing listens, then `; this koshi reads
-///   <path>, which <setting>`, or `; this koshi reads no koshi.kdl`.
+///   the koshi.kdl it reads, and listens on <router address>`, or `and has
+///   <router address>` while nothing listens, then `; this koshi reads <path>,
+///   which <setting>`, or `; this koshi reads no koshi.kdl`.
 ///
 /// `<setting>` is `names the remote listen address <address>`, `names no remote
 /// listen address`, or `gives no remote listen address that can be used:
 /// <config error>`.
 ///
 /// Example: `FileChanged` for `/home/user/.config/koshi/koshi.kdl` naming
-/// `127.0.0.1:7654`, and a router that read none, gives
+/// `127.0.0.1:7654`, and a router that has none, gives
 /// `/home/user/.config/koshi/koshi.kdl names the remote listen address
-/// 127.0.0.1:7654, and the running router read no remote listen address from
-/// it when it started`.
+/// 127.0.0.1:7654, and the running router has no remote listen address`.
 #[must_use]
 pub fn render_config_mismatch_fact(
     config_mismatch: &ConfigMismatch,
@@ -358,7 +357,7 @@ pub fn render_config_mismatch_fact(
             let router_fact = if is_listening {
                 format!("listens on {router_address_description}")
             } else {
-                format!("read {router_address_description} when it started")
+                format!("has {router_address_description}")
             };
             let config_file_description = match config_file_path {
                 Some(config_file_path) => format!(
@@ -387,7 +386,7 @@ fn render_file_changed_fact(
     let router_fact = if is_listening {
         format!("listens on {router_address_description}")
     } else {
-        format!("read {router_address_description} from it when it started")
+        format!("has {router_address_description}")
     };
     format!(
         "{} {}, and the running router {router_fact}",

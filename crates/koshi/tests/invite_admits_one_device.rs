@@ -168,7 +168,7 @@ impl InviteScene {
             RouterResult::RemoteStatus {
                 certificate_fingerprint: Some(certificate_fingerprint),
                 ..
-            } => certificate_fingerprint,
+            } => certificate_fingerprint.into(),
             unexpected_router_result => panic!("no port is open: {unexpected_router_result:?}"),
         }
     }

@@ -94,6 +94,8 @@ fn build_remote_access_status(remote_connection_count: usize) -> RemoteAccessSta
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
         is_remote_access_enabled: true,
         is_listening: true,
+        closed_reason: None,
+        address_watch_error: None,
         certificate_fingerprint: Some("a".repeat(64)),
         remote_connection_count,
     }
@@ -1358,8 +1360,8 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "{} names the remote listen address 127.0.0.1:7654, and the running router read \
-                 no remote listen address from it when it started",
+                "{} names the remote listen address 127.0.0.1:7654, and the running router has \
+                 no remote listen address",
                 build_router_config_file_path().display()
             ),
             help: Some("run: koshi invite".to_string()),
@@ -1518,6 +1520,76 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             reason: "remote access is on, and nothing is listening on 127.0.0.1:7654: the router \
                      could not open it when it started"
                 .to_string(),
+            help: Some("run: koshi invite".to_string()),
+            detail: None,
+        }
+    );
+
+    // The router gives the reason of a closed port, and of a port that does not
+    // follow its address.
+    let absent_help = "turn on the network that has this address. Tailscale in userspace mode \
+                       never gives it to the machine; then set remote-listen to 127.0.0.1:7654 \
+                       and run: koshi invite";
+    let watch_error = "Too many open files (os error 24)";
+    for (closed_reason, address_watch_error, expected_reason, expected_help) in [
+        (
+            RemotePortClosedReason::AddressAbsent,
+            None,
+            "127.0.0.1 is not an address of this machine now; the port opens when it is",
+            absent_help,
+        ),
+        (
+            RemotePortClosedReason::AddressAbsent,
+            Some(watch_error),
+            "127.0.0.1 is not an address of this machine now, and the port does not follow it: \
+             Too many open files (os error 24)",
+            "turn on the network that has this address, then run: koshi invite",
+        ),
+        (
+            RemotePortClosedReason::AddressNotNamed,
+            None,
+            "the koshi.kdl of the router does not name 127.0.0.1:7654 now",
+            "run: koshi invite",
+        ),
+        (
+            RemotePortClosedReason::OpenFailed {
+                open_error: "Address already in use (os error 48)".to_string(),
+            },
+            None,
+            "the remote listener could not open 127.0.0.1:7654: Address already in use (os error \
+             48)",
+            "fix that, then run: koshi invite",
+        ),
+    ] {
+        let mut closed_status = build_remote_access_status(0);
+        closed_status.is_listening = false;
+        closed_status.certificate_fingerprint = None;
+        closed_status.closed_reason = Some(closed_reason);
+        closed_status.address_watch_error = address_watch_error.map(str::to_string);
+        doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(closed_status);
+        assert_eq!(
+            check_remote_listener(&doctor_context),
+            DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: expected_reason.to_string(),
+                help: Some(expected_help.to_string()),
+                detail: None,
+            }
+        );
+    }
+
+    let mut unfollowed_status = build_remote_access_status(0);
+    unfollowed_status.address_watch_error = Some(watch_error.to_string());
+    doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(unfollowed_status);
+    assert_eq!(
+        check_remote_listener(&doctor_context),
+        DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: format!(
+                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; the \
+                 port does not follow its address: Too many open files (os error 24)",
+                "a".repeat(64)
+            ),
             help: Some("run: koshi invite".to_string()),
             detail: None,
         }

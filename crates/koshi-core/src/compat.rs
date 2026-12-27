@@ -131,11 +131,13 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `v0.5.0` router leaves it out, and a `v0.5.0` caller ignores it.
 ///
 /// The `RemoteStatus` answer carries `remote_listen_address`: the address of
-/// the open remote listener, and with none open the one the router read when it
-/// started. A router speaking 3 always names the one it read, which is where
+/// the open remote listener, and with none open the one the port opens on. A
+/// router speaking 3 always names the one it read, which is where
 /// its listener is. The answer also carries `config_file_path`: the `koshi.kdl`
 /// the answering router read when it started. A `v0.5.0` router leaves it out,
-/// which reads as `None`, and a `v0.5.0` caller ignores it.
+/// which reads as `None`, and a `v0.5.0` caller ignores it. `closed_reason`
+/// says why the port is closed, and `address_watch_error` why the port does not
+/// follow its address. A router that leaves them out reads as `None`.
 ///
 /// A request the router reads and refuses, other than one naming a session it
 /// does not have, is answered with the `RequestFailed` code. A `v0.5.0-pr.1`

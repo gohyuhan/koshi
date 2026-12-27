@@ -514,7 +514,9 @@ fn build_remote_status_result(remote_connection_count: usize) -> RouterResult {
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
         is_remote_access_enabled: true,
         is_listening: true,
-        certificate_fingerprint: Some("aa".repeat(32)),
+        closed_reason: None,
+        address_watch_error: None,
+        certificate_fingerprint: Some("aa".repeat(32).into()),
         remote_connection_count,
     }
 }
@@ -527,6 +529,8 @@ fn build_expected_remote_access_status(remote_connection_count: usize) -> Remote
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
         is_remote_access_enabled: true,
         is_listening: true,
+        closed_reason: None,
+        address_watch_error: None,
         certificate_fingerprint: Some("aa".repeat(32)),
         remote_connection_count,
     }

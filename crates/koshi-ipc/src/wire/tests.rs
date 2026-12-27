@@ -957,6 +957,8 @@ fn sample_router_results() -> Vec<RouterResult> {
             config_file_path: None,
             is_remote_access_enabled: false,
             is_listening: false,
+            closed_reason: None,
+            address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
         },

@@ -272,12 +272,14 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
                 is_remote_access_enabled: true,
                 is_listening: false,
-                certificate_fingerprint: Some("ab".repeat(32)),
+                closed_reason: Some(Box::new(RemotePortClosedReason::AddressAbsent)),
+                address_watch_error: None,
+                certificate_fingerprint: Some("ab".repeat(32).into()),
                 remote_connection_count: 2,
             },
         }),
         format!(
-            r#"{{"request_id":9,"answer_result":{{"RemoteStatus":{{"remote_listen_address":"0.0.0.0:7654","config_file_path":"/home/user/.config/koshi/koshi.kdl","is_remote_access_enabled":true,"is_listening":false,"certificate_fingerprint":"{}","remote_connection_count":2}}}}}}"#,
+            r#"{{"request_id":9,"answer_result":{{"RemoteStatus":{{"remote_listen_address":"0.0.0.0:7654","config_file_path":"/home/user/.config/koshi/koshi.kdl","is_remote_access_enabled":true,"is_listening":false,"closed_reason":"AddressAbsent","address_watch_error":null,"certificate_fingerprint":"{}","remote_connection_count":2}}}}}}"#,
             "ab".repeat(32)
         )
     );
@@ -289,12 +291,31 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 config_file_path: None,
                 is_remote_access_enabled: false,
                 is_listening: false,
+                closed_reason: None,
+                address_watch_error: None,
                 certificate_fingerprint: None,
                 remote_connection_count: 0,
             },
         }),
-        r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"certificate_fingerprint":null,"remote_connection_count":0}}}"#
+        r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"closed_reason":null,"address_watch_error":null,"certificate_fingerprint":null,"remote_connection_count":0}}}"#
     );
+    for (closed_reason, expected_reason_text) in [
+        (
+            RemotePortClosedReason::AddressNotNamed,
+            r#""AddressNotNamed""#,
+        ),
+        (
+            RemotePortClosedReason::OpenFailed {
+                open_error: "Address already in use (os error 48)".to_string(),
+            },
+            r#"{"OpenFailed":{"open_error":"Address already in use (os error 48)"}}"#,
+        ),
+    ] {
+        assert_eq!(
+            serialize_test_wire_message(&closed_reason),
+            expected_reason_text
+        );
+    }
     let remote_port = RemotePort {
         remote_listen_address: SocketAddr::from(([0, 0, 0, 0], 7654)),
         certificate_fingerprint: "ab".repeat(32),
@@ -455,7 +476,7 @@ fn a_hello_answer_of_koshi_0_5_0_reads_with_no_process_image() {
 }
 
 #[test]
-fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_config_file_path() {
+fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_file_and_no_reason() {
     let remote_status_response: RouterResponse = serde_json::from_str(
         r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":"127.0.0.1:7654","is_remote_access_enabled":true,"is_listening":true,"certificate_fingerprint":null,"remote_connection_count":1}}}"#,
     )
@@ -468,10 +489,39 @@ fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_config_file_path() {
             config_file_path: None,
             is_remote_access_enabled: true,
             is_listening: true,
+            closed_reason: None,
+            address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 1,
         }
     );
+}
+
+#[test]
+fn a_closed_reason_reads_with_the_address_of_the_port() {
+    let listen_address = SocketAddr::from(([192, 0, 2, 20], 7654));
+    for (closed_reason, expected_text) in [
+        (
+            RemotePortClosedReason::AddressNotNamed,
+            "the koshi.kdl of the router does not name 192.0.2.20:7654 now",
+        ),
+        (
+            RemotePortClosedReason::AddressAbsent,
+            "192.0.2.20 is not an address of this machine now",
+        ),
+        (
+            RemotePortClosedReason::OpenFailed {
+                open_error: "Address already in use (os error 48)".to_string(),
+            },
+            "the remote listener could not open 192.0.2.20:7654: Address already in use (os error \
+             48)",
+        ),
+    ] {
+        assert_eq!(
+            closed_reason.format_with_address(listen_address),
+            expected_text
+        );
+    }
 }
 
 #[test]
@@ -721,7 +771,9 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 config_file_path: None,
                 is_remote_access_enabled: true,
                 is_listening: false,
-                certificate_fingerprint: Some("ab".repeat(32)),
+                closed_reason: None,
+                address_watch_error: None,
+                certificate_fingerprint: Some("ab".repeat(32).into()),
                 remote_connection_count: 2,
             },
             "RemoteStatus",

@@ -37,8 +37,9 @@ applies at once, except these:
 - A pane started while `pane-clipboard-writes` did not allow writes runs the
   real clipboard tools until it ends. Its `OSC 52` copies follow the change at
   once.
-- The router reads `remote-listen` when it starts. `koshi invite` applies a
-  changed line to a running router.
+- The router reads `remote-listen` when it starts, and again before a closed
+  port opens by itself. `koshi invite` applies a changed line to a running
+  router.
 
 1. If a file is deleted, its built-in defaults apply.
 2. If a file cannot be read or does not parse, the settings already running
@@ -1639,8 +1640,17 @@ while the router runs, run `koshi invite`: the port opens on the new address
 or moves to it, with no restart, and connections that are open stay open. If you
 remove the line, the port closes after `koshi restart-servers`, which restarts
 every session and the router with their panes kept. Until then the port stays
-open, and `koshi invite` does not write the line back. The router keeps
-running while the port is open, with no session running too. `koshi doctor` compares the
+open while this machine has its address, and `koshi invite` does not write the line
+back.
+
+When the line names one address, the port follows it. The port opens when this
+machine gets the address, such as when Tailscale starts, and closes when the
+address goes away. Before the port opens by itself, the router reads the file
+again, and opens the port only when the line still names the address. A port
+that is closed when you remove the line stays closed.
+
+The router keeps running while the port is open or waits for its address, with
+no session running too. `koshi doctor` compares the
 address of the router with the line, and names the step when the two differ.
 
 The router reads the `koshi.kdl` of the environment that started it, and only
