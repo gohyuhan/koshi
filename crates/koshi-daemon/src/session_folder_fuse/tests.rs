@@ -89,7 +89,7 @@ fn mountinfo_path_decodes_octal_escapes() {
 }
 
 #[test]
-fn a_request_runs_on_its_own_thread_only_while_a_delete_holds_its_entry() {
+fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
     let saved_server = SavedServer {
         server_name: Some("desk".to_string()),
@@ -115,28 +115,36 @@ fn a_request_runs_on_its_own_thread_only_while_a_delete_holds_its_entry() {
         next_unlinked_file_number: AtomicU64::new(1),
         change_threads: ChangeThreads::default(),
     }));
-    let entry_ids = folder
-        .assign_listed_entry_ids(
-            ROOT_ENTRY_ID,
-            &["held.txt".to_string(), "other.txt".to_string()],
-        )
-        .expect("the ids assign");
-    let find_request_thread = |entry_id| {
+    let start_lookup = |entry_name: &'static str| {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
-        file_system.run_request(entry_id, move |_| {
-            let _ = thread_sender.send(std::thread::current().id());
-        });
+        file_system.run_request(
+            move |file_system| {
+                let _ = file_system.folder.lookup_entry(ROOT_ENTRY_ID, entry_name);
+                std::thread::current().id()
+            },
+            move |_, request_thread| {
+                let _ = thread_sender.send(request_thread);
+            },
+        );
         thread_receiver
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the request runs")
     };
-    let request_thread = std::thread::current().id();
+    let test_thread = std::thread::current().id();
 
-    assert_eq!(find_request_thread(entry_ids[0]), request_thread);
-    let held_delete = folder.hold_test_delete(&["held.txt".to_string()]);
-    assert_ne!(find_request_thread(entry_ids[0]), request_thread);
-    assert_eq!(find_request_thread(entry_ids[1]), request_thread);
-    drop(held_delete);
-    assert_eq!(find_request_thread(entry_ids[0]), request_thread);
+    let held_rename = folder.hold_test_rename("held.txt", "renamed.txt");
+    let held_lookup = start_lookup("renamed.txt");
+    assert_eq!(start_lookup("other.txt").try_recv(), Ok(test_thread));
+    assert_eq!(
+        held_lookup.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+
+    drop(held_rename);
+    assert_ne!(
+        held_lookup
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the lookup ends"),
+        test_thread
+    );
+    assert_eq!(start_lookup("renamed.txt").try_recv(), Ok(test_thread));
     folder.close();
 }

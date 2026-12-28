@@ -19,13 +19,13 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::FileEntryKind;
 
+use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::{
     SessionFolder, SessionMachineChange, SessionMachineChangeKind, ROOT_ENTRY_ID,
 };
@@ -34,8 +34,8 @@ use crate::session_folder_change_replay::{
 };
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
-    can_wait_for_change, handle_rpc_record, load_or_create_write_verifier, run_marked_call,
-    ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT, SEND_WAIT_LIMIT,
+    handle_rpc_record, is_change_call, load_or_create_write_verifier, run_marked_call, ReplayMark,
+    SharedServer, MAX_RECORD_BYTE_COUNT, SEND_WAIT_LIMIT,
 };
 
 /// The bit of a record mark that names the last part of a record (RFC 5531,
@@ -234,7 +234,6 @@ pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
 pub fn mount_session_folder(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
-    changes: Receiver<SessionMachineChange>,
 ) -> Result<MountedSessionFolder, String> {
     if session_folder.is_mounted() {
         return Err("the session folder is already mounted".to_string());
@@ -265,7 +264,7 @@ pub fn mount_session_folder(
         return Err(format!("mount_nfs exited with {mount_status}"));
     }
     session_folder.note_mounted(Instant::now());
-    start_watch_thread(session_folder, mount_path, server, changes)
+    start_watch_thread(session_folder, mount_path, server)
 }
 
 /// The options of `/sbin/mount_nfs` for the server at `socket_path`.
@@ -288,7 +287,6 @@ pub fn mount_session_folder_with_descriptor(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
     listener_descriptor: OwnedFd,
-    changes: Receiver<SessionMachineChange>,
 ) -> Result<MountedSessionFolder, String> {
     koshi_ipc::forward_stream::set_descriptor_close_on_exec(listener_descriptor.as_raw_fd(), true)
         .map_err(|error| format!("the carried NFS listener descriptor failed: {error}"))?;
@@ -306,16 +304,15 @@ pub fn mount_session_folder_with_descriptor(
     }
     let server = start_nfs_server(Arc::clone(&session_folder), listener, socket_path)
         .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
-    start_watch_thread(session_folder, mount_path, server, changes)
+    start_watch_thread(session_folder, mount_path, server)
 }
 
-/// Start the thread that repeats each of `changes` on `mount_path`. A thread
-/// that does not start unmounts the folder.
+/// Start the thread that repeats each change that `session_folder` gives on
+/// `mount_path`. A thread that does not start unmounts the folder.
 fn start_watch_thread(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
     server: NfsServerHandle,
-    changes: Receiver<SessionMachineChange>,
 ) -> Result<MountedSessionFolder, String> {
     let watch_folder = Arc::clone(&session_folder);
     let watch_shared = Arc::clone(&server.shared);
@@ -323,7 +320,7 @@ fn start_watch_thread(
     let watch_thread = match std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_watch_loop(watch_folder, watch_mount_path, watch_shared, changes);
+            run_watch_loop(watch_folder, watch_mount_path, watch_shared);
         }) {
         Ok(watch_thread) => watch_thread,
         Err(spawn_error) => {
@@ -353,15 +350,10 @@ fn rollback_mounted_folder(
     let _ = session_folder.unmount();
 }
 
-/// Repeat each of `changes` on the mount, in their order, until the sender of
-/// the changes is gone. A change whose calls fail raises no event.
-fn run_watch_loop(
-    folder: Arc<SessionFolder>,
-    mount_path: PathBuf,
-    shared: Arc<SharedServer>,
-    changes: Receiver<SessionMachineChange>,
-) {
-    while let Ok(change) = changes.recv() {
+/// Repeat each change that `folder` gives on the mount, in their order, until
+/// the folder closes. A change whose calls fail raises no event.
+fn run_watch_loop(folder: Arc<SessionFolder>, mount_path: PathBuf, shared: Arc<SharedServer>) {
+    while let Some(change) = folder.wait_for_next_change() {
         if let Err(replay_error) = replay_change(&folder, &mount_path, &shared, &change) {
             tracing::debug!(%replay_error, "a change on the session machine raised no change event");
         }
@@ -654,9 +646,10 @@ impl NfsConnection {
 }
 
 /// Start [`NFS_WORKER_COUNT`] threads that answer the requests of
-/// `connection`. A request that [`can_wait_for_change`] names runs as
-/// [`ChangeThreads::run`] states. A reply can pass the reply of an earlier
-/// request.
+/// `connection`. A request that [`is_change_call`] names runs as
+/// [`ChangeThreads::run`] states. Every other request runs on its worker, which
+/// waits for no change of an entry. When it has to wait for one, it runs again
+/// as a change. A reply can pass the reply of an earlier request.
 ///
 /// [`ChangeThreads::run`]: crate::session_folder_change_threads::ChangeThreads::run
 fn start_connection_workers(
@@ -670,28 +663,26 @@ fn start_connection_workers(
             .name("koshi-session-folder-nfs-client".to_string())
             .spawn(move || {
                 while let Some(request_bytes) = worker_connection.read_record() {
-                    if can_wait_for_change(&request_bytes, &worker_shared.folder) {
-                        let change_connection = Arc::clone(&worker_connection);
-                        let change_shared = Arc::clone(&worker_shared);
-                        worker_shared.change_threads.run(
-                            Some(SEND_WAIT_LIMIT),
-                            move |send_wait_limit| {
-                                answer_request(
-                                    &change_connection,
-                                    &change_shared,
-                                    &request_bytes,
-                                    send_wait_limit,
-                                );
-                            },
-                        );
-                    } else {
-                        answer_request(
-                            &worker_connection,
-                            &worker_shared,
-                            &request_bytes,
-                            Some(SEND_WAIT_LIMIT),
-                        );
+                    if !is_change_call(&request_bytes) {
+                        let response = run_without_change_wait(|| {
+                            handle_rpc_record(&request_bytes, &worker_shared, None)
+                        });
+                        if let Some(response_bytes) = response {
+                            send_response(&worker_connection, response_bytes);
+                            continue;
+                        }
                     }
+                    let change_connection = Arc::clone(&worker_connection);
+                    let change_shared = Arc::clone(&worker_shared);
+                    worker_shared.change_threads.run(
+                        Some(SEND_WAIT_LIMIT),
+                        move |send_wait_limit| {
+                            send_response(
+                                &change_connection,
+                                handle_rpc_record(&request_bytes, &change_shared, send_wait_limit),
+                            );
+                        },
+                    );
                 }
                 worker_connection.close();
             })?;
@@ -699,16 +690,10 @@ fn start_connection_workers(
     Ok(())
 }
 
-/// Answer the request `request_bytes` of `connection`, which waits for the send
-/// of an edit for `send_wait_limit` at most. A reply that cannot be written
-/// closes the connection.
-fn answer_request(
-    connection: &NfsConnection,
-    shared: &SharedServer,
-    request_bytes: &[u8],
-    send_wait_limit: Option<Duration>,
-) {
-    let Some(response_bytes) = handle_rpc_record(request_bytes, shared, send_wait_limit) else {
+/// Write the reply `response_bytes` to `connection`. `None` writes nothing. A
+/// reply that cannot be written closes the connection.
+fn send_response(connection: &NfsConnection, response_bytes: Option<Vec<u8>>) {
+    let Some(response_bytes) = response_bytes else {
         return;
     };
     if connection.write_record(&response_bytes).is_err() {

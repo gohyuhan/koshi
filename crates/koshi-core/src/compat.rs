@@ -447,7 +447,10 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// empty maps. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
-/// back with a closed request, an empty body and no overflow.
+/// back with a closed request, an empty body and no overflow. The
+/// `terminal_input` of a synchronized-output group holds `input_state` and
+/// `remaining_utf8_continuation_count`; the last 8 bytes that one of format 6
+/// or older also holds are not read.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

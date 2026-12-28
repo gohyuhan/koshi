@@ -47,9 +47,15 @@ fn build_null_call_record(transaction_id: u32) -> Vec<u8> {
         .collect()
 }
 
-/// The record of a call of this account that renames `notes.txt` in the root
-/// folder to `new.text`, with its record mark.
-fn build_rename_call_record(transaction_id: u32) -> Vec<u8> {
+/// The NFS procedure that finds one name in a folder.
+const LOOKUP_PROCEDURE: u32 = 3;
+
+/// The NFS procedure that renames an entry.
+const RENAME_PROCEDURE: u32 = 14;
+
+/// The record of a call of this account with `entry_names` in the root folder,
+/// with its record mark.
+fn build_name_call_record(transaction_id: u32, procedure: u32, entry_names: &[&str]) -> Vec<u8> {
     // SAFETY: geteuid has no preconditions.
     let user_id = unsafe { libc::geteuid() };
     let mut call_bytes: Vec<u8> = [
@@ -58,7 +64,7 @@ fn build_rename_call_record(transaction_id: u32) -> Vec<u8> {
         2,
         100_003,
         3,
-        14,
+        procedure,
         1,
         20,
         0,
@@ -72,11 +78,13 @@ fn build_rename_call_record(transaction_id: u32) -> Vec<u8> {
     .into_iter()
     .flat_map(u32::to_be_bytes)
     .collect();
-    for (name_length, entry_name) in [(9_u32, b"notes.txt\0\0\0"), (8, b"new.text\0\0\0\0")] {
+    for entry_name in entry_names {
+        let name_byte_count = u32::try_from(entry_name.len()).expect("the name is short");
         call_bytes.extend(8_u32.to_be_bytes());
         call_bytes.extend(1_u64.to_be_bytes());
-        call_bytes.extend(name_length.to_be_bytes());
-        call_bytes.extend(&entry_name[..name_length.next_multiple_of(4) as usize]);
+        call_bytes.extend(name_byte_count.to_be_bytes());
+        call_bytes.extend(entry_name.as_bytes());
+        call_bytes.resize(call_bytes.len().next_multiple_of(4), 0);
     }
     let call_byte_count = u32::try_from(call_bytes.len()).expect("the call is short");
     [
@@ -184,23 +192,31 @@ fn a_record_in_parts_or_past_the_limit_ends_the_connection() {
     }
 }
 
-#[test]
-fn a_rename_that_waits_for_desk_holds_no_worker_of_the_connection() {
-    let test_directory = tempfile::tempdir().expect("a test folder");
-    let folder = open_test_folder(test_directory.path());
-    folder.write_unfinished_test_edit(&["notes.txt".to_string()]);
+/// Send `entry_names` with `procedure` once for each worker of a connection of
+/// `folder`, then one call with no arguments. Checks that this last call gets
+/// the first reply. Then drops `held_change` and closes the folder.
+fn assert_waiting_calls_hold_no_worker(
+    folder: Arc<SessionFolder>,
+    procedure: u32,
+    entry_names: &[&str],
+    held_change: impl Sized,
+) {
     let shared = Arc::new(SharedServer::new(Arc::clone(&folder), 42));
     let (server_stream, mut client_stream) = UnixStream::pair().expect("a socket pair");
     let connection = Arc::new(NfsConnection::new(server_stream));
     start_connection_workers(&connection, &shared).expect("the workers start");
 
-    let rename_count = u32::try_from(NFS_WORKER_COUNT).expect("the count fits");
-    for transaction_id in 1..=rename_count {
+    let waiting_call_count = u32::try_from(NFS_WORKER_COUNT).expect("the count fits");
+    for transaction_id in 1..=waiting_call_count {
         client_stream
-            .write_all(&build_rename_call_record(transaction_id))
-            .expect("the rename is sent");
+            .write_all(&build_name_call_record(
+                transaction_id,
+                procedure,
+                entry_names,
+            ))
+            .expect("the call is sent");
     }
-    let null_transaction_id = rename_count + 1;
+    let null_transaction_id = waiting_call_count + 1;
     client_stream
         .write_all(&build_null_call_record(null_transaction_id))
         .expect("the null call is sent");
@@ -209,6 +225,28 @@ fn a_rename_that_waits_for_desk_holds_no_worker_of_the_connection() {
         read_reply_transaction_id(&mut client_stream),
         null_transaction_id
     );
+    drop(held_change);
     connection.close();
     folder.close();
+}
+
+#[test]
+fn a_rename_that_waits_for_desk_holds_no_worker_of_the_connection() {
+    let test_directory = tempfile::tempdir().expect("a test folder");
+    let folder = open_test_folder(test_directory.path());
+    folder.write_unfinished_test_edit(&["notes.txt".to_string()]);
+    assert_waiting_calls_hold_no_worker(folder, RENAME_PROCEDURE, &["notes.txt", "new.text"], ());
+}
+
+#[test]
+fn a_lookup_that_waits_for_a_rename_holds_no_worker_of_the_connection() {
+    let test_directory = tempfile::tempdir().expect("a test folder");
+    let folder = open_test_folder(test_directory.path());
+    let held_rename = folder.hold_test_rename("notes.txt", "new.text");
+    assert_waiting_calls_hold_no_worker(
+        Arc::clone(&folder),
+        LOOKUP_PROCEDURE,
+        &["new.text"],
+        held_rename,
+    );
 }

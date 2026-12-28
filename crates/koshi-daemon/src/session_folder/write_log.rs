@@ -861,18 +861,18 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
     let mut latest_commit: Option<PendingCommit> = None;
     let mut committed_end_byte_count: u64 = 0;
     let mut cursor: u64 = 0;
-    let mut stopped_early = false;
+    let mut has_stopped_early = false;
     while cursor < file_byte_count {
         let mut kind_byte = [0u8; 1];
         file_read_exact_at(data_file, cursor, &mut kind_byte)?;
         match kind_byte[0] {
             WRITE_RECORD_KIND => {
                 let Some(header_end) = cursor.checked_add(WRITE_RECORD_HEADER_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < header_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut header = [0u8; (WRITE_RECORD_HEADER_BYTE_COUNT - 1) as usize];
@@ -883,16 +883,16 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                     u32::from_le_bytes(header[8..12].try_into().expect("four bytes")) as u64;
                 let data_start = header_end;
                 let Some(record_end) = data_start.checked_add(byte_count) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let Some(new_file_length_bytes) = start_offset_byte_count.checked_add(byte_count)
                 else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 pending_records.push(StagedRecord::Write {
@@ -907,11 +907,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             TRUNCATE_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(TRUNCATE_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 8];
@@ -922,11 +922,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             SHRINK_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(SHRINK_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 24];
@@ -949,11 +949,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             ZERO_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(ZERO_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 16];
@@ -964,7 +964,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                     u64::from_le_bytes(payload[8..16].try_into().expect("eight bytes"));
                 let Some(new_file_length_bytes) = start_offset_byte_count.checked_add(byte_count)
                 else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 pending_records.push(StagedRecord::Zero {
@@ -979,11 +979,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             COMMIT_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(COMMIT_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 12];
@@ -993,7 +993,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                 let expected_crc32 =
                     u32::from_le_bytes(payload[8..12].try_into().expect("four bytes"));
                 if commit_start_byte_count != committed_end_byte_count {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let actual_crc32 =
@@ -1031,13 +1031,13 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                 cursor = record_end;
             }
             _ => {
-                stopped_early = true;
+                has_stopped_early = true;
                 break;
             }
         }
     }
 
-    let has_last_commit_at_end = !stopped_early
+    let has_last_commit_at_end = !has_stopped_early
         && cursor == file_byte_count
         && pending_records.is_empty()
         && latest_commit

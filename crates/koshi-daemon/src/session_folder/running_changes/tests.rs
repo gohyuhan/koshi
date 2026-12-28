@@ -125,7 +125,7 @@ fn has_no_start(start_receiver: &Receiver<&'static str>) -> bool {
 #[test]
 fn two_changes_overlap_when_a_path_of_one_is_at_or_under_a_path_of_the_other() {
     let running_change = build_rename("docs", "papers");
-    for (other_change, does_overlap) in [
+    for (other_change, is_overlap) in [
         (build_delete("docs"), true),
         (build_delete("docs/old.txt"), true),
         (build_create("papers/new.txt"), true),
@@ -136,13 +136,13 @@ fn two_changes_overlap_when_a_path_of_one_is_at_or_under_a_path_of_the_other() {
         (build_rename("notes.txt", "renamed.txt"), false),
     ] {
         assert_eq!(
-            running_change.overlaps(&other_change),
-            does_overlap,
+            running_change.is_overlapping(&other_change),
+            is_overlap,
             "{other_change:?}"
         );
         assert_eq!(
-            other_change.overlaps(&running_change),
-            does_overlap,
+            other_change.is_overlapping(&running_change),
+            is_overlap,
             "{other_change:?}"
         );
     }
@@ -165,54 +165,43 @@ fn each_change_holds_the_names_the_entries_and_the_edits_that_it_decides() {
     let no_path: [&str; 0] = [];
 
     assert_eq!(
-        list_held(&|path| rename.can_delay(path)),
-        ["", "docs", "docs/a", "docs/a/x", "docs/b", "docs/b/x"]
-    );
-    assert_eq!(
-        list_held(&|path| delete.can_delay(path)),
-        ["", "docs", "docs/a", "docs/a/x"]
-    );
-    assert_eq!(list_held(&|path| create.can_delay(path)), no_path);
-    assert_eq!(list_held(&|path| set_mode.can_delay(path)), no_path);
-
-    assert_eq!(
-        list_held(&|path| rename.moves_name(path)),
+        list_held(&|path| rename.is_moving_name(path)),
         ["docs/a", "docs/b", "docs/b/x"]
     );
-    assert_eq!(list_held(&|path| delete.moves_name(path)), no_path);
+    assert_eq!(list_held(&|path| delete.is_moving_name(path)), no_path);
     assert_eq!(
-        list_held(&|path| rename.moves_name_in(path)),
+        list_held(&|path| rename.is_moving_name_in(path)),
         ["docs", "docs/b", "docs/b/x"]
     );
-    assert_eq!(list_held(&|path| delete.moves_name_in(path)), no_path);
+    assert_eq!(list_held(&|path| delete.is_moving_name_in(path)), no_path);
 
     assert_eq!(
-        list_held(&|path| rename.moves_entry(path)),
+        list_held(&|path| rename.is_moving_entry(path)),
         ["docs/a", "docs/a/x"]
     );
-    assert_eq!(list_held(&|path| delete.moves_entry(path)), no_path);
+    assert_eq!(list_held(&|path| delete.is_moving_entry(path)), no_path);
     assert_eq!(
-        list_held(&|path| rename.ends_entry(path)),
+        list_held(&|path| rename.is_ending_entry(path)),
         ["docs/b", "docs/b/x"]
     );
     assert_eq!(
-        list_held(&|path| delete.ends_entry(path)),
+        list_held(&|path| delete.is_ending_entry(path)),
         ["docs/a", "docs/a/x"]
     );
 
     assert_eq!(
-        list_held(&|path| rename.holds_edit(path)),
+        list_held(&|path| rename.is_holding_edit(path)),
         ["docs/a", "docs/a/x", "docs/b", "docs/b/x"]
     );
     assert_eq!(
-        list_held(&|path| delete.holds_edit(path)),
+        list_held(&|path| delete.is_holding_edit(path)),
         ["docs/a", "docs/a/x"]
     );
     assert_eq!(
-        list_held(&|path| set_mode.holds_edit(path)),
+        list_held(&|path| set_mode.is_holding_edit(path)),
         ["docs/a", "docs/a/x"]
     );
-    assert_eq!(list_held(&|path| create.holds_edit(path)), no_path);
+    assert_eq!(list_held(&|path| create.is_holding_edit(path)), no_path);
 }
 
 #[test]
@@ -310,8 +299,10 @@ fn an_unsettled_rename_goes_to_one_taker_and_keeps_its_place() {
     assert_eq!(second_rename.from_path_names, ["c"]);
     assert!(shared.take_unsettled_rename(1).is_none());
 
-    let change_wait = shared
-        .wait_for_blocking_change(|change| change.moves_name(&split_path("b")), Instant::now());
+    let change_wait = shared.wait_for_blocking_change(
+        |change| change.is_moving_name(&split_path("b")),
+        Instant::now(),
+    );
     let ChangeWait::Unsettled(taken_ticket, taken_rename) = change_wait else {
         panic!("the rename is not handed over");
     };
@@ -320,6 +311,95 @@ fn an_unsettled_rename_goes_to_one_taker_and_keeps_its_place() {
     drop(taken_ticket);
     drop(second_ticket);
     assert!(!shared.running_changes.has_change(|_| true));
+    folder.close();
+}
+
+#[test]
+fn a_request_that_takes_no_wait_answers_only_with_no_change_in_its_way() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = open_test_folder(state_directory.path());
+    let held_rename = start_test_change(&folder, build_rename("notes.txt", "papers.txt"));
+    let is_free = |entry_name: &str, wait_duration: Duration| {
+        let change_wait = folder.shared.wait_for_blocking_change(
+            |change| change.is_moving_name(&split_path(entry_name)),
+            Instant::now() + wait_duration,
+        );
+        matches!(change_wait, ChangeWait::Free { has_waited: false })
+    };
+    let long_wait = Duration::from_secs(3600);
+
+    assert_eq!(
+        run_without_change_wait(|| is_free("papers.txt", long_wait)),
+        None
+    );
+    assert_eq!(
+        run_without_change_wait(|| {
+            let outer_answer = is_free("notes.txt", long_wait);
+            assert_eq!(run_without_change_wait(|| 7), Some(7));
+            outer_answer
+        }),
+        None
+    );
+    assert_eq!(
+        run_without_change_wait(|| is_free("other.txt", long_wait)),
+        Some(true)
+    );
+    assert!(!is_free("papers.txt", Duration::ZERO));
+
+    drop(held_rename);
+    assert_eq!(
+        run_without_change_wait(|| is_free("papers.txt", long_wait)),
+        Some(true)
+    );
+    folder.close();
+}
+
+#[test]
+fn a_request_that_takes_no_wait_leaves_an_unsettled_rename_to_the_next_one() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = open_test_folder(state_directory.path());
+    folder
+        .shared
+        .queue_change(build_rename("a", "b"))
+        .leave_unsettled(build_pending_rename("a", "b"));
+
+    assert_eq!(
+        run_without_change_wait(|| folder.lookup_entry(ROOT_ENTRY_ID, "b").is_ok()),
+        None
+    );
+
+    let (unsettled_ticket, unsettled_rename) = folder
+        .shared
+        .take_unsettled_rename(0)
+        .expect("the rename is still unsettled");
+    assert_eq!(unsettled_ticket.get_change_number(), 1);
+    assert_eq!(unsettled_rename.to_path_names, ["b"]);
+    drop(unsettled_ticket);
+    folder.close();
+}
+
+#[test]
+fn a_rename_that_starts_during_a_read_refuses_the_wait_of_the_read() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = open_test_folder(state_directory.path());
+    let mut held_renames = Vec::new();
+
+    let read_answer = run_without_change_wait(|| {
+        folder
+            .read_between_changes(
+                |change| change.is_moving_name(&split_path("b")),
+                Instant::now(),
+                || {
+                    held_renames.push(start_test_change(&folder, build_rename("a", "b")));
+                    Ok(())
+                },
+            )
+            .is_ok()
+    });
+
+    assert_eq!(read_answer, None);
+    assert_eq!(held_renames.len(), 1);
+    drop(held_renames);
     folder.close();
 }
 

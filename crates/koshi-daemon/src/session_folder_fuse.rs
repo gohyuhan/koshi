@@ -14,7 +14,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +27,7 @@ use koshi_ipc::file_service::{
     CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
 };
 
+use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::{
     FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
 };
@@ -283,7 +283,6 @@ pub fn has_fusermount3() -> bool {
 pub fn mount_session_folder(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
-    changes: Receiver<SessionMachineChange>,
 ) -> Result<MountedSessionFolder, SessionFolderMountError> {
     if !has_fusermount3() {
         return Err(SessionFolderMountError::MissingFusermount3);
@@ -346,13 +345,7 @@ pub fn mount_session_folder(
     let watch_thread = std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_watch_loop(
-                &watch_folder,
-                &watch_mount_path,
-                &change_replay,
-                &notifier,
-                changes,
-            );
+            run_watch_loop(&watch_folder, &watch_mount_path, &change_replay, &notifier);
         })
         .map_err(SessionFolderMountError::Mount)?;
     Ok(MountedSessionFolder {
@@ -415,19 +408,18 @@ impl ChangeReplay {
     }
 }
 
-/// Repeat each of `changes` on the mount, in their order, until the sender of
-/// the changes is gone. A change whose calls fail raises no event.
+/// Repeat each change that `folder` gives on the mount, in their order, until
+/// the folder closes. A change whose calls fail raises no event.
 fn run_watch_loop(
     folder: &SessionFolder,
     mount_path: &Path,
     change_replay: &ChangeReplay,
     notifier: &Notifier,
-    changes: Receiver<SessionMachineChange>,
 ) {
     // SAFETY: gettid has no preconditions. A thread id is above 0.
     let thread_id = unsafe { libc::gettid() } as u32;
     change_replay.thread_id.store(thread_id, Ordering::SeqCst);
-    while let Ok(change) = changes.recv() {
+    while let Some(change) = folder.wait_for_next_change() {
         if let Some(entry_id) = folder.known_entry_id_for_path(&change.build_path_names()) {
             let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
         }
@@ -681,19 +673,20 @@ impl SharedFileSystem {
         });
     }
 
-    /// Run `request`, which is about the entry `entry_id` or a name in it and
-    /// answers itself: as a change while a rename or a delete holds the entry,
-    /// and on this thread otherwise. A request that has to wait while no thread
-    /// is free answers `EBUSY`.
-    fn run_request(
+    /// Run `request`, which changes no entry on the server, and give its answer
+    /// to `send_reply`. It runs on this thread, which waits for no change of an
+    /// entry. When it has to wait for one, it runs again as a change. A request
+    /// that has to wait while no thread is free answers `EBUSY`.
+    fn run_request<Answer>(
         &self,
-        entry_id: u64,
-        request: impl FnOnce(&SessionFolderFileSystem) + Send + 'static,
+        request: impl Fn(&SessionFolderFileSystem) -> Answer + Send + 'static,
+        send_reply: impl FnOnce(&SessionFolderFileSystem, Answer) + Send + 'static,
     ) {
-        if self.folder.can_wait_for_change(entry_id) {
-            self.run_change(move |file_system, _| request(file_system));
-        } else {
-            request(self);
+        match run_without_change_wait(|| request(self)) {
+            Some(answer) => send_reply(self, answer),
+            None => self.run_change(move |file_system, _| {
+                send_reply(file_system, request(file_system));
+            }),
         }
     }
 }
@@ -719,6 +712,18 @@ fn reply_found_entry(reply: ReplyEntry, find_result: Result<FoundEntry, SessionF
             Generation(0),
         ),
         Err(error) => reply.error(session_folder_error_to_errno(error)),
+    }
+}
+
+/// Answer a request that gives back the attributes of the entry `ino`.
+fn reply_attributes(
+    reply: ReplyAttr,
+    ino: INodeNo,
+    attributes_result: Result<FileServiceAttributes, Errno>,
+) {
+    match attributes_result {
+        Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
+        Err(errno) => reply.error(errno),
     }
 }
 
@@ -755,21 +760,21 @@ impl SessionFolderFileSystem {
     }
 
     /// Delete the entry `entry_name` of the folder `parent_entry_id`. A handle
-    /// that an app holds on it keeps its contents. With `must_be_folder`, an
+    /// that an app holds on it keeps its contents. With `needs_folder`, an
     /// entry that is no folder gives `ENOTDIR`. The delete waits for the send of
     /// an edit for `send_wait_limit` at most.
     fn delete_named_entry(
         &self,
         parent_entry_id: u64,
         entry_name: &str,
-        must_be_folder: bool,
+        needs_folder: bool,
         send_wait_limit: Option<Duration>,
     ) -> Result<(), Errno> {
         let found = self
             .folder
             .lookup_entry(parent_entry_id, entry_name)
             .map_err(session_folder_error_to_errno)?;
-        if must_be_folder && !matches!(found.attributes.entry_kind, FileEntryKind::Directory) {
+        if needs_folder && !matches!(found.attributes.entry_kind, FileEntryKind::Directory) {
             return Err(Errno::ENOTDIR);
         }
         let contents = self.capture_open_file_contents(found.entry_id)?;
@@ -1159,12 +1164,10 @@ impl Filesystem for SharedFileSystem {
             }
             return;
         }
-        self.run_request(parent.0, move |file_system| {
-            reply_found_entry(
-                reply,
-                file_system.folder.lookup_entry(parent.0, &entry_name),
-            );
-        });
+        self.run_request(
+            move |file_system| file_system.folder.lookup_entry(parent.0, &entry_name),
+            move |_, find_result| reply_found_entry(reply, find_result),
+        );
     }
 
     fn getattr(&self, request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1199,12 +1202,10 @@ impl Filesystem for SharedFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
-        self.run_request(ino.0, move |file_system| {
-            match file_system.read_file_attributes(ino.0) {
-                Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-                Err(errno) => reply.error(errno),
-            }
-        });
+        self.run_request(
+            move |file_system| file_system.read_file_attributes(ino.0),
+            move |_, read_result| reply_attributes(reply, ino, read_result),
+        );
     }
 
     fn setattr(
@@ -1227,10 +1228,10 @@ impl Filesystem for SharedFileSystem {
         reply: ReplyAttr,
     ) {
         if self.change_replay.is_replay_request(request) {
-            match self.read_file_attributes(ino.0) {
-                Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-                Err(errno) => reply.error(errno),
-            }
+            self.run_request(
+                move |file_system| file_system.read_file_attributes(ino.0),
+                move |_, read_result| reply_attributes(reply, ino, read_result),
+            );
             return;
         }
         let has_unsupported_attribute = uid.is_some()
@@ -1279,34 +1280,37 @@ impl Filesystem for SharedFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
-        let set_attributes =
-            move |file_system: &SessionFolderFileSystem, send_wait_limit| match file_system
-                .set_entry_attributes(ino.0, mode, size, send_wait_limit)
-            {
-                Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-                Err(errno) => reply.error(errno),
-            };
         if mode.is_some() {
-            self.run_change(set_attributes);
+            self.run_change(move |file_system, send_wait_limit| {
+                let set_result =
+                    file_system.set_entry_attributes(ino.0, mode, size, send_wait_limit);
+                reply_attributes(reply, ino, set_result);
+            });
         } else {
-            self.run_request(ino.0, move |file_system| set_attributes(file_system, None));
+            self.run_request(
+                move |file_system| file_system.set_entry_attributes(ino.0, None, size, None),
+                move |_, set_result| reply_attributes(reply, ino, set_result),
+            );
         }
     }
 
     fn readlink(&self, _request: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.folder.read_link(ino.0) {
-            Ok(Some(target_names)) => {
-                let target = target_names.join("/");
-                let target = if target.is_empty() {
-                    ".".to_string()
-                } else {
-                    target
-                };
-                reply.data(target.as_bytes());
-            }
-            Ok(None) => reply.error(Errno::EINVAL),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| file_system.folder.read_link(ino.0),
+            move |_, read_result| match read_result {
+                Ok(Some(target_names)) => {
+                    let target = target_names.join("/");
+                    let target = if target.is_empty() {
+                        ".".to_string()
+                    } else {
+                        target
+                    };
+                    reply.data(target.as_bytes());
+                }
+                Ok(None) => reply.error(Errno::EINVAL),
+                Err(error) => reply.error(session_folder_error_to_errno(error)),
+            },
+        );
     }
 
     fn mknod(
@@ -1517,15 +1521,16 @@ impl Filesystem for SharedFileSystem {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        self.run_request(ino.0, move |file_system| {
-            match file_system.folder.open_file(ino.0) {
+        self.run_request(
+            move |file_system| file_system.folder.open_file(ino.0),
+            move |file_system, open_result| match open_result {
                 Ok(attributes) => {
                     let file_handle = file_system.register_file_handle(ino.0, attributes);
                     reply.opened(file_handle, FopenFlags::empty());
                 }
                 Err(error) => reply.error(session_folder_error_to_errno(error)),
-            }
-        });
+            },
+        );
     }
 
     fn read(
@@ -1554,16 +1559,19 @@ impl Filesystem for SharedFileSystem {
             .get(&fh.0)
             .map(|open_file_handle| open_file_handle.entry_id)
             .unwrap_or(ino.0);
-        self.run_request(entry_id, move |file_system| {
-            let mut bytes = Vec::new();
-            match file_system
-                .folder
-                .read_file_range(entry_id, offset, u64::from(size), &mut bytes)
-            {
-                Ok(()) => reply.data(&bytes),
+        self.run_request(
+            move |file_system| {
+                let mut bytes = Vec::new();
+                file_system
+                    .folder
+                    .read_file_range(entry_id, offset, u64::from(size), &mut bytes)
+                    .map(|()| bytes)
+            },
+            move |_, read_result| match read_result {
+                Ok(bytes) => reply.data(&bytes),
                 Err(error) => reply.error(session_folder_error_to_errno(error)),
-            }
-        });
+            },
+        );
     }
 
     fn write(
@@ -1600,18 +1608,22 @@ impl Filesystem for SharedFileSystem {
             .get(&fh.0)
             .map(|open_file_handle| open_file_handle.entry_id)
             .unwrap_or(ino.0);
-        if self.folder.can_wait_for_change(entry_id) {
-            let written_bytes = data.to_vec();
-            self.run_change(move |file_system, _| {
-                let write_result =
-                    file_system
-                        .folder
-                        .write_file_range(entry_id, offset, &written_bytes);
-                reply_write_end(reply, written_bytes.len(), write_result);
-            });
-        } else {
-            let write_result = self.folder.write_file_range(entry_id, offset, data);
-            reply_write_end(reply, data.len(), write_result);
+        // As [`SharedFileSystem::run_request`]. The bytes are copied only for the
+        // write that runs again.
+        let write_result =
+            run_without_change_wait(|| self.folder.write_file_range(entry_id, offset, data));
+        match write_result {
+            Some(write_result) => reply_write_end(reply, data.len(), write_result),
+            None => {
+                let written_bytes = data.to_vec();
+                self.run_change(move |file_system, _| {
+                    let write_result =
+                        file_system
+                            .folder
+                            .write_file_range(entry_id, offset, &written_bytes);
+                    reply_write_end(reply, written_bytes.len(), write_result);
+                });
+            }
         }
     }
 
@@ -1627,15 +1639,15 @@ impl Filesystem for SharedFileSystem {
             reply.ok();
             return;
         }
-        self.run_request(ino.0, move |file_system| {
-            reply_change_end(
-                reply,
+        self.run_request(
+            move |file_system| {
                 file_system
                     .folder
                     .sync_file(ino.0)
-                    .map_err(session_folder_error_to_errno),
-            );
-        });
+                    .map_err(session_folder_error_to_errno)
+            },
+            move |_, sync_result| reply_change_end(reply, sync_result),
+        );
     }
 
     fn release(
@@ -1667,36 +1679,39 @@ impl Filesystem for SharedFileSystem {
             reply.ok();
             return;
         }
-        self.run_request(ino.0, move |file_system| {
-            reply_change_end(
-                reply,
+        self.run_request(
+            move |file_system| {
                 file_system
                     .folder
                     .sync_file(ino.0)
-                    .map_err(session_folder_error_to_errno),
-            );
-        });
+                    .map_err(session_folder_error_to_errno)
+            },
+            move |_, sync_result| reply_change_end(reply, sync_result),
+        );
     }
 
     fn opendir(&self, _request: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        self.run_request(ino.0, move |file_system| {
-            let entries = match file_system.build_directory_reply_entries(ino.0) {
-                Ok(entries) => entries,
-                Err(errno) => {
-                    reply.error(errno);
-                    return;
-                }
-            };
-            let directory_handle = file_system
-                .next_directory_handle
-                .fetch_add(1, Ordering::SeqCst);
-            file_system
-                .directory_entries_by_handle
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(directory_handle, entries);
-            reply.opened(FileHandle(directory_handle), FopenFlags::empty());
-        });
+        self.run_request(
+            move |file_system| file_system.build_directory_reply_entries(ino.0),
+            move |file_system, list_result| {
+                let entries = match list_result {
+                    Ok(entries) => entries,
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                };
+                let directory_handle = file_system
+                    .next_directory_handle
+                    .fetch_add(1, Ordering::SeqCst);
+                file_system
+                    .directory_entries_by_handle
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(directory_handle, entries);
+                reply.opened(FileHandle(directory_handle), FopenFlags::empty());
+            },
+        );
     }
 
     fn readdir(
@@ -1718,17 +1733,18 @@ impl Filesystem for SharedFileSystem {
                 SessionFolderFileSystem::reply_directory_entries(&entries, offset, &mut reply);
                 reply.ok();
             }
-            None => self.run_request(ino.0, move |file_system| {
-                let entries = match file_system.build_directory_reply_entries(ino.0) {
-                    Ok(entries) => entries,
-                    Err(errno) => {
-                        reply.error(errno);
-                        return;
+            None => self.run_request(
+                move |file_system| file_system.build_directory_reply_entries(ino.0),
+                move |_, list_result| match list_result {
+                    Ok(entries) => {
+                        SessionFolderFileSystem::reply_directory_entries(
+                            &entries, offset, &mut reply,
+                        );
+                        reply.ok();
                     }
-                };
-                SessionFolderFileSystem::reply_directory_entries(&entries, offset, &mut reply);
-                reply.ok();
-            }),
+                    Err(errno) => reply.error(errno),
+                },
+            ),
         }
     }
 
@@ -1782,9 +1798,10 @@ impl Filesystem for SharedFileSystem {
     }
 
     fn access(&self, _request: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        self.run_request(ino.0, move |file_system| {
-            reply_change_end(reply, file_system.read_file_attributes(ino.0).map(|_| ()));
-        });
+        self.run_request(
+            move |file_system| file_system.read_file_attributes(ino.0).map(|_| ()),
+            move |_, read_result| reply_change_end(reply, read_result),
+        );
     }
 
     fn create(

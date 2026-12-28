@@ -646,11 +646,11 @@ fn an_app_that_waits_for_change_events_hears_each_change_on_desk() {
                     panic!("the app hears no event of change {change_index}, about {entry_name}")
                 })
                 .expect("the watch works");
-            let names_entry = watch_event
+            let is_naming_entry = watch_event
                 .paths
                 .iter()
                 .any(|event_path| event_path.ends_with(entry_name));
-            if names_entry && !watch_event.kind.is_access() {
+            if is_naming_entry && !watch_event.kind.is_access() {
                 break;
             }
         }

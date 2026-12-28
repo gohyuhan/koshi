@@ -130,7 +130,7 @@ struct LateRename {
 #[derive(Default)]
 struct FakeDeskChanges {
     /// While it is `true`, no change gets its answer.
-    are_changes_held: AtomicBool,
+    has_held_changes: AtomicBool,
     /// Whether a rename takes place before it is held.
     is_rename_applied_first: AtomicBool,
     started_change_count: AtomicUsize,
@@ -149,7 +149,7 @@ impl FakeDeskChanges {
     /// Count one change, and wait while the changes are held.
     fn hold_change(&self) {
         self.started_change_count.fetch_add(1, Ordering::SeqCst);
-        while self.are_changes_held.load(Ordering::SeqCst) {
+        while self.has_held_changes.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -201,7 +201,7 @@ struct HeldChanges<'a>(&'a FakeDeskChanges);
 
 impl Drop for HeldChanges<'_> {
     fn drop(&mut self) {
-        self.0.are_changes_held.store(false, Ordering::SeqCst);
+        self.0.has_held_changes.store(false, Ordering::SeqCst);
     }
 }
 
@@ -2486,13 +2486,10 @@ fn a_mounted_session_folder_reads_a_locally_written_file() {
         .write_file_range(entry_id, 0, b"WXYZ")
         .expect("the write lands");
     folder.sync_file(entry_id).expect("the sync lands");
-    let (change_sender, change_receiver) = std::sync::mpsc::channel();
-    folder.set_change_sender(change_sender);
     let mount_directory = tempfile::tempdir().expect("the mount folder makes");
     let mut mounted = crate::session_folder_fuse::mount_session_folder(
         Arc::clone(&folder),
         mount_directory.path().to_path_buf(),
-        change_receiver,
     )
     .expect("the folder mounts");
     let read_bytes =
@@ -2922,18 +2919,23 @@ impl SessionFolder {
         (fake_desk, folder, file_entry_id)
     }
 
-    /// Start a delete of `path_names`, which runs until the returned value
+    /// Start a rename in the root folder, which runs until the returned value
     /// drops.
-    pub(crate) fn hold_test_delete(&self, path_names: &[String]) -> impl Sized {
+    pub(crate) fn hold_test_rename(
+        &self,
+        from_entry_name: &str,
+        to_entry_name: &str,
+    ) -> impl Sized {
         self.shared
             .start_change(
-                FolderChange::Delete {
-                    path_names: path_names.to_vec(),
+                FolderChange::Rename {
+                    from_path_names: vec![from_entry_name.to_string()],
+                    to_path_names: vec![to_entry_name.to_string()],
                 },
                 ChangeTurn::from_wait_limit(None),
             )
             .map(Some)
-            .expect("the delete starts")
+            .expect("the rename starts")
     }
 }
 
@@ -3346,7 +3348,7 @@ fn run_during_change<ChangeEnd: Send>(
 ) -> ChangeEnd {
     let file_changes = &fake_desk.file_changes;
     let started_change_count = file_changes.started_change_count.load(Ordering::SeqCst);
-    file_changes.are_changes_held.store(true, Ordering::SeqCst);
+    file_changes.has_held_changes.store(true, Ordering::SeqCst);
     std::thread::scope(|scope| {
         let held_changes = HeldChanges(file_changes);
         let change_thread = scope.spawn(change);
@@ -3367,7 +3369,7 @@ fn an_answer_holds_no_file_while_desk_creates_the_copy() {
     let fake_desk = spawn_fake_desk("version-1");
     let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
     let shared = Arc::clone(&folder.shared);
-    let mut are_files_free = false;
+    let mut has_free_files = false;
 
     let answer_result = save_copy_while_desk_creates_it(&folder, &fake_desk, || {
         let (guard_sender, guard_receiver) = std::sync::mpsc::channel();
@@ -3375,10 +3377,10 @@ fn an_answer_holds_no_file_while_desk_creates_the_copy() {
             drop(shared.spool.lock_all_path_guards());
             let _ = guard_sender.send(());
         });
-        are_files_free = guard_receiver.recv_timeout(Duration::from_secs(5)).is_ok();
+        has_free_files = guard_receiver.recv_timeout(Duration::from_secs(5)).is_ok();
     });
 
-    assert!(are_files_free);
+    assert!(has_free_files);
     assert!(
         matches!(answer_result, Ok(WaitingEditOutcome::Applied)),
         "{answer_result:?}"
@@ -3639,7 +3641,7 @@ fn two_changes_of_two_files_run_at_one_time() {
     let first_id = assign_root_entry_id(&folder, "first.txt");
     let second_id = assign_root_entry_id(&folder, "second.txt");
     let started_change_count = &fake_desk.file_changes.started_change_count;
-    let mut are_both_started = false;
+    let mut has_both_started = false;
 
     std::thread::scope(|scope| {
         run_during_change(
@@ -3648,8 +3650,8 @@ fn two_changes_of_two_files_run_at_one_time() {
             || {
                 scope.spawn(|| folder.delete_entry(second_id, None));
                 let hold_start = Instant::now();
-                while !are_both_started && hold_start.elapsed() < LONG_HOLD {
-                    are_both_started = started_change_count.load(Ordering::SeqCst) == 2;
+                while !has_both_started && hold_start.elapsed() < LONG_HOLD {
+                    has_both_started = started_change_count.load(Ordering::SeqCst) == 2;
                     std::thread::sleep(Duration::from_millis(1));
                 }
             },
@@ -3657,7 +3659,7 @@ fn two_changes_of_two_files_run_at_one_time() {
         .expect("the rename ends");
     });
 
-    assert!(are_both_started);
+    assert!(has_both_started);
     assert_eq!(
         *lock(&fake_desk.file_changes.deleted_paths),
         [["second.txt"]]

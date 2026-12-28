@@ -753,7 +753,7 @@ fn validate_one_path_name(
         let has_windows_forbidden_character = path_name.chars().any(|name_character| {
             matches!(name_character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
         });
-        let ends_with_dot_or_space = path_name.ends_with('.') || path_name.ends_with(' ');
+        let has_trailing_dot_or_space = path_name.ends_with('.') || path_name.ends_with(' ');
         let name_stem = path_name.split('.').next().unwrap_or(path_name);
         let is_reserved_device_name = [
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
@@ -761,7 +761,7 @@ fn validate_one_path_name(
         ]
         .iter()
         .any(|reserved_name| reserved_name.eq_ignore_ascii_case(name_stem));
-        if has_windows_forbidden_character || ends_with_dot_or_space || is_reserved_device_name {
+        if has_windows_forbidden_character || has_trailing_dot_or_space || is_reserved_device_name {
             return Err(FileServiceRefusal::InvalidName);
         }
     }

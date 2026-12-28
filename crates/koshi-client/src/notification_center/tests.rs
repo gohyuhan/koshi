@@ -1071,7 +1071,7 @@ fn a_frame_with_no_room_removes_the_center_at_once_and_a_larger_frame_leaves_it_
     let render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
 
     client.update_notification_center(&render_snapshot, &mouse_frame.committed_regions);
-    let on_the_same_frame = client
+    let is_open_on_same_frame = client
         .get_notification_history()
         .is_notification_center_open();
     client.update_notification_center(
@@ -1081,7 +1081,7 @@ fn a_frame_with_no_room_removes_the_center_at_once_and_a_larger_frame_leaves_it_
     let on_the_narrow_frame = get_center(&client);
     client.update_notification_center(&render_snapshot, &mouse_frame.committed_regions);
 
-    assert!(on_the_same_frame);
+    assert!(is_open_on_same_frame);
     assert_eq!(on_the_narrow_frame, None);
     assert_eq!(get_center(&client), None);
     assert_eq!(client.get_active_input_mode(), LockMode::Normal);

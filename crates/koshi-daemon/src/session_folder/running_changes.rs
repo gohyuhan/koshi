@@ -54,25 +54,16 @@ impl FolderChange {
         })
     }
 
-    fn overlaps(&self, other_change: &FolderChange) -> bool {
+    fn is_overlapping(&self, other_change: &FolderChange) -> bool {
         other_change
             .list_paths()
             .into_iter()
             .any(|changed_path| self.is_near(changed_path))
     }
 
-    /// Whether a request about the entry `path_names`, or about a name in it,
-    /// can wait for this change.
-    pub(super) fn can_delay(&self, path_names: &[String]) -> bool {
-        match self {
-            FolderChange::Rename { .. } | FolderChange::Delete { .. } => self.is_near(path_names),
-            FolderChange::Create { .. } | FolderChange::SetMode { .. } => false,
-        }
-    }
-
     /// Whether this change decides which entry the name `path_names` holds: the
     /// two names of a rename, and each name under the new one.
-    pub(super) fn moves_name(&self, path_names: &[String]) -> bool {
+    pub(super) fn is_moving_name(&self, path_names: &[String]) -> bool {
         match self {
             FolderChange::Rename {
                 from_path_names,
@@ -84,7 +75,7 @@ impl FolderChange {
 
     /// Whether this change decides which names the folder `folder_path_names`
     /// holds.
-    pub(super) fn moves_name_in(&self, folder_path_names: &[String]) -> bool {
+    pub(super) fn is_moving_name_in(&self, folder_path_names: &[String]) -> bool {
         match self {
             FolderChange::Rename {
                 from_path_names,
@@ -106,7 +97,7 @@ impl FolderChange {
     }
 
     /// Whether this change gives the entry at `path_names` another path.
-    pub(super) fn moves_entry(&self, path_names: &[String]) -> bool {
+    pub(super) fn is_moving_entry(&self, path_names: &[String]) -> bool {
         match self {
             FolderChange::Rename {
                 from_path_names, ..
@@ -117,7 +108,7 @@ impl FolderChange {
 
     /// Whether the entry at `path_names` goes with this change: a delete, and a
     /// rename over it.
-    pub(super) fn ends_entry(&self, path_names: &[String]) -> bool {
+    pub(super) fn is_ending_entry(&self, path_names: &[String]) -> bool {
         match self {
             FolderChange::Rename {
                 from_path_names,
@@ -129,7 +120,7 @@ impl FolderChange {
     }
 
     /// Whether no edit of the file `path_names` goes to desk during this change.
-    pub(super) fn holds_edit(&self, path_names: &[String]) -> bool {
+    pub(super) fn is_holding_edit(&self, path_names: &[String]) -> bool {
         !matches!(self, FolderChange::Create { .. })
             && self
                 .list_paths()
@@ -176,26 +167,39 @@ pub(super) enum ChangeWait {
     /// This rename stands in the way, and the caller settles it.
     Unsettled(ChangeTicket, Box<PendingRename>),
     TimedOut,
-    /// A change stands in the way, and the request runs in
-    /// [`run_without_change_wait`].
+    /// A change that runs or is unsettled stands in the way, and the request
+    /// runs in [`run_without_change_wait`].
     Refused,
     Closed,
 }
 
+/// What a thread does when a change stands in the way of its request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeWaitRule {
+    /// The request waits for the change.
+    Wait,
+    /// The wait ends at once with [`ChangeWait::Refused`]. `has_refused` tells
+    /// whether one did.
+    Refuse { has_refused: bool },
+}
+
 thread_local! {
-    /// Whether [`run_without_change_wait`] runs on this thread.
-    static IS_CHANGE_WAIT_REFUSED: Cell<bool> = const { Cell::new(false) };
+    static CHANGE_WAIT_RULE: Cell<ChangeWaitRule> = const { Cell::new(ChangeWaitRule::Wait) };
 }
 
 /// Run `request` on this thread. Each wait for a change of a session folder
-/// that it makes ends at once with [`ChangeWait::Refused`].
+/// that it makes ends at once with [`ChangeWait::Refused`]. Returns the answer
+/// of `request`, or `None` when a wait was refused.
 ///
 /// Example: `notes.txt` is being renamed to `papers.txt`. A lookup of
-/// `papers.txt` in `request` gives `OutboxEntrySending` at once.
-pub(crate) fn run_without_change_wait(request: impl FnOnce()) {
-    let was_refused = IS_CHANGE_WAIT_REFUSED.replace(true);
-    request();
-    IS_CHANGE_WAIT_REFUSED.set(was_refused);
+/// `papers.txt` in `request` gives `OutboxEntrySending` at once, and the call
+/// returns `None`.
+pub(crate) fn run_without_change_wait<Answer>(request: impl FnOnce() -> Answer) -> Option<Answer> {
+    let outer_rule = CHANGE_WAIT_RULE.replace(ChangeWaitRule::Refuse { has_refused: false });
+    let answer = request();
+    let has_refused =
+        CHANGE_WAIT_RULE.replace(outer_rule) == ChangeWaitRule::Refuse { has_refused: true };
+    (!has_refused).then_some(answer)
 }
 
 impl RunningChanges {
@@ -277,7 +281,7 @@ impl ChangeTicket {
                     .find(|change_record| change_record.change_number == change_number)?;
                 change_table.change_records.iter().position(|earlier| {
                     earlier.change_number < change_number
-                        && earlier.change.overlaps(&own_change.change)
+                        && earlier.change.is_overlapping(&own_change.change)
                 })
             },
             |change_table| {
@@ -421,13 +425,14 @@ impl SharedSessionFolder {
                 take_turn(&mut change_table);
                 return ChangeWait::Free { has_waited };
             };
+            if matches!(CHANGE_WAIT_RULE.get(), ChangeWaitRule::Refuse { .. }) {
+                CHANGE_WAIT_RULE.set(ChangeWaitRule::Refuse { has_refused: true });
+                return ChangeWait::Refused;
+            }
             if let Some((change_ticket, pending_rename)) =
                 self.claim_unsettled_rename(&mut change_table.change_records[blocking_index])
             {
                 return ChangeWait::Unsettled(change_ticket, pending_rename);
-            }
-            if IS_CHANGE_WAIT_REFUSED.get() {
-                return ChangeWait::Refused;
             }
             let remaining_wait = wait_deadline.saturating_duration_since(Instant::now());
             if remaining_wait.is_zero() {

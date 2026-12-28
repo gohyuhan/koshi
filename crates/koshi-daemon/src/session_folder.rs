@@ -18,7 +18,6 @@ use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,6 +43,7 @@ use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod change_events;
+pub(crate) mod change_queue;
 pub(crate) mod id_table;
 pub(crate) mod kept_entries;
 pub(crate) mod local_store;
@@ -60,6 +60,7 @@ mod tests;
 
 use change_events::ChangeEvents;
 pub use change_events::{SessionMachineChange, SessionMachineChangeKind};
+use change_queue::ChangeQueue;
 use id_table::IdTable;
 use kept_entries::{KeptEntries, KeptEntryPlan, KeptListPlan, MAX_LISTED_ENTRY_COUNT_ON_MISS};
 use koshi_config::types::DEFAULT_SESSION_FOLDER_IDLE_MINUTES;
@@ -527,6 +528,7 @@ struct SharedSessionFolder {
     sender_thread_handle: Mutex<Option<JoinHandle<()>>>,
     mount_lifetime: Mutex<SessionFolderMountLifetime>,
     change_events: Mutex<ChangeEvents>,
+    change_queue: Arc<ChangeQueue>,
     /// Whether the last dial ended with no answer from desk.
     is_server_unreachable: AtomicBool,
     /// Whether a connection ended and no dial followed it yet.
@@ -1704,6 +1706,7 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         let pending_renames = read_pending_renames(&pending_renames_folder_path)
             .map_err(SessionFolderError::StateFolder)?;
+        let change_queue = Arc::new(ChangeQueue::default());
         let shared = Arc::new(SharedSessionFolder {
             saved_server_handle: SavedServerHandle::from_store_directory(
                 state_directory.to_path_buf(),
@@ -1741,7 +1744,8 @@ impl SessionFolder {
             mount_lifetime: Mutex::new(SessionFolderMountLifetime::new(
                 session_folder_idle_minutes,
             )),
-            change_events: Mutex::new(ChangeEvents::default()),
+            change_events: Mutex::new(ChangeEvents::from_change_queue(Arc::clone(&change_queue))),
+            change_queue,
             is_server_unreachable: AtomicBool::new(false),
             is_redial_due: AtomicBool::new(false),
             signal_listener: OnceLock::new(),
@@ -1784,16 +1788,12 @@ impl SessionFolder {
         let _ = self.shared.signal_listener.set(signal_listener);
     }
 
-    /// Send each change on the session machine that apps hear to
-    /// `change_sender`.
-    pub fn set_change_sender(&self, change_sender: Sender<SessionMachineChange>) {
-        lock(&self.shared.change_events).set_change_sender(change_sender);
-    }
-
-    /// Stop sending changes, closing the channel of
-    /// [`set_change_sender`](Self::set_change_sender).
-    pub fn clear_change_sender(&self) {
-        lock(&self.shared.change_events).clear_change_sender();
+    /// Wait for the next change on the session machine that apps hear, and take
+    /// it. `None` once the folder closes.
+    pub fn wait_for_next_change(&self) -> Option<SessionMachineChange> {
+        self.shared
+            .change_queue
+            .wait_for_next_change(&self.shared.kept_entries)
     }
 
     /// The state folder of this mounted folder.
@@ -1868,7 +1868,7 @@ impl SessionFolder {
             koshi_ipc::file_service::validate_path_names(&path, false)
                 .map_err(SessionFolderError::Refused)?;
             let (stored_name, attributes) = self.read_between_changes(
-                |change| change.moves_name(&path),
+                |change| change.is_moving_name(&path),
                 call_start,
                 || self.read_path_attributes(&path, call_start),
             )?;
@@ -1907,7 +1907,7 @@ impl SessionFolder {
             let has_waited = is_missing
                 && self
                     .shared
-                    .wait_for_changes(|change| change.moves_entry(&path_names), call_start)?;
+                    .wait_for_changes(|change| change.is_moving_entry(&path_names), call_start)?;
             let present_path_names = lock(&self.shared.id_table).get_path_names(entry_id);
             let has_moved = present_path_names.is_some_and(|present| present != path_names);
             if !has_waited && !has_moved {
@@ -1937,19 +1937,6 @@ impl SessionFolder {
         let second_result = read_names();
         self.shared.wait_for_changes(&is_blocking, call_start)?;
         second_result
-    }
-
-    /// Whether a request about the entry `entry_id`, or about a name in it, can
-    /// wait for a rename or a delete that runs.
-    pub fn can_wait_for_change(&self, entry_id: u64) -> bool {
-        self.shared.running_changes.has_change(|_| true)
-            && lock(&self.shared.id_table)
-                .get_path_names(entry_id)
-                .is_some_and(|path_names| {
-                    self.shared
-                        .running_changes
-                        .has_change(|change| change.can_delay(&path_names))
-                })
     }
 
     /// Read the attributes of the entry `entry_id` names.
@@ -1993,7 +1980,7 @@ impl SessionFolder {
         let call_start = Instant::now();
         self.read_at_present_path(folder_entry_id, call_start, |folder_path_names| {
             self.read_between_changes(
-                |change| change.moves_name_in(folder_path_names),
+                |change| change.is_moving_name_in(folder_path_names),
                 call_start,
                 || self.list_folder_at(folder_entry_id, folder_path_names, call_start),
             )
@@ -2232,6 +2219,7 @@ impl SessionFolder {
         self.shared.wake_outbox_sender();
         self.shared.outbox.wake_claim_waiters();
         self.shared.running_changes.close();
+        self.shared.change_queue.close();
     }
 
     /// Join background threads and compact the id file. The caller holds the state lease write guard.
@@ -2949,10 +2937,9 @@ impl SessionFolder {
                 change_turn,
             )?;
             let parent_path_names = self.shared.resolve_entry_path_names(new_parent_entry_id)?;
-            let are_paths_present = self.shared.resolve_entry_path_names(entry_id)?
-                == from_path_names
+            let has_both_paths = self.shared.resolve_entry_path_names(entry_id)? == from_path_names
                 && to_path_names[..to_path_names.len() - 1] == parent_path_names;
-            if !are_paths_present {
+            if !has_both_paths {
                 continue;
             }
             let replaced_entry_id =
@@ -3174,7 +3161,7 @@ impl SessionFolder {
     ) -> Result<WaitingEditOutcome, SessionFolderError> {
         let _lease = self.begin_call()?;
         self.shared
-            .wait_for_changes(|change| change.holds_edit(path_names), Instant::now())?;
+            .wait_for_changes(|change| change.is_holding_edit(path_names), Instant::now())?;
         let outbox = &self.shared.outbox;
         let path_guard = self.shared.spool.path_guard(path_names);
         let outbox_entry = outbox
@@ -3370,9 +3357,9 @@ impl SessionFolder {
             .shared
             .spool
             .lock_two_path_guards(path_names, &new_path_names);
-        let does_app_edit_copy = new_path_names != *path_names
+        let is_app_editing_copy = new_path_names != *path_names
             && self.shared.describe_local_edits(&new_path_names).is_some();
-        if does_app_edit_copy {
+        if is_app_editing_copy {
             return Err(SessionFolderError::EditInUse);
         }
         let move_result = self.check_edit_unchanged(outbox_entry).and_then(|()| {
@@ -3545,14 +3532,14 @@ impl SessionFolder {
         let byte_range = &version_range.byte_range;
         let mut block_indexes = byte_range.start / RANGE_CACHE_BLOCK_BYTE_COUNT
             ..byte_range.end.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT);
-        let holds_each_block = block_indexes.all(|block_index| {
+        let has_each_block = block_indexes.all(|block_index| {
             self.shared.range_cache.has_block(
                 version_range.path_names,
                 version_range.file_version,
                 block_index,
             )
         });
-        if holds_each_block {
+        if has_each_block {
             SessionFolderError::StateFolder(io::Error::other(
                 "a cached block of the file could not be read",
             ))
@@ -3814,7 +3801,6 @@ impl SessionFolder {
         if !self.shared.is_closed.swap(true, Ordering::SeqCst) {
             self.cancel_open_handles();
         }
-        self.clear_change_sender();
         let mut lease = self
             .state_lease
             .write()
@@ -4468,7 +4454,7 @@ impl SessionFolder {
         loop {
             let path_names = self.shared.resolve_entry_path_names(entry_id)?;
             self.shared
-                .wait_for_changes(|change| change.ends_entry(&path_names), call_start)?;
+                .wait_for_changes(|change| change.is_ending_entry(&path_names), call_start)?;
             let path_guard = self.shared.spool.path_guard(&path_names);
             let is_present_path = lock(&self.shared.id_table)
                 .get_path_names(entry_id)
@@ -4477,7 +4463,7 @@ impl SessionFolder {
                 && !self
                     .shared
                     .running_changes
-                    .has_change(|change| change.ends_entry(&path_names));
+                    .has_change(|change| change.is_ending_entry(&path_names));
             if is_present_path {
                 return Ok((path_names, path_guard));
             }
@@ -5771,7 +5757,7 @@ fn send_one_outbox_entry(
         .is_some_and(|path_names| {
             shared
                 .running_changes
-                .has_change(|change| change.holds_edit(&path_names))
+                .has_change(|change| change.is_holding_edit(&path_names))
         });
     if is_held {
         return Ok(());

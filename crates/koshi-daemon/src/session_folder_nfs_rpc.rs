@@ -258,10 +258,8 @@ pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
     u64::from_be_bytes(verifier_bytes)
 }
 
-/// Whether `record_bytes` is an NFS call that can wait for a change on the
-/// server: a call of one of [`CHANGE_PROCEDURES`], and a call about an entry of
-/// `folder` that a rename or a delete holds.
-pub(crate) fn can_wait_for_change(record_bytes: &[u8], folder: &SessionFolder) -> bool {
+/// Whether `record_bytes` is an NFS call of one of [`CHANGE_PROCEDURES`].
+pub(crate) fn is_change_call(record_bytes: &[u8]) -> bool {
     let mut reader = XdrReader::new(record_bytes);
     let mut header_fields = [0u32; 6];
     for header_field in &mut header_fields {
@@ -272,18 +270,7 @@ pub(crate) fn can_wait_for_change(record_bytes: &[u8], folder: &SessionFolder) -
     }
     let [_transaction_id, _message_type, _rpc_version, program, _version, procedure] =
         header_fields;
-    if program != NFS_PROGRAM {
-        return false;
-    }
-    if CHANGE_PROCEDURES.contains(&procedure) {
-        return true;
-    }
-    // The credential and the verifier stand before the handle of the entry.
-    let has_arguments = skip_auth(&mut reader).is_ok() && skip_auth(&mut reader).is_ok();
-    has_arguments
-        && reader
-            .read_fh()
-            .is_ok_and(|entry_id| folder.can_wait_for_change(entry_id))
+    program == NFS_PROGRAM && CHANGE_PROCEDURES.contains(&procedure)
 }
 
 /// The reply to one request record, or `None` for a record that gets no reply:
@@ -1106,7 +1093,7 @@ fn handle_nfs_call(
             writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
             writer.write_u64(0);
             let mut used_bytes = 0usize;
-            let mut wrote_entry = false;
+            let mut has_written_entry = false;
             let mut is_eof = true;
             for (entry_id, entry_name, attributes) in directory_entries {
                 if entry_id <= cookie {
@@ -1114,12 +1101,12 @@ fn handle_nfs_call(
                 }
                 let entry_byte_count =
                     24 + padded_length(entry_name.len()) + if is_plus { 24 + 128 } else { 0 };
-                if wrote_entry && used_bytes + entry_byte_count > count {
+                if has_written_entry && used_bytes + entry_byte_count > count {
                     is_eof = false;
                     break;
                 }
                 used_bytes += entry_byte_count;
-                wrote_entry = true;
+                has_written_entry = true;
                 writer.write_bool(true);
                 writer.write_u64(entry_id);
                 writer.write_string(&entry_name);

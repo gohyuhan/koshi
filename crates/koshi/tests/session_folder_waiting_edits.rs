@@ -6,6 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Instant;
 
 use koshi_daemon::session_folder::{
@@ -37,7 +38,7 @@ const CHANGED_DESK_BYTES: &[u8] = b"another person wrote this";
 /// A session folder with one edit of `subject/report.txt`.
 struct EditedFolder {
     test_session: SessionFolderTestSession,
-    folder: SessionFolder,
+    folder: Arc<SessionFolder>,
     signal_receiver: Receiver<SessionFolderSignal>,
     subject_folder: PathBuf,
     file_path: PathBuf,
@@ -63,7 +64,7 @@ impl EditedFolder {
         prepare_desk_file(&file_path);
         let folder = test_session.open_session_folder();
         let (signal_sender, signal_receiver) = mpsc::channel();
-        folder.set_signal_listener(std::sync::Arc::new(move |session_folder_signal| {
+        folder.set_signal_listener(Arc::new(move |session_folder_signal| {
             let _ = signal_sender.send(session_folder_signal);
         }));
         let subject_entry_id = lookup_subject_entry(&folder, &subject_folder);
@@ -86,7 +87,7 @@ impl EditedFolder {
             .expect("the edit is written");
         EditedFolder {
             test_session,
-            folder,
+            folder: Arc::new(folder),
             signal_receiver,
             path_names: path_names_of(&file_path),
             subject_folder,
@@ -799,18 +800,23 @@ fn show_gives_the_changed_parts_and_discard_removes_the_edit_alone() {
     edited_folder.folder.close();
 }
 
-/// Take the changes that `edited_folder` sends to the thread that raises the
-/// change events.
+/// Take the changes that `edited_folder` gives to the thread that raises the
+/// change events, until the folder closes.
 fn receive_changes(edited_folder: &EditedFolder) -> Receiver<SessionMachineChange> {
     let (change_sender, change_receiver) = mpsc::channel();
-    edited_folder.folder.set_change_sender(change_sender);
+    let folder = Arc::clone(&edited_folder.folder);
+    std::thread::spawn(move || {
+        while let Some(change) = folder.wait_for_next_change() {
+            let _ = change_sender.send(change);
+        }
+    });
     change_receiver
 }
 
 /// Wait for one change for each of `expected_changes`, a path and what changed
 /// there, in that order. Skips the changes outside the home of the edited
-/// file's machine, a change that repeats the one before it, and a change of the
-/// attributes of the folder that holds the edited file. Desk reports the last
+/// file's machine, a change that repeats the one before it, a removal, and a
+/// change of the attributes of the folder that holds the edited file. Desk reports the last
 /// one at any time after an entry of that folder comes or goes.
 fn assert_next_changes(
     edited_folder: &EditedFolder,
@@ -834,6 +840,7 @@ fn assert_next_changes(
             if change.folder_path_names.starts_with(&home_path_names)
                 && previous_change.as_ref() != Some(&change)
                 && !is_subject_attributes_change
+                && !matches!(change.change_kind, SessionMachineChangeKind::Removed { .. })
             {
                 break change;
             }
@@ -863,6 +870,7 @@ fn an_edit_that_ends_with_no_save_of_its_file_tells_the_apps_to_read_the_file_ag
             SessionMachineChangeKind::ContentChanged,
         )],
     );
+    discarded_edit.folder.close();
 
     let copied_edit = EditedFolder::build_changed(true);
     let change_receiver = receive_changes(&copied_edit);
@@ -883,6 +891,7 @@ fn an_edit_that_ends_with_no_save_of_its_file_tells_the_apps_to_read_the_file_ag
             ),
         ],
     );
+    copied_edit.folder.close();
 }
 
 #[test]
@@ -908,6 +917,7 @@ fn a_file_that_create_again_brings_back_is_new_to_the_apps_with_its_folder() {
             ),
         ],
     );
+    edited_folder.folder.close();
 }
 
 #[test]

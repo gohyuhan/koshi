@@ -447,46 +447,14 @@ fn unmount_removes_exclusive_create_verifiers() {
 }
 
 #[test]
-fn a_call_that_changes_an_entry_or_names_a_held_one_can_wait() {
-    let directory = make_temp_directory();
-    let shared = make_shared(&directory, 42);
-    let folder = &shared.folder;
-    let assign_id = |entry_name: &str| {
-        folder
-            .assign_listed_entry_ids(ROOT_ENTRY_ID, &[entry_name.to_string()])
-            .expect("the id assigns")[0]
-    };
-    let held_id = assign_id("held.txt");
-    let other_id = assign_id("other.txt");
-    let list_waiting_procedures = |entry_id: u64| -> Vec<u32> {
-        (0..=21)
-            .filter(|procedure| {
-                let mut call_record = build_nfs_rpc_record(1, *procedure, 501);
-                write_u32(&mut call_record, FILE_HANDLE_BYTES as u32);
-                call_record.extend_from_slice(&entry_id.to_be_bytes());
-                can_wait_for_change(&call_record, folder)
-            })
-            .collect()
-    };
-    let change_procedures = [2, 8, 9, 10, 12, 13, 14];
-    assert_eq!(list_waiting_procedures(held_id), change_procedures);
-
-    let held_delete = folder.hold_test_delete(&["held.txt".to_string()]);
-    assert_eq!(
-        list_waiting_procedures(held_id),
-        (0..=21).collect::<Vec<u32>>()
-    );
-    assert_eq!(list_waiting_procedures(other_id), change_procedures);
-    drop(held_delete);
-    assert_eq!(list_waiting_procedures(held_id), change_procedures);
+fn a_change_call_is_each_nfs_procedure_that_changes_an_entry() {
+    let change_procedures: Vec<u32> = (0..=21)
+        .filter(|procedure| is_change_call(&build_nfs_rpc_record(1, *procedure, 501)))
+        .collect();
+    assert_eq!(change_procedures, [2, 8, 9, 10, 12, 13, 14]);
 
     let mut mount_record = build_nfs_rpc_record(1, 2, 501);
     mount_record[12..16].copy_from_slice(&MOUNT_PROGRAM.to_be_bytes());
-    assert!(!can_wait_for_change(&mount_record, folder));
-    assert!(!can_wait_for_change(
-        &build_nfs_rpc_record(1, 14, 501)[..20],
-        folder
-    ));
-    folder.close();
-    fs::remove_dir_all(directory).expect("remove temp directory");
+    assert!(!is_change_call(&mount_record));
+    assert!(!is_change_call(&build_nfs_rpc_record(1, 14, 501)[..20]));
 }

@@ -696,14 +696,9 @@ impl SessionFolderService {
             router_events_sender,
             server_identity_of_saved_server(&saved_server),
         ));
-        let (change_sender, change_receiver) = std::sync::mpsc::channel();
-        session_folder.set_change_sender(change_sender);
         #[cfg(target_os = "linux")]
-        let mounted_folder_result = crate::session_folder_mount::mount_session_folder(
-            session_folder,
-            mount_path,
-            change_receiver,
-        );
+        let mounted_folder_result =
+            crate::session_folder_mount::mount_session_folder(session_folder, mount_path);
         #[cfg(target_os = "macos")]
         let mounted_folder_result = match carried_listener {
             Some(listener_descriptor) => {
@@ -711,14 +706,9 @@ impl SessionFolderService {
                     session_folder,
                     mount_path,
                     listener_descriptor,
-                    change_receiver,
                 )
             }
-            None => crate::session_folder_mount::mount_session_folder(
-                session_folder,
-                mount_path,
-                change_receiver,
-            ),
+            None => crate::session_folder_mount::mount_session_folder(session_folder, mount_path),
         };
         let mut mounted_folder = mounted_folder_result
             .map_err(|mount_error| format!("the session folder could not mount: {mount_error}"))?;
@@ -1048,14 +1038,9 @@ pub(crate) fn open_prepared_folder(
     }
     let mount_path = session_folder_mount_path(&prepared_folder_mount.mount_key)?;
     ensure_mount_path_is_directory(&mount_path)?;
-    let (change_sender, change_receiver) = std::sync::mpsc::channel();
-    session_folder.set_change_sender(change_sender);
-    let mut mounted_folder = crate::session_folder_mount::mount_session_folder(
-        session_folder,
-        mount_path,
-        change_receiver,
-    )
-    .map_err(|mount_error| mount_error.to_string())?;
+    let mut mounted_folder =
+        crate::session_folder_mount::mount_session_folder(session_folder, mount_path)
+            .map_err(|mount_error| mount_error.to_string())?;
     mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
         mount_key: prepared_folder_mount.mount_key,
         server_identity: prepared_folder_mount.server_identity,

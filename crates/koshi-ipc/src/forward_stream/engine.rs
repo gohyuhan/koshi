@@ -2575,24 +2575,24 @@ fn spawn_stream_socket_threads(
     let has_non_blocking_failed = reader_socket.set_non_blocking(true).is_err()
         || writer_socket.set_non_blocking(true).is_err();
     let reader_shared_table = Arc::clone(shared_table);
-    let reader_spawned = std::thread::Builder::new()
+    let is_reader_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-reader".to_string())
         .spawn(move || run_stream_reader(reader_shared_table, stream_id, reader_socket))
         .is_ok();
     let writer_shared_table = Arc::clone(shared_table);
-    let writer_spawned = std::thread::Builder::new()
+    let is_writer_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-writer".to_string())
         .spawn(move || run_stream_writer(writer_shared_table, stream_id, writer_socket))
         .is_ok();
-    if reader_spawned && writer_spawned && !has_non_blocking_failed {
+    if is_reader_spawned && is_writer_spawned && !has_non_blocking_failed {
         return true;
     }
     {
         let mut table = lock_stream_table(shared_table);
-        if !reader_spawned {
+        if !is_reader_spawned {
             table.live_stream_worker_count -= 1;
         }
-        if !writer_spawned {
+        if !is_writer_spawned {
             table.live_stream_worker_count -= 1;
         }
     }

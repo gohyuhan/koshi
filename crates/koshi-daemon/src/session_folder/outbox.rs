@@ -695,13 +695,13 @@ impl Outbox {
 
     /// Whether the outbox holds no entry.
     pub(crate) fn is_empty(&self) -> bool {
-        let entries_empty = lock(&self.index).entries_by_number.is_empty();
-        let unreadable_empty = self
+        let is_index_empty = lock(&self.index).entries_by_number.is_empty();
+        let is_unreadable_list_empty = self
             .unreadable_entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .is_empty();
-        entries_empty && unreadable_empty
+        is_index_empty && is_unreadable_list_empty
     }
 
     /// Take a snapshot of one entry.

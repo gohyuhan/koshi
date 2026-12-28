@@ -1,5 +1,5 @@
 //! The threads of a mounted session folder that run each change of an entry on
-//! the server, and each request about an entry that a rename or a delete holds.
+//! the server, and each request that has to wait for a change.
 //! At most `MAX_CHANGE_THREAD_COUNT` of them run at one time.
 //!
 //! Example: 300 programs each rename a file whose edit is on its way to the
@@ -48,7 +48,7 @@ impl ChangeThreads {
         change: impl FnOnce(Option<Duration>) + Send + 'static,
     ) {
         let Some(thread_place) = self.take_place() else {
-            run_without_change_wait(|| change(Some(Duration::ZERO)));
+            let _ = run_without_change_wait(|| change(Some(Duration::ZERO)));
             return;
         };
         let change_slot = Arc::new(Mutex::new(Some(change)));
@@ -64,7 +64,7 @@ impl ChangeThreads {
         if let Err(spawn_error) = spawn_result {
             tracing::warn!(%spawn_error, "a session folder change runs on the thread of its request");
             if let Some(change) = take_change(&change_slot) {
-                run_without_change_wait(|| change(Some(Duration::ZERO)));
+                let _ = run_without_change_wait(|| change(Some(Duration::ZERO)));
             }
         }
     }

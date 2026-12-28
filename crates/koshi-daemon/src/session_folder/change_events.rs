@@ -6,12 +6,14 @@
 //! unsent edit of a file, the folder shows the edit, so a change of that file
 //! on the session machine raises its event when the edit ends.
 //!
-//! The module is pure: no I/O, no locks, no clock.
+//! The module makes no I/O and reads no clock.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use koshi_ipc::file_service::{FileEntryKind, FileServiceAttributes};
+
+use super::change_queue::ChangeQueue;
 
 #[cfg(test)]
 mod tests;
@@ -74,9 +76,8 @@ impl SessionMachineChange {
 }
 
 /// The way of a change to the thread that raises the change events.
-#[derive(Default)]
 pub(crate) struct ChangeEvents {
-    change_sender: Option<Sender<SessionMachineChange>>,
+    change_queue: Arc<ChangeQueue>,
     /// The version of the last save of the viewer, by path.
     saved_version_by_path: HashMap<Vec<String>, String>,
     /// The last version that the session machine reported for a file while the
@@ -85,20 +86,18 @@ pub(crate) struct ChangeEvents {
 }
 
 impl ChangeEvents {
-    pub(crate) fn set_change_sender(&mut self, change_sender: Sender<SessionMachineChange>) {
-        self.change_sender = Some(change_sender);
-    }
-
-    pub(crate) fn clear_change_sender(&mut self) {
-        self.change_sender = None;
-    }
-
-    /// Send `change` to the thread that raises the change events. With no such
-    /// thread, the change is dropped.
-    pub(crate) fn send_change(&self, change: SessionMachineChange) {
-        if let Some(change_sender) = &self.change_sender {
-            let _ = change_sender.send(change);
+    /// The changes of one session folder, which go to `change_queue`.
+    pub(crate) fn from_change_queue(change_queue: Arc<ChangeQueue>) -> Self {
+        Self {
+            change_queue,
+            saved_version_by_path: HashMap::new(),
+            held_version_by_path: HashMap::new(),
         }
+    }
+
+    /// Send `change` to the thread that raises the change events.
+    pub(crate) fn send_change(&self, change: SessionMachineChange) {
+        self.change_queue.push_change(change);
     }
 
     /// Take a change that the session machine reported. `file_version` is the

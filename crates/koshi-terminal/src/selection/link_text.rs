@@ -444,11 +444,11 @@ impl LineQuotes {
             .match_indices(QUOTES)
             .map(|(byte_offset, quote_text)| (text_range.end + byte_offset, quote_text))
             .any(|(quote_index, quote_text)| {
-                let closes_text_around = self.quoted_texts.iter().any(|quoted_text| {
+                let is_closing_text_around = self.quoted_texts.iter().any(|quoted_text| {
                     quoted_text.text_range.start <= text_range.start
                         && quoted_text.text_range.end == quote_index
                 });
-                !closes_text_around
+                !is_closing_text_around
                     && quote_text.starts_with(|quote| {
                         can_close_quoted_text(line_text, quote_index, quote, has_windows_paths)
                     })
