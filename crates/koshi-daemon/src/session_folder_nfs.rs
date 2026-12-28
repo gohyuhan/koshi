@@ -24,6 +24,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::FileEntryKind;
+use koshi_ipc::tls::PolledSocketReader;
 
 use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::{
@@ -604,7 +605,9 @@ impl NfsConnection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut length_bytes = [0u8; 4];
-        (&self.stream).read_exact(&mut length_bytes).ok()?;
+        PolledSocketReader(&self.stream)
+            .read_exact(&mut length_bytes)
+            .ok()?;
         let record_mark = u32::from_be_bytes(length_bytes);
         let is_last_fragment = record_mark & LAST_FRAGMENT_BIT != 0;
         let record_byte_count = (record_mark & !LAST_FRAGMENT_BIT) as usize;
@@ -612,7 +615,9 @@ impl NfsConnection {
             return None;
         }
         let mut record_bytes = vec![0u8; record_byte_count];
-        (&self.stream).read_exact(&mut record_bytes).ok()?;
+        PolledSocketReader(&self.stream)
+            .read_exact(&mut record_bytes)
+            .ok()?;
         Some(record_bytes)
     }
 

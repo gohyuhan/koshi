@@ -15,6 +15,7 @@ use koshi_ipc::file_service::{
     read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceCall,
     FileServiceRefusal, NotWritableReason,
 };
+use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
 /// Longer than one tick of the clock that stamps file change times.
 #[cfg(unix)]
@@ -91,10 +92,8 @@ fn exchange_call_with_bytes(
     call: &FileServiceCall,
     range_bytes: &[u8],
 ) -> Option<FileServiceAnswer> {
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(server);
     let server_thread = std::thread::spawn(move || {
         serve_one_call(&served_server, server_end);
@@ -1957,10 +1956,8 @@ fn a_link_swapped_after_the_open_answers_changed_and_the_link_target_keeps_its_b
         .commit_gate
         .start_commit(std::slice::from_ref(&entry_stat.identity_key))
         .expect("the permit takes");
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
     let server_thread = std::thread::spawn(move || {
         serve_one_call(&served_server, server_end);
@@ -2669,10 +2666,9 @@ fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_sav
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
     let base_version = version_of(&path_names);
-    let (mut first_client, first_server_end) = connected_pair();
-    first_client
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (first_client, first_server_end) = connected_pair();
+    let mut first_client =
+        TimedStreamSocket::from_stream_socket(first_client, Duration::from_secs(20));
     let first_served_server = Arc::clone(&test_server.server);
     let first_server_thread = std::thread::spawn(move || {
         serve_one_call(&first_served_server, first_server_end);
@@ -2743,10 +2739,8 @@ fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_re
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
     let (served_sender, served_receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -2786,5 +2780,38 @@ fn a_saved_write_leaves_no_staging_file_and_no_record() {
     assert_eq!(
         list_names_ending_with(&journal_folder_of(&test_server), &[".journal", ".staging"]),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn range_bytes_that_come_later_than_the_call_record_limit_are_saved() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
+    let served_server = Arc::clone(&test_server.server);
+    let server_thread = std::thread::spawn(move || {
+        serve_one_call(&served_server, server_end);
+    });
+    write_file_service_record(
+        &mut client_end,
+        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
+    )
+    .expect("the call record writes");
+    std::thread::sleep(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_millis(500));
+    client_end
+        .write_all(b"WXYZ")
+        .expect("the range bytes write");
+    let _ = client_end.shutdown_write();
+    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    server_thread.join().expect("the call thread ends");
+
+    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
     );
 }

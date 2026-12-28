@@ -135,19 +135,14 @@ pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> Ca
 
 /// The length and payload of one call share a single deadline.
 struct CallRecordReader<'a> {
-    stream_socket: &'a mut StreamSocket,
+    stream_socket: &'a StreamSocket,
     read_deadline: Instant,
 }
 
 impl Read for CallRecordReader<'_> {
     fn read(&mut self, call_bytes: &mut [u8]) -> io::Result<usize> {
-        let remaining_duration = self.read_deadline.saturating_duration_since(Instant::now());
-        if remaining_duration.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         self.stream_socket
-            .set_read_timeout(Some(remaining_duration))?;
-        self.stream_socket.read(call_bytes)
+            .read_before(call_bytes, self.read_deadline)
     }
 }
 
@@ -162,7 +157,7 @@ impl Read for CallRecordReader<'_> {
 /// open over the running-call count before any handler thread starts.
 pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_socket: StreamSocket) {
     let mut call_reader = CallRecordReader {
-        stream_socket: &mut stream_socket,
+        stream_socket: &stream_socket,
         read_deadline: Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION,
     };
     let call = match read_file_service_record_with_cap(&mut call_reader, MAX_CALL_RECORD_BYTE_COUNT)
@@ -178,10 +173,7 @@ pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_soc
             write_file_service_record(&mut stream_socket, &FileServiceAnswer::Refused { refusal });
     }
     let _ = stream_socket.shutdown_write();
-    drain_unread_call_bytes(
-        &mut stream_socket,
-        compute_announced_range_byte_count(&call),
-    );
+    drain_unread_call_bytes(&stream_socket, compute_announced_range_byte_count(&call));
 }
 
 /// The range byte count one call announces after its record: the sum
@@ -203,20 +195,15 @@ fn compute_announced_range_byte_count(call: &FileServiceCall) -> u64 {
 /// [`CALL_RECORD_READ_TIMEOUT_DURATION`], or more than
 /// `announced_byte_count` bytes arrive. Reads nothing when
 /// `announced_byte_count` is 0.
-fn drain_unread_call_bytes(stream_socket: &mut StreamSocket, announced_byte_count: u64) {
+fn drain_unread_call_bytes(stream_socket: &StreamSocket, announced_byte_count: u64) {
     if announced_byte_count == 0 {
-        return;
-    }
-    if stream_socket
-        .set_read_timeout(Some(CALL_RECORD_READ_TIMEOUT_DURATION))
-        .is_err()
-    {
         return;
     }
     let mut dropped_bytes = vec![0u8; 64 * 1024];
     let mut dropped_byte_count: u64 = 0;
     while dropped_byte_count <= announced_byte_count {
-        match stream_socket.read(&mut dropped_bytes) {
+        let read_deadline = Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION;
+        match stream_socket.read_before(&mut dropped_bytes, read_deadline) {
             Ok(0) => return,
             Ok(read_byte_count) => dropped_byte_count += read_byte_count as u64,
             Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}

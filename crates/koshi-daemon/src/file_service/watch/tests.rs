@@ -15,7 +15,7 @@ use koshi_ipc::file_service::{
     FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
     FolderWatchState,
 };
-use koshi_ipc::forward_stream::StreamSocket;
+use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
 fn create_watch_test_server(watch_limit: usize) -> Arc<FileServiceCallServer> {
     let watch_registry = watch::create_watch_registry_with_limit(watch_limit);
@@ -30,11 +30,9 @@ fn create_watch_test_server(watch_limit: usize) -> Arc<FileServiceCallServer> {
 
 fn start_watch_stream(
     server: &Arc<FileServiceCallServer>,
-) -> (StreamSocket, std::thread::JoinHandle<()>) {
+) -> (TimedStreamSocket, std::thread::JoinHandle<()>) {
     let (client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("the read timeout sets");
+    let client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(15));
     let server_thread =
         watch::spawn_watch_stream_serving(server, server_end).expect("the serving thread spawns");
     // Give the serve thread a moment to place the connection in the slot.
@@ -93,7 +91,7 @@ fn list_folder_watch_number(
 }
 
 fn read_watch_record_until(
-    client_end: &mut StreamSocket,
+    client_end: &mut TimedStreamSocket,
     description: &str,
     mut matches_record: impl FnMut(&FileServiceWatchRecord) -> bool,
 ) -> FileServiceWatchRecord {
@@ -923,10 +921,9 @@ fn a_listing_right_after_the_watch_stream_opens_gets_a_watch_number() {
     let folder_names = path_names_of(directory.path(), &[]);
     let server = create_watch_test_server(128);
     use std::io::Read;
-    let (mut watch_client, server_end) = connected_pair();
-    watch_client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("the read timeout sets");
+    let (watch_client, server_end) = connected_pair();
+    let mut watch_client =
+        TimedStreamSocket::from_stream_socket(watch_client, Duration::from_secs(10));
     let handler = super::super::call_stream_handler_for(&server);
     let is_stream_served = handler(
         server_end,

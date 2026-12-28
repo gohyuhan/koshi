@@ -3527,3 +3527,121 @@ fn a_verifier_remembers_the_last_certificate_it_was_shown() {
         Some(compute_certificate_fingerprint(b"the second certificate"))
     );
 }
+
+/// The read timeout the late-byte tests set on a socket: 20 ms, shorter than
+/// [`LATE_BYTE_DELAY_DURATION`].
+#[cfg(unix)]
+const SHORT_SOCKET_READ_TIMEOUT_DURATION: Duration = Duration::from_millis(20);
+
+/// How long the late-byte tests wait before they send: 200 ms.
+#[cfg(unix)]
+const LATE_BYTE_DELAY_DURATION: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
+#[test]
+fn a_read_of_a_blocking_socket_waits_past_the_read_timeout_of_the_socket() {
+    let (socket, mut peer) = build_loopback_socket_pair();
+    socket
+        .set_read_timeout(Some(SHORT_SOCKET_READ_TIMEOUT_DURATION))
+        .expect("set a read timeout");
+    let sending_thread = std::thread::spawn(move || {
+        std::thread::sleep(LATE_BYTE_DELAY_DURATION);
+        peer.write_all(b"late").expect("the late bytes are written");
+        peer
+    });
+
+    let mut read_bytes = [0u8; 8];
+    let read_byte_count =
+        read_socket_bytes_before(&socket, &mut read_bytes, None).expect("the late bytes are read");
+
+    assert_eq!(&read_bytes[..read_byte_count], b"late");
+    drop(sending_thread.join().expect("the sending thread ends"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_of_a_blocking_socket_ends_at_its_deadline() {
+    let (socket, _peer) = build_loopback_socket_pair();
+    let read_started_at = Instant::now();
+
+    let timeout_error = read_socket_bytes_before(
+        &socket,
+        &mut [0u8; 1],
+        Some(read_started_at + SHORT_TIMEOUT_DURATION),
+    )
+    .expect_err("no byte comes before the deadline");
+
+    let read_duration = read_started_at.elapsed();
+    assert_eq!(timeout_error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(timeout_error.to_string(), "this step ran out of time");
+    assert!(
+        read_duration >= SHORT_TIMEOUT_DURATION - Duration::from_millis(1)
+            && read_duration < SHORT_TIMEOUT_DURATION + DEADLINE_SLACK_DURATION,
+        "the read took {read_duration:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_whose_deadline_passed_leaves_the_waiting_bytes_on_the_socket() {
+    let (socket, mut peer) = build_loopback_socket_pair();
+    peer.write_all(b"kept").expect("the bytes are written");
+    wait_for_socket_byte(&socket).expect("the bytes arrive");
+    let mut read_bytes = [0u8; 8];
+
+    let timeout_error = read_socket_bytes_before(&socket, &mut read_bytes, Some(Instant::now()))
+        .expect_err("no time left ends the read");
+
+    assert_eq!(timeout_error.kind(), io::ErrorKind::TimedOut);
+    let read_byte_count = read_socket_bytes_before(&socket, &mut read_bytes, None)
+        .expect("the waiting bytes are read");
+    assert_eq!(&read_bytes[..read_byte_count], b"kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shutdown_of_either_end_ends_a_polled_read_of_a_blocking_socket() {
+    for is_peer_shut_down in [true, false] {
+        let (socket, peer) = build_loopback_socket_pair();
+        let closing_handle = if is_peer_shut_down { &peer } else { &socket };
+        let closing_handle = closing_handle.try_clone().expect("clone the closing end");
+        let closing_thread = std::thread::spawn(move || {
+            std::thread::sleep(LATE_BYTE_DELAY_DURATION);
+            shut_down_tcp_stream(&closing_handle);
+        });
+
+        let mut read_bytes = Vec::new();
+        let read_byte_count = PolledSocketReader(&socket)
+            .read_to_end(&mut read_bytes)
+            .expect("the stream ends");
+
+        assert_eq!(read_byte_count, 0, "peer shut down: {is_peer_shut_down}");
+        closing_thread.join().expect("the closing thread ends");
+        drop(peer);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_handshake_with_a_silent_peer_ends_at_its_deadline_with_no_read_timeout_on_the_socket() {
+    let (mut dialled, _peer) = build_loopback_socket_pair();
+    let client_connection = ClientConnection::new(
+        Arc::new(build_test_client_config()),
+        build_test_server_name(),
+    )
+    .expect("a client connection");
+    let mut tls_connection = rustls::Connection::Client(client_connection);
+
+    let timeout_error = run_tls_handshake(
+        &mut tls_connection,
+        &mut dialled,
+        Instant::now() + SHORT_TIMEOUT_DURATION,
+    )
+    .expect_err("a silent peer ends the handshake");
+
+    assert_eq!(
+        timeout_error.to_string(),
+        "the TLS handshake did not finish in time"
+    );
+    assert_eq!(dialled.read_timeout().expect("read the timeout"), None);
+}

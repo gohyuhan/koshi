@@ -526,7 +526,7 @@ fn receive_range_bytes(
     staging_file: &mut File,
     total_byte_count: u64,
 ) -> ReceiveOutcome {
-    if stream_socket.set_read_timeout(None).is_err() {
+    if stream_socket.clear_read_timeout().is_err() {
         return ReceiveOutcome::StreamEnded;
     }
     let mut remaining_byte_count = total_byte_count;

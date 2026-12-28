@@ -261,3 +261,28 @@ fn the_mounted_root_is_named_from_itself() {
     set_present_mode(&shared, &root_descriptor, entry_name).expect("the root takes its own mode");
     shared.folder.close();
 }
+
+#[test]
+fn a_record_that_comes_late_is_read_past_the_read_timeout_of_the_socket() {
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("a socket pair");
+    server_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the socket's read timeout");
+    let late_record = build_null_call_record(7);
+    let record_bytes = late_record[4..].to_vec();
+    let sending_thread = std::thread::spawn(move || {
+        for late_part in [&late_record[..4], &late_record[4..]] {
+            std::thread::sleep(Duration::from_millis(100));
+            client_stream
+                .write_all(late_part)
+                .expect("the late part is sent");
+        }
+        client_stream
+    });
+
+    assert_eq!(
+        NfsConnection::new(server_stream).read_record(),
+        Some(record_bytes)
+    );
+    drop(sending_thread.join().expect("the sending thread ends"));
+}

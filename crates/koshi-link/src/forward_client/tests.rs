@@ -1,54 +1,15 @@
 //! Tests for the viewer forward client: the return dial and the close at
 //! drop.
 
-use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use super::*;
 use koshi_ipc::forward_stream::{
     connect_forward_end, ForwardControlFrame, ForwardStreamEngine, ForwardStreamRole,
 };
-use koshi_ipc::transport::{build_frame_halves, Deadlined, FrameReader, ReceivedFrame};
-
-/// One TCP half with deadlines, for framed link halves.
-struct TcpHalf {
-    stream: TcpStream,
-}
-
-impl Read for TcpHalf {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
-    }
-}
-
-impl Write for TcpHalf {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-impl Deadlined for TcpHalf {
-    fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let timeout_duration = deadline.map(|deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let _ = self.stream.set_read_timeout(timeout_duration);
-        let _ = self.stream.set_write_timeout(timeout_duration);
-    }
-
-    fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(idle_timeout);
-        let _ = self.stream.set_write_timeout(idle_timeout);
-    }
-}
+use koshi_ipc::transport::ReceivedFrame;
+use koshi_test_support::tcp_link::build_tcp_link_halves;
 
 /// A connected TCP pair on the loopback interface.
 fn build_tcp_pair() -> (TcpStream, TcpStream) {
@@ -57,20 +18,6 @@ fn build_tcp_pair() -> (TcpStream, TcpStream) {
     let client_stream = TcpStream::connect(listener_address).expect("connect the pair");
     let (server_stream, _) = listener.accept().expect("accept the pair");
     (client_stream, server_stream)
-}
-
-/// Framed halves over one end of a TCP pair.
-fn build_link_halves(stream: &TcpStream) -> (FrameReader, koshi_ipc::transport::FrameWriter) {
-    let reader_stream = stream.try_clone().expect("clone the reader end");
-    let writer_stream = stream.try_clone().expect("clone the writer end");
-    build_frame_halves(
-        Box::new(TcpHalf {
-            stream: reader_stream,
-        }),
-        Box::new(TcpHalf {
-            stream: writer_stream,
-        }),
-    )
 }
 
 /// A forward connection built by hand around `engine`, with no dial.
@@ -90,7 +37,7 @@ fn a_return_while_the_link_stands_is_refused_without_a_dial() {
     let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_forward_end)
         .expect("the engine wake sockets create");
     let (viewer_link_stream, _peer_link_stream) = build_tcp_pair();
-    let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
+    let (frame_reader, frame_writer) = build_tcp_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");
     assert_eq!(
         engine.attach_link(claimed_link_generation, frame_reader, frame_writer),
@@ -113,14 +60,14 @@ fn closing_a_connection_sends_the_goodbye_frame() {
     let engine = ForwardStreamEngine::try_new(ForwardStreamRole::Viewer, connect_forward_end)
         .expect("the engine wake sockets create");
     let (viewer_link_stream, peer_link_stream) = build_tcp_pair();
-    let (frame_reader, frame_writer) = build_link_halves(&viewer_link_stream);
+    let (frame_reader, frame_writer) = build_tcp_link_halves(&viewer_link_stream);
     let claimed_link_generation = engine.claim_link_generation().expect("claim");
     assert_eq!(
         engine.attach_link(claimed_link_generation, frame_reader, frame_writer),
         Some(1)
     );
     let forward_connection = build_test_forward_connection(engine.clone());
-    let (mut peer_reader, _peer_writer) = build_link_halves(&peer_link_stream);
+    let (mut peer_reader, _peer_writer) = build_tcp_link_halves(&peer_link_stream);
 
     drop(forward_connection);
 

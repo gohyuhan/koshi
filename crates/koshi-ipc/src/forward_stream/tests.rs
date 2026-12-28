@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use super::engine::{StreamEntry, StreamOpenState};
 use super::*;
 use crate::remote_wire::{StreamResume, StreamResumeCount};
-use crate::transport::{build_frame_halves, Deadlined, FrameReader, FrameWriter, ReceivedFrame};
+use crate::transport::{
+    build_frame_halves, compute_step_deadline, Deadlined, FrameReader, FrameWriter, ReceivedFrame,
+};
 
 /// More bytes than one stream window and the socket buffers of a program that
 /// does not read can hold: each of the two buffers grows to at most 4 MiB.
@@ -247,39 +249,67 @@ pub(crate) const ENGINE_TEST_WAIT_DURATION: Duration = Duration::from_secs(15);
 
 /// One TCP half with deadlines, for the framed link halves.
 struct TcpHalf {
-    stream: TcpStream,
+    socket: StreamSocket,
+    deadline: Option<Instant>,
+    idle_timeout: Option<Duration>,
+}
+
+impl TcpHalf {
+    /// A half over a clone of `stream`, with no deadline and no idle timeout.
+    fn from_tcp_stream(stream: &TcpStream) -> TcpHalf {
+        let cloned_stream = stream.try_clone().expect("clone the stream");
+        TcpHalf {
+            socket: StreamSocket::from_tcp_stream(cloned_stream),
+            deadline: None,
+            idle_timeout: None,
+        }
+    }
+
+    /// Give the stream's writes the time left until the half's limit.
+    fn update_write_timeout(&self) {
+        let write_timeout =
+            compute_step_deadline(self.deadline, self.idle_timeout).map(|step_deadline| {
+                step_deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1))
+            });
+        if let StreamSocket::Tcp(stream) = &self.socket {
+            let _ = stream.set_write_timeout(write_timeout);
+        }
+    }
 }
 
 impl Read for TcpHalf {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
+        match compute_step_deadline(self.deadline, self.idle_timeout) {
+            Some(step_deadline) => self.socket.read_before(buffer, step_deadline),
+            None => {
+                self.socket.clear_read_timeout()?;
+                self.socket.read(buffer)
+            }
+        }
     }
 }
 
 impl Write for TcpHalf {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
+        self.socket.write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.socket.flush()
     }
 }
 
 impl Deadlined for TcpHalf {
     fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let timeout_duration = deadline.map(|deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let _ = self.stream.set_read_timeout(timeout_duration);
-        let _ = self.stream.set_write_timeout(timeout_duration);
+        self.deadline = deadline;
+        self.update_write_timeout();
     }
 
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(idle_timeout);
-        let _ = self.stream.set_write_timeout(idle_timeout);
+        self.idle_timeout = idle_timeout;
+        self.update_write_timeout();
     }
 }
 
@@ -294,15 +324,9 @@ pub(crate) fn build_tcp_pair() -> (TcpStream, TcpStream) {
 
 /// Framed halves over one end of a TCP pair.
 pub(crate) fn build_link_halves(stream: &TcpStream) -> (FrameReader, FrameWriter) {
-    let reader_stream = stream.try_clone().expect("clone the link reader end");
-    let writer_stream = stream.try_clone().expect("clone the link writer end");
     build_frame_halves(
-        Box::new(TcpHalf {
-            stream: reader_stream,
-        }),
-        Box::new(TcpHalf {
-            stream: writer_stream,
-        }),
+        Box::new(TcpHalf::from_tcp_stream(stream)),
+        Box::new(TcpHalf::from_tcp_stream(stream)),
     )
 }
 
@@ -4009,4 +4033,48 @@ fn non_loopback_urls_name_no_port() {
     assert_eq!(find_loopback_url_port("localhost:5173"), None);
     assert_eq!(find_loopback_url_port("http://127.5.0.9:8080/"), None);
     assert_eq!(find_loopback_url_port("http://localhost:0/"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_socket_read_waits_past_the_read_timeout_of_the_socket() {
+    let (tcp_stream, tcp_peer) = build_tcp_pair();
+    tcp_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the TCP read timeout");
+    let (unix_stream, unix_peer) =
+        std::os::unix::net::UnixStream::pair().expect("a Unix socket pair");
+    unix_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the Unix read timeout");
+
+    for (mut stream_socket, mut peer_socket) in [
+        (
+            StreamSocket::from_tcp_stream(tcp_stream),
+            StreamSocket::from_tcp_stream(tcp_peer),
+        ),
+        (
+            StreamSocket::from_unix_stream(unix_stream),
+            StreamSocket::from_unix_stream(unix_peer),
+        ),
+    ] {
+        let sending_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            peer_socket
+                .write_all(b"late")
+                .expect("the late bytes are sent");
+            peer_socket
+                .shutdown_write()
+                .expect("the peer ends its write direction");
+            peer_socket
+        });
+
+        let mut read_bytes = Vec::new();
+        stream_socket
+            .read_to_end(&mut read_bytes)
+            .expect("the late bytes and the end are read");
+
+        assert_eq!(read_bytes, b"late");
+        drop(sending_thread.join().expect("the sending thread ends"));
+    }
 }

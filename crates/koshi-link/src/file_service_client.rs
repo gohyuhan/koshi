@@ -972,11 +972,6 @@ impl FileServiceConnection {
                 return Err(FileServiceCallError::ConnectionEnded);
             }
         }
-        // No read timeout on the watch stream: the engine closes
-        // the socket when the link ends, so the reader ends at EOF.
-        client_end_socket
-            .set_read_timeout(None)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
         Ok(client_end_socket)
     }
 
