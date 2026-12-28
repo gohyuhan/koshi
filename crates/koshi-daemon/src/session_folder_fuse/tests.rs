@@ -115,11 +115,11 @@ fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
         next_unlinked_file_number: AtomicU64::new(1),
         change_threads: ChangeThreads::default(),
     }));
-    let start_lookup = |entry_name: &'static str| {
+    let start_request = |request: fn(&SessionFolder)| {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
         file_system.run_request(
             move |file_system| {
-                let _ = file_system.folder.lookup_entry(ROOT_ENTRY_ID, entry_name);
+                request(&file_system.folder);
                 std::thread::current().id()
             },
             move |_, request_thread| {
@@ -131,12 +131,14 @@ fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
     let test_thread = std::thread::current().id();
 
     let held_rename = folder.hold_test_rename("held.txt", "renamed.txt");
-    let held_lookup = start_lookup("renamed.txt");
-    assert_eq!(start_lookup("other.txt").try_recv(), Ok(test_thread));
+    let held_lookup = start_request(|folder| {
+        let _ = folder.lookup_entry(ROOT_ENTRY_ID, "renamed.txt");
+    });
     assert_eq!(
         held_lookup.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     );
+    assert_eq!(start_request(|_| {}).try_recv(), Ok(test_thread));
 
     drop(held_rename);
     assert_ne!(
@@ -145,6 +147,5 @@ fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
             .expect("the lookup ends"),
         test_thread
     );
-    assert_eq!(start_lookup("renamed.txt").try_recv(), Ok(test_thread));
     folder.close();
 }

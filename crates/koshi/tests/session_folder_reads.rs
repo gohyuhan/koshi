@@ -420,7 +420,27 @@ fn unwatched_range_read_returns_only_the_new_version_across_cached_blocks() {
         .expect("block two reads");
     assert_eq!(block_two_bytes.len(), block_byte_count);
     assert!(block_two_bytes.iter().all(|byte| *byte == 0xA2));
+    let old_version = folder
+        .read_entry_attributes(notes_entry_id)
+        .expect("the attributes read")
+        .file_version;
     write_file(&file_path, &patterned_file(0xB0));
+    let deadline = Instant::now() + WAIT_DURATION;
+    loop {
+        let attributes = folder
+            .read_entry_attributes(notes_entry_id)
+            .expect("the attributes read");
+        if attributes.file_version != old_version
+            && attributes.file_length_bytes == (3 * block_byte_count) as u64
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the new file never showed: {attributes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let mut full_bytes: Vec<u8> = Vec::new();
     folder
         .read_file_range(

@@ -2921,6 +2921,7 @@ impl SessionFolder {
 
     /// Start a rename in the root folder, which runs until the returned value
     /// drops.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn hold_test_rename(
         &self,
         from_entry_name: &str,
