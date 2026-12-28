@@ -323,7 +323,8 @@ impl TerminalState {
     /// `?1015`) is set exactly when it is the active one, and the alternate
     /// screen modes (`?47`/`?1047`/`?1049`) are set exactly while the
     /// alternate screen is active. `?25` reports the active screen's cursor
-    /// visibility.
+    /// visibility. `?2026` is set exactly while a synchronized update is open at
+    /// the query: `CSI ? 2026 h`, then `CSI ? 2026 $ p`, reports `1`.
     fn get_dec_mode_state_number(&self, dec_private_mode_number: u16) -> u16 {
         match dec_private_mode_number {
             1 => compute_mode_state_number(self.modes.is_application_cursor_keys_enabled),
@@ -347,6 +348,7 @@ impl TerminalState {
             1007 => compute_mode_state_number(self.modes.is_alternate_scroll_enabled),
             1015 => compute_mode_state_number(self.modes.mouse_encoding == MouseEncoding::Urxvt),
             2004 => compute_mode_state_number(self.modes.is_bracketed_paste_enabled),
+            2026 => compute_mode_state_number(self.is_synchronized_update_open),
             _ => 0,
         }
     }

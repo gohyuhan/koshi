@@ -329,6 +329,16 @@ struct HeldChunkStart {
     read_instant: Instant,
 }
 
+/// One run of bytes that [`SynchronizedOutput`] gives to the parsers.
+struct ReleasedBytes<'a> {
+    normalized_bytes: &'a [u8],
+    /// The instant koshi read the chunk that brought the bytes.
+    read_instant: Instant,
+    /// Whether a synchronized update held the bytes. `false` for bytes that go
+    /// to the parsers from the chunk that brought them.
+    is_held: bool,
+}
+
 #[derive(Default)]
 struct SynchronizedOutput {
     buffered_bytes: Vec<u8>,
@@ -341,9 +351,7 @@ struct SynchronizedOutput {
 
 impl SynchronizedOutput {
     /// Hold or release `normalized_input_bytes`, one chunk read at
-    /// `read_instant`. `release_bytes` takes each released run of bytes with
-    /// the instant its chunk was read: held bytes keep the read instant of the
-    /// chunk that brought them.
+    /// `read_instant`. `release_bytes` takes each released run of bytes.
     fn process_normalized_bytes<F>(
         &mut self,
         normalized_input_bytes: &[u8],
@@ -352,7 +360,7 @@ impl SynchronizedOutput {
         mut release_bytes: F,
     ) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         let mut has_released_bytes = if self
             .deadline
@@ -379,23 +387,31 @@ impl SynchronizedOutput {
                             ))
                     })
                 else {
-                    release_bytes(&normalized_input_bytes[input_byte_index..], read_instant);
+                    release_bytes(ReleasedBytes {
+                        normalized_bytes: &normalized_input_bytes[input_byte_index..],
+                        read_instant,
+                        is_held: false,
+                    });
                     return has_released_bytes || input_byte_index < normalized_input_bytes.len();
                 };
                 let held_byte_count = BEGIN_SYNCHRONIZED_OUTPUT_BYTES
                     .len()
                     .min(control_end_index - input_byte_index);
                 let direct_release_end_index = control_end_index - held_byte_count;
-                release_bytes(
-                    &normalized_input_bytes[input_byte_index..direct_release_end_index],
+                release_bytes(ReleasedBytes {
+                    normalized_bytes: &normalized_input_bytes
+                        [input_byte_index..direct_release_end_index],
                     read_instant,
-                );
+                    is_held: false,
+                });
                 has_released_bytes |= input_byte_index < direct_release_end_index;
                 if self.buffered_bytes.try_reserve(held_byte_count).is_err() {
-                    release_bytes(
-                        &normalized_input_bytes[direct_release_end_index..control_end_index],
+                    release_bytes(ReleasedBytes {
+                        normalized_bytes: &normalized_input_bytes
+                            [direct_release_end_index..control_end_index],
                         read_instant,
-                    );
+                        is_held: false,
+                    });
                     has_released_bytes = true;
                 } else {
                     self.hold_bytes(
@@ -469,7 +485,7 @@ impl SynchronizedOutput {
         release_bytes: &mut F,
         has_released_bytes: &mut bool,
     ) where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         let Some(end_index) = last_end_index else {
             if last_begin_index.is_some() {
@@ -551,7 +567,7 @@ impl SynchronizedOutput {
 
     fn release_buffered_bytes<F>(&mut self, release_bytes: &mut F) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         self.deadline = None;
         if self.buffered_bytes.is_empty() {
@@ -569,7 +585,7 @@ impl SynchronizedOutput {
         mut release_bytes: F,
     ) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         if self
             .deadline
@@ -657,7 +673,7 @@ fn release_held_bytes<F>(
     held_chunk_starts: &[HeldChunkStart],
     release_bytes: &mut F,
 ) where
-    F: FnMut(&[u8], Instant),
+    F: FnMut(ReleasedBytes<'_>),
 {
     for (chunk_position, held_chunk_start) in held_chunk_starts.iter().enumerate() {
         let chunk_end_index = held_chunk_starts
@@ -665,10 +681,11 @@ fn release_held_bytes<F>(
             .map_or(held_bytes.len(), |next_chunk_start| {
                 next_chunk_start.first_byte_index
             });
-        release_bytes(
-            &held_bytes[held_chunk_start.first_byte_index..chunk_end_index],
-            held_chunk_start.read_instant,
-        );
+        release_bytes(ReleasedBytes {
+            normalized_bytes: &held_bytes[held_chunk_start.first_byte_index..chunk_end_index],
+            read_instant: held_chunk_start.read_instant,
+            is_held: true,
+        });
     }
 }
 
@@ -1249,9 +1266,7 @@ impl TerminalEngine {
             &normalized_terminal_input.normalized_bytes,
             &normalized_terminal_input.synchronized_controls,
             read_instant,
-            |normalized_bytes, chunk_read_instant| {
-                self.process_read_terminal_bytes(normalized_bytes, chunk_read_instant);
-            },
+            |released_bytes| self.process_released_bytes(&released_bytes),
         );
         self.synchronized_output = synchronized_output;
         has_advanced.then(|| self.take_terminal_advance())
@@ -1276,13 +1291,17 @@ impl TerminalEngine {
         }
     }
 
-    /// Feed `normalized_bytes`, from the chunk read at `read_instant`, to the
-    /// parsers, and give each program fact they add `read_instant`.
-    fn process_read_terminal_bytes(&mut self, normalized_bytes: &[u8], read_instant: Instant) {
-        self.process_normalized_terminal_bytes(normalized_bytes);
+    /// Feed `released_bytes` to the parsers, and give each program fact they add
+    /// the read instant of the bytes. Bytes that no synchronized update held end
+    /// the update that the terminal state has open.
+    fn process_released_bytes(&mut self, released_bytes: &ReleasedBytes<'_>) {
+        if !released_bytes.is_held {
+            self.terminal_state.end_synchronized_update();
+        }
+        self.process_normalized_terminal_bytes(released_bytes.normalized_bytes);
         let program_fact_count = self.terminal_state.get_program_fact_count();
         self.program_fact_read_instants
-            .resize(program_fact_count, read_instant);
+            .resize(program_fact_count, released_bytes.read_instant);
     }
 
     fn process_normalized_terminal_bytes(&mut self, normalized_bytes: &[u8]) {
@@ -1625,12 +1644,10 @@ impl TerminalEngine {
         monotonic_timestamp: Instant,
     ) -> Option<TerminalAdvance> {
         let mut synchronized_output = mem::take(&mut self.synchronized_output);
-        let has_advanced = synchronized_output.release_expired_bytes(
-            monotonic_timestamp,
-            |normalized_bytes, chunk_read_instant| {
-                self.process_read_terminal_bytes(normalized_bytes, chunk_read_instant);
-            },
-        );
+        let has_advanced = synchronized_output
+            .release_expired_bytes(monotonic_timestamp, |released_bytes| {
+                self.process_released_bytes(&released_bytes)
+            });
         self.synchronized_output = synchronized_output;
         has_advanced.then(|| self.take_terminal_advance())
     }

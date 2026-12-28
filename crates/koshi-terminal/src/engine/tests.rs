@@ -1075,6 +1075,87 @@ fn overdue_synchronized_bytes_are_released_before_new_input() {
         .is_none());
 }
 
+/// The query for the state of synchronized output, and its two answers.
+const SYNCHRONIZED_OUTPUT_QUERY_BYTES: &[u8] = b"\x1b[?2026$p";
+const SYNCHRONIZED_OUTPUT_SET_REPLY: &[u8] = b"\x1b[?2026;1$y";
+const SYNCHRONIZED_OUTPUT_RESET_REPLY: &[u8] = b"\x1b[?2026;2$y";
+
+/// The device query replies of one chunk read at `read_instant`, or `None`
+/// while synchronized output holds it.
+fn collect_replies_at(
+    engine: &mut TerminalEngine,
+    terminal_input_bytes: &[u8],
+    read_instant: Instant,
+) -> Option<Vec<u8>> {
+    engine
+        .process_pty_output_at(terminal_input_bytes, read_instant)
+        .map(|terminal_advance| terminal_advance.device_query_replies)
+}
+
+#[test]
+fn a_synchronized_output_query_reports_the_update_that_is_open_where_it_stands() {
+    let read_instant = Instant::now();
+    let mut engine = build_test_terminal_engine();
+    let query_bytes = SYNCHRONIZED_OUTPUT_QUERY_BYTES;
+
+    assert_eq!(
+        collect_replies_at(&mut engine, query_bytes, read_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+    let _ = engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, read_instant);
+    assert_eq!(
+        collect_replies_at(&mut engine, query_bytes, read_instant),
+        None
+    );
+    assert_eq!(
+        collect_replies_at(
+            &mut engine,
+            &[END_SYNCHRONIZED_OUTPUT_BYTES, query_bytes].concat(),
+            read_instant
+        ),
+        Some(
+            [
+                SYNCHRONIZED_OUTPUT_SET_REPLY,
+                SYNCHRONIZED_OUTPUT_RESET_REPLY
+            ]
+            .concat()
+        )
+    );
+}
+
+#[test]
+fn a_synchronized_output_query_reports_reset_after_an_update_that_never_ended() {
+    let begin_instant = Instant::now();
+    let timeout_instant = begin_instant + SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION;
+    let query_bytes = SYNCHRONIZED_OUTPUT_QUERY_BYTES;
+
+    let mut timed_out_engine = build_test_terminal_engine();
+    let _ = timed_out_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    assert_eq!(
+        collect_replies_at(&mut timed_out_engine, query_bytes, timeout_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+
+    let mut expired_engine = build_test_terminal_engine();
+    let _ = expired_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    assert!(expired_engine
+        .expire_synchronized_output(timeout_instant)
+        .is_some());
+    assert_eq!(
+        collect_replies_at(&mut expired_engine, query_bytes, timeout_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+
+    let mut full_engine = build_test_terminal_engine();
+    let _ = full_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    let mut full_chunk_bytes = vec![b'x'; MAX_SYNCHRONIZED_OUTPUT_BYTE_COUNT];
+    full_chunk_bytes.extend_from_slice(query_bytes);
+    assert_eq!(
+        collect_replies_at(&mut full_engine, &full_chunk_bytes, begin_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+}
+
 #[test]
 fn synchronized_output_releases_when_the_byte_bound_is_reached() {
     let test_timestamp = Instant::now();

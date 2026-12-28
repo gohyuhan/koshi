@@ -1230,6 +1230,11 @@ impl TerminalState {
 }
 
 impl TerminalState {
+    /// Record that no synchronized update is open.
+    pub(crate) fn end_synchronized_update(&mut self) {
+        self.is_synchronized_update_open = false;
+    }
+
     /// Apply one DEC private mode from a DECSET (`h`) / DECRST (`l`) list — the
     /// `25` in `CSI ? 25 h`, for instance. `screen_at_start` is the screen that
     /// was active when the list began: `?1049` entry runs when it is not the
@@ -1316,6 +1321,10 @@ impl TerminalState {
             // `ESC[200~`…`ESC[201~`.
             ('h', 2004) => self.modes.is_bracketed_paste_enabled = true,
             ('l', 2004) => self.modes.is_bracketed_paste_enabled = false,
+            // `?2026` — synchronized output: the engine holds the bytes of the
+            // update. The state keeps whether the update is open.
+            ('h', 2026) => self.is_synchronized_update_open = true,
+            ('l', 2026) => self.end_synchronized_update(),
             // `?69` (DECLRMM) gates DECSLRM. Resetting the gate also clears
             // both screens' horizontal margins and their stale wrap latches.
             ('h', 69) => self.modes.is_left_right_margin_mode_enabled = true,
