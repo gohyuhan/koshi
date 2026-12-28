@@ -542,6 +542,58 @@ fn format_copy_name_keeps_the_first_copy_and_numbers_the_next_from_two() {
     assert_eq!(format_copy_name("photos", 3), "photos (3)");
 }
 
+#[test]
+fn format_marked_name_keeps_every_name_within_255_bytes() {
+    for (wanted_name, mark_text, expected_name) in [
+        (
+            "report.pdf".to_string(),
+            "laptop",
+            "report (laptop).pdf".to_string(),
+        ),
+        (".env".to_string(), "laptop", ".env (laptop)".to_string()),
+        (
+            format!("{}.txt", "a".repeat(242)),
+            "laptop",
+            format!("{} (laptop).txt", "a".repeat(242)),
+        ),
+        (
+            format!("{}.txt", "a".repeat(246)),
+            "laptop",
+            format!("{} (laptop).txt", "a".repeat(242)),
+        ),
+        (
+            "a".repeat(255),
+            "laptop 12",
+            format!("{} (laptop 12)", "a".repeat(243)),
+        ),
+        // `é` has 2 bytes, and 242 bytes hold 121 of them.
+        (
+            format!("{}.txt", "é".repeat(125)),
+            "laptop",
+            format!("{} (laptop).txt", "é".repeat(121)),
+        ),
+        (
+            format!("b{}.txt", "é".repeat(125)),
+            "laptop",
+            format!("b{} (laptop).txt", "é".repeat(120)),
+        ),
+        // The extension leaves no byte for the stem.
+        (
+            format!("a.{}", "b".repeat(253)),
+            "laptop",
+            format!("a.{} (laptop)", "b".repeat(244)),
+        ),
+    ] {
+        let marked_name = format_marked_name(&wanted_name, mark_text);
+        assert_eq!(marked_name, expected_name);
+        assert!(marked_name.len() <= 255, "{}", marked_name.len());
+    }
+    assert_eq!(
+        format_copy_name(&format!("{}.txt", "a".repeat(251)), 2),
+        format!("{} (2).txt", "a".repeat(247))
+    );
+}
+
 /// A connected pair of TCP sockets on the loopback address: the dialing end
 /// and the accepted end.
 fn connect_loopback_socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {

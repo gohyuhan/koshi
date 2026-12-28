@@ -17,6 +17,7 @@ use koshi_ipc::router::{
     compute_router_socket_address, resolve_router_endpoint_path, RouterHandshake, RouterResponse,
     SessionAddress, SessionSelector,
 };
+use koshi_ipc::session_folder::{WaitingEdit, WaitingEditState, WaitingEditsChange};
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::{
     build_test_runtime_directory, close_connection_after_peer_hangs_up, hold_update_lock,
@@ -205,7 +206,9 @@ fn answer_router_connection(
 fn build_test_folder_change(mount_path: &str) -> SessionFolderChange {
     SessionFolderChange {
         mount_path: Some(PathBuf::from(mount_path)),
-        waiting_edits: Vec::new(),
+        waiting_edits_change: WaitingEditsChange::Every {
+            waiting_edits: Vec::new(),
+        },
         is_server_reachable: true,
         folder_event: None,
     }
@@ -296,6 +299,66 @@ fn a_follow_hands_over_every_change_until_the_router_hangs_up() {
             server_reference: "desk".to_string()
         }
     );
+}
+
+/// A waiting edit `entry_number` of `notes.txt`.
+fn build_test_waiting_edit(entry_number: u64) -> WaitingEdit {
+    WaitingEdit {
+        entry_number,
+        path_names: vec!["notes.txt".to_string()],
+        edit_revision: 3,
+        edit_state: WaitingEditState::NeedsChoice,
+    }
+}
+
+#[test]
+fn a_follow_puts_the_edits_sent_ahead_of_a_change_into_that_change_only() {
+    let runtime_directory = build_test_runtime_directory();
+    let whole_state = SessionFolderChange {
+        waiting_edits_change: WaitingEditsChange::Every {
+            waiting_edits: vec![build_test_waiting_edit(3)],
+        },
+        ..build_test_folder_change("/a")
+    };
+    let router_thread = spawn_followed_router(
+        runtime_directory.path(),
+        vec![
+            RouterResult::WaitingEditsPart(vec![build_test_waiting_edit(1)]),
+            RouterResult::WaitingEditsPart(vec![build_test_waiting_edit(2)]),
+            RouterResult::SessionFolderChanged(whole_state.clone()),
+            RouterResult::SessionFolderChanged(whole_state.clone()),
+        ],
+        true,
+    );
+    let mut taken_changes = Vec::new();
+    let follow_result = follow_session_folder(
+        runtime_directory.path(),
+        "desk",
+        |_| true,
+        |session_folder_change| {
+            taken_changes.push(session_folder_change);
+            true
+        },
+    );
+
+    assert!(follow_result.is_err());
+    assert_eq!(
+        taken_changes,
+        vec![
+            SessionFolderChange {
+                waiting_edits_change: WaitingEditsChange::Every {
+                    waiting_edits: vec![
+                        build_test_waiting_edit(1),
+                        build_test_waiting_edit(2),
+                        build_test_waiting_edit(3),
+                    ],
+                },
+                ..build_test_folder_change("/a")
+            },
+            whole_state,
+        ]
+    );
+    router_thread.join().expect("the stand-in router exits");
 }
 
 #[test]

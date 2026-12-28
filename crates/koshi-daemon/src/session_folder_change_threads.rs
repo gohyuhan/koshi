@@ -1,6 +1,6 @@
-//! The threads that run the changes of a mounted session folder that can wait
-//! for the send of an edit: a rename, a delete and a mode change. At most
-//! [`MAX_CHANGE_THREAD_COUNT`] of them run at one time.
+//! The threads of a mounted session folder that run each change of an entry on
+//! the server, and each request about an entry that a rename or a delete holds.
+//! At most `MAX_CHANGE_THREAD_COUNT` of them run at one time.
 //!
 //! Example: 300 programs each rename a file whose edit is on its way to the
 //! server. 256 renames wait, each on a thread of its own. Each of the other 44
@@ -38,7 +38,8 @@ impl ChangeThreads {
     /// Run `change` with `send_wait_limit` on a thread of its own. While
     /// [`MAX_CHANGE_THREAD_COUNT`] run, and when the thread does not start, run
     /// it on this thread with a limit of 0. `change` takes the limit of its
-    /// wait for the send of an edit, `None` for no limit.
+    /// wait for the send of an edit and for an earlier change, `None` for no
+    /// limit.
     pub(crate) fn run(
         &self,
         send_wait_limit: Option<Duration>,

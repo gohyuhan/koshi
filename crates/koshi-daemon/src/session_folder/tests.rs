@@ -103,13 +103,105 @@ fn make_file_attributes(
     }
 }
 
-/// The files that the fake desk was asked to create and to delete.
+/// How the fake desk loses the answer of one rename or delete.
+#[derive(Clone, Copy, PartialEq)]
+enum LostAnswer {
+    /// The change takes place. Its stream ends with no answer.
+    StreamEnds,
+    /// The change takes place. The connection ends.
+    LinkEnds,
+    /// The connection ends, and the change does not take place.
+    LinkEndsBeforeChange,
+    /// The connection ends. The rename takes place just before the second read
+    /// of its new path after that.
+    LinkEndsAndRenameRunsLate,
+}
+
+/// A rename that runs at the last of `remaining_read_count` reads of its new
+/// path.
+struct LateRename {
+    from_path_names: Vec<String>,
+    to_path_names: Vec<String>,
+    remaining_read_count: usize,
+}
+
+/// The changes that the fake desk was asked for.
 #[derive(Default)]
 struct FakeDeskChanges {
-    /// While it is `true`, no create gets its answer.
-    is_create_held: AtomicBool,
-    create_count: AtomicUsize,
+    /// While it is `true`, no change gets its answer.
+    are_changes_held: AtomicBool,
+    /// Whether a rename takes place before it is held.
+    is_rename_applied_first: AtomicBool,
+    started_change_count: AtomicUsize,
+    /// How the next rename or delete loses its answer.
+    lost_answer: Mutex<Option<LostAnswer>>,
+    late_rename: Mutex<Option<LateRename>>,
+    renamed_paths: Mutex<Vec<(Vec<String>, Vec<String>)>>,
     deleted_paths: Mutex<Vec<Vec<String>>>,
+    /// How many bytes of each range come from the file. The rest are zero bytes,
+    /// and the file has another version after them. `None` while each range is
+    /// whole.
+    short_range_byte_count: Mutex<Option<u64>>,
+}
+
+impl FakeDeskChanges {
+    /// Count one change, and wait while the changes are held.
+    fn hold_change(&self) {
+        self.started_change_count.fetch_add(1, Ordering::SeqCst);
+        while self.are_changes_held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Move the entry in `path_attributes` at `version-2`, and note the rename.
+    fn apply_rename(
+        &self,
+        path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
+        from_path_names: &[String],
+        to_path_names: &[String],
+    ) {
+        lock(&self.renamed_paths).push((from_path_names.to_vec(), to_path_names.to_vec()));
+        let mut path_attributes = lock(path_attributes);
+        if let Some(Some(mut moved_attributes)) = path_attributes.remove(from_path_names) {
+            moved_attributes.file_version = "version-2".to_string();
+            path_attributes.insert(from_path_names.to_vec(), None);
+            path_attributes.insert(to_path_names.to_vec(), Some(moved_attributes));
+        }
+    }
+
+    /// Count one read of `path_names` for the late rename, and run it at its
+    /// last one.
+    fn run_late_rename(
+        &self,
+        path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
+        path_names: &[String],
+    ) {
+        let mut late_rename = lock(&self.late_rename);
+        let Some(waiting_rename) = late_rename.as_mut() else {
+            return;
+        };
+        if waiting_rename.to_path_names != path_names {
+            return;
+        }
+        waiting_rename.remaining_read_count -= 1;
+        if waiting_rename.remaining_read_count == 0 {
+            self.apply_rename(
+                path_attributes,
+                &waiting_rename.from_path_names,
+                &waiting_rename.to_path_names,
+            );
+            *late_rename = None;
+        }
+    }
+}
+
+/// Lets the held changes of a fake desk go when it drops.
+struct HeldChanges<'a>(&'a FakeDeskChanges);
+
+impl Drop for HeldChanges<'_> {
+    fn drop(&mut self) {
+        self.0.are_changes_held.store(false, Ordering::SeqCst);
+    }
 }
 
 /// One fake desk TLS file service listener for tests.
@@ -140,6 +232,7 @@ fn serve_fake_desk_connection(
     first_refusal_message: Arc<Mutex<Option<String>>>,
     file_changes: Arc<FakeDeskChanges>,
 ) {
+    let link_socket = Arc::new(socket.try_clone().expect("the link socket clones"));
     let server_connection =
         ServerConnection::new(server_config).expect("the fake desk server connection makes");
     let mut tls_connection = rustls::Connection::Server(server_connection);
@@ -186,6 +279,7 @@ fn serve_fake_desk_connection(
                 let call_range_version = Arc::clone(&range_version);
                 let call_path_attributes = Arc::clone(&path_attributes);
                 let call_file_changes = Arc::clone(&file_changes);
+                let call_link_socket = Arc::clone(&link_socket);
                 std::thread::spawn(move || {
                     let Ok(call) = read_file_service_record::<FileServiceCall>(&mut stream_socket)
                     else {
@@ -200,7 +294,46 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
-                        FileServiceCall::Rename { to_path_names, .. } => {
+                        FileServiceCall::Rename {
+                            from_path_names,
+                            to_path_names,
+                            ..
+                        } => {
+                            let is_applied_first = call_file_changes
+                                .is_rename_applied_first
+                                .load(Ordering::SeqCst);
+                            let apply_rename = || {
+                                call_file_changes.apply_rename(
+                                    &call_path_attributes,
+                                    &from_path_names,
+                                    &to_path_names,
+                                );
+                            };
+                            if is_applied_first {
+                                apply_rename();
+                            }
+                            call_file_changes.hold_change();
+                            let lost_answer = lock(&call_file_changes.lost_answer).take();
+                            match lost_answer {
+                                Some(LostAnswer::LinkEndsBeforeChange) => {}
+                                Some(LostAnswer::LinkEndsAndRenameRunsLate) => {
+                                    *lock(&call_file_changes.late_rename) = Some(LateRename {
+                                        from_path_names,
+                                        to_path_names,
+                                        remaining_read_count: 2,
+                                    });
+                                    let _ = call_link_socket.shutdown(std::net::Shutdown::Both);
+                                    return;
+                                }
+                                _ if is_applied_first => {}
+                                _ => apply_rename(),
+                            }
+                            if let Some(lost_answer) = lost_answer {
+                                if lost_answer != LostAnswer::StreamEnds {
+                                    let _ = call_link_socket.shutdown(std::net::Shutdown::Both);
+                                }
+                                return;
+                            }
                             let entry_name = to_path_names.last().cloned().unwrap_or_default();
                             let _ = write_file_service_record(
                                 &mut stream_socket,
@@ -219,6 +352,7 @@ fn serve_fake_desk_connection(
                             );
                         }
                         FileServiceCall::ReadAttributes { path_names } => {
+                            call_file_changes.run_late_rename(&call_path_attributes, &path_names);
                             let overridden_attributes = {
                                 let attributes = call_path_attributes
                                     .lock()
@@ -295,22 +429,25 @@ fn serve_fake_desk_connection(
                                     byte_count,
                                 },
                             );
-                            let block_bytes = vec![b'b'; byte_count as usize];
+                            let short_range_byte_count =
+                                *lock(&call_file_changes.short_range_byte_count);
+                            let file_byte_count = short_range_byte_count.unwrap_or(byte_count);
+                            let mut block_bytes = vec![b'b'; file_byte_count as usize];
+                            block_bytes.resize(byte_count as usize, 0);
                             let _ = std::io::Write::write_all(&mut stream_socket, &block_bytes);
                             let _ = write_file_service_record(
                                 &mut stream_socket,
                                 &FileServiceAnswer::RangeTrailer {
-                                    file_version: version,
+                                    file_version: match short_range_byte_count {
+                                        Some(_) => "shorter-version".to_string(),
+                                        None => version,
+                                    },
+                                    file_byte_count,
                                 },
                             );
                         }
                         FileServiceCall::CreateFile { path_names, .. } => {
-                            call_file_changes
-                                .create_count
-                                .fetch_add(1, Ordering::SeqCst);
-                            while call_file_changes.is_create_held.load(Ordering::SeqCst) {
-                                std::thread::sleep(Duration::from_millis(1));
-                            }
+                            call_file_changes.hold_change();
                             let _ = write_file_service_record(
                                 &mut stream_socket,
                                 &FileServiceAnswer::Attributes {
@@ -321,13 +458,26 @@ fn serve_fake_desk_connection(
                             );
                         }
                         FileServiceCall::Delete { path_names, .. } => {
+                            call_file_changes.hold_change();
+                            if let Some(attributes) =
+                                lock(&call_path_attributes).get_mut(&path_names)
+                            {
+                                *attributes = None;
+                            }
                             lock(&call_file_changes.deleted_paths).push(path_names);
+                            if let Some(lost_answer) = lock(&call_file_changes.lost_answer).take() {
+                                if lost_answer != LostAnswer::StreamEnds {
+                                    let _ = call_link_socket.shutdown(std::net::Shutdown::Both);
+                                }
+                                return;
+                            }
                             let _ = write_file_service_record(
                                 &mut stream_socket,
                                 &FileServiceAnswer::Deleted,
                             );
                         }
                         FileServiceCall::SetUnixMode { unix_mode, .. } => {
+                            call_file_changes.hold_change();
                             let _ = write_file_service_record(
                                 &mut stream_socket,
                                 &FileServiceAnswer::UnixModeSet {
@@ -549,12 +699,13 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let source_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
         .expect("the source id assigns");
     folder
         .shared
         .spool
-        .write(&source_path, "version-1", 4, 0, b"ABCD")
+        .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
         .expect("the source edit lands");
     folder
         .shared
@@ -570,7 +721,7 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
         .map_err(|_| ())
         .expect("the spool drains");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
-    *lock(&folder.shared.pending_rename) = Some(PendingRename {
+    let pending_rename = PendingRename {
         entry_id: source_id,
         new_parent_entry_id: ROOT_ENTRY_ID,
         new_entry_name: "destination.txt".to_string(),
@@ -580,7 +731,11 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
-    });
+    };
+    folder
+        .shared
+        .queue_change(pending_rename.build_change())
+        .leave_unsettled(Box::new(pending_rename));
 
     send_one_outbox_entry(&folder.shared, entry_number)
         .expect("the sender waits for the pending rename");
@@ -605,12 +760,13 @@ fn a_rename_in_a_folder_that_closes_ends_and_the_unsent_edit_stays() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let source_path = vec!["report.txt".to_string()];
     let source_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "report.txt")
         .expect("the source id assigns");
     folder
         .shared
         .spool
-        .write(&source_path, "version-1", 4, 0, b"AB")
+        .write(&source_path, "version-1", 4, Some(0o644), 0, b"AB")
         .expect("the source edit lands");
 
     let rename_result = folder.rename_entry(source_id, ROOT_ENTRY_ID, "notes.txt", None);
@@ -628,6 +784,7 @@ fn a_rename_in_a_folder_that_closes_ends_and_the_unsent_edit_stays() {
     );
     assert_eq!(
         folder
+            .shared
             .resolve_entry_path_names(source_id)
             .expect("the source path resolves"),
         source_path
@@ -645,6 +802,7 @@ fn a_read_fully_covered_by_local_edits_needs_no_desk() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     store_kept_file_attributes(&folder, "notes.txt", 4, "version-1");
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     folder
@@ -674,6 +832,7 @@ fn a_read_of_an_uncovered_block_after_desk_changed_returns_changed() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let path_names = vec!["notes.txt".to_string()];
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
@@ -681,7 +840,7 @@ fn a_read_of_an_uncovered_block_after_desk_changed_returns_changed() {
     folder
         .shared
         .spool
-        .write(&path_names, "version-1", base_length, 0, b"X")
+        .write(&path_names, "version-1", base_length, Some(0o644), 0, b"X")
         .expect("the local edit lands");
     let mut read_bytes = Vec::new();
     let read_start = Instant::now();
@@ -1113,17 +1272,26 @@ fn exclusive_state_lease_ends_at_close_or_drop() {
         panic!("expected a lease conflict")
     };
     assert_eq!(lock_error.kind(), io::ErrorKind::WouldBlock);
-    let id = first.assign_entry_id(ROOT_ENTRY_ID, "folder").unwrap();
+    let id = first
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, "folder")
+        .unwrap();
     first.close();
     assert!(matches!(
         first.list_folder(ROOT_ENTRY_ID),
         Err(SessionFolderError::Unreachable)
     ));
     let second = open().unwrap();
-    assert_eq!(second.assign_entry_id(ROOT_ENTRY_ID, "folder").unwrap(), id);
+    assert_eq!(
+        second
+            .shared
+            .assign_entry_id(ROOT_ENTRY_ID, "folder")
+            .unwrap(),
+        id
+    );
     drop(second);
     assert_eq!(
-        open().unwrap().resolve_entry_path_names(id).unwrap(),
+        open().unwrap().shared.resolve_entry_path_names(id).unwrap(),
         ["folder"]
     );
 }
@@ -1142,7 +1310,7 @@ fn unwritable_id_snapshot_stops_id_publication() {
     std::fs::create_dir(&blocked_path).unwrap();
     for entry_name in ["a", "a", "b"] {
         assert!(matches!(
-            folder.assign_entry_id(ROOT_ENTRY_ID, entry_name),
+            folder.shared.assign_entry_id(ROOT_ENTRY_ID, entry_name),
             Err(SessionFolderError::StateFolder(_))
         ));
     }
@@ -1163,7 +1331,7 @@ fn failed_append_open_leaves_no_unsaved_id() {
     std::fs::remove_file(&ids_path).unwrap();
     std::fs::create_dir(&ids_path).unwrap();
     assert!(matches!(
-        folder.assign_entry_id(ROOT_ENTRY_ID, "a"),
+        folder.shared.assign_entry_id(ROOT_ENTRY_ID, "a"),
         Err(SessionFolderError::StateFolder(_))
     ));
     assert_eq!(
@@ -1172,9 +1340,9 @@ fn failed_append_open_leaves_no_unsaved_id() {
     );
     std::fs::remove_dir(&ids_path).unwrap();
     std::fs::write(&ids_path, saved_ids).unwrap();
-    let entry_id = folder.assign_entry_id(ROOT_ENTRY_ID, "a").unwrap();
+    let entry_id = folder.shared.assign_entry_id(ROOT_ENTRY_ID, "a").unwrap();
     assert_eq!(
-        folder.resolve_entry_path_names(entry_id).unwrap(),
+        folder.shared.resolve_entry_path_names(entry_id).unwrap(),
         ["a".to_string()]
     );
 }
@@ -1216,7 +1384,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
     folder
         .shared
         .spool
-        .write(&spooled_path, "version-1", 3, 0, b"hey")
+        .write(&spooled_path, "version-1", 3, Some(0o644), 0, b"hey")
         .expect("the spool write lands");
     folder.unmount().expect("the unmount finishes");
 
@@ -1236,6 +1404,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
         .answer_waiting_edit(
             entries[0].entry_number,
             &spooled_path,
+            entries[0].revision,
             &WaitingEditAnswer::Show,
             "laptop",
         )
@@ -1258,6 +1427,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
         .answer_waiting_edit(
             entries[0].entry_number,
             &spooled_path,
+            entries[0].revision,
             &WaitingEditAnswer::Discard,
             "laptop",
         )
@@ -1275,7 +1445,7 @@ fn open_resumed_with_idle_minutes_keeps_spooled_writes_and_the_idle_minutes() {
     folder
         .shared
         .spool
-        .write(&spooled_path, "version-1", 3, 0, b"hey")
+        .write(&spooled_path, "version-1", 3, Some(0o644), 0, b"hey")
         .expect("the spool write lands");
     folder.close();
 
@@ -1461,7 +1631,10 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     let folder = SessionFolder::open(folder_path.path(), &server).unwrap();
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let path = vec!["notes.txt".to_string()];
-    let entry_id = folder.assign_entry_id(ROOT_ENTRY_ID, &path[0]).unwrap();
+    let entry_id = folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, &path[0])
+        .unwrap();
     {
         let mut kept = lock(&folder.shared.kept_entries);
         kept.set_current_connection_generation(1);
@@ -1497,7 +1670,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
         .cache_fetched_range_if_whole(&path, "v1", &reply, 100, 0, &[b'a'; 100]));
     folder.truncate_file(entry_id, 10).unwrap();
     folder.write_file_range(entry_id, 0, b"XYZ").unwrap();
-    let before_sync = folder.describe_local_edits(&path).unwrap();
+    let before_sync = folder.shared.describe_local_edits(&path).unwrap();
     assert_eq!(before_sync.logical_length_bytes, 10);
     folder.sync_file(entry_id).unwrap();
     let mut fetched_bytes = *b"aaaaaaaaaa";
@@ -1522,10 +1695,11 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     folder.write_file_range(entry_id, 1, b"!").unwrap();
     finish_outbox_save(&folder.shared, entry_number, &sent, "v2", true).unwrap();
     assert_eq!(
-        folder.describe_local_edits(&path),
+        folder.shared.describe_local_edits(&path),
         Some(SpoolDescription {
             base_version: "v2".into(),
             base_file_length_bytes: 10,
+            base_unix_mode: Some(0o644),
             logical_length_bytes: 5
         })
     );
@@ -1547,6 +1721,7 @@ fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let path = vec!["notes.txt".to_string()];
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     let block_size = RANGE_CACHE_BLOCK_BYTE_COUNT;
@@ -1554,10 +1729,18 @@ fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
     folder
         .shared
         .spool
-        .write(&path, "version-1", block_size * 2, block_size, &spool_bytes)
+        .write(
+            &path,
+            "version-1",
+            block_size * 2,
+            Some(0o644),
+            block_size,
+            &spool_bytes,
+        )
         .expect("the spool write lands");
     folder.sync_file(entry_id).expect("the sync lands");
     let expected_edits = folder
+        .shared
         .describe_local_edits(&path)
         .expect("the outbox edit describes");
     assert_eq!(
@@ -1565,6 +1748,7 @@ fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
         SpoolDescription {
             base_version: "version-1".into(),
             base_file_length_bytes: block_size * 2,
+            base_unix_mode: Some(0o644),
             logical_length_bytes: block_size * 2,
         }
     );
@@ -1593,10 +1777,10 @@ fn overlay_local_edits_refuses_when_a_skipped_range_lost_its_coverage() {
     folder
         .shared
         .spool
-        .write(&path, "version-1", block_size * 2, 0, b"Z")
+        .write(&path, "version-1", block_size * 2, Some(0o644), 0, b"Z")
         .expect("the spool write lands");
     assert_eq!(
-        folder.describe_local_edits(&path),
+        folder.shared.describe_local_edits(&path),
         Some(expected_edits.clone())
     );
     let mut uncovered_bytes = vec![b'.'; (block_size * 2) as usize];
@@ -1648,6 +1832,7 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
+        base_unix_mode: Some(0o644),
         file_length_bytes: 0,
         outbox_state: OutboxEntryState::Unreadable {
             reason_text: reason_text.clone(),
@@ -1659,6 +1844,7 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
+        base_unix_mode: Some(0o644),
     };
     spool::write_meta_file(&spool_folder_path.join("1.meta"), &spool_meta)
         .expect("the spool meta writes");
@@ -1670,6 +1856,7 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: vec!["notes.txt".to_string()],
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -1716,6 +1903,7 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
+        base_unix_mode: Some(0o644),
     };
     spool::write_meta_file(&spool_folder_path.join("1.meta"), &spool_meta)
         .expect("the spool meta writes");
@@ -1726,6 +1914,7 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
+        base_unix_mode: Some(0o644),
         file_length_bytes: 0,
         outbox_state: OutboxEntryState::Unreadable {
             reason_text: reason_text.clone(),
@@ -1741,6 +1930,7 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
         vec![OutboxEntrySummary {
             entry_number: 2,
             path_names: vec!["notes.txt".to_string()],
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -1773,12 +1963,12 @@ fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discar
         folder
             .shared
             .spool
-            .write(&path_names, "version-1", 4, 0, b"abcd")
+            .write(&path_names, "version-1", 4, Some(0o644), 0, b"abcd")
             .expect("the spool write lands");
         folder
             .shared
             .spool
-            .write(&path_names, "version-1", 4, 2, b"XY")
+            .write(&path_names, "version-1", 4, Some(0o644), 2, b"XY")
             .expect("the second spool write lands");
         folder.close();
     }
@@ -1794,6 +1984,7 @@ fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discar
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: vec!["notes.txt".to_string()],
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -1808,6 +1999,7 @@ fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discar
             .answer_waiting_edit(
                 entry_number,
                 &["notes.txt".to_string()],
+                0,
                 &WaitingEditAnswer::Discard,
                 "laptop",
             )
@@ -1905,19 +2097,20 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         let folder =
             SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
         folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        pending_rename_path = folder.shared.find_pending_rename_path(1);
         source_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
             .expect("the source id assigns");
         folder
             .shared
             .spool
-            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
             .expect("the source edit lands");
         folder
             .shared
             .spool
-            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .write(&destination_path, "version-1", 4, Some(0o644), 0, b"WXYZ")
             .expect("the destination edit lands");
         folder.close();
     }
@@ -1942,8 +2135,14 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         .expect("the source attributes read");
     assert_eq!(attributes.entry_identity_key, "source-identity");
     assert_eq!(attributes.file_version, "version-3");
+    let destination = folder
+        .lookup_entry(ROOT_ENTRY_ID, "destination.txt")
+        .expect("the destination is found");
+    assert_eq!(destination.attributes.entry_identity_key, "other-identity");
+    assert_ne!(destination.entry_id, source_id);
     assert_eq!(
         folder
+            .shared
             .resolve_entry_path_names(source_id)
             .expect("the source path resolves"),
         source_path
@@ -1953,6 +2152,7 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         Some(SpoolDescription {
             base_version: "version-1".to_string(),
             base_file_length_bytes: 4,
+            base_unix_mode: Some(0o644),
             logical_length_bytes: 4,
         })
     );
@@ -1961,11 +2161,12 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         Some(SpoolDescription {
             base_version: "version-1".to_string(),
             base_file_length_bytes: 4,
+            base_unix_mode: Some(0o644),
             logical_length_bytes: 4,
         })
     );
     assert!(!pending_rename_path.exists());
-    assert!(lock(&folder.shared.pending_rename).is_none());
+    assert!(!folder.shared.running_changes.has_unsettled_rename());
     folder.close();
 }
 
@@ -1995,22 +2196,24 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
         let folder =
             SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
         folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        pending_rename_path = folder.shared.find_pending_rename_path(1);
         source_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
             .expect("the source id assigns");
         destination_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
             .expect("the destination id assigns");
         folder
             .shared
             .spool
-            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
             .expect("the source edit lands");
         folder
             .shared
             .spool
-            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .write(&destination_path, "version-1", 4, Some(0o644), 0, b"WXYZ")
             .expect("the destination edit lands");
         replaced_spool_file_numbers = folder
             .shared
@@ -2043,12 +2246,13 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
     assert_eq!(attributes.file_length_bytes, 4);
     assert_eq!(
         folder
+            .shared
             .resolve_entry_path_names(source_id)
             .expect("the source path resolves"),
         destination_path
     );
     assert!(matches!(
-        folder.resolve_entry_path_names(destination_id),
+        folder.shared.resolve_entry_path_names(destination_id),
         Err(SessionFolderError::StaleEntryId)
     ));
     assert_eq!(folder.shared.spool.describe(&source_path), None);
@@ -2057,6 +2261,7 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
         Some(SpoolDescription {
             base_version: "version-2".to_string(),
             base_file_length_bytes: 4,
+            base_unix_mode: Some(0o644),
             logical_length_bytes: 4,
         })
     );
@@ -2066,7 +2271,7 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
         .expect("the moved edit reads");
     assert_eq!(read_bytes, b"ABCD".to_vec());
     assert!(!pending_rename_path.exists());
-    assert!(lock(&folder.shared.pending_rename).is_none());
+    assert!(!folder.shared.running_changes.has_unsettled_rename());
     folder.close();
 }
 
@@ -2096,22 +2301,24 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
         let folder =
             SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
         folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        pending_rename_path = folder.shared.find_pending_rename_path(1);
         source_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
             .expect("the source id assigns");
         destination_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
             .expect("the destination id assigns");
         folder
             .shared
             .spool
-            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
             .expect("the source edit lands");
         folder
             .shared
             .spool
-            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .write(&destination_path, "version-1", 4, Some(0o644), 0, b"WXYZ")
             .expect("the destination edit lands");
         replaced_spool_file_numbers = folder
             .shared
@@ -2143,12 +2350,13 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
     assert_eq!(attributes.file_version, "version-2");
     assert_eq!(
         folder
+            .shared
             .resolve_entry_path_names(source_id)
             .expect("the source path resolves"),
         destination_path
     );
     assert!(matches!(
-        folder.resolve_entry_path_names(destination_id),
+        folder.shared.resolve_entry_path_names(destination_id),
         Err(SessionFolderError::StaleEntryId)
     ));
     assert_eq!(folder.shared.spool.describe(&source_path), None);
@@ -2165,7 +2373,7 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
         .expect("the moved edit reads");
     assert_eq!(read_bytes, b"ABCD".to_vec());
     assert!(!pending_rename_path.exists());
-    assert!(lock(&folder.shared.pending_rename).is_none());
+    assert!(!folder.shared.running_changes.has_unsettled_rename());
     folder.close();
 }
 
@@ -2195,22 +2403,24 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
         let folder =
             SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
         folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-        pending_rename_path = folder.shared.state_folder_path.join("pending-rename.json");
+        pending_rename_path = folder.shared.find_pending_rename_path(1);
         source_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
             .expect("the source id assigns");
         destination_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
             .expect("the destination id assigns");
         folder
             .shared
             .spool
-            .write(&source_path, "version-1", 4, 0, b"ABCD")
+            .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
             .expect("the source edit lands");
         folder
             .shared
             .spool
-            .write(&destination_path, "version-1", 4, 0, b"WXYZ")
+            .write(&destination_path, "version-1", 4, Some(0o644), 0, b"WXYZ")
             .expect("the destination edit lands");
         replaced_spool_file_numbers = folder
             .shared
@@ -2268,6 +2478,7 @@ fn a_mounted_session_folder_reads_a_locally_written_file() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     store_kept_file_attributes(&folder, "notes.txt", 4, "version-1");
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     folder
@@ -2354,9 +2565,11 @@ fn remove_entry_subtree_id_removes_descendant_ids_and_their_verifiers() {
     )
     .expect("the folder opens");
     let folder_entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "folder")
         .expect("the folder id assigns");
     let child_entry_id = folder
+        .shared
         .assign_entry_id(folder_entry_id, "child.txt")
         .expect("the child id assigns");
     folder
@@ -2366,6 +2579,7 @@ fn remove_entry_subtree_id_removes_descendant_ids_and_their_verifiers() {
         .store_exclusive_create_verifier(child_entry_id, 77)
         .expect("the child verifier stores");
     folder
+        .shared
         .remove_entry_subtree_id(folder_entry_id)
         .expect("the subtree removes");
     assert_eq!(folder.parent_entry_id(child_entry_id), None);
@@ -2388,12 +2602,15 @@ fn replacing_rename_removes_replaced_exclusive_create_verifier() {
     )
     .expect("the folder opens");
     let source_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
         .expect("the source id assigns");
     let replaced_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
         .expect("the destination id assigns");
     let replaced_child_id = folder
+        .shared
         .assign_entry_id(replaced_id, "stale.txt")
         .expect("the replaced child id assigns");
     folder
@@ -2403,6 +2620,7 @@ fn replacing_rename_removes_replaced_exclusive_create_verifier() {
         .store_exclusive_create_verifier(replaced_child_id, 89)
         .expect("the child verifier stores");
     folder
+        .shared
         .move_entry_id(
             source_id,
             ROOT_ENTRY_ID,
@@ -2437,6 +2655,7 @@ fn store_outbox_edit(
             path_names,
             "version-1",
             4,
+            Some(0o644),
             start_offset_byte_count,
             edit_bytes,
         )
@@ -2486,13 +2705,13 @@ fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_agai
         .claim_finished_edit(&outbox_entry)
         .expect("the answer claims the edit");
     folder
-        .check_edit_unchanged(&outbox_entry, &snapshot)
+        .check_edit_unchanged(&outbox_entry)
         .expect("no app wrote");
 
     folder
         .shared
         .spool
-        .write(&path_names, "version-1", 4, 0, b"QQQQ")
+        .write(&path_names, "version-1", 4, Some(0o644), 0, b"QQQQ")
         .expect("an app writes again");
 
     let kept_path = state_directory.path().join("kept.txt");
@@ -2522,7 +2741,7 @@ fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_agai
     drop(uncovered_write);
     assert_eq!(sorted_entry_names(&whole_edits_path), Vec::<String>::new());
 
-    let spooled_check = folder.check_edit_unchanged(&outbox_entry, &snapshot);
+    let spooled_check = folder.check_edit_unchanged(&outbox_entry);
     assert!(
         matches!(spooled_check, Err(SessionFolderError::EditInUse)),
         "{spooled_check:?}"
@@ -2535,7 +2754,7 @@ fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_agai
         &OutboxEntryState::ChangedOnDesk,
     );
     assert_eq!(folder.shared.spool.describe(&path_names), None);
-    let saved_check = folder.check_edit_unchanged(&outbox_entry, &snapshot);
+    let saved_check = folder.check_edit_unchanged(&outbox_entry);
     assert!(
         matches!(saved_check, Err(SessionFolderError::EditInUse)),
         "{saved_check:?}"
@@ -2558,62 +2777,6 @@ fn open_removes_the_whole_edit_logs_that_a_killed_process_left() {
     .expect("the folder opens");
 
     assert!(!whole_edits_path.exists());
-    folder.close();
-}
-
-#[test]
-fn has_unsent_edit_is_true_for_a_spooled_a_waiting_and_a_claimed_edit() {
-    let state_directory = tempfile::tempdir().expect("the temp folder makes");
-    let folder = SessionFolder::open(
-        state_directory.path(),
-        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
-    )
-    .expect("the folder opens");
-    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
-    let path_names = vec!["notes.txt".to_string()];
-    assert!(!folder.has_unsent_edit());
-
-    folder
-        .shared
-        .spool
-        .write(&path_names, "version-1", 4, 0, b"A")
-        .expect("the edit lands");
-    assert!(folder.has_unsent_edit());
-    store_outbox_edit(
-        &folder,
-        &path_names,
-        1,
-        b"B",
-        &OutboxEntryState::WaitingToSend,
-    );
-    assert!(folder.has_unsent_edit());
-
-    let entry_number = folder.list_outbox_entries()[0].entry_number;
-    let state_claim = folder
-        .shared
-        .outbox
-        .claim_entry(entry_number, &OutboxEntryState::WaitingToSend)
-        .expect("the claim stands");
-    let revision = folder
-        .shared
-        .outbox
-        .snapshot(entry_number)
-        .expect("the entry reads")
-        .revision;
-    assert!(folder
-        .shared
-        .outbox
-        .set_claimed_entry_state_if_revision(state_claim, revision, OutboxEntryState::ChangedOnDesk)
-        .expect("the state is set"));
-    assert!(!folder.has_unsent_edit());
-    let outbox_claim = folder
-        .shared
-        .outbox
-        .claim_entry(entry_number, &OutboxEntryState::ChangedOnDesk)
-        .expect("the claim stands");
-    assert!(folder.has_unsent_edit());
-    drop(outbox_claim);
-    assert!(!folder.has_unsent_edit());
     folder.close();
 }
 
@@ -2731,14 +2894,45 @@ fn a_read_runs_the_waiting_read_ahead_call_that_holds_its_block() {
     folder.close();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SessionFolder {
     /// Give the file `path_names` an edit that no app finished.
+    #[cfg(target_os = "macos")]
     pub(crate) fn write_unfinished_test_edit(&self, path_names: &[String]) {
         self.shared
             .spool
-            .write(path_names, "version-1", 4, 0, b"A")
+            .write(path_names, "version-1", 4, Some(0o644), 0, b"A")
             .expect("the edit lands");
+    }
+
+    /// A folder whose file `notes.txt` has 4 bytes, and loses its last 2 bytes
+    /// during each read. Hands back the desk that serves it, the folder and the
+    /// entry id of the file.
+    pub(crate) fn open_with_shrinking_test_file(
+        state_directory: &Path,
+    ) -> (impl Sized, SessionFolder, u64) {
+        let fake_desk = spawn_fake_desk("version-1");
+        *lock(&fake_desk.file_changes.short_range_byte_count) = Some(2);
+        let folder = SessionFolder::open(state_directory, &make_fake_desk_saved_server(&fake_desk))
+            .expect("the folder opens");
+        let file_entry_id = folder
+            .lookup_entry(ROOT_ENTRY_ID, "notes.txt")
+            .expect("the file looks up")
+            .entry_id;
+        (fake_desk, folder, file_entry_id)
+    }
+
+    /// Start a delete of `path_names`, which runs until the returned value
+    /// drops.
+    pub(crate) fn hold_test_delete(&self, path_names: &[String]) -> impl Sized {
+        self.shared
+            .start_change(
+                FolderChange::Delete {
+                    path_names: path_names.to_vec(),
+                },
+                ChangeTurn::from_wait_limit(None),
+            )
+            .map(Some)
+            .expect("the delete starts")
     }
 }
 
@@ -2754,6 +2948,7 @@ fn a_rename_forgets_the_failed_send_of_an_earlier_rename_once_desk_answers() {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     let path_names = vec!["notes.txt".to_string()];
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     store_outbox_edit(
@@ -2780,6 +2975,10 @@ fn open_folder_without_sender(state_directory: &Path, fake_desk: &FakeDeskServer
     let folder = SessionFolder::open(state_directory, &make_fake_desk_saved_server(fake_desk))
         .expect("the folder opens");
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    folder.shared.wake_outbox_sender();
+    if let Some(sender_handle) = lock(&folder.shared.sender_thread_handle).take() {
+        sender_handle.join().expect("the sender thread ends");
+    }
     folder
 }
 
@@ -2794,7 +2993,7 @@ fn store_first_block(
     folder
         .shared
         .range_cache
-        .put_block(path_names, file_version, 0, block_bytes)
+        .put_block(path_names, file_version, 0, block_bytes, |_, _| false)
         .expect("the block stores");
 }
 
@@ -2813,6 +3012,7 @@ fn read_first_block(
 /// The version that the local edit of `path_names` started from.
 fn read_edit_base_version(folder: &SessionFolder, path_names: &[String]) -> Option<String> {
     folder
+        .shared
         .describe_local_edits(path_names)
         .map(|edit| edit.base_version)
 }
@@ -2824,6 +3024,7 @@ fn a_mode_change_keeps_the_cached_bytes_that_a_waiting_edit_needs() {
     let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
     let path_names = vec!["notes.txt".to_string()];
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     store_first_block(&folder, &path_names, "version-1", b"bbbb");
@@ -2879,6 +3080,7 @@ fn a_rename_takes_the_cached_bytes_of_an_edit_along() {
         );
         let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
         let entry_id = folder
+            .shared
             .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
             .expect("the id assigns");
         store_first_block(&folder, &path_names, "version-1", b"bbbb");
@@ -2924,7 +3126,7 @@ fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
         );
     }
 
-    folder.move_cached_edit_bases(
+    folder.shared.move_cached_edit_bases(
         &PendingRename {
             entry_id: 2,
             new_parent_entry_id: ROOT_ENTRY_ID,
@@ -2980,7 +3182,7 @@ fn a_save_moves_the_cached_bytes_only_for_a_newer_edit_of_the_version_it_replace
             folder
                 .shared
                 .spool
-                .write(&path_names, "version-1", 4, 3, b"Q")
+                .write(&path_names, "version-1", 4, Some(0o644), 3, b"Q")
                 .expect("the newer edit lands");
         }
 
@@ -3037,6 +3239,7 @@ fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
                     "version-1",
                     block_index,
                     &vec![b'b'; block_byte_count],
+                    |_, _| false,
                 )
                 .expect("the block stores");
         }
@@ -3046,12 +3249,19 @@ fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
                 &path_names,
                 "version-1",
                 old_length_bytes,
+                Some(0o644),
                 RANGE_CACHE_BLOCK_BYTE_COUNT,
                 &vec![b'X'; BLOCK_BYTE_COUNT],
             )
             .expect("the write lands");
         spool
-            .truncate(&path_names, "version-1", old_length_bytes, new_length_bytes)
+            .truncate(
+                &path_names,
+                "version-1",
+                old_length_bytes,
+                Some(0o644),
+                new_length_bytes,
+            )
             .expect("the truncate lands");
         spool
             .drain(|finished_write| {
@@ -3118,19 +3328,34 @@ fn save_copy_while_desk_creates_it(
         &OutboxEntryState::ChangedOnDesk,
     );
     let outbox_entry = folder.list_outbox_entries()[0].clone();
+    run_during_change(
+        fake_desk,
+        || folder.send_whole_edit(&outbox_entry, &WaitingEditAnswer::SaveCopy, "laptop"),
+        run_during_create,
+    )
+}
+
+/// Run `change`, and run `run_while_held` while desk holds the answer of its
+/// first call that changes an entry. Gives how the change ended.
+fn run_during_change<ChangeEnd: Send>(
+    fake_desk: &FakeDeskServer,
+    change: impl FnOnce() -> ChangeEnd + Send,
+    run_while_held: impl FnOnce(),
+) -> ChangeEnd {
     let file_changes = &fake_desk.file_changes;
-    file_changes.is_create_held.store(true, Ordering::SeqCst);
+    let started_change_count = file_changes.started_change_count.load(Ordering::SeqCst);
+    file_changes.are_changes_held.store(true, Ordering::SeqCst);
     std::thread::scope(|scope| {
-        let answer_thread = scope.spawn(|| {
-            folder.send_whole_edit(&outbox_entry, &WaitingEditAnswer::SaveCopy, "laptop")
-        });
-        while file_changes.create_count.load(Ordering::SeqCst) == 0 && !answer_thread.is_finished()
+        let held_changes = HeldChanges(file_changes);
+        let change_thread = scope.spawn(change);
+        while file_changes.started_change_count.load(Ordering::SeqCst) == started_change_count
+            && !change_thread.is_finished()
         {
             std::thread::sleep(Duration::from_millis(1));
         }
-        run_during_create();
-        file_changes.is_create_held.store(false, Ordering::SeqCst);
-        answer_thread.join().expect("the answer thread ends")
+        run_while_held();
+        drop(held_changes);
+        change_thread.join().expect("the change thread ends")
     })
 }
 
@@ -3190,6 +3415,7 @@ fn an_app_that_writes_during_an_answer_keeps_its_edit() {
                     &written_path_names,
                     written_version,
                     written_length_bytes,
+                    Some(0o644),
                     0,
                     b"Q",
                 )
@@ -3230,8 +3456,8 @@ fn each_of_several_moved_programs_gives_its_execute_bits_to_the_file_at_its_name
     )
     .expect("the folder opens");
     let build_path = |program_number: usize| vec![format!("program-{program_number}")];
-    folder.note_moved_program(&build_path(0), 0o755);
-    folder.note_moved_program(&build_path(1), 0o700);
+    folder.shared.note_moved_program(&build_path(0), 0o755);
+    folder.shared.note_moved_program(&build_path(1), 0o700);
     assert_eq!(
         [0, 1, 2].map(
             |program_number| folder.find_moved_execute_bits(&build_path(program_number), 0o644)
@@ -3239,12 +3465,14 @@ fn each_of_several_moved_programs_gives_its_execute_bits_to_the_file_at_its_name
         [0o111, 0o100, 0]
     );
 
-    folder.note_moved_program(&build_path(0), 0o700);
+    folder.shared.note_moved_program(&build_path(0), 0o700);
     assert_eq!(folder.find_moved_execute_bits(&build_path(0), 0o644), 0o100);
     assert_eq!(lock(&folder.shared.moved_programs).len(), 2);
 
     for program_number in 2..=MAX_MOVED_PROGRAM_COUNT {
-        folder.note_moved_program(&build_path(program_number), 0o755);
+        folder
+            .shared
+            .note_moved_program(&build_path(program_number), 0o755);
     }
     assert_eq!(
         lock(&folder.shared.moved_programs).len(),
@@ -3270,6 +3498,7 @@ fn a_change_with_a_wait_limit_of_0_ends_at_once_while_a_send_runs() {
     .expect("the folder opens");
     let path_names = vec!["notes.txt".to_string()];
     let entry_id = folder
+        .shared
         .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
         .expect("the id assigns");
     store_outbox_edit(
@@ -3294,4 +3523,614 @@ fn a_change_with_a_wait_limit_of_0_ends_at_once_while_a_send_runs() {
     );
     drop(outbox_claim);
     folder.close();
+}
+
+/// How a request that starts during a held change ended.
+struct RequestDuringChange<RequestEnd, ChangeEnd> {
+    has_ended_during_change: bool,
+    request_end: RequestEnd,
+    change_end: ChangeEnd,
+}
+
+/// Run `request` while desk holds the answer of `change`. The change goes on
+/// once the request ends, and after `longest_hold` at most.
+fn run_request_during_change<RequestEnd: Send, ChangeEnd: Send>(
+    fake_desk: &FakeDeskServer,
+    longest_hold: Duration,
+    change: impl FnOnce() -> ChangeEnd + Send,
+    request: impl FnOnce() -> RequestEnd + Send,
+) -> RequestDuringChange<RequestEnd, ChangeEnd> {
+    std::thread::scope(|scope| {
+        let (end_sender, end_receiver) = std::sync::mpsc::channel();
+        let mut early_request_end = None;
+        let change_end = run_during_change(fake_desk, change, || {
+            scope.spawn(move || {
+                let _ = end_sender.send(request());
+            });
+            early_request_end = end_receiver.recv_timeout(longest_hold).ok();
+        });
+        RequestDuringChange {
+            has_ended_during_change: early_request_end.is_some(),
+            request_end: early_request_end
+                .unwrap_or_else(|| end_receiver.recv().expect("the request ends")),
+            change_end,
+        }
+    })
+}
+
+/// How long a change is held for a request that ends during it.
+const LONG_HOLD: Duration = Duration::from_secs(5);
+
+/// How long a change is held for a request that waits for it.
+const SHORT_HOLD: Duration = Duration::from_millis(200);
+
+/// A fake desk that holds the files `file_names` at `version-1`, 4 bytes long.
+/// Each one has its first name as its identity.
+fn spawn_fake_desk_with_files(file_names: &[&str]) -> FakeDeskServer {
+    spawn_fake_desk_with_path_attributes(
+        "version-1",
+        file_names
+            .iter()
+            .map(|file_name| {
+                (
+                    vec![file_name.to_string()],
+                    Some(make_file_attributes("version-1", 4, file_name)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn assign_root_entry_id(folder: &SessionFolder, entry_name: &str) -> u64 {
+    folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, entry_name)
+        .expect("the id assigns")
+}
+
+#[test]
+fn work_on_another_file_does_not_wait_for_a_change() {
+    type HeldChange = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
+    let held_changes: [HeldChange; 3] = [
+        |folder, entry_id| {
+            folder
+                .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+                .map(|_| ())
+        },
+        |folder, entry_id| folder.delete_entry(entry_id, None),
+        |folder, entry_id| folder.set_unix_mode(entry_id, 0o600, None),
+    ];
+    for held_change in held_changes {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_files(&["held.txt", "other.txt"]);
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let held_id = assign_root_entry_id(&folder, "held.txt");
+        let other_id = assign_root_entry_id(&folder, "other.txt");
+        let started_change_count = &fake_desk.file_changes.started_change_count;
+
+        let ended = run_request_during_change(
+            &fake_desk,
+            LONG_HOLD,
+            || held_change(&folder, held_id),
+            || {
+                folder.lookup_entry(ROOT_ENTRY_ID, "other.txt")?;
+                folder.write_file_range(other_id, 0, b"WXYZ")?;
+                let mut read_bytes = Vec::new();
+                folder.read_file_range(other_id, 0, 4, &mut read_bytes)?;
+                Ok::<_, SessionFolderError>(read_bytes)
+            },
+        );
+
+        assert!(ended.has_ended_during_change);
+        assert_eq!(ended.request_end.expect("the requests end"), b"WXYZ");
+        ended.change_end.expect("the change ends");
+        assert_eq!(started_change_count.load(Ordering::SeqCst), 1);
+        folder.close();
+    }
+}
+
+#[test]
+fn two_changes_of_two_files_run_at_one_time() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["first.txt", "second.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let first_id = assign_root_entry_id(&folder, "first.txt");
+    let second_id = assign_root_entry_id(&folder, "second.txt");
+    let started_change_count = &fake_desk.file_changes.started_change_count;
+    let mut are_both_started = false;
+
+    std::thread::scope(|scope| {
+        run_during_change(
+            &fake_desk,
+            || folder.rename_entry(first_id, ROOT_ENTRY_ID, "moved.txt", None),
+            || {
+                scope.spawn(|| folder.delete_entry(second_id, None));
+                let hold_start = Instant::now();
+                while !are_both_started && hold_start.elapsed() < LONG_HOLD {
+                    are_both_started = started_change_count.load(Ordering::SeqCst) == 2;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            },
+        )
+        .expect("the rename ends");
+    });
+
+    assert!(are_both_started);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.deleted_paths),
+        [["second.txt"]]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_delete_of_a_file_that_is_renamed_waits_and_deletes_the_new_path() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        SHORT_HOLD,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || folder.delete_entry(entry_id, None),
+    );
+
+    assert!(!ended.has_ended_during_change);
+    ended.change_end.expect("the rename ends");
+    ended.request_end.expect("the delete ends");
+    assert_eq!(
+        *lock(&fake_desk.file_changes.deleted_paths),
+        [["renamed.txt"]]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_change_with_a_wait_limit_ends_during_a_change_of_the_same_file() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        LONG_HOLD,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || folder.delete_entry(entry_id, Some(Duration::from_millis(20))),
+    );
+
+    assert!(ended.has_ended_during_change);
+    assert!(
+        matches!(
+            ended.request_end,
+            Err(SessionFolderError::OutboxEntrySending)
+        ),
+        "{:?}",
+        ended.request_end
+    );
+    ended.change_end.expect("the rename ends");
+    folder.close();
+}
+
+#[test]
+fn a_name_in_a_running_rename_answers_after_it_and_keeps_its_id() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    fake_desk
+        .file_changes
+        .is_rename_applied_first
+        .store(true, Ordering::SeqCst);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        SHORT_HOLD,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || folder.lookup_entry(ROOT_ENTRY_ID, "renamed.txt"),
+    );
+
+    assert!(!ended.has_ended_during_change);
+    ended.change_end.expect("the rename ends");
+    assert_eq!(
+        ended.request_end.expect("the name is found").entry_id,
+        entry_id
+    );
+    folder.close();
+}
+
+#[test]
+fn a_list_and_a_create_wait_for_a_rename_of_a_name_that_they_use() {
+    type WaitingRequest = fn(&SessionFolder);
+    let waiting_requests: [WaitingRequest; 2] = [
+        |folder| {
+            let _ = folder.list_folder(ROOT_ENTRY_ID);
+        },
+        |folder| {
+            let _ = folder.create_file(ROOT_ENTRY_ID, "renamed.txt", 0o644);
+        },
+    ];
+    for waiting_request in waiting_requests {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+        let ended = run_request_during_change(
+            &fake_desk,
+            SHORT_HOLD,
+            || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+            || waiting_request(&folder),
+        );
+
+        assert!(!ended.has_ended_during_change);
+        ended.change_end.expect("the rename ends");
+        folder.close();
+    }
+}
+
+#[test]
+fn a_file_that_desk_renamed_before_its_answer_is_read_at_the_new_path() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    fake_desk
+        .file_changes
+        .is_rename_applied_first
+        .store(true, Ordering::SeqCst);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        SHORT_HOLD,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || folder.read_entry_attributes(entry_id),
+    );
+
+    assert!(!ended.has_ended_during_change);
+    ended.change_end.expect("the rename ends");
+    assert_eq!(
+        ended
+            .request_end
+            .expect("the attributes read")
+            .entry_identity_key,
+        "notes.txt"
+    );
+    folder.close();
+}
+
+#[test]
+fn an_edit_during_a_rename_moves_with_the_file_and_is_not_sent_to_the_old_path() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        LONG_HOLD,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || {
+            folder.write_file_range(entry_id, 0, b"WXYZ")?;
+            folder.sync_file(entry_id)?;
+            let outbox_entry = folder.list_outbox_entries()[0].clone();
+            send_one_outbox_entry(&folder.shared, outbox_entry.entry_number)?;
+            Ok::<_, SessionFolderError>(outbox_entry.path_names)
+        },
+    );
+
+    assert!(ended.has_ended_during_change);
+    assert_eq!(ended.request_end.expect("the edit lands"), ["notes.txt"]);
+    ended.change_end.expect("the rename ends");
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, ["renamed.txt"]);
+    assert_eq!(
+        outbox_entries[0].outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+    assert_eq!(
+        read_edit_base_version(&folder, &["renamed.txt".to_string()]).as_deref(),
+        Some("version-2")
+    );
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the edit reads");
+    assert_eq!(read_bytes, b"WXYZ");
+    folder.close();
+}
+
+#[test]
+fn a_write_to_a_file_that_goes_waits_and_finds_no_file() {
+    type EndingChange = fn(&SessionFolder, u64, u64) -> Result<(), SessionFolderError>;
+    let ending_changes: [EndingChange; 2] = [
+        |folder, ended_id, _| folder.delete_entry(ended_id, None),
+        |folder, _, source_id| {
+            folder
+                .rename_entry(source_id, ROOT_ENTRY_ID, "ended.txt", None)
+                .map(|_| ())
+        },
+    ];
+    for ending_change in ending_changes {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_files(&["ended.txt", "source.txt"]);
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let ended_id = assign_root_entry_id(&folder, "ended.txt");
+        let source_id = assign_root_entry_id(&folder, "source.txt");
+
+        let ended = run_request_during_change(
+            &fake_desk,
+            SHORT_HOLD,
+            || ending_change(&folder, ended_id, source_id),
+            || folder.write_file_range(ended_id, 0, b"WXYZ"),
+        );
+
+        assert!(!ended.has_ended_during_change);
+        ended.change_end.expect("the change ends");
+        assert!(
+            matches!(ended.request_end, Err(SessionFolderError::StaleEntryId)),
+            "{:?}",
+            ended.request_end
+        );
+        assert!(folder
+            .shared
+            .spool
+            .describe(&["ended.txt".to_string()])
+            .is_none());
+        folder.close();
+    }
+}
+
+#[test]
+fn a_rename_whose_connection_ends_takes_place_once() {
+    for lost_answer in [
+        LostAnswer::LinkEnds,
+        LostAnswer::LinkEndsBeforeChange,
+        LostAnswer::LinkEndsAndRenameRunsLate,
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+        *lock(&fake_desk.file_changes.lost_answer) = Some(lost_answer);
+
+        folder
+            .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+            .expect("the rename takes place");
+
+        assert_eq!(
+            *lock(&fake_desk.file_changes.renamed_paths),
+            [(
+                vec!["notes.txt".to_string()],
+                vec!["renamed.txt".to_string()]
+            )]
+        );
+        assert_eq!(
+            folder
+                .shared
+                .resolve_entry_path_names(entry_id)
+                .expect("the path resolves"),
+            ["renamed.txt"]
+        );
+        assert!(!folder.shared.running_changes.has_unsettled_rename());
+        assert!(!folder.shared.find_pending_rename_path(1).exists());
+        folder.close();
+    }
+}
+
+#[test]
+fn a_delete_whose_connection_ends_after_it_took_place_succeeds() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::LinkEnds);
+
+    folder
+        .delete_entry(entry_id, None)
+        .expect("the delete took place");
+
+    assert_eq!(
+        *lock(&fake_desk.file_changes.deleted_paths),
+        [["notes.txt"]]
+    );
+    assert!(matches!(
+        folder.shared.resolve_entry_path_names(entry_id),
+        Err(SessionFolderError::StaleEntryId)
+    ));
+    folder.close();
+}
+
+/// Rename `notes.txt` to `renamed.txt` on a desk that runs the rename and does
+/// not answer it. Gives the id of the file.
+fn rename_without_answer(folder: &SessionFolder, fake_desk: &FakeDeskServer) -> u64 {
+    let entry_id = assign_root_entry_id(folder, "notes.txt");
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::StreamEnds);
+    let rename_result = folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None);
+    assert!(
+        matches!(rename_result, Err(SessionFolderError::Unreachable)),
+        "{rename_result:?}"
+    );
+    entry_id
+}
+
+#[test]
+fn a_rename_without_an_answer_is_settled_by_the_next_request_for_its_name() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = rename_without_answer(&folder, &fake_desk);
+    assert!(folder.shared.running_changes.has_unsettled_rename());
+    assert!(folder.shared.find_pending_rename_path(1).exists());
+
+    let found_entry = folder
+        .lookup_entry(ROOT_ENTRY_ID, "renamed.txt")
+        .expect("the new name is found");
+
+    assert_eq!(found_entry.entry_id, entry_id);
+    assert!(!folder.shared.running_changes.has_unsettled_rename());
+    assert!(!folder.shared.find_pending_rename_path(1).exists());
+    folder.close();
+}
+
+#[test]
+fn a_rename_without_an_answer_is_settled_with_no_request() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let entry_id = rename_without_answer(&folder, &fake_desk);
+
+    let wait_start = Instant::now();
+    let find_path = || {
+        folder
+            .shared
+            .resolve_entry_path_names(entry_id)
+            .expect("the path resolves")
+    };
+    while find_path() != ["renamed.txt"] && wait_start.elapsed() < LONG_HOLD {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(find_path(), ["renamed.txt"]);
+    folder.close();
+}
+
+#[test]
+fn an_open_settles_every_pending_rename() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["moved.txt", "stays.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_ids = [("first.txt", "moved.txt"), ("stays.txt", "never.txt")].map(
+        |(entry_name, new_entry_name)| {
+            let entry_id = assign_root_entry_id(&folder, entry_name);
+            let identity_key = if entry_name == "first.txt" {
+                "moved.txt"
+            } else {
+                "stays.txt"
+            };
+            let pending_rename = PendingRename {
+                entry_id,
+                new_parent_entry_id: ROOT_ENTRY_ID,
+                new_entry_name: new_entry_name.to_string(),
+                from_path_names: vec![entry_name.to_string()],
+                to_path_names: vec![new_entry_name.to_string()],
+                replaced_entry_id: None,
+                source_attributes: make_file_attributes("version-1", 4, identity_key),
+                replaced_spool_file_numbers: Vec::new(),
+                replaced_outbox_entry_numbers: Vec::new(),
+            };
+            write_pending_rename(
+                &folder.shared.find_pending_rename_path(entry_id),
+                &pending_rename,
+            )
+            .expect("the pending rename writes");
+            entry_id
+        },
+    );
+    let pending_renames_folder_path = folder
+        .shared
+        .state_folder_path
+        .join(PENDING_RENAMES_FOLDER_NAME);
+    folder.close();
+    drop(folder);
+
+    let reopened = open_folder_without_sender(state_directory.path(), &fake_desk);
+
+    assert_eq!(
+        entry_ids.map(|entry_id| {
+            reopened
+                .shared
+                .resolve_entry_path_names(entry_id)
+                .expect("the path resolves")
+        }),
+        [["moved.txt"], ["stays.txt"]]
+    );
+    assert_eq!(
+        std::fs::read_dir(&pending_renames_folder_path)
+            .expect("the folder reads")
+            .count(),
+        0
+    );
+    reopened.close();
+}
+
+#[test]
+fn a_file_that_became_shorter_during_a_read_gives_no_byte_past_its_new_end() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let path_names = vec!["notes.txt".to_string()];
+    let mut read_bytes = b"kept".to_vec();
+
+    *lock(&fake_desk.file_changes.short_range_byte_count) = Some(2);
+    folder
+        .read_present_range(&path_names, 0, 4, &mut read_bytes, Instant::now())
+        .expect("the shorter range reads");
+    assert_eq!(read_bytes, b"keptbb");
+
+    *lock(&fake_desk.file_changes.short_range_byte_count) = None;
+    folder
+        .read_present_range(&path_names, 0, 4, &mut read_bytes, Instant::now())
+        .expect("the whole range reads");
+    assert_eq!(read_bytes, b"keptbbbbbb");
+    folder.close();
+}
+
+#[test]
+fn an_unmount_keeps_the_cached_blocks_that_a_waiting_edit_started_from_and_no_other() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let edited_path = vec!["edited.txt".to_string()];
+    let other_path = vec!["other.txt".to_string()];
+    store_first_block(&folder, &edited_path, "version-1", b"base");
+    store_first_block(&folder, &edited_path, "version-0", b"old!");
+    store_first_block(&folder, &other_path, "version-1", b"read");
+    folder
+        .shared
+        .spool
+        .write(&edited_path, "version-1", 4, Some(0o644), 0, b"X")
+        .expect("the edit lands");
+    folder.unmount().expect("the folder unmounts");
+    drop(folder);
+
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    assert_eq!(
+        read_first_block(&folder, &edited_path, "version-1"),
+        Some(b"base".to_vec())
+    );
+    assert_eq!(read_first_block(&folder, &edited_path, "version-0"), None);
+    assert_eq!(read_first_block(&folder, &other_path, "version-1"), None);
+
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    folder
+        .shared
+        .outbox
+        .remove_entry(entry_number)
+        .expect("the edit goes");
+    folder.unmount().expect("the folder unmounts again");
+    assert_eq!(
+        sorted_entry_names(folder.state_folder_path()),
+        ["format", "outbox"]
+    );
+}
+
+#[test]
+fn a_new_file_has_the_mode_of_the_first_file_and_the_owner_can_edit_it() {
+    for (base_unix_mode, new_unix_mode) in [
+        (None, 0o600),
+        (Some(0o600), 0o600),
+        (Some(0o644), 0o644),
+        (Some(0o755), 0o755),
+        (Some(0o444), 0o644),
+        (Some(0o4755), 0o755),
+    ] {
+        assert_eq!(compute_new_file_mode(base_unix_mode), new_unix_mode);
+    }
 }

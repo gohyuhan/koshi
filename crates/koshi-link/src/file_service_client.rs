@@ -213,7 +213,9 @@ pub struct FileRangeAnswer {
     pub head_file_version: String,
     /// The file version from the trailer record, taken after the bytes.
     pub trailer_file_version: String,
-    /// How many bytes the head record announced and the read delivered.
+    /// How many of the delivered bytes the file held. A file that shrinks
+    /// during the read gives fewer than the head record announced, and the
+    /// bytes after them are padding.
     pub byte_count_read: u64,
 }
 
@@ -629,7 +631,8 @@ impl FileServiceConnection {
     /// bytes to `output_writer` as they arrive. The answer reports
     /// the file version from before the bytes and the version from
     /// after them; unequal versions name a read the file changed
-    /// during, and the bytes stand written all the same.
+    /// during, and the bytes stand written all the same. The answer also
+    /// reports how many of the written bytes are the file's.
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -1137,10 +1140,18 @@ fn read_range_answer(
     let trailer_answer: FileServiceAnswer =
         read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
     match trailer_answer {
-        FileServiceAnswer::RangeTrailer { file_version } => Ok(FileRangeAnswer {
+        FileServiceAnswer::RangeTrailer {
+            file_byte_count, ..
+        } if file_byte_count > announced_byte_count => Err(malformed_answer(
+            "the file gave more bytes than the announced count",
+        )),
+        FileServiceAnswer::RangeTrailer {
+            file_version,
+            file_byte_count,
+        } => Ok(FileRangeAnswer {
             head_file_version,
             trailer_file_version: file_version,
-            byte_count_read: announced_byte_count,
+            byte_count_read: file_byte_count,
         }),
         unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
     }

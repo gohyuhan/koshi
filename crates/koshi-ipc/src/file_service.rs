@@ -30,9 +30,9 @@
 //! record. The head names the byte count. A file that shrinks during
 //! the read pads the rest of the announced count with zero bytes, then
 //! the trailer follows. The trailer carries the version read after
-//! the copy. It differs from the head version when the length
-//! changed. A read error during the copy ends the
-//! stream with no trailer.
+//! the copy, and how many of the raw bytes came from the file. The version
+//! differs from the head version when the length changed. A read error during
+//! the copy ends the stream with no trailer.
 //!
 //! A path on the wire is a list of names from a root. A file version is
 //! an opaque string the serving side makes and compares. The viewer
@@ -47,10 +47,11 @@
 //!
 //! A watch stream opens with `OpenWatchStream`, carries
 //! [`FileServiceWatchRecord`](crate::file_service::FileServiceWatchRecord) records from the serving side only,
-//! and ends with the connection. A folder gets a watch only from a
-//! listing made while the watch stream stands. The watch stands before
-//! the listing reads the folder, so an `EntryChanged` record for a
-//! listed folder can arrive before that folder's `FolderListed` record.
+//! and ends with the connection. While the watch stream stands, a folder
+//! gets a watch from its listing, and from a `ReadAttributes` of an entry in
+//! it. The watch stands before the serving side reads the folder, so an
+//! `EntryChanged` record for the folder can arrive before the `FolderListed`
+//! or `Attributes` record that names its watch number.
 
 use std::io::{self, Read, Write};
 use std::path::{Component, Path};
@@ -299,6 +300,9 @@ pub enum FileServiceAnswer {
     RangeTrailer {
         /// The file's version after the read.
         file_version: String,
+        /// How many of the raw bytes the file held. The bytes after them are
+        /// padding.
+        file_byte_count: u64,
     },
     /// Answers `ReadLink`.
     LinkTarget {

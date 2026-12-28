@@ -33,9 +33,9 @@ const SYSTEM_ACCOUNT_USER_ID: u32 = 0;
 /// tells an app about the change. No call here reads, lists or writes a file.
 const SYSTEM_ACCOUNT_PROCEDURES: [u32; 4] = [1, 3, 4, 18];
 
-/// The NFS procedures that can wait for the send of an edit: `SETATTR`,
-/// `REMOVE`, `RMDIR` and `RENAME`.
-const SEND_WAIT_PROCEDURES: [u32; 4] = [2, 12, 13, 14];
+/// The NFS procedures that change an entry on the server: `SETATTR`, `CREATE`,
+/// `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR` and `RENAME`.
+const CHANGE_PROCEDURES: [u32; 7] = [2, 8, 9, 10, 12, 13, 14];
 
 const NFS3_OK: u32 = 0;
 const NFS3ERR_PERM: u32 = 1;
@@ -258,8 +258,10 @@ pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
     u64::from_be_bytes(verifier_bytes)
 }
 
-/// Whether `record_bytes` is an NFS call of one of [`SEND_WAIT_PROCEDURES`].
-pub(crate) fn can_wait_for_send(record_bytes: &[u8]) -> bool {
+/// Whether `record_bytes` is an NFS call that can wait for a change on the
+/// server: a call of one of [`CHANGE_PROCEDURES`], and a call about an entry of
+/// `folder` that a rename or a delete holds.
+pub(crate) fn can_wait_for_change(record_bytes: &[u8], folder: &SessionFolder) -> bool {
     let mut reader = XdrReader::new(record_bytes);
     let mut header_fields = [0u32; 6];
     for header_field in &mut header_fields {
@@ -270,7 +272,18 @@ pub(crate) fn can_wait_for_send(record_bytes: &[u8]) -> bool {
     }
     let [_transaction_id, _message_type, _rpc_version, program, _version, procedure] =
         header_fields;
-    program == NFS_PROGRAM && SEND_WAIT_PROCEDURES.contains(&procedure)
+    if program != NFS_PROGRAM {
+        return false;
+    }
+    if CHANGE_PROCEDURES.contains(&procedure) {
+        return true;
+    }
+    // The credential and the verifier stand before the handle of the entry.
+    let has_arguments = skip_auth(&mut reader).is_ok() && skip_auth(&mut reader).is_ok();
+    has_arguments
+        && reader
+            .read_fh()
+            .is_ok_and(|entry_id| folder.can_wait_for_change(entry_id))
 }
 
 /// The reply to one request record, or `None` for a record that gets no reply:
@@ -665,8 +678,9 @@ fn handle_nfs_call(
             match folder.read_file_range(entry_id, offset, requested_byte_count, &mut output_bytes)
             {
                 Ok(()) => {
-                    let eof = offset.saturating_add(output_bytes.len() as u64)
-                        >= attributes.file_length_bytes;
+                    let output_byte_count = output_bytes.len() as u64;
+                    let eof = output_byte_count < requested_byte_count
+                        || offset.saturating_add(output_byte_count) >= attributes.file_length_bytes;
                     writer.write_u32(NFS3_OK);
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     writer.write_u32(output_bytes.len() as u32);
@@ -1309,6 +1323,7 @@ fn session_folder_error_status(error: &SessionFolderError) -> u32 {
         | SessionFolderError::MalformedAnswer { .. }
         | SessionFolderError::OutboxEntryNotFound
         | SessionFolderError::AnswerNotOffered
+        | SessionFolderError::EditChanged
         | SessionFolderError::EditInUse
         | SessionFolderError::EditIncomplete
         | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,

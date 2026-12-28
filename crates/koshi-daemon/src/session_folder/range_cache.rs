@@ -13,6 +13,9 @@
 //! read or write. A put reserves its bytes in the index under the
 //! same lock as its eviction, so concurrent puts never pass the
 //! limit; a failed write releases the reservation.
+//!
+//! A block of a version that a local edit started from does not leave to make
+//! room.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
@@ -22,6 +25,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+
+use super::lock;
 
 #[cfg(test)]
 mod tests;
@@ -96,14 +101,21 @@ impl CacheIndex {
         Some(removed_block)
     }
 
-    /// Remove and return the block file with the smallest use
-    /// stamp, the eviction candidate.
-    fn pop_least_recently_used(&mut self) -> Option<(CacheBlockKey, CachedBlockFile)> {
-        let least_recently_used_stamp = *self.block_key_by_stamp.keys().next()?;
-        let block_key = self.block_key_by_stamp.remove(&least_recently_used_stamp)?;
-        let block_file = self.block_by_key.remove(&block_key)?;
-        self.byte_count_on_disk -= block_file.byte_count;
-        Some((block_key, block_file))
+    /// Remove and return the block file with the smallest use stamp among the
+    /// blocks that no edit started from. Each block passed over counts as used
+    /// now. `None` when every block is one that an edit started from.
+    fn pop_least_recently_used(
+        &mut self,
+        is_edit_base: impl Fn(&[String], &str) -> bool,
+    ) -> Option<CachedBlockFile> {
+        for _ in 0..self.block_by_key.len() {
+            let block_key = self.block_key_by_stamp.values().next()?.clone();
+            if !is_edit_base(&block_key.path_names, &block_key.file_version) {
+                return self.remove_block(&block_key);
+            }
+            self.restamp_block(&block_key);
+        }
+        None
     }
 
     /// Re-stamp one block as most recently used.
@@ -380,8 +392,35 @@ impl RangeCache {
         }
     }
 
+    /// Remove each block of a file version for which `is_edit_base` gives
+    /// `false`, with its file. Returns whether a block stays.
+    pub(crate) fn remove_blocks_without_edit(
+        &self,
+        is_edit_base: impl Fn(&[String], &str) -> bool,
+    ) -> bool {
+        let mut index = lock(&self.index);
+        let unneeded_block_keys: Vec<CacheBlockKey> = index
+            .block_by_key
+            .keys()
+            .filter(|block_key| !is_edit_base(&block_key.path_names, &block_key.file_version))
+            .cloned()
+            .collect();
+        let removed_blocks: Vec<CachedBlockFile> = unneeded_block_keys
+            .iter()
+            .filter_map(|block_key| index.remove_block(block_key))
+            .collect();
+        let has_block = !index.block_by_key.is_empty();
+        drop(index);
+        for removed_block in removed_blocks {
+            self.unlink_block_file(&removed_block.file_name);
+        }
+        has_block
+    }
+
     /// Store one block. A block larger than the cache limit stores
-    /// nothing and answers `Ok`. The block's bytes are reserved in
+    /// nothing and answers `Ok`, and so does a block that finds the cache
+    /// full of blocks for which `is_edit_base`, which takes the path and the
+    /// file version, gives `true`. The block's bytes are reserved in
     /// the index under the same lock as the eviction that makes
     /// room, least recently used first; a failed write releases
     /// the reservation and leaves no block for the key.
@@ -394,6 +433,7 @@ impl RangeCache {
         file_version: &str,
         block_index: u64,
         block_bytes: &[u8],
+        is_edit_base: impl Fn(&[String], &str) -> bool,
     ) -> io::Result<()> {
         if block_bytes.is_empty() || block_bytes.len() as u64 > RANGE_CACHE_BLOCK_BYTE_COUNT {
             return Ok(());
@@ -420,7 +460,7 @@ impl RangeCache {
             .map_err(|random_error| io::Error::other(random_error.to_string()))?;
         let file_name = format!("{:032x}.bin", u128::from_le_bytes(random_bytes));
         let mut evicted_file_names: Vec<String> = Vec::new();
-        {
+        let has_room = {
             let mut index = self
                 .index
                 .lock()
@@ -430,23 +470,29 @@ impl RangeCache {
                     evicted_file_names.push(previous.file_name);
                 }
                 while index.effective_byte_count() + stored_byte_count > self.maximum_byte_count {
-                    let Some((_, evicted_block)) = index.pop_least_recently_used() else {
+                    let Some(evicted_block) = index.pop_least_recently_used(&is_edit_base) else {
                         break;
                     };
                     evicted_file_names.push(evicted_block.file_name);
                 }
                 if index.effective_byte_count() + stored_byte_count <= self.maximum_byte_count {
                     index.reserved_byte_count += stored_byte_count;
-                    break;
+                    break true;
+                }
+                if index.reserved_byte_count == 0 {
+                    break false;
                 }
                 index = self
                     .space_changed
                     .wait(index)
                     .unwrap_or_else(|poison| poison.into_inner());
             }
-        }
+        };
         for evicted_file_name in &evicted_file_names {
             self.unlink_block_file(evicted_file_name);
+        }
+        if !has_room {
+            return Ok(());
         }
 
         let new_file_name = format!("{file_name}.new");

@@ -614,7 +614,8 @@ fn read_range_returns_the_exact_bytes_of_the_asked_range() {
     assert_eq!(
         trailer_answer,
         Some(FileServiceAnswer::RangeTrailer {
-            file_version: file_version.clone()
+            file_version: file_version.clone(),
+            file_byte_count: 100,
         })
     );
 }
@@ -659,7 +660,8 @@ fn read_range_at_end_of_file_reads_zero_bytes_with_equal_versions() {
     assert_eq!(
         trailer_answer,
         Some(FileServiceAnswer::RangeTrailer {
-            file_version: attributes_before.file_version
+            file_version: attributes_before.file_version,
+            file_byte_count: 0,
         })
     );
 }
@@ -766,9 +768,11 @@ fn read_range_reports_a_changed_trailer_version_when_the_file_changes_mid_read()
         has_mutated: false,
         sink_bytes: Vec::new(),
     };
-    let version_after = copy_range_to_writer(&mut opened_file, 0, 8192, &mut mutating_writer)
-        .expect("the range copies");
+    let (version_after, file_byte_count) =
+        copy_range_to_writer(&mut opened_file, 0, 8192, &mut mutating_writer)
+            .expect("the range copies");
     assert_ne!(version_after, attributes_before.file_version);
+    assert_eq!(file_byte_count, 8192);
     assert_eq!(mutating_writer.sink_bytes.len(), 8192);
 }
 
@@ -786,9 +790,11 @@ fn copy_range_pads_zero_bytes_after_a_short_read() {
         has_mutated: false,
         sink_bytes: Vec::new(),
     };
-    let version_after = copy_range_to_writer(&mut opened_file, 0, 200_000, &mut truncating_writer)
-        .expect("the range copies");
+    let (version_after, file_byte_count) =
+        copy_range_to_writer(&mut opened_file, 0, 200_000, &mut truncating_writer)
+            .expect("the range copies");
     assert_ne!(version_after, attributes_before.file_version);
+    assert_eq!(file_byte_count, 64 * 1024);
     let mut expected_bytes = file_content[..64 * 1024].to_vec();
     expected_bytes.resize(200_000, 0);
     assert_eq!(truncating_writer.sink_bytes, expected_bytes);

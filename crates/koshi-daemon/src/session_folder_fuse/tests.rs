@@ -5,6 +5,8 @@ use super::*;
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 
+use crate::session_folder::ROOT_ENTRY_ID;
+
 fn create_test_unlinked_file(directory: &Path, file_name: &str) -> UnlinkedFile {
     let backing_path = directory.join(file_name);
     let file = fs::OpenOptions::new()
@@ -87,7 +89,7 @@ fn mountinfo_path_decodes_octal_escapes() {
 }
 
 #[test]
-fn a_change_runs_on_its_own_thread_only_while_an_edit_is_unsent() {
+fn a_request_runs_on_its_own_thread_only_while_a_delete_holds_its_entry() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
     let saved_server = SavedServer {
         server_name: Some("desk".to_string()),
@@ -113,18 +115,28 @@ fn a_change_runs_on_its_own_thread_only_while_an_edit_is_unsent() {
         next_unlinked_file_number: AtomicU64::new(1),
         change_threads: ChangeThreads::default(),
     }));
-    let find_change_thread = || {
+    let entry_ids = folder
+        .assign_listed_entry_ids(
+            ROOT_ENTRY_ID,
+            &["held.txt".to_string(), "other.txt".to_string()],
+        )
+        .expect("the ids assign");
+    let find_request_thread = |entry_id| {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
-        file_system.run_change(move |_, _| {
+        file_system.run_request(entry_id, move |_| {
             let _ = thread_sender.send(std::thread::current().id());
         });
         thread_receiver
             .recv_timeout(Duration::from_secs(20))
-            .expect("the change runs")
+            .expect("the request runs")
     };
+    let request_thread = std::thread::current().id();
 
-    assert_eq!(find_change_thread(), std::thread::current().id());
-    folder.write_unfinished_test_edit(&["notes.txt".to_string()]);
-    assert_ne!(find_change_thread(), std::thread::current().id());
+    assert_eq!(find_request_thread(entry_ids[0]), request_thread);
+    let held_delete = folder.hold_test_delete(&["held.txt".to_string()]);
+    assert_ne!(find_request_thread(entry_ids[0]), request_thread);
+    assert_eq!(find_request_thread(entry_ids[1]), request_thread);
+    drop(held_delete);
+    assert_eq!(find_request_thread(entry_ids[0]), request_thread);
     folder.close();
 }

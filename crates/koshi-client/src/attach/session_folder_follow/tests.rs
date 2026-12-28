@@ -15,6 +15,7 @@ use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, Proces
 use koshi_ipc::router::{
     compute_router_socket_address, RouterRequest, RouterResponse, ROUTER_PROTOCOL_VERSION,
 };
+use koshi_ipc::session_folder::WaitingEditsChange;
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::{
     build_test_runtime_directory, close_connection_after_peer_hangs_up,
@@ -136,6 +137,7 @@ fn build_test_edit(entry_number: u64, edit_state: WaitingEditState) -> WaitingEd
     WaitingEdit {
         entry_number,
         path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+        edit_revision: 1,
         edit_state,
     }
 }
@@ -144,7 +146,7 @@ fn build_test_edit(entry_number: u64, edit_state: WaitingEditState) -> WaitingEd
 fn build_test_change(waiting_edits: Vec<WaitingEdit>) -> SessionFolderChange {
     SessionFolderChange {
         mount_path: Some(PathBuf::from("/home/user/koshi/desk")),
-        waiting_edits,
+        waiting_edits_change: WaitingEditsChange::Every { waiting_edits },
         is_server_reachable: true,
         folder_event: None,
     }
@@ -397,6 +399,127 @@ fn a_repeated_state_asks_once_a_changed_state_asks_anew_and_a_settled_edit_takes
     assert_eq!(list_posted_entries(&test_follow.client), Vec::new());
 }
 
+/// The change that says `waiting_edit` is new or different.
+fn build_edit_change(waiting_edit: WaitingEdit) -> SessionFolderChange {
+    SessionFolderChange {
+        waiting_edits_change: WaitingEditsChange::Changed {
+            waiting_edits: vec![waiting_edit],
+        },
+        ..build_test_change(Vec::new())
+    }
+}
+
+#[test]
+fn an_edit_saved_again_asks_anew_and_its_answer_names_the_new_revision() {
+    let mut test_follow = TestFollow::build();
+    let request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::Applied,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_waiting_edit(WaitingEditState::NeedsChoice);
+    test_follow.client.remove_waiting_edit_notification(7);
+
+    test_follow.take_change(build_edit_change(WaitingEdit {
+        edit_revision: 2,
+        ..build_test_edit(7, WaitingEditState::NeedsChoice)
+    }));
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        vec![(7, WaitingEditQuestion::SendEdit)]
+    );
+
+    test_follow.answer_newest_question(true);
+    assert_eq!(
+        request_receiver.recv_timeout(REPORT_WAIT_LIMIT),
+        Ok(RouterRequestKind::AnswerWaitingEdit {
+            server_reference: "desk".to_string(),
+            entry_number: 7,
+            path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+            edit_revision: 2,
+            waiting_edit_answer: WaitingEditAnswer::Send,
+        })
+    );
+}
+
+#[test]
+fn an_answer_given_before_a_newer_save_arrives_names_the_revision_the_person_saw() {
+    let mut test_follow = TestFollow::build();
+    let request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::Applied,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_waiting_edit(WaitingEditState::NeedsChoice);
+    test_follow
+        .client
+        .notification_history
+        .open_notification_center(true);
+    test_follow
+        .client
+        .apply_client_action(ClientActionKind::DeclineSelectedQuestion, None);
+
+    test_follow.take_change(build_edit_change(WaitingEdit {
+        edit_revision: 2,
+        ..build_test_edit(7, WaitingEditState::NeedsChoice)
+    }));
+
+    assert_eq!(
+        request_receiver.recv_timeout(REPORT_WAIT_LIMIT),
+        Ok(RouterRequestKind::AnswerWaitingEdit {
+            server_reference: "desk".to_string(),
+            entry_number: 7,
+            path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+            edit_revision: 1,
+            waiting_edit_answer: WaitingEditAnswer::Show,
+        })
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        vec![(7, WaitingEditQuestion::SendEdit)]
+    );
+}
+
+#[test]
+fn a_change_of_one_edit_and_the_end_of_one_edit_leave_every_other_question() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_test_change(vec![
+        build_test_edit(7, WaitingEditState::NeedsChoice),
+        build_test_edit(8, WaitingEditState::NeedsChoice),
+    ]));
+    test_follow.take_change(build_edit_change(build_test_edit(
+        8,
+        WaitingEditState::GoneFromServer,
+    )));
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        vec![
+            (7, WaitingEditQuestion::SendEdit),
+            (8, WaitingEditQuestion::RestoreDeletedFile),
+        ]
+    );
+    test_follow.take_change(SessionFolderChange {
+        waiting_edits_change: WaitingEditsChange::Removed { entry_number: 7 },
+        ..build_test_change(Vec::new())
+    });
+    test_follow.take_change(SessionFolderChange {
+        waiting_edits_change: WaitingEditsChange::Unchanged,
+        ..build_test_change(Vec::new())
+    });
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        vec![(8, WaitingEditQuestion::RestoreDeletedFile)]
+    );
+}
+
 #[test]
 fn a_question_that_a_person_dismissed_does_not_come_back_with_the_same_state() {
     let mut test_follow = TestFollow::build();
@@ -442,7 +565,9 @@ fn a_lost_server_posts_one_notice_and_each_waiting_edit_posts_its_own() {
     );
 
     let waiting_change = SessionFolderChange {
-        waiting_edits: vec![build_test_edit(7, WaitingEditState::WaitingToSend)],
+        waiting_edits_change: WaitingEditsChange::Every {
+            waiting_edits: vec![build_test_edit(7, WaitingEditState::WaitingToSend)],
+        },
         ..unreachable_change
     };
     test_follow.take_change(waiting_change.clone());
@@ -561,6 +686,7 @@ fn each_answer_reaches_the_router_with_the_edit_it_is_about() {
                 server_reference: "desk".to_string(),
                 entry_number: 7,
                 path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+                edit_revision: 1,
                 waiting_edit_answer: expected_answer,
             })
         );
@@ -607,6 +733,7 @@ fn an_edit_kept_on_this_machine_goes_to_the_download_folder_and_its_path_shows()
                 server_reference: "desk".to_string(),
                 entry_number: 7,
                 path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+                edit_revision: 1,
                 waiting_edit_answer: WaitingEditAnswer::KeepOnViewer {
                     download_directory: PathBuf::from("/home/user/received"),
                 },
@@ -647,7 +774,7 @@ fn an_answer_to_an_edit_that_no_longer_waits_sends_nothing() {
         .session_folder_follow
         .as_mut()
         .expect("the follow stands");
-    session_folder_follow.waiting_edits.clear();
+    session_folder_follow.waiting_edit_by_entry_number.clear();
     session_folder_follow.send_answer(&mut test_follow.client, 7, WaitingEditChoice::Send);
     assert!(test_follow
         .incoming_receiver

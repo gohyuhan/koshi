@@ -800,7 +800,7 @@ fn set_mode(entry_path: &Path, unix_mode: u32) {
 }
 
 #[cfg(unix)]
-fn mode_of(entry_path: &Path) -> u32 {
+fn read_unix_mode(entry_path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(entry_path)
         .expect("the metadata reads")
@@ -845,7 +845,7 @@ fn a_mode_change_keeps_the_execute_bits_that_the_viewer_does_not_see() {
             panic!("{mode_before:o} with {requested_mode:o} answered {answer:?}");
         };
         assert_eq!(
-            (attributes.unix_mode, mode_of(&file_path)),
+            (attributes.unix_mode, read_unix_mode(&file_path)),
             (mode_after, mode_after),
             "{mode_before:o} with {requested_mode:o}"
         );
@@ -855,7 +855,7 @@ fn a_mode_change_keeps_the_execute_bits_that_the_viewer_does_not_see() {
     std::fs::create_dir(&folder_path).expect("the folder makes");
     set_mode(&folder_path, 0o755);
     ask_for_mode(&test_server, &folder_path, 0o700);
-    assert_eq!(mode_of(&folder_path), 0o700);
+    assert_eq!(read_unix_mode(&folder_path), 0o700);
 }
 
 #[cfg(unix)]
@@ -867,9 +867,9 @@ fn a_mode_change_keeps_or_clears_a_special_bit_and_never_adds_one() {
     std::fs::create_dir(&folder_path).expect("the folder makes");
     set_mode(&folder_path, 0o1755);
     ask_for_mode(&test_server, &folder_path, 0o1777);
-    assert_eq!(mode_of(&folder_path), 0o1777);
+    assert_eq!(read_unix_mode(&folder_path), 0o1777);
     ask_for_mode(&test_server, &folder_path, 0o755);
-    assert_eq!(mode_of(&folder_path), 0o755);
+    assert_eq!(read_unix_mode(&folder_path), 0o755);
 
     let file_path = make_file(directory.path(), "tool", b"tool");
     set_mode(&file_path, 0o755);
@@ -878,7 +878,7 @@ fn a_mode_change_keeps_or_clears_a_special_bit_and_never_adds_one() {
             ask_for_mode(&test_server, &file_path, special_bit | 0o644),
             refused_answer(FileServiceRefusal::PermissionDenied)
         );
-        assert_eq!(mode_of(&file_path), 0o755);
+        assert_eq!(read_unix_mode(&file_path), 0o755);
     }
 }
 
@@ -895,7 +895,7 @@ fn a_mode_change_of_a_link_is_refused_and_leaves_its_target() {
         ask_for_mode(&test_server, &link_path, 0o600),
         refused_answer(FileServiceRefusal::PermissionDenied)
     );
-    assert_eq!(mode_of(&target_path), 0o644);
+    assert_eq!(read_unix_mode(&target_path), 0o644);
 }
 
 #[cfg(unix)]
@@ -949,7 +949,7 @@ fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
     set_mode(&replacement_path, 0o755);
     std::fs::rename(&replacement_path, &file_path).expect("the replacement moves");
     assert_eq!(set_tool_mode(&first_stat), Err(FileServiceRefusal::Changed));
-    assert_eq!(mode_of(&file_path), 0o755);
+    assert_eq!(read_unix_mode(&file_path), 0o755);
 
     let second_stat = find_tool();
     set_mode(&file_path, 0o700);
@@ -957,7 +957,7 @@ fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
         set_tool_mode(&second_stat),
         Err(FileServiceRefusal::Changed)
     );
-    assert_eq!(mode_of(&file_path), 0o700);
+    assert_eq!(read_unix_mode(&file_path), 0o700);
 
     let third_stat = find_tool();
     std::fs::remove_file(&file_path).expect("the file goes");
@@ -966,7 +966,7 @@ fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
     set_mode(&target_path, 0o755);
     std::os::unix::fs::symlink(&target_path, &file_path).expect("the link makes");
     assert_eq!(set_tool_mode(&third_stat), Err(FileServiceRefusal::Changed));
-    assert_eq!(mode_of(&target_path), 0o755);
+    assert_eq!(read_unix_mode(&target_path), 0o755);
 }
 
 #[cfg(unix)]
@@ -989,7 +989,7 @@ fn a_file_and_a_folder_that_their_owner_cannot_read_take_a_mode() {
             matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
             "{mode_before:o} answered {answer:?}"
         );
-        assert_eq!(mode_of(entry_path), requested_mode);
+        assert_eq!(read_unix_mode(entry_path), requested_mode);
     }
 }
 
@@ -1040,7 +1040,7 @@ fn a_file_that_replaces_a_program_gets_its_execute_bits() {
         );
         assert_eq!(answer, attributes_answer(&to_path));
         assert_eq!(
-            mode_of(&to_path),
+            read_unix_mode(&to_path),
             mode_after,
             "{moved_mode:o} over {replaced_mode:o}"
         );

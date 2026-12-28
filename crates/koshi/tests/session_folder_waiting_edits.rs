@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use koshi_daemon::session_folder::{
-    build_waiting_edits, OutboxEntryState, OutboxEntrySummary, SessionFolder, SessionFolderError,
-    SessionFolderSignal, SessionMachineChange, SessionMachineChangeKind,
+    build_waiting_edits, OutboxChange, OutboxEntryState, OutboxEntrySummary, SessionFolder,
+    SessionFolderError, SessionFolderSignal, SessionMachineChange, SessionMachineChangeKind,
 };
 use koshi_ipc::file_service::{FileEntryKind, WrittenRange};
 use koshi_ipc::remote_tokens::TokenScope;
@@ -174,9 +174,11 @@ impl EditedFolder {
         &self,
         waiting_edit_answer: &WaitingEditAnswer,
     ) -> Result<WaitingEditOutcome, SessionFolderError> {
+        let waiting_edit = self.get_waiting_edit();
         self.folder.answer_waiting_edit(
-            self.get_waiting_edit().entry_number,
+            waiting_edit.entry_number,
             &self.path_names,
+            waiting_edit.edit_revision,
             waiting_edit_answer,
             "laptop",
         )
@@ -212,15 +214,15 @@ fn a_saved_edit_reaches_desk_and_its_signals_name_the_file() {
     assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
 
     let deadline = Instant::now() + WAIT_DURATION;
-    let mut waiting_edit_counts = Vec::new();
+    let mut outbox_changes = Vec::new();
     loop {
         match edited_folder
             .signal_receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("the folder says that desk saved the edit")
         {
-            SessionFolderSignal::OutboxChanged { outbox_entries } => {
-                waiting_edit_counts.push(outbox_entries.len());
+            SessionFolderSignal::OutboxChanged { outbox_change } => {
+                outbox_changes.push(outbox_change);
             }
             SessionFolderSignal::EditSaved { path_names } => {
                 assert_eq!(path_names, edited_folder.path_names);
@@ -229,8 +231,17 @@ fn a_saved_edit_reaches_desk_and_its_signals_name_the_file() {
             other_signal => panic!("the folder sent {other_signal:?}"),
         }
     }
-    assert_eq!(waiting_edit_counts.first(), Some(&1));
-    assert_eq!(waiting_edit_counts.last(), Some(&0));
+    let Some(OutboxChange::EntriesChanged { outbox_entries }) = outbox_changes.first() else {
+        panic!("the folder sent {outbox_changes:?}");
+    };
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, edited_folder.path_names);
+    assert_eq!(
+        outbox_changes.last(),
+        Some(&OutboxChange::EntryRemoved {
+            entry_number: outbox_entries[0].entry_number,
+        })
+    );
     edited_folder.folder.close();
 }
 
@@ -858,7 +869,11 @@ fn an_answer_that_the_state_does_not_offer_changes_nothing() {
 #[test]
 fn an_answer_that_names_another_edit_or_file_finds_no_entry() {
     let edited_folder = EditedFolder::build_changed(true);
-    let entry_number = edited_folder.get_waiting_edit().entry_number;
+    let WaitingEdit {
+        entry_number,
+        edit_revision,
+        ..
+    } = edited_folder.get_waiting_edit();
     for (answered_number, answered_path_names) in [
         (entry_number + 1, edited_folder.path_names.clone()),
         (entry_number, vec!["other.txt".to_string()]),
@@ -866,6 +881,7 @@ fn an_answer_that_names_another_edit_or_file_finds_no_entry() {
         let answer_result = edited_folder.folder.answer_waiting_edit(
             answered_number,
             &answered_path_names,
+            edit_revision,
             &WaitingEditAnswer::Discard,
             "laptop",
         );
@@ -916,6 +932,191 @@ fn set_read_only(file_path: &Path, is_read_only: bool) {
         .permissions();
     permissions.set_readonly(is_read_only);
     std::fs::set_permissions(file_path, permissions).expect("the permissions are set");
+}
+
+#[test]
+fn an_answer_about_an_older_save_deletes_and_sends_nothing() {
+    let edited_folder = EditedFolder::build_changed(true);
+    let answered_edit = edited_folder.get_waiting_edit();
+    edited_folder
+        .folder
+        .write_file_range(edited_folder.file_entry_id, 0, b"NEW")
+        .expect("the newer edit is written");
+    edited_folder.save_edit();
+    edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
+    let newer_edit = edited_folder.get_waiting_edit();
+    assert_eq!(newer_edit.entry_number, answered_edit.entry_number);
+    assert_ne!(newer_edit.edit_revision, answered_edit.edit_revision);
+    let download_directory = tempfile::tempdir().expect("a download folder");
+
+    for waiting_edit_answer in [
+        WaitingEditAnswer::Discard,
+        WaitingEditAnswer::Send,
+        WaitingEditAnswer::Show,
+        WaitingEditAnswer::Overwrite,
+        WaitingEditAnswer::SaveCopy,
+        WaitingEditAnswer::CreateAgain,
+        WaitingEditAnswer::KeepOnViewer {
+            download_directory: download_directory.path().to_path_buf(),
+        },
+    ] {
+        let answer_result = edited_folder.folder.answer_waiting_edit(
+            answered_edit.entry_number,
+            &edited_folder.path_names,
+            answered_edit.edit_revision,
+            &waiting_edit_answer,
+            "laptop",
+        );
+        assert!(
+            matches!(answer_result, Err(SessionFolderError::EditChanged)),
+            "{waiting_edit_answer:?}: {answer_result:?}"
+        );
+    }
+    assert_eq!(edited_folder.get_waiting_edit(), newer_edit);
+    assert_eq!(
+        edited_folder.read_desk_file("report.txt"),
+        CHANGED_DESK_BYTES
+    );
+
+    edited_folder.assert_applied(&WaitingEditAnswer::Overwrite);
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), b"NEWY456789Z");
+    edited_folder.folder.close();
+}
+
+#[test]
+fn an_edit_whose_folder_was_unmounted_still_saves_a_whole_copy() {
+    let edited_folder = EditedFolder::build_changed(true);
+    edited_folder.folder.unmount().expect("the folder unmounts");
+    let EditedFolder {
+        test_session,
+        folder,
+        subject_folder,
+        path_names,
+        ..
+    } = edited_folder;
+    drop(folder);
+
+    let folder = test_session.open_session_folder();
+    let waiting_edit = build_waiting_edits(folder.list_outbox_entries(), "laptop")[0].clone();
+    let answer_result = folder.answer_waiting_edit(
+        waiting_edit.entry_number,
+        &path_names,
+        waiting_edit.edit_revision,
+        &WaitingEditAnswer::SaveCopy,
+        "laptop",
+    );
+
+    assert!(
+        matches!(answer_result, Ok(WaitingEditOutcome::Applied)),
+        "{answer_result:?}"
+    );
+    let deadline = Instant::now() + WAIT_DURATION;
+    while !folder.list_outbox_entries().is_empty() {
+        assert!(Instant::now() < deadline, "the copy reaches desk");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read(subject_folder.join("report (laptop).txt")).expect("the copy reads"),
+        EDITED_BYTES
+    );
+    folder.close();
+}
+
+/// Set the permission bits of `path`.
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, unix_mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(unix_mode))
+        .expect("the mode is set");
+}
+
+/// The permission bits of `path`.
+#[cfg(unix)]
+fn read_unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("the entry has attributes")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_copy_gives_no_one_more_access_than_the_first_file_and_the_file_on_desk() {
+    for (prepare_desk_file, changed_unix_mode, copy_unix_mode) in [
+        (
+            (|file_path| set_unix_mode(file_path, 0o600)) as fn(&Path),
+            0o644,
+            0o600,
+        ),
+        (|file_path| set_unix_mode(file_path, 0o644), 0o600, 0o600),
+        (|file_path| set_unix_mode(file_path, 0o755), 0o755, 0o755),
+    ] {
+        let edited_folder = EditedFolder::open_with_edit_after(true, prepare_desk_file);
+        write_file(&edited_folder.file_path, CHANGED_DESK_BYTES);
+        set_unix_mode(&edited_folder.file_path, changed_unix_mode);
+        edited_folder.save_edit();
+        edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
+
+        edited_folder.assert_applied(&WaitingEditAnswer::SaveCopy);
+
+        edited_folder.wait_for_empty_outbox();
+        assert_eq!(
+            edited_folder.read_desk_file("report (laptop).txt"),
+            EDITED_BYTES
+        );
+        assert_eq!(
+            read_unix_mode(&edited_folder.subject_folder.join("report (laptop).txt")),
+            copy_unix_mode
+        );
+        edited_folder.folder.close();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_created_again_has_its_first_mode_in_a_folder_of_the_owner_alone() {
+    for (prepare_desk_file, unix_mode) in [
+        (
+            (|file_path| set_unix_mode(file_path, 0o600)) as fn(&Path),
+            0o600,
+        ),
+        (|file_path| set_unix_mode(file_path, 0o755), 0o755),
+    ] {
+        let edited_folder = EditedFolder::open_with_edit_after(true, prepare_desk_file);
+        std::fs::remove_dir_all(&edited_folder.subject_folder).expect("the folder goes");
+        edited_folder.save_edit();
+        edited_folder.wait_for_state(&OutboxEntryState::GoneFromDesk);
+
+        edited_folder.assert_applied(&WaitingEditAnswer::CreateAgain);
+
+        edited_folder.wait_for_empty_outbox();
+        assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+        assert_eq!(read_unix_mode(&edited_folder.file_path), unix_mode);
+        assert_eq!(read_unix_mode(&edited_folder.subject_folder), 0o700);
+        edited_folder.folder.close();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_kept_on_this_machine_is_readable_by_its_owner_alone() {
+    let edited_folder = EditedFolder::build_gone();
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let answer_result = edited_folder.answer(&WaitingEditAnswer::KeepOnViewer {
+        download_directory: download_directory.path().to_path_buf(),
+    });
+    assert!(
+        matches!(answer_result, Ok(WaitingEditOutcome::KeptOnViewer { .. })),
+        "{answer_result:?}"
+    );
+    assert_eq!(
+        read_unix_mode(&download_directory.path().join("report.txt")),
+        0o600
+    );
+    edited_folder.folder.close();
 }
 
 /// Take the signals of `signal_receiver` until `is_awaited` takes one.

@@ -5,10 +5,10 @@
 //! The registry holds one system watcher for the whole router and one
 //! system watch per folder, whatever the number of connections that
 //! watch it. Each connection that watches a folder holds its own watch
-//! number for it. A listing installs a folder's watch before it reads
-//! the folder, so every change after the read reaches the watch
-//! stream. A change record can arrive before the `FolderListed` answer
-//! that names its watch number.
+//! number for it. A listing of a folder, and a `ReadAttributes` of an entry in
+//! it, install the folder's watch before they read the folder, so every change
+//! after the read reaches the watch stream. A change record can arrive before
+//! the `FolderListed` or `Attributes` answer that names its watch number.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;

@@ -16,6 +16,7 @@ fn finished_write_at(folder_path: &Path, path_names: Vec<String>) -> FinishedWri
         path_names,
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
+        base_unix_mode: Some(0o644),
         file_length_bytes: 12,
         snapshot: LogSnapshot {
             file_length_bytes: 12,
@@ -43,9 +44,9 @@ fn finished_write(folder_path: &Path) -> FinishedWrite {
 #[test]
 fn outbox_keeps_entries_across_reopen_and_state_changes() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
-    let (entry_number, revision) = {
+    let entry_number = {
         let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
-        let (entry_number, revision) = outbox
+        let (entry_number, _) = outbox
             .merge_finished_write(
                 finished_write(temp_directory.path()),
                 OutboxEntryState::WaitingToSend,
@@ -54,7 +55,7 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
         outbox
             .mark_waiting_as_needing_choice()
             .expect("the state changes");
-        (entry_number, revision)
+        entry_number
     };
     let outbox = Outbox::open(temp_directory.path()).expect("the outbox reopens");
     assert!(!outbox.is_empty());
@@ -69,7 +70,7 @@ fn outbox_keeps_entries_across_reopen_and_state_changes() {
     assert!(outbox
         .set_claimed_entry_state_if_revision(
             outbox_claim,
-            revision,
+            summaries[0].revision,
             OutboxEntryState::ChangedOnDesk
         )
         .expect("the state changes"));
@@ -205,6 +206,7 @@ fn open_deletes_an_unreadable_meta_with_no_data() {
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
+        base_unix_mode: Some(0o644),
         file_length_bytes: 0,
         outbox_state: OutboxEntryState::Unreadable {
             reason_text: reason_text.clone(),
@@ -249,6 +251,7 @@ fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: Vec::new(),
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -264,6 +267,7 @@ fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
             path_names: Vec::new(),
             base_version: String::new(),
             base_file_length_bytes: 0,
+            base_unix_mode: None,
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
                 reason_text: reason_text.clone(),
@@ -309,10 +313,10 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
     let (spool, unreadable_spool_files) = Spool::open(&spool_folder).expect("the spool opens");
     assert!(unreadable_spool_files.is_empty());
     spool
-        .write(&path_names, "version-1", 10, 0, b"hi")
+        .write(&path_names, "version-1", 10, Some(0o644), 0, b"hi")
         .expect("the spool write lands");
     spool
-        .write(&path_names, "version-1", 10, 2, b"!!")
+        .write(&path_names, "version-1", 10, Some(0o644), 2, b"!!")
         .expect("the second spool write lands");
     let spool_meta_path = spool_folder.join("1.meta");
     let spool_data_path = spool_folder.join("1.data");
@@ -335,6 +339,7 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: path_names.clone(),
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -354,6 +359,7 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
             path_names: path_names.clone(),
             base_version: "version-1".to_string(),
             base_file_length_bytes: 10,
+            base_unix_mode: Some(0o644),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
                 reason_text: reason_text.clone(),
@@ -367,6 +373,7 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: path_names.clone(),
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -398,6 +405,7 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
         path_names: path_names.clone(),
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
+        base_unix_mode: Some(0o644),
     };
     let spool_meta_path = spool_folder.join("1.meta");
     let spool_data_path = spool_folder.join("1.data");
@@ -420,6 +428,7 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: path_names.clone(),
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -434,6 +443,7 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
         vec![OutboxEntrySummary {
             entry_number: 1,
             path_names: path_names.clone(),
+            revision: 0,
             base_version: String::new(),
             file_length_bytes: 0,
             outbox_state: OutboxEntryState::Unreadable {
@@ -786,8 +796,11 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
             reservation,
             &source_path,
             &destination_path,
-            "version-1",
-            "v9",
+            &BaseReplacement {
+                replaced_version: "version-1",
+                new_version: "v9",
+                new_unix_mode: 0o600,
+            },
             &replaced_entry_numbers,
         )
         .expect("the rename applies");
@@ -812,8 +825,11 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
             retry_reservation,
             &source_path,
             &destination_path,
-            "version-1",
-            "v9",
+            &BaseReplacement {
+                replaced_version: "version-1",
+                new_version: "v9",
+                new_unix_mode: 0o600,
+            },
             &replaced_entry_numbers,
         )
         .expect("the retry applies");
@@ -862,8 +878,11 @@ fn outbox_reserved_rename_keeps_child_base_versions() {
             reservation,
             &source_folder,
             &destination_folder,
-            "version-1",
-            "renamed-version",
+            &BaseReplacement {
+                replaced_version: "version-1",
+                new_version: "renamed-version",
+                new_unix_mode: 0o600,
+            },
             &[],
         )
         .expect("the rename applies");
@@ -995,8 +1014,11 @@ fn outbox_reserved_rename_keeps_the_base_of_an_edit_that_started_from_another_ve
             reservation,
             &source_path,
             &destination_path,
-            "version-2",
-            "version-3",
+            &BaseReplacement {
+                replaced_version: "version-2",
+                new_version: "version-3",
+                new_unix_mode: 0o600,
+            },
             &[],
         )
         .expect("the rename applies");
@@ -1006,5 +1028,122 @@ fn outbox_reserved_rename_keeps_the_base_of_an_edit_that_started_from_another_ve
             .expect("the moved entry remains")
             .base_version,
         "version-1"
+    );
+}
+
+#[test]
+fn every_save_and_every_open_give_an_entry_a_revision_it_did_not_have() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let save_test_edit = |outbox: &Outbox| {
+        outbox
+            .merge_finished_write(
+                finished_write(temp_directory.path()),
+                OutboxEntryState::NeedsChoice,
+            )
+            .expect("the entry lands")
+    };
+    let (entry_number, first_revision) = save_test_edit(&outbox);
+    let (saved_entry_number, second_revision) = save_test_edit(&outbox);
+    assert_eq!(saved_entry_number, entry_number);
+    assert_eq!(second_revision, first_revision + 1);
+    assert_eq!(outbox.list_entries()[0].revision, second_revision);
+    assert!(!outbox.is_entry_at_revision(entry_number, first_revision));
+    assert!(outbox.is_entry_at_revision(entry_number, second_revision));
+    drop(outbox);
+
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox reopens");
+    let reopened_revision = outbox.list_entries()[0].revision;
+    assert!(![first_revision, second_revision].contains(&reopened_revision));
+}
+
+#[test]
+fn the_listener_takes_the_one_entry_that_changed_and_the_number_of_one_that_left() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let (change_sender, change_receiver) = std::sync::mpsc::channel();
+    outbox.set_change_listener(Box::new(move |outbox_change| {
+        let _ = change_sender.send(outbox_change);
+    }));
+    for file_name in ["first.txt", "second.txt"] {
+        outbox
+            .merge_finished_write(
+                finished_write_at(temp_directory.path(), vec![file_name.to_string()]),
+                OutboxEntryState::NeedsChoice,
+            )
+            .expect("the entry lands");
+    }
+    let outbox_entries = outbox.list_entries();
+    outbox
+        .remove_entry(outbox_entries[0].entry_number)
+        .expect("the entry goes");
+
+    assert_eq!(
+        change_receiver.try_iter().collect::<Vec<_>>(),
+        vec![
+            OutboxChange::EntriesChanged {
+                outbox_entries: vec![outbox_entries[0].clone()],
+            },
+            OutboxChange::EntriesChanged {
+                outbox_entries: vec![outbox_entries[1].clone()],
+            },
+            OutboxChange::EntryRemoved {
+                entry_number: outbox_entries[0].entry_number,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_rename_that_stops_halfway_reports_each_entry_that_moved() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let source_folder = vec!["drafts".to_string()];
+    let destination_folder = vec!["papers".to_string()];
+    let mut entry_numbers = Vec::new();
+    for file_name in ["first.txt", "second.txt"] {
+        let path_names = vec!["drafts".to_string(), file_name.to_string()];
+        let (entry_number, _) = outbox
+            .merge_finished_write(
+                finished_write_at(temp_directory.path(), path_names),
+                OutboxEntryState::NeedsChoice,
+            )
+            .expect("the entry lands");
+        entry_numbers.push(entry_number);
+    }
+    let blocked_meta_path = temp_directory
+        .path()
+        .join(format!("{}.meta", entry_numbers[1]));
+    std::fs::remove_file(&blocked_meta_path).expect("the meta file goes");
+    std::fs::create_dir(&blocked_meta_path).expect("a folder takes its place");
+    let (change_sender, change_receiver) = std::sync::mpsc::channel();
+    outbox.set_change_listener(Box::new(move |outbox_change| {
+        let _ = change_sender.send(outbox_change);
+    }));
+    let reservation = outbox
+        .reserve_rename(&source_folder, &destination_folder)
+        .expect("the rename reserves");
+
+    let rename_result = outbox.apply_reserved_rename(
+        reservation,
+        &source_folder,
+        &destination_folder,
+        &BaseReplacement {
+            replaced_version: "version-1",
+            new_version: "version-2",
+            new_unix_mode: 0o600,
+        },
+        &[],
+    );
+
+    assert!(matches!(rename_result, Err(OutboxError::Io(_))));
+    let outbox_entries = outbox.list_entries();
+    assert_eq!(outbox_entries[0].path_names, ["papers", "first.txt"]);
+    assert_eq!(outbox_entries[1].path_names, ["drafts", "second.txt"]);
+    assert_eq!(
+        change_receiver.try_iter().collect::<Vec<_>>(),
+        vec![OutboxChange::EntriesChanged {
+            outbox_entries: vec![outbox_entries[0].clone()],
+        }]
     );
 }

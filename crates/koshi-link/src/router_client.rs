@@ -301,7 +301,8 @@ pub fn format_router_kill_command(router_process_id: u32) -> String {
 /// Follow the session folder of the server `server_reference`: hand each
 /// [`SessionFolderChange`] that the running router sends to `take_change`,
 /// until the connection ends or `take_change` returns `false`. The first
-/// change is the folder's state. Starts no router, and waits for a change
+/// change is the folder's state. Waiting edits that the router sent ahead of
+/// their change are in the change. Starts no router, and waits for a change
 /// with no limit.
 ///
 /// `register_connection_closer` gets a handle that ends the follow from another
@@ -344,9 +345,15 @@ pub fn follow_session_folder(
             if receive_router_hello_answer(&mut response_reader, None)?.is_none() {
                 return Ok(None);
             }
+            let mut leading_waiting_edits = Vec::new();
             loop {
                 match receive_router_result(&mut response_reader, None)? {
-                    RouterResult::SessionFolderChanged(session_folder_change) => {
+                    RouterResult::WaitingEditsPart(waiting_edits) => {
+                        leading_waiting_edits.extend(waiting_edits);
+                    }
+                    RouterResult::SessionFolderChanged(mut session_folder_change) => {
+                        session_folder_change
+                            .add_leading_waiting_edits(std::mem::take(&mut leading_waiting_edits));
                         if !take_change(session_folder_change) {
                             return Ok(Some(()));
                         }

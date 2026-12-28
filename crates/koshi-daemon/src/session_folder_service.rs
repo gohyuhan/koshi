@@ -1,7 +1,7 @@
 //! The router's session folder mounts.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -18,15 +18,17 @@ use koshi_ipc::router::RouterResult;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::session_folder::{
     compute_fnv1a_64_hex, SessionFolderChange, SessionFolderEvent, WaitingEdit, WaitingEditAnswer,
-    WaitingEditOutcome,
+    WaitingEditOutcome, WaitingEditsChange,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use koshi_ipc::transport::ConnectionCloser;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::router::RouterEvent;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::session_folder::{
-    build_waiting_edits, SaveRefusalReason, SessionFolder, SessionFolderError, SessionFolderSignal,
-    SessionFolderSignalListener,
+    build_waiting_edits, OutboxChange, SaveRefusalReason, SessionFolder, SessionFolderError,
+    SessionFolderSignal, SessionFolderSignalListener,
 };
 
 /// One mounted session folder carried to the next router process.
@@ -54,8 +56,8 @@ struct MountedFolderRecord {
     /// with no identity.
     server_addresses: Vec<String>,
     saved_server_name: Option<String>,
-    /// The waiting edits of the folder's last signal, or at mount time.
-    waiting_edits: Vec<WaitingEdit>,
+    /// The waiting edits at mount time, with the change of each signal since.
+    waiting_edit_by_entry_number: BTreeMap<u64, WaitingEdit>,
     mounted_folder: crate::session_folder_mount::MountedSessionFolder,
 }
 
@@ -65,6 +67,8 @@ struct FolderFollower {
     follower_number: u64,
     server_identity: String,
     change_sender: SyncSender<SessionFolderChange>,
+    /// Closes the follower's connection.
+    connection_closer: ConnectionCloser,
 }
 
 /// The router's session folder service.
@@ -170,10 +174,13 @@ impl SessionFolderService {
             .mount_identity()
             .map(|mount_identity| mount_identity.mount_key.clone())
             .unwrap_or(mount_key.clone());
-        let waiting_edits = build_waiting_edits(
+        let waiting_edit_by_entry_number = build_waiting_edits(
             mounted_folder.session_folder.list_outbox_entries(),
             &resolve_copy_label(),
-        );
+        )
+        .into_iter()
+        .map(|waiting_edit| (waiting_edit.entry_number, waiting_edit))
+        .collect();
         self.mounted_folder_by_mount_key.insert(
             mount_key,
             MountedFolderRecord {
@@ -181,16 +188,18 @@ impl SessionFolderService {
                 server_identity: server_identity.clone(),
                 server_addresses,
                 saved_server_name,
-                waiting_edits,
+                waiting_edit_by_entry_number,
                 mounted_folder,
             },
         );
         self.update_attached_terminal_count(&server_identity, Instant::now());
-        self.send_folder_change(&server_identity, None);
+        self.send_whole_folder_state(&server_identity, None);
     }
 
     /// Add a terminal that follows the folder of `server_reference`, and send
-    /// it the folder's state. Returns the number
+    /// it the folder's state. `connection_closer` closes the connection of the
+    /// terminal, and is used once the terminal leaves its queue full. Returns
+    /// the number that
     /// [`remove_folder_follower`](Self::remove_folder_follower) takes.
     ///
     /// # Errors
@@ -200,6 +209,7 @@ impl SessionFolderService {
         data_directory: &Path,
         server_reference: &str,
         change_sender: SyncSender<SessionFolderChange>,
+        connection_closer: ConnectionCloser,
         now: Instant,
     ) -> Result<u64, String> {
         let server_store = load_server_store(data_directory)?;
@@ -207,11 +217,17 @@ impl SessionFolderService {
         let server_identity = server_identity_of_saved_server(&saved_server);
         let follower_number = self.next_follower_number;
         self.next_follower_number += 1;
-        let _ = change_sender.try_send(self.build_folder_change(&server_identity, None));
+        let whole_list_change = self.list_every_waiting_edit(&server_identity);
+        let _ = change_sender.try_send(self.build_folder_change(
+            &server_identity,
+            whole_list_change,
+            None,
+        ));
         self.folder_followers.push(FolderFollower {
             follower_number,
             server_identity: server_identity.clone(),
             change_sender,
+            connection_closer,
         });
         self.update_attached_terminal_count(&server_identity, now);
         Ok(follower_number)
@@ -253,10 +269,29 @@ impl SessionFolderService {
         }
     }
 
-    /// The state of the folder of `server_identity` with `folder_event`.
+    /// Every waiting edit of the folder of `server_identity`, and none for a
+    /// folder that is not mounted.
+    fn list_every_waiting_edit(&self, server_identity: &str) -> WaitingEditsChange {
+        WaitingEditsChange::Every {
+            waiting_edits: self
+                .find_mounted_folder(server_identity)
+                .map(|mounted_folder_record| {
+                    mounted_folder_record
+                        .waiting_edit_by_entry_number
+                        .values()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The change `waiting_edits_change` of the folder of `server_identity`,
+    /// with the rest of the folder's state and `folder_event`.
     fn build_folder_change(
         &self,
         server_identity: &str,
+        waiting_edits_change: WaitingEditsChange,
         folder_event: Option<SessionFolderEvent>,
     ) -> SessionFolderChange {
         match self.find_mounted_folder(server_identity) {
@@ -264,26 +299,38 @@ impl SessionFolderService {
                 let mounted_folder = &mounted_folder_record.mounted_folder;
                 SessionFolderChange {
                     mount_path: Some(mounted_folder.mount_path.clone()),
-                    waiting_edits: mounted_folder_record.waiting_edits.clone(),
+                    waiting_edits_change,
                     is_server_reachable: mounted_folder.session_folder.is_server_reachable(),
                     folder_event,
                 }
             }
             None => SessionFolderChange {
                 mount_path: None,
-                waiting_edits: Vec::new(),
+                waiting_edits_change,
                 is_server_reachable: true,
                 folder_event,
             },
         }
     }
 
-    /// Send the state of the folder of `server_identity` with `folder_event` to
-    /// each of its followers. A follower whose queue is full is removed, which
-    /// closes its connection.
+    /// Send every waiting edit of the folder of `server_identity`, with the rest
+    /// of its state and `folder_event`, to each of its followers.
+    fn send_whole_folder_state(
+        &mut self,
+        server_identity: &str,
+        folder_event: Option<SessionFolderEvent>,
+    ) {
+        let whole_list_change = self.list_every_waiting_edit(server_identity);
+        self.send_folder_change(server_identity, whole_list_change, folder_event);
+    }
+
+    /// Send the change that [`build_folder_change`](Self::build_folder_change)
+    /// gives to each follower of the folder of `server_identity`. A follower
+    /// whose queue is full is removed, and its connection is closed.
     fn send_folder_change(
         &mut self,
         server_identity: &str,
+        waiting_edits_change: WaitingEditsChange,
         folder_event: Option<SessionFolderEvent>,
     ) {
         let has_follower = self
@@ -293,13 +340,20 @@ impl SessionFolderService {
         if !has_follower {
             return;
         }
-        let folder_change = self.build_folder_change(server_identity, folder_event);
+        let folder_change =
+            self.build_folder_change(server_identity, waiting_edits_change, folder_event);
         self.folder_followers.retain(|folder_follower| {
-            folder_follower.server_identity != server_identity
-                || folder_follower
-                    .change_sender
-                    .try_send(folder_change.clone())
-                    .is_ok()
+            if folder_follower.server_identity != server_identity {
+                return true;
+            }
+            let has_taken_change = folder_follower
+                .change_sender
+                .try_send(folder_change.clone())
+                .is_ok();
+            if !has_taken_change {
+                folder_follower.connection_closer.close();
+            }
+            has_taken_change
         });
         self.update_attached_terminal_count(server_identity, Instant::now());
     }
@@ -320,16 +374,31 @@ impl SessionFolderService {
             return;
         };
         match session_folder_signal {
-            SessionFolderSignal::OutboxChanged { outbox_entries } => {
-                mounted_folder_record.waiting_edits =
-                    build_waiting_edits(outbox_entries, &resolve_copy_label());
-                self.send_folder_change(server_identity, None);
+            SessionFolderSignal::OutboxChanged { outbox_change } => {
+                let waiting_edits_change = match outbox_change {
+                    OutboxChange::EntriesChanged { outbox_entries } => {
+                        WaitingEditsChange::Changed {
+                            waiting_edits: build_waiting_edits(
+                                outbox_entries,
+                                &resolve_copy_label(),
+                            ),
+                        }
+                    }
+                    OutboxChange::EntryRemoved { entry_number } => {
+                        WaitingEditsChange::Removed { entry_number }
+                    }
+                };
+                waiting_edits_change
+                    .clone()
+                    .apply_to(&mut mounted_folder_record.waiting_edit_by_entry_number);
+                self.send_folder_change(server_identity, waiting_edits_change, None);
             }
             SessionFolderSignal::ReachabilityChanged => {
-                self.send_folder_change(server_identity, None);
+                self.send_folder_change(server_identity, WaitingEditsChange::Unchanged, None);
             }
             SessionFolderSignal::EditSaved { path_names } => self.send_folder_change(
                 server_identity,
+                WaitingEditsChange::Unchanged,
                 Some(SessionFolderEvent::EditSaved { path_names }),
             ),
             SessionFolderSignal::GrantRefused => {
@@ -343,7 +412,7 @@ impl SessionFolderService {
                     tracing::warn!(%unmount_error, "a session folder with a refused grant did not end cleanly");
                 }
                 let waiting_edit_count = session_folder.list_outbox_entries().len();
-                self.send_folder_change(
+                self.send_whole_folder_state(
                     server_identity,
                     Some(SessionFolderEvent::GrantEnded { waiting_edit_count }),
                 );
@@ -734,7 +803,7 @@ impl SessionFolderService {
             tracing::warn!(%unmount_error, "the forced unmount of a session folder failed");
         }
         let end_result = end_unmounted_folder(&mut mounted_folder_record.mounted_folder);
-        self.send_folder_change(&mounted_folder_record.server_identity, None);
+        self.send_whole_folder_state(&mounted_folder_record.server_identity, None);
         end_result
     }
 }
@@ -809,16 +878,21 @@ fn build_signal_listener(
     })
 }
 
+/// The most bytes of a hostname up to its first `.` that goes into the name of
+/// a copy: the limit of one label of a domain name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_COPY_LABEL_BYTE_COUNT: usize = 63;
+
 /// The label of a copy this machine saves on a server: the hostname up to its
-/// first `.`, such as `laptop` for `laptop.local`, or `copy` when there is no
-/// hostname that a file name can hold.
+/// first `.`, such as `laptop` for `laptop.local`, or `copy` when that part has
+/// more than [`MAX_COPY_LABEL_BYTE_COUNT`] bytes or a file name cannot hold it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn resolve_copy_label() -> String {
     let hostname = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
     let copy_label = hostname.split('.').next().unwrap_or_default();
-    let is_valid_name =
-        koshi_ipc::file_service::validate_path_names(&[copy_label.to_string()], false).is_ok();
-    if is_valid_name {
+    let is_valid_label = copy_label.len() <= MAX_COPY_LABEL_BYTE_COUNT
+        && koshi_ipc::file_service::validate_path_names(&[copy_label.to_string()], false).is_ok();
+    if is_valid_label {
         copy_label.to_string()
     } else {
         "copy".to_string()
@@ -826,7 +900,8 @@ fn resolve_copy_label() -> String {
 }
 
 /// Apply `waiting_edit_answer` to the edit `entry_number` of the file
-/// `path_names` in `session_folder`, the folder of `server_reference`.
+/// `path_names` at `edit_revision` in `session_folder`, the folder of
+/// `server_reference`.
 ///
 /// # Errors
 /// The text of an answer that did not apply, such as `desk refused it: no
@@ -837,12 +912,14 @@ pub fn apply_waiting_edit_answer(
     server_reference: &str,
     entry_number: u64,
     path_names: &[String],
+    edit_revision: u64,
     waiting_edit_answer: &WaitingEditAnswer,
 ) -> Result<WaitingEditOutcome, String> {
     session_folder
         .answer_waiting_edit(
             entry_number,
             path_names,
+            edit_revision,
             waiting_edit_answer,
             &resolve_copy_label(),
         )

@@ -25,6 +25,9 @@ pub(crate) struct FinishedWrite {
     pub path_names: Vec<String>,
     pub base_version: String,
     pub base_file_length_bytes: u64,
+    /// The permission bits of the file the write started from. `None` when
+    /// they are not known.
+    pub base_unix_mode: Option<u32>,
     pub file_length_bytes: u64,
     pub snapshot: LogSnapshot,
     pub data_file: File,
@@ -51,6 +54,18 @@ pub(crate) struct SpoolMeta {
     pub(crate) path_names: Vec<String>,
     pub(crate) base_version: String,
     pub(crate) base_file_length_bytes: u64,
+    /// The permission bits of the file at the base version. `None` when they
+    /// are not known.
+    pub(crate) base_unix_mode: Option<u32>,
+}
+
+/// A change of one file on desk that gave its bytes another version: a rename
+/// or a mode change.
+pub(crate) struct BaseReplacement<'a> {
+    pub(crate) replaced_version: &'a str,
+    pub(crate) new_version: &'a str,
+    /// The permission bits of the file after the change.
+    pub(crate) new_unix_mode: u32,
 }
 
 /// One spool file pair whose meta or data file could not be read.
@@ -70,6 +85,7 @@ pub(crate) struct UnreadableSpoolFile {
 pub(crate) struct SpoolDescription {
     pub base_version: String,
     pub base_file_length_bytes: u64,
+    pub base_unix_mode: Option<u32>,
     pub logical_length_bytes: u64,
 }
 
@@ -215,6 +231,7 @@ impl Spool {
         path_names: &[String],
         base_version: &str,
         base_file_length_bytes: u64,
+        base_unix_mode: Option<u32>,
         append_edit: impl FnOnce(&mut LogCommit<'_>) -> Result<(), WriteLogError>,
     ) -> Result<(), WriteLogError> {
         if let Some(existing) = self.find_file(path_names) {
@@ -235,6 +252,7 @@ impl Spool {
             path_names: path_names.to_vec(),
             base_version: base_version.to_string(),
             base_file_length_bytes,
+            base_unix_mode,
         };
         let mut log = WriteLog::create(data_file_path.clone())?;
         if let Err(append_error) = log.commit_append(append_edit, || {
@@ -263,11 +281,6 @@ impl Spool {
         Ok(())
     }
 
-    /// Whether an app has unfinished writes to a file.
-    pub(crate) fn has_spooled_write(&self) -> bool {
-        !super::lock(&self.files_by_path).is_empty()
-    }
-
     fn find_file(&self, path_names: &[String]) -> Option<Arc<SpoolFile>> {
         self.files_by_path
             .lock()
@@ -282,17 +295,24 @@ impl Spool {
         path_names: &[String],
         base_version: &str,
         base_file_length_bytes: u64,
+        base_unix_mode: Option<u32>,
         start_offset_byte_count: u64,
         bytes: &[u8],
     ) -> Result<(), WriteLogError> {
-        self.append(path_names, base_version, base_file_length_bytes, |log| {
-            log.append_write(
-                start_offset_byte_count,
-                bytes,
-                base_file_length_bytes,
-                &self.folder_path,
-            )
-        })
+        self.append(
+            path_names,
+            base_version,
+            base_file_length_bytes,
+            base_unix_mode,
+            |log| {
+                log.append_write(
+                    start_offset_byte_count,
+                    bytes,
+                    base_file_length_bytes,
+                    &self.folder_path,
+                )
+            },
+        )
     }
 
     /// Set and sync the length while the caller holds the path guard.
@@ -301,11 +321,16 @@ impl Spool {
         path_names: &[String],
         base_version: &str,
         base_file_length_bytes: u64,
+        base_unix_mode: Option<u32>,
         new_length: u64,
     ) -> Result<(), WriteLogError> {
-        self.append(path_names, base_version, base_file_length_bytes, |log| {
-            log.append_truncate(new_length, base_file_length_bytes, &self.folder_path)
-        })
+        self.append(
+            path_names,
+            base_version,
+            base_file_length_bytes,
+            base_unix_mode,
+            |log| log.append_truncate(new_length, base_file_length_bytes, &self.folder_path),
+        )
     }
 
     /// Describe the spool for `path_names`, when one exists.
@@ -324,8 +349,16 @@ impl Spool {
         Some(SpoolDescription {
             base_version: meta.base_version,
             base_file_length_bytes: meta.base_file_length_bytes,
+            base_unix_mode: meta.base_unix_mode,
             logical_length_bytes,
         })
+    }
+
+    /// Whether the unfinished write to `path_names` started from
+    /// `file_version`.
+    pub(crate) fn is_base_version(&self, path_names: &[String], file_version: &str) -> bool {
+        self.find_file(path_names)
+            .is_some_and(|spool_file| super::lock(&spool_file.meta).base_version == file_version)
     }
 
     /// Overlay dirty spool bytes onto `output_slice`, whose first byte
@@ -396,6 +429,7 @@ impl Spool {
             path_names: meta.path_names,
             base_version: meta.base_version,
             base_file_length_bytes: meta.base_file_length_bytes,
+            base_unix_mode: meta.base_unix_mode,
             file_length_bytes,
             snapshot,
             data_file,
@@ -404,7 +438,7 @@ impl Spool {
 
     /// Finish one spooled path: give its finished write to `finish`,
     /// then clear the spool only when `finish` returned success.
-    /// Returns whether a spool existed.
+    /// Returns whether a spool existed. The caller holds the path guard.
     pub(crate) fn finish_path<Finish, FinishError>(
         &self,
         path_names: &[String],
@@ -413,7 +447,6 @@ impl Spool {
     where
         Finish: FnOnce(FinishedWrite) -> Result<(), FinishError>,
     {
-        let _path_guard = self.path_guard(path_names);
         let snapshot = match self.snapshot(path_names) {
             None => return Ok(false),
             Some(Err(io_error)) => return Err(SpoolFinishError::Snapshot(io_error)),
@@ -442,6 +475,7 @@ impl Spool {
             .cloned()
             .collect();
         for path_names in path_names_list {
+            let _path_guard = self.path_guard(&path_names);
             self.finish_path(&path_names, &mut finish)?;
         }
         Ok(())
@@ -478,15 +512,14 @@ impl Spool {
 
     /// Move every spool entry under `from_path_names` to `to_path_names`
     /// and remove the destination spool entries named by
-    /// `replaced_file_numbers`. The entry of `from_path_names` itself moves
-    /// to `new_version` when it started from `replaced_version`, and keeps
-    /// its base otherwise.
+    /// `replaced_file_numbers`. The entry of `from_path_names` itself takes
+    /// `base_replacement` when it started from its replaced version, and
+    /// keeps its base otherwise.
     pub(crate) fn rename_subtree(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
-        replaced_version: &str,
-        new_version: &str,
+        base_replacement: &BaseReplacement<'_>,
         replaced_file_numbers: &[u64],
     ) -> io::Result<()> {
         let (moved_files, replaced_files) = {
@@ -534,9 +567,10 @@ impl Spool {
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
             if old_path_names.as_slice() == from_path_names
-                && updated_meta.base_version == replaced_version
+                && updated_meta.base_version == base_replacement.replaced_version
             {
-                updated_meta.base_version = new_version.to_string();
+                updated_meta.base_version = base_replacement.new_version.to_string();
+                updated_meta.base_unix_mode = Some(base_replacement.new_unix_mode);
             }
             write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
             *meta = updated_meta;
@@ -600,20 +634,21 @@ impl Spool {
         sync_directory(&self.folder_path)
     }
 
-    /// Move the edits of `path_names` that started from `replaced_version` to
-    /// `new_version`, which has the same bytes. The caller holds the path guard.
+    /// Give the edit of `path_names` the new version and mode of
+    /// `base_replacement` when it started from its replaced version. The caller
+    /// holds the path guard.
     pub(super) fn replace_base_version(
         &self,
         path_names: &[String],
-        replaced_version: &str,
-        new_version: &str,
+        base_replacement: &BaseReplacement<'_>,
     ) -> io::Result<()> {
-        match self.describe(path_names) {
-            Some(spooled) if spooled.base_version == replaced_version => {
-                self.rebase_after_save(path_names, new_version)
-            }
-            _ => Ok(()),
+        if !self.is_base_version(path_names, base_replacement.replaced_version) {
+            return Ok(());
         }
+        self.update_meta(path_names, |spool_meta| {
+            spool_meta.base_version = base_replacement.new_version.to_string();
+            spool_meta.base_unix_mode = Some(base_replacement.new_unix_mode);
+        })
     }
 
     /// The outbox owns the saved bytes. The spool holds only newer
@@ -623,12 +658,24 @@ impl Spool {
         path_names: &[String],
         new_version: &str,
     ) -> io::Result<()> {
+        self.update_meta(path_names, |spool_meta| {
+            spool_meta.base_version = new_version.to_string();
+        })
+    }
+
+    /// Run `change_meta` on the meta of `path_names`, and store the meta. Does
+    /// nothing without a spool of the path.
+    fn update_meta(
+        &self,
+        path_names: &[String],
+        change_meta: impl FnOnce(&mut SpoolMeta),
+    ) -> io::Result<()> {
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
         };
         let mut meta = super::lock(&spool_file.meta);
         let mut updated_meta = meta.clone();
-        updated_meta.base_version = new_version.to_string();
+        change_meta(&mut updated_meta);
         write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
         sync_directory(&self.folder_path)

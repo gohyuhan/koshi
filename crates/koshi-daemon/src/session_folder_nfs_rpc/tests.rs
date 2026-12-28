@@ -198,13 +198,43 @@ fn take_mark(shared: &SharedServer, expected_mark: &ReplayMark) -> Option<Marked
 /// The first word of the result of the call `procedure` with `arguments`: its
 /// NFS status.
 fn read_call_status(shared: &SharedServer, procedure: u32, arguments: XdrWriter) -> u32 {
+    let reply = call_procedure(shared, procedure, arguments);
+    XdrReader::new(&reply).read_u32().expect("a status")
+}
+
+/// The result of the call `procedure` with `arguments`, without its reply
+/// header.
+fn call_procedure(shared: &SharedServer, procedure: u32, arguments: XdrWriter) -> Vec<u8> {
     let mut record = build_nfs_rpc_record(5, procedure, current_user_id());
     record.extend_from_slice(&arguments.into_bytes());
     let reply = handle_rpc_record(&record, shared, None).expect("a reply");
     let mut reader = XdrReader::new(&reply);
     let reply_header: Vec<u32> = (0..6).filter_map(|_| reader.read_u32().ok()).collect();
     assert_eq!(reply_header, [5, 1, 0, 0, 0, 0]);
-    reader.read_u32().expect("a status")
+    reply[24..].to_vec()
+}
+
+#[test]
+fn a_read_of_a_file_that_became_shorter_gives_the_bytes_it_has_and_its_end() {
+    let state_directory = make_temp_directory();
+    let (_fake_desk, folder, file_entry_id) =
+        SessionFolder::open_with_shrinking_test_file(&state_directory);
+    let shared = SharedServer::new(Arc::new(folder), 1);
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(file_entry_id);
+    arguments.write_u64(0);
+    arguments.write_u32(3);
+
+    let reply = call_procedure(&shared, 6, arguments);
+
+    let mut expected_end = XdrWriter::new();
+    expected_end.write_u32(2);
+    expected_end.write_bool(true);
+    expected_end.write_opaque(b"bb");
+    assert_eq!(XdrReader::new(&reply).read_u32(), Ok(NFS3_OK));
+    let expected_end = expected_end.into_bytes();
+    assert_eq!(reply[reply.len() - expected_end.len()..], expected_end);
+    fs::remove_dir_all(state_directory).expect("remove temp directory");
 }
 
 fn write_name_arguments(entry_name: &str) -> XdrWriter {
@@ -396,8 +426,6 @@ fn exclusive_verifier_round_trips_for_one_entry() {
         .is_file());
     assert!(shared.folder.is_exclusive_create_verifier(7, 99));
     assert!(!shared.folder.is_exclusive_create_verifier(7, 98));
-    shared.folder.remove_exclusive_create_verifier(7);
-    assert!(!shared.folder.is_exclusive_create_verifier(7, 99));
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
@@ -419,14 +447,46 @@ fn unmount_removes_exclusive_create_verifiers() {
 }
 
 #[test]
-fn only_a_change_of_the_nfs_program_can_wait_for_a_send() {
-    let waiting_procedures: Vec<u32> = (0..=21)
-        .filter(|procedure| can_wait_for_send(&build_nfs_rpc_record(1, *procedure, 501)))
-        .collect();
-    assert_eq!(waiting_procedures, [2, 12, 13, 14]);
+fn a_call_that_changes_an_entry_or_names_a_held_one_can_wait() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 42);
+    let folder = &shared.folder;
+    let assign_id = |entry_name: &str| {
+        folder
+            .assign_listed_entry_ids(ROOT_ENTRY_ID, &[entry_name.to_string()])
+            .expect("the id assigns")[0]
+    };
+    let held_id = assign_id("held.txt");
+    let other_id = assign_id("other.txt");
+    let list_waiting_procedures = |entry_id: u64| -> Vec<u32> {
+        (0..=21)
+            .filter(|procedure| {
+                let mut call_record = build_nfs_rpc_record(1, *procedure, 501);
+                write_u32(&mut call_record, FILE_HANDLE_BYTES as u32);
+                call_record.extend_from_slice(&entry_id.to_be_bytes());
+                can_wait_for_change(&call_record, folder)
+            })
+            .collect()
+    };
+    let change_procedures = [2, 8, 9, 10, 12, 13, 14];
+    assert_eq!(list_waiting_procedures(held_id), change_procedures);
+
+    let held_delete = folder.hold_test_delete(&["held.txt".to_string()]);
+    assert_eq!(
+        list_waiting_procedures(held_id),
+        (0..=21).collect::<Vec<u32>>()
+    );
+    assert_eq!(list_waiting_procedures(other_id), change_procedures);
+    drop(held_delete);
+    assert_eq!(list_waiting_procedures(held_id), change_procedures);
 
     let mut mount_record = build_nfs_rpc_record(1, 2, 501);
     mount_record[12..16].copy_from_slice(&MOUNT_PROGRAM.to_be_bytes());
-    assert!(!can_wait_for_send(&mount_record));
-    assert!(!can_wait_for_send(&build_nfs_rpc_record(1, 14, 501)[..20]));
+    assert!(!can_wait_for_change(&mount_record, folder));
+    assert!(!can_wait_for_change(
+        &build_nfs_rpc_record(1, 14, 501)[..20],
+        folder
+    ));
+    folder.close();
+    fs::remove_dir_all(directory).expect("remove temp directory");
 }

@@ -2656,19 +2656,20 @@ fn serve_read_range_call(
     {
         return RangeServeOutcome::StreamEnded;
     }
-    let trailer_file_version = match copy_range_to_writer(
+    let (trailer_file_version, file_byte_count) = match copy_range_to_writer(
         &mut opened_file,
         start_offset_byte_count,
         announced_byte_count,
         stream_socket,
     ) {
-        Ok(trailer_file_version) => trailer_file_version,
+        Ok(version_and_byte_count) => version_and_byte_count,
         Err(_) => return RangeServeOutcome::StreamEnded,
     };
     if write_answer(
         stream_socket,
         &FileServiceAnswer::RangeTrailer {
             file_version: trailer_file_version,
+            file_byte_count,
         },
     )
     .is_err()
@@ -2728,7 +2729,8 @@ fn file_version_of_opened_file(opened_file: &File) -> Result<String, FileService
 }
 
 /// Copy `announced_byte_count` bytes of `opened_file` to `writer`, from
-/// the offset. Returns the version after the copy.
+/// the offset. Returns the version after the copy, and how many of the copied
+/// bytes the file held.
 ///
 /// A read that ends before the announced count pads the rest of the
 /// count with zero bytes, then the caller writes the trailer. The
@@ -2744,11 +2746,12 @@ fn copy_range_to_writer(
     start_offset_byte_count: u64,
     announced_byte_count: u64,
     writer: &mut impl Write,
-) -> Result<String, FileServiceRefusal> {
+) -> Result<(String, u64), FileServiceRefusal> {
     opened_file
         .seek(SeekFrom::Start(start_offset_byte_count))
         .map_err(map_io_error_to_refusal)?;
     let mut remaining_byte_count = announced_byte_count;
+    let mut file_byte_count = 0;
     let mut transfer_buffer = [0u8; 64 * 1024];
     while remaining_byte_count > 0 {
         let wanted_byte_count =
@@ -2773,9 +2776,10 @@ fn copy_range_to_writer(
         writer
             .write_all(&transfer_buffer[..read_byte_count])
             .map_err(map_io_error_to_refusal)?;
+        file_byte_count += read_byte_count as u64;
         remaining_byte_count -= read_byte_count as u64;
     }
-    file_version_of_opened_file(opened_file)
+    Ok((file_version_of_opened_file(opened_file)?, file_byte_count))
 }
 
 /// The contained target names of the link at `path_names`.

@@ -245,7 +245,9 @@ fn build_data_directory_with_two_servers() -> tempfile::TempDir {
 fn build_closed_folder_change(folder_event: Option<SessionFolderEvent>) -> SessionFolderChange {
     SessionFolderChange {
         mount_path: None,
-        waiting_edits: Vec::new(),
+        waiting_edits_change: WaitingEditsChange::Every {
+            waiting_edits: Vec::new(),
+        },
         is_server_reachable: true,
         folder_event,
     }
@@ -258,6 +260,34 @@ fn build_saved_event(file_name: &str) -> SessionFolderEvent {
     }
 }
 
+/// The two ends of one connection, and the handle that closes it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct TestFollowerConnection {
+    terminal_end: koshi_ipc::transport::Connection,
+    router_end: koshi_ipc::transport::Connection,
+    connection_closer: ConnectionCloser,
+}
+
+/// Connect a terminal over the socket `socket_name` in `directory`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn connect_test_follower(directory: &Path, socket_name: &str) -> TestFollowerConnection {
+    let socket_path = directory.join(socket_name);
+    let socket_address = socket_path.to_str().expect("the socket path is text");
+    let listener =
+        koshi_ipc::transport::Listener::bind(socket_address).expect("the socket is bound");
+    let terminal_end =
+        koshi_ipc::transport::Connection::connect(socket_address).expect("the terminal connects");
+    let router_end = listener.accept().expect("the router takes the terminal");
+    let connection_closer = router_end
+        .create_connection_closer()
+        .expect("the closer is made");
+    TestFollowerConnection {
+        terminal_end,
+        router_end,
+        connection_closer,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_follower_gets_the_state_at_once_and_only_the_changes_of_its_own_server() {
@@ -265,23 +295,31 @@ fn a_follower_gets_the_state_at_once_and_only_the_changes_of_its_own_server() {
     let mut service = SessionFolderService::default();
     let (desk_sender, desk_receiver) = std::sync::mpsc::sync_channel(8);
     let (archive_sender, archive_receiver) = std::sync::mpsc::sync_channel(8);
+    let test_connection = connect_test_follower(data_directory.path(), "follower.sock");
     let desk_follower_number = service
-        .add_folder_follower(data_directory.path(), "desk", desk_sender, Instant::now())
+        .add_folder_follower(
+            data_directory.path(),
+            "desk",
+            desk_sender,
+            test_connection.connection_closer.clone(),
+            Instant::now(),
+        )
         .expect("desk is saved");
     let archive_follower_number = service
         .add_folder_follower(
             data_directory.path(),
             "archive.server:7654",
             archive_sender,
+            test_connection.connection_closer.clone(),
             Instant::now(),
         )
         .expect("archive is saved");
     assert_ne!(desk_follower_number, archive_follower_number);
 
     let desk_identity = service.folder_followers[0].server_identity.clone();
-    service.send_folder_change(&desk_identity, Some(build_saved_event("a.txt")));
+    service.send_whole_folder_state(&desk_identity, Some(build_saved_event("a.txt")));
     service.remove_folder_follower(desk_follower_number, Instant::now());
-    service.send_folder_change(&desk_identity, Some(build_saved_event("b.txt")));
+    service.send_whole_folder_state(&desk_identity, Some(build_saved_event("b.txt")));
 
     assert_eq!(
         desk_receiver.iter().collect::<Vec<_>>(),
@@ -298,21 +336,51 @@ fn a_follower_gets_the_state_at_once_and_only_the_changes_of_its_own_server() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_follower_that_reads_too_slowly_is_dropped_and_another_one_stays() {
+fn a_follower_that_reads_too_slowly_is_dropped_with_its_connection_and_another_one_stays() {
     let data_directory = build_data_directory_with_two_servers();
     let mut service = SessionFolderService::default();
     let (slow_sender, slow_receiver) = std::sync::mpsc::sync_channel(1);
     let (quick_sender, quick_receiver) = std::sync::mpsc::sync_channel(8);
-    for change_sender in [slow_sender, quick_sender] {
+    let mut slow_connection = connect_test_follower(data_directory.path(), "slow.sock");
+    let mut quick_connection = connect_test_follower(data_directory.path(), "quick.sock");
+    for (change_sender, test_connection) in [
+        (slow_sender, &slow_connection),
+        (quick_sender, &quick_connection),
+    ] {
         service
-            .add_folder_follower(data_directory.path(), "desk", change_sender, Instant::now())
+            .add_folder_follower(
+                data_directory.path(),
+                "desk",
+                change_sender,
+                test_connection.connection_closer.clone(),
+                Instant::now(),
+            )
             .expect("desk is saved");
     }
 
     let desk_identity = service.folder_followers[0].server_identity.clone();
-    service.send_folder_change(&desk_identity, Some(build_saved_event("a.txt")));
+    service.send_whole_folder_state(&desk_identity, Some(build_saved_event("a.txt")));
 
     assert_eq!(service.folder_followers.len(), 1);
+    assert!(matches!(
+        slow_connection.router_end.send(&1u8),
+        Err(koshi_ipc::error::IpcError::Disconnected)
+    ));
+    assert!(matches!(
+        slow_connection.terminal_end.recv::<u8>(),
+        Err(koshi_ipc::error::IpcError::Disconnected)
+    ));
+    quick_connection
+        .router_end
+        .send(&1u8)
+        .expect("the quick follower stays connected");
+    assert_eq!(
+        quick_connection
+            .terminal_end
+            .recv::<u8>()
+            .expect("the quick follower reads"),
+        1
+    );
     assert_eq!(
         slow_receiver.iter().collect::<Vec<_>>(),
         [build_closed_folder_change(None)]
@@ -337,6 +405,7 @@ fn a_follow_of_a_server_that_is_not_saved_is_refused() {
             data_directory.path(),
             "printer",
             change_sender,
+            connect_test_follower(data_directory.path(), "follower.sock").connection_closer,
             Instant::now()
         ),
         Err("no saved server is named printer".to_string())

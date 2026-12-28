@@ -37,7 +37,9 @@ use serde::{Deserialize, Serialize};
 use crate::handshake::{GateWords, VersionGate};
 use crate::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use crate::remote_tokens::{TokenEntry, TokenScope};
-use crate::session_folder::{SessionFolderChange, WaitingEditAnswer, WaitingEditOutcome};
+use crate::session_folder::{
+    SessionFolderChange, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
+};
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
 /// The highest control-plane protocol version this build speaks, and the one
@@ -364,8 +366,10 @@ pub enum RouterRequestKind {
         server_reference: String,
         /// The number of the edit's outbox entry.
         entry_number: u64,
-        /// The file's path on the server, as the
-        /// [`WaitingEdit`](crate::session_folder::WaitingEdit) gave it. An
+        /// The `edit_revision` of the [`WaitingEdit`] that the person answered.
+        /// An entry with another revision refuses the answer.
+        edit_revision: u64,
+        /// The file's path on the server, as the [`WaitingEdit`] gave it. An
         /// entry that names another path refuses the answer.
         path_names: Vec<String>,
         /// The answer.
@@ -607,6 +611,9 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::FollowSessionFolder`], once at once and
     /// once after each change.
     SessionFolderChanged(SessionFolderChange),
+    /// Waiting edits that belong in front of the edits of the next
+    /// `SessionFolderChanged` on the same connection.
+    WaitingEditsPart(Vec<WaitingEdit>),
     /// Answers [`RouterRequestKind::AnswerWaitingEdit`]: the answer applied.
     WaitingEditAnswered(WaitingEditOutcome),
     /// The request was refused.
@@ -857,6 +864,7 @@ impl WireVariants for RouterResult {
         "SessionFolderOpened",
         "SessionFolderClosed",
         "SessionFolderChanged",
+        "WaitingEditsPart",
         "WaitingEditAnswered",
         "Error",
     ];
@@ -883,6 +891,7 @@ impl WireName for RouterResult {
             RouterResult::SessionFolderOpened { .. } => "SessionFolderOpened",
             RouterResult::SessionFolderClosed => "SessionFolderClosed",
             RouterResult::SessionFolderChanged(_) => "SessionFolderChanged",
+            RouterResult::WaitingEditsPart(_) => "WaitingEditsPart",
             RouterResult::WaitingEditAnswered(_) => "WaitingEditAnswered",
             RouterResult::Error(_) => "Error",
         }

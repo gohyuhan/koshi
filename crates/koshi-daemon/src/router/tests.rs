@@ -13527,3 +13527,65 @@ fn session_folder_open_completion_answers_close_during_open() {
         .session_folder_service
         .has_open_in_progress("desk"));
 }
+
+#[test]
+fn a_follow_sends_the_edits_that_do_not_fit_one_frame_first_and_ends_when_its_connection_closes() {
+    use koshi_ipc::session_folder::{WaitingEdit, WaitingEditState, WaitingEditsChange};
+
+    let runtime_directory = build_test_runtime_directory();
+    let socket_address = compute_router_socket_address(runtime_directory.path());
+    let listener = Listener::bind(&socket_address).expect("the socket is bound");
+    let mut terminal_connection =
+        Connection::connect(&socket_address).expect("the terminal connects");
+    let router_connection = listener.accept().expect("the router takes the terminal");
+    let connection_closer = router_connection
+        .create_connection_closer()
+        .expect("the closer is made");
+    let (change_sender, change_receiver) = mpsc::sync_channel(1);
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let session_folder_follow = SessionFolderFollow {
+        connection: router_connection,
+        connection_closer: connection_closer.clone(),
+        request_id: 7,
+        follower_number: 3,
+        change_receiver,
+    };
+    let follow_thread = std::thread::spawn(move || {
+        serve_session_folder_follow(session_folder_follow, &router_events_sender);
+    });
+    let build_long_edit = |entry_number| WaitingEdit {
+        entry_number,
+        path_names: vec!["n".repeat(600 * 1024)],
+        edit_revision: 1,
+        edit_state: WaitingEditState::NeedsChoice,
+    };
+    let build_change = |waiting_edits| SessionFolderChange {
+        mount_path: None,
+        waiting_edits_change: WaitingEditsChange::Every { waiting_edits },
+        is_server_reachable: true,
+        folder_event: None,
+    };
+
+    change_sender
+        .send(build_change((1..=3).map(build_long_edit).collect()))
+        .expect("the follow takes the change");
+
+    for expected_result in [
+        RouterResult::WaitingEditsPart(vec![build_long_edit(1)]),
+        RouterResult::WaitingEditsPart(vec![build_long_edit(2)]),
+        RouterResult::SessionFolderChanged(build_change(vec![build_long_edit(3)])),
+    ] {
+        let router_response: RouterResponse =
+            terminal_connection.recv().expect("an answer arrives");
+        assert_eq!(router_response.request_id, Some(7));
+        assert!(router_response.answer_result == expected_result);
+    }
+
+    connection_closer.close();
+    assert!(matches!(
+        router_events_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(RouterEvent::SessionFolderFollowEnded { follower_number: 3 })
+    ));
+    drop(change_sender);
+    follow_thread.join().expect("the follow ends");
+}

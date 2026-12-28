@@ -601,7 +601,7 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
         entry_kind: FileEntryKind::Directory,
         ..make_attributes("v2")
     };
-    let v2 = Some("v2".to_string());
+    let new_file_version = Some("v2".to_string());
     let removed = |last_attributes| SessionMachineChangeKind::Removed { last_attributes };
     let created = |entry_kind| SessionMachineChangeKind::Created { entry_kind };
     let cases = [
@@ -610,19 +610,28 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
             "notes.txt",
             EntryChangeKind::ContentChanged,
             Some(make_attributes("v2")),
-            Some((SessionMachineChangeKind::ContentChanged, v2.clone())),
+            Some((
+                SessionMachineChangeKind::ContentChanged,
+                new_file_version.clone(),
+            )),
         ),
         (
             "notes.txt",
             EntryChangeKind::AttributesChanged,
             Some(make_attributes("v2")),
-            Some((SessionMachineChangeKind::AttributesChanged, v2.clone())),
+            Some((
+                SessionMachineChangeKind::AttributesChanged,
+                new_file_version.clone(),
+            )),
         ),
         (
             "notes.txt",
             EntryChangeKind::Renamed,
             Some(make_attributes("v2")),
-            Some((SessionMachineChangeKind::ContentChanged, v2.clone())),
+            Some((
+                SessionMachineChangeKind::ContentChanged,
+                new_file_version.clone(),
+            )),
         ),
         (
             "notes.txt",
@@ -648,7 +657,10 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
             "other.txt",
             EntryChangeKind::ContentChanged,
             Some(make_attributes("v2")),
-            Some((SessionMachineChangeKind::ContentChanged, v2.clone())),
+            Some((
+                SessionMachineChangeKind::ContentChanged,
+                new_file_version.clone(),
+            )),
         ),
         (
             "other.txt",
@@ -661,19 +673,25 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
             "new.txt",
             EntryChangeKind::Created,
             Some(make_attributes("v2")),
-            Some((created(FileEntryKind::RegularFile), v2.clone())),
+            Some((
+                created(FileEntryKind::RegularFile),
+                new_file_version.clone(),
+            )),
         ),
         (
             "made",
             EntryChangeKind::Renamed,
             Some(folder_attributes.clone()),
-            Some((created(FileEntryKind::Directory), v2.clone())),
+            Some((created(FileEntryKind::Directory), new_file_version.clone())),
         ),
         (
             "made",
             EntryChangeKind::ContentChanged,
             Some(folder_attributes),
-            Some((SessionMachineChangeKind::AttributesChanged, v2)),
+            Some((
+                SessionMachineChangeKind::AttributesChanged,
+                new_file_version,
+            )),
         ),
         ("new.txt", EntryChangeKind::Removed, None, None),
         ("new.txt", EntryChangeKind::Renamed, None, None),

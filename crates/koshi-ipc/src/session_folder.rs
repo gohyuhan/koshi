@@ -4,25 +4,34 @@
 //! A terminal attached to a saved server sends one
 //! [`FollowSessionFolder`](crate::router::RouterRequestKind::FollowSessionFolder)
 //! on its own connection. The router answers it with one
-//! [`SessionFolderChange`](crate::session_folder::SessionFolderChange), and with one more after each change of the folder,
-//! until either end closes the connection. Each change holds every edit that
-//! waits, so a terminal needs no earlier change to read a later one.
+//! [`SessionFolderChange`](crate::session_folder::SessionFolderChange) that
+//! holds every edit that waits, and with one more after each change of the
+//! folder, until either end closes the connection. A later change names only
+//! the edits that it changed. Edits that do not fit in one
+//! frame go ahead of their change, in
+//! [`WaitingEditsPart`](crate::router::RouterResult::WaitingEditsPart) answers.
 //!
 //! A person's answer to a waiting edit goes out as one
 //! [`AnswerWaitingEdit`](crate::router::RouterRequestKind::AnswerWaitingEdit).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::file_service::WrittenRange;
+use crate::transfer::count_json_bytes;
 
 #[cfg(test)]
 mod tests;
 
 /// The most changed ranges one [`ShownEdit`] lists.
 pub const MAX_SHOWN_RANGE_COUNT: usize = 4;
+
+/// The most JSON bytes of the waiting edits in one frame: 1 MiB. One edit that
+/// is larger goes alone.
+const MAX_WAITING_EDITS_BYTE_COUNT: usize = 1024 * 1024;
 
 /// The state of one session folder, and the event that led to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,15 +40,106 @@ pub struct SessionFolderChange {
     /// while it is not mounted.
     #[serde(default, with = "crate::local_path::optional")]
     pub mount_path: Option<PathBuf>,
-    /// Every edit that waits in the folder's outbox, in entry-number order.
-    /// Empty while the folder is not mounted.
-    pub waiting_edits: Vec<WaitingEdit>,
+    /// What changed among the edits that wait in the folder's outbox.
+    pub waiting_edits_change: WaitingEditsChange,
     /// `false` once a call to the server ended with no answer, until the
     /// server answers again.
     pub is_server_reachable: bool,
     /// What happened, or `None` for the first change of a connection and for a
-    /// change that `waiting_edits` and `is_server_reachable` state whole.
+    /// change that the other fields state whole.
     pub folder_event: Option<SessionFolderEvent>,
+}
+
+impl SessionFolderChange {
+    /// Take out the leading edits that do not fit in one frame with the rest,
+    /// as lists that each fit in one frame. The last edits stay in the change.
+    #[must_use]
+    pub fn take_waiting_edits_parts(&mut self) -> Vec<Vec<WaitingEdit>> {
+        let Some(waiting_edits) = self.waiting_edits_change.get_waiting_edits_mut() else {
+            return Vec::new();
+        };
+        let mut waiting_edits_parts = Vec::new();
+        let mut last_part = Vec::new();
+        let mut last_part_byte_count = 0;
+        for waiting_edit in std::mem::take(waiting_edits) {
+            let edit_byte_count = count_json_bytes(&waiting_edit);
+            if !last_part.is_empty()
+                && last_part_byte_count + edit_byte_count > MAX_WAITING_EDITS_BYTE_COUNT
+            {
+                waiting_edits_parts.push(std::mem::take(&mut last_part));
+                last_part_byte_count = 0;
+            }
+            last_part_byte_count += edit_byte_count;
+            last_part.push(waiting_edit);
+        }
+        *waiting_edits = last_part;
+        waiting_edits_parts
+    }
+
+    /// Put `leading_edits`, the edits of every part that came before this
+    /// change, in front of the edits it holds.
+    pub fn add_leading_waiting_edits(&mut self, mut leading_edits: Vec<WaitingEdit>) {
+        if let Some(waiting_edits) = self.waiting_edits_change.get_waiting_edits_mut() {
+            leading_edits.append(waiting_edits);
+            *waiting_edits = leading_edits;
+        }
+    }
+}
+
+/// What one [`SessionFolderChange`] changed among the waiting edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitingEditsChange {
+    /// These are all the edits that wait, in entry-number order. An edit that
+    /// is not here no longer waits. Empty for a folder that is not mounted.
+    Every {
+        /// The edits.
+        waiting_edits: Vec<WaitingEdit>,
+    },
+    /// These edits are new, or replace the edits with their entry numbers.
+    Changed {
+        /// The edits.
+        waiting_edits: Vec<WaitingEdit>,
+    },
+    /// This edit no longer waits.
+    Removed {
+        /// The number of its outbox entry.
+        entry_number: u64,
+    },
+    /// The same edits wait.
+    Unchanged,
+}
+
+impl WaitingEditsChange {
+    fn get_waiting_edits_mut(&mut self) -> Option<&mut Vec<WaitingEdit>> {
+        match self {
+            WaitingEditsChange::Every { waiting_edits }
+            | WaitingEditsChange::Changed { waiting_edits } => Some(waiting_edits),
+            WaitingEditsChange::Removed { .. } | WaitingEditsChange::Unchanged => None,
+        }
+    }
+
+    /// Apply this change to `waiting_edit_by_entry_number`.
+    pub fn apply_to(self, waiting_edit_by_entry_number: &mut BTreeMap<u64, WaitingEdit>) {
+        match self {
+            WaitingEditsChange::Every { waiting_edits } => {
+                *waiting_edit_by_entry_number = waiting_edits
+                    .into_iter()
+                    .map(|waiting_edit| (waiting_edit.entry_number, waiting_edit))
+                    .collect();
+            }
+            WaitingEditsChange::Changed { waiting_edits } => {
+                waiting_edit_by_entry_number.extend(
+                    waiting_edits
+                        .into_iter()
+                        .map(|waiting_edit| (waiting_edit.entry_number, waiting_edit)),
+                );
+            }
+            WaitingEditsChange::Removed { entry_number } => {
+                waiting_edit_by_entry_number.remove(&entry_number);
+            }
+            WaitingEditsChange::Unchanged => {}
+        }
+    }
 }
 
 /// One event of a session folder.
@@ -62,6 +162,9 @@ pub enum SessionFolderEvent {
 pub struct WaitingEdit {
     /// The number of the outbox entry.
     pub entry_number: u64,
+    /// The revision of the edit's bytes. Each save of the file by an app gives
+    /// another one, and so does each start of the folder.
+    pub edit_revision: u64,
     /// The file's path on the server. Empty for an entry whose stored files
     /// hold no path that reads.
     pub path_names: Vec<String>,

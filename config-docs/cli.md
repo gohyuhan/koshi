@@ -2173,7 +2173,8 @@ a card that asks what to do:
 | the server can never save the edit, such as one that is too large | `Keep it on this machine`, `Discard`, `Show` |
 | the edit that your machine kept does not read | `Keep`, `Discard` |
 
-`Keep it on this machine` saves your whole version in the download folder.
+`Keep it on this machine` saves your whole version in the download folder, as a
+file that only your account can read.
 `Show` names the parts that you changed, and the card comes back. `Keep`
 leaves the edit where it is. In the notification center, `y` gives the first
 answer, and `n` gives the last answer that is not a `Discard`. Only a click
@@ -2181,7 +2182,9 @@ discards an edit.
 
 While an app has unsaved changes in the file, every answer except `Send`,
 `Show` and `Keep` changes nothing, and the card comes back. Close the file in
-the app, then answer again.
+the app, then answer again. If the app saves the file again before you answer, a
+new card asks about the newer save, and an answer to the older card changes
+nothing.
 
 Some apps save a new file and rename it over the old one. The rename waits until
 the server has the new file. If the server cannot be reached, the app gets an

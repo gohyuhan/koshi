@@ -34,7 +34,7 @@ use crate::session_folder_change_replay::{
 };
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
-    can_wait_for_send, handle_rpc_record, load_or_create_write_verifier, run_marked_call,
+    can_wait_for_change, handle_rpc_record, load_or_create_write_verifier, run_marked_call,
     ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT, SEND_WAIT_LIMIT,
 };
 
@@ -654,9 +654,9 @@ impl NfsConnection {
 }
 
 /// Start [`NFS_WORKER_COUNT`] threads that answer the requests of
-/// `connection`. While the folder has an unsent edit, a request that can wait for
-/// the send of an edit runs as [`ChangeThreads::run`] states. A reply can pass
-/// the reply of an earlier request.
+/// `connection`. A request that [`can_wait_for_change`] names runs as
+/// [`ChangeThreads::run`] states. A reply can pass the reply of an earlier
+/// request.
 ///
 /// [`ChangeThreads::run`]: crate::session_folder_change_threads::ChangeThreads::run
 fn start_connection_workers(
@@ -670,7 +670,7 @@ fn start_connection_workers(
             .name("koshi-session-folder-nfs-client".to_string())
             .spawn(move || {
                 while let Some(request_bytes) = worker_connection.read_record() {
-                    if can_wait_for_send(&request_bytes) && worker_shared.folder.has_unsent_edit() {
+                    if can_wait_for_change(&request_bytes, &worker_shared.folder) {
                         let change_connection = Arc::clone(&worker_connection);
                         let change_shared = Arc::clone(&worker_shared);
                         worker_shared.change_threads.run(

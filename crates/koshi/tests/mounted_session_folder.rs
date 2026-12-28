@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
-use koshi_ipc::session_folder::{SessionFolderChange, SessionFolderEvent};
+use koshi_ipc::session_folder::{SessionFolderChange, SessionFolderEvent, WaitingEditsChange};
 use koshi_link::router_client::follow_session_folder;
 
 use common::session_folder_desk::{
@@ -245,7 +245,9 @@ fn a_revoked_grant_unmounts_the_folder_and_the_attached_terminal_hears_it() {
         change_receiver.recv_timeout(WAIT_DURATION),
         Ok(SessionFolderChange {
             mount_path: Some(laptop.get_mount_path()),
-            waiting_edits: Vec::new(),
+            waiting_edits_change: WaitingEditsChange::Every {
+                waiting_edits: Vec::new()
+            },
             is_server_reachable: true,
             folder_event: None,
         })
@@ -275,7 +277,9 @@ fn a_revoked_grant_unmounts_the_folder_and_the_attached_terminal_hears_it() {
         grant_ended_change,
         SessionFolderChange {
             mount_path: None,
-            waiting_edits: Vec::new(),
+            waiting_edits_change: WaitingEditsChange::Every {
+                waiting_edits: Vec::new()
+            },
             is_server_reachable: true,
             folder_event: Some(SessionFolderEvent::GrantEnded {
                 waiting_edit_count: 0
@@ -309,7 +313,9 @@ fn a_terminal_that_follows_a_closed_folder_does_not_hold_back_a_router_restart()
         change_receiver.recv_timeout(WAIT_DURATION),
         Ok(SessionFolderChange {
             mount_path: None,
-            waiting_edits: Vec::new(),
+            waiting_edits_change: WaitingEditsChange::Every {
+                waiting_edits: Vec::new()
+            },
             is_server_reachable: true,
             folder_event: None,
         })
@@ -450,7 +456,7 @@ fn an_app_changes_modes_on_desk_and_a_program_it_saves_stays_a_program() {
         std::fs::set_permissions(entry_path, std::fs::Permissions::from_mode(unix_mode))
             .expect("the mode is set");
     };
-    let mode_of = |entry_path: &Path| {
+    let read_unix_mode = |entry_path: &Path| {
         std::fs::metadata(entry_path)
             .expect("the metadata reads")
             .permissions()
@@ -466,11 +472,11 @@ fn an_app_changes_modes_on_desk_and_a_program_it_saves_stays_a_program() {
     laptop.assert_folder_opens();
     let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
     let mounted_file = mounted_folder.join("run.sh");
-    assert_eq!(mode_of(&mounted_file), 0o644);
+    assert_eq!(read_unix_mode(&mounted_file), 0o644);
 
     set_mode(&mounted_file, 0o600);
-    assert_eq!(mode_of(&desk_file), 0o700);
-    assert_eq!(mode_of(&mounted_file), 0o600);
+    assert_eq!(read_unix_mode(&desk_file), 0o700);
+    assert_eq!(read_unix_mode(&mounted_file), 0o600);
 
     let deleted_file_path = mounted_folder.join("deleted.txt");
     let deleted_file = std::fs::File::create(&deleted_file_path).expect("the file is made");
@@ -486,7 +492,7 @@ fn an_app_changes_modes_on_desk_and_a_program_it_saves_stays_a_program() {
     wait_for_value(&b"exit 1".to_vec(), || {
         std::fs::read(&desk_file).expect("the desk file reads")
     });
-    assert_eq!(mode_of(&desk_file), 0o700);
+    assert_eq!(read_unix_mode(&desk_file), 0o700);
 }
 
 #[test]

@@ -163,7 +163,7 @@ use koshi_ipc::session_folder::SessionFolderChange;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::session_folder::WaitingEditAnswer;
 use koshi_ipc::tls;
-use koshi_ipc::transport::{self, Connection, Listener};
+use koshi_ipc::transport::{self, Connection, ConnectionCloser, Listener};
 use koshi_ipc::validate::{reclaim_stale_socket, validate_socket_address};
 
 use koshi_link::config::{
@@ -809,6 +809,8 @@ pub(crate) enum RouterEvent {
         server_reference: String,
         /// Takes the folder's state at once, and again after each change.
         change_sender: SyncSender<SessionFolderChange>,
+        /// Closes the connection when it leaves `change_sender` full.
+        connection_closer: ConnectionCloser,
         /// Receives the follower's number once, or the refusal.
         response_sender: Sender<Result<u64, RouterResult>>,
     },
@@ -2931,6 +2933,8 @@ fn build_router_restart_trigger(
 /// A connection that follows one session folder.
 struct SessionFolderFollow {
     connection: Connection,
+    /// Closes `connection`.
+    connection_closer: ConnectionCloser,
     /// The id of the request each change answers.
     request_id: u64,
     /// The number the dispatcher gave the follower.
@@ -2995,6 +2999,8 @@ fn serve_router_connection(
 
         let answer_result = match request_kind {
             RouterRequestKind::FollowSessionFolder { server_reference } => {
+                let connection_closer = connection.create_connection_closer().ok()?;
+                let follower_connection_closer = connection_closer.clone();
                 let (change_sender, change_receiver) =
                     mpsc::sync_channel(MAX_QUEUED_FOLDER_CHANGE_COUNT);
                 let follow_answer = admitted_connection.send_to_dispatcher(
@@ -3003,6 +3009,7 @@ fn serve_router_connection(
                     |response_sender| RouterEvent::FollowSessionFolder {
                         server_reference,
                         change_sender,
+                        connection_closer: follower_connection_closer,
                         response_sender,
                     },
                 )?;
@@ -3010,6 +3017,7 @@ fn serve_router_connection(
                     Ok(follower_number) => {
                         return Some(SessionFolderFollow {
                             connection,
+                            connection_closer,
                             request_id,
                             follower_number,
                             change_receiver,
@@ -3042,36 +3050,46 @@ fn serve_router_connection(
 
 /// Send each change of `session_folder_follow` to its peer until the peer hangs
 /// up, sends anything, or reads too slowly for its queue, then tell the
-/// dispatcher. The connection closes when this returns.
+/// dispatcher. The connection closes when this returns. The waiting edits of a
+/// change that do not fit in one frame go first, as
+/// [`RouterResult::WaitingEditsPart`] answers. The dispatcher closes the
+/// connection of a peer that leaves its queue full, which ends a send that
+/// waits for the peer.
 fn serve_session_folder_follow(
     session_folder_follow: SessionFolderFollow,
     router_events_sender: &Sender<RouterEvent>,
 ) {
     let SessionFolderFollow {
         connection,
+        connection_closer,
         request_id,
         follower_number,
         change_receiver,
     } = session_folder_follow;
-    let connection_closer = connection.create_connection_closer();
     let (mut request_reader, mut response_writer) = connection.split();
     let change_thread = std::thread::Builder::new()
         .name("koshi-session-folder-follow".to_string())
         .spawn(move || {
             #[cfg(unix)]
             process::block_sigpipe_on_this_thread();
-            while let Ok(folder_change) = change_receiver.recv() {
-                let router_response = RouterResponse {
-                    request_id: Some(request_id),
-                    answer_result: RouterResult::SessionFolderChanged(folder_change),
-                };
-                if response_writer.send(&router_response).is_err() {
+            while let Ok(mut folder_change) = change_receiver.recv() {
+                let has_sent_change = folder_change
+                    .take_waiting_edits_parts()
+                    .into_iter()
+                    .map(RouterResult::WaitingEditsPart)
+                    .chain([RouterResult::SessionFolderChanged(folder_change)])
+                    .all(|answer_result| {
+                        let router_response = RouterResponse {
+                            request_id: Some(request_id),
+                            answer_result,
+                        };
+                        response_writer.send(&router_response).is_ok()
+                    });
+                if !has_sent_change {
                     break;
                 }
             }
-            if let Ok(connection_closer) = connection_closer {
-                connection_closer.close();
-            }
+            connection_closer.close();
         });
     if let Err(spawn_error) = &change_thread {
         tracing::warn!(%spawn_error, "a session folder follow could not start");
@@ -3545,6 +3563,7 @@ fn serve_router_event(
         RouterEvent::FollowSessionFolder {
             server_reference,
             change_sender,
+            connection_closer,
             response_sender,
         } => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3553,13 +3572,14 @@ fn serve_router_event(
                     data_directory,
                     &server_reference,
                     change_sender,
+                    connection_closer,
                     Instant::now(),
                 ),
                 None => Err(NO_DATA_DIRECTORY_MESSAGE.to_string()),
             };
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let follow_result = {
-                let _ = (server_reference, change_sender);
+                let _ = (server_reference, change_sender, connection_closer);
                 Err(NO_SESSION_FOLDER_MESSAGE.to_string())
             };
             let _ = response_sender.send(follow_result.map_err(build_refused_result));
@@ -3931,6 +3951,7 @@ fn serve_router_request(
         RouterRequestKind::AnswerWaitingEdit {
             server_reference,
             entry_number,
+            edit_revision,
             path_names,
             waiting_edit_answer,
         } => {
@@ -3939,6 +3960,7 @@ fn serve_router_request(
                 remote_state,
                 server_reference,
                 entry_number,
+                edit_revision,
                 path_names,
                 waiting_edit_answer,
                 response_sender,
@@ -3948,6 +3970,7 @@ fn serve_router_request(
                 let _ = (
                     server_reference,
                     entry_number,
+                    edit_revision,
                     path_names,
                     waiting_edit_answer,
                 );
@@ -3961,14 +3984,15 @@ fn serve_router_request(
 }
 
 /// Apply `waiting_edit_answer` to the edit `entry_number` of the file
-/// `path_names` in the session folder of `server_reference`, on a thread of its
-/// own, and send the outcome to `response_sender`. A folder that is not mounted
-/// is refused with no thread.
+/// `path_names` at `edit_revision` in the session folder of
+/// `server_reference`, on a thread of its own, and send the outcome to
+/// `response_sender`. A folder that is not mounted is refused with no thread.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn start_waiting_edit_answer(
     remote_state: &RemoteState,
     server_reference: String,
     entry_number: u64,
+    edit_revision: u64,
     path_names: Vec<String>,
     waiting_edit_answer: WaitingEditAnswer,
     response_sender: Sender<RouterResult>,
@@ -3995,6 +4019,7 @@ fn start_waiting_edit_answer(
                 &server_reference,
                 entry_number,
                 &path_names,
+                edit_revision,
                 &waiting_edit_answer,
             );
             let _ = response_sender.send(match answer_result {
