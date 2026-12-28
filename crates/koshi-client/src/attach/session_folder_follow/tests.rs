@@ -3,7 +3,6 @@
 //! folder, follows it and ends. The router is a stand-in on a real socket in
 //! a temporary runtime directory.
 
-use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
@@ -991,6 +990,23 @@ fn a_follow_that_ends_starts_again_and_a_refused_one_waits_for_the_next_router()
             session_folder_change: second_change,
         }
     );
+}
+
+#[test]
+fn endpoint_file_readings_leave_one_wake_up_until_the_follow_thread_is_gone() {
+    let runtime_directory = build_test_runtime_directory();
+    let (mut watched_endpoint_file, endpoint_change_receiver) =
+        WatchedRouterEndpointFile::from_runtime_directory(runtime_directory.path());
+
+    for _ in 0..2 {
+        for _ in 0..3 {
+            assert!(watched_endpoint_file.reload_config_files(Vec::new()));
+        }
+        assert_eq!(endpoint_change_receiver.try_iter().count(), 1);
+    }
+
+    drop(endpoint_change_receiver);
+    assert!(!watched_endpoint_file.reload_config_files(Vec::new()));
 }
 
 #[test]

@@ -27,8 +27,8 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::SystemTime;
@@ -168,11 +168,24 @@ impl RouterConnectionSlot {
     }
 }
 
-/// The router's endpoint file. Each reading sends one wake-up to the follow
-/// thread.
+/// The router's endpoint file. Each reading wakes the follow thread. At most
+/// one wake-up waits.
 struct WatchedRouterEndpointFile {
     endpoint_file_path: PathBuf,
-    endpoint_change_sender: mpsc::Sender<()>,
+    endpoint_change_sender: mpsc::SyncSender<()>,
+}
+
+impl WatchedRouterEndpointFile {
+    /// The endpoint file in `runtime_directory`, and the receiver of its
+    /// wake-ups.
+    fn from_runtime_directory(runtime_directory: &Path) -> (Self, mpsc::Receiver<()>) {
+        let (endpoint_change_sender, endpoint_change_receiver) = mpsc::sync_channel(1);
+        let watched_endpoint_file = WatchedRouterEndpointFile {
+            endpoint_file_path: resolve_router_endpoint_path(runtime_directory),
+            endpoint_change_sender,
+        };
+        (watched_endpoint_file, endpoint_change_receiver)
+    }
 }
 
 impl WatchedConfigFiles for WatchedRouterEndpointFile {
@@ -184,7 +197,10 @@ impl WatchedConfigFiles for WatchedRouterEndpointFile {
         for watch_failure_text in &watch_failure_texts {
             tracing::warn!("the session folder follow: {watch_failure_text}");
         }
-        self.endpoint_change_sender.send(()).is_ok()
+        !matches!(
+            self.endpoint_change_sender.try_send(()),
+            Err(TrySendError::Disconnected(()))
+        )
     }
 }
 
@@ -271,7 +287,10 @@ impl SessionFolderFollow {
             runtime_directory,
             incoming_sender,
         );
-        let (endpoint_change_sender, endpoint_change_receiver) = mpsc::channel();
+        let (watched_endpoint_file, endpoint_change_receiver) =
+            WatchedRouterEndpointFile::from_runtime_directory(
+                &session_folder_follow.runtime_directory,
+            );
         let follow_worker = FollowWorker {
             saved_server_handle: session_folder_follow.saved_server_handle.clone(),
             runtime_directory: session_folder_follow.runtime_directory.clone(),
@@ -283,12 +302,7 @@ impl SessionFolderFollow {
             .name("koshi-session-folder-follow".to_string())
             .spawn(move || follow_worker.run(&endpoint_change_receiver))?;
         session_folder_follow._endpoint_file_watch =
-            Some(ConfigFileWatch::start(WatchedRouterEndpointFile {
-                endpoint_file_path: resolve_router_endpoint_path(
-                    &session_folder_follow.runtime_directory,
-                ),
-                endpoint_change_sender,
-            })?);
+            Some(ConfigFileWatch::start(watched_endpoint_file)?);
         Ok(session_folder_follow)
     }
 
@@ -638,12 +652,11 @@ struct FollowWorker {
 
 impl FollowWorker {
     /// The body of the follow thread, as the [module documentation](self)
-    /// states. Each message of `endpoint_change_receiver` starts a follow, and
-    /// several that wait start one. Returns once its sender is gone.
+    /// states. Each wake-up of `endpoint_change_receiver` starts a follow.
+    /// Returns once its sender is gone.
     fn run(&self, endpoint_change_receiver: &mpsc::Receiver<()>) {
         self.open_folder_with_stored_edits();
         while endpoint_change_receiver.recv().is_ok() {
-            while endpoint_change_receiver.try_recv().is_ok() {}
             while self.follow_until_connection_ends() {}
         }
     }

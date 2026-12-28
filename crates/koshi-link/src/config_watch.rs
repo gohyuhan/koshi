@@ -25,9 +25,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use notify::event::{MetadataKind, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -68,19 +68,98 @@ pub fn list_new_config_warnings(
         .collect()
 }
 
-/// One message to the watch thread.
-enum WatchMessage {
-    /// An event, or an error, that a placed watch reported.
-    FileEvent(notify::Result<Event>),
-    /// The [`ConfigFileWatch`] was dropped.
-    Stop,
+/// What the watch thread waits for. However many events count while the thread
+/// is busy, they leave one mark.
+#[derive(Default)]
+struct WatchSignal {
+    signal_state: Mutex<WatchSignalState>,
+    signal_changed: Condvar,
+}
+
+#[derive(Default)]
+struct WatchSignalState {
+    /// The paths an event counts for ([`list_counted_paths`]).
+    counted_paths: Vec<PathBuf>,
+    /// Whether an event counted since the thread last took the mark.
+    has_counted_event: bool,
+    /// Whether the [`ConfigFileWatch`] was dropped.
+    is_stopped: bool,
+}
+
+impl WatchSignalState {
+    /// Whether the thread has nothing to act on.
+    fn is_quiet(&mut self) -> bool {
+        !self.has_counted_event && !self.is_stopped
+    }
+}
+
+impl WatchSignal {
+    fn lock_state(&self) -> MutexGuard<'_, WatchSignalState> {
+        self.signal_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_counted_paths(&self, counted_paths: Vec<PathBuf>) {
+        self.lock_state().counted_paths = counted_paths;
+    }
+
+    /// Mark `event_result`, which a placed watch reported, when it counts.
+    fn note_event_result(&self, event_result: &notify::Result<Event>) {
+        let mut signal_state = self.lock_state();
+        if is_counted_event_result(event_result, &signal_state.counted_paths) {
+            signal_state.has_counted_event = true;
+            self.signal_changed.notify_one();
+        }
+    }
+
+    /// End each wait of the thread from now on.
+    fn stop(&self) {
+        self.lock_state().is_stopped = true;
+        self.signal_changed.notify_one();
+    }
+
+    /// Wait for an event that counts, and take its mark. Returns `false` after
+    /// [`Self::stop`].
+    fn wait_for_counted_event(&self) -> bool {
+        let mut signal_state = self
+            .signal_changed
+            .wait_while(self.lock_state(), WatchSignalState::is_quiet)
+            .unwrap_or_else(PoisonError::into_inner);
+        signal_state.has_counted_event = false;
+        !signal_state.is_stopped
+    }
+
+    /// Wait until [`CONFIG_CHANGE_SETTLE_DURATION`] passes with no event that
+    /// counts. Returns `false` after [`Self::stop`].
+    fn wait_for_settle(&self) -> bool {
+        let mut signal_state = self.lock_state();
+        loop {
+            let (next_signal_state, wait_result) = self
+                .signal_changed
+                .wait_timeout_while(
+                    signal_state,
+                    CONFIG_CHANGE_SETTLE_DURATION,
+                    WatchSignalState::is_quiet,
+                )
+                .unwrap_or_else(PoisonError::into_inner);
+            signal_state = next_signal_state;
+            if signal_state.is_stopped {
+                return false;
+            }
+            if wait_result.timed_out() {
+                return true;
+            }
+            signal_state.has_counted_event = false;
+        }
+    }
 }
 
 /// The running `koshi-config-watch` thread. Dropping it ends the thread and
 /// removes every watch the thread placed.
 pub struct ConfigFileWatch {
-    /// The channel the thread reads its messages from.
-    watch_message_sender: Sender<WatchMessage>,
+    /// Shared with the thread and the watches it places.
+    watch_signal: Arc<WatchSignal>,
 }
 
 impl ConfigFileWatch {
@@ -90,72 +169,65 @@ impl ConfigFileWatch {
     /// # Errors
     /// The error of a thread that could not be started.
     pub fn start(watched_config_files: impl WatchedConfigFiles) -> io::Result<Self> {
-        let (watch_message_sender, watch_message_receiver) = mpsc::channel();
-        let event_sender = watch_message_sender.clone();
+        let watch_signal = Arc::new(WatchSignal::default());
+        let thread_watch_signal = Arc::clone(&watch_signal);
         thread::Builder::new()
             .name("koshi-config-watch".to_string())
-            .spawn(move || {
-                run_config_watch(watched_config_files, &event_sender, &watch_message_receiver);
-            })?;
-        Ok(ConfigFileWatch {
-            watch_message_sender,
-        })
+            .spawn(move || run_config_watch(watched_config_files, &thread_watch_signal))?;
+        Ok(ConfigFileWatch { watch_signal })
     }
 }
 
 impl Drop for ConfigFileWatch {
     fn drop(&mut self) {
-        let _ = self.watch_message_sender.send(WatchMessage::Stop);
+        self.watch_signal.stop();
     }
 }
 
 /// The body of the watch thread, as the [module documentation](self) states.
-/// Returns on [`WatchMessage::Stop`], and when
+/// Returns once the [`ConfigFileWatch`] is dropped, and when
 /// [`WatchedConfigFiles::reload_config_files`] returns `false`.
 fn run_config_watch(
     mut watched_config_files: impl WatchedConfigFiles,
-    event_sender: &Sender<WatchMessage>,
-    watch_message_receiver: &Receiver<WatchMessage>,
+    watch_signal: &Arc<WatchSignal>,
 ) {
     let mut watched_file_paths = watched_config_files.list_watched_file_paths();
     let mut placed_watches = None;
-    let mut counted_paths = Vec::new();
     loop {
         let is_taking_readings = place_watches_and_reload(
             &mut watched_config_files,
             &mut watched_file_paths,
             &mut placed_watches,
-            &mut counted_paths,
-            event_sender,
+            watch_signal,
         );
         if !is_taking_readings {
             return;
         }
-        if !wait_for_counted_event(watch_message_receiver, &counted_paths) {
+        if !watch_signal.wait_for_counted_event() {
             return;
         }
-        if !wait_for_settle(watch_message_receiver, &counted_paths) {
+        if !watch_signal.wait_for_settle() {
             return;
         }
     }
 }
 
 /// Place the watches on `watched_file_paths` and read the files, until the
-/// read leaves the list of files the same. `placed_watches` and
-/// `counted_paths` hold the watches and the paths an event counts for. Returns
-/// what the last [`WatchedConfigFiles::reload_config_files`] returned.
+/// read leaves the list of files the same. `placed_watches` holds the watches,
+/// and `watch_signal` the paths an event counts for. The paths are set before
+/// each read. Returns what the last
+/// [`WatchedConfigFiles::reload_config_files`] returned.
 fn place_watches_and_reload(
     watched_config_files: &mut impl WatchedConfigFiles,
     watched_file_paths: &mut Vec<PathBuf>,
     placed_watches: &mut Option<RecommendedWatcher>,
-    counted_paths: &mut Vec<PathBuf>,
-    event_sender: &Sender<WatchMessage>,
+    watch_signal: &Arc<WatchSignal>,
 ) -> bool {
     loop {
         let (next_placed_watches, watch_failure_texts) =
-            place_watches(watched_file_paths, event_sender);
+            place_watches(watched_file_paths, watch_signal);
         *placed_watches = next_placed_watches;
-        *counted_paths = list_counted_paths(watched_file_paths);
+        watch_signal.set_counted_paths(list_counted_paths(watched_file_paths));
         if !watched_config_files.reload_config_files(watch_failure_texts) {
             return false;
         }
@@ -164,46 +236,6 @@ fn place_watches_and_reload(
             return true;
         }
         *watched_file_paths = next_watched_file_paths;
-    }
-}
-
-/// Wait for a message that counts ([`is_counted_event`]). Returns `false` on
-/// [`WatchMessage::Stop`].
-fn wait_for_counted_event(
-    watch_message_receiver: &Receiver<WatchMessage>,
-    counted_paths: &[PathBuf],
-) -> bool {
-    loop {
-        match watch_message_receiver.recv() {
-            Ok(WatchMessage::FileEvent(event_result)) => {
-                if is_counted_event_result(&event_result, counted_paths) {
-                    return true;
-                }
-            }
-            Ok(WatchMessage::Stop) | Err(_) => return false,
-        }
-    }
-}
-
-/// Wait until [`CONFIG_CHANGE_SETTLE_DURATION`] passes with no message that
-/// counts. A message that does not count leaves the wait as it is. Returns
-/// `false` on [`WatchMessage::Stop`].
-fn wait_for_settle(
-    watch_message_receiver: &Receiver<WatchMessage>,
-    counted_paths: &[PathBuf],
-) -> bool {
-    let mut settled_at = Instant::now() + CONFIG_CHANGE_SETTLE_DURATION;
-    loop {
-        let remaining_duration = settled_at.saturating_duration_since(Instant::now());
-        match watch_message_receiver.recv_timeout(remaining_duration) {
-            Ok(WatchMessage::FileEvent(event_result)) => {
-                if is_counted_event_result(&event_result, counted_paths) {
-                    settled_at = Instant::now() + CONFIG_CHANGE_SETTLE_DURATION;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => return true,
-            Ok(WatchMessage::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
-        }
     }
 }
 
@@ -274,17 +306,17 @@ fn resolve_real_path(config_file_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A new watcher that sends its events to `event_sender`, with one watch on
+/// A new watcher that notes its events in `watch_signal`, with one watch on
 /// the [`find_watch_target`] of each of `watched_file_paths`, and one text per
 /// watch that could not be placed. The watcher is `None` when it could not
 /// be made.
 fn place_watches(
     watched_file_paths: &[PathBuf],
-    event_sender: &Sender<WatchMessage>,
+    watch_signal: &Arc<WatchSignal>,
 ) -> (Option<RecommendedWatcher>, Vec<String>) {
-    let watcher_event_sender = event_sender.clone();
+    let watcher_watch_signal = Arc::clone(watch_signal);
     let watcher_result = notify::recommended_watcher(move |event_result| {
-        let _ = watcher_event_sender.send(WatchMessage::FileEvent(event_result));
+        watcher_watch_signal.note_event_result(&event_result);
     });
     let mut watcher = match watcher_result {
         Ok(watcher) => watcher,
