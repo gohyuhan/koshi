@@ -323,6 +323,8 @@ pub(crate) struct Outbox {
     first_revision: u64,
     change_listener: OnceLock<OutboxChangeListener>,
     claim_end_counter: Arc<ClaimEndCounter>,
+    /// How many changes of entries this outbox reported.
+    reported_change_count: AtomicU64,
 }
 
 impl Outbox {
@@ -426,7 +428,15 @@ impl Outbox {
             first_revision,
             change_listener: OnceLock::new(),
             claim_end_counter: Arc::default(),
+            reported_change_count: AtomicU64::new(0),
         })
+    }
+
+    /// A number that is higher after each change that ends an entry, or gives it
+    /// another path or another base version. Other changes of an entry can raise
+    /// it too.
+    pub(crate) fn read_base_change_count(&self) -> u64 {
+        self.reported_change_count.load(Ordering::SeqCst)
     }
 
     /// Hand each change of an entry from here on to `change_listener`. A
@@ -439,6 +449,7 @@ impl Outbox {
     /// caller holds `mutation_lock` and no other lock, so the listener gets the
     /// changes in their order.
     fn report_changed_entries(&self, changed_entries: &[Arc<OutboxEntry>]) {
+        self.reported_change_count.fetch_add(1, Ordering::SeqCst);
         if let Some(change_listener) = self.change_listener.get() {
             change_listener(OutboxChange::EntriesChanged {
                 outbox_entries: changed_entries
@@ -452,6 +463,7 @@ impl Outbox {
     /// Tell the change listener that the entry `entry_number` is gone, under
     /// the locks of [`report_changed_entries`](Self::report_changed_entries).
     fn report_removed_entry(&self, entry_number: u64) {
+        self.reported_change_count.fetch_add(1, Ordering::SeqCst);
         if let Some(change_listener) = self.change_listener.get() {
             change_listener(OutboxChange::EntryRemoved { entry_number });
         }

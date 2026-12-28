@@ -188,8 +188,45 @@ impl EditedFolder {
         let answer_result = self.answer(waiting_edit_answer);
         assert!(
             matches!(answer_result, Ok(WaitingEditOutcome::Applied)),
-            "{answer_result:?}"
+            "{answer_result:?} for {:?} with the cached blocks {:?}",
+            self.folder.list_outbox_entries(),
+            self.list_cached_block_headers()
         );
+    }
+
+    fn find_cache_path(&self) -> PathBuf {
+        self.folder.state_folder_path().join("cache")
+    }
+
+    /// The header of each cached block: 4 length bytes, then JSON text.
+    fn list_cached_block_headers(&self) -> Vec<String> {
+        std::fs::read_dir(self.find_cache_path())
+            .expect("the cache folder lists")
+            .map(|folder_entry| {
+                let block_file_path = folder_entry.expect("the block file lists").path();
+                let file_bytes = std::fs::read(block_file_path).expect("the block file reads");
+                let (length_bytes, header_and_payload) = file_bytes.split_at(4);
+                let header_byte_count =
+                    u32::from_be_bytes(length_bytes.try_into().expect("4 length bytes")) as usize;
+                String::from_utf8_lossy(&header_and_payload[..header_byte_count]).into_owned()
+            })
+            .collect()
+    }
+
+    /// Run `run_while_unreadable` while the one cached block file does not open.
+    fn run_with_unreadable_block(&self, run_while_unreadable: impl FnOnce()) {
+        let block_file_path = std::fs::read_dir(self.find_cache_path())
+            .expect("the cache folder lists")
+            .next()
+            .expect("the cache holds one block")
+            .expect("the block file lists")
+            .path();
+        let moved_file_path = self.folder.state_folder_path().join("moved-block");
+        std::fs::rename(&block_file_path, &moved_file_path).expect("the block file moves");
+        std::fs::create_dir(&block_file_path).expect("a folder takes its place");
+        run_while_unreadable();
+        std::fs::remove_dir(&block_file_path).expect("the folder goes");
+        std::fs::rename(&moved_file_path, &block_file_path).expect("the block file is back");
     }
 
     /// Assert that no answer left a file of its own in the state folder.
@@ -439,6 +476,40 @@ fn an_answer_about_a_file_that_came_back_or_went_away_asks_the_question_that_fit
     changed_folder.wait_for_state(&OutboxEntryState::GoneFromDesk);
     assert!(!changed_folder.file_path.exists());
     changed_folder.folder.close();
+}
+
+#[test]
+fn an_answer_that_cannot_read_a_cached_block_now_works_when_it_is_given_again() {
+    let edited_folder = EditedFolder::build_gone();
+
+    edited_folder.run_with_unreadable_block(|| {
+        let answer_result = edited_folder.answer(&WaitingEditAnswer::CreateAgain);
+        assert!(
+            matches!(answer_result, Err(SessionFolderError::StateFolder(_))),
+            "{answer_result:?}"
+        );
+    });
+    assert!(!edited_folder.subject_folder.exists());
+
+    edited_folder.assert_applied(&WaitingEditAnswer::CreateAgain);
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+    edited_folder.folder.close();
+}
+
+#[test]
+fn a_read_that_cannot_read_a_cached_block_takes_the_bytes_from_desk() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+
+    edited_folder.run_with_unreadable_block(|| {
+        let mut read_bytes = Vec::new();
+        edited_folder
+            .folder
+            .read_file_range(edited_folder.file_entry_id, 0, 100, &mut read_bytes)
+            .expect("the file reads");
+        assert_eq!(read_bytes, EDITED_BYTES);
+    });
+    edited_folder.folder.close();
 }
 
 #[test]

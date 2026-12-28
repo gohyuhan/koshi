@@ -670,7 +670,7 @@ impl SharedFileSystem {
     /// Run `change`, which changes an entry on the server and answers its own
     /// request, as [`ChangeThreads::run`] states. It takes the limit of its wait
     /// for the send of an edit and for an earlier change, `None` for no limit. A
-    /// change that has to wait with a limit of 0 answers `EBUSY`.
+    /// change that has to wait while no thread is free answers `EBUSY`.
     fn run_change(
         &self,
         change: impl FnOnce(&SessionFolderFileSystem, Option<Duration>) + Send + 'static,
@@ -683,7 +683,8 @@ impl SharedFileSystem {
 
     /// Run `request`, which is about the entry `entry_id` or a name in it and
     /// answers itself: as a change while a rename or a delete holds the entry,
-    /// and on this thread otherwise.
+    /// and on this thread otherwise. A request that has to wait while no thread
+    /// is free answers `EBUSY`.
     fn run_request(
         &self,
         entry_id: u64,

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,20 @@ pub(crate) struct Spool {
 
     next_file_number: Mutex<u64>,
     path_guards: Vec<Mutex<()>>,
+    /// How many calls ran that end a spool, or give it another path or another
+    /// base version.
+    base_change_count: AtomicU64,
+}
+
+/// Adds 1 to the count when it drops.
+struct BaseChangeEnd<'a> {
+    base_change_count: &'a AtomicU64,
+}
+
+impl Drop for BaseChangeEnd<'_> {
+    fn drop(&mut self) {
+        self.base_change_count.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl Spool {
@@ -190,9 +205,23 @@ impl Spool {
                 path_guards: (0..PATH_GUARD_SHARD_COUNT)
                     .map(|_| Mutex::new(()))
                     .collect(),
+                base_change_count: AtomicU64::new(0),
             },
             unreadable_spool_files,
         ))
+    }
+
+    /// A number that is higher after each call that ended a spool, or gave it
+    /// another path or another base version, also after a call that failed.
+    pub(crate) fn read_base_change_count(&self) -> u64 {
+        self.base_change_count.load(Ordering::SeqCst)
+    }
+
+    /// Count one base change at the end of the caller, on each way out.
+    fn count_base_change_at_end(&self) -> BaseChangeEnd<'_> {
+        BaseChangeEnd {
+            base_change_count: &self.base_change_count,
+        }
     }
 
     /// Lock every path shard. The caller holds the guards until the
@@ -522,6 +551,7 @@ impl Spool {
         base_replacement: &BaseReplacement<'_>,
         replaced_file_numbers: &[u64],
     ) -> io::Result<()> {
+        let _base_change_end = self.count_base_change_at_end();
         let (moved_files, replaced_files) = {
             let files_by_path = self
                 .files_by_path
@@ -592,6 +622,7 @@ impl Spool {
 
     /// Remove every spool entry under `path_names` from memory and disk.
     pub(crate) fn remove_subtree(&self, path_names: &[String]) -> io::Result<()> {
+        let _base_change_end = self.count_base_change_at_end();
         let removed_files: Vec<(Vec<String>, Arc<SpoolFile>)> = {
             let files_by_path = self
                 .files_by_path
@@ -625,6 +656,7 @@ impl Spool {
 
     /// Remove the spool after the outbox has committed its copy.
     fn clear_unlocked(&self, path_names: &[String]) -> io::Result<()> {
+        let _base_change_end = self.count_base_change_at_end();
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
         };
@@ -670,6 +702,7 @@ impl Spool {
         path_names: &[String],
         change_meta: impl FnOnce(&mut SpoolMeta),
     ) -> io::Result<()> {
+        let _base_change_end = self.count_base_change_at_end();
         let Some(spool_file) = self.find_file(path_names) else {
             return Ok(());
         };

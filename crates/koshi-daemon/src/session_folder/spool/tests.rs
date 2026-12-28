@@ -459,3 +459,75 @@ fn spool_rebase_keeps_the_length_of_the_newest_queued_truncate() {
     );
     assert_eq!(finished_write.base_version, "version-2");
 }
+
+#[test]
+fn each_call_that_ends_or_moves_a_spool_or_changes_its_base_counts_a_base_change() {
+    type BaseChange = fn(&Spool);
+    let base_changes: [(&str, BaseChange); 5] = [
+        ("replace", |spool| {
+            spool
+                .replace_base_version(
+                    &stored_path(),
+                    &BaseReplacement {
+                        replaced_version: "v1",
+                        new_version: "v2",
+                        new_unix_mode: 0o600,
+                    },
+                )
+                .unwrap();
+        }),
+        ("rebase", |spool| {
+            spool.rebase_after_save(&stored_path(), "v3").unwrap();
+        }),
+        ("rename", |spool| {
+            spool
+                .rename_subtree(
+                    &stored_path(),
+                    &stored_path_at("notes.txt"),
+                    &BaseReplacement {
+                        replaced_version: "v3",
+                        new_version: "v4",
+                        new_unix_mode: 0o600,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }),
+        ("finish", |spool| {
+            let has_finished = spool
+                .finish_path(&stored_path_at("notes.txt"), |_| Ok::<(), ()>(()))
+                .is_ok_and(|has_finished| has_finished);
+            assert!(has_finished);
+        }),
+        ("remove", |spool| {
+            spool.remove_subtree(&stored_path_at("other.txt")).unwrap();
+        }),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, _) = Spool::open(folder.path()).unwrap();
+    for entry_name in ["report.pdf", "other.txt"] {
+        spool
+            .write(
+                &stored_path_at(entry_name),
+                "v1",
+                10,
+                Some(0o644),
+                0,
+                b"abc",
+            )
+            .unwrap();
+    }
+    assert_eq!(spool.read_base_change_count(), 0);
+
+    for (change_name, base_change) in base_changes {
+        let count_before = spool.read_base_change_count();
+        base_change(&spool);
+        assert_eq!(
+            spool.read_base_change_count(),
+            count_before + 1,
+            "{change_name}"
+        );
+    }
+    assert_eq!(spool.describe(&stored_path_at("notes.txt")), None);
+    assert_eq!(spool.describe(&stored_path_at("other.txt")), None);
+}

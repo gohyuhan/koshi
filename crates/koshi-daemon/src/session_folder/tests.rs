@@ -36,6 +36,7 @@ use rustls::{ServerConfig, ServerConnection};
 use koshi_ipc::file_service::WrittenRange;
 
 use super::*;
+use crate::session_folder_change_threads::{ChangeThreads, MAX_CHANGE_THREAD_COUNT};
 
 const TEST_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -2993,7 +2994,7 @@ fn store_first_block(
     folder
         .shared
         .range_cache
-        .put_block(path_names, file_version, 0, block_bytes, |_, _| false)
+        .put_block(path_names, file_version, 0, block_bytes, || 0, |_, _| false)
         .expect("the block stores");
 }
 
@@ -3239,6 +3240,7 @@ fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
                     "version-1",
                     block_index,
                     &vec![b'b'; block_byte_count],
+                    || 0,
                     |_, _| false,
                 )
                 .expect("the block stores");
@@ -3769,6 +3771,99 @@ fn a_list_and_a_create_wait_for_a_rename_of_a_name_that_they_use() {
         ended.change_end.expect("the rename ends");
         folder.close();
     }
+}
+
+#[test]
+fn the_edit_base_change_count_takes_the_changes_of_the_spool_and_of_the_outbox() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let count_at_open = folder.shared.read_edit_base_change_count();
+
+    store_outbox_edit(
+        &folder,
+        &["notes.txt".to_string()],
+        1,
+        b"X",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+
+    assert_eq!(folder.shared.spool.read_base_change_count(), 1);
+    assert_eq!(folder.shared.outbox.read_base_change_count(), 1);
+    assert_eq!(
+        folder.shared.read_edit_base_change_count(),
+        count_at_open + 2
+    );
+    folder.close();
+}
+
+#[test]
+fn a_request_without_a_free_change_thread_ends_during_the_change_that_it_needs() {
+    type BlockedRequest = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
+    let blocked_requests: [(&str, BlockedRequest); 6] = [
+        ("lookup", |folder, _| {
+            folder
+                .lookup_entry(ROOT_ENTRY_ID, "renamed.txt")
+                .map(|_| ())
+        }),
+        ("list", |folder, _| {
+            folder.list_folder(ROOT_ENTRY_ID).map(|_| ())
+        }),
+        ("create", |folder, _| {
+            folder
+                .create_file(ROOT_ENTRY_ID, "renamed.txt", 0o644)
+                .map(|_| ())
+        }),
+        ("write", |folder, replaced_id| {
+            folder.write_file_range(replaced_id, 0, b"WXYZ")
+        }),
+        ("truncate", |folder, replaced_id| {
+            folder.truncate_file(replaced_id, 0)
+        }),
+        ("sync", |folder, replaced_id| folder.sync_file(replaced_id)),
+    ];
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt", "renamed.txt"]);
+    let folder = Arc::new(open_folder_without_sender(
+        state_directory.path(),
+        &fake_desk,
+    ));
+    let moved_id = assign_root_entry_id(&folder, "notes.txt");
+    let replaced_id = assign_root_entry_id(&folder, "renamed.txt");
+    let change_threads = ChangeThreads::default();
+    let thread_gate = Arc::new(Mutex::new(()));
+    let closed_gate = lock(&thread_gate);
+    for _ in 0..MAX_CHANGE_THREAD_COUNT {
+        let thread_gate = Arc::clone(&thread_gate);
+        change_threads.run(None, move |_| drop(lock(&thread_gate)));
+    }
+
+    let ended = run_request_during_change(
+        &fake_desk,
+        LONG_HOLD,
+        || folder.rename_entry(moved_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || {
+            blocked_requests.map(|(request_name, blocked_request)| {
+                let (end_sender, end_receiver) = std::sync::mpsc::channel();
+                let request_folder = Arc::clone(&folder);
+                change_threads.run(None, move |_| {
+                    let _ = end_sender.send(blocked_request(&request_folder, replaced_id));
+                });
+                (request_name, end_receiver.recv().expect("the request ends"))
+            })
+        },
+    );
+
+    assert!(ended.has_ended_during_change);
+    for (request_name, request_end) in ended.request_end {
+        assert!(
+            matches!(request_end, Err(SessionFolderError::OutboxEntrySending)),
+            "{request_name}: {request_end:?}"
+        );
+    }
+    ended.change_end.expect("the rename ends");
+    drop(closed_gate);
+    folder.close();
 }
 
 #[test]

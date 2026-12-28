@@ -51,7 +51,7 @@ pub(crate) mod mount_lifetime;
 pub(crate) mod outbox;
 pub(crate) mod range_cache;
 pub(crate) mod read_ahead;
-mod running_changes;
+pub(crate) mod running_changes;
 pub(crate) mod spool;
 pub(crate) mod write_log;
 
@@ -719,6 +719,12 @@ impl SharedSessionFolder {
             || self.spool.is_base_version(path_names, file_version)
     }
 
+    /// How many times the answer of [`is_edit_base`](Self::is_edit_base) can have
+    /// become `false` for a file version since the folder opened.
+    fn read_edit_base_change_count(&self) -> u64 {
+        self.outbox.read_base_change_count() + self.spool.read_base_change_count()
+    }
+
     /// Delete the whole state but the outbox, the cached blocks that its edits
     /// started from, the format file and the lock file.
     fn remove_mounted_state(&self) -> Result<(), SessionFolderError> {
@@ -980,6 +986,7 @@ impl SharedSessionFolder {
                 file_version,
                 block_index,
                 block_slice,
+                || self.read_edit_base_change_count(),
                 |path_names, file_version| self.is_edit_base(path_names, file_version),
             ) {
                 tracing::warn!("a range cache block did not store: {store_error}");
@@ -1049,6 +1056,7 @@ impl SharedSessionFolder {
                     new_version.file_version,
                     block_index,
                     &block_bytes,
+                    || self.read_edit_base_change_count(),
                     |path_names, file_version| self.is_edit_base(path_names, file_version),
                 )
             });
@@ -3523,10 +3531,33 @@ impl SessionFolder {
                 Ok(VersionReadOutcome::LinkChanged) => {}
                 Ok(VersionReadOutcome::VersionChanged)
                 | Err(SessionFolderError::Refused(FileServiceRefusal::NotFound)) => {
-                    return Err(SessionFolderError::EditIncomplete)
+                    return Err(self.find_missing_base_error(&version_range))
                 }
                 Err(read_error) => return Err(read_error),
             }
+        }
+    }
+
+    /// Why the bytes that `version_range` names, which desk no longer has, did
+    /// not read: [`SessionFolderError::StateFolder`] when the cache holds each
+    /// block of them, and [`SessionFolderError::EditIncomplete`] otherwise.
+    fn find_missing_base_error(&self, version_range: &FileVersionRange<'_>) -> SessionFolderError {
+        let byte_range = &version_range.byte_range;
+        let mut block_indexes = byte_range.start / RANGE_CACHE_BLOCK_BYTE_COUNT
+            ..byte_range.end.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT);
+        let holds_each_block = block_indexes.all(|block_index| {
+            self.shared.range_cache.has_block(
+                version_range.path_names,
+                version_range.file_version,
+                block_index,
+            )
+        });
+        if holds_each_block {
+            SessionFolderError::StateFolder(io::Error::other(
+                "a cached block of the file could not be read",
+            ))
+        } else {
+            SessionFolderError::EditIncomplete
         }
     }
 
@@ -3770,10 +3801,11 @@ impl SessionFolder {
     }
 
     /// Unmount after the system unmounted the folder: move every spool
-    /// into the outbox, close the folder and delete the cache, the id
-    /// table and the local store. The outbox stays. A pending rename
-    /// keeps the cache, the id table, the local store and the spool
-    /// until a later open recovers it.
+    /// into the outbox, close the folder and delete the id table, the
+    /// local store and the cache. The outbox stays, and so does each
+    /// cached block of a file version that an edit in it started from. A
+    /// pending rename keeps the whole cache, the id table, the local store
+    /// and the spool until a later open recovers it.
     ///
     /// # Errors
     /// [`SessionFolderError::StateFolder`] when the state folder
@@ -3837,7 +3869,8 @@ impl SharedSessionFolder {
     ///
     /// # Errors
     /// - [`SessionFolderError::OutboxEntrySending`] at the end of a wait that the
-    ///   caller limited.
+    ///   caller limited, and instead of a wait in
+    ///   [`running_changes::run_without_change_wait`].
     /// - [`SessionFolderError::Unreachable`] at the end of any other wait, and in
     ///   a folder that closes.
     /// - The errors of [`Self::settle_rename`].
@@ -3853,6 +3886,7 @@ impl SharedSessionFolder {
                 ChangeWait::Unsettled(rename_ticket, pending_rename) => {
                     self.settle_rename(rename_ticket, pending_rename)?;
                 }
+                ChangeWait::Refused => return Err(SessionFolderError::OutboxEntrySending),
                 ChangeWait::TimedOut if change_turn.is_limited_by_caller => {
                     return Err(SessionFolderError::OutboxEntrySending)
                 }
@@ -3867,8 +3901,11 @@ impl SharedSessionFolder {
     /// settled. Returns whether there was one.
     ///
     /// # Errors
-    /// [`SessionFolderError::Unreachable`] at the end of the window and in a
-    /// folder that closes, and the errors of [`Self::settle_rename`].
+    /// - [`SessionFolderError::OutboxEntrySending`] instead of a wait in
+    ///   [`running_changes::run_without_change_wait`].
+    /// - [`SessionFolderError::Unreachable`] at the end of the window and in a
+    ///   folder that closes.
+    /// - The errors of [`Self::settle_rename`].
     fn wait_for_changes(
         self: &Arc<Self>,
         is_blocking: impl Fn(&FolderChange) -> bool,
@@ -3886,6 +3923,7 @@ impl SharedSessionFolder {
                     self.settle_rename(rename_ticket, pending_rename)?;
                     has_settled = true;
                 }
+                ChangeWait::Refused => return Err(SessionFolderError::OutboxEntrySending),
                 ChangeWait::TimedOut | ChangeWait::Closed => {
                     return Err(SessionFolderError::Unreachable)
                 }
@@ -5040,6 +5078,10 @@ impl SessionFolder {
                 block_index += 1;
                 continue;
             }
+            let is_cached_block_unreadable =
+                self.shared
+                    .range_cache
+                    .has_block(path_names, file_version, block_index);
             let mut fetch_keys = Vec::new();
             let mut claims = lock(&self.shared.in_flight_range_fetches);
             for fetch_block_index in
@@ -5052,11 +5094,12 @@ impl SessionFolder {
                     fetch_wanted_range.start,
                     fetch_wanted_range.end,
                 ) || claims.contains(&fetch_key)
-                    || self.shared.range_cache.has_block(
-                        path_names,
-                        file_version,
-                        fetch_block_index,
-                    )
+                    || ((fetch_block_index != block_index || !is_cached_block_unreadable)
+                        && self.shared.range_cache.has_block(
+                            path_names,
+                            file_version,
+                            fetch_block_index,
+                        ))
                 {
                     break;
                 }

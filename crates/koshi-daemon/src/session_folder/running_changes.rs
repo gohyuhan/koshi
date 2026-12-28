@@ -8,6 +8,7 @@
 //! Example: the rename of `docs` to `papers` runs. The delete of
 //! `docs/old.txt` waits for it, and the rename of `notes.txt` runs beside it.
 
+use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -175,7 +176,26 @@ pub(super) enum ChangeWait {
     /// This rename stands in the way, and the caller settles it.
     Unsettled(ChangeTicket, Box<PendingRename>),
     TimedOut,
+    /// A change stands in the way, and the request runs in
+    /// [`run_without_change_wait`].
+    Refused,
     Closed,
+}
+
+thread_local! {
+    /// Whether [`run_without_change_wait`] runs on this thread.
+    static IS_CHANGE_WAIT_REFUSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `request` on this thread. Each wait for a change of a session folder
+/// that it makes ends at once with [`ChangeWait::Refused`].
+///
+/// Example: `notes.txt` is being renamed to `papers.txt`. A lookup of
+/// `papers.txt` in `request` gives `OutboxEntrySending` at once.
+pub(crate) fn run_without_change_wait(request: impl FnOnce()) {
+    let was_refused = IS_CHANGE_WAIT_REFUSED.replace(true);
+    request();
+    IS_CHANGE_WAIT_REFUSED.set(was_refused);
 }
 
 impl RunningChanges {
@@ -405,6 +425,9 @@ impl SharedSessionFolder {
                 self.claim_unsettled_rename(&mut change_table.change_records[blocking_index])
             {
                 return ChangeWait::Unsettled(change_ticket, pending_rename);
+            }
+            if IS_CHANGE_WAIT_REFUSED.get() {
+                return ChangeWait::Refused;
             }
             let remaining_wait = wait_deadline.saturating_duration_since(Instant::now());
             if remaining_wait.is_zero() {

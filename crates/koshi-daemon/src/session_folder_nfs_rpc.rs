@@ -289,7 +289,8 @@ pub(crate) fn can_wait_for_change(record_bytes: &[u8], folder: &SessionFolder) -
 /// The reply to one request record, or `None` for a record that gets no reply:
 /// one that is no request, or that names no account. A rename, a delete and a
 /// mode change wait for the send of an edit for `send_wait_limit` at most, then
-/// answer [`NFS3ERR_JUKEBOX`].
+/// answer [`NFS3ERR_JUKEBOX`]. So does a request that has to wait for a change
+/// while no change thread is free.
 ///
 /// An NFS call of an account other than this one is refused, except
 /// [`NULL_PROCEDURE`], and except a call of the system account that is in

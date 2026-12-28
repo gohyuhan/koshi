@@ -4,18 +4,20 @@
 //!
 //! Example: 300 programs each rename a file whose edit is on its way to the
 //! server. 256 renames wait, each on a thread of its own. Each of the other 44
-//! runs on the thread that took its request, with a wait limit of 0, and ends
-//! at once.
+//! runs on the thread that took its request, waits for no send and no change,
+//! and ends at once.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::session_folder::running_changes::run_without_change_wait;
+
 #[cfg(test)]
 mod tests;
 
 /// The most change threads that run at one time for one mounted folder.
-const MAX_CHANGE_THREAD_COUNT: usize = 256;
+pub(crate) const MAX_CHANGE_THREAD_COUNT: usize = 256;
 
 /// The change threads of one mounted session folder.
 #[derive(Default)]
@@ -37,16 +39,16 @@ impl Drop for ChangeThreadPlace {
 impl ChangeThreads {
     /// Run `change` with `send_wait_limit` on a thread of its own. While
     /// [`MAX_CHANGE_THREAD_COUNT`] run, and when the thread does not start, run
-    /// it on this thread with a limit of 0. `change` takes the limit of its
-    /// wait for the send of an edit and for an earlier change, `None` for no
-    /// limit.
+    /// it on this thread with a limit of 0, as [`run_without_change_wait`]
+    /// states. `change` takes the limit of its wait for the send of an edit and
+    /// for an earlier change, `None` for no limit.
     pub(crate) fn run(
         &self,
         send_wait_limit: Option<Duration>,
         change: impl FnOnce(Option<Duration>) + Send + 'static,
     ) {
         let Some(thread_place) = self.take_place() else {
-            change(Some(Duration::ZERO));
+            run_without_change_wait(|| change(Some(Duration::ZERO)));
             return;
         };
         let change_slot = Arc::new(Mutex::new(Some(change)));
@@ -62,7 +64,7 @@ impl ChangeThreads {
         if let Err(spawn_error) = spawn_result {
             tracing::warn!(%spawn_error, "a session folder change runs on the thread of its request");
             if let Some(change) = take_change(&change_slot) {
-                change(Some(Duration::ZERO));
+                run_without_change_wait(|| change(Some(Duration::ZERO)));
             }
         }
     }

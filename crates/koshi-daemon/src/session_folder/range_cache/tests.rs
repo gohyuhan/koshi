@@ -1,6 +1,7 @@
 //! Tests for the range cache: the byte cap, header checks, failed
 //! writes, reopen, and eviction order.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 
@@ -63,6 +64,7 @@ fn cache_bytes_on_disk_never_pass_limit_while_reading_3_mib_through_1_mib_cache(
                 "v1",
                 block_index,
                 &block_bytes(0x61, 256 * 1024),
+                || 0,
                 |_, _| false,
             )
             .expect("the block stores");
@@ -102,6 +104,7 @@ fn block_with_wrong_header_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x62, 16),
+            || 0,
             |_, _| false,
         )
         .expect("the block stores");
@@ -134,6 +137,7 @@ fn block_with_cut_length_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x63, 256 * 1024),
+            || 0,
             |_, _| false,
         )
         .expect("the block stores");
@@ -168,6 +172,7 @@ fn block_stored_under_one_version_misses_under_another_version() {
             "v1",
             0,
             &block_bytes(0x64, 8),
+            || 0,
             |_, _| false,
         )
         .expect("the block stores");
@@ -195,6 +200,7 @@ fn block_read_with_wrong_expected_length_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x65, 100),
+            || 0,
             |_, _| false,
         )
         .expect("the block stores");
@@ -221,6 +227,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             0,
             &block_bytes(0x66, 256 * 1024),
+            || 0,
             |_, _| false,
         )
         .expect("block zero stores");
@@ -231,6 +238,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             1,
             &block_bytes(0x67, 256 * 1024),
+            || 0,
             |_, _| false,
         )
         .expect("block one stores");
@@ -248,6 +256,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             2,
             &block_bytes(0x68, 256 * 1024),
+            || 0,
             |_, _| false,
         )
         .expect("block two stores");
@@ -284,6 +293,7 @@ fn reopened_cache_finds_blocks_by_path_and_version() {
                 "v7",
                 3,
                 &block_bytes(0x69, 32),
+                || 0,
                 |_, _| false,
             )
             .expect("the block stores");
@@ -312,6 +322,7 @@ fn cache_write_fails_in_read_only_folder_and_leaves_no_block() {
         "v1",
         0,
         &block_bytes(0x6c, 8),
+        || 0,
         |_, _| false,
     );
     fs::set_permissions(&cache_folder_path, fs::Permissions::from_mode(0o755))
@@ -338,6 +349,7 @@ fn concurrent_puts_never_pass_the_byte_limit() {
                         "v1",
                         block_index,
                         &block_bytes(0x70, 256 * 1024),
+                        || 0,
                         |_, _| false,
                     )
                     .expect("the block stores");
@@ -371,7 +383,7 @@ fn recovery_drops_partial_duplicate_and_oversized_headers() {
     let path = &test_cache.cache_folder_path;
     test_cache
         .cache
-        .put_block(&[], "v1", 0, b"abc", |_, _| false)
+        .put_block(&[], "v1", 0, b"abc", || 0, |_, _| false)
         .unwrap();
     let file = path.join(&file_names_in(path)[0]);
     fs::copy(&file, path.join("other.bin")).unwrap();
@@ -389,7 +401,14 @@ fn tiny_files_consume_space() {
     let cache = &test_cache.cache;
     for name in ["old", "a", "ab"] {
         cache
-            .put_block(&[name.into(), "file".into()], "v1", 0, b"x", |_, _| false)
+            .put_block(
+                &[name.into(), "file".into()],
+                "v1",
+                0,
+                b"x",
+                || 0,
+                |_, _| false,
+            )
             .unwrap();
     }
     assert_eq!(index_byte_total(cache), 2 * MIN_BLOCK_COST_BYTES);
@@ -424,6 +443,7 @@ fn block_indexes_list_one_version_of_one_file_and_a_removed_block_leaves_its_fol
                 file_version,
                 block_index,
                 &block_bytes(0x61, 4),
+                || 0,
                 |_, _| false,
             )
             .expect("the block stores");
@@ -461,6 +481,7 @@ fn a_full_cache_evicts_no_block_of_an_edit_and_stores_nothing_once_only_such_blo
                 file_version,
                 block_index,
                 &block_bytes(0x61, BLOCK_BYTE_COUNT),
+                || 0,
                 is_edit_base,
             )
             .expect("the block stores");
@@ -504,7 +525,7 @@ fn removing_the_blocks_without_an_edit_leaves_the_file_of_each_other_block() {
         (&other_file, "v1"),
     ] {
         cache
-            .put_block(path_names, file_version, 0, b"abc", |_, _| false)
+            .put_block(path_names, file_version, 0, b"abc", || 0, |_, _| false)
             .expect("the block stores");
     }
 
@@ -525,5 +546,79 @@ fn removing_the_blocks_without_an_edit_leaves_the_file_of_each_other_block() {
     assert_eq!(
         file_names_in(&test_cache.cache_folder_path),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_cache_full_of_edit_blocks_checks_them_again_only_after_an_edit_base_changed() {
+    const BLOCK_BYTE_COUNT: usize = 256 * 1024;
+    let test_cache = open_test_cache(513 * 1024);
+    let cache = &test_cache.cache;
+    let edited_file = ["edited.bin".to_string()];
+    let other_file = ["other.bin".to_string()];
+    let base_change_count = Cell::new(0);
+    let base_version = Cell::new(Some("v1"));
+    let checked_block_count = Cell::new(0);
+    let put_test_block = |path_names: &[String], block_index: u64| {
+        cache
+            .put_block(
+                path_names,
+                "v1",
+                block_index,
+                &block_bytes(0x61, BLOCK_BYTE_COUNT),
+                || base_change_count.get(),
+                |path_names, file_version| {
+                    checked_block_count.set(checked_block_count.get() + 1);
+                    path_names == edited_file && base_version.get() == Some(file_version)
+                },
+            )
+            .expect("the block stores");
+    };
+    put_test_block(&edited_file, 0);
+    put_test_block(&edited_file, 1);
+    assert_eq!(checked_block_count.get(), 0);
+
+    for block_index in 0..5 {
+        put_test_block(&other_file, block_index);
+    }
+    assert_eq!(checked_block_count.get(), 2);
+    assert!(!cache.has_block(&other_file, "v1", 4));
+    assert!(cache
+        .read_block(&edited_file, "v1", 0, BLOCK_BYTE_COUNT as u64)
+        .is_some());
+
+    base_version.set(None);
+    base_change_count.set(1);
+    put_test_block(&other_file, 0);
+
+    assert_eq!(checked_block_count.get(), 3);
+    assert!(cache.has_block(&other_file, "v1", 0));
+    assert!(cache.has_block(&edited_file, "v1", 0));
+    assert!(!cache.has_block(&edited_file, "v1", 1));
+    assert_eq!(file_names_in(&test_cache.cache_folder_path).len(), 2);
+}
+
+#[test]
+fn a_block_file_that_does_not_read_now_is_a_miss_and_its_block_stays() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let path_names = ["file.bin".to_string()];
+    cache
+        .put_block(&path_names, "v1", 0, b"abc", || 0, |_, _| false)
+        .expect("the block stores");
+    let block_file_name = file_names_in(&test_cache.cache_folder_path).remove(0);
+    let block_file_path = test_cache.cache_folder_path.join(block_file_name);
+    let moved_file_path = test_cache.cache_folder_path.join("moved");
+    fs::rename(&block_file_path, &moved_file_path).expect("the block file moves");
+    fs::create_dir(&block_file_path).expect("a folder takes its place");
+
+    assert_eq!(cache.read_block(&path_names, "v1", 0, 3), None);
+    assert!(cache.has_block(&path_names, "v1", 0));
+
+    fs::remove_dir(&block_file_path).expect("the folder goes");
+    fs::rename(&moved_file_path, &block_file_path).expect("the block file is back");
+    assert_eq!(
+        cache.read_block(&path_names, "v1", 0, 3),
+        Some(b"abc".to_vec())
     );
 }

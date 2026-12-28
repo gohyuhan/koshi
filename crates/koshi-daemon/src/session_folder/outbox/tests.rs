@@ -1147,3 +1147,52 @@ fn a_rename_that_stops_halfway_reports_each_entry_that_moved() {
         }]
     );
 }
+
+#[test]
+fn each_change_of_a_base_and_each_removal_raises_the_base_change_count() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let path_names = vec!["notes.txt".to_string()];
+    let new_path_names = vec!["papers.txt".to_string()];
+    let (entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write_at(temp_directory.path(), path_names.clone()),
+            OutboxEntryState::NeedsChoice,
+        )
+        .expect("the entry lands");
+    let count_after_save = outbox.read_base_change_count();
+
+    outbox
+        .replace_base_version(
+            &path_names,
+            &BaseReplacement {
+                replaced_version: "version-1",
+                new_version: "version-2",
+                new_unix_mode: 0o600,
+            },
+        )
+        .expect("the base changes");
+    let count_after_replacement = outbox.read_base_change_count();
+    let reservation = outbox
+        .reserve_rename(&path_names, &new_path_names)
+        .expect("the rename reserves");
+    outbox
+        .apply_reserved_rename(
+            reservation,
+            &path_names,
+            &new_path_names,
+            &BaseReplacement {
+                replaced_version: "version-2",
+                new_version: "version-3",
+                new_unix_mode: 0o600,
+            },
+            &[],
+        )
+        .expect("the entry moves");
+    let count_after_rename = outbox.read_base_change_count();
+    outbox.remove_entry(entry_number).expect("the entry goes");
+
+    assert_eq!(count_after_replacement, count_after_save + 1);
+    assert_eq!(count_after_rename, count_after_replacement + 1);
+    assert_eq!(outbox.read_base_change_count(), count_after_rename + 1);
+}
