@@ -14,7 +14,6 @@
 //! and the executor makes a call to desk only on `AskDesk`.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 
 use koshi_ipc::file_service::{
     validate_path_names, EntryChangeKind, FileEntryKind, FileServiceAttributes, FileServiceEntry,
@@ -97,24 +96,6 @@ pub(crate) enum KeptListPlan {
     Answered(KnownFolderListing),
     /// Desk must be asked.
     AskDesk,
-}
-
-/// A kept folder, or one entry in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KeptPosition {
-    /// The kept folder: names from a root.
-    pub folder_path_names: Vec<String>,
-    /// The entry in the folder. `None` names the folder itself.
-    pub entry_name: Option<String>,
-}
-
-impl KeptPosition {
-    /// The path of the folder or the entry: names from a root.
-    pub(crate) fn build_path_names(&self) -> Vec<String> {
-        let mut path_names = self.folder_path_names.clone();
-        path_names.extend(self.entry_name.clone());
-        path_names
-    }
 }
 
 /// One folder's kept listing.
@@ -892,72 +873,13 @@ impl KeptEntries {
         };
         Some((
             SessionMachineChange {
-                folder_path_names: folder_path_names.clone(),
-                entry_name: entry_name.clone(),
+                path_names,
                 change_kind: described_kind,
             },
             attributes
                 .as_ref()
                 .map(|new_attributes| new_attributes.file_version.clone()),
         ))
-    }
-
-    /// The kept folder or entry after `last_position` among the kept folders at
-    /// or under `path`, with its kind. Each folder comes before its entries, and
-    /// an entry comes only while its attributes are kept. `None` for
-    /// `last_position` starts at the first folder. The read moves no folder in
-    /// the read order.
-    pub(crate) fn find_next_present_position(
-        &self,
-        path: &[String],
-        last_position: Option<&KeptPosition>,
-    ) -> Option<(KeptPosition, FileEntryKind)> {
-        let first_bound = match last_position {
-            None => Bound::Included(path.to_vec()),
-            Some(last_position) => {
-                let next_entry = self.find_next_present_entry(last_position);
-                if next_entry.is_some() {
-                    return next_entry;
-                }
-                Bound::Excluded(last_position.folder_path_names.clone())
-            }
-        };
-        let (folder_path_names, _) = self
-            .unit_by_path
-            .range((first_bound, Bound::Unbounded))
-            .next()
-            .filter(|(folder_path_names, _)| folder_path_names.starts_with(path))?;
-        Some((
-            KeptPosition {
-                folder_path_names: folder_path_names.clone(),
-                entry_name: None,
-            },
-            FileEntryKind::Directory,
-        ))
-    }
-
-    /// The present entry after `last_position` in the same folder.
-    fn find_next_present_entry(
-        &self,
-        last_position: &KeptPosition,
-    ) -> Option<(KeptPosition, FileEntryKind)> {
-        let first_bound = match &last_position.entry_name {
-            None => Bound::Unbounded,
-            Some(entry_name) => Bound::Excluded(entry_name.as_str()),
-        };
-        self.listing(&last_position.folder_path_names)?
-            .entry_state_by_name
-            .range::<str, _>((first_bound, Bound::Unbounded))
-            .find_map(|(entry_name, entry_state)| match entry_state {
-                KeptEntryState::Present(attributes) => Some((
-                    KeptPosition {
-                        folder_path_names: last_position.folder_path_names.clone(),
-                        entry_name: Some(entry_name.clone()),
-                    },
-                    attributes.entry_kind,
-                )),
-                KeptEntryState::Unread { .. } | KeptEntryState::Absent => None,
-            })
     }
 
     /// Whether another watch than `watch_number` covers the folder now.

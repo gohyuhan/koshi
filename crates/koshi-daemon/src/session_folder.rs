@@ -1545,10 +1545,12 @@ fn run_watch_reader(
             reported_change
         };
         if let Some((change, file_version)) = reported_change {
-            let path_names = change.build_path_names();
             let mut change_events = lock(&shared.change_events);
-            let has_unsent_edit = shared.outbox.entry_meta_for_path(&path_names).is_some()
-                || shared.spool.describe(&path_names).is_some();
+            let has_unsent_edit = shared
+                .outbox
+                .entry_meta_for_path(&change.path_names)
+                .is_some()
+                || shared.spool.describe(&change.path_names).is_some();
             change_events.note_reported_change(change, file_version, has_unsent_edit);
         }
     }
@@ -1793,7 +1795,7 @@ impl SessionFolder {
     pub fn wait_for_next_change(&self) -> Option<SessionMachineChange> {
         self.shared
             .change_queue
-            .wait_for_next_change(&self.shared.kept_entries)
+            .wait_for_next_change(&self.shared.id_table)
     }
 
     /// The state folder of this mounted folder.
@@ -1824,12 +1826,7 @@ impl SessionFolder {
 
     /// Return the known id of the entry `path_names` names, without a desk call.
     pub fn known_entry_id_for_path(&self, path_names: &[String]) -> Option<u64> {
-        let id_table = lock(&self.shared.id_table);
-        let mut current_id = ROOT_ENTRY_ID;
-        for name in path_names {
-            current_id = id_table.find_entry_id(current_id, name)?;
-        }
-        Some(current_id)
+        lock(&self.shared.id_table).find_entry_id_by_path(path_names)
     }
 
     /// Return the parent id of `entry_id`, when the table holds one.
@@ -2254,6 +2251,38 @@ impl SessionFolder {
         start_offset_byte_count: u64,
         bytes: &[u8],
     ) -> Result<(), SessionFolderError> {
+        self.write_file_range_then(entry_id, start_offset_byte_count, bytes, |_| Ok(()))
+    }
+
+    /// [`write_file_range`](Self::write_file_range), then
+    /// [`sync_file`](Self::sync_file), under one path guard. A call that has to
+    /// wait for a change of the file waits before it writes.
+    ///
+    /// # Errors
+    /// The errors of both.
+    pub fn write_and_sync_file_range(
+        &self,
+        entry_id: u64,
+        start_offset_byte_count: u64,
+        bytes: &[u8],
+    ) -> Result<(), SessionFolderError> {
+        self.write_file_range_then(entry_id, start_offset_byte_count, bytes, |path_names| {
+            self.move_spooled_edit_to_outbox(path_names).map(|_| ())
+        })?;
+        self.shared.wake_outbox_sender();
+        Ok(())
+    }
+
+    /// Append `bytes` to the spool of the file `entry_id`, then run
+    /// `finish_write` with its path under the same path guard. A file of the
+    /// viewer's own gets the bytes alone.
+    fn write_file_range_then(
+        &self,
+        entry_id: u64,
+        start_offset_byte_count: u64,
+        bytes: &[u8],
+        finish_write: impl FnOnce(&[String]) -> Result<(), SessionFolderError>,
+    ) -> Result<(), SessionFolderError> {
         let _lease = self.begin_call()?;
         self.edit_file(
             entry_id,
@@ -2263,14 +2292,18 @@ impl SessionFolder {
                     .write(path_names, start_offset_byte_count, bytes)
             },
             |path_names, base_version, base_length, base_unix_mode| {
-                self.shared.spool.write(
-                    path_names,
-                    base_version,
-                    base_length,
-                    base_unix_mode,
-                    start_offset_byte_count,
-                    bytes,
-                )
+                self.shared
+                    .spool
+                    .write(
+                        path_names,
+                        base_version,
+                        base_length,
+                        base_unix_mode,
+                        start_offset_byte_count,
+                        bytes,
+                    )
+                    .map_err(write_log_error_to_session)?;
+                finish_write(path_names)
             },
         )
     }
@@ -2296,13 +2329,16 @@ impl SessionFolder {
                     .truncate(path_names, new_length_bytes)
             },
             |path_names, base_version, base_length, base_unix_mode| {
-                self.shared.spool.truncate(
-                    path_names,
-                    base_version,
-                    base_length,
-                    base_unix_mode,
-                    new_length_bytes,
-                )
+                self.shared
+                    .spool
+                    .truncate(
+                        path_names,
+                        base_version,
+                        base_length,
+                        base_unix_mode,
+                        new_length_bytes,
+                    )
+                    .map_err(write_log_error_to_session)
             },
         )
     }
@@ -2320,10 +2356,23 @@ impl SessionFolder {
         if self.shared.local_store.lookup(&path_names).is_some() {
             return Ok(());
         }
-        let has_finished_write = self
-            .shared
+        let has_finished_write = self.move_spooled_edit_to_outbox(&path_names)?;
+        drop(path_guard);
+        if has_finished_write {
+            self.shared.wake_outbox_sender();
+        }
+        Ok(())
+    }
+
+    /// Move the spooled bytes of the file `path_names` into the outbox. The
+    /// caller holds the path guard. Returns whether the spool held the file.
+    fn move_spooled_edit_to_outbox(
+        &self,
+        path_names: &[String],
+    ) -> Result<bool, SessionFolderError> {
+        self.shared
             .spool
-            .finish_path(&path_names, |finished_write| {
+            .finish_path(path_names, |finished_write| {
                 if finished_write.snapshot.ranges.is_empty()
                     && finished_write.file_length_bytes == finished_write.base_file_length_bytes
                 {
@@ -2340,15 +2389,11 @@ impl SessionFolder {
                     SessionFolderError::StateFolder(io_error)
                 }
                 spool::SpoolFinishError::Finish(session_error) => session_error,
-            })?;
-        drop(path_guard);
-        if has_finished_write {
-            self.shared.wake_outbox_sender();
-        }
-        Ok(())
+            })
     }
 
-    /// Set the permission bits of the file or folder `entry_id` names. An edit
+    /// Set the permission bits of the file or folder `entry_id` names, and give
+    /// the attributes that the folder shows for it then. An edit
     /// that desk does not have stays unsent, and the cached blocks of the file
     /// that it started from stay readable. While a send of
     /// the entry runs, the call waits for `send_wait_limit` at most. `None`
@@ -2363,7 +2408,7 @@ impl SessionFolder {
         entry_id: u64,
         unix_mode: u32,
         send_wait_limit: Option<Duration>,
-    ) -> Result<(), SessionFolderError> {
+    ) -> Result<FileServiceAttributes, SessionFolderError> {
         self.run_after_sends(send_wait_limit, |change_turn| {
             self.set_unclaimed_entry_mode(entry_id, unix_mode, change_turn)
         })
@@ -2376,18 +2421,22 @@ impl SessionFolder {
         entry_id: u64,
         unix_mode: u32,
         change_turn: ChangeTurn,
-    ) -> Result<(), SessionFolderError> {
+    ) -> Result<FileServiceAttributes, SessionFolderError> {
         let _lease = self.begin_call()?;
         let (path_names, _change_ticket) =
             self.start_entry_change(entry_id, change_turn, |path_names| FolderChange::SetMode {
                 path_names,
             })?;
         if self.shared.local_store.lookup(&path_names).is_some() {
+            self.shared
+                .local_store
+                .set_unix_mode(&path_names, unix_mode)
+                .map_err(local_store_error_to_session)?;
             return self
                 .shared
                 .local_store
-                .set_unix_mode(&path_names, unix_mode)
-                .map_err(local_store_error_to_session);
+                .lookup(&path_names)
+                .ok_or(SessionFolderError::LocalFileNotFound);
         }
         let call_start = Instant::now();
         loop {
@@ -2424,7 +2473,7 @@ impl SessionFolder {
                     continue;
                 }
             };
-            let _path_guard = self.shared.spool.path_guard(&path_names);
+            let path_guard = self.shared.spool.path_guard(&path_names);
             let new_version = &answer.attributes.file_version;
             if let Some(replaced_version) = &answer.replaced_version {
                 let base_replacement = BaseReplacement {
@@ -2468,7 +2517,8 @@ impl SessionFolder {
                     );
                 }
             }
-            return Ok(());
+            drop(path_guard);
+            return Ok(self.present_attributes(&path_names, answer.attributes));
         }
     }
 
@@ -3740,12 +3790,10 @@ impl SessionFolder {
     /// Send the change of an entry that this folder made at `path_names` with
     /// no call of an app.
     fn send_created_entry(&self, path_names: &[String], entry_kind: FileEntryKind) {
-        if let Some(change) = SessionMachineChange::from_path_names(
-            path_names,
-            SessionMachineChangeKind::Created { entry_kind },
-        ) {
-            lock(&self.shared.change_events).send_change(change);
-        }
+        lock(&self.shared.change_events).send_change(SessionMachineChange {
+            path_names: path_names.to_vec(),
+            change_kind: SessionMachineChangeKind::Created { entry_kind },
+        });
     }
 
     /// Whether the folder is mounted.
@@ -4479,7 +4527,7 @@ impl SessionFolder {
         &self,
         entry_id: u64,
         edit_local_file: impl FnOnce(&[String]) -> Result<(), LocalStoreError>,
-        edit_spool: impl FnOnce(&[String], &str, u64, Option<u32>) -> Result<(), WriteLogError>,
+        edit_spool: impl FnOnce(&[String], &str, u64, Option<u32>) -> Result<(), SessionFolderError>,
     ) -> Result<(), SessionFolderError> {
         let call_start = Instant::now();
         let mut desk_base: Option<(u64, Vec<String>, FileServiceAttributes)> = None;
@@ -4494,8 +4542,7 @@ impl SessionFolder {
                     &spooled.base_version,
                     spooled.base_file_length_bytes,
                     spooled.base_unix_mode,
-                )
-                .map_err(write_log_error_to_session);
+                );
             }
             if let Some(queued) = self.shared.outbox.entry_meta_for_path(&path_names) {
                 return edit_spool(
@@ -4503,8 +4550,7 @@ impl SessionFolder {
                     &queued.base_version,
                     queued.file_length_bytes,
                     queued.base_unix_mode,
-                )
-                .map_err(write_log_error_to_session);
+                );
             }
             if let Some((started, read_path_names, attributes)) = desk_base.take() {
                 let is_current = read_path_names == path_names
@@ -4515,8 +4561,7 @@ impl SessionFolder {
                         &attributes.file_version,
                         attributes.file_length_bytes,
                         Some(attributes.unix_mode),
-                    )
-                    .map_err(write_log_error_to_session);
+                    );
                 }
             }
             drop(path_guard);

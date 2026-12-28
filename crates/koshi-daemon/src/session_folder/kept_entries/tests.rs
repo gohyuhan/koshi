@@ -129,48 +129,6 @@ fn watched_folder_lookup_of_present_name_with_attributes_answers_with_no_ask() {
 }
 
 #[test]
-fn the_kept_positions_are_each_folder_under_the_path_and_each_present_entry() {
-    let mut kept_entries = watched_store();
-    kept_entries.store_listing_answer(
-        &[
-            make_listing(
-                &["folder", "sub"],
-                vec![make_entry("a.txt", "v1")],
-                Some(13),
-            ),
-            make_listing(&["folder2"], vec![make_entry("b.txt", "v1")], Some(14)),
-        ],
-        1,
-        kept_entries.read_stamp(),
-    );
-    kept_entries.apply_watch_record(&make_entry_record(
-        12,
-        &["folder"],
-        "notes.txt",
-        EntryChangeKind::Removed,
-        None,
-    ));
-
-    let mut found_positions = Vec::new();
-    let mut last_position = None;
-    while let Some((position, entry_kind)) =
-        kept_entries.find_next_present_position(&path_names(&["folder"]), last_position.as_ref())
-    {
-        found_positions.push((position.build_path_names().join("/"), entry_kind));
-        last_position = Some(position);
-    }
-    assert_eq!(
-        found_positions,
-        [
-            ("folder".to_string(), FileEntryKind::Directory),
-            ("folder/other.txt".to_string(), FileEntryKind::RegularFile),
-            ("folder/sub".to_string(), FileEntryKind::Directory),
-            ("folder/sub/a.txt".to_string(), FileEntryKind::RegularFile),
-        ]
-    );
-}
-
-#[test]
 fn checked_at_use_folder_list_plans_ask_desk() {
     let mut kept_entries = KeptEntries::new();
     kept_entries.set_current_connection_generation(1);
@@ -630,8 +588,7 @@ fn describe_record(
             attributes,
             folder_attributes: None,
         })?;
-    assert_eq!(change.folder_path_names, path_names(&["folder"]));
-    assert_eq!(change.entry_name, entry_name);
+    assert_eq!(change.path_names, path_names(&["folder", entry_name]));
     Some((change.change_kind, file_version))
 }
 

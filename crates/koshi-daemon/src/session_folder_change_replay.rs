@@ -9,6 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+#[cfg(test)]
+mod tests;
+
 /// How a folder of the path is opened. On Linux the open sends no request to
 /// the file system.
 #[cfg(target_os = "linux")]
@@ -17,6 +20,17 @@ const FOLDER_OPEN_FLAGS: libc::c_int =
 #[cfg(target_os = "macos")]
 const FOLDER_OPEN_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// The folder to make the calls of a change at `path_names` in, and the name of
+/// the changed entry there. The root folder gives itself and `.`.
+///
+/// Example: `srv/notes.md` gives `srv` and `notes.md`.
+pub(crate) fn split_replay_path(path_names: &[String]) -> (&[String], &str) {
+    match path_names.split_last() {
+        Some((entry_name, folder_path_names)) => (folder_path_names, entry_name),
+        None => (&[], "."),
+    }
+}
 
 /// The folder `folder_path_names` under `mount_path`, opened name by name with
 /// no link followed.

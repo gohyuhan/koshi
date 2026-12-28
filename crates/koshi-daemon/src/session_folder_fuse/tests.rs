@@ -88,6 +88,66 @@ fn mountinfo_path_decodes_octal_escapes() {
     );
 }
 
+fn build_test_file_system(
+    folder: &Arc<SessionFolder>,
+    unlinked_file_directory: &Path,
+) -> SharedFileSystem {
+    SharedFileSystem(Arc::new(SessionFolderFileSystem {
+        folder: Arc::clone(folder),
+        change_replay: Arc::new(ChangeReplay::default()),
+        directory_entries_by_handle: Mutex::new(HashMap::new()),
+        next_directory_handle: AtomicU64::new(1),
+        file_handles_by_id: Mutex::new(HashMap::new()),
+        next_file_handle: AtomicU64::new(1),
+        unlinked_file_directory: unlinked_file_directory.to_path_buf(),
+        next_unlinked_file_number: AtomicU64::new(1),
+        change_threads: ChangeThreads::default(),
+    }))
+}
+
+#[test]
+fn a_truncate_that_has_to_wait_for_a_rename_leaves_the_file_as_it_is() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let (held_rename, folder, file_entry_id) =
+        SessionFolder::open_with_edited_test_file_in_rename(test_directory.path());
+    let file_system = build_test_file_system(&folder, test_directory.path());
+    let truncate = || file_system.set_entry_attributes(file_entry_id, None, Some(0), None);
+
+    assert!(run_without_change_wait(truncate).is_none());
+    assert_eq!(folder.read_unfinished_test_edit_length(), Some(4));
+
+    drop(held_rename);
+    folder.close();
+}
+
+#[test]
+fn a_truncate_gives_the_attributes_with_the_new_length() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let (_fake_desk, folder, file_entry_id) =
+        SessionFolder::open_with_shrinking_test_file(test_directory.path());
+    let folder = Arc::new(folder);
+    let file_system = build_test_file_system(&folder, test_directory.path());
+
+    let attributes = run_without_change_wait(|| {
+        file_system.set_entry_attributes(file_entry_id, None, Some(1), None)
+    })
+    .expect("the truncate waits for no change")
+    .expect("the truncate lands");
+
+    assert_eq!(attributes.file_length_bytes, 1);
+    assert_eq!(folder.read_unfinished_test_edit_length(), Some(1));
+    folder.close();
+}
+
+#[test]
+fn the_mounted_root_is_named_from_itself() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let (folder_path_names, entry_name) = split_replay_path(&[]);
+    let root_descriptor =
+        open_replay_folder(test_directory.path(), folder_path_names).expect("the root opens");
+    set_present_times(&root_descriptor, entry_name).expect("the root takes its own time");
+}
+
 #[test]
 fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
@@ -104,17 +164,7 @@ fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
     let folder = Arc::new(
         SessionFolder::open(test_directory.path(), &saved_server).expect("the folder opens"),
     );
-    let file_system = SharedFileSystem(Arc::new(SessionFolderFileSystem {
-        folder: Arc::clone(&folder),
-        change_replay: Arc::new(ChangeReplay::default()),
-        directory_entries_by_handle: Mutex::new(HashMap::new()),
-        next_directory_handle: AtomicU64::new(1),
-        file_handles_by_id: Mutex::new(HashMap::new()),
-        next_file_handle: AtomicU64::new(1),
-        unlinked_file_directory: test_directory.path().to_path_buf(),
-        next_unlinked_file_number: AtomicU64::new(1),
-        change_threads: ChangeThreads::default(),
-    }));
+    let file_system = build_test_file_system(&folder, test_directory.path());
     let start_request = |request: fn(&SessionFolder)| {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
         file_system.run_request(

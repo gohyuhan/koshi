@@ -237,6 +237,129 @@ fn a_read_of_a_file_that_became_shorter_gives_the_bytes_it_has_and_its_end() {
     fs::remove_dir_all(state_directory).expect("remove temp directory");
 }
 
+/// The arguments of a write of `Z` at the start of the file `file_entry_id`.
+fn build_write_arguments(file_entry_id: u64, stable_how: u32) -> XdrWriter {
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(file_entry_id);
+    arguments.write_u64(0);
+    arguments.write_u32(1);
+    arguments.write_u32(stable_how);
+    arguments.write_opaque(b"Z");
+    arguments
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_write_and_a_commit_run_once_while_the_attributes_of_the_file_wait_for_a_rename() {
+    const COMMIT_PROCEDURE: u32 = 21;
+    const WRITE_PROCEDURE: u32 = 7;
+    let build_commit_arguments = |file_entry_id| {
+        let mut arguments = XdrWriter::new();
+        arguments.write_fh(file_entry_id);
+        arguments.write_u64(0);
+        arguments.write_u32(0);
+        arguments
+    };
+    type BuildArguments<'a> = &'a dyn Fn(u64) -> XdrWriter;
+    let cases: [(u32, BuildArguments, Option<u64>); 4] = [
+        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 0), Some(4)),
+        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 1), None),
+        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 2), None),
+        (COMMIT_PROCEDURE, &build_commit_arguments, None),
+    ];
+    for (procedure, build_arguments, unfinished_edit_length) in cases {
+        let state_directory = make_temp_directory();
+        let (held_rename, folder, file_entry_id) =
+            SessionFolder::open_with_edited_test_file_in_rename(&state_directory);
+        let shared = SharedServer::new(Arc::clone(&folder), 42);
+
+        let status = run_without_change_wait(|| {
+            read_call_status(&shared, procedure, build_arguments(file_entry_id))
+        });
+
+        assert_eq!(status, Some(NFS3_OK), "{procedure}");
+        assert_eq!(
+            folder.read_unfinished_test_edit_length(),
+            unfinished_edit_length,
+            "{procedure}"
+        );
+        assert_eq!(
+            folder.list_outbox_entries().len(),
+            usize::from(unfinished_edit_length.is_none()),
+            "{procedure}"
+        );
+        drop(held_rename);
+        folder.close();
+        fs::remove_dir_all(state_directory).expect("remove temp directory");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_length_change_that_has_to_wait_for_a_rename_leaves_the_file_as_it_is() {
+    let state_directory = make_temp_directory();
+    let (held_rename, folder, file_entry_id) =
+        SessionFolder::open_with_edited_test_file_in_rename(&state_directory);
+    let shared = SharedServer::new(Arc::clone(&folder), 42);
+    let build_length_arguments = || build_size_arguments(file_entry_id, 0);
+
+    let status = run_without_change_wait(|| read_call_status(&shared, 2, build_length_arguments()));
+    assert_eq!(status, None);
+    assert_eq!(folder.read_unfinished_test_edit_length(), Some(4));
+
+    let mark = ReplayMark::SetattrSize {
+        entry_id: file_entry_id,
+        size: 0,
+    };
+    run_marked_call(&shared, mark, || {
+        let marked_status =
+            run_without_change_wait(|| read_call_status(&shared, 2, build_length_arguments()));
+        assert_eq!(marked_status, Some(NFS3_OK));
+        Ok(())
+    })
+    .expect("the call succeeds");
+    assert_eq!(folder.read_unfinished_test_edit_length(), Some(4));
+
+    drop(held_rename);
+    folder.close();
+    fs::remove_dir_all(state_directory).expect("remove temp directory");
+}
+
+#[test]
+fn a_create_that_shortens_a_file_replies_with_the_new_length() {
+    let state_directory = make_temp_directory();
+    let (_fake_desk, folder, _) = SessionFolder::open_with_shrinking_test_file(&state_directory);
+    let shared = SharedServer::new(Arc::new(folder), 1);
+    let mut arguments = write_name_arguments("notes.txt");
+    arguments.write_u32(0);
+    for word in [0, 0, 0, 1, 0, 0, 0, 0] {
+        arguments.write_u32(word);
+    }
+
+    let reply = call_procedure(&shared, 8, arguments);
+
+    let mut reader = XdrReader::new(&reply);
+    assert_eq!(reader.read_u32(), Ok(NFS3_OK));
+    assert_eq!(reader.read_bool(), Ok(true));
+    reader.read_fh().expect("the handle of the file");
+    assert_eq!(reader.read_bool(), Ok(true));
+    let words_before_length: Vec<u32> = (0..5).filter_map(|_| reader.read_u32().ok()).collect();
+    assert_eq!(words_before_length[0], 1);
+    assert_eq!(reader.read_u64(), Ok(0));
+    shared.folder.close();
+    fs::remove_dir_all(state_directory).expect("remove temp directory");
+}
+
+/// The arguments of a call that sets the length of `entry_id` alone.
+fn build_size_arguments(entry_id: u64, size: u32) -> XdrWriter {
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(entry_id);
+    for word in [0, 0, 0, 1, 0, size, 0, 0, 0] {
+        arguments.write_u32(word);
+    }
+    arguments
+}
+
 fn write_name_arguments(entry_name: &str) -> XdrWriter {
     let mut arguments = XdrWriter::new();
     arguments.write_fh(ROOT_ENTRY_ID);
@@ -304,13 +427,8 @@ fn a_request_of_an_abandoned_call_is_asked_again_and_changes_nothing() {
         NFS3ERR_JUKEBOX
     );
     abandon(size_mark(9));
-    let mut size_arguments = XdrWriter::new();
-    size_arguments.write_fh(9);
-    for word in [0, 0, 0, 1, 0, 12, 0, 0, 0] {
-        size_arguments.write_u32(word);
-    }
     assert_eq!(
-        read_call_status(&shared, 2, size_arguments),
+        read_call_status(&shared, 2, build_size_arguments(9, 12)),
         NFS3ERR_JUKEBOX
     );
     assert!(lock_replay_marks(&shared).is_empty());

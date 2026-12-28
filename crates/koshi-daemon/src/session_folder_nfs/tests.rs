@@ -250,3 +250,14 @@ fn a_lookup_that_waits_for_a_rename_holds_no_worker_of_the_connection() {
         held_rename,
     );
 }
+
+#[test]
+fn the_mounted_root_is_named_from_itself() {
+    let test_directory = tempfile::tempdir().expect("a test folder");
+    let shared = SharedServer::new(open_test_folder(test_directory.path()), 42);
+    let (folder_path_names, entry_name) = split_replay_path(&[]);
+    let root_descriptor =
+        open_replay_folder(test_directory.path(), folder_path_names).expect("the root opens");
+    set_present_mode(&shared, &root_descriptor, entry_name).expect("the root takes its own mode");
+    shared.folder.close();
+}

@@ -30,7 +30,8 @@ use crate::session_folder::{
     SessionFolder, SessionMachineChange, SessionMachineChangeKind, ROOT_ENTRY_ID,
 };
 use crate::session_folder_change_replay::{
-    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, to_c_name,
+    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, split_replay_path,
+    to_c_name,
 };
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
@@ -373,8 +374,8 @@ fn replay_change(
     shared: &SharedServer,
     change: &SessionMachineChange,
 ) -> io::Result<()> {
-    let folder_descriptor = open_replay_folder(mount_path, &change.folder_path_names)?;
-    let entry_name = &change.entry_name;
+    let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
+    let folder_descriptor = open_replay_folder(mount_path, folder_path_names)?;
     match &change.change_kind {
         SessionMachineChangeKind::ContentChanged
         | SessionMachineChangeKind::Created {
@@ -387,13 +388,13 @@ fn replay_change(
         SessionMachineChangeKind::Removed { last_attributes } => {
             let parent_entry_id = read_entry_status(&folder_descriptor, ".")?.st_ino;
             let entry_id = *folder
-                .assign_listed_entry_ids(parent_entry_id, std::slice::from_ref(entry_name))
+                .assign_listed_entry_ids(parent_entry_id, &[entry_name.to_string()])
                 .map_err(io::Error::other)?
                 .first()
                 .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
             let mark = ReplayMark::Delete {
                 parent_entry_id,
-                entry_name: entry_name.clone(),
+                entry_name: entry_name.to_string(),
                 entry_id,
                 last_attributes: last_attributes.clone(),
             };
@@ -649,7 +650,8 @@ impl NfsConnection {
 /// `connection`. A request that [`is_change_call`] names runs as
 /// [`ChangeThreads::run`] states. Every other request runs on its worker, which
 /// waits for no change of an entry. When it has to wait for one, it runs again
-/// as a change. A reply can pass the reply of an earlier request.
+/// as a change. A write and a commit edit the file after their last wait, so the
+/// edit takes place once. A reply can pass the reply of an earlier request.
 ///
 /// [`ChangeThreads::run`]: crate::session_folder_change_threads::ChangeThreads::run
 fn start_connection_workers(

@@ -26,10 +26,9 @@ const MAX_NOTED_PATH_COUNT: usize = 4096;
 /// event for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMachineChange {
-    /// The folder of the changed entry: names from a root.
-    pub folder_path_names: Vec<String>,
-    /// The stored name of the changed entry.
-    pub entry_name: String,
+    /// The path of the changed entry: names from a root. Empty for the root
+    /// folder.
+    pub path_names: Vec<String>,
     /// What changed.
     pub change_kind: SessionMachineChangeKind,
 }
@@ -51,28 +50,6 @@ pub enum SessionMachineChangeKind {
         /// The attributes that the folder showed last.
         last_attributes: FileServiceAttributes,
     },
-}
-
-impl SessionMachineChange {
-    /// A change of the entry at `path_names`. `None` for the root folder.
-    pub(crate) fn from_path_names(
-        path_names: &[String],
-        change_kind: SessionMachineChangeKind,
-    ) -> Option<Self> {
-        let (entry_name, folder_path_names) = path_names.split_last()?;
-        Some(Self {
-            folder_path_names: folder_path_names.to_vec(),
-            entry_name: entry_name.clone(),
-            change_kind,
-        })
-    }
-
-    /// The path of the changed entry: names from a root.
-    pub(crate) fn build_path_names(&self) -> Vec<String> {
-        let mut path_names = self.folder_path_names.clone();
-        path_names.push(self.entry_name.clone());
-        path_names
-    }
 }
 
 /// The way of a change to the thread that raises the change events.
@@ -119,12 +96,15 @@ impl ChangeEvents {
             self.send_change(change);
             return;
         };
-        let path_names = change.build_path_names();
-        if self.saved_version_by_path.get(&path_names) == Some(&file_version) {
+        if self.saved_version_by_path.get(&change.path_names) == Some(&file_version) {
             return;
         }
         if has_unsent_edit {
-            insert_bounded(&mut self.held_version_by_path, path_names, file_version);
+            insert_bounded(
+                &mut self.held_version_by_path,
+                change.path_names,
+                file_version,
+            );
             return;
         }
         self.send_change(change);
@@ -165,12 +145,10 @@ impl ChangeEvents {
     }
 
     fn send_content_change(&self, path_names: &[String]) {
-        if let Some(change) = SessionMachineChange::from_path_names(
-            path_names,
-            SessionMachineChangeKind::ContentChanged,
-        ) {
-            self.send_change(change);
-        }
+        self.send_change(SessionMachineChange {
+            path_names: path_names.to_vec(),
+            change_kind: SessionMachineChangeKind::ContentChanged,
+        });
     }
 }
 

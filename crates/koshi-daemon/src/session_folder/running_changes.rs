@@ -189,7 +189,9 @@ thread_local! {
 
 /// Run `request` on this thread. Each wait for a change of a session folder
 /// that it makes ends at once with [`ChangeWait::Refused`]. Returns the answer
-/// of `request`, or `None` when a wait was refused.
+/// of `request`, or `None` when a wait was refused. The caller runs a refused
+/// request again, so a request changes a file only after its last wait. A run
+/// inside another one leaves the answer of the outer run as it is.
 ///
 /// Example: `notes.txt` is being renamed to `papers.txt`. A lookup of
 /// `papers.txt` in `request` gives `OutboxEntrySending` at once, and the call

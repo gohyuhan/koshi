@@ -10,8 +10,7 @@ fn make_change_events() -> (ChangeEvents, Arc<ChangeQueue>) {
 
 fn make_change(change_kind: SessionMachineChangeKind) -> SessionMachineChange {
     SessionMachineChange {
-        folder_path_names: vec!["srv".to_string()],
-        entry_name: "notes.md".to_string(),
+        path_names: notes_path_names(),
         change_kind,
     }
 }

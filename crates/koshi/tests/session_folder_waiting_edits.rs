@@ -827,17 +827,15 @@ fn assert_next_changes(
     let subject_path_names = path_names_of(&edited_folder.subject_folder);
     let mut previous_change: Option<SessionMachineChange> = None;
     for (changed_path, change_kind) in expected_changes {
-        let mut path_names = path_names_of(changed_path);
-        let entry_name = path_names.pop().expect("a changed entry has a name");
         let change = loop {
             let change = change_receiver
                 .recv_timeout(WAIT_DURATION)
                 .expect("the folder sends the change");
             let is_subject_attributes_change = change.change_kind
                 == SessionMachineChangeKind::AttributesChanged
-                && subject_path_names.split_last()
-                    == Some((&change.entry_name, change.folder_path_names.as_slice()));
-            if change.folder_path_names.starts_with(&home_path_names)
+                && change.path_names == subject_path_names;
+            if change.path_names.starts_with(&home_path_names)
+                && change.path_names != home_path_names
                 && previous_change.as_ref() != Some(&change)
                 && !is_subject_attributes_change
                 && !matches!(change.change_kind, SessionMachineChangeKind::Removed { .. })
@@ -849,8 +847,7 @@ fn assert_next_changes(
         assert_eq!(
             change,
             SessionMachineChange {
-                folder_path_names: path_names,
-                entry_name,
+                path_names: path_names_of(changed_path),
                 change_kind: change_kind.clone(),
             }
         );

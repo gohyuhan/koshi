@@ -13,6 +13,7 @@ use koshi_ipc::file_service::{
     CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
 };
 
+use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::{FoundEntry, SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
 use crate::session_folder_change_threads::ChangeThreads;
 
@@ -516,6 +517,19 @@ fn handle_nfs_call(
                 writer.write_wcc(None, None);
                 return Some(writer.into_bytes());
             }
+            let new_unix_mode = sattr.mode.filter(|_| mode_request.is_none());
+            let new_size = sattr.size.filter(|_| size_request.is_none());
+            let has_time_change =
+                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
+            let is_replayed_call = (mode_request.is_some() || size_request.is_some())
+                && new_unix_mode.is_none()
+                && new_size.is_none()
+                && !has_time_change
+                && !sattr.has_unsupported_attribute();
+            if is_replayed_call {
+                write_changed_attributes(&mut writer, folder, entry_id, None);
+                return Some(writer.into_bytes());
+            }
             let before_attributes = match read_attributes(folder, entry_id) {
                 Ok(attributes) => attributes,
                 Err(status) => {
@@ -537,37 +551,26 @@ fn handle_nfs_call(
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
             }
-            let has_time_change =
-                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
             if has_time_change {
                 writer.write_u32(NFS3ERR_NOTSUPP);
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
             }
-            if let Some(unix_mode) = sattr.mode.filter(|_| mode_request.is_none()) {
+            if let Some(unix_mode) = new_unix_mode {
                 if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, send_wait_limit) {
                     writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(Some(&before_attributes), None);
                     return Some(writer.into_bytes());
                 }
             }
-            if let Some(new_size) = sattr.size.filter(|_| size_request.is_none()) {
+            if let Some(new_size) = new_size {
                 if let Err(error) = folder.truncate_file(entry_id, new_size) {
                     writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(Some(&before_attributes), None);
                     return Some(writer.into_bytes());
                 }
             }
-            match read_attributes(folder, entry_id) {
-                Ok(attributes) => {
-                    writer.write_u32(NFS3_OK);
-                    writer.write_wcc(Some(&before_attributes), Some((entry_id, &attributes)));
-                }
-                Err(status) => {
-                    writer.write_u32(status);
-                    writer.write_wcc(Some(&before_attributes), None);
-                }
-            }
+            write_changed_attributes(&mut writer, folder, entry_id, Some(&before_attributes));
             Some(writer.into_bytes())
         }
         3 => {
@@ -689,32 +692,27 @@ fn handle_nfs_call(
             let stable_how = reader.read_u32().ok()?;
             let data_bytes = reader.read_opaque().ok()?;
             let mut writer = XdrWriter::new();
-            let before_attributes = read_attributes(folder, entry_id).ok();
+            let before_attributes = read_optional_attributes(folder, entry_id);
             if stable_how > 2 {
                 writer.write_u32(NFS3ERR_INVAL);
                 writer.write_wcc(before_attributes.as_ref(), None);
                 return Some(writer.into_bytes());
             }
-            match folder.write_file_range(entry_id, offset, &data_bytes) {
+            let write_result = if stable_how == 0 {
+                folder.write_file_range(entry_id, offset, &data_bytes)
+            } else {
+                folder.write_and_sync_file_range(entry_id, offset, &data_bytes)
+            };
+            match write_result {
                 Ok(()) => {
-                    let committed_level = if stable_how == 0 { 0 } else { stable_how };
-                    if stable_how != 0 {
-                        if let Err(error) = folder.sync_file(entry_id) {
-                            writer.write_u32(session_folder_error_status(&error));
-                            writer.write_wcc(before_attributes.as_ref(), None);
-                            return Some(writer.into_bytes());
-                        }
-                    }
-                    let after_attributes = read_attributes(folder, entry_id).ok();
-                    writer.write_u32(NFS3_OK);
-                    writer.write_wcc(
+                    write_changed_attributes(
+                        &mut writer,
+                        folder,
+                        entry_id,
                         before_attributes.as_ref(),
-                        after_attributes
-                            .as_ref()
-                            .map(|attributes| (entry_id, attributes)),
                     );
                     writer.write_u32(data_bytes.len() as u32);
-                    writer.write_u32(committed_level);
+                    writer.write_u32(stable_how);
                     writer.write_u64(shared.write_verifier);
                 }
                 Err(error) => {
@@ -740,7 +738,7 @@ fn handle_nfs_call(
             };
             let unix_mode = sattr.mode.unwrap_or(0o644);
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let existing = lookup_child(folder, parent_entry_id, &entry_name);
             let mut reused_entry = None;
             match create_how {
@@ -805,7 +803,7 @@ fn handle_nfs_call(
                 },
                 _ => return None,
             }
-            if let Some(found) = reused_entry {
+            if let Some(mut found) = reused_entry {
                 if create_how == 0 {
                     if let Some(new_size) = sattr.size {
                         if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
@@ -816,23 +814,22 @@ fn handle_nfs_call(
                             );
                             return Some(writer.into_bytes());
                         }
+                        found.attributes.file_length_bytes = new_size;
                     }
                 }
-                let child_attributes =
-                    read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
                 write_create_success(
                     &mut writer,
                     folder,
                     parent_entry_id,
                     parent_before.as_ref(),
                     found.entry_id,
-                    &child_attributes,
+                    &found.attributes,
                 );
                 return Some(writer.into_bytes());
             }
             let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
             match create_result {
-                Ok(found) => {
+                Ok(mut found) => {
                     if create_how == 2 {
                         let verifier = exclusive_verifier.unwrap_or(0);
                         if folder
@@ -852,16 +849,15 @@ fn handle_nfs_call(
                             );
                             return Some(writer.into_bytes());
                         }
+                        found.attributes.file_length_bytes = new_size;
                     }
-                    let child_attributes =
-                        read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
                     write_create_success(
                         &mut writer,
                         folder,
                         parent_entry_id,
                         parent_before.as_ref(),
                         found.entry_id,
-                        &child_attributes,
+                        &found.attributes,
                     );
                 }
                 Err(error) => {
@@ -880,7 +876,7 @@ fn handle_nfs_call(
             let sattr = reader.read_sattr3().ok()?;
             let unix_mode = sattr.mode.unwrap_or(0o755);
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let create_result = folder.create_folder(parent_entry_id, &entry_name, unix_mode);
             match create_result {
                 Ok(found) => write_create_success(
@@ -914,7 +910,7 @@ fn handle_nfs_call(
                 }
             };
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let create_result = folder.create_link(parent_entry_id, &entry_name, &link_target);
             match create_result {
                 Ok(found) => write_create_success(
@@ -945,20 +941,16 @@ fn handle_nfs_call(
                 writer.write_wcc(None, None);
                 return Some(writer.into_bytes());
             }
-            let before_attributes = read_attributes(folder, parent_entry_id).ok();
+            let before_attributes = read_optional_attributes(folder, parent_entry_id);
             let child = lookup_child(folder, parent_entry_id, &entry_name);
             match child {
                 Ok(found) => match folder.delete_entry(found.entry_id, send_wait_limit) {
-                    Ok(()) => {
-                        let after_attributes = read_attributes(folder, parent_entry_id).ok();
-                        writer.write_u32(NFS3_OK);
-                        writer.write_wcc(
-                            before_attributes.as_ref(),
-                            after_attributes
-                                .as_ref()
-                                .map(|attributes| (parent_entry_id, attributes)),
-                        );
-                    }
+                    Ok(()) => write_changed_attributes(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        before_attributes.as_ref(),
+                    ),
                     Err(error) => {
                         writer.write_u32(session_folder_error_status(&error));
                         writer.write_wcc(before_attributes.as_ref(), None);
@@ -992,8 +984,8 @@ fn handle_nfs_call(
                 writer.write_wcc(None, None);
                 return Some(writer.into_bytes());
             }
-            let old_before = read_attributes(folder, old_parent_entry_id).ok();
-            let new_before = read_attributes(folder, new_parent_entry_id).ok();
+            let old_before = read_optional_attributes(folder, old_parent_entry_id);
+            let new_before = read_optional_attributes(folder, new_parent_entry_id);
             match lookup_child(folder, old_parent_entry_id, &old_entry_name) {
                 Ok(found) => {
                     match folder.rename_entry(
@@ -1003,8 +995,8 @@ fn handle_nfs_call(
                         send_wait_limit,
                     ) {
                         Ok(_) => {
-                            let old_after = read_attributes(folder, old_parent_entry_id).ok();
-                            let new_after = read_attributes(folder, new_parent_entry_id).ok();
+                            let old_after = read_optional_attributes(folder, old_parent_entry_id);
+                            let new_after = read_optional_attributes(folder, new_parent_entry_id);
                             writer.write_u32(NFS3_OK);
                             writer.write_wcc(
                                 old_before.as_ref(),
@@ -1039,8 +1031,8 @@ fn handle_nfs_call(
             let parent_entry_id = reader.read_fh().ok()?;
             let _entry_name = reader.read_string().ok()?;
             let mut writer = XdrWriter::new();
-            let file_attributes = read_attributes(folder, file_entry_id).ok();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let file_attributes = read_optional_attributes(folder, file_entry_id);
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             writer.write_u32(NFS3ERR_NOTSUPP);
             writer.write_post_op_attr(file_entry_id, file_attributes.as_ref());
             writer.write_wcc(parent_before.as_ref(), None);
@@ -1197,17 +1189,10 @@ fn handle_nfs_call(
             let _count = reader.read_u32().ok()?;
             let mut writer = XdrWriter::new();
             match folder.sync_file(entry_id) {
-                Ok(()) => match read_attributes(folder, entry_id) {
-                    Ok(attributes) => {
-                        writer.write_u32(NFS3_OK);
-                        writer.write_wcc(None, Some((entry_id, &attributes)));
-                        writer.write_u64(shared.write_verifier);
-                    }
-                    Err(status) => {
-                        writer.write_u32(status);
-                        writer.write_wcc(None, None);
-                    }
-                },
+                Ok(()) => {
+                    write_changed_attributes(&mut writer, folder, entry_id, None);
+                    writer.write_u64(shared.write_verifier);
+                }
                 Err(error) => {
                     writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(None, None);
@@ -1227,7 +1212,7 @@ fn write_create_success(
     entry_id: u64,
     child_attributes: &FileServiceAttributes,
 ) {
-    let parent_after = read_attributes(folder, parent_entry_id).ok();
+    let parent_after = read_optional_attributes(folder, parent_entry_id);
     writer.write_u32(NFS3_OK);
     writer.write_post_op_fh(Some(entry_id));
     writer.write_post_op_attr(entry_id, Some(child_attributes));
@@ -1252,6 +1237,34 @@ fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceA
     folder
         .read_entry_attributes(entry_id)
         .map_err(|error| session_folder_error_status(&error))
+}
+
+/// The attributes of `entry_id` that a reply can leave out. This read waits for
+/// no change of an entry, and its request does not run again for it. `None` for
+/// an entry that a running change moves, and for one that does not read.
+fn read_optional_attributes(
+    folder: &SessionFolder,
+    entry_id: u64,
+) -> Option<FileServiceAttributes> {
+    run_without_change_wait(|| folder.read_entry_attributes(entry_id))?.ok()
+}
+
+/// Write `NFS3_OK` for a change of `entry_id` that took place, with the
+/// attributes before it and the present ones.
+fn write_changed_attributes(
+    writer: &mut XdrWriter,
+    folder: &SessionFolder,
+    entry_id: u64,
+    before_attributes: Option<&FileServiceAttributes>,
+) {
+    let after_attributes = read_optional_attributes(folder, entry_id);
+    writer.write_u32(NFS3_OK);
+    writer.write_wcc(
+        before_attributes,
+        after_attributes
+            .as_ref()
+            .map(|attributes| (entry_id, attributes)),
+    );
 }
 
 /// The attributes of `entry_id` as the system sees them: the last ones of an
@@ -1648,10 +1661,10 @@ impl XdrWriter {
     }
 
     fn write_post_op_attr_for_entry(&mut self, folder: &SessionFolder, entry_id: u64) {
-        match read_attributes(folder, entry_id) {
-            Ok(attributes) => self.write_post_op_attr(entry_id, Some(&attributes)),
-            Err(_) => self.write_post_op_attr(entry_id, None),
-        }
+        self.write_post_op_attr(
+            entry_id,
+            read_optional_attributes(folder, entry_id).as_ref(),
+        );
     }
 
     fn write_wcc(

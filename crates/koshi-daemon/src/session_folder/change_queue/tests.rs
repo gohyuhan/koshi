@@ -1,15 +1,15 @@
 //! Tests for the queue of the changes on the session machine: which changes
-//! join, the most that wait, the rescan after a dropped change, and the end.
+//! join, the most that wait, the changes after a dropped one, and the end.
 
 use std::time::Duration;
 
-use koshi_ipc::file_service::{FileServiceAttributes, FileServiceEntry, FolderWatchState};
-use koshi_link::file_service_client::ListedFolder;
+use koshi_ipc::file_service::{FileEntryKind, FileServiceAttributes};
 
+use super::super::id_table::ROOT_ENTRY_ID;
 use super::*;
 
 impl ChangeQueue {
-    /// Take every change that waits, with no rescan.
+    /// Take every change that waits, with none for a dropped one.
     pub(crate) fn take_waiting_changes(&self) -> Vec<SessionMachineChange> {
         let mut queued_changes = lock(&self.queued_changes);
         std::iter::from_fn(|| queued_changes.take_first_change()).collect()
@@ -47,37 +47,47 @@ fn make_removed(file_version: &str) -> SessionMachineChangeKind {
 }
 
 fn make_change(path_text: &str, change_kind: SessionMachineChangeKind) -> SessionMachineChange {
-    SessionMachineChange::from_path_names(&split_path(path_text), change_kind)
-        .expect("the path is no root")
+    SessionMachineChange {
+        path_names: split_path(path_text),
+        change_kind,
+    }
 }
 
-/// Entries kept for each folder of `folders`: its path, and the name and the
-/// kind of each entry.
-fn make_kept_entries(folders: &[(&str, &[(&str, FileEntryKind)])]) -> Mutex<KeptEntries> {
-    let mut kept_entries = KeptEntries::new();
-    kept_entries.set_current_connection_generation(1);
-    let listed_folders: Vec<ListedFolder> = folders
-        .iter()
-        .zip(1..)
-        .map(|((path_text, entries), watch_number)| ListedFolder {
-            folder_path_names: split_path(path_text),
-            entries: entries
-                .iter()
-                .map(|(entry_name, entry_kind)| FileServiceEntry {
-                    entry_name: (*entry_name).to_string(),
-                    attributes: make_attributes(*entry_kind, "v1"),
-                })
-                .collect(),
-            unrepresentable_entry_names: Vec::new(),
-            folder: FolderWatchState {
-                folder_attributes: make_attributes(FileEntryKind::Directory, "v1"),
-                change_watch_number: Some(watch_number),
-            },
-        })
-        .collect();
-    let started = kept_entries.read_stamp();
-    kept_entries.store_listing_answer(&listed_folders, 1, started);
-    Mutex::new(kept_entries)
+/// A table with an id for each entry of `path_texts`.
+fn make_id_table(path_texts: &[&str]) -> Mutex<IdTable> {
+    let table_folder = tempfile::tempdir().expect("the temp folder makes");
+    let mut id_table = IdTable::open(&table_folder.path().join("ids")).expect("the id table opens");
+    for path_text in path_texts {
+        split_path(path_text)
+            .iter()
+            .fold(ROOT_ENTRY_ID, |parent_entry_id, entry_name| {
+                id_table.assign_entry_id(parent_entry_id, entry_name)
+            });
+    }
+    Mutex::new(id_table)
+}
+
+/// Check that `change_queue` gives `expected_changes` next, each one a path and
+/// what changed there.
+fn assert_next_changes(
+    change_queue: &ChangeQueue,
+    id_table: &Mutex<IdTable>,
+    expected_changes: &[(&str, SessionMachineChangeKind)],
+) {
+    for (path_text, change_kind) in expected_changes {
+        assert_eq!(
+            change_queue.wait_for_next_change(id_table),
+            Some(make_change(path_text, change_kind.clone()))
+        );
+    }
+}
+
+/// Check that `change_queue` has no change to give.
+fn assert_no_change_left(change_queue: &ChangeQueue) {
+    let mut queued_changes = lock(&change_queue.queued_changes);
+    assert_eq!(queued_changes.take_first_change(), None);
+    assert_eq!(queued_changes.take_rescanned_change(), None);
+    assert!(queued_changes.dropped_change_folders.is_empty());
 }
 
 /// Fill `change_queue` with changes of files in the folder `full`.
@@ -185,119 +195,118 @@ fn the_changes_of_other_paths_keep_the_order_of_their_first_change() {
 }
 
 #[test]
-fn a_full_queue_drops_a_change_of_a_new_path_and_rescans_the_folder_of_every_dropped_one() {
+fn a_full_queue_tells_the_apps_of_the_folder_of_each_dropped_change_and_of_its_known_entries() {
+    use SessionMachineChangeKind::{AttributesChanged, ContentChanged};
     let change_queue = ChangeQueue::default();
-    let kept_entries = make_kept_entries(&[
-        ("srv", &[("docs", FileEntryKind::Directory)]),
-        ("srv/docs", &[("notes.md", FileEntryKind::RegularFile)]),
-        ("srv2", &[("other.md", FileEntryKind::RegularFile)]),
+    let id_table = make_id_table(&[
+        "srv/docs/notes.md",
+        "srv/docs/drafts/a.md",
+        "srv/docs/.DS_Store",
+        "srv/other/b.md",
     ]);
     fill_queue(&change_queue);
-    assert!(lock(&change_queue.queued_changes).rescan.is_none());
 
     change_queue.push_change(make_change("full/0", make_removed("v1")));
-    change_queue.push_change(make_change(
-        "full/1",
-        SessionMachineChangeKind::AttributesChanged,
-    ));
-    assert!(lock(&change_queue.queued_changes).rescan.is_none());
-    for path_text in ["srv/docs/notes.md", "srv/logs/today.log"] {
-        change_queue.push_change(make_change(
-            path_text,
-            SessionMachineChangeKind::ContentChanged,
-        ));
+    change_queue.push_change(make_change("full/1", AttributesChanged));
+    assert!(lock(&change_queue.queued_changes)
+        .dropped_change_folders
+        .is_empty());
+    for path_text in [
+        "srv/docs/notes.md",
+        "srv/docs/new.md",
+        "home/unknown/c.md",
+        "top.txt",
+    ] {
+        change_queue.push_change(make_change(path_text, ContentChanged));
     }
-    assert_eq!(
-        lock(&change_queue.queued_changes).change_by_number.len(),
-        MAX_QUEUED_PATH_CHANGE_COUNT
-    );
 
     for _ in 0..MAX_QUEUED_PATH_CHANGE_COUNT {
         let change = change_queue
-            .wait_for_next_change(&kept_entries)
+            .wait_for_next_change(&id_table)
             .expect("a change waits");
-        assert_eq!(change.folder_path_names, ["full"]);
+        assert_eq!(change.path_names[0], "full");
     }
-    for (path_text, change_kind) in [
-        ("srv", SessionMachineChangeKind::AttributesChanged),
-        ("srv/docs", SessionMachineChangeKind::AttributesChanged),
-        ("srv/docs", SessionMachineChangeKind::AttributesChanged),
-        (
-            "srv/docs/notes.md",
-            SessionMachineChangeKind::ContentChanged,
-        ),
-    ] {
-        assert_eq!(
-            change_queue.wait_for_next_change(&kept_entries),
-            Some(make_change(path_text, change_kind))
-        );
-    }
-    let ended_rescan = lock(&change_queue.queued_changes)
-        .rescan
-        .take()
-        .expect("the rescan waits for its next step");
-    assert!(take_rescan_step(ended_rescan, &lock(&kept_entries)).is_none());
-}
-
-#[test]
-fn a_change_that_waits_comes_before_the_rest_of_a_rescan() {
-    let change_queue = ChangeQueue::default();
-    let kept_entries = make_kept_entries(&[(
-        "",
+    assert_next_changes(
+        &change_queue,
+        &id_table,
         &[
-            ("home", FileEntryKind::Directory),
-            ("srv", FileEntryKind::Directory),
+            ("", AttributesChanged),
+            ("srv", ContentChanged),
+            ("home/unknown", AttributesChanged),
+            ("srv/docs", AttributesChanged),
+            ("srv/docs/drafts", ContentChanged),
+            ("srv/docs/notes.md", ContentChanged),
         ],
-    )]);
-    lock(&change_queue.queued_changes).widen_rescan(split_path("srv"));
-    lock(&change_queue.queued_changes).widen_rescan(split_path("home"));
-    let home_change = make_change("home", SessionMachineChangeKind::AttributesChanged);
-    let srv_change = make_change("srv", SessionMachineChangeKind::AttributesChanged);
-    let new_change = make_change("srv/a", make_created(FileEntryKind::RegularFile));
-
-    assert_eq!(
-        change_queue.wait_for_next_change(&kept_entries),
-        Some(home_change)
     );
-    change_queue.push_change(new_change.clone());
-    assert_eq!(
-        change_queue.wait_for_next_change(&kept_entries),
-        Some(new_change)
-    );
-    assert_eq!(
-        change_queue.wait_for_next_change(&kept_entries),
-        Some(srv_change)
-    );
+    assert_no_change_left(&change_queue);
 }
 
 #[test]
-fn a_change_that_is_dropped_during_a_rescan_step_starts_the_rescan_again_over_both_folders() {
-    let mut queued_changes = QueuedChanges::default();
-    let stepped_rescan = Rescan {
-        folder_path_names: split_path("srv/docs"),
-        last_position: Some(KeptPosition {
-            folder_path_names: split_path("srv/docs"),
-            entry_name: Some("notes.md".to_string()),
-        }),
-    };
-    queued_changes.widen_rescan(split_path("srv/logs"));
-    queued_changes.resume_rescan(stepped_rescan);
+fn a_change_that_waits_comes_before_the_changes_for_a_dropped_one() {
+    use SessionMachineChangeKind::{AttributesChanged, ContentChanged};
+    let change_queue = ChangeQueue::default();
+    let id_table = make_id_table(&["srv/a.md"]);
+    lock(&change_queue.queued_changes).keep_folder_of_dropped_change(split_path("srv/a.md"));
 
-    let rescan = queued_changes.rescan.expect("a rescan waits");
-    assert_eq!(rescan.folder_path_names, split_path("srv"));
-    assert_eq!(rescan.last_position, None);
+    assert_next_changes(&change_queue, &id_table, &[("srv", AttributesChanged)]);
+    change_queue.push_change(make_change("home/b.md", ContentChanged));
+    assert_next_changes(
+        &change_queue,
+        &id_table,
+        &[("home/b.md", ContentChanged), ("srv/a.md", ContentChanged)],
+    );
+    assert_no_change_left(&change_queue);
+}
+
+#[test]
+fn a_change_that_is_dropped_while_its_folder_is_given_gives_the_folder_again() {
+    use SessionMachineChangeKind::{AttributesChanged, ContentChanged};
+    let change_queue = ChangeQueue::default();
+    let id_table = make_id_table(&["srv/a.md"]);
+    let drop_change = || {
+        lock(&change_queue.queued_changes).keep_folder_of_dropped_change(split_path("srv/a.md"));
+    };
+    drop_change();
+    assert_next_changes(&change_queue, &id_table, &[("srv", AttributesChanged)]);
+    drop_change();
+    assert_next_changes(
+        &change_queue,
+        &id_table,
+        &[
+            ("srv/a.md", ContentChanged),
+            ("srv", AttributesChanged),
+            ("srv/a.md", ContentChanged),
+        ],
+    );
+    assert_no_change_left(&change_queue);
+}
+
+#[test]
+fn the_folders_of_dropped_changes_stay_bounded() {
+    let mut queued_changes = QueuedChanges {
+        dropped_change_folders: (0..MAX_DROPPED_CHANGE_FOLDER_COUNT)
+            .map(|folder_index| vec![format!("{folder_index:07}")])
+            .collect(),
+        ..QueuedChanges::default()
+    };
+    queued_changes.keep_folder_of_dropped_change(split_path("srv/a.md"));
+    queued_changes.keep_folder_of_dropped_change(split_path("0000000/a.md"));
+    assert_eq!(
+        queued_changes.dropped_change_folders.len(),
+        MAX_DROPPED_CHANGE_FOLDER_COUNT
+    );
 }
 
 #[test]
 fn a_wait_ends_with_the_next_change_and_with_the_close() {
     let change_queue = ChangeQueue::default();
-    let kept_entries = make_kept_entries(&[]);
+    let id_table = make_id_table(&[]);
     let (change_sender, change_receiver) = std::sync::mpsc::channel();
     let change = make_change("srv/notes.md", SessionMachineChangeKind::ContentChanged);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for _ in 0..2 {
-                let _ = change_sender.send(change_queue.wait_for_next_change(&kept_entries));
+                let _ = change_sender.send(change_queue.wait_for_next_change(&id_table));
             }
         });
         let receive_next = || change_receiver.recv_timeout(Duration::from_secs(20));
@@ -311,14 +320,14 @@ fn a_wait_ends_with_the_next_change_and_with_the_close() {
 #[test]
 fn a_closed_queue_holds_no_change() {
     let change_queue = ChangeQueue::default();
-    let kept_entries = make_kept_entries(&[("srv", &[])]);
+    let id_table = make_id_table(&["srv/notes.md"]);
     let change = make_change("srv/notes.md", SessionMachineChangeKind::ContentChanged);
     change_queue.push_change(change.clone());
-    lock(&change_queue.queued_changes).widen_rescan(split_path("srv"));
+    lock(&change_queue.queued_changes).keep_folder_of_dropped_change(split_path("srv/a.md"));
 
     change_queue.close();
     change_queue.push_change(change);
 
-    assert_eq!(change_queue.wait_for_next_change(&kept_entries), None);
-    assert_eq!(change_queue.take_waiting_changes(), []);
+    assert_eq!(change_queue.wait_for_next_change(&id_table), None);
+    assert_no_change_left(&change_queue);
 }

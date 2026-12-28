@@ -54,6 +54,49 @@ fn replay_keeps_a_parent_newer_than_its_last_appended_child() {
 }
 
 #[test]
+fn a_folder_lists_the_names_with_an_id_that_stand_directly_in_it() {
+    let mut test_table = open_test_table();
+    let folder_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "src");
+    let nested_folder_id = test_table.table.assign_entry_id(folder_id, "net");
+    test_table.table.assign_entry_id(folder_id, "main.rs");
+    let file_id = test_table.table.assign_entry_id(nested_folder_id, "tcp.rs");
+    let split_path = |path_text: &str| -> Vec<String> {
+        path_text
+            .split_terminator('/')
+            .map(str::to_string)
+            .collect()
+    };
+
+    for (path_text, expected_names) in [
+        ("", vec!["src"]),
+        ("src", vec!["main.rs", "net"]),
+        ("src/net", vec!["tcp.rs"]),
+        ("src/main.rs", vec![]),
+        ("home", vec![]),
+    ] {
+        assert_eq!(
+            test_table.table.list_entry_names(&split_path(path_text)),
+            expected_names,
+            "{path_text}"
+        );
+    }
+    for (path_text, expected_id) in [
+        ("", Some(ROOT_ENTRY_ID)),
+        ("src/net/tcp.rs", Some(file_id)),
+        ("src/net/udp.rs", None),
+        ("home/net", None),
+    ] {
+        assert_eq!(
+            test_table
+                .table
+                .find_entry_id_by_path(&split_path(path_text)),
+            expected_id,
+            "{path_text}"
+        );
+    }
+}
+
+#[test]
 fn path_of_id_walks_parents_to_root() {
     let mut test_table = open_test_table();
     let folder_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "src");

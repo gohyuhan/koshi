@@ -2902,6 +2902,43 @@ impl SessionFolder {
             .expect("the edit lands");
     }
 
+    /// A folder whose file `notes.txt` has the unfinished edit `Abbb` while its
+    /// rename to `renamed.txt` runs. Desk moved the file already, so a read of
+    /// its attributes has to wait for the rename. Hands back what keeps that
+    /// state, the folder and the entry id of the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_with_edited_test_file_in_rename(
+        state_directory: &Path,
+    ) -> (impl Sized, Arc<SessionFolder>, u64) {
+        let fake_desk = spawn_fake_desk_with_files(&["renamed.txt"]);
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        let file_entry_id = assign_root_entry_id(&folder, "notes.txt");
+        folder
+            .shared
+            .spool
+            .write(
+                &["notes.txt".to_string()],
+                "version-1",
+                4,
+                Some(0o644),
+                0,
+                b"A",
+            )
+            .expect("the edit lands");
+        let held_rename = folder.hold_test_rename("notes.txt", "renamed.txt");
+        ((held_rename, fake_desk), folder, file_entry_id)
+    }
+
+    /// The length that the unfinished edit of `notes.txt` gives the file. `None`
+    /// with no such edit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn read_unfinished_test_edit_length(&self) -> Option<u64> {
+        self.shared
+            .spool
+            .describe(&["notes.txt".to_string()])
+            .map(|unfinished_edit| unfinished_edit.logical_length_bytes)
+    }
+
     /// A folder whose file `notes.txt` has 4 bytes, and loses its last 2 bytes
     /// during each read. Hands back the desk that serves it, the folder and the
     /// entry id of the file.
@@ -3040,10 +3077,17 @@ fn a_mode_change_keeps_the_cached_bytes_that_a_waiting_edit_needs() {
         &OutboxEntryState::ChangedOnDesk,
     );
 
-    folder
-        .set_unix_mode(entry_id, 0o600, None)
+    let shown_attributes = folder
+        .set_unix_mode(entry_id, 0o700, None)
         .expect("the mode is set");
 
+    assert_eq!(
+        shown_attributes,
+        FileServiceAttributes {
+            unix_mode: 0o600,
+            ..make_file_attributes("version-2", 4, "")
+        }
+    );
     assert_eq!(
         read_edit_base_version(&folder, &path_names).as_deref(),
         Some("version-2")
@@ -3603,7 +3647,7 @@ fn work_on_another_file_does_not_wait_for_a_change() {
                 .map(|_| ())
         },
         |folder, entry_id| folder.delete_entry(entry_id, None),
-        |folder, entry_id| folder.set_unix_mode(entry_id, 0o600, None),
+        |folder, entry_id| folder.set_unix_mode(entry_id, 0o600, None).map(|_| ()),
     ];
     for held_change in held_changes {
         let state_directory = tempfile::tempdir().expect("the temp folder makes");
@@ -3747,6 +3791,41 @@ fn a_name_in_a_running_rename_answers_after_it_and_keeps_its_id() {
 }
 
 #[test]
+fn a_write_with_a_sync_gives_the_outbox_the_unfinished_edit_and_its_own_bytes() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder
+        .write_file_range(entry_id, 0, b"WX")
+        .expect("the write lands");
+    assert_eq!(folder.list_outbox_entries(), Vec::new());
+
+    folder
+        .write_and_sync_file_range(entry_id, 2, b"YZ")
+        .expect("the write lands");
+
+    assert!(folder
+        .shared
+        .spool
+        .describe(&["notes.txt".to_string()])
+        .is_none());
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, ["notes.txt"]);
+    assert_eq!(
+        outbox_entries[0].outbox_state,
+        OutboxEntryState::WaitingToSend
+    );
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the edit reads");
+    assert_eq!(read_bytes, b"WXYZ");
+    folder.close();
+}
+
+#[test]
 fn a_list_and_a_create_wait_for_a_rename_of_a_name_that_they_use() {
     type WaitingRequest = fn(&SessionFolder);
     let waiting_requests: [WaitingRequest; 2] = [
@@ -3803,7 +3882,7 @@ fn the_edit_base_change_count_takes_the_changes_of_the_spool_and_of_the_outbox()
 #[test]
 fn a_request_without_a_free_change_thread_ends_during_the_change_that_it_needs() {
     type BlockedRequest = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
-    let blocked_requests: [(&str, BlockedRequest); 6] = [
+    let blocked_requests: [(&str, BlockedRequest); 7] = [
         ("lookup", |folder, _| {
             folder
                 .lookup_entry(ROOT_ENTRY_ID, "renamed.txt")
@@ -3819,6 +3898,9 @@ fn a_request_without_a_free_change_thread_ends_during_the_change_that_it_needs()
         }),
         ("write", |folder, replaced_id| {
             folder.write_file_range(replaced_id, 0, b"WXYZ")
+        }),
+        ("write and sync", |folder, replaced_id| {
+            folder.write_and_sync_file_range(replaced_id, 0, b"WXYZ")
         }),
         ("truncate", |folder, replaced_id| {
             folder.truncate_file(replaced_id, 0)

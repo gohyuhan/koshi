@@ -32,7 +32,8 @@ use crate::session_folder::{
     FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
 };
 use crate::session_folder_change_replay::{
-    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, to_c_name,
+    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, split_replay_path,
+    to_c_name,
 };
 use crate::session_folder_change_threads::ChangeThreads;
 
@@ -420,7 +421,7 @@ fn run_watch_loop(
     let thread_id = unsafe { libc::gettid() } as u32;
     change_replay.thread_id.store(thread_id, Ordering::SeqCst);
     while let Some(change) = folder.wait_for_next_change() {
-        if let Some(entry_id) = folder.known_entry_id_for_path(&change.build_path_names()) {
+        if let Some(entry_id) = folder.known_entry_id_for_path(&change.path_names) {
             let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
         }
         if let Err(replay_error) = replay_change(folder, mount_path, change_replay, &change) {
@@ -443,12 +444,12 @@ fn replay_change(
     change_replay: &ChangeReplay,
     change: &SessionMachineChange,
 ) -> io::Result<()> {
-    let folder_descriptor = open_replay_folder(mount_path, &change.folder_path_names)?;
-    let entry_name = &change.entry_name;
+    let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
+    let folder_descriptor = open_replay_folder(mount_path, folder_path_names)?;
     let build_replayed_entry = |shown_entry| -> io::Result<ReplayedEntry> {
         Ok(ReplayedEntry {
             parent_entry_id: read_entry_metadata(&folder_descriptor)?.ino(),
-            entry_name: entry_name.clone(),
+            entry_name: entry_name.to_string(),
             shown_entry,
         })
     };
@@ -475,10 +476,7 @@ fn replay_change(
         SessionMachineChangeKind::Removed { last_attributes } => {
             let mut replayed_entry = build_replayed_entry(None)?;
             let entry_id = *folder
-                .assign_listed_entry_ids(
-                    replayed_entry.parent_entry_id,
-                    std::slice::from_ref(entry_name),
-                )
+                .assign_listed_entry_ids(replayed_entry.parent_entry_id, &[entry_name.to_string()])
                 .map_err(io::Error::other)?
                 .first()
                 .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
@@ -676,7 +674,8 @@ impl SharedFileSystem {
     /// Run `request`, which changes no entry on the server, and give its answer
     /// to `send_reply`. It runs on this thread, which waits for no change of an
     /// entry. When it has to wait for one, it runs again as a change. A request
-    /// that has to wait while no thread is free answers `EBUSY`.
+    /// that edits a file edits it after its last wait, so the edit takes place
+    /// once. A request that has to wait while no thread is free answers `EBUSY`.
     fn run_request<Answer>(
         &self,
         request: impl Fn(&SessionFolderFileSystem) -> Answer + Send + 'static,
@@ -737,7 +736,8 @@ fn reply_change_end(reply: ReplyEmpty, change_result: Result<(), Errno>) {
 
 impl SessionFolderFileSystem {
     /// Set the mode and the length of the file or folder `entry_id`, each one
-    /// that is given, and read its attributes. The mode waits for the send of an
+    /// that is given, and give its attributes. The attributes come before the
+    /// length is set, and no wait follows it. The mode waits for the send of an
     /// edit for `send_wait_limit` at most.
     fn set_entry_attributes(
         &self,
@@ -746,17 +746,20 @@ impl SessionFolderFileSystem {
         file_length_bytes: Option<u64>,
         send_wait_limit: Option<Duration>,
     ) -> Result<FileServiceAttributes, Errno> {
-        if let Some(unix_mode) = unix_mode {
-            self.folder
+        let mut attributes = match unix_mode {
+            Some(unix_mode) => self
+                .folder
                 .set_unix_mode(entry_id, unix_mode & 0o7777, send_wait_limit)
-                .map_err(session_folder_error_to_errno)?;
-        }
+                .map_err(session_folder_error_to_errno)?,
+            None => self.read_file_attributes(entry_id)?,
+        };
         if let Some(file_length_bytes) = file_length_bytes {
             self.folder
                 .truncate_file(entry_id, file_length_bytes)
                 .map_err(session_folder_error_to_errno)?;
+            attributes.file_length_bytes = file_length_bytes;
         }
-        self.read_file_attributes(entry_id)
+        Ok(attributes)
     }
 
     /// Delete the entry `entry_name` of the folder `parent_entry_id`. A handle
