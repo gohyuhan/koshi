@@ -12,7 +12,7 @@
 //!
 //! Calls share one deadline across dial, admission and transfer.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ pub enum SessionFolderSignal {
 /// Takes each [`SessionFolderSignal`] of one session folder.
 pub type SessionFolderSignalListener = Arc<dyn Fn(SessionFolderSignal) + Send + Sync>;
 
-/// The last file with an execute bit that a rename moved away from its name.
+/// A file with an execute bit that a rename moved away from its name.
 struct MovedProgram {
     /// The name it had: names from a root.
     path_names: Vec<String>,
@@ -137,7 +137,8 @@ struct PendingRename {
     from_path_names: Vec<String>,
     to_path_names: Vec<String>,
     replaced_entry_id: Option<u64>,
-    source_entry_identity_key: String,
+    /// What desk gave for the source just before the rename call.
+    source_attributes: FileServiceAttributes,
     replaced_spool_file_numbers: Vec<u64>,
     replaced_outbox_entry_numbers: Vec<u64>,
 }
@@ -225,6 +226,10 @@ const UNREACHABLE_READ_WAIT_DURATION: Duration = Duration::from_secs(10);
 /// How long a new file takes the execute bits of the file that a rename moved
 /// away from its name: 15 seconds.
 const MOVED_PROGRAM_DURATION: Duration = Duration::from_secs(15);
+
+/// The most moved programs that the folder remembers. The next one takes the
+/// place of the oldest.
+const MAX_MOVED_PROGRAM_COUNT: usize = 1024;
 
 /// The text of the `format` file in state format 1.
 const STATE_FOLDER_FORMAT_TEXT: &str = "1\n";
@@ -469,7 +474,9 @@ struct SharedSessionFolder {
     is_closed: AtomicBool,
     state_folder_path: PathBuf,
     pending_rename: Mutex<Option<PendingRename>>,
-    last_moved_program: Mutex<Option<MovedProgram>>,
+    /// The programs that renames moved in the last [`MOVED_PROGRAM_DURATION`],
+    /// oldest first, at most one per name.
+    moved_programs: Mutex<VecDeque<MovedProgram>>,
     rename_operation_lock: Mutex<()>,
     spool: Spool,
     outbox: Outbox,
@@ -916,6 +923,76 @@ impl SharedSessionFolder {
                     .put_block(path_names, file_version, block_index, block_slice)
             {
                 tracing::warn!("a range cache block did not store: {store_error}");
+            }
+        }
+    }
+
+    /// Move the cached blocks of `old_version` to `new_version`, which has the
+    /// same bytes with `saved_write` in them. A block that `saved_write` covers
+    /// is stored too when the cache does not hold it. A block that does not
+    /// store goes to the log at warn level, and its next read asks desk. The
+    /// caller holds the path guard of both files.
+    ///
+    /// Example: the cache holds `bbbb` of `notes.txt` at `v1`, and the save of
+    /// `X` at byte 1 gave `v2`. It then holds `bXbb` at `v2`, and nothing at
+    /// `v1`.
+    fn move_cached_blocks(
+        &self,
+        old_version: &DeskFileVersion<'_>,
+        new_version: &DeskFileVersion<'_>,
+        saved_write: Option<&FinishedWrite>,
+    ) {
+        let is_same_version = old_version.path_names == new_version.path_names
+            && old_version.file_version == new_version.file_version;
+        if is_same_version {
+            return;
+        }
+        let covered_blocks: BTreeSet<u64> = saved_write
+            .map(|saved_write| list_covered_blocks(&saved_write.snapshot))
+            .unwrap_or_default();
+        let mut moved_blocks = covered_blocks.clone();
+        moved_blocks.extend(
+            self.range_cache
+                .list_block_indexes(old_version.path_names, old_version.file_version),
+        );
+        for block_index in moved_blocks {
+            let cached_bytes = self.range_cache.read_block(
+                old_version.path_names,
+                old_version.file_version,
+                block_index,
+                old_version.compute_block_byte_count(block_index),
+            );
+            self.range_cache.remove_block(
+                old_version.path_names,
+                old_version.file_version,
+                block_index,
+            );
+            let mut block_bytes = match cached_bytes {
+                Some(cached_bytes) => cached_bytes,
+                None if covered_blocks.contains(&block_index) => Vec::new(),
+                None => continue,
+            };
+            block_bytes.resize(
+                new_version.compute_block_byte_count(block_index) as usize,
+                0,
+            );
+            let overlay_result = saved_write.map_or(Ok(()), |saved_write| {
+                saved_write.snapshot.overlay_into(
+                    &saved_write.data_file,
+                    block_index * RANGE_CACHE_BLOCK_BYTE_COUNT,
+                    &mut block_bytes,
+                )
+            });
+            let store_result = overlay_result.and_then(|()| {
+                self.range_cache.put_block(
+                    new_version.path_names,
+                    new_version.file_version,
+                    block_index,
+                    &block_bytes,
+                )
+            });
+            if let Err(store_error) = store_result {
+                tracing::warn!("a range cache block did not move: {store_error}");
             }
         }
     }
@@ -1581,7 +1658,7 @@ impl SessionFolder {
             is_closed: AtomicBool::new(false),
             state_folder_path: state_folder_path.clone(),
             pending_rename: Mutex::new(pending_rename),
-            last_moved_program: Mutex::new(None),
+            moved_programs: Mutex::default(),
             rename_operation_lock: Mutex::new(()),
             spool,
             outbox,
@@ -2109,7 +2186,8 @@ impl SessionFolder {
     }
 
     /// Set the permission bits of the file or folder `entry_id` names. An edit
-    /// that desk does not have stays unsent and keeps its base. While a send of
+    /// that desk does not have stays unsent, and the cached blocks of the file
+    /// that it started from stay readable. While a send of
     /// the entry runs, the call waits for `send_wait_limit` at most. `None`
     /// waits with no limit.
     ///
@@ -2199,7 +2277,28 @@ impl SessionFolder {
             let can_apply = kept.can_apply(&path_names, connection_generation, started);
             kept.mark_attributes_unknown(&path_names);
             if can_apply {
-                kept.store_entry_attributes(&path_names, answer.attributes);
+                kept.store_entry_attributes(&path_names, answer.attributes.clone());
+            }
+            drop(kept);
+            if let (Some(replaced_version), Some(edit)) = (
+                &answer.replaced_version,
+                self.describe_local_edits(&path_names),
+            ) {
+                if edit.base_version == *new_version {
+                    self.shared.move_cached_blocks(
+                        &DeskFileVersion {
+                            path_names: &path_names,
+                            file_version: replaced_version,
+                            file_length_bytes: edit.base_file_length_bytes,
+                        },
+                        &DeskFileVersion {
+                            path_names: &path_names,
+                            file_version: new_version,
+                            file_length_bytes: edit.base_file_length_bytes,
+                        },
+                        None,
+                    );
+                }
             }
             return Ok(());
         }
@@ -2248,20 +2347,38 @@ impl SessionFolder {
         })
     }
 
+    /// Remember that a rename moved a program of mode `unix_mode` away from the
+    /// name `path_names`, for [`MOVED_PROGRAM_DURATION`].
+    fn note_moved_program(&self, path_names: &[String], unix_mode: u32) {
+        let mut moved_programs = lock(&self.shared.moved_programs);
+        moved_programs.retain(|moved_program| {
+            moved_program.path_names != path_names
+                && moved_program.moved_at.elapsed() < MOVED_PROGRAM_DURATION
+        });
+        if moved_programs.len() == MAX_MOVED_PROGRAM_COUNT {
+            moved_programs.pop_front();
+        }
+        moved_programs.push_back(MovedProgram {
+            path_names: path_names.to_vec(),
+            unix_mode,
+            moved_at: Instant::now(),
+        });
+    }
+
     /// The execute bits a new file `path_names` with `unix_mode` takes from the
     /// file that a rename moved away from that name in the last
     /// [`MOVED_PROGRAM_DURATION`]: each one whose read bit `unix_mode` holds.
     /// 0 without such a file.
     fn find_moved_execute_bits(&self, path_names: &[String], unix_mode: u32) -> u32 {
-        match &*lock(&self.shared.last_moved_program) {
-            Some(moved_program)
-                if moved_program.path_names == path_names
-                    && moved_program.moved_at.elapsed() < MOVED_PROGRAM_DURATION =>
-            {
+        lock(&self.shared.moved_programs)
+            .iter()
+            .find(|moved_program| {
+                moved_program.path_names == path_names
+                    && moved_program.moved_at.elapsed() < MOVED_PROGRAM_DURATION
+            })
+            .map_or(0, |moved_program| {
                 select_readable_execute_bits(moved_program.unix_mode, unix_mode)
-            }
-            _ => 0,
-        }
+            })
     }
 
     /// Create an empty folder in row `parent_entry_id`.
@@ -2727,7 +2844,7 @@ impl SessionFolder {
                 from_path_names: from_path_names.clone(),
                 to_path_names: to_path_names.clone(),
                 replaced_entry_id,
-                source_entry_identity_key: source_attributes.entry_identity_key,
+                source_attributes,
                 replaced_spool_file_numbers,
                 replaced_outbox_entry_numbers,
             };
@@ -2956,9 +3073,12 @@ impl SessionFolder {
     /// `Overwrite`, a new file beside it for `SaveCopy`, and a new file at the
     /// same path for `CreateAgain`. An `Overwrite` of a file that is gone moves
     /// the entry to `GoneFromDesk`, and a `CreateAgain` of a file that is there
-    /// again moves it to `ChangedOnDesk`. No app writes to the folder from the
-    /// check of the edit until the entry has its new base. A created file goes
-    /// again when the entry cannot take it as its base.
+    /// again moves it to `ChangedOnDesk`.
+    ///
+    /// No path guard stands during a call to desk. The edit is checked before
+    /// the first call, and again under the guards that hold until the entry has
+    /// its new base. A created file goes again when the entry cannot take it as
+    /// its base, except a copy that an app already edits.
     fn send_whole_edit(
         &self,
         outbox_entry: &OutboxEntrySummary,
@@ -2969,9 +3089,10 @@ impl SessionFolder {
         let uncovered_write =
             self.collect_uncovered_ranges(outbox_entry.entry_number, &snapshot)?;
         let path_names = &outbox_entry.path_names;
-        self.shared.ensure_live_connection(Instant::now())?;
-        let _path_guards = self.shared.spool.lock_all_path_guards();
-        self.check_edit_unchanged(outbox_entry, &snapshot)?;
+        {
+            let _path_guard = self.shared.spool.path_guard(path_names);
+            self.check_edit_unchanged(outbox_entry, &snapshot)?;
+        }
         let new_base_result = match waiting_edit_answer {
             WaitingEditAnswer::SaveCopy => self.create_copy_file(path_names, copy_label),
             WaitingEditAnswer::CreateAgain => self
@@ -3002,18 +3123,35 @@ impl SessionFolder {
             return Ok(WaitingEditOutcome::Applied);
         }
         let (new_path_names, new_base_attributes) = new_base_result?;
-        let move_result = self.shared.outbox.move_whole_edit_to_base(
-            outbox_entry.entry_number,
-            &uncovered_write.finished_write,
-            &new_path_names,
-            &new_base_attributes.file_version,
-            new_base_attributes.file_length_bytes,
-        );
+        let path_guards = self
+            .shared
+            .spool
+            .lock_two_path_guards(path_names, &new_path_names);
+        let does_app_edit_copy =
+            new_path_names != *path_names && self.describe_local_edits(&new_path_names).is_some();
+        if does_app_edit_copy {
+            return Err(SessionFolderError::EditInUse);
+        }
+        let move_result = self
+            .check_edit_unchanged(outbox_entry, &snapshot)
+            .and_then(|()| {
+                self.shared
+                    .outbox
+                    .move_whole_edit_to_base(
+                        outbox_entry.entry_number,
+                        &uncovered_write.finished_write,
+                        &new_path_names,
+                        &new_base_attributes.file_version,
+                        new_base_attributes.file_length_bytes,
+                    )
+                    .map_err(outbox_error_to_session)
+            });
+        drop(path_guards);
         if let Err(move_error) = move_result {
             if !matches!(waiting_edit_answer, WaitingEditAnswer::Overwrite) {
                 self.delete_created_file(&new_path_names, &new_base_attributes.file_version);
             }
-            return Err(outbox_error_to_session(move_error));
+            return Err(move_error);
         }
         drop(outbox_claim);
         if new_path_names != *path_names {
@@ -3507,11 +3645,13 @@ impl SessionFolder {
             };
             let source_still_holds_identity =
                 source_attributes.as_ref().is_some_and(|attributes| {
-                    attributes.entry_identity_key == pending_rename.source_entry_identity_key
+                    attributes.entry_identity_key
+                        == pending_rename.source_attributes.entry_identity_key
                 });
             let completed_destination = destination_attributes.filter(|attributes| {
                 !source_still_holds_identity
-                    && attributes.entry_identity_key == pending_rename.source_entry_identity_key
+                    && attributes.entry_identity_key
+                        == pending_rename.source_attributes.entry_identity_key
             });
             if let Some(attributes) = completed_destination {
                 let outbox_reservation = self
@@ -3555,6 +3695,10 @@ impl SessionFolder {
     }
 
     /// Apply one remote-completed rename to the kept entries and local state.
+    /// An edit of the renamed file moves to the version that the file has now
+    /// when it started from the version that the rename moved. Any other edit
+    /// under the source keeps its base. The cached blocks of each base go with
+    /// its edit. The caller holds every path guard.
     fn apply_completed_rename(
         &self,
         pending_rename: &PendingRename,
@@ -3565,12 +3709,18 @@ impl SessionFolder {
     ) -> Result<(), SessionFolderError> {
         if attributes.entry_kind == FileEntryKind::RegularFile && attributes.unix_mode & 0o111 != 0
         {
-            *lock(&self.shared.last_moved_program) = Some(MovedProgram {
-                path_names: pending_rename.from_path_names.clone(),
-                unix_mode: attributes.unix_mode,
-                moved_at: Instant::now(),
-            });
+            self.note_moved_program(&pending_rename.from_path_names, attributes.unix_mode);
         }
+        let source_attributes = &pending_rename.source_attributes;
+        let has_same_content = attributes.file_length_bytes == source_attributes.file_length_bytes
+            && attributes.modified_time_unix_ns == source_attributes.modified_time_unix_ns;
+        let replaced_version = &source_attributes.file_version;
+        let new_version = if has_same_content {
+            &attributes.file_version
+        } else {
+            replaced_version
+        };
+        self.move_cached_edit_bases(pending_rename, replaced_version, new_version);
         {
             let mut kept = lock(&self.shared.kept_entries);
             if kept.can_apply(
@@ -3588,7 +3738,8 @@ impl SessionFolder {
             .rename_subtree(
                 &pending_rename.from_path_names,
                 &pending_rename.to_path_names,
-                &attributes.file_version,
+                replaced_version,
+                new_version,
                 &pending_rename.replaced_spool_file_numbers,
             )
             .map_err(SessionFolderError::StateFolder)?;
@@ -3598,7 +3749,8 @@ impl SessionFolder {
                 outbox_reservation,
                 &pending_rename.from_path_names,
                 &pending_rename.to_path_names,
-                &attributes.file_version,
+                replaced_version,
+                new_version,
                 &pending_rename.replaced_outbox_entry_numbers,
             )
             .map_err(outbox_error_to_session)?;
@@ -3615,6 +3767,60 @@ impl SessionFolder {
             &pending_rename.new_entry_name,
             pending_rename.replaced_entry_id,
         )
+    }
+
+    /// Move the cached blocks that each edit under the source of
+    /// `pending_rename` started from to the edit's new path. The blocks of the
+    /// source itself move from `replaced_version` to `new_version`.
+    fn move_cached_edit_bases(
+        &self,
+        pending_rename: &PendingRename,
+        replaced_version: &str,
+        new_version: &str,
+    ) {
+        let from_path_names = &pending_rename.from_path_names;
+        let mut edited_paths: BTreeSet<Vec<String>> = self
+            .shared
+            .spool
+            .list_paths_under(from_path_names)
+            .into_iter()
+            .collect();
+        edited_paths.extend(
+            self.shared
+                .outbox
+                .list_entries()
+                .into_iter()
+                .map(|outbox_entry| outbox_entry.path_names)
+                .filter(|edited_path| edited_path.starts_with(from_path_names)),
+        );
+        for edited_path in &edited_paths {
+            let Some(edit) = self.describe_local_edits(edited_path) else {
+                continue;
+            };
+            let is_renamed_file = edited_path == from_path_names;
+            let moved_base_version = if is_renamed_file && edit.base_version == replaced_version {
+                new_version
+            } else {
+                &edit.base_version
+            };
+            self.shared.move_cached_blocks(
+                &DeskFileVersion {
+                    path_names: edited_path,
+                    file_version: &edit.base_version,
+                    file_length_bytes: edit.base_file_length_bytes,
+                },
+                &DeskFileVersion {
+                    path_names: &map_path_under(
+                        edited_path,
+                        from_path_names,
+                        &pending_rename.to_path_names,
+                    ),
+                    file_version: moved_base_version,
+                    file_length_bytes: edit.base_file_length_bytes,
+                },
+                None,
+            );
+        }
     }
 
     /// Move `entry_id` in the id table, remove a replaced id with its
@@ -4580,6 +4786,24 @@ impl SessionFolder {
     }
 }
 
+/// One version of a file on desk.
+#[derive(Clone, Copy)]
+struct DeskFileVersion<'a> {
+    path_names: &'a [String],
+    file_version: &'a str,
+    /// The length of the file at `file_version`.
+    file_length_bytes: u64,
+}
+
+impl DeskFileVersion<'_> {
+    /// How many bytes the block `block_index` holds: 0 past the end.
+    fn compute_block_byte_count(&self, block_index: u64) -> u64 {
+        self.file_length_bytes
+            .saturating_sub(block_index * RANGE_CACHE_BLOCK_BYTE_COUNT)
+            .min(RANGE_CACHE_BLOCK_BYTE_COUNT)
+    }
+}
+
 /// Bytes of one version of a file on desk.
 struct FileVersionRange<'a> {
     path_names: &'a [String],
@@ -4632,6 +4856,25 @@ fn merge_covered_ranges(
         merged_ranges.push(range);
     }
     merged_ranges
+}
+
+/// The index of each cache block of the file of `snapshot` whose every byte
+/// `snapshot` holds.
+fn list_covered_blocks(snapshot: &LogSnapshot) -> BTreeSet<u64> {
+    let file_length_bytes = snapshot.file_length_bytes;
+    let mut covered_blocks = BTreeSet::new();
+    for written_range in snapshot.written_ranges() {
+        let range_start = written_range.start_offset_byte_count;
+        let range_end = range_start + written_range.byte_count;
+        let first_block_index = range_start.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT);
+        let end_block_index = if range_end >= file_length_bytes {
+            file_length_bytes.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT)
+        } else {
+            range_end / RANGE_CACHE_BLOCK_BYTE_COUNT
+        };
+        covered_blocks.extend(first_block_index..end_block_index);
+    }
+    covered_blocks
 }
 
 /// Whether every byte of `[start_offset_byte_count, end_offset_byte_count)`
@@ -4942,11 +5185,18 @@ fn set_outbox_entry_state_if_revision(
     Ok(())
 }
 
+/// Take the save of `snapshot`, which gave the file `new_version`. An edit that
+/// an app made during the save moves to `new_version`. With
+/// `is_saved_over_base`, the save replaced the version that the edit started
+/// from, and the cached blocks of that version move too. Without it, desk
+/// already held the bytes of the edit in another version of the file, and no
+/// block moves.
 fn finish_outbox_save(
     shared: &SharedSessionFolder,
     entry_number: u64,
     snapshot: &outbox::OutboxSnapshot,
     new_version: &str,
+    is_saved_over_base: bool,
 ) -> Result<(), SessionFolderError> {
     let path = &snapshot.meta.path_names;
     let _path_guard = shared.spool.path_guard(path);
@@ -4968,6 +5218,22 @@ fn finish_outbox_save(
             new_version,
         )
         .map_err(outbox_error_to_session)?;
+    let has_newer_edit = !is_done || shared.spool.describe(path).is_some();
+    if has_newer_edit && is_saved_over_base {
+        shared.move_cached_blocks(
+            &DeskFileVersion {
+                path_names: path,
+                file_version: &snapshot.meta.base_version,
+                file_length_bytes: snapshot.meta.base_file_length_bytes,
+            },
+            &DeskFileVersion {
+                path_names: path,
+                file_version: new_version,
+                file_length_bytes: snapshot.finished_write.file_length_bytes,
+            },
+            Some(&snapshot.finished_write),
+        );
+    }
     lock(&shared.change_events).note_saved_edit(path, new_version, is_done);
     if is_done {
         shared.send_signal(SessionFolderSignal::EditSaved {
@@ -5098,6 +5364,7 @@ fn send_one_outbox_entry(
             entry_number,
             &snapshot,
             &desk_attributes.file_version,
+            false,
         );
     }
     let wire_ranges = build_send_wire_ranges(
@@ -5118,7 +5385,7 @@ fn send_one_outbox_entry(
         |chunk| source.read(chunk),
     );
     match write_result {
-        Ok(new_version) => finish_outbox_save(shared, entry_number, &snapshot, &new_version),
+        Ok(new_version) => finish_outbox_save(shared, entry_number, &snapshot, &new_version, true),
         Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
             FileServiceRefusal::Changed,
         ))) => {

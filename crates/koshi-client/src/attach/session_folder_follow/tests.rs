@@ -1083,6 +1083,50 @@ fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
 }
 
 #[test]
+fn questions_without_a_place_are_tried_again_only_after_the_history_changes() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_test_change(build_asking_edits(256)));
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    let full_revision = test_follow.client.get_notification_history().get_revision();
+    let read_noted_revision = |test_follow: &TestFollow| {
+        test_follow
+            .uplink
+            .session_folder_follow
+            .as_ref()
+            .expect("the follow stands")
+            .full_notification_revision
+    };
+    assert_eq!(read_noted_revision(&test_follow), Some(full_revision));
+
+    test_follow.client.remove_waiting_edit_notification(0);
+    let free_revision = test_follow.client.get_notification_history().get_revision();
+    test_follow
+        .uplink
+        .session_folder_follow
+        .as_mut()
+        .expect("the follow stands")
+        .full_notification_revision = Some(free_revision);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (1..255).collect::<Vec<u64>>()
+    );
+
+    test_follow.client.remove_waiting_edit_notification(1);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+    assert_eq!(
+        list_asked_entry_numbers(&test_follow.client),
+        (2..256).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
 fn a_question_that_comes_back_to_a_full_terminal_waits_for_a_place() {
     let mut test_follow = TestFollow::build();
     test_follow.take_change(build_test_change(build_asking_edits(256)));

@@ -34,6 +34,7 @@ use crate::session_folder::{
 use crate::session_folder_change_replay::{
     check_call, open_replay_entry, open_replay_folder, remove_replay_entry, to_c_name,
 };
+use crate::session_folder_change_threads::ChangeThreads;
 
 const ENTRY_TTL: Duration = Duration::from_secs(1);
 const ROOT_INODE: u64 = 1;
@@ -316,6 +317,7 @@ pub fn mount_session_folder(
         next_file_handle: AtomicU64::new(1),
         unlinked_file_directory,
         next_unlinked_file_number: AtomicU64::new(1),
+        change_threads: ChangeThreads::default(),
     }));
     let mut config = Config::default();
     config.mount_options = vec![
@@ -545,8 +547,8 @@ fn set_present_length(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Resu
 /// Set the entry `entry_name` to the modification time it has. A link is not
 /// followed.
 fn set_present_times(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
-    let entry = open_replay_entry(folder_descriptor, entry_name, libc::O_PATH)?;
-    let metadata = entry.metadata()?;
+    let opened_entry_file = open_replay_entry(folder_descriptor, entry_name, libc::O_PATH)?;
+    let metadata = opened_entry_file.metadata()?;
     let modified_time = libc::timespec {
         tv_sec: metadata.mtime(),
         tv_nsec: metadata.mtime_nsec(),
@@ -649,6 +651,7 @@ struct SessionFolderFileSystem {
     next_file_handle: AtomicU64,
     unlinked_file_directory: PathBuf,
     next_unlinked_file_number: AtomicU64,
+    change_threads: ChangeThreads,
 }
 
 /// The file system that the FUSE threads and the threads of
@@ -664,22 +667,23 @@ impl std::ops::Deref for SharedFileSystem {
 }
 
 impl SharedFileSystem {
-    /// Run `change`, which can wait for the send of an edit and answers its own
-    /// request: on a thread of its own while the folder has an unsent edit, on
-    /// this thread otherwise. When the thread does not start, the request gets
-    /// `EIO`.
-    fn run_change(&self, change: impl FnOnce(&SessionFolderFileSystem) + Send + 'static) {
+    /// Run `change`, which answers its own request. It takes the limit of its
+    /// wait for the send of an edit, `None` for no limit. While the folder has
+    /// an unsent edit it runs as [`ChangeThreads::run`] states, and on this
+    /// thread otherwise. A change that has to wait with a limit of 0 answers
+    /// `EBUSY`.
+    fn run_change(
+        &self,
+        change: impl FnOnce(&SessionFolderFileSystem, Option<Duration>) + Send + 'static,
+    ) {
         if !self.folder.has_unsent_edit() {
-            change(self);
+            change(self, None);
             return;
         }
         let file_system = Arc::clone(&self.0);
-        let spawn_result = std::thread::Builder::new()
-            .name("koshi-session-folder-change".to_string())
-            .spawn(move || change(&file_system));
-        if let Err(spawn_error) = spawn_result {
-            tracing::warn!(%spawn_error, "a session folder change did not start");
-        }
+        self.change_threads.run(None, move |send_wait_limit| {
+            change(&file_system, send_wait_limit);
+        });
     }
 }
 
@@ -693,16 +697,18 @@ fn reply_change_end(reply: ReplyEmpty, change_result: Result<(), Errno>) {
 
 impl SessionFolderFileSystem {
     /// Set the mode and the length of the file or folder `entry_id`, each one
-    /// that is given, and read its attributes.
+    /// that is given, and read its attributes. The mode waits for the send of an
+    /// edit for `send_wait_limit` at most.
     fn set_entry_attributes(
         &self,
         entry_id: u64,
         unix_mode: Option<u32>,
         file_length_bytes: Option<u64>,
+        send_wait_limit: Option<Duration>,
     ) -> Result<FileServiceAttributes, Errno> {
         if let Some(unix_mode) = unix_mode {
             self.folder
-                .set_unix_mode(entry_id, unix_mode & 0o7777, None)
+                .set_unix_mode(entry_id, unix_mode & 0o7777, send_wait_limit)
                 .map_err(session_folder_error_to_errno)?;
         }
         if let Some(file_length_bytes) = file_length_bytes {
@@ -715,12 +721,14 @@ impl SessionFolderFileSystem {
 
     /// Delete the entry `entry_name` of the folder `parent_entry_id`. A handle
     /// that an app holds on it keeps its contents. With `must_be_folder`, an
-    /// entry that is no folder gives `ENOTDIR`.
+    /// entry that is no folder gives `ENOTDIR`. The delete waits for the send of
+    /// an edit for `send_wait_limit` at most.
     fn delete_named_entry(
         &self,
         parent_entry_id: u64,
         entry_name: &str,
         must_be_folder: bool,
+        send_wait_limit: Option<Duration>,
     ) -> Result<(), Errno> {
         let found = self
             .folder
@@ -731,7 +739,7 @@ impl SessionFolderFileSystem {
         }
         let contents = self.capture_open_file_contents(found.entry_id)?;
         self.folder
-            .delete_entry(found.entry_id, None)
+            .delete_entry(found.entry_id, send_wait_limit)
             .map_err(session_folder_error_to_errno)?;
         self.mark_open_handles_unlinked(found.entry_id, contents);
         Ok(())
@@ -739,13 +747,15 @@ impl SessionFolderFileSystem {
 
     /// Rename the entry `entry_name` of the folder `parent_entry_id` to
     /// `new_entry_name` in the folder `new_parent_entry_id`. A handle that an
-    /// app holds on a replaced file keeps the contents of that file.
+    /// app holds on a replaced file keeps the contents of that file. The rename
+    /// waits for the send of an edit for `send_wait_limit` at most.
     fn rename_named_entry(
         &self,
         parent_entry_id: u64,
         entry_name: &str,
         new_parent_entry_id: u64,
         new_entry_name: &str,
+        send_wait_limit: Option<Duration>,
     ) -> Result<(), Errno> {
         let found = self
             .folder
@@ -764,7 +774,12 @@ impl SessionFolderFileSystem {
             None => None,
         };
         self.folder
-            .rename_entry(found.entry_id, new_parent_entry_id, new_entry_name, None)
+            .rename_entry(
+                found.entry_id,
+                new_parent_entry_id,
+                new_entry_name,
+                send_wait_limit,
+            )
             .map_err(session_folder_error_to_errno)?;
         if let Some(replaced_entry_id) = replaced_entry_id {
             self.mark_open_handles_unlinked(replaced_entry_id, replaced_contents);
@@ -1229,16 +1244,17 @@ impl Filesystem for SharedFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
-        let set_attributes = move |file_system: &SessionFolderFileSystem| match file_system
-            .set_entry_attributes(ino.0, mode, size)
-        {
-            Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-            Err(errno) => reply.error(errno),
-        };
+        let set_attributes =
+            move |file_system: &SessionFolderFileSystem, send_wait_limit| match file_system
+                .set_entry_attributes(ino.0, mode, size, send_wait_limit)
+            {
+                Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
+                Err(errno) => reply.error(errno),
+            };
         if mode.is_some() {
             self.run_change(set_attributes);
         } else {
-            set_attributes(self);
+            set_attributes(self, None);
         }
     }
 
@@ -1336,10 +1352,10 @@ impl Filesystem for SharedFileSystem {
             reply.ok();
             return;
         }
-        self.run_change(move |file_system| {
+        self.run_change(move |file_system, send_wait_limit| {
             reply_change_end(
                 reply,
-                file_system.delete_named_entry(parent.0, &entry_name, false),
+                file_system.delete_named_entry(parent.0, &entry_name, false, send_wait_limit),
             );
         });
     }
@@ -1356,10 +1372,10 @@ impl Filesystem for SharedFileSystem {
             reply.ok();
             return;
         }
-        self.run_change(move |file_system| {
+        self.run_change(move |file_system, send_wait_limit| {
             reply_change_end(
                 reply,
-                file_system.delete_named_entry(parent.0, &entry_name, true),
+                file_system.delete_named_entry(parent.0, &entry_name, true, send_wait_limit),
             );
         });
     }
@@ -1448,10 +1464,16 @@ impl Filesystem for SharedFileSystem {
                 return;
             }
         };
-        self.run_change(move |file_system| {
+        self.run_change(move |file_system, send_wait_limit| {
             reply_change_end(
                 reply,
-                file_system.rename_named_entry(parent.0, &entry_name, newparent.0, &new_entry_name),
+                file_system.rename_named_entry(
+                    parent.0,
+                    &entry_name,
+                    newparent.0,
+                    &new_entry_name,
+                    send_wait_limit,
+                ),
             );
         });
     }

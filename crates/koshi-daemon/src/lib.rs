@@ -63,6 +63,9 @@ pub mod session_folder_fuse;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod session_folder_change_replay;
+/// The threads that run the changes of a mounted session folder.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod session_folder_change_threads;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod session_folder_mount;
 /// The koshi session folder mounts in the text of the macOS mount table.

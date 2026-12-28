@@ -36,6 +36,7 @@ fn spool_rename_replaces_destination_and_reopens() {
         .rename_subtree(
             &source_path,
             &destination_path,
+            "v1",
             "v9",
             &replaced_file_numbers,
         )
@@ -50,6 +51,7 @@ fn spool_rename_replaces_destination_and_reopens() {
         .rename_subtree(
             &source_path,
             &destination_path,
+            "v1",
             "v9",
             &replaced_file_numbers,
         )
@@ -97,7 +99,13 @@ fn spool_rename_keeps_child_base_versions() {
         .write(&child_path, "child-version", 10, 0, b"child")
         .unwrap();
     spool
-        .rename_subtree(&source_folder, &destination_folder, "renamed-version", &[])
+        .rename_subtree(
+            &source_folder,
+            &destination_folder,
+            "folder-version",
+            "renamed-version",
+            &[],
+        )
         .unwrap();
     assert_eq!(
         spool
@@ -117,6 +125,54 @@ fn spool_rename_keeps_child_base_versions() {
 }
 
 #[test]
+fn spool_rename_keeps_the_base_of_an_edit_that_started_from_another_version() {
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, _) = Spool::open(folder.path()).unwrap();
+    let source_path = stored_path_at("report.pdf");
+    let destination_path = stored_path_at("notes.txt");
+    spool.write(&source_path, "v0", 10, 0, b"abc").unwrap();
+    spool
+        .rename_subtree(&source_path, &destination_path, "v1", "v2", &[])
+        .unwrap();
+    assert_eq!(
+        spool
+            .describe(&destination_path)
+            .expect("the moved spool stands")
+            .base_version,
+        "v0"
+    );
+}
+
+#[test]
+fn two_path_guards_lock_the_shard_of_each_path_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let (spool, _) = Spool::open(folder.path()).unwrap();
+    let first_path = stored_path_at("a");
+    let second_path = stored_path_at("b");
+    let free_path = stored_path_at("c");
+    let is_free = |path_names: &[String]| {
+        spool.path_guards[find_path_guard_index(path_names)]
+            .try_lock()
+            .is_ok()
+    };
+
+    let two_guards = spool.lock_two_path_guards(&second_path, &first_path);
+    assert_eq!(two_guards.len(), 2);
+    assert_eq!(
+        [&first_path, &second_path, &free_path].map(|path_names| is_free(path_names)),
+        [false, false, true]
+    );
+    drop(two_guards);
+
+    let one_guard = spool.lock_two_path_guards(&first_path, &first_path);
+    assert_eq!(one_guard.len(), 1);
+    assert_eq!(
+        [&first_path, &second_path].map(|path_names| is_free(path_names)),
+        [false, true]
+    );
+}
+
+#[test]
 fn spool_rename_removes_destination_when_source_has_no_spool() {
     let folder = tempfile::tempdir().unwrap();
     let (spool, unreadable_spool_files) = Spool::open(folder.path()).unwrap();
@@ -129,6 +185,7 @@ fn spool_rename_removes_destination_when_source_has_no_spool() {
         .rename_subtree(
             &source_path,
             &destination_path,
+            "v1",
             "v2",
             &replaced_file_numbers,
         )

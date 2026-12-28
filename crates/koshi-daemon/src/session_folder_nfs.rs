@@ -35,7 +35,7 @@ use crate::session_folder_change_replay::{
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
     can_wait_for_send, handle_rpc_record, load_or_create_write_verifier, run_marked_call,
-    ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT,
+    ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT, SEND_WAIT_LIMIT,
 };
 
 /// The bit of a record mark that names the last part of a record (RFC 5531,
@@ -654,9 +654,11 @@ impl NfsConnection {
 }
 
 /// Start [`NFS_WORKER_COUNT`] threads that answer the requests of
-/// `connection`. A request that can wait for the send of an edit is answered on
-/// a thread of its own while the folder has an unsent edit. A reply can pass the
-/// reply of an earlier request.
+/// `connection`. While the folder has an unsent edit, a request that can wait for
+/// the send of an edit runs as [`ChangeThreads::run`] states. A reply can pass
+/// the reply of an earlier request.
+///
+/// [`ChangeThreads::run`]: crate::session_folder_change_threads::ChangeThreads::run
 fn start_connection_workers(
     connection: &Arc<NfsConnection>,
     shared: &Arc<SharedServer>,
@@ -669,9 +671,26 @@ fn start_connection_workers(
             .spawn(move || {
                 while let Some(request_bytes) = worker_connection.read_record() {
                     if can_wait_for_send(&request_bytes) && worker_shared.folder.has_unsent_edit() {
-                        answer_on_own_thread(&worker_connection, &worker_shared, request_bytes);
+                        let change_connection = Arc::clone(&worker_connection);
+                        let change_shared = Arc::clone(&worker_shared);
+                        worker_shared.change_threads.run(
+                            Some(SEND_WAIT_LIMIT),
+                            move |send_wait_limit| {
+                                answer_request(
+                                    &change_connection,
+                                    &change_shared,
+                                    &request_bytes,
+                                    send_wait_limit,
+                                );
+                            },
+                        );
                     } else {
-                        answer_request(&worker_connection, &worker_shared, &request_bytes);
+                        answer_request(
+                            &worker_connection,
+                            &worker_shared,
+                            &request_bytes,
+                            Some(SEND_WAIT_LIMIT),
+                        );
                     }
                 }
                 worker_connection.close();
@@ -680,34 +699,20 @@ fn start_connection_workers(
     Ok(())
 }
 
-/// Answer the request `request_bytes` of `connection`. A reply that cannot be
-/// written closes the connection.
-fn answer_request(connection: &NfsConnection, shared: &SharedServer, request_bytes: &[u8]) {
-    let Some(response_bytes) = handle_rpc_record(request_bytes, shared) else {
+/// Answer the request `request_bytes` of `connection`, which waits for the send
+/// of an edit for `send_wait_limit` at most. A reply that cannot be written
+/// closes the connection.
+fn answer_request(
+    connection: &NfsConnection,
+    shared: &SharedServer,
+    request_bytes: &[u8],
+    send_wait_limit: Option<Duration>,
+) {
+    let Some(response_bytes) = handle_rpc_record(request_bytes, shared, send_wait_limit) else {
         return;
     };
     if connection.write_record(&response_bytes).is_err() {
         connection.close();
-    }
-}
-
-/// Run [`answer_request`] on a thread of its own, and on this thread when that
-/// one does not start.
-fn answer_on_own_thread(
-    connection: &Arc<NfsConnection>,
-    shared: &Arc<SharedServer>,
-    request_bytes: Vec<u8>,
-) {
-    let request_bytes: Arc<[u8]> = request_bytes.into();
-    let change_connection = Arc::clone(connection);
-    let change_shared = Arc::clone(shared);
-    let change_request_bytes = Arc::clone(&request_bytes);
-    let spawn_result = std::thread::Builder::new()
-        .name("koshi-session-folder-change".to_string())
-        .spawn(move || answer_request(&change_connection, &change_shared, &change_request_bytes));
-    if let Err(spawn_error) = spawn_result {
-        tracing::warn!(%spawn_error, "a session folder change runs on a worker thread");
-        answer_request(connection, shared, &request_bytes);
     }
 }
 

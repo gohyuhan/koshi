@@ -923,6 +923,76 @@ fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_no
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "tool", b"old");
+    set_mode(&file_path, 0o755);
+    let change_target =
+        resolve_change_target(&path_names_of(&file_path, &[])).expect("the target resolves");
+    let find_tool = || {
+        find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+            .expect("the entry is found")
+    };
+    let set_tool_mode = |entry_stat: &EntryStat| {
+        set_mode_in_change_folder(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            entry_stat,
+            0o4755,
+        )
+    };
+
+    let first_stat = find_tool();
+    let replacement_path = make_file(directory.path(), "tool.new", b"new");
+    set_mode(&replacement_path, 0o755);
+    std::fs::rename(&replacement_path, &file_path).expect("the replacement moves");
+    assert_eq!(set_tool_mode(&first_stat), Err(FileServiceRefusal::Changed));
+    assert_eq!(mode_of(&file_path), 0o755);
+
+    let second_stat = find_tool();
+    set_mode(&file_path, 0o700);
+    assert_eq!(
+        set_tool_mode(&second_stat),
+        Err(FileServiceRefusal::Changed)
+    );
+    assert_eq!(mode_of(&file_path), 0o700);
+
+    let third_stat = find_tool();
+    std::fs::remove_file(&file_path).expect("the file goes");
+    assert_eq!(set_tool_mode(&third_stat), Err(FileServiceRefusal::Changed));
+    let target_path = make_file(directory.path(), "target", b"target");
+    set_mode(&target_path, 0o755);
+    std::os::unix::fs::symlink(&target_path, &file_path).expect("the link makes");
+    assert_eq!(set_tool_mode(&third_stat), Err(FileServiceRefusal::Changed));
+    assert_eq!(mode_of(&target_path), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_and_a_folder_that_their_owner_cannot_read_take_a_mode() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "locked.txt", b"locked");
+    let folder_path = directory.path().join("locked");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    for (entry_path, mode_before, requested_mode) in [
+        (&file_path, 0o000, 0o644),
+        (&file_path, 0o200, 0o600),
+        (&folder_path, 0o300, 0o700),
+        (&folder_path, 0o000, 0o755),
+    ] {
+        set_mode(entry_path, mode_before);
+        let answer = ask_for_mode(&test_server, entry_path, requested_mode);
+        assert!(
+            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            "{mode_before:o} answered {answer:?}"
+        );
+        assert_eq!(mode_of(entry_path), requested_mode);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_mode_without_a_write_bit_makes_a_file_read_only_and_a_write_bit_ends_that() {

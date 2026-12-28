@@ -193,17 +193,21 @@ impl Spool {
     }
 
     pub(super) fn path_guard(&self, path_names: &[String]) -> MutexGuard<'_, ()> {
-        let mut shard_hash = 0usize;
-        for name in path_names {
-            for byte in name.as_bytes() {
-                shard_hash = shard_hash.wrapping_mul(31).wrapping_add(*byte as usize);
-            }
-            shard_hash = shard_hash.wrapping_add(1);
-        }
-        let shard_index = shard_hash % PATH_GUARD_SHARD_COUNT;
-        self.path_guards[shard_index]
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        super::lock(&self.path_guards[find_path_guard_index(path_names)])
+    }
+
+    /// Lock the shards of both paths, in the order of
+    /// [`lock_all_path_guards`](Self::lock_all_path_guards). Two paths of one
+    /// shard give one guard.
+    pub(super) fn lock_two_path_guards(
+        &self,
+        first_path_names: &[String],
+        second_path_names: &[String],
+    ) -> Vec<MutexGuard<'_, ()>> {
+        BTreeSet::from([first_path_names, second_path_names].map(find_path_guard_index))
+            .into_iter()
+            .map(|guard_index| super::lock(&self.path_guards[guard_index]))
+            .collect()
     }
 
     fn append(
@@ -463,14 +467,26 @@ impl Spool {
             .collect()
     }
 
+    /// The path of each spool entry under `path_names`.
+    pub(crate) fn list_paths_under(&self, path_names: &[String]) -> Vec<Vec<String>> {
+        super::lock(&self.files_by_path)
+            .keys()
+            .filter(|spooled_path_names| spooled_path_names.starts_with(path_names))
+            .cloned()
+            .collect()
+    }
+
     /// Move every spool entry under `from_path_names` to `to_path_names`
     /// and remove the destination spool entries named by
-    /// `replaced_file_numbers`.
+    /// `replaced_file_numbers`. The entry of `from_path_names` itself moves
+    /// to `new_version` when it started from `replaced_version`, and keeps
+    /// its base otherwise.
     pub(crate) fn rename_subtree(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
-        new_base_version: &str,
+        replaced_version: &str,
+        new_version: &str,
         replaced_file_numbers: &[u64],
     ) -> io::Result<()> {
         let (moved_files, replaced_files) = {
@@ -517,8 +533,10 @@ impl Spool {
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
-            if old_path_names.as_slice() == from_path_names {
-                updated_meta.base_version = new_base_version.to_string();
+            if old_path_names.as_slice() == from_path_names
+                && updated_meta.base_version == replaced_version
+            {
+                updated_meta.base_version = new_version.to_string();
             }
             write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
             *meta = updated_meta;
@@ -615,6 +633,18 @@ impl Spool {
         *meta = updated_meta;
         sync_directory(&self.folder_path)
     }
+}
+
+/// The index of the path guard of `path_names`.
+fn find_path_guard_index(path_names: &[String]) -> usize {
+    let mut shard_hash = 0usize;
+    for name in path_names {
+        for byte in name.as_bytes() {
+            shard_hash = shard_hash.wrapping_mul(31).wrapping_add(*byte as usize);
+        }
+        shard_hash = shard_hash.wrapping_add(1);
+    }
+    shard_hash % PATH_GUARD_SHARD_COUNT
 }
 
 /// The sorted numeric numbers of `<n>.meta` and `<n>.data` names in `folder_path`.

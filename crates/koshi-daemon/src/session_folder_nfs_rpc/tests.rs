@@ -68,7 +68,11 @@ fn a_null_call_of_every_account_is_answered() {
     let shared = make_shared(&directory, 42);
     for user_id in [current_user_id(), 0, current_user_id().wrapping_add(1)] {
         assert_eq!(
-            handle_rpc_record(&build_nfs_rpc_record(7, NULL_PROCEDURE, user_id), &shared),
+            handle_rpc_record(
+                &build_nfs_rpc_record(7, NULL_PROCEDURE, user_id),
+                &shared,
+                None
+            ),
             Some(encode_success_reply(7, &[])),
             "{user_id}"
         );
@@ -82,8 +86,12 @@ fn every_other_call_of_another_account_is_denied() {
     let shared = make_shared(&directory, 42);
     let other_user_id = current_user_id().wrapping_add(1);
     for procedure in 1..=21 {
-        let reply = handle_rpc_record(&build_nfs_rpc_record(9, procedure, other_user_id), &shared)
-            .expect("a reply");
+        let reply = handle_rpc_record(
+            &build_nfs_rpc_record(9, procedure, other_user_id),
+            &shared,
+            None,
+        )
+        .expect("a reply");
         let mut reader = XdrReader::new(&reply);
         let reply_words: Vec<u32> = std::iter::from_fn(|| reader.read_u32().ok()).collect();
         assert_eq!(reply_words, [9, 1, 1, 1, 1], "{procedure}");
@@ -120,7 +128,7 @@ fn the_mount_program_gives_the_root_handle_to_the_system_account() {
     expected_result.write_u32(1);
     expected_result.write_u32(1);
     assert_eq!(
-        handle_rpc_record(&record, &shared),
+        handle_rpc_record(&record, &shared, None),
         Some(encode_success_reply(3, &expected_result.into_bytes()))
     );
     fs::remove_dir_all(directory).expect("remove temp directory");
@@ -136,7 +144,10 @@ fn another_rpc_version_is_refused_with_the_version_the_server_takes() {
         .into_iter()
         .flat_map(u32::to_be_bytes)
         .collect();
-    assert_eq!(handle_rpc_record(&record, &shared), Some(expected_reply));
+    assert_eq!(
+        handle_rpc_record(&record, &shared, None),
+        Some(expected_reply)
+    );
     fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
@@ -189,7 +200,7 @@ fn take_mark(shared: &SharedServer, expected_mark: &ReplayMark) -> Option<Marked
 fn read_call_status(shared: &SharedServer, procedure: u32, arguments: XdrWriter) -> u32 {
     let mut record = build_nfs_rpc_record(5, procedure, current_user_id());
     record.extend_from_slice(&arguments.into_bytes());
-    let reply = handle_rpc_record(&record, shared).expect("a reply");
+    let reply = handle_rpc_record(&record, shared, None).expect("a reply");
     let mut reader = XdrReader::new(&reply);
     let reply_header: Vec<u32> = (0..6).filter_map(|_| reader.read_u32().ok()).collect();
     assert_eq!(reply_header, [5, 1, 0, 0, 0, 0]);

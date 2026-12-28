@@ -345,6 +345,41 @@ impl RangeCache {
         })
     }
 
+    /// The index of each block that the cache holds of the version
+    /// `file_version` of the file `path_names`, in no order.
+    pub(crate) fn list_block_indexes(&self, path_names: &[String], file_version: &str) -> Vec<u64> {
+        let index = self
+            .index
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        index
+            .block_by_key
+            .keys()
+            .filter(|block_key| {
+                block_key.file_version == file_version && block_key.path_names == path_names
+            })
+            .map(|block_key| block_key.block_index)
+            .collect()
+    }
+
+    /// Remove one block and its file. Does nothing for a block that the cache
+    /// does not hold.
+    pub(crate) fn remove_block(&self, path_names: &[String], file_version: &str, block_index: u64) {
+        let removed_block = self
+            .index
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove_block(&CacheBlockKey {
+                path_names: path_names.to_vec(),
+                file_version: file_version.to_string(),
+                block_index,
+            });
+        if let Some(removed_block) = removed_block {
+            self.unlink_block_file(&removed_block.file_name);
+            self.space_changed.notify_all();
+        }
+    }
+
     /// Store one block. A block larger than the cache limit stores
     /// nothing and answers `Ok`. The block's bytes are reserved in
     /// the index under the same lock as the eviction that makes

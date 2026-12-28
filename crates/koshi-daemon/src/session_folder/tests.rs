@@ -87,11 +87,37 @@ fn build_unwatched_folder() -> FolderWatchState {
     }
 }
 
+/// The attributes of a regular file of mode `0o644`.
+fn make_file_attributes(
+    file_version: &str,
+    file_length_bytes: u64,
+    entry_identity_key: &str,
+) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes,
+        file_version: file_version.to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 1,
+        entry_identity_key: entry_identity_key.to_string(),
+    }
+}
+
+/// The files that the fake desk was asked to create and to delete.
+#[derive(Default)]
+struct FakeDeskChanges {
+    /// While it is `true`, no create gets its answer.
+    is_create_held: AtomicBool,
+    create_count: AtomicUsize,
+    deleted_paths: Mutex<Vec<Vec<String>>>,
+}
+
 /// One fake desk TLS file service listener for tests.
 struct FakeDeskServer {
     address: String,
     certificate_fingerprint: String,
     range_read_count: Arc<AtomicUsize>,
+    file_changes: Arc<FakeDeskChanges>,
     should_stop: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -112,6 +138,7 @@ fn serve_fake_desk_connection(
     range_version: Arc<Mutex<String>>,
     path_attributes: Arc<Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>>,
     first_refusal_message: Arc<Mutex<Option<String>>>,
+    file_changes: Arc<FakeDeskChanges>,
 ) {
     let server_connection =
         ServerConnection::new(server_config).expect("the fake desk server connection makes");
@@ -158,6 +185,7 @@ fn serve_fake_desk_connection(
                 let call_range_read_count = Arc::clone(&range_read_count);
                 let call_range_version = Arc::clone(&range_version);
                 let call_path_attributes = Arc::clone(&path_attributes);
+                let call_file_changes = Arc::clone(&file_changes);
                 std::thread::spawn(move || {
                     let Ok(call) = read_file_service_record::<FileServiceCall>(&mut stream_socket)
                     else {
@@ -276,6 +304,41 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
+                        FileServiceCall::CreateFile { path_names, .. } => {
+                            call_file_changes
+                                .create_count
+                                .fetch_add(1, Ordering::SeqCst);
+                            while call_file_changes.is_create_held.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Attributes {
+                                    entry_name: path_names.last().cloned().unwrap_or_default(),
+                                    attributes: make_file_attributes("version-2", 0, ""),
+                                    parent_folder: None,
+                                },
+                            );
+                        }
+                        FileServiceCall::Delete { path_names, .. } => {
+                            lock(&call_file_changes.deleted_paths).push(path_names);
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::Deleted,
+                            );
+                        }
+                        FileServiceCall::SetUnixMode { unix_mode, .. } => {
+                            let _ = write_file_service_record(
+                                &mut stream_socket,
+                                &FileServiceAnswer::UnixModeSet {
+                                    attributes: FileServiceAttributes {
+                                        unix_mode,
+                                        ..make_file_attributes("version-2", 4, "")
+                                    },
+                                    replaced_version: Some("version-1".to_string()),
+                                },
+                            );
+                        }
                         _ => {
                             let _ = write_file_service_record(
                                 &mut stream_socket,
@@ -377,6 +440,8 @@ fn spawn_fake_desk_with_first_refusal(
     let range_read_count = Arc::new(AtomicUsize::new(0));
     let range_version = Arc::new(Mutex::new(range_version.to_string()));
     let path_attributes = Arc::new(Mutex::new(path_attributes));
+    let file_changes = Arc::new(FakeDeskChanges::default());
+    let thread_file_changes = Arc::clone(&file_changes);
     let should_thread_stop = Arc::clone(&should_stop);
     let thread_range_read_count = Arc::clone(&range_read_count);
     let accept_thread = std::thread::spawn(move || {
@@ -389,6 +454,7 @@ fn spawn_fake_desk_with_first_refusal(
                     let connection_range_version = Arc::clone(&range_version);
                     let connection_path_attributes = Arc::clone(&path_attributes);
                     let connection_first_refusal_message = Arc::clone(&first_refusal_message);
+                    let connection_file_changes = Arc::clone(&thread_file_changes);
                     std::thread::spawn(move || {
                         serve_fake_desk_connection(
                             socket,
@@ -397,6 +463,7 @@ fn spawn_fake_desk_with_first_refusal(
                             connection_range_version,
                             connection_path_attributes,
                             connection_first_refusal_message,
+                            connection_file_changes,
                         );
                     });
                 }
@@ -411,6 +478,7 @@ fn spawn_fake_desk_with_first_refusal(
         address,
         certificate_fingerprint,
         range_read_count,
+        file_changes,
         should_stop,
         accept_thread: Some(accept_thread),
     }
@@ -509,7 +577,7 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
         from_path_names: source_path.clone(),
         to_path_names: destination_path,
         replaced_entry_id: None,
-        source_entry_identity_key: "source-identity".to_string(),
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
     });
@@ -1452,7 +1520,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
     folder.sync_file(entry_id).unwrap();
     folder.write_file_range(entry_id, 1, b"!").unwrap();
-    finish_outbox_save(&folder.shared, entry_number, &sent, "v2").unwrap();
+    finish_outbox_save(&folder.shared, entry_number, &sent, "v2", true).unwrap();
     assert_eq!(
         folder.describe_local_edits(&path),
         Some(SpoolDescription {
@@ -1465,7 +1533,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     let newest = folder.shared.outbox.snapshot(entry_number).unwrap();
     assert_eq!(newest.finished_write.file_length_bytes, 5);
     assert_eq!(newest.finished_write.range_bytes().unwrap(), b"Q!Z");
-    finish_outbox_save(&folder.shared, entry_number, &newest, "v3").unwrap();
+    finish_outbox_save(&folder.shared, entry_number, &newest, "v3", true).unwrap();
     assert_eq!(folder.shared.outbox.entry_meta_for_path(&path), None);
     folder.close();
 }
@@ -1860,7 +1928,7 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
         replaced_entry_id: None,
-        source_entry_identity_key: "source-identity".to_string(),
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
     };
@@ -1958,7 +2026,7 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
         replaced_entry_id: Some(destination_id),
-        source_entry_identity_key: "source-identity".to_string(),
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
     };
@@ -2059,7 +2127,7 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
         replaced_entry_id: Some(destination_id),
-        source_entry_identity_key: "source-identity".to_string(),
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
     };
@@ -2158,7 +2226,7 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
         replaced_entry_id: Some(destination_id),
-        source_entry_identity_key: "source-identity".to_string(),
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
     };
@@ -2663,6 +2731,7 @@ fn a_read_runs_the_waiting_read_ahead_call_that_holds_its_block() {
     folder.close();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SessionFolder {
     /// Give the file `path_names` an edit that no app finished.
     pub(crate) fn write_unfinished_test_edit(&self, path_names: &[String]) {
@@ -2703,5 +2772,526 @@ fn a_rename_forgets_the_failed_send_of_an_earlier_rename_once_desk_answers() {
         "{rename_result:?}"
     );
     assert!(!folder.shared.outbox.has_failed_send_under(&path_names));
+    folder.close();
+}
+
+/// A folder of `fake_desk` whose sender takes no edit.
+fn open_folder_without_sender(state_directory: &Path, fake_desk: &FakeDeskServer) -> SessionFolder {
+    let folder = SessionFolder::open(state_directory, &make_fake_desk_saved_server(fake_desk))
+        .expect("the folder opens");
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    folder
+}
+
+/// Store `block_bytes` as the first cached block of `path_names` at
+/// `file_version`.
+fn store_first_block(
+    folder: &SessionFolder,
+    path_names: &[String],
+    file_version: &str,
+    block_bytes: &[u8],
+) {
+    folder
+        .shared
+        .range_cache
+        .put_block(path_names, file_version, 0, block_bytes)
+        .expect("the block stores");
+}
+
+/// The first cached block, of 4 bytes, of `path_names` at `file_version`.
+fn read_first_block(
+    folder: &SessionFolder,
+    path_names: &[String],
+    file_version: &str,
+) -> Option<Vec<u8>> {
+    folder
+        .shared
+        .range_cache
+        .read_block(path_names, file_version, 0, 4)
+}
+
+/// The version that the local edit of `path_names` started from.
+fn read_edit_base_version(folder: &SessionFolder, path_names: &[String]) -> Option<String> {
+    folder
+        .describe_local_edits(path_names)
+        .map(|edit| edit.base_version)
+}
+
+#[test]
+fn a_mode_change_keeps_the_cached_bytes_that_a_waiting_edit_needs() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-9");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let path_names = vec!["notes.txt".to_string()];
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    store_first_block(&folder, &path_names, "version-1", b"bbbb");
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+
+    folder
+        .set_unix_mode(entry_id, 0o600, None)
+        .expect("the mode is set");
+
+    assert_eq!(
+        read_edit_base_version(&folder, &path_names).as_deref(),
+        Some("version-2")
+    );
+    assert_eq!(read_first_block(&folder, &path_names, "version-1"), None);
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    let snapshot = folder
+        .shared
+        .outbox
+        .snapshot(entry_number)
+        .expect("the entry reads");
+    let kept_path = state_directory.path().join("kept.txt");
+    let mut kept_file = std::fs::File::create(&kept_path).expect("the kept file is made");
+    folder
+        .copy_whole_edit(&snapshot, &mut kept_file)
+        .expect("the cache gives the other bytes");
+    assert_eq!(
+        std::fs::read(&kept_path).expect("the kept file reads"),
+        b"bXbb"
+    );
+    folder.close();
+}
+
+#[test]
+fn a_rename_takes_the_cached_bytes_of_an_edit_along() {
+    for (desk_version, moved_base_version) in
+        [("version-1", "version-2"), ("version-5", "version-1")]
+    {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let path_names = vec!["notes.txt".to_string()];
+        let moved_path_names = vec!["renamed.txt".to_string()];
+        let fake_desk = spawn_fake_desk_with_path_attributes(
+            "version-9",
+            HashMap::from([(
+                path_names.clone(),
+                Some(make_file_attributes(desk_version, 4, "")),
+            )]),
+        );
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let entry_id = folder
+            .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+            .expect("the id assigns");
+        store_first_block(&folder, &path_names, "version-1", b"bbbb");
+        store_outbox_edit(
+            &folder,
+            &path_names,
+            1,
+            b"X",
+            &OutboxEntryState::ChangedOnDesk,
+        );
+
+        folder
+            .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+            .expect("the file is renamed");
+
+        assert_eq!(
+            read_edit_base_version(&folder, &moved_path_names).as_deref(),
+            Some(moved_base_version)
+        );
+        assert_eq!(
+            read_first_block(&folder, &moved_path_names, moved_base_version).as_deref(),
+            Some(b"bbbb".as_slice())
+        );
+        assert_eq!(read_first_block(&folder, &path_names, "version-1"), None);
+        folder.close();
+    }
+}
+
+#[test]
+fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-9");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let build_path = |folder_name: &str| vec![folder_name.to_string(), "notes.txt".to_string()];
+    for folder_name in ["docs", "docs-old"] {
+        store_first_block(&folder, &build_path(folder_name), "version-1", b"bbbb");
+        store_outbox_edit(
+            &folder,
+            &build_path(folder_name),
+            1,
+            b"X",
+            &OutboxEntryState::ChangedOnDesk,
+        );
+    }
+
+    folder.move_cached_edit_bases(
+        &PendingRename {
+            entry_id: 2,
+            new_parent_entry_id: ROOT_ENTRY_ID,
+            new_entry_name: "papers".to_string(),
+            from_path_names: vec!["docs".to_string()],
+            to_path_names: vec!["papers".to_string()],
+            replaced_entry_id: None,
+            source_attributes: make_file_attributes("folder-version-1", 0, ""),
+            replaced_spool_file_numbers: Vec::new(),
+            replaced_outbox_entry_numbers: Vec::new(),
+        },
+        "folder-version-1",
+        "folder-version-2",
+    );
+
+    assert_eq!(
+        ["docs", "papers", "docs-old"].map(|folder_name| read_first_block(
+            &folder,
+            &build_path(folder_name),
+            "version-1"
+        )),
+        [None, Some(b"bbbb".to_vec()), Some(b"bbbb".to_vec())]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_save_moves_the_cached_bytes_only_for_a_newer_edit_of_the_version_it_replaced() {
+    for (has_newer_edit, is_saved_over_base, old_block, new_block) in [
+        (true, true, None, Some(b"bXbb".to_vec())),
+        (true, false, Some(b"bbbb".to_vec()), None),
+        (false, true, Some(b"bbbb".to_vec()), None),
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-9");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let path_names = vec!["notes.txt".to_string()];
+        store_first_block(&folder, &path_names, "version-1", b"bbbb");
+        store_outbox_edit(
+            &folder,
+            &path_names,
+            1,
+            b"X",
+            &OutboxEntryState::WaitingToSend,
+        );
+        let entry_number = folder.list_outbox_entries()[0].entry_number;
+        let snapshot = folder
+            .shared
+            .outbox
+            .snapshot(entry_number)
+            .expect("the entry reads");
+        if has_newer_edit {
+            folder
+                .shared
+                .spool
+                .write(&path_names, "version-1", 4, 3, b"Q")
+                .expect("the newer edit lands");
+        }
+
+        finish_outbox_save(
+            &folder.shared,
+            entry_number,
+            &snapshot,
+            "version-2",
+            is_saved_over_base,
+        )
+        .expect("the save ends");
+
+        assert_eq!(
+            read_edit_base_version(&folder, &path_names).as_deref(),
+            has_newer_edit.then_some("version-2")
+        );
+        assert_eq!(
+            [
+                read_first_block(&folder, &path_names, "version-1"),
+                read_first_block(&folder, &path_names, "version-2"),
+            ],
+            [old_block, new_block]
+        );
+        folder.close();
+    }
+}
+
+#[test]
+fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
+    const BLOCK_BYTE_COUNT: usize = RANGE_CACHE_BLOCK_BYTE_COUNT as usize;
+    let old_length_bytes = 2 * RANGE_CACHE_BLOCK_BYTE_COUNT + 4;
+    let mut extended_block = vec![0; BLOCK_BYTE_COUNT];
+    extended_block[..4].copy_from_slice(b"bbbb");
+    for (new_length_bytes, new_blocks) in [
+        (
+            3 * RANGE_CACHE_BLOCK_BYTE_COUNT,
+            [
+                Some(vec![b'b'; BLOCK_BYTE_COUNT]),
+                Some(vec![b'X'; BLOCK_BYTE_COUNT]),
+                Some(extended_block),
+            ],
+        ),
+        (2, [Some(b"bb".to_vec()), None, None]),
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-9");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let path_names = vec!["notes.txt".to_string()];
+        let range_cache = &folder.shared.range_cache;
+        for (block_index, block_byte_count) in [(0, BLOCK_BYTE_COUNT), (2, 4)] {
+            range_cache
+                .put_block(
+                    &path_names,
+                    "version-1",
+                    block_index,
+                    &vec![b'b'; block_byte_count],
+                )
+                .expect("the block stores");
+        }
+        let spool = &folder.shared.spool;
+        spool
+            .write(
+                &path_names,
+                "version-1",
+                old_length_bytes,
+                RANGE_CACHE_BLOCK_BYTE_COUNT,
+                &vec![b'X'; BLOCK_BYTE_COUNT],
+            )
+            .expect("the write lands");
+        spool
+            .truncate(&path_names, "version-1", old_length_bytes, new_length_bytes)
+            .expect("the truncate lands");
+        spool
+            .drain(|finished_write| {
+                folder
+                    .shared
+                    .outbox
+                    .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+                    .map(|_| ())
+                    .map_err(|_| ())
+            })
+            .map_err(|_| ())
+            .expect("the spool drains");
+        let snapshot = folder
+            .shared
+            .outbox
+            .snapshot(folder.list_outbox_entries()[0].entry_number)
+            .expect("the entry reads");
+        let new_version = DeskFileVersion {
+            path_names: &path_names,
+            file_version: "version-2",
+            file_length_bytes: new_length_bytes,
+        };
+
+        folder.shared.move_cached_blocks(
+            &DeskFileVersion {
+                path_names: &path_names,
+                file_version: "version-1",
+                file_length_bytes: old_length_bytes,
+            },
+            &new_version,
+            Some(&snapshot.finished_write),
+        );
+
+        let read_blocks = [0, 1, 2].map(|block_index| {
+            range_cache.read_block(
+                &path_names,
+                "version-2",
+                block_index,
+                new_version.compute_block_byte_count(block_index),
+            )
+        });
+        assert!(read_blocks == new_blocks, "length {new_length_bytes}");
+        assert_eq!(
+            range_cache.list_block_indexes(&path_names, "version-1"),
+            Vec::<u64>::new()
+        );
+        folder.close();
+    }
+}
+
+/// Answer the edit `X` at byte 1 of `notes.txt` with a copy beside the file.
+/// `run_during_create` runs while desk makes the copy. Gives how the answer
+/// ended.
+fn save_copy_while_desk_creates_it(
+    folder: &SessionFolder,
+    fake_desk: &FakeDeskServer,
+    run_during_create: impl FnOnce(),
+) -> Result<WaitingEditOutcome, SessionFolderError> {
+    store_outbox_edit(
+        folder,
+        &["notes.txt".to_string()],
+        1,
+        b"X",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+    let outbox_entry = folder.list_outbox_entries()[0].clone();
+    let file_changes = &fake_desk.file_changes;
+    file_changes.is_create_held.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let answer_thread = scope.spawn(|| {
+            folder.send_whole_edit(&outbox_entry, &WaitingEditAnswer::SaveCopy, "laptop")
+        });
+        while file_changes.create_count.load(Ordering::SeqCst) == 0 && !answer_thread.is_finished()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        run_during_create();
+        file_changes.is_create_held.store(false, Ordering::SeqCst);
+        answer_thread.join().expect("the answer thread ends")
+    })
+}
+
+#[test]
+fn an_answer_holds_no_file_while_desk_creates_the_copy() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let shared = Arc::clone(&folder.shared);
+    let mut are_files_free = false;
+
+    let answer_result = save_copy_while_desk_creates_it(&folder, &fake_desk, || {
+        let (guard_sender, guard_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(shared.spool.lock_all_path_guards());
+            let _ = guard_sender.send(());
+        });
+        are_files_free = guard_receiver.recv_timeout(Duration::from_secs(5)).is_ok();
+    });
+
+    assert!(are_files_free);
+    assert!(
+        matches!(answer_result, Ok(WaitingEditOutcome::Applied)),
+        "{answer_result:?}"
+    );
+    let outbox_entries = folder.list_outbox_entries();
+    assert_eq!(outbox_entries.len(), 1);
+    assert_eq!(outbox_entries[0].path_names, ["notes (laptop).txt"]);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.deleted_paths),
+        Vec::<Vec<String>>::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn an_app_that_writes_during_an_answer_keeps_its_edit() {
+    for (written_name, written_version, written_length_bytes, deleted_paths) in [
+        (
+            "notes.txt",
+            "version-1",
+            4,
+            vec![vec!["notes (laptop).txt".to_string()]],
+        ),
+        ("notes (laptop).txt", "version-2", 0, Vec::new()),
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let written_path_names = [written_name.to_string()];
+
+        let answer_result = save_copy_while_desk_creates_it(&folder, &fake_desk, || {
+            folder
+                .shared
+                .spool
+                .write(
+                    &written_path_names,
+                    written_version,
+                    written_length_bytes,
+                    0,
+                    b"Q",
+                )
+                .expect("the app writes");
+        });
+
+        assert!(
+            matches!(answer_result, Err(SessionFolderError::EditInUse)),
+            "{answer_result:?}"
+        );
+        assert_eq!(*lock(&fake_desk.file_changes.deleted_paths), deleted_paths);
+        assert_eq!(
+            folder
+                .shared
+                .spool
+                .describe(&written_path_names)
+                .map(|description| description.base_version)
+                .as_deref(),
+            Some(written_version)
+        );
+        let outbox_entries = folder.list_outbox_entries();
+        assert_eq!(outbox_entries.len(), 1);
+        assert_eq!(outbox_entries[0].path_names, ["notes.txt"]);
+        assert_eq!(
+            outbox_entries[0].outbox_state,
+            OutboxEntryState::ChangedOnDesk
+        );
+        folder.close();
+    }
+}
+
+#[test]
+fn each_of_several_moved_programs_gives_its_execute_bits_to_the_file_at_its_name() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let build_path = |program_number: usize| vec![format!("program-{program_number}")];
+    folder.note_moved_program(&build_path(0), 0o755);
+    folder.note_moved_program(&build_path(1), 0o700);
+    assert_eq!(
+        [0, 1, 2].map(
+            |program_number| folder.find_moved_execute_bits(&build_path(program_number), 0o644)
+        ),
+        [0o111, 0o100, 0]
+    );
+
+    folder.note_moved_program(&build_path(0), 0o700);
+    assert_eq!(folder.find_moved_execute_bits(&build_path(0), 0o644), 0o100);
+    assert_eq!(lock(&folder.shared.moved_programs).len(), 2);
+
+    for program_number in 2..=MAX_MOVED_PROGRAM_COUNT {
+        folder.note_moved_program(&build_path(program_number), 0o755);
+    }
+    assert_eq!(
+        lock(&folder.shared.moved_programs).len(),
+        MAX_MOVED_PROGRAM_COUNT
+    );
+    assert_eq!(
+        [1, 0, MAX_MOVED_PROGRAM_COUNT].map(
+            |program_number| folder.find_moved_execute_bits(&build_path(program_number), 0o644)
+        ),
+        [0, 0o100, 0o111]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_change_with_a_wait_limit_of_0_ends_at_once_while_a_send_runs() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let path_names = vec!["notes.txt".to_string()];
+    let entry_id = folder
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the id assigns");
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::ChangedOnDesk,
+    );
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    let outbox_claim = folder
+        .shared
+        .outbox
+        .claim_entry(entry_number, &OutboxEntryState::ChangedOnDesk)
+        .expect("the claim stands");
+
+    let mode_result = folder.set_unix_mode(entry_id, 0o600, Some(Duration::ZERO));
+
+    assert!(
+        matches!(mode_result, Err(SessionFolderError::OutboxEntrySending)),
+        "{mode_result:?}"
+    );
+    drop(outbox_claim);
     folder.close();
 }

@@ -99,6 +99,9 @@ pub(super) struct SessionFolderFollow {
     /// Each question that found no place, with its text, by the entry number of
     /// its edit.
     unasked_question_by_entry_number: BTreeMap<u64, (String, WaitingEditQuestion)>,
+    /// The revision of the notification history at which a question last found
+    /// no place. No question finds one until the revision changes.
+    full_notification_revision: Option<u64>,
     /// What the last change said about the server.
     is_server_reachable: bool,
     /// The router connection of the follow thread.
@@ -243,6 +246,7 @@ impl SessionFolderFollow {
             waiting_edits: Vec::new(),
             posted_edit_by_entry_number: BTreeMap::new(),
             unasked_question_by_entry_number: BTreeMap::new(),
+            full_notification_revision: None,
             is_server_reachable: true,
             router_connection_slot: Arc::default(),
             _endpoint_file_watch: None,
@@ -461,8 +465,13 @@ impl SessionFolderFollow {
     }
 
     /// Post each question that found no place, lowest entry number first, up to
-    /// the first one that finds none again.
+    /// the first one that finds none again. Does nothing while the notification
+    /// history is as it was when a question last found no place.
     fn post_unasked_questions(&mut self, client: &mut Client) {
+        let notification_revision = client.get_notification_history().get_revision();
+        if self.full_notification_revision == Some(notification_revision) {
+            return;
+        }
         while let Some(unasked_question) = self.unasked_question_by_entry_number.first_entry() {
             let (question_text, waiting_edit_question) = unasked_question.get();
             let is_asked = client.post_waiting_edit_notification(
@@ -472,6 +481,8 @@ impl SessionFolderFollow {
                 SystemTime::now(),
             );
             if !is_asked {
+                self.full_notification_revision =
+                    Some(client.get_notification_history().get_revision());
                 return;
             }
             unasked_question.remove();

@@ -14,6 +14,7 @@ use koshi_ipc::file_service::{
 };
 
 use crate::session_folder::{FoundEntry, SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder_change_threads::ChangeThreads;
 
 const RPC_VERSION: u32 = 2;
 const NFS_PROGRAM: u32 = 100_003;
@@ -61,7 +62,7 @@ const FSINFO_MAX_TRANSFER_BYTE_COUNT: u32 = 65536;
 /// How long a rename or a delete waits for the send of the file before it
 /// answers [`NFS3ERR_JUKEBOX`], which makes the system call again after some
 /// seconds. It is shorter than the 10 seconds of the `timeo` mount option.
-const SEND_WAIT_LIMIT: Duration = Duration::from_secs(8);
+pub(crate) const SEND_WAIT_LIMIT: Duration = Duration::from_secs(8);
 /// The most replay marks that stand at the same time.
 const MAX_REPLAY_MARK_COUNT: usize = 1024;
 /// The start of the name that the system's NFS client gives a deleted file
@@ -71,6 +72,7 @@ const DELETED_OPEN_FILE_NAME_PREFIX: &str = ".nfs.";
 pub(crate) struct SharedServer {
     pub(crate) folder: Arc<SessionFolder>,
     pub(crate) write_verifier: u64,
+    pub(crate) change_threads: ChangeThreads,
     replay_marks: Mutex<Vec<StoredReplayMark>>,
 }
 
@@ -79,6 +81,7 @@ impl SharedServer {
         Self {
             folder,
             write_verifier,
+            change_threads: ChangeThreads::default(),
             replay_marks: Mutex::new(Vec::new()),
         }
     }
@@ -271,14 +274,20 @@ pub(crate) fn can_wait_for_send(record_bytes: &[u8]) -> bool {
 }
 
 /// The reply to one request record, or `None` for a record that gets no reply:
-/// one that is no request, or that names no account.
+/// one that is no request, or that names no account. A rename, a delete and a
+/// mode change wait for the send of an edit for `send_wait_limit` at most, then
+/// answer [`NFS3ERR_JUKEBOX`].
 ///
 /// An NFS call of an account other than this one is refused, except
 /// [`NULL_PROCEDURE`], and except a call of the system account that is in
 /// [`SYSTEM_ACCOUNT_PROCEDURES`]. The mount program answers every account: the
 /// system's NFS client calls it as the system account, and its answer is the
 /// constant handle of the root folder.
-pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> Option<Vec<u8>> {
+pub(crate) fn handle_rpc_record(
+    record_bytes: &[u8],
+    shared: &SharedServer,
+    send_wait_limit: Option<Duration>,
+) -> Option<Vec<u8>> {
     let mut reader = XdrReader::new(record_bytes);
     let transaction_id = reader.read_u32().ok()?;
     let message_type = reader.read_u32().ok()?;
@@ -313,7 +322,7 @@ pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> O
         ));
     }
     let result_bytes = match program {
-        NFS_PROGRAM => handle_nfs_call(procedure, &mut reader, shared),
+        NFS_PROGRAM => handle_nfs_call(procedure, &mut reader, shared, send_wait_limit),
         MOUNT_PROGRAM => handle_mount_call(procedure, &mut reader),
         _ => return Some(encode_program_unavailable(transaction_id)),
     };
@@ -464,6 +473,7 @@ fn handle_nfs_call(
     procedure: u32,
     reader: &mut XdrReader,
     shared: &SharedServer,
+    send_wait_limit: Option<Duration>,
 ) -> Option<Vec<u8>> {
     let folder = &shared.folder;
     match procedure {
@@ -534,8 +544,7 @@ fn handle_nfs_call(
                 return Some(writer.into_bytes());
             }
             if let Some(unix_mode) = sattr.mode.filter(|_| mode_request.is_none()) {
-                if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, Some(SEND_WAIT_LIMIT))
-                {
+                if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, send_wait_limit) {
                     writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(Some(&before_attributes), None);
                     return Some(writer.into_bytes());
@@ -937,7 +946,7 @@ fn handle_nfs_call(
             let before_attributes = read_attributes(folder, parent_entry_id).ok();
             let child = lookup_child(folder, parent_entry_id, &entry_name);
             match child {
-                Ok(found) => match folder.delete_entry(found.entry_id, Some(SEND_WAIT_LIMIT)) {
+                Ok(found) => match folder.delete_entry(found.entry_id, send_wait_limit) {
                     Ok(()) => {
                         let after_attributes = read_attributes(folder, parent_entry_id).ok();
                         writer.write_u32(NFS3_OK);
@@ -989,7 +998,7 @@ fn handle_nfs_call(
                         found.entry_id,
                         new_parent_entry_id,
                         &new_entry_name,
-                        Some(SEND_WAIT_LIMIT),
+                        send_wait_limit,
                     ) {
                         Ok(_) => {
                             let old_after = read_attributes(folder, old_parent_entry_id).ok();

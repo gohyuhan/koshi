@@ -111,10 +111,11 @@ fn a_change_runs_on_its_own_thread_only_while_an_edit_is_unsent() {
         next_file_handle: AtomicU64::new(1),
         unlinked_file_directory: test_directory.path().to_path_buf(),
         next_unlinked_file_number: AtomicU64::new(1),
+        change_threads: ChangeThreads::default(),
     }));
     let find_change_thread = || {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
-        file_system.run_change(move |_| {
+        file_system.run_change(move |_, _| {
             let _ = thread_sender.send(std::thread::current().id());
         });
         thread_receiver

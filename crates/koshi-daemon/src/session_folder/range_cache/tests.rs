@@ -352,3 +352,39 @@ fn tiny_files_consume_space() {
         Some(b"x".to_vec())
     );
 }
+
+#[test]
+fn block_indexes_list_one_version_of_one_file_and_a_removed_block_leaves_its_folder() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let path_names = ["file.bin".to_string()];
+    for (file_name, file_version, block_index) in [
+        ("file.bin", "v1", 0),
+        ("file.bin", "v1", 7),
+        ("file.bin", "v2", 1),
+        ("other.bin", "v1", 2),
+    ] {
+        cache
+            .put_block(
+                &[file_name.to_string()],
+                file_version,
+                block_index,
+                &block_bytes(0x61, 4),
+            )
+            .expect("the block stores");
+    }
+    let list_sorted_block_indexes = || {
+        let mut block_indexes = cache.list_block_indexes(&path_names, "v1");
+        block_indexes.sort_unstable();
+        block_indexes
+    };
+    assert_eq!(list_sorted_block_indexes(), [0, 7]);
+
+    cache.remove_block(&path_names, "v1", 7);
+    cache.remove_block(&path_names, "v1", 7);
+
+    assert_eq!(list_sorted_block_indexes(), [0]);
+    assert_eq!(cache.read_block(&path_names, "v1", 7, 4), None);
+    assert_eq!(cache.list_block_indexes(&path_names, "v2"), [1]);
+    assert_eq!(file_names_in(&test_cache.cache_folder_path).len(), 3);
+}

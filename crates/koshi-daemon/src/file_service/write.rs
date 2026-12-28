@@ -1532,30 +1532,106 @@ fn set_verified_entry_mode(
     })
 }
 
-/// Set the permission bits of the entry `entry_name`. A link is not followed.
+/// Set the permission bits of the entry `entry_name`, which `entry_stat`
+/// describes, through a handle on it. A link is not followed.
+///
+/// # Errors
+/// [`FileServiceRefusal::Changed`] when the name holds no entry, another entry,
+/// or the entry with another mode than `entry_stat` has. No mode changes then.
 #[cfg(unix)]
 fn set_mode_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
-    _entry_stat: &EntryStat,
+    entry_stat: &EntryStat,
     unix_mode: u32,
 ) -> Result<(), FileServiceRefusal> {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     let entry_c_string =
         c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
     // SAFETY: the folder handle is open and the name ends at a NUL.
-    let chmod_result = unsafe {
-        libc::fchmodat(
+    let opened_descriptor = unsafe {
+        libc::openat(
             change_folder.folder.as_raw_fd(),
             entry_c_string.as_ptr(),
-            unix_mode as libc::mode_t,
-            libc::AT_SYMLINK_NOFOLLOW,
+            MODE_CHANGE_ACCESS
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_NOCTTY
+                | libc::O_CLOEXEC,
         )
     };
-    if chmod_result != 0 {
-        return Err(map_unix_change_error(&io::Error::last_os_error()));
+    if opened_descriptor < 0 {
+        let open_error = io::Error::last_os_error();
+        return match open_error.raw_os_error() {
+            Some(libc::ENOENT | libc::ELOOP) => Err(FileServiceRefusal::Changed),
+            #[cfg(target_os = "macos")]
+            Some(libc::EACCES) => set_mode_by_file_number(entry_stat, unix_mode),
+            _ => Err(map_unix_change_error(&open_error)),
+        };
     }
-    Ok(())
+    // SAFETY: the descriptor is a new owned descriptor.
+    let opened_entry_file = unsafe { File::from_raw_fd(opened_descriptor) };
+    let opened_stat = entry_stat_from_unix_stat(
+        &stat_held_folder(opened_entry_file.as_raw_fd()).map_err(map_io_error_to_refusal)?,
+    );
+    if opened_stat.identity_key != entry_stat.identity_key
+        || opened_stat.unix_mode != entry_stat.unix_mode
+    {
+        return Err(FileServiceRefusal::Changed);
+    }
+    set_mode_of_opened_entry(&opened_entry_file, unix_mode)
+        .map_err(|mode_error| map_unix_change_error(&mode_error))
+}
+
+/// The access that a mode change opens an entry with. `O_PATH` opens an entry
+/// that this account cannot read.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MODE_CHANGE_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const MODE_CHANGE_ACCESS: libc::c_int = libc::O_RDONLY;
+
+/// Set the permission bits of the entry that the `O_PATH` handle
+/// `opened_entry_file` holds, through its `/proc/self/fd` link.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_mode_of_opened_entry(opened_entry_file: &File, unix_mode: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        format!("/proc/self/fd/{}", opened_entry_file.as_raw_fd()),
+        std::fs::Permissions::from_mode(unix_mode),
+    )
+}
+
+/// Set the permission bits of the entry that `opened_entry_file` holds.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn set_mode_of_opened_entry(opened_entry_file: &File, unix_mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    opened_entry_file.set_permissions(std::fs::Permissions::from_mode(unix_mode))
+}
+
+/// Set the permission bits of the entry of `entry_stat` through the path
+/// `/.vol/<volume number>/<file number>`, which names that entry under any name
+/// it has. It takes an entry that this account cannot read.
+///
+/// # Errors
+/// [`FileServiceRefusal::Changed`] when the entry is gone.
+#[cfg(target_os = "macos")]
+fn set_mode_by_file_number(
+    entry_stat: &EntryStat,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        format!(
+            "/.vol/{}/{}",
+            entry_stat.volume_number, entry_stat.file_number
+        ),
+        std::fs::Permissions::from_mode(unix_mode),
+    )
+    .map_err(|mode_error| match mode_error.kind() {
+        io::ErrorKind::NotFound => FileServiceRefusal::Changed,
+        _ => map_unix_change_error(&mode_error),
+    })
 }
 
 /// Make the file `entry_name` read-only when `unix_mode` holds no write bit,

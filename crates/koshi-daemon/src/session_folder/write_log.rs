@@ -125,6 +125,24 @@ impl LogSnapshot {
         merge_file_ranges(&self.ranges)
     }
 
+    /// Copy the dirty bytes that intersect `output_slice`, whose first byte
+    /// stands at `start_offset_byte_count`, from `data_file` into it.
+    pub(crate) fn overlay_into(
+        &self,
+        data_file: &File,
+        start_offset_byte_count: u64,
+        output_slice: &mut [u8],
+    ) -> io::Result<()> {
+        let end_offset_byte_count = start_offset_byte_count + output_slice.len() as u64;
+        overlay_ranges_into(
+            &self.ranges,
+            data_file,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            output_slice,
+        )
+    }
+
     /// Copy every dirty range into `target` in bounded chunks.
     pub(crate) fn copy_into_write_log(
         &self,
@@ -169,6 +187,53 @@ impl LogSnapshot {
         }
         Ok(range_bytes)
     }
+}
+
+/// Copy the bytes of `ranges`, which stand in the log file `data_file`, that
+/// intersect `[start_offset_byte_count, end_offset_byte_count)` into
+/// `output_slice`, whose first byte stands at `start_offset_byte_count`.
+fn overlay_ranges_into(
+    ranges: &[SnapshotRange],
+    data_file: &File,
+    start_offset_byte_count: u64,
+    end_offset_byte_count: u64,
+    output_slice: &mut [u8],
+) -> io::Result<()> {
+    for extent in ranges {
+        let Some(extent_end) = extent
+            .start_offset_byte_count
+            .checked_add(extent.byte_count)
+        else {
+            return Err(invalid_log_data());
+        };
+        let overlap_start = extent.start_offset_byte_count.max(start_offset_byte_count);
+        let overlap_end = extent_end.min(end_offset_byte_count);
+        if overlap_start >= overlap_end {
+            continue;
+        }
+        let overlap_byte_count =
+            usize::try_from(overlap_end - overlap_start).map_err(|_| invalid_log_data())?;
+        let output_offset = usize::try_from(overlap_start - start_offset_byte_count)
+            .map_err(|_| invalid_log_data())?;
+        let output_end = output_offset
+            .checked_add(overlap_byte_count)
+            .ok_or_else(invalid_log_data)?;
+        let output_piece = output_slice
+            .get_mut(output_offset..output_end)
+            .ok_or_else(invalid_log_data)?;
+        match extent.data_offset_in_log {
+            Some(data_offset_in_log) => {
+                let log_offset = data_offset_in_log
+                    .checked_add(overlap_start - extent.start_offset_byte_count)
+                    .ok_or_else(invalid_log_data)?;
+                file_read_exact_at(data_file, log_offset, output_piece)?;
+            }
+            None => {
+                output_piece.fill(0);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn invalid_log_data() -> io::Error {
@@ -590,41 +655,13 @@ impl WriteLog {
         end_offset_byte_count: u64,
         output_slice: &mut [u8],
     ) -> io::Result<()> {
-        for extent in &self.extents {
-            let Some(extent_end) = extent
-                .start_offset_byte_count
-                .checked_add(extent.byte_count)
-            else {
-                return Err(invalid_log_data());
-            };
-            let overlap_start = extent.start_offset_byte_count.max(start_offset_byte_count);
-            let overlap_end = extent_end.min(end_offset_byte_count);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            let overlap_byte_count =
-                usize::try_from(overlap_end - overlap_start).map_err(|_| invalid_log_data())?;
-            let output_offset = usize::try_from(overlap_start - start_offset_byte_count)
-                .map_err(|_| invalid_log_data())?;
-            let output_end = output_offset
-                .checked_add(overlap_byte_count)
-                .ok_or_else(invalid_log_data)?;
-            let output_piece = output_slice
-                .get_mut(output_offset..output_end)
-                .ok_or_else(invalid_log_data)?;
-            match extent.data_offset_in_log {
-                Some(data_offset_in_log) => {
-                    let log_offset = data_offset_in_log
-                        .checked_add(overlap_start - extent.start_offset_byte_count)
-                        .ok_or_else(invalid_log_data)?;
-                    file_read_exact_at(&self.data_file, log_offset, output_piece)?;
-                }
-                None => {
-                    output_piece.fill(0);
-                }
-            }
-        }
-        Ok(())
+        overlay_ranges_into(
+            &self.extents,
+            &self.data_file,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            output_slice,
+        )
     }
 }
 

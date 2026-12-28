@@ -544,10 +544,10 @@ impl KeptEntries {
             entry_state_by_name: folder
                 .entries
                 .iter()
-                .map(|entry| {
+                .map(|folder_entry| {
                     (
-                        entry.entry_name.clone(),
-                        KeptEntryState::Present(entry.attributes.clone()),
+                        folder_entry.entry_name.clone(),
+                        KeptEntryState::Present(folder_entry.attributes.clone()),
                     )
                 })
                 .collect(),

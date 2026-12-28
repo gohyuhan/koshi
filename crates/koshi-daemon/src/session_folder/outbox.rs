@@ -1064,15 +1064,18 @@ impl Outbox {
     }
 
     /// Move reserved entries under `from_path_names` to
-    /// `to_path_names` and remove reserved destination entries. The
-    /// reservation keeps every touched entry claimed until this method
-    /// and the caller release it.
+    /// `to_path_names` and remove reserved destination entries. The entry of
+    /// `from_path_names` itself moves to `new_version` when it started from
+    /// `replaced_version`, and keeps its base otherwise. The reservation keeps
+    /// every touched entry claimed until this method and the caller release
+    /// it.
     pub(crate) fn apply_reserved_rename(
         &self,
         reservation: OutboxSubtreeReservation,
         from_path_names: &[String],
         to_path_names: &[String],
-        new_base_version: &str,
+        replaced_version: &str,
+        new_version: &str,
         replaced_entry_numbers: &[u64],
     ) -> Result<(), OutboxError> {
         let _mutation_guard = self
@@ -1110,8 +1113,10 @@ impl Outbox {
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
             updated_meta.path_names = new_path_names.clone();
-            if old_path_names.as_slice() == from_path_names {
-                updated_meta.base_version = new_base_version.to_string();
+            if old_path_names.as_slice() == from_path_names
+                && updated_meta.base_version == replaced_version
+            {
+                updated_meta.base_version = new_version.to_string();
             }
             write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
             *meta = updated_meta;

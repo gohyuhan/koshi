@@ -786,6 +786,7 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
             reservation,
             &source_path,
             &destination_path,
+            "version-1",
             "v9",
             &replaced_entry_numbers,
         )
@@ -811,6 +812,7 @@ fn outbox_reserved_rename_replaces_destination_and_reopens() {
             retry_reservation,
             &source_path,
             &destination_path,
+            "version-1",
             "v9",
             &replaced_entry_numbers,
         )
@@ -860,6 +862,7 @@ fn outbox_reserved_rename_keeps_child_base_versions() {
             reservation,
             &source_folder,
             &destination_folder,
+            "version-1",
             "renamed-version",
             &[],
         )
@@ -970,4 +973,38 @@ fn a_failed_send_wakes_the_waiters_and_stands_until_a_rename_asks_again() {
         .expect("the state is set"));
     outbox.note_every_send_failed();
     assert!(!outbox.has_failed_send_under(&path_names));
+}
+
+#[test]
+fn outbox_reserved_rename_keeps_the_base_of_an_edit_that_started_from_another_version() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox = Outbox::open(temp_directory.path()).expect("the outbox opens");
+    let source_path = vec!["report.pdf".to_string()];
+    let destination_path = vec!["notes.txt".to_string()];
+    outbox
+        .merge_finished_write(
+            finished_write_at(temp_directory.path(), source_path.clone()),
+            OutboxEntryState::ChangedOnDesk,
+        )
+        .expect("the entry lands");
+    let reservation = outbox
+        .reserve_rename(&source_path, &destination_path)
+        .expect("the rename reserves");
+    outbox
+        .apply_reserved_rename(
+            reservation,
+            &source_path,
+            &destination_path,
+            "version-2",
+            "version-3",
+            &[],
+        )
+        .expect("the rename applies");
+    assert_eq!(
+        outbox
+            .entry_meta_for_path(&destination_path)
+            .expect("the moved entry remains")
+            .base_version,
+        "version-1"
+    );
 }
