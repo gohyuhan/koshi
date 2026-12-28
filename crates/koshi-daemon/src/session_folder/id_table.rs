@@ -450,24 +450,20 @@ impl IdTable {
             })
     }
 
-    /// The name of each entry with an id in the folder at `folder_path_names`,
-    /// in name order, with no touch. Empty for a folder with no id.
-    pub(crate) fn list_entry_names(&self, folder_path_names: &[String]) -> Vec<String> {
-        let mut entry_names: Vec<String> = self
-            .find_entry_id_by_path(folder_path_names)
-            .and_then(|folder_entry_id| {
-                self.child_entry_ids_by_parent_entry_id
-                    .get(&folder_entry_id)
-            })
+    /// The id of each entry that stands directly in the folder
+    /// `folder_entry_id`, lowest first, with no touch.
+    pub(crate) fn list_child_entry_ids(&self, folder_entry_id: u64) -> Vec<u64> {
+        let mut child_entry_ids: Vec<u64> = self
+            .child_entry_ids_by_parent_entry_id
+            .get(&folder_entry_id)
             .into_iter()
             .flatten()
+            .copied()
             // The root is its own parent.
-            .filter(|child_entry_id| **child_entry_id != ROOT_ENTRY_ID)
-            .filter_map(|child_entry_id| self.record_by_entry_id.get(child_entry_id))
-            .map(|child_record| child_record.entry_name.clone())
+            .filter(|child_entry_id| *child_entry_id != ROOT_ENTRY_ID)
             .collect();
-        entry_names.sort_unstable();
-        entry_names
+        child_entry_ids.sort_unstable();
+        child_entry_ids
     }
 
     /// Validate the parent and counter before a new assignment.

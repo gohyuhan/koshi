@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::{select_readable_execute_bits, CreatedLinkTarget};
 use koshi_ipc::file_service::{
-    FileEntryKind, FileServiceAttributes, FileServiceEntry, FileServiceRefusal, FolderWatchState,
+    FileEntryKind, FileServiceAttributes, FileServiceEntry, FileServiceRefusal,
+    FileServiceWatchRecord, FolderWatchState,
 };
 use koshi_ipc::forward_stream::StreamSocket;
 use koshi_ipc::protocol::ConnectionToken;
@@ -501,7 +502,7 @@ struct SharedSessionFolder {
     connection_slot_changed: Condvar,
     connection_generation_counter: Mutex<u64>,
     kept_entries: Mutex<KeptEntries>,
-    id_table: Mutex<IdTable>,
+    id_table: Arc<Mutex<IdTable>>,
     id_append_lock: Mutex<Option<std::fs::File>>,
     /// The path of the `ids` file.
     ids_file_path: PathBuf,
@@ -1506,6 +1507,44 @@ fn classify_root_kind_failure(call_error: &FileServiceCallError) -> RootKindFail
     }
 }
 
+/// Apply `watch_record` to the kept entries, and hand its change to the change
+/// events. `connection_slot` stays locked until the kept entries hold it. The
+/// folder of the change gets an id when the viewer keeps its listing. A record
+/// with a folder path that breaks a name rule changes nothing.
+fn take_watch_record(
+    shared: &SharedSessionFolder,
+    connection_slot: MutexGuard<'_, ConnectionSlot>,
+    watch_record: FileServiceWatchRecord,
+) {
+    let Some(watch_record) = watch_record.into_valid_record() else {
+        return;
+    };
+    let mut kept_entries = lock(&shared.kept_entries);
+    let described_change = kept_entries.describe_change(&watch_record);
+    let is_folder_kept = described_change.as_ref().is_some_and(|(change, _)| {
+        change
+            .path_names
+            .split_last()
+            .is_some_and(|(_, folder_path_names)| kept_entries.is_folder_kept(folder_path_names))
+    });
+    kept_entries.apply_watch_record(&watch_record);
+    drop(kept_entries);
+    drop(connection_slot);
+    let Some((change, file_version)) = described_change else {
+        return;
+    };
+    if is_folder_kept {
+        shared.assign_parent_folder_id(&change.path_names);
+    }
+    let mut change_events = lock(&shared.change_events);
+    let has_unsent_edit = shared
+        .outbox
+        .entry_meta_for_path(&change.path_names)
+        .is_some()
+        || shared.spool.describe(&change.path_names).is_some();
+    change_events.note_reported_change(change, file_version, has_unsent_edit);
+}
+
 /// The watch reader loop of one connection: read watch records, apply each to
 /// the kept entries, and hand the change to the change events. The cached
 /// blocks of every version stay. The watch socket holds no read timeout. The
@@ -1521,7 +1560,7 @@ fn run_watch_reader(
             return;
         }
         let watch_record = match koshi_ipc::file_service::read_file_service_record::<
-            koshi_ipc::file_service::FileServiceWatchRecord,
+            FileServiceWatchRecord,
         >(&mut watch_socket)
         {
             Ok(watch_record) => watch_record,
@@ -1530,29 +1569,15 @@ fn run_watch_reader(
             // EOF.
             Err(_) => break,
         };
-        let reported_change = {
-            let slot = lock(&shared.connection_slot);
-            if !matches!(
-                &*slot,
-                ConnectionSlot::Live { connection_generation: current, .. }
-                    if *current == connection_generation
-            ) {
-                return;
-            }
-            let mut kept = lock(&shared.kept_entries);
-            let reported_change = kept.describe_change(&watch_record);
-            kept.apply_watch_record(&watch_record);
-            reported_change
-        };
-        if let Some((change, file_version)) = reported_change {
-            let mut change_events = lock(&shared.change_events);
-            let has_unsent_edit = shared
-                .outbox
-                .entry_meta_for_path(&change.path_names)
-                .is_some()
-                || shared.spool.describe(&change.path_names).is_some();
-            change_events.note_reported_change(change, file_version, has_unsent_edit);
+        let slot = lock(&shared.connection_slot);
+        if !matches!(
+            &*slot,
+            ConnectionSlot::Live { connection_generation: current, .. }
+                if *current == connection_generation
+        ) {
+            return;
         }
+        take_watch_record(&shared, slot, watch_record);
     }
     let slot = lock(&shared.connection_slot);
     if !matches!(
@@ -1708,7 +1733,8 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         let pending_renames = read_pending_renames(&pending_renames_folder_path)
             .map_err(SessionFolderError::StateFolder)?;
-        let change_queue = Arc::new(ChangeQueue::default());
+        let id_table = Arc::new(Mutex::new(id_table));
+        let change_queue = Arc::new(ChangeQueue::from_id_table(Arc::clone(&id_table)));
         let shared = Arc::new(SharedSessionFolder {
             saved_server_handle: SavedServerHandle::from_store_directory(
                 state_directory.to_path_buf(),
@@ -1721,7 +1747,7 @@ impl SessionFolder {
             connection_slot_changed: Condvar::new(),
             connection_generation_counter: Mutex::new(0),
             kept_entries: Mutex::new(KeptEntries::new()),
-            id_table: Mutex::new(id_table),
+            id_table: Arc::clone(&id_table),
             id_append_lock: Mutex::new(Some(ids_append_file)),
             ids_file_path,
             id_state_error: Mutex::new(None),
@@ -1746,7 +1772,10 @@ impl SessionFolder {
             mount_lifetime: Mutex::new(SessionFolderMountLifetime::new(
                 session_folder_idle_minutes,
             )),
-            change_events: Mutex::new(ChangeEvents::from_change_queue(Arc::clone(&change_queue))),
+            change_events: Mutex::new(ChangeEvents::from_change_queue(
+                Arc::clone(&change_queue),
+                id_table,
+            )),
             change_queue,
             is_server_unreachable: AtomicBool::new(false),
             is_redial_due: AtomicBool::new(false),
@@ -1793,9 +1822,7 @@ impl SessionFolder {
     /// Wait for the next change on the session machine that apps hear, and take
     /// it. `None` once the folder closes.
     pub fn wait_for_next_change(&self) -> Option<SessionMachineChange> {
-        self.shared
-            .change_queue
-            .wait_for_next_change(&self.shared.id_table)
+        self.shared.change_queue.wait_for_next_change()
     }
 
     /// The state folder of this mounted folder.
@@ -3790,6 +3817,7 @@ impl SessionFolder {
     /// Send the change of an entry that this folder made at `path_names` with
     /// no call of an app.
     fn send_created_entry(&self, path_names: &[String], entry_kind: FileEntryKind) {
+        self.shared.assign_parent_folder_id(path_names);
         lock(&self.shared.change_events).send_change(SessionMachineChange {
             path_names: path_names.to_vec(),
             change_kind: SessionMachineChangeKind::Created { entry_kind },
@@ -4380,6 +4408,26 @@ impl SharedSessionFolder {
             .first()
             .copied()
             .ok_or(SessionFolderError::StaleEntryId)
+    }
+
+    /// Give an id to each folder above the entry `path_names` that has none. A
+    /// failure goes to the log at debug level.
+    fn assign_parent_folder_id(&self, path_names: &[String]) {
+        let folder_path_names = &path_names[..path_names.len().saturating_sub(1)];
+        let has_folder_id = lock(&self.id_table)
+            .find_entry_id_by_path(folder_path_names)
+            .is_some();
+        if has_folder_id {
+            return;
+        }
+        let assign_result = folder_path_names
+            .iter()
+            .try_fold(ROOT_ENTRY_ID, |parent_entry_id, folder_name| {
+                self.assign_entry_id(parent_entry_id, folder_name)
+            });
+        if let Err(assign_error) = assign_result {
+            tracing::debug!(%assign_error, "a changed folder got no id");
+        }
     }
 
     fn assign_entry_ids(

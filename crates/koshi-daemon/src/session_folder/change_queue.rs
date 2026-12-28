@@ -1,26 +1,30 @@
-//! The changes on the session machine that wait for the thread that raises
-//! their change events on the viewer machine.
+//! The changes that wait for the thread that repeats them on the mounted folder.
 //!
-//! The queue holds at most one removal and one other change for each path. A
-//! change of a path that waits already joins the waiting one. Example: 500 saves
-//! of `notes.md` on the session machine during one slow replay leave one
+//! A change names its folder by the id that the viewer's system knows. The queue
+//! drops a change in a folder with no id: no app can wait for a change there. A
+//! change that waits while its folder is renamed is given with the new path.
+//!
+//! The queue holds at most two changes of one entry: its removal, and what stands
+//! there after that. A new change of the entry joins the one that waits.
+//!
+//! Example: 500 saves of `notes.md` while the thread works give one
 //! [`SessionMachineChangeKind::ContentChanged`].
 //!
-//! At most [`MAX_QUEUED_PATH_CHANGE_COUNT`] changes wait. The queue drops a new
-//! change beyond that, and keeps the folder that holds the changed entry. Once
-//! no change waits, it gives a change for each such folder, and then one for
-//! each entry of the folder that has an id. An entry gets its id when the
-//! viewer's system first asks for it.
+//! At most [`MAX_QUEUED_CHANGE_COUNT`] changes wait. The queue drops a new change
+//! beyond that, and puts a rescan of its folder at the end of the line. A folder
+//! has one rescan in the line at most. A rescan gives a change of the folder
+//! itself, and then one for each entry of the folder that has an id. The changes
+//! that wait behind a rescan alternate with those of its entries.
 //!
-//! Example: the changes of `srv/a.txt` and `home/b.txt` are dropped. The queue
-//! then gives a change of `home`, of each known entry in `home`, of `srv` and of
-//! each known entry in `srv`. It gives none for `srv/docs/c.txt`.
+//! Example: the change of `srv/a.txt` is dropped, and the viewer's system knows
+//! `srv/a.txt` and `srv/docs`. The rescan gives a change of `srv`, of
+//! `srv/a.txt` and of `srv/docs`. It gives none for `srv/docs/c.txt`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::change_events::{SessionMachineChange, SessionMachineChangeKind};
-use super::id_table::{IdTable, MAX_ENTRY_ID_COUNT};
+use super::id_table::IdTable;
 use super::local_store::is_viewer_own_name;
 use super::lock;
 
@@ -28,56 +32,77 @@ use super::lock;
 mod tests;
 
 /// The most changes that wait at one time.
-pub(crate) const MAX_QUEUED_PATH_CHANGE_COUNT: usize = 16_384;
+pub(crate) const MAX_QUEUED_CHANGE_COUNT: usize = 16_384;
 
-/// The most folders of dropped changes that the queue keeps: one for each id
-/// that the viewer can hold. A folder beyond that gives no change.
-const MAX_DROPPED_CHANGE_FOLDER_COUNT: usize = MAX_ENTRY_ID_COUNT;
-
-/// Which of the two waiting changes of one path a change is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ChangeSlot {
-    /// The entry goes.
-    Removal,
-    /// The entry appears or changes.
-    Presence,
+/// Which waiting change of which entry a change is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ChangeSlot {
+    folder_entry_id: u64,
+    entry_name: String,
+    /// Whether the entry goes. A change of an entry that stands otherwise.
+    is_removal: bool,
 }
 
-/// The entries of one folder whose changes the queue gives next, after it
-/// dropped a change in that folder.
-struct FolderRescan {
-    folder_path_names: Vec<String>,
-    /// The names that have no change yet, in name order.
-    remaining_entry_names: VecDeque<String>,
+/// One place in the line.
+enum QueuedNotice {
+    /// An entry changed.
+    EntryChange {
+        change_slot: ChangeSlot,
+        change_kind: SessionMachineChangeKind,
+    },
+    /// The queue dropped a change in the folder with this id.
+    FolderRescan(u64),
 }
 
 #[derive(Default)]
 struct QueuedChanges {
     /// Lowest number first.
-    change_by_number: BTreeMap<u64, SessionMachineChange>,
-    number_by_slot: HashMap<(Vec<String>, ChangeSlot), u64>,
-    next_change_number: u64,
-    /// The folder of each dropped change: names from a root.
-    dropped_change_folders: BTreeSet<Vec<String>>,
-    folder_rescan: Option<FolderRescan>,
+    notice_by_number: BTreeMap<u64, QueuedNotice>,
+    number_by_slot: HashMap<ChangeSlot, u64>,
+    /// The folders with a rescan in the line.
+    rescan_folder_entry_ids: HashSet<u64>,
+    next_notice_number: u64,
+    /// The entries of the folder that is rescanned, which have no change yet.
+    remaining_rescan_entry_ids: VecDeque<u64>,
+    /// Whether the last change came from the line.
+    has_given_queued_change: bool,
     is_closed: bool,
 }
 
 /// The queue of one session folder.
-#[derive(Default)]
 pub(crate) struct ChangeQueue {
+    id_table: Arc<Mutex<IdTable>>,
     queued_changes: Mutex<QueuedChanges>,
     queue_changed: Condvar,
 }
 
 impl ChangeQueue {
-    /// Add `change`. It does not wait. A closed queue drops the change.
+    /// An empty queue of the session folder whose ids `id_table` holds. The
+    /// queue takes the lock of the table inside its own lock.
+    pub(crate) fn from_id_table(id_table: Arc<Mutex<IdTable>>) -> Self {
+        Self {
+            id_table,
+            queued_changes: Mutex::default(),
+            queue_changed: Condvar::new(),
+        }
+    }
+
+    /// Add `change`. It does not wait. A closed queue drops the change. A change
+    /// of the root itself and one in a folder with no id are dropped too.
     pub(crate) fn push_change(&self, change: SessionMachineChange) {
+        let mut folder_path_names = change.path_names;
+        let Some(entry_name) = folder_path_names.pop() else {
+            return;
+        };
+        let found_folder_entry_id = lock(&self.id_table).find_entry_id_by_path(&folder_path_names);
+        let Some(folder_entry_id) = found_folder_entry_id else {
+            return;
+        };
         let mut queued_changes = lock(&self.queued_changes);
         if queued_changes.is_closed {
             return;
         }
-        queued_changes.push_change(change);
+        queued_changes.push_change(folder_entry_id, entry_name, change.change_kind);
         drop(queued_changes);
         self.queue_changed.notify_one();
     }
@@ -91,40 +116,17 @@ impl ChangeQueue {
         self.queue_changed.notify_all();
     }
 
-    /// Wait for the next change and take it. The names in the folder of a
-    /// dropped change come from `id_table`. `None` once the queue is closed.
-    pub(crate) fn wait_for_next_change(
-        &self,
-        id_table: &Mutex<IdTable>,
-    ) -> Option<SessionMachineChange> {
+    /// Wait for the next change and take it, with the path that the entry has
+    /// now. `None` once the queue is closed.
+    pub(crate) fn wait_for_next_change(&self) -> Option<SessionMachineChange> {
         let mut queued_changes = lock(&self.queued_changes);
         loop {
             if queued_changes.is_closed {
                 return None;
             }
-            let next_change = queued_changes
-                .take_first_change()
-                .or_else(|| queued_changes.take_rescanned_change());
+            let next_change = self.take_next_change(&mut queued_changes);
             if next_change.is_some() {
                 return next_change;
-            }
-            if let Some(folder_path_names) = queued_changes.dropped_change_folders.pop_first() {
-                // Neither lock is taken inside the other.
-                drop(queued_changes);
-                let mut entry_names = lock(id_table).list_entry_names(&folder_path_names);
-                entry_names.retain(|entry_name| !is_viewer_own_name(entry_name));
-                queued_changes = lock(&self.queued_changes);
-                if queued_changes.is_closed {
-                    return None;
-                }
-                queued_changes.folder_rescan = Some(FolderRescan {
-                    folder_path_names: folder_path_names.clone(),
-                    remaining_entry_names: entry_names.into(),
-                });
-                return Some(SessionMachineChange {
-                    path_names: folder_path_names,
-                    change_kind: SessionMachineChangeKind::AttributesChanged,
-                });
             }
             queued_changes = self
                 .queue_changed
@@ -132,87 +134,154 @@ impl ChangeQueue {
                 .unwrap_or_else(|poison| poison.into_inner());
         }
     }
-}
 
-impl QueuedChanges {
-    fn push_change(&mut self, change: SessionMachineChange) {
-        let removal_slot = (change.path_names.clone(), ChangeSlot::Removal);
-        let presence_slot = (change.path_names.clone(), ChangeSlot::Presence);
-        let slot = if matches!(change.change_kind, SessionMachineChangeKind::Removed { .. }) {
-            if let Some(change_number) = self.number_by_slot.remove(&presence_slot) {
-                self.change_by_number.remove(&change_number);
-            }
-            // The first removal stays.
-            if self.number_by_slot.contains_key(&removal_slot) {
-                return;
-            }
-            removal_slot
-        } else {
-            let waiting_change = self
-                .number_by_slot
-                .get(&presence_slot)
-                .and_then(|change_number| self.change_by_number.get_mut(change_number));
-            if let Some(waiting_change) = waiting_change {
-                if get_presence_rank(&change.change_kind)
-                    >= get_presence_rank(&waiting_change.change_kind)
-                {
-                    waiting_change.change_kind = change.change_kind;
+    /// Take the next change that waits. It leaves out a change of an entry whose
+    /// folder has no id any more. `None` when no change is left.
+    fn take_next_change(&self, queued_changes: &mut QueuedChanges) -> Option<SessionMachineChange> {
+        loop {
+            if let Some(entry_id) = queued_changes.take_rescanned_entry_id() {
+                let rescanned_change = self.describe_rescanned_entry(entry_id);
+                if rescanned_change.is_some() {
+                    return rescanned_change;
                 }
-                return;
+                continue;
             }
-            presence_slot
-        };
-        if self.change_by_number.len() >= MAX_QUEUED_PATH_CHANGE_COUNT {
-            self.keep_folder_of_dropped_change(change.path_names);
-            return;
+            let id_table = lock(&self.id_table);
+            match queued_changes.take_first_notice()? {
+                QueuedNotice::EntryChange {
+                    change_slot,
+                    change_kind,
+                } => {
+                    if let Some(mut path_names) =
+                        id_table.get_path_names(change_slot.folder_entry_id)
+                    {
+                        path_names.push(change_slot.entry_name);
+                        return Some(SessionMachineChange {
+                            path_names,
+                            change_kind,
+                        });
+                    }
+                }
+                QueuedNotice::FolderRescan(folder_entry_id) => {
+                    if let Some(path_names) = id_table.get_path_names(folder_entry_id) {
+                        queued_changes.remaining_rescan_entry_ids =
+                            id_table.list_child_entry_ids(folder_entry_id).into();
+                        return Some(SessionMachineChange {
+                            path_names,
+                            change_kind: SessionMachineChangeKind::AttributesChanged,
+                        });
+                    }
+                }
+            }
         }
-        self.number_by_slot.insert(slot, self.next_change_number);
-        self.change_by_number
-            .insert(self.next_change_number, change);
-        self.next_change_number += 1;
     }
 
-    fn take_first_change(&mut self) -> Option<SessionMachineChange> {
-        let (_, change) = self.change_by_number.pop_first()?;
-        let slot = if matches!(change.change_kind, SessionMachineChangeKind::Removed { .. }) {
-            ChangeSlot::Removal
-        } else {
-            ChangeSlot::Presence
-        };
-        self.number_by_slot
-            .remove(&(change.path_names.clone(), slot));
-        Some(change)
-    }
-
-    /// Keep the folder that holds the entry `path_names`, whose change the queue
-    /// drops. The root folder holds itself.
-    fn keep_folder_of_dropped_change(&mut self, mut path_names: Vec<String>) {
-        path_names.pop();
-        let folder_path_names = path_names;
-        if self.dropped_change_folders.contains(&folder_path_names) {
-            return;
-        }
-        if self.dropped_change_folders.len() >= MAX_DROPPED_CHANGE_FOLDER_COUNT {
-            tracing::warn!("the apps hear no change of one folder: too many folders changed");
-            return;
-        }
-        self.dropped_change_folders.insert(folder_path_names);
-    }
-
-    /// The change of the next entry of the folder that is rescanned. Any kind of
-    /// entry gives [`SessionMachineChangeKind::ContentChanged`].
-    fn take_rescanned_change(&mut self) -> Option<SessionMachineChange> {
-        let folder_rescan = self.folder_rescan.as_mut()?;
-        let Some(entry_name) = folder_rescan.remaining_entry_names.pop_front() else {
-            self.folder_rescan = None;
+    /// The change that a rescan gives for the entry `entry_id`. The entry can be
+    /// of any kind. `None` for an entry that has no id any more, and for one that
+    /// only the viewer's own system uses.
+    fn describe_rescanned_entry(&self, entry_id: u64) -> Option<SessionMachineChange> {
+        let path_names = lock(&self.id_table).get_path_names(entry_id)?;
+        if is_viewer_own_name(path_names.last()?) {
             return None;
-        };
-        let mut path_names = folder_rescan.folder_path_names.clone();
-        path_names.push(entry_name);
+        }
         Some(SessionMachineChange {
             path_names,
             change_kind: SessionMachineChangeKind::ContentChanged,
         })
+    }
+}
+
+impl QueuedChanges {
+    fn push_change(
+        &mut self,
+        folder_entry_id: u64,
+        entry_name: String,
+        change_kind: SessionMachineChangeKind,
+    ) {
+        let is_removal = matches!(change_kind, SessionMachineChangeKind::Removed { .. });
+        let mut change_slot = ChangeSlot {
+            folder_entry_id,
+            entry_name,
+            is_removal: false,
+        };
+        if is_removal {
+            if let Some(notice_number) = self.number_by_slot.remove(&change_slot) {
+                self.notice_by_number.remove(&notice_number);
+            }
+            change_slot.is_removal = true;
+            // The first removal stays.
+            if self.number_by_slot.contains_key(&change_slot) {
+                return;
+            }
+        } else {
+            let waiting_notice = self
+                .number_by_slot
+                .get(&change_slot)
+                .and_then(|notice_number| self.notice_by_number.get_mut(notice_number));
+            if let Some(QueuedNotice::EntryChange {
+                change_kind: waiting_kind,
+                ..
+            }) = waiting_notice
+            {
+                if get_presence_rank(&change_kind) >= get_presence_rank(waiting_kind) {
+                    *waiting_kind = change_kind;
+                }
+                return;
+            }
+        }
+        if self.number_by_slot.len() >= MAX_QUEUED_CHANGE_COUNT {
+            self.queue_folder_rescan(folder_entry_id);
+            return;
+        }
+        self.number_by_slot
+            .insert(change_slot.clone(), self.next_notice_number);
+        self.push_notice(QueuedNotice::EntryChange {
+            change_slot,
+            change_kind,
+        });
+    }
+
+    /// Put a rescan of the folder at the end of the line, unless one waits.
+    fn queue_folder_rescan(&mut self, folder_entry_id: u64) {
+        if self.rescan_folder_entry_ids.insert(folder_entry_id) {
+            self.push_notice(QueuedNotice::FolderRescan(folder_entry_id));
+        }
+    }
+
+    fn push_notice(&mut self, notice: QueuedNotice) {
+        self.notice_by_number
+            .insert(self.next_notice_number, notice);
+        self.next_notice_number += 1;
+    }
+
+    /// Take the next entry of the folder that is rescanned. `None` when no entry
+    /// is left, and when it is the turn of a change that waits first in the line.
+    fn take_rescanned_entry_id(&mut self) -> Option<u64> {
+        let is_change_first = matches!(
+            self.notice_by_number.first_key_value(),
+            Some((_, QueuedNotice::EntryChange { .. }))
+        );
+        if is_change_first && !self.has_given_queued_change {
+            return None;
+        }
+        let entry_id = self.remaining_rescan_entry_ids.pop_front()?;
+        self.has_given_queued_change = false;
+        Some(entry_id)
+    }
+
+    /// Take the first notice of the line.
+    fn take_first_notice(&mut self) -> Option<QueuedNotice> {
+        let (_, notice) = self.notice_by_number.pop_first()?;
+        match &notice {
+            QueuedNotice::EntryChange { change_slot, .. } => {
+                self.number_by_slot.remove(change_slot);
+                self.has_given_queued_change = true;
+            }
+            QueuedNotice::FolderRescan(folder_entry_id) => {
+                self.rescan_folder_entry_ids.remove(folder_entry_id);
+            }
+        }
+        Some(notice)
     }
 }
 

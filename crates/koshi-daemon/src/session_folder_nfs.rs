@@ -30,8 +30,8 @@ use crate::session_folder::{
     SessionFolder, SessionMachineChange, SessionMachineChangeKind, ROOT_ENTRY_ID,
 };
 use crate::session_folder_change_replay::{
-    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, split_replay_path,
-    to_c_name,
+    check_call, open_replay_file, open_replay_folder, read_replay_entry_status,
+    remove_replay_entry, split_replay_path, to_c_name,
 };
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
@@ -364,7 +364,7 @@ fn run_watch_loop(folder: Arc<SessionFolder>, mount_path: PathBuf, shared: Arc<S
 /// Repeat `change` on the mount:
 ///
 /// - New bytes: set the file to the length it has, or as for new attributes
-///   when the file does not open for writing.
+///   when the entry is no regular file or does not open for writing.
 /// - New attributes, or a new entry: set the entry to the mode it has. A new
 ///   regular file is as for new bytes.
 /// - A removed entry: delete it.
@@ -386,7 +386,7 @@ fn replay_change(
             set_present_mode(shared, &folder_descriptor, entry_name)
         }
         SessionMachineChangeKind::Removed { last_attributes } => {
-            let parent_entry_id = read_entry_status(&folder_descriptor, ".")?.st_ino;
+            let parent_entry_id = read_replay_entry_status(&folder_descriptor, ".")?.st_ino;
             let entry_id = *folder
                 .assign_listed_entry_ids(parent_entry_id, &[entry_name.to_string()])
                 .map_err(io::Error::other)?
@@ -412,8 +412,7 @@ fn set_present_length(
     folder_descriptor: &OwnedFd,
     entry_name: &str,
 ) -> io::Result<()> {
-    let changed_file = open_replay_entry(folder_descriptor, entry_name, libc::O_WRONLY)?;
-    let metadata = changed_file.metadata()?;
+    let (changed_file, metadata) = open_replay_file(folder_descriptor, entry_name)?;
     let mark = ReplayMark::SetattrSize {
         entry_id: metadata.ino(),
         size: metadata.len(),
@@ -427,7 +426,7 @@ fn set_present_mode(
     folder_descriptor: &OwnedFd,
     entry_name: &str,
 ) -> io::Result<()> {
-    let entry_status = read_entry_status(folder_descriptor, entry_name)?;
+    let entry_status = read_replay_entry_status(folder_descriptor, entry_name)?;
     let mode = entry_status.st_mode & 0o7777;
     let entry_name = to_c_name(entry_name)?;
     let mark = ReplayMark::SetattrMode {
@@ -445,24 +444,6 @@ fn set_present_mode(
             )
         })
     })
-}
-
-/// The status of the entry `entry_name`. A link is not followed.
-fn read_entry_status(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<libc::stat> {
-    let entry_name = to_c_name(entry_name)?;
-    // SAFETY: libc::stat is valid when every field is zero.
-    let mut entry_status: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open, the name is NUL-terminated, and
-    // `entry_status` is writable for the call.
-    check_call(unsafe {
-        libc::fstatat(
-            folder_descriptor.as_raw_fd(),
-            entry_name.as_ptr(),
-            &mut entry_status,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
-    Ok(entry_status)
 }
 
 /// The socket path of the folder whose state is at `state_folder_path`:

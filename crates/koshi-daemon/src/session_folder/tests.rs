@@ -9,8 +9,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::SystemTime;
 
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceAttributes,
-    FileServiceCall, FileServiceStreamKind,
+    read_file_service_record, write_file_service_record, EntryChangeKind, FileServiceAnswer,
+    FileServiceAttributes, FileServiceCall, FileServiceStreamKind,
 };
 use koshi_ipc::forward_stream::{
     CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
@@ -685,6 +685,102 @@ fn store_kept_file_attributes(
         1,
         started,
     );
+}
+
+/// A change that watch 1 reports for `entry_name` in `folder_path_names`.
+fn make_change_record(folder_path_names: &[&str], entry_name: &str) -> FileServiceWatchRecord {
+    FileServiceWatchRecord::EntryChanged {
+        watch_number: 1,
+        folder_path_names: folder_path_names
+            .iter()
+            .map(|folder_name| folder_name.to_string())
+            .collect(),
+        entry_name: entry_name.to_string(),
+        change_kind: EntryChangeKind::ContentChanged,
+        attributes: Some(make_file_attributes("v2", 5, "")),
+        folder_attributes: None,
+    }
+}
+
+#[test]
+fn a_reported_change_reaches_the_apps_only_from_a_folder_that_the_viewer_asked_for() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, "known")
+        .expect("the id assigns");
+    {
+        let mut kept_entries = lock(&folder.shared.kept_entries);
+        kept_entries.set_current_connection_generation(1);
+        let started = kept_entries.read_stamp();
+        // The viewer keeps the listing, and its system has no id for the folder.
+        kept_entries.store_listing_answer(
+            &[ListedFolder {
+                folder_path_names: vec!["docs".to_string(), "drafts".to_string()],
+                entries: Vec::new(),
+                folder: make_watched_folder(),
+                unrepresentable_entry_names: Vec::new(),
+            }],
+            1,
+            started,
+        );
+    }
+    for folder_path_names in [
+        ["known"].as_slice(),
+        ["docs", "drafts"].as_slice(),
+        ["other"].as_slice(),
+        ["docs", "other"].as_slice(),
+    ] {
+        take_watch_record(
+            &folder.shared,
+            lock(&folder.shared.connection_slot),
+            make_change_record(folder_path_names, "notes.md"),
+        );
+    }
+    let stamp_before_invalid_record = lock(&folder.shared.kept_entries).read_stamp();
+    take_watch_record(
+        &folder.shared,
+        lock(&folder.shared.connection_slot),
+        make_change_record(&[".."], "notes.md"),
+    );
+    assert_eq!(
+        lock(&folder.shared.kept_entries).read_stamp(),
+        stamp_before_invalid_record
+    );
+
+    let changed_paths: Vec<String> = folder
+        .shared
+        .change_queue
+        .take_waiting_changes()
+        .into_iter()
+        .map(|change| change.path_names.join("/"))
+        .collect();
+    assert_eq!(changed_paths, ["known/notes.md", "docs/drafts/notes.md"]);
+    assert_eq!(folder.known_entry_id_for_path(&["other".to_string()]), None);
+    folder.close();
+}
+
+#[test]
+fn a_file_that_the_folder_made_in_a_folder_with_no_id_reaches_the_apps() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    let path_names = ["docs", "drafts", "a.md"].map(str::to_string);
+    folder.send_created_entry(&path_names, FileEntryKind::RegularFile);
+    assert_eq!(
+        folder.shared.change_queue.take_waiting_changes(),
+        [SessionMachineChange {
+            path_names: path_names.to_vec(),
+            change_kind: SessionMachineChangeKind::Created {
+                entry_kind: FileEntryKind::RegularFile,
+            },
+        }]
+    );
+    folder.close();
 }
 
 #[test]

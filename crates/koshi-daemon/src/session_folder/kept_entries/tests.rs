@@ -694,21 +694,9 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
         ),
         ("new.txt", EntryChangeKind::Removed, None, None),
         ("new.txt", EntryChangeKind::Renamed, None, None),
-        // A name of the viewer's own system, and names that are no entry names.
+        // A name of the viewer's own system.
         (
             ".DS_Store",
-            EntryChangeKind::Created,
-            Some(make_attributes("v2")),
-            None,
-        ),
-        (
-            "..",
-            EntryChangeKind::Created,
-            Some(make_attributes("v2")),
-            None,
-        ),
-        (
-            "a/b",
             EntryChangeKind::Created,
             Some(make_attributes("v2")),
             None,

@@ -32,8 +32,8 @@ use crate::session_folder::{
     FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
 };
 use crate::session_folder_change_replay::{
-    check_call, open_replay_entry, open_replay_folder, remove_replay_entry, split_replay_path,
-    to_c_name,
+    check_call, open_replay_entry, open_replay_file, open_replay_folder, remove_replay_entry,
+    split_replay_path, to_c_name,
 };
 use crate::session_folder_change_threads::ChangeThreads;
 
@@ -435,7 +435,7 @@ fn run_watch_loop(
 /// - A new file, folder or link: make it. A name that the system knows
 ///   already is as for new bytes or new attributes.
 /// - New bytes: set the file to the length it has, or as for new attributes
-///   when the file does not open for writing.
+///   when the entry is no regular file or does not open for writing.
 /// - New attributes: set the entry to the times it has.
 /// - A removed entry: delete it.
 fn replay_change(
@@ -530,8 +530,8 @@ fn create_entry(
 
 /// Set the file `entry_name` to the length it has.
 fn set_present_length(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
-    let changed_file = open_replay_entry(folder_descriptor, entry_name, libc::O_WRONLY)?;
-    changed_file.set_len(changed_file.metadata()?.len())
+    let (changed_file, metadata) = open_replay_file(folder_descriptor, entry_name)?;
+    changed_file.set_len(metadata.len())
 }
 
 /// Set the entry `entry_name` to the modification time it has. A link is not

@@ -22,7 +22,8 @@ use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
     FileServiceRefusal, FolderWatchState, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT,
-    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    MAX_ENTRY_NAME_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
+    MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -40,6 +41,10 @@ mod tests;
 
 /// The default budget for one call, including the wait for a slot.
 const CALL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+
+/// The most bytes of a name that the wire cannot carry. The serving side writes
+/// a 3-byte replacement character for each byte that is not UTF-8.
+const MAX_UNREPRESENTABLE_NAME_BYTE_COUNT: usize = 3 * MAX_ENTRY_NAME_BYTE_COUNT;
 
 /// How a file service dial ended without a connection.
 #[derive(Debug)]
@@ -557,29 +562,13 @@ impl FileServiceConnection {
         path_names: &[String],
         deadline: Instant,
     ) -> Result<EntryStateAnswer, FileServiceCallError> {
-        match self.run_simple_call(
+        let answer = self.run_simple_call(
             &FileServiceCall::ReadAttributes {
                 path_names: path_names.to_vec(),
             },
             deadline,
-        )? {
-            FileServiceAnswer::Attributes {
-                entry_name,
-                attributes,
-                parent_folder: Some(parent_folder),
-            } => Ok(EntryStateAnswer {
-                entry_attributes_answer: Some(EntryAttributesAnswer {
-                    entry_name,
-                    attributes,
-                }),
-                parent_folder: *parent_folder,
-            }),
-            FileServiceAnswer::EntryAbsent { parent_folder } => Ok(EntryStateAnswer {
-                entry_attributes_answer: None,
-                parent_folder,
-            }),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
+        )?;
+        build_entry_state_answer(path_names, answer)
     }
 
     /// List the folder at `path_names`. `has_drive_roots` is true on a
@@ -1172,6 +1161,46 @@ fn canonical_requested_path(
     Ok(canonical_path_names)
 }
 
+/// What `answer` says about the entry at `path_names`. The empty path names the
+/// root, which has no stored name.
+///
+/// # Errors
+/// [`FileServiceCallError::MalformedAnswer`] for a stored name that breaks a name
+/// rule, and for an answer of another call.
+fn build_entry_state_answer(
+    path_names: &[String],
+    answer: FileServiceAnswer,
+) -> Result<EntryStateAnswer, FileServiceCallError> {
+    match answer {
+        FileServiceAnswer::Attributes {
+            entry_name,
+            attributes,
+            parent_folder: Some(parent_folder),
+        } => {
+            let is_valid_name = if path_names.is_empty() {
+                entry_name.is_empty()
+            } else {
+                validate_path_names(std::slice::from_ref(&entry_name), false).is_ok()
+            };
+            if !is_valid_name {
+                return Err(malformed_answer("invalid entry name"));
+            }
+            Ok(EntryStateAnswer {
+                entry_attributes_answer: Some(EntryAttributesAnswer {
+                    entry_name,
+                    attributes,
+                }),
+                parent_folder: *parent_folder,
+            })
+        }
+        FileServiceAnswer::EntryAbsent { parent_folder } => Ok(EntryStateAnswer {
+            entry_attributes_answer: None,
+            parent_folder,
+        }),
+        unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+    }
+}
+
 fn read_listing(
     mut reader: impl Read,
     requested_path: &[String],
@@ -1208,6 +1237,12 @@ fn read_listing(
                     if !stored_names.insert(listed_entry.entry_name.clone()) {
                         return Err(malformed_answer("repeated listed name"));
                     }
+                }
+                if unrepresentable_entry_names
+                    .iter()
+                    .any(|entry_name| entry_name.len() > MAX_UNREPRESENTABLE_NAME_BYTE_COUNT)
+                {
+                    return Err(malformed_answer("an unrepresentable name is too long"));
                 }
                 pending_path = Some(folder_path_names);
                 pending_entries.extend(entries);

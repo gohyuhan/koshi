@@ -54,11 +54,11 @@ fn replay_keeps_a_parent_newer_than_its_last_appended_child() {
 }
 
 #[test]
-fn a_folder_lists_the_names_with_an_id_that_stand_directly_in_it() {
+fn a_folder_lists_the_ids_that_stand_directly_in_it() {
     let mut test_table = open_test_table();
     let folder_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "src");
     let nested_folder_id = test_table.table.assign_entry_id(folder_id, "net");
-    test_table.table.assign_entry_id(folder_id, "main.rs");
+    let main_file_id = test_table.table.assign_entry_id(folder_id, "main.rs");
     let file_id = test_table.table.assign_entry_id(nested_folder_id, "tcp.rs");
     let split_path = |path_text: &str| -> Vec<String> {
         path_text
@@ -67,17 +67,17 @@ fn a_folder_lists_the_names_with_an_id_that_stand_directly_in_it() {
             .collect()
     };
 
-    for (path_text, expected_names) in [
-        ("", vec!["src"]),
-        ("src", vec!["main.rs", "net"]),
-        ("src/net", vec!["tcp.rs"]),
-        ("src/main.rs", vec![]),
-        ("home", vec![]),
+    for (parent_entry_id, expected_ids) in [
+        (ROOT_ENTRY_ID, vec![folder_id]),
+        (folder_id, vec![nested_folder_id, main_file_id]),
+        (nested_folder_id, vec![file_id]),
+        (main_file_id, vec![]),
+        (999_999, vec![]),
     ] {
         assert_eq!(
-            test_table.table.list_entry_names(&split_path(path_text)),
-            expected_names,
-            "{path_text}"
+            test_table.table.list_child_entry_ids(parent_entry_id),
+            expected_ids,
+            "{parent_entry_id}"
         );
     }
     for (path_text, expected_id) in [

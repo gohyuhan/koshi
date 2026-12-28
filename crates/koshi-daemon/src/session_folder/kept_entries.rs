@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use koshi_ipc::file_service::{
-    validate_path_names, EntryChangeKind, FileEntryKind, FileServiceAttributes, FileServiceEntry,
+    EntryChangeKind, FileEntryKind, FileServiceAttributes, FileServiceEntry,
     FileServiceWatchRecord, FolderWatchState,
 };
 
@@ -804,9 +804,9 @@ impl KeptEntries {
     /// entry's version after it. Call this before
     /// [`apply_watch_record`](Self::apply_watch_record) of the same record.
     ///
-    /// `None` for a record of a watch that ended, of a name that is no valid
-    /// entry name or that the viewer's own system uses, of attributes that the
-    /// folder shows already, and of the end of a name that it did not show.
+    /// `None` for a record of a watch that ended, of a name that the viewer's
+    /// own system uses, of attributes that the folder shows already, and of the
+    /// end of a name that it did not show.
     pub(crate) fn describe_change(
         &self,
         record: &FileServiceWatchRecord,
@@ -822,9 +822,7 @@ impl KeptEntries {
         else {
             return None;
         };
-        let mut path_names = folder_path_names.clone();
-        path_names.push(entry_name.clone());
-        if validate_path_names(&path_names, false).is_err() || is_viewer_own_name(entry_name) {
+        if is_viewer_own_name(entry_name) {
             return None;
         }
         if self.is_watch_replaced(folder_path_names, *watch_number) {
@@ -871,6 +869,8 @@ impl KeptEntries {
                 }
             }
         };
+        let mut path_names = folder_path_names.clone();
+        path_names.push(entry_name.clone());
         Some((
             SessionMachineChange {
                 path_names,
@@ -880,6 +880,11 @@ impl KeptEntries {
                 .as_ref()
                 .map(|new_attributes| new_attributes.file_version.clone()),
         ))
+    }
+
+    /// Whether a listing of the folder is kept.
+    pub(crate) fn is_folder_kept(&self, folder_path_names: &[String]) -> bool {
+        self.listing(folder_path_names).is_some()
     }
 
     /// Whether another watch than `watch_number` covers the folder now.

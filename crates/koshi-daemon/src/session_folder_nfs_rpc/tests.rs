@@ -262,9 +262,21 @@ fn a_write_and_a_commit_run_once_while_the_attributes_of_the_file_wait_for_a_ren
     };
     type BuildArguments<'a> = &'a dyn Fn(u64) -> XdrWriter;
     let cases: [(u32, BuildArguments, Option<u64>); 4] = [
-        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 0), Some(4)),
-        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 1), None),
-        (WRITE_PROCEDURE, &|id| build_write_arguments(id, 2), None),
+        (
+            WRITE_PROCEDURE,
+            &|file_entry_id| build_write_arguments(file_entry_id, 0),
+            Some(4),
+        ),
+        (
+            WRITE_PROCEDURE,
+            &|file_entry_id| build_write_arguments(file_entry_id, 1),
+            None,
+        ),
+        (
+            WRITE_PROCEDURE,
+            &|file_entry_id| build_write_arguments(file_entry_id, 2),
+            None,
+        ),
         (COMMIT_PROCEDURE, &build_commit_arguments, None),
     ];
     for (procedure, build_arguments, unfinished_edit_length) in cases {

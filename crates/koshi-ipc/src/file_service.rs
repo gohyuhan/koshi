@@ -57,7 +57,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// How many calls of one file service connection run at once: 16. A
 /// call runs from its stream open until the serving side has written its
@@ -79,11 +79,19 @@ pub const MAX_LISTED_NAME_COUNT_PER_RECORD: usize = 1024;
 /// The most payload bytes one call record holds: 16 MiB.
 pub const MAX_FILE_SERVICE_RECORD_BYTE_COUNT: u32 = 16 * 1024 * 1024;
 
-/// The most payload bytes one call (request) record holds: 32 KiB. A
-/// call holds one path. A path holds at most 4096 bytes of names, and
-/// JSON escaping grows each byte to at most 6 bytes: 24 KiB, inside
-/// this cap with room to spare.
+/// The most payload bytes one call (request) record holds: 32 KiB.
 pub const MAX_CALL_RECORD_BYTE_COUNT: u32 = 32 * 1024;
+
+/// The most bytes one entry name holds in UTF-8: 1024.
+pub const MAX_ENTRY_NAME_BYTE_COUNT: usize = 1024;
+
+/// The most bytes the names of one path hold together in UTF-8: the size of
+/// one call record. No call can carry a longer path.
+pub const MAX_PATH_NAMES_BYTE_COUNT: usize = MAX_CALL_RECORD_BYTE_COUNT as usize;
+
+/// The most bytes one file version or one entry identity key holds: 1024. A
+/// record of the serving side with a longer one does not decode.
+pub const MAX_VERSION_TEXT_BYTE_COUNT: usize = 1024;
 
 /// How long a folder counts as listed for the subtree rule of a listing:
 /// 1 second.
@@ -291,6 +299,7 @@ pub enum FileServiceAnswer {
     RangeHead {
         /// The file's version before the read, as the serving side made
         /// it. The viewer compares it against the trailer's version.
+        #[serde(deserialize_with = "deserialize_version_text")]
         file_version: String,
         /// How many raw bytes follow this record. A read cut short by a
         /// shrinking file pads the rest of this count with zero bytes.
@@ -299,6 +308,7 @@ pub enum FileServiceAnswer {
     /// Closes a byte range answer, after the raw bytes.
     RangeTrailer {
         /// The file's version after the read.
+        #[serde(deserialize_with = "deserialize_version_text")]
         file_version: String,
         /// How many of the raw bytes the file held. The bytes after them are
         /// padding.
@@ -319,11 +329,13 @@ pub enum FileServiceAnswer {
         attributes: FileServiceAttributes,
         /// The entry's version before the call. `None` when the length or
         /// the modified time changed during the call.
+        #[serde(default, deserialize_with = "deserialize_optional_version_text")]
         replaced_version: Option<String>,
     },
     /// Answers `WriteSessionFile`.
     Saved {
         /// The file's version after the write.
+        #[serde(deserialize_with = "deserialize_version_text")]
         new_version: String,
     },
     /// Answers `Delete`.
@@ -465,6 +477,41 @@ pub enum FileServiceWatchRecord {
     WatchesLost,
 }
 
+impl FileServiceWatchRecord {
+    /// This record with names that a viewer can use. A changed entry whose own
+    /// name breaks a name rule gives [`Self::FolderChanged`]. `None` for a
+    /// folder path that breaks a rule of [`validate_path_names`].
+    pub fn into_valid_record(self) -> Option<Self> {
+        let folder_path_names = match &self {
+            Self::EntryChanged {
+                folder_path_names, ..
+            }
+            | Self::FolderChanged {
+                folder_path_names, ..
+            }
+            | Self::WatchEnded {
+                folder_path_names, ..
+            } => folder_path_names,
+            Self::WatchesLost => return Some(self),
+        };
+        validate_path_names(folder_path_names, false).ok()?;
+        match self {
+            Self::EntryChanged {
+                watch_number,
+                folder_path_names,
+                entry_name,
+                folder_attributes,
+                ..
+            } if validate_one_path_name(&entry_name, false).is_err() => Some(Self::FolderChanged {
+                watch_number,
+                folder_path_names,
+                folder_attributes,
+            }),
+            valid_record => Some(valid_record),
+        }
+    }
+}
+
 /// What changed about one entry of a watched folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryChangeKind {
@@ -555,11 +602,13 @@ pub struct FileServiceAttributes {
     pub file_length_bytes: u64,
     /// The entry's version, as the serving side made it. The viewer
     /// stores it and compares it for equality only.
+    #[serde(deserialize_with = "deserialize_version_text")]
     pub file_version: String,
     /// The entry's identity, as the serving side made it. The value
     /// stays the same while the entry stays the same entry, across
     /// rename and content changes. The viewer compares it for
     /// equality only.
+    #[serde(deserialize_with = "deserialize_version_text")]
     pub entry_identity_key: String,
     /// The entry's permission bits. A socket, a FIFO and a device carry
     /// no read or write bit.
@@ -576,6 +625,29 @@ pub struct FileServiceEntry {
     pub entry_name: String,
     /// The entry's attributes.
     pub attributes: FileServiceAttributes,
+}
+
+/// Read a file version or an entry identity key. A text of more than
+/// [`MAX_VERSION_TEXT_BYTE_COUNT`] bytes is an error.
+fn deserialize_version_text<'de, TextDeserializer: Deserializer<'de>>(
+    text_deserializer: TextDeserializer,
+) -> Result<String, TextDeserializer::Error> {
+    let version_text = String::deserialize(text_deserializer)?;
+    if version_text.len() > MAX_VERSION_TEXT_BYTE_COUNT {
+        return Err(serde::de::Error::custom("a version text is too long"));
+    }
+    Ok(version_text)
+}
+
+/// [`deserialize_version_text`] for a version that can be absent.
+fn deserialize_optional_version_text<'de, TextDeserializer: Deserializer<'de>>(
+    text_deserializer: TextDeserializer,
+) -> Result<Option<String>, TextDeserializer::Error> {
+    #[derive(Deserialize)]
+    struct VersionText(#[serde(deserialize_with = "deserialize_version_text")] String);
+
+    let version_text = Option::<VersionText>::deserialize(text_deserializer)?;
+    Ok(version_text.map(|VersionText(version_text)| version_text))
 }
 
 /// The execute bits of `file_mode` whose read bit `read_mode` holds:
@@ -691,9 +763,10 @@ pub fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Whether `path_names` is a usable path: no name is empty, `.` or `..`,
-/// and no name holds `/`, `\` or a NUL character. With drive roots, the
-/// first name is one drive letter and the rest follow the name rules of
-/// a drive machine.
+/// no name holds `/`, `\` or a NUL character, no name is longer than
+/// [`MAX_ENTRY_NAME_BYTE_COUNT`], and the names together are not longer than
+/// [`MAX_PATH_NAMES_BYTE_COUNT`]. With drive roots, the first name is one
+/// drive letter and the rest follow the name rules of a drive machine.
 ///
 /// Returns the drive letter, uppercase, where drive roots apply. `None`
 /// on a one-root machine.
@@ -705,6 +778,10 @@ pub fn validate_path_names(
     path_names: &[String],
     has_drive_roots: bool,
 ) -> Result<Option<char>, FileServiceRefusal> {
+    let path_byte_count: usize = path_names.iter().map(String::len).sum();
+    if path_byte_count > MAX_PATH_NAMES_BYTE_COUNT {
+        return Err(FileServiceRefusal::InvalidName);
+    }
     let names_to_validate = if has_drive_roots {
         let Some(first_name) = path_names.first() else {
             return Err(FileServiceRefusal::InvalidName);
@@ -741,6 +818,7 @@ fn validate_one_path_name(
     has_drive_roots: bool,
 ) -> Result<(), FileServiceRefusal> {
     if path_name.is_empty()
+        || path_name.len() > MAX_ENTRY_NAME_BYTE_COUNT
         || path_name == "."
         || path_name == ".."
         || path_name.contains('/')

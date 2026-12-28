@@ -1,10 +1,17 @@
 //! Tests for the choice of the changes that reach the apps of the viewer.
 
+use super::super::id_table::ROOT_ENTRY_ID;
 use super::*;
 
+/// The changes of a folder that knows `srv/notes.md`, and their queue.
 fn make_change_events() -> (ChangeEvents, Arc<ChangeQueue>) {
-    let change_queue = Arc::new(ChangeQueue::default());
-    let change_events = ChangeEvents::from_change_queue(Arc::clone(&change_queue));
+    let table_folder = tempfile::tempdir().expect("the temp folder makes");
+    let mut id_table = IdTable::open(&table_folder.path().join("ids")).expect("the id table opens");
+    let folder_entry_id = id_table.assign_entry_id(ROOT_ENTRY_ID, "srv");
+    id_table.assign_entry_id(folder_entry_id, "notes.md");
+    let id_table = Arc::new(Mutex::new(id_table));
+    let change_queue = Arc::new(ChangeQueue::from_id_table(Arc::clone(&id_table)));
+    let change_events = ChangeEvents::from_change_queue(Arc::clone(&change_queue), id_table);
     (change_events, change_queue)
 }
 
@@ -102,10 +109,45 @@ fn a_removed_and_a_new_entry_are_sent_during_an_unsent_edit() {
 }
 
 #[test]
+fn a_change_held_for_an_edit_is_sent_at_the_new_name_of_a_renamed_file() {
+    let (mut change_events, change_queue) = make_change_events();
+    note_content_change(&mut change_events, "v3", true);
+    let file_entry_id = change_events
+        .find_entry_id(&notes_path_names())
+        .expect("the file has an id");
+    lock(&change_events.id_table).move_entry_id(file_entry_id, ROOT_ENTRY_ID, "papers.md");
+
+    let new_path_names = ["papers.md".to_string()];
+    change_events.note_saved_edit(&new_path_names, "v4", true);
+    assert_eq!(
+        change_queue.take_waiting_changes(),
+        [SessionMachineChange {
+            path_names: new_path_names.to_vec(),
+            change_kind: SessionMachineChangeKind::ContentChanged,
+        }]
+    );
+}
+
+#[test]
+fn a_file_with_no_id_is_neither_held_nor_noted() {
+    let (mut change_events, change_queue) = make_change_events();
+    let new_path_names = ["srv".to_string(), "new.md".to_string()];
+    let change = SessionMachineChange {
+        path_names: new_path_names.to_vec(),
+        change_kind: SessionMachineChangeKind::ContentChanged,
+    };
+    change_events.note_saved_edit(&new_path_names, "v2", true);
+    change_events.note_reported_change(change.clone(), Some("v2".to_string()), true);
+    assert_eq!(change_queue.take_waiting_changes(), [change]);
+    assert!(change_events.saved_version_by_entry_id.is_empty());
+    assert!(change_events.held_version_by_entry_id.is_empty());
+}
+
+#[test]
 fn the_noted_versions_stay_bounded() {
-    let (mut change_events, _change_queue) = make_change_events();
-    for file_index in 0..=MAX_NOTED_PATH_COUNT {
-        change_events.note_saved_edit(&[format!("{file_index}")], "v1", true);
+    let mut version_by_entry_id = HashMap::new();
+    for entry_id in 0..=MAX_NOTED_FILE_COUNT as u64 {
+        insert_bounded(&mut version_by_entry_id, entry_id, "v1".to_string());
     }
-    assert_eq!(change_events.saved_version_by_path.len(), 1);
+    assert_eq!(version_by_entry_id.len(), 1);
 }

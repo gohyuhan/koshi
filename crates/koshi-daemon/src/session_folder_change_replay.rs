@@ -79,6 +79,58 @@ pub(crate) fn open_replay_entry(
     Ok(unsafe { fs::File::from_raw_fd(descriptor) })
 }
 
+/// The regular file `entry_name` of the open folder, opened for writing, with
+/// its metadata. It opens no pipe, socket or device, and it waits for no other
+/// program. A link is not followed.
+///
+/// # Errors
+/// `InvalidInput` for an entry of another kind, and the error of the call that
+/// fails.
+pub(crate) fn open_replay_file(
+    folder_descriptor: &OwnedFd,
+    entry_name: &str,
+) -> io::Result<(fs::File, fs::Metadata)> {
+    let entry_status = read_replay_entry_status(folder_descriptor, entry_name)?;
+    if entry_status.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let opened_file = open_replay_entry(
+        folder_descriptor,
+        entry_name,
+        libc::O_WRONLY | libc::O_NONBLOCK,
+    )?;
+    let metadata = opened_file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((opened_file, metadata))
+}
+
+/// The status of the entry `entry_name` of the open folder. A link is not
+/// followed.
+///
+/// # Errors
+/// The error of the status call.
+pub(crate) fn read_replay_entry_status(
+    folder_descriptor: &OwnedFd,
+    entry_name: &str,
+) -> io::Result<libc::stat> {
+    let entry_name = to_c_name(entry_name)?;
+    // SAFETY: libc::stat is valid when every field is zero.
+    let mut entry_status: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open, the name is NUL-terminated, and
+    // `entry_status` is writable for the call.
+    check_call(unsafe {
+        libc::fstatat(
+            folder_descriptor.as_raw_fd(),
+            entry_name.as_ptr(),
+            &mut entry_status,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    Ok(entry_status)
+}
+
 /// Remove the entry `entry_name` from the open folder.
 ///
 /// # Errors
