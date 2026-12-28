@@ -497,7 +497,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
     // Unix waits with `poll`; Windows reads under `SO_RCVTIMEO`, which ends
     // with `WSAETIMEDOUT` (10060).
     #[cfg(unix)]
-    let expected_timeout_detail = "the socket was not ready before the deadline".to_string();
+    let expected_timeout_detail = "this step ran out of time".to_string();
     #[cfg(windows)]
     let expected_timeout_detail = std::io::Error::from_raw_os_error(10060).to_string();
     match attach_frame_reader.recv::<IpcResponse>() {

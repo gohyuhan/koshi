@@ -92,6 +92,130 @@ fn validate_path_names_refuses_each_shared_invalid_name() {
 }
 
 #[test]
+fn validate_path_names_refuses_a_name_and_a_path_past_their_byte_limits() {
+    let longest_name = "a".repeat(MAX_ENTRY_NAME_BYTE_COUNT);
+    let longest_path = vec![longest_name.clone(); MAX_PATH_NAMES_BYTE_COUNT / longest_name.len()];
+    assert_eq!(validate_path_names(&longest_path, false), Ok(None));
+
+    let too_long_name = format!("{longest_name}a");
+    let mut too_long_path = longest_path;
+    too_long_path.push("a".to_string());
+    for invalid_names in [vec![too_long_name], too_long_path] {
+        assert_eq!(
+            validate_path_names(&invalid_names, false),
+            Err(FileServiceRefusal::InvalidName)
+        );
+    }
+}
+
+/// Attributes with `file_version` and `entry_identity_key`.
+fn make_attributes(file_version: &str, entry_identity_key: &str) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 1,
+        file_version: file_version.to_string(),
+        entry_identity_key: entry_identity_key.to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 0,
+    }
+}
+
+#[test]
+fn an_answer_with_a_version_text_past_its_byte_limit_does_not_decode() {
+    let build_answers = |version_text: &str| {
+        [
+            FileServiceAnswer::RangeHead {
+                file_version: version_text.to_string(),
+                byte_count: 1,
+            },
+            FileServiceAnswer::RangeTrailer {
+                file_version: version_text.to_string(),
+                file_byte_count: 1,
+            },
+            FileServiceAnswer::UnixModeSet {
+                attributes: make_attributes("v1", "1"),
+                replaced_version: Some(version_text.to_string()),
+            },
+            FileServiceAnswer::Saved {
+                new_version: version_text.to_string(),
+            },
+            FileServiceAnswer::EntryAbsent {
+                parent_folder: FolderWatchState {
+                    folder_attributes: make_attributes(version_text, "1"),
+                    change_watch_number: None,
+                },
+            },
+            FileServiceAnswer::EntryAbsent {
+                parent_folder: FolderWatchState {
+                    folder_attributes: make_attributes("v1", version_text),
+                    change_watch_number: None,
+                },
+            },
+        ]
+    };
+    let read_back = |answer: &FileServiceAnswer| {
+        let mut record_bytes = Vec::new();
+        write_file_service_record(&mut record_bytes, answer).expect("the answer writes");
+        read_file_service_record::<FileServiceAnswer>(&mut Cursor::new(record_bytes))
+    };
+    let longest_text = "v".repeat(MAX_VERSION_TEXT_BYTE_COUNT);
+    for answer in build_answers(&longest_text) {
+        assert_eq!(read_back(&answer).expect("the answer reads"), answer);
+    }
+    for answer in build_answers(&format!("{longest_text}v")) {
+        let read_error = read_back(&answer).expect_err("the answer is refused");
+        assert_eq!(read_error.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn a_watch_record_keeps_only_names_that_a_viewer_can_use() {
+    let build_entry_record =
+        |folder_name: &str, entry_name: &str| FileServiceWatchRecord::EntryChanged {
+            watch_number: 7,
+            folder_path_names: name_list(&[folder_name]),
+            entry_name: entry_name.to_string(),
+            change_kind: EntryChangeKind::Created,
+            attributes: None,
+            folder_attributes: Some(make_attributes("v1", "1")),
+        };
+    let build_folder_record = |folder_name: &str| FileServiceWatchRecord::FolderChanged {
+        watch_number: 7,
+        folder_path_names: name_list(&[folder_name]),
+        folder_attributes: Some(make_attributes("v1", "1")),
+    };
+    let build_end_record = |folder_name: &str| FileServiceWatchRecord::WatchEnded {
+        watch_number: 7,
+        folder_path_names: name_list(&[folder_name]),
+    };
+    let too_long_name = "a".repeat(MAX_ENTRY_NAME_BYTE_COUNT + 1);
+    for unchanged_record in [
+        build_entry_record("docs", "notes.md"),
+        build_folder_record("docs"),
+        build_end_record("docs"),
+        FileServiceWatchRecord::WatchesLost,
+    ] {
+        assert_eq!(
+            unchanged_record.clone().into_valid_record(),
+            Some(unchanged_record)
+        );
+    }
+    for invalid_name in ["..", "a/b", "", &too_long_name] {
+        assert_eq!(
+            build_entry_record("docs", invalid_name).into_valid_record(),
+            Some(build_folder_record("docs"))
+        );
+        for dropped_record in [
+            build_entry_record(invalid_name, "notes.md"),
+            build_folder_record(invalid_name),
+            build_end_record(invalid_name),
+        ] {
+            assert_eq!(dropped_record.into_valid_record(), None);
+        }
+    }
+}
+
+#[test]
 fn validate_path_names_accepts_the_empty_unix_root() {
     assert_eq!(validate_path_names(&[], false), Ok(None));
     assert_eq!(
@@ -659,6 +783,10 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
                 },
             ],
         },
+        FileServiceCall::ListFolder {
+            path_names: name_list(&["home"]),
+            maximum_entry_count: Some(2048),
+        },
         FileServiceCall::CreateFile {
             path_names: name_list(&["a.txt"]),
             unix_mode: 0o666,
@@ -666,6 +794,10 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
         FileServiceCall::CreateFolder {
             path_names: name_list(&["dir"]),
             unix_mode: 0o777,
+        },
+        FileServiceCall::SetUnixMode {
+            path_names: name_list(&["run.sh"]),
+            unix_mode: 0o755,
         },
         FileServiceCall::CreateLink {
             path_names: name_list(&["link"]),
@@ -705,18 +837,46 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
 
 #[test]
 fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
+    let attributes = FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 3,
+        file_version: "v1".into(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 0,
+        entry_identity_key: "identity-1".to_string(),
+    };
     let answers = vec![
+        FileServiceAnswer::Attributes {
+            entry_name: "a.txt".into(),
+            attributes: attributes.clone(),
+            parent_folder: Some(Box::new(FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: Some(3),
+            })),
+        },
+        FileServiceAnswer::EntryAbsent {
+            parent_folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: None,
+            },
+        },
         FileServiceAnswer::Saved {
             new_version: "v2".into(),
         },
         FileServiceAnswer::Deleted,
         FileServiceAnswer::FolderListed {
             folder_path_names: name_list(&["home"]),
-            change_watch_number: Some(7),
+            folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: Some(7),
+            },
         },
         FileServiceAnswer::FolderListed {
             folder_path_names: name_list(&["home"]),
-            change_watch_number: None,
+            folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: None,
+            },
         },
     ];
     for answer in answers {
@@ -727,6 +887,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
         assert_eq!(back, answer);
     }
     let refusals = vec![
+        FileServiceRefusal::TooManyEntries,
         FileServiceRefusal::Exists,
         FileServiceRefusal::NotEmpty,
         FileServiceRefusal::CrossDevice,
@@ -754,14 +915,6 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             read_file_service_record(&mut Cursor::new(bytes)).expect("read");
         assert_eq!(back, answer);
     }
-    let attributes = FileServiceAttributes {
-        entry_kind: FileEntryKind::RegularFile,
-        file_length_bytes: 3,
-        file_version: "v1".into(),
-        unix_mode: 0o644,
-        modified_time_unix_ns: 0,
-        entry_identity_key: "identity-1".to_string(),
-    };
     let records = vec![
         FileServiceWatchRecord::EntryChanged {
             watch_number: 7,
@@ -769,6 +922,12 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "a.txt".into(),
             change_kind: EntryChangeKind::Created,
             attributes: Some(attributes.clone()),
+            folder_attributes: Some(attributes.clone()),
+        },
+        FileServiceWatchRecord::FolderChanged {
+            watch_number: 7,
+            folder_path_names: name_list(&["home"]),
+            folder_attributes: Some(attributes.clone()),
         },
         FileServiceWatchRecord::EntryChanged {
             watch_number: 7,
@@ -776,6 +935,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "a.txt".into(),
             change_kind: EntryChangeKind::Removed,
             attributes: None,
+            folder_attributes: None,
         },
         FileServiceWatchRecord::WatchEnded {
             watch_number: 7,
@@ -803,6 +963,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             entry_name: "x".into(),
             change_kind: kind,
             attributes: None,
+            folder_attributes: None,
         };
         let mut bytes: Vec<u8> = Vec::new();
         write_file_service_record(&mut bytes, &record).expect("write");

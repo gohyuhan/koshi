@@ -89,14 +89,14 @@ pub const SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION: Duration = Duration::from_millis
 /// The most normalized terminal bytes held by one synchronized-output update.
 pub const MAX_SYNCHRONIZED_OUTPUT_BYTE_COUNT: usize = 0x20_0000;
 
-const BEGIN_SYNCHRONIZED_OUTPUT_BYTES: &[u8; 8] = b"\x1b[?2026h";
-const END_SYNCHRONIZED_OUTPUT_BYTES: &[u8; 8] = b"\x1b[?2026l";
+/// The DEC private mode number of synchronized output.
+const SYNCHRONIZED_OUTPUT_MODE_NUMBER: u16 = 2026;
 
 /// Synchronized-output bytes, the read time of each chunk among them, and the
 /// deadline, carried across a process-image swap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SynchronizedOutputTransport {
-    terminal_input: C1InputNormalizer,
+    terminal_input: TerminalInputPosition,
     normalized_bytes: Vec<u8>,
     held_chunk_read_times: Vec<HeldChunkReadTime>,
     deadline: Option<SystemTime>,
@@ -116,7 +116,7 @@ struct HeldChunkReadTime {
 /// carry them, with no read time for the chunks among the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeFormat5SynchronizedOutputTransport {
-    terminal_input: C1InputNormalizer,
+    terminal_input: TerminalInputPosition,
     normalized_bytes: Vec<u8>,
     deadline: Option<SystemTime>,
 }
@@ -152,7 +152,7 @@ impl<'de> Deserialize<'de> for ResumeFormat5SynchronizedOutputTransport {
     {
         #[derive(Deserialize)]
         struct SerializedSynchronizedOutputTransport {
-            terminal_input: C1InputNormalizer,
+            terminal_input: TerminalInputPosition,
             #[serde(deserialize_with = "deserialize_synchronized_output_bytes")]
             normalized_bytes: Vec<u8>,
             deadline: Option<SystemTime>,
@@ -176,23 +176,15 @@ impl<'de> Deserialize<'de> for ResumeFormat5SynchronizedOutputTransport {
 }
 
 /// The reason carried synchronized-output state cannot be restored, or `None`
-/// when it can: a UTF-8 continuation count above 3, a scanner tail whose
-/// indexes do not fit its buffer, a deadline with no bytes, or bytes with no
-/// deadline.
+/// when it can: a UTF-8 continuation count above 3, a deadline with no bytes,
+/// or bytes with no deadline.
 fn find_carried_synchronized_output_problem(
-    terminal_input: &C1InputNormalizer,
+    terminal_input: &TerminalInputPosition,
     normalized_bytes: &[u8],
     deadline: Option<SystemTime>,
 ) -> Option<&'static str> {
     if terminal_input.remaining_utf8_continuation_count > 3 {
         return Some("terminal-input UTF-8 continuation count is invalid");
-    }
-    if terminal_input.trailing_byte_count > terminal_input.trailing_bytes.len()
-        || terminal_input.trailing_start_index >= terminal_input.trailing_bytes.len()
-        || (terminal_input.trailing_byte_count < terminal_input.trailing_bytes.len()
-            && terminal_input.trailing_start_index != terminal_input.trailing_byte_count)
-    {
-        return Some("terminal-input scanner tail is invalid");
     }
     if deadline.is_some() && normalized_bytes.is_empty() {
         return Some("synchronized-output deadline has no bytes");
@@ -244,7 +236,7 @@ impl<'de> Deserialize<'de> for SynchronizedOutputTransport {
     {
         #[derive(Deserialize)]
         struct SerializedSynchronizedOutputTransport {
-            terminal_input: C1InputNormalizer,
+            terminal_input: TerminalInputPosition,
             #[serde(deserialize_with = "deserialize_synchronized_output_bytes")]
             normalized_bytes: Vec<u8>,
             held_chunk_read_times: Vec<HeldChunkReadTime>,
@@ -319,6 +311,49 @@ enum SynchronizedControl {
     End,
 }
 
+/// A synchronized-output control among the normalized bytes of one chunk.
+#[derive(Clone, Copy)]
+struct LocatedSynchronizedControl {
+    control: SynchronizedControl,
+    /// The index of the control's first byte. `0` when an earlier chunk
+    /// brought that byte.
+    start_index: usize,
+    /// The index after the control's final byte.
+    end_index: usize,
+}
+
+/// Reads which synchronized-output control one control sequence holds: a
+/// DECSET (`h`) or a DECRST (`l`) with `2026` anywhere in its mode list.
+///
+/// `CSI ? 2026 h` and `CSI ? 1 ; 2026 h` give `Begin`, `CSI ? 2026 l` gives
+/// `End`, and `CSI ? 2026 $ p` gives `None`.
+#[derive(Default)]
+struct SynchronizedControlReader {
+    synchronized_control: Option<SynchronizedControl>,
+}
+
+impl vte::Perform for SynchronizedControlReader {
+    fn csi_dispatch(
+        &mut self,
+        csi_parameters: &vte::Params,
+        intermediates: &[u8],
+        should_ignore: bool,
+        action: char,
+    ) {
+        if should_ignore || intermediates != b"?" {
+            return;
+        }
+        let has_synchronized_output_mode = csi_parameters.iter().any(|csi_parameter_numbers| {
+            csi_parameter_numbers.first() == Some(&SYNCHRONIZED_OUTPUT_MODE_NUMBER)
+        });
+        self.synchronized_control = match action {
+            'h' if has_synchronized_output_mode => Some(SynchronizedControl::Begin),
+            'l' if has_synchronized_output_mode => Some(SynchronizedControl::End),
+            _ => None,
+        };
+    }
+}
+
 /// Where the bytes of one read chunk start in `SynchronizedOutput::buffered_bytes`,
 /// and the instant koshi read that chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +362,16 @@ struct HeldChunkStart {
     first_byte_index: usize,
     /// The instant koshi read the chunk.
     read_instant: Instant,
+}
+
+/// One run of bytes that [`SynchronizedOutput`] gives to the parsers.
+struct ReleasedBytes<'a> {
+    normalized_bytes: &'a [u8],
+    /// The instant koshi read the chunk that brought the bytes.
+    read_instant: Instant,
+    /// Whether a synchronized update held the bytes. `false` for bytes that go
+    /// to the parsers from the chunk that brought them.
+    is_held: bool,
 }
 
 #[derive(Default)]
@@ -341,18 +386,16 @@ struct SynchronizedOutput {
 
 impl SynchronizedOutput {
     /// Hold or release `normalized_input_bytes`, one chunk read at
-    /// `read_instant`. `release_bytes` takes each released run of bytes with
-    /// the instant its chunk was read: held bytes keep the read instant of the
-    /// chunk that brought them.
+    /// `read_instant`. `release_bytes` takes each released run of bytes.
     fn process_normalized_bytes<F>(
         &mut self,
         normalized_input_bytes: &[u8],
-        synchronized_controls: &[(usize, SynchronizedControl)],
+        synchronized_controls: &[LocatedSynchronizedControl],
         read_instant: Instant,
         mut release_bytes: F,
     ) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         let mut has_released_bytes = if self
             .deadline
@@ -366,36 +409,39 @@ impl SynchronizedOutput {
         let mut next_control_index = 0;
         while input_byte_index < normalized_input_bytes.len() {
             if self.deadline.is_none() {
-                let Some((control_index, control_end_index)) = synchronized_controls
+                let Some((relative_control_index, begin_control)) = synchronized_controls
                     [next_control_index..]
                     .iter()
                     .enumerate()
-                    .find_map(|(relative_control_index, (control_end_index, control))| {
-                        (*control == SynchronizedControl::Begin
-                            && *control_end_index > input_byte_index)
-                            .then_some((
-                                next_control_index + relative_control_index,
-                                *control_end_index,
-                            ))
+                    .find(|(_, located_control)| {
+                        located_control.control == SynchronizedControl::Begin
+                            && located_control.end_index > input_byte_index
                     })
                 else {
-                    release_bytes(&normalized_input_bytes[input_byte_index..], read_instant);
+                    release_bytes(ReleasedBytes {
+                        normalized_bytes: &normalized_input_bytes[input_byte_index..],
+                        read_instant,
+                        is_held: false,
+                    });
                     return has_released_bytes || input_byte_index < normalized_input_bytes.len();
                 };
-                let held_byte_count = BEGIN_SYNCHRONIZED_OUTPUT_BYTES
-                    .len()
-                    .min(control_end_index - input_byte_index);
-                let direct_release_end_index = control_end_index - held_byte_count;
-                release_bytes(
-                    &normalized_input_bytes[input_byte_index..direct_release_end_index],
+                let control_end_index = begin_control.end_index;
+                let direct_release_end_index = begin_control.start_index.max(input_byte_index);
+                let held_byte_count = control_end_index - direct_release_end_index;
+                release_bytes(ReleasedBytes {
+                    normalized_bytes: &normalized_input_bytes
+                        [input_byte_index..direct_release_end_index],
                     read_instant,
-                );
+                    is_held: false,
+                });
                 has_released_bytes |= input_byte_index < direct_release_end_index;
                 if self.buffered_bytes.try_reserve(held_byte_count).is_err() {
-                    release_bytes(
-                        &normalized_input_bytes[direct_release_end_index..control_end_index],
+                    release_bytes(ReleasedBytes {
+                        normalized_bytes: &normalized_input_bytes
+                            [direct_release_end_index..control_end_index],
                         read_instant,
-                    );
+                        is_held: false,
+                    });
                     has_released_bytes = true;
                 } else {
                     self.hold_bytes(
@@ -405,7 +451,7 @@ impl SynchronizedOutput {
                     self.deadline = Some(read_instant + SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION);
                 }
                 input_byte_index = control_end_index;
-                next_control_index = control_index + 1;
+                next_control_index += relative_control_index + 1;
                 continue;
             }
 
@@ -425,18 +471,16 @@ impl SynchronizedOutput {
             );
             let mut last_begin_index = None;
             let mut last_end_index = None;
-            while let Some((control_end_index, control)) =
-                synchronized_controls.get(next_control_index).copied()
-            {
-                if control_end_index > input_end_index {
+            while let Some(located_control) = synchronized_controls.get(next_control_index) {
+                if located_control.end_index > input_end_index {
                     break;
                 }
-                if control_end_index > input_byte_index {
-                    let control_start_index = (buffered_byte_count + control_end_index
-                        - input_byte_index)
-                        .checked_sub(BEGIN_SYNCHRONIZED_OUTPUT_BYTES.len())
-                        .expect("a synchronized control starts in held bytes");
-                    match control {
+                if located_control.end_index > input_byte_index {
+                    // A control whose first bytes were released already starts
+                    // at the first held byte.
+                    let control_start_index = (buffered_byte_count + located_control.start_index)
+                        .saturating_sub(input_byte_index);
+                    match located_control.control {
                         SynchronizedControl::Begin => last_begin_index = Some(control_start_index),
                         SynchronizedControl::End => last_end_index = Some(control_start_index),
                     }
@@ -469,7 +513,7 @@ impl SynchronizedOutput {
         release_bytes: &mut F,
         has_released_bytes: &mut bool,
     ) where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         let Some(end_index) = last_end_index else {
             if last_begin_index.is_some() {
@@ -551,7 +595,7 @@ impl SynchronizedOutput {
 
     fn release_buffered_bytes<F>(&mut self, release_bytes: &mut F) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         self.deadline = None;
         if self.buffered_bytes.is_empty() {
@@ -569,7 +613,7 @@ impl SynchronizedOutput {
         mut release_bytes: F,
     ) -> bool
     where
-        F: FnMut(&[u8], Instant),
+        F: FnMut(ReleasedBytes<'_>),
     {
         if self
             .deadline
@@ -589,7 +633,7 @@ impl SynchronizedOutput {
         &self,
         monotonic_timestamp: Instant,
         wall_clock_timestamp: SystemTime,
-        terminal_input: C1InputNormalizer,
+        terminal_input: TerminalInputPosition,
     ) -> Option<SynchronizedOutputTransport> {
         if self.deadline.is_none() && !terminal_input.is_transport_required() {
             return None;
@@ -657,7 +701,7 @@ fn release_held_bytes<F>(
     held_chunk_starts: &[HeldChunkStart],
     release_bytes: &mut F,
 ) where
-    F: FnMut(&[u8], Instant),
+    F: FnMut(ReleasedBytes<'_>),
 {
     for (chunk_position, held_chunk_start) in held_chunk_starts.iter().enumerate() {
         let chunk_end_index = held_chunk_starts
@@ -665,10 +709,11 @@ fn release_held_bytes<F>(
             .map_or(held_bytes.len(), |next_chunk_start| {
                 next_chunk_start.first_byte_index
             });
-        release_bytes(
-            &held_bytes[held_chunk_start.first_byte_index..chunk_end_index],
-            held_chunk_start.read_instant,
-        );
+        release_bytes(ReleasedBytes {
+            normalized_bytes: &held_bytes[held_chunk_start.first_byte_index..chunk_end_index],
+            read_instant: held_chunk_start.read_instant,
+            is_held: true,
+        });
     }
 }
 
@@ -690,18 +735,31 @@ enum C1InputState {
     StringEscape(C1StringKind),
 }
 
+/// Where a [`C1InputNormalizer`] stands between two bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct C1InputNormalizer {
+struct TerminalInputPosition {
     input_state: C1InputState,
     remaining_utf8_continuation_count: u8,
-    trailing_bytes: [u8; 8],
-    trailing_byte_count: usize,
-    trailing_start_index: usize,
+}
+
+impl TerminalInputPosition {
+    fn is_transport_required(&self) -> bool {
+        self.input_state != C1InputState::Ground || self.remaining_utf8_continuation_count != 0
+    }
+}
+
+#[derive(Default)]
+struct C1InputNormalizer {
+    position: TerminalInputPosition,
+    /// Reads the parameters of each control sequence that can hold a
+    /// synchronized-output control. It has read every byte of an open control
+    /// sequence exactly while `position` stands in one.
+    control_sequence_parser: vte::Parser,
 }
 
 struct NormalizedTerminalInput<'a> {
     normalized_bytes: Cow<'a, [u8]>,
-    synchronized_controls: Vec<(usize, SynchronizedControl)>,
+    synchronized_controls: Vec<LocatedSynchronizedControl>,
 }
 
 fn remove_terminal_inert_bytes<'a>(
@@ -744,8 +802,16 @@ fn compute_terminal_byte_offset_without_inert_ranges(
 }
 
 impl C1InputNormalizer {
-    fn is_transport_required(&self) -> bool {
-        self.input_state != C1InputState::Ground || self.remaining_utf8_continuation_count != 0
+    /// Read `control_sequence_bytes`, the next bytes of a control sequence, and
+    /// return the synchronized-output control that they end.
+    fn read_synchronized_control(
+        &mut self,
+        control_sequence_bytes: &[u8],
+    ) -> Option<SynchronizedControl> {
+        let mut control_reader = SynchronizedControlReader::default();
+        self.control_sequence_parser
+            .advance(&mut control_reader, control_sequence_bytes);
+        control_reader.synchronized_control
     }
 
     fn normalize_terminal_input_bytes<'a>(
@@ -755,18 +821,20 @@ impl C1InputNormalizer {
         let mut normalized_bytes: Option<Vec<u8>> = None;
         let mut synchronized_controls = Vec::new();
         let mut byte_index = 0;
+        // Where the open sequence starts among the normalized bytes. `0` for one
+        // that an earlier chunk opened.
+        let mut sequence_start_index = 0;
 
         while byte_index < terminal_input_bytes.len() {
             let plain_byte_count =
                 self.get_plain_terminal_input_byte_count(&terminal_input_bytes[byte_index..]);
             if plain_byte_count != 0 {
-                self.push_trailing_bytes(
-                    &terminal_input_bytes[byte_index..byte_index + plain_byte_count],
-                );
+                let plain_bytes = &terminal_input_bytes[byte_index..byte_index + plain_byte_count];
+                if self.position.input_state == C1InputState::Csi {
+                    self.read_synchronized_control(plain_bytes);
+                }
                 if let Some(normalized_byte_buffer) = normalized_bytes.as_mut() {
-                    normalized_byte_buffer.extend_from_slice(
-                        &terminal_input_bytes[byte_index..byte_index + plain_byte_count],
-                    );
+                    normalized_byte_buffer.extend_from_slice(plain_bytes);
                 }
                 byte_index += plain_byte_count;
                 continue;
@@ -777,32 +845,32 @@ impl C1InputNormalizer {
             {
                 let control_sequence_bytes =
                     &terminal_input_bytes[byte_index..byte_index + control_sequence_byte_count];
-                let final_byte_index = control_sequence_byte_count - 1;
-                self.remaining_utf8_continuation_count = 0;
-                self.push_trailing_bytes(control_sequence_bytes);
+                let control_start_index = normalized_bytes.as_ref().map_or(byte_index, Vec::len);
+                self.position.remaining_utf8_continuation_count = 0;
                 if let Some(normalized_byte_buffer) = normalized_bytes.as_mut() {
                     normalized_byte_buffer.extend_from_slice(control_sequence_bytes);
                 }
-                let synchronized_control = match control_sequence_bytes[final_byte_index] {
-                    b'h' => Some(SynchronizedControl::Begin),
-                    b'l' => Some(SynchronizedControl::End),
-                    _ => None,
-                };
-                if let Some(synchronized_control) = synchronized_control
-                    .filter(|control| self.is_synchronized_control_in_trailing_bytes(*control))
-                {
-                    let control_end_byte_index = normalized_bytes
-                        .as_ref()
-                        .map_or(byte_index + control_sequence_byte_count, Vec::len);
-                    synchronized_controls.push((control_end_byte_index, synchronized_control));
+                if matches!(control_sequence_bytes.last(), Some(b'h' | b'l')) {
+                    if let Some(control) = self.read_synchronized_control(control_sequence_bytes) {
+                        synchronized_controls.push(LocatedSynchronizedControl {
+                            control,
+                            start_index: control_start_index,
+                            end_index: control_start_index + control_sequence_byte_count,
+                        });
+                    }
                 }
                 byte_index += control_sequence_byte_count;
                 continue;
             }
 
             let terminal_input_byte = terminal_input_bytes[byte_index];
-            let (replacement_bytes, synchronized_control) =
-                self.normalize_terminal_input_byte(terminal_input_byte);
+            if terminal_input_byte == ESCAPE_BYTE
+                || self.position.input_state == C1InputState::Ground
+            {
+                sequence_start_index = normalized_bytes.as_ref().map_or(byte_index, Vec::len);
+            }
+            let is_in_control_sequence = self.position.input_state == C1InputState::Csi;
+            let replacement_bytes = self.normalize_terminal_input_byte(terminal_input_byte);
             if let Some(normalized_byte_buffer) = normalized_bytes.as_mut() {
                 if let Some(replacement_bytes) = replacement_bytes {
                     normalized_byte_buffer.extend_from_slice(replacement_bytes);
@@ -816,15 +884,19 @@ impl C1InputNormalizer {
                 normalized_byte_buffer.extend_from_slice(replacement_bytes);
                 normalized_bytes = Some(normalized_byte_buffer);
             }
-            let tail_bytes =
-                replacement_bytes.unwrap_or(std::slice::from_ref(&terminal_input_byte));
-            self.push_trailing_bytes(tail_bytes);
-            if let Some(synchronized_control) = synchronized_control
-                .filter(|control| self.is_synchronized_control_in_trailing_bytes(*control))
-            {
-                let control_end_byte_index =
-                    normalized_bytes.as_ref().map_or(byte_index + 1, Vec::len);
-                synchronized_controls.push((control_end_byte_index, synchronized_control));
+            let synchronized_control = if is_in_control_sequence {
+                self.read_synchronized_control(&[terminal_input_byte])
+            } else if self.position.input_state == C1InputState::Csi {
+                self.read_synchronized_control(b"\x1b[")
+            } else {
+                None
+            };
+            if let Some(control) = synchronized_control {
+                synchronized_controls.push(LocatedSynchronizedControl {
+                    control,
+                    start_index: sequence_start_index,
+                    end_index: normalized_bytes.as_ref().map_or(byte_index + 1, Vec::len),
+                });
             }
             byte_index += 1;
         }
@@ -850,10 +922,10 @@ impl C1InputNormalizer {
     /// the ground state, `ab\u{e9}\x1b[1m` gives `4`; inside `ESC [`, `38;5;1m`
     /// gives `6`.
     fn get_plain_terminal_input_byte_count(&self, terminal_input_bytes: &[u8]) -> usize {
-        if self.remaining_utf8_continuation_count != 0 {
+        if self.position.remaining_utf8_continuation_count != 0 {
             return 0;
         }
-        match self.input_state {
+        match self.position.input_state {
             C1InputState::Ground => {
                 let escape_byte_index = memchr::memchr(ESCAPE_BYTE, terminal_input_bytes)
                     .unwrap_or(terminal_input_bytes.len());
@@ -895,7 +967,7 @@ impl C1InputNormalizer {
         &self,
         terminal_input_bytes: &[u8],
     ) -> Option<usize> {
-        if self.input_state != C1InputState::Ground {
+        if self.position.input_state != C1InputState::Ground {
             return None;
         }
         let [ESCAPE_BYTE, b'[', parameter_bytes @ ..] = terminal_input_bytes else {
@@ -910,80 +982,73 @@ impl C1InputNormalizer {
         matches!(parameter_bytes[final_byte_index], 0x40..=0x7e).then_some(final_byte_index + 3)
     }
 
-    fn normalize_terminal_input_byte(
-        &mut self,
-        terminal_input_byte: u8,
-    ) -> (Option<&'static [u8]>, Option<SynchronizedControl>) {
+    fn normalize_terminal_input_byte(&mut self, terminal_input_byte: u8) -> Option<&'static [u8]> {
         if matches!(
-            self.input_state,
+            self.position.input_state,
             C1InputState::Ground | C1InputState::String(_)
         ) {
-            if self.remaining_utf8_continuation_count != 0 {
+            if self.position.remaining_utf8_continuation_count != 0 {
                 if (terminal_input_byte & 0xc0) == 0x80 {
-                    self.remaining_utf8_continuation_count -= 1;
-                    return (None, None);
+                    self.position.remaining_utf8_continuation_count -= 1;
+                    return None;
                 }
-                self.remaining_utf8_continuation_count = 0;
+                self.position.remaining_utf8_continuation_count = 0;
             }
-            self.remaining_utf8_continuation_count = match terminal_input_byte {
+            self.position.remaining_utf8_continuation_count = match terminal_input_byte {
                 0xc2..=0xdf => 1,
                 0xe0..=0xef => 2,
                 0xf0..=0xf4 => 3,
                 _ => 0,
             };
-            if self.remaining_utf8_continuation_count != 0 {
-                return (None, None);
+            if self.position.remaining_utf8_continuation_count != 0 {
+                return None;
             }
         } else {
-            self.remaining_utf8_continuation_count = 0;
+            self.position.remaining_utf8_continuation_count = 0;
         }
 
         match terminal_input_byte {
-            0x90 if matches!(self.input_state, C1InputState::Ground) => {
-                self.input_state = C1InputState::String(C1StringKind::Dcs);
-                (Some(b"\x1bP"), None)
+            0x90 if matches!(self.position.input_state, C1InputState::Ground) => {
+                self.position.input_state = C1InputState::String(C1StringKind::Dcs);
+                Some(b"\x1bP")
             }
-            0x98 | 0x9e if matches!(self.input_state, C1InputState::Ground) => {
-                self.input_state = C1InputState::String(C1StringKind::Dropped);
-                (
-                    Some(if terminal_input_byte == 0x98 {
-                        b"\x1bX"
-                    } else {
-                        b"\x1b^"
-                    }),
-                    None,
-                )
+            0x98 | 0x9e if matches!(self.position.input_state, C1InputState::Ground) => {
+                self.position.input_state = C1InputState::String(C1StringKind::Dropped);
+                Some(if terminal_input_byte == 0x98 {
+                    b"\x1bX"
+                } else {
+                    b"\x1b^"
+                })
             }
-            0x9d if matches!(self.input_state, C1InputState::Ground) => {
-                self.input_state = C1InputState::String(C1StringKind::Osc);
-                (Some(b"\x1b]"), None)
+            0x9d if matches!(self.position.input_state, C1InputState::Ground) => {
+                self.position.input_state = C1InputState::String(C1StringKind::Osc);
+                Some(b"\x1b]")
             }
-            0x9b if matches!(self.input_state, C1InputState::Ground) => {
-                self.input_state = C1InputState::Csi;
-                (Some(b"\x1b["), None)
+            0x9b if matches!(self.position.input_state, C1InputState::Ground) => {
+                self.position.input_state = C1InputState::Csi;
+                Some(b"\x1b[")
             }
-            0x9f if matches!(self.input_state, C1InputState::Ground) => {
-                self.input_state = C1InputState::String(C1StringKind::Dropped);
-                (Some(b"\x1b_"), None)
+            0x9f if matches!(self.position.input_state, C1InputState::Ground) => {
+                self.position.input_state = C1InputState::String(C1StringKind::Dropped);
+                Some(b"\x1b_")
             }
             0x9c if matches!(
-                self.input_state,
+                self.position.input_state,
                 C1InputState::String(_) | C1InputState::StringEscape(_)
             ) =>
             {
-                self.input_state = C1InputState::Ground;
-                (Some(b"\x1b\\"), None)
+                self.position.input_state = C1InputState::Ground;
+                Some(b"\x1b\\")
             }
-            _ => (None, self.advance_terminal_input_state(terminal_input_byte)),
+            _ => {
+                self.advance_terminal_input_state(terminal_input_byte);
+                None
+            }
         }
     }
 
-    fn advance_terminal_input_state(
-        &mut self,
-        terminal_input_byte: u8,
-    ) -> Option<SynchronizedControl> {
-        let mut synchronized_control = None;
-        self.input_state = match self.input_state {
+    fn advance_terminal_input_state(&mut self, terminal_input_byte: u8) {
+        self.position.input_state = match self.position.input_state {
             C1InputState::Ground => match terminal_input_byte {
                 ESCAPE_BYTE => C1InputState::Escape,
                 _ => C1InputState::Ground,
@@ -997,14 +1062,7 @@ impl C1InputNormalizer {
             C1InputState::Csi => match terminal_input_byte {
                 CANCEL_BYTE | SUBSTITUTE_BYTE => C1InputState::Ground,
                 ESCAPE_BYTE => C1InputState::Escape,
-                0x40..=0x7e => {
-                    synchronized_control = match terminal_input_byte {
-                        b'h' => Some(SynchronizedControl::Begin),
-                        b'l' => Some(SynchronizedControl::End),
-                        _ => None,
-                    };
-                    C1InputState::Ground
-                }
+                0x40..=0x7e => C1InputState::Ground,
                 _ => C1InputState::Csi,
             },
             C1InputState::String(string_kind) => match terminal_input_byte {
@@ -1019,7 +1077,6 @@ impl C1InputNormalizer {
                 _ => C1InputState::String(string_kind),
             },
         };
-        synchronized_control
     }
 
     fn advance_escape(terminal_input_byte: u8) -> C1InputState {
@@ -1034,43 +1091,6 @@ impl C1InputNormalizer {
             0x30..=0x7e => C1InputState::Ground,
             _ => C1InputState::Escape,
         }
-    }
-
-    fn push_trailing_bytes(&mut self, trailing_bytes: &[u8]) {
-        let trailing_byte_capacity = self.trailing_bytes.len();
-        if trailing_bytes.len() >= trailing_byte_capacity {
-            self.trailing_bytes
-                .copy_from_slice(&trailing_bytes[trailing_bytes.len() - trailing_byte_capacity..]);
-            self.trailing_byte_count = trailing_byte_capacity;
-            self.trailing_start_index = 0;
-            return;
-        }
-        for trailing_byte in trailing_bytes {
-            self.trailing_bytes[self.trailing_start_index] = *trailing_byte;
-            self.trailing_start_index = (self.trailing_start_index + 1) % trailing_byte_capacity;
-            self.trailing_byte_count = (self.trailing_byte_count + 1).min(trailing_byte_capacity);
-        }
-    }
-
-    fn is_synchronized_control_in_trailing_bytes(
-        &self,
-        synchronized_control: SynchronizedControl,
-    ) -> bool {
-        if self.trailing_byte_count != self.trailing_bytes.len() {
-            return false;
-        }
-        let expected_control_bytes = match synchronized_control {
-            SynchronizedControl::Begin => BEGIN_SYNCHRONIZED_OUTPUT_BYTES,
-            SynchronizedControl::End => END_SYNCHRONIZED_OUTPUT_BYTES,
-        };
-        expected_control_bytes
-            .iter()
-            .enumerate()
-            .all(|(trailing_byte_index, expected_byte)| {
-                self.trailing_bytes
-                    [(self.trailing_start_index + trailing_byte_index) % self.trailing_bytes.len()]
-                    == *expected_byte
-            })
     }
 }
 
@@ -1249,9 +1269,7 @@ impl TerminalEngine {
             &normalized_terminal_input.normalized_bytes,
             &normalized_terminal_input.synchronized_controls,
             read_instant,
-            |normalized_bytes, chunk_read_instant| {
-                self.process_read_terminal_bytes(normalized_bytes, chunk_read_instant);
-            },
+            |released_bytes| self.process_released_bytes(&released_bytes),
         );
         self.synchronized_output = synchronized_output;
         has_advanced.then(|| self.take_terminal_advance())
@@ -1276,13 +1294,17 @@ impl TerminalEngine {
         }
     }
 
-    /// Feed `normalized_bytes`, from the chunk read at `read_instant`, to the
-    /// parsers, and give each program fact they add `read_instant`.
-    fn process_read_terminal_bytes(&mut self, normalized_bytes: &[u8], read_instant: Instant) {
-        self.process_normalized_terminal_bytes(normalized_bytes);
+    /// Feed `released_bytes` to the parsers, and give each program fact they add
+    /// the read instant of the bytes. Bytes that no synchronized update held end
+    /// the update that the terminal state has open.
+    fn process_released_bytes(&mut self, released_bytes: &ReleasedBytes<'_>) {
+        if !released_bytes.is_held {
+            self.terminal_state.end_synchronized_update();
+        }
+        self.process_normalized_terminal_bytes(released_bytes.normalized_bytes);
         let program_fact_count = self.terminal_state.get_program_fact_count();
         self.program_fact_read_instants
-            .resize(program_fact_count, read_instant);
+            .resize(program_fact_count, released_bytes.read_instant);
     }
 
     fn process_normalized_terminal_bytes(&mut self, normalized_bytes: &[u8]) {
@@ -1424,18 +1446,11 @@ impl TerminalEngine {
         terminal_engine
             .graphics_parser
             .restore_graphics_transport_state(graphics_transport_state);
-        let normalized_terminal_input_bytes = if synchronized_output_transport.is_some() {
-            C1InputNormalizer::default()
-                .normalize_terminal_input_bytes(terminal_undecoded_bytes)
-                .normalized_bytes
-                .into_owned()
-        } else {
-            terminal_engine
-                .terminal_input_normalizer
-                .normalize_terminal_input_bytes(terminal_undecoded_bytes)
-                .normalized_bytes
-                .into_owned()
-        };
+        let normalized_terminal_input_bytes = terminal_engine
+            .terminal_input_normalizer
+            .normalize_terminal_input_bytes(terminal_undecoded_bytes)
+            .normalized_bytes
+            .into_owned();
         terminal_engine
             .parser
             .advance(&mut NoScreen, &normalized_terminal_input_bytes);
@@ -1456,7 +1471,12 @@ impl TerminalEngine {
             }
         }
         if let Some(synchronized_output_transport) = synchronized_output_transport {
-            terminal_engine.terminal_input_normalizer =
+            // The held bytes follow the undecoded ones. An open control sequence
+            // starts in either.
+            let _ = terminal_engine
+                .terminal_input_normalizer
+                .normalize_terminal_input_bytes(&synchronized_output_transport.normalized_bytes);
+            terminal_engine.terminal_input_normalizer.position =
                 synchronized_output_transport.terminal_input;
             terminal_engine
                 .synchronized_output
@@ -1601,7 +1621,7 @@ impl TerminalEngine {
             .build_synchronized_output_transport(
                 monotonic_timestamp,
                 wall_clock_timestamp,
-                self.terminal_input_normalizer,
+                self.terminal_input_normalizer.position,
             )
     }
 
@@ -1625,12 +1645,10 @@ impl TerminalEngine {
         monotonic_timestamp: Instant,
     ) -> Option<TerminalAdvance> {
         let mut synchronized_output = mem::take(&mut self.synchronized_output);
-        let has_advanced = synchronized_output.release_expired_bytes(
-            monotonic_timestamp,
-            |normalized_bytes, chunk_read_instant| {
-                self.process_read_terminal_bytes(normalized_bytes, chunk_read_instant);
-            },
-        );
+        let has_advanced = synchronized_output
+            .release_expired_bytes(monotonic_timestamp, |released_bytes| {
+                self.process_released_bytes(&released_bytes)
+            });
         self.synchronized_output = synchronized_output;
         has_advanced.then(|| self.take_terminal_advance())
     }

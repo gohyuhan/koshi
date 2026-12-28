@@ -182,7 +182,8 @@ columns wide, drawn at column `13`.
 
 When your session runs on another machine, Ctrl+click a file path in the
 focused pane to open that file on your own machine. koshi opens it through the
-session folder, in the app that your machine opens that file type with.
+[session folder](cli.md#the-session-folder), in the app that your machine opens
+that file type with.
 
 Example: you are on your laptop, and a pane of `desk` shows
 `src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`

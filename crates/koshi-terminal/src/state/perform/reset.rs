@@ -71,6 +71,7 @@ impl TerminalState {
         self.primary_render = RenderState::new();
         self.alternate_render = RenderState::new();
         self.modes = TerminalModes::default();
+        self.end_synchronized_update();
         self.sixel_palette = SixelPalette::default();
         self.primary_scroll_region = None;
         self.alternate_scroll_region = None;

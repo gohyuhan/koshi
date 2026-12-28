@@ -2134,6 +2134,63 @@ Progress goes to standard error only when standard error is a terminal:
 `report.pdf → alice (laptop): 45% · 2.1 MB/s`. Standard output gets only the
 lines above. A refusal or a failure exits 1 with its reason.
 
+### The session folder
+
+The session folder shows the files of a saved server at `~/koshi/<server>` on
+your own machine. Every app opens, edits and saves them there. Example: on your
+laptop, `~/koshi/desk/home/user/report.md` is `/home/user/report.md` of
+`desk`.
+
+`koshi folder <server>` mounts the folder and prints its path. `koshi folder
+<server> --close` unmounts it. The system refuses the unmount while an app
+holds a file of the folder open. A Ctrl+click on a file path
+([koshi.md](koshi.md#opening-a-file-with-ctrlclick)) mounts the folder by
+itself.
+
+- Your access must open the whole server. A token for one session gives no
+  folder.
+- Your machine runs Linux or macOS. Linux needs the `fuse3` package. A Windows
+  machine shows no session folder.
+- On macOS, the first app that reads the folder asks: `"Terminal" would like to
+  access files on a network volume`. Click `Allow`. After `Don't Allow`, that
+  app gets `Operation not permitted` for every file of the folder. To change
+  the answer, open System Settings, then Privacy & Security, then Files and
+  Folders, and turn on Network Volumes for the app.
+- Only programs of your own account on your machine read the folder.
+- The folder unmounts after `session-folder-idle-minutes`
+  ([koshi.md](koshi.md#remote-server)) with no terminal of your machine attached
+  to the server.
+
+A save goes to the server when the app closes or syncs the file. An edit that
+the server does not take stays on your machine, and each attached terminal shows
+a card that asks what to do:
+
+| The card says | Answers |
+|---|---|
+| your machine or koshi stopped before the edit was sent, or the server could not save it | `Send`, `Discard`, `Show` |
+| the file changed on the server since you opened it | `Overwrite <server>`, `Discard mine`, `Save mine as <name>` |
+| the file is gone from the server | `Create it again`, `Discard mine`, `Keep it on this machine` |
+| the server can never save the edit, such as one that is too large | `Keep it on this machine`, `Discard`, `Show` |
+| the edit that your machine kept does not read | `Keep`, `Discard` |
+
+`Keep it on this machine` saves your whole version in the download folder, as a
+file that only your account can read.
+`Show` names the parts that you changed, and the card comes back. `Keep`
+leaves the edit where it is. In the notification center, `y` gives the first
+answer, and `n` gives the last answer that is not a `Discard`. Only a click
+discards an edit.
+
+While an app has unsaved changes in the file, every answer except `Send`,
+`Show` and `Keep` changes nothing, and the card comes back. Close the file in
+the app, then answer again. If the app saves the file again before you answer, a
+new card asks about the newer save, and an answer to the older card changes
+nothing.
+
+Some apps save a new file and rename it over the old one. The rename waits until
+the server has the new file. If the server cannot be reached, the app gets an
+error for the rename, and the new file stays on your machine until the server
+takes it.
+
 ## Versions
 
 | Command | Result |

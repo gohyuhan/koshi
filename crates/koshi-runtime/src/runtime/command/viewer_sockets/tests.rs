@@ -374,6 +374,37 @@ fn a_connection_routes_to_the_last_typist_at_connection_time() {
 }
 
 #[test]
+fn a_connection_after_the_last_typist_left_reaches_no_other_viewer() {
+    let (mut runtime, _remote_client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let local_client_id = runtime
+        .get_session_for_pane(pane_id)
+        .expect("the pane belongs to a session")
+        .clients
+        .list_attached_clients()
+        .find(|client| matches!(client.get_origin(), ClientOrigin::Local { .. }))
+        .expect("the session holds a local client")
+        .get_client_id();
+    runtime.handle_client_detach(local_client_id);
+    while delivery_receiver.try_recv().is_ok() {}
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, local_client_id);
+    let (server_connection, program_connection) = connect_test_socket_pair();
+
+    runtime.route_viewer_socket_for_pane(pane_id, server_connection, "SSH_AUTH_SOCK");
+
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    program_reader
+        .read_exact(&mut failure)
+        .expect("the connection falls back to the missing original socket");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+    assert!(delivery_receiver.try_recv().is_err());
+    assert!(runtime.viewer_sockets.waiting_by_request_id.is_empty());
+}
+
+#[test]
 fn revoking_viewer_consent_closes_active_viewer_socket_streams() {
     let mut runtime = build_runtime();
     let client_id = ClientId::new();

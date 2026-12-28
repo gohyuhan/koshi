@@ -292,6 +292,11 @@ pub struct TerminalState {
     next_image_content_id: images::ImageContentId,
     /// Active terminal modes (bracketed paste, mouse tracking, …).
     modes: TerminalModes,
+    /// Whether the parser stands inside a synchronized update: after
+    /// `CSI ? 2026 h`, and before `CSI ? 2026 l` or the first byte that the
+    /// engine did not hold for the update. The resume file does not carry it: a
+    /// state read back holds `false`.
+    is_synchronized_update_open: bool,
     /// Shared Sixel color registers used by graphics whose private-register mode is off.
     sixel_palette: SixelPalette,
     /// Horizontal tab stops indexed by zero-based grid column.
@@ -1363,6 +1368,7 @@ impl TerminalState {
             next_image_placement_id: fields.next_image_placement_id,
             next_image_content_id: fields.next_image_content_id,
             modes: fields.modes,
+            is_synchronized_update_open: false,
             sixel_palette: fields.sixel_palette,
             tab_stops: fields.tab_stops,
             title: fields.title,
@@ -1651,6 +1657,7 @@ impl TerminalState {
             last_printed_character: None,
             device_query_replies: Vec::new(),
             is_clipboard_copy_allowed: false,
+            is_synchronized_update_open: false,
             is_xtgettcap_request_open: false,
             xtgettcap_request_bytes: Vec::new(),
             is_xtgettcap_request_overflowed: false,

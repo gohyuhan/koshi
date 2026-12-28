@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::frame::{
@@ -1379,8 +1380,8 @@ impl ForwardStreamEngine {
     ///
     /// A stream the peer does not list ends, with one exception: a stream
     /// this side opened and still waits on, whose id is above the highest
-    /// id the peer has seen, has its `OpenStream` queued again, in id
-    /// order, unless its socket failed. This side's own resume comes from
+    /// id the peer has seen, has its `OpenStream` and every byte it
+    /// read queued again, in id order, unless its socket failed. This side's own resume comes from
     /// [`Self::take_stream_resume`].
     ///
     /// Example — this viewer opened stream `5`, and the link dropped
@@ -1434,6 +1435,7 @@ impl ForwardStreamEngine {
                     && !stream.needs_reset_announcement
                     && stream_id > peer_stream_resume.highest_seen_peer_stream_id;
                 if should_send_open_again {
+                    stream.outgoing.sent_byte_count = 0;
                     reopened_stream_ids.push(stream_id);
                 } else {
                     forget_stream_locked(&mut table, stream_id);
@@ -1883,8 +1885,14 @@ impl ForwardStreamEngine {
                     }
                 }
             };
-            let kept_bytes: Vec<u8> = stream.outgoing.kept_bytes.iter().copied().collect();
-            let queued_bytes: Vec<u8> = stream.incoming.queued_bytes.iter().copied().collect();
+            let kept_bytes = copy_byte_range(
+                &stream.outgoing.kept_bytes,
+                0..stream.outgoing.kept_bytes.len(),
+            );
+            let queued_bytes = copy_byte_range(
+                &stream.incoming.queued_bytes,
+                0..stream.incoming.queued_bytes.len(),
+            );
             streams.push(CarriedForwardStream {
                 stream_id: stream.stream_id,
                 forward_id: stream.forward_id,
@@ -2567,24 +2575,24 @@ fn spawn_stream_socket_threads(
     let has_non_blocking_failed = reader_socket.set_non_blocking(true).is_err()
         || writer_socket.set_non_blocking(true).is_err();
     let reader_shared_table = Arc::clone(shared_table);
-    let reader_spawned = std::thread::Builder::new()
+    let is_reader_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-reader".to_string())
         .spawn(move || run_stream_reader(reader_shared_table, stream_id, reader_socket))
         .is_ok();
     let writer_shared_table = Arc::clone(shared_table);
-    let writer_spawned = std::thread::Builder::new()
+    let is_writer_spawned = std::thread::Builder::new()
         .name("koshi-forward-stream-writer".to_string())
         .spawn(move || run_stream_writer(writer_shared_table, stream_id, writer_socket))
         .is_ok();
-    if reader_spawned && writer_spawned && !has_non_blocking_failed {
+    if is_reader_spawned && is_writer_spawned && !has_non_blocking_failed {
         return true;
     }
     {
         let mut table = lock_stream_table(shared_table);
-        if !reader_spawned {
+        if !is_reader_spawned {
             table.live_stream_worker_count -= 1;
         }
-        if !writer_spawned {
+        if !is_writer_spawned {
             table.live_stream_worker_count -= 1;
         }
     }
@@ -2824,13 +2832,8 @@ fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, socket: St
                     .queued_bytes
                     .len()
                     .min(MAX_FORWARD_DATA_BYTE_COUNT);
-                let chunk_bytes: Vec<u8> = stream
-                    .incoming
-                    .queued_bytes
-                    .iter()
-                    .take(chunk_byte_count)
-                    .copied()
-                    .collect();
+                let chunk_bytes =
+                    copy_byte_range(&stream.incoming.queued_bytes, 0..chunk_byte_count);
                 break WriterStep::Write(chunk_bytes);
             }
         };
@@ -3075,14 +3078,30 @@ fn run_link_writer(
     }
 }
 
+/// Copy the bytes of `byte_range` out of `queued_bytes`, one slice at a time.
+/// `b"abcdef"` with `1..4` gives `b"bcd"`.
+///
+/// # Panics
+/// When `byte_range` ends past the end of `queued_bytes`.
+fn copy_byte_range(queued_bytes: &VecDeque<u8>, byte_range: Range<usize>) -> Vec<u8> {
+    let (front_bytes, back_bytes) = queued_bytes.as_slices();
+    let front_byte_count = front_bytes.len();
+    let front_range = byte_range.start.min(front_byte_count)..byte_range.end.min(front_byte_count);
+    let back_range = byte_range.start.saturating_sub(front_byte_count)
+        ..byte_range.end.saturating_sub(front_byte_count);
+    [&front_bytes[front_range], &back_bytes[back_range]].concat()
+}
+
 /// Copy the next data chunk out of the kept bytes, round-robin across
-/// streams. Open streams only.
+/// streams. A stream that this side opened sends behind its open frame, before
+/// the peer's answer: the peer queues the bytes until its own end connects,
+/// and ignores the bytes of a stream that it refused.
 fn take_next_data_chunk_locked(table: &mut StreamTable) -> Option<LinkWriterStep> {
     let stream_ids: Vec<u32> = table
         .stream_by_id
         .values()
         .filter(|stream| {
-            stream.open_state == StreamOpenState::Open
+            stream.open_state != StreamOpenState::Connecting
                 && !stream.needs_reset_announcement
                 && stream.outgoing.sent_byte_count < stream.outgoing.read_byte_count
         })
@@ -3101,14 +3120,10 @@ fn take_next_data_chunk_locked(table: &mut StreamTable) -> Option<LinkWriterStep
         (stream.outgoing.sent_byte_count - stream.outgoing.granted_byte_count) as usize;
     let available_byte_count = stream.outgoing.kept_bytes.len() - sent_offset;
     let chunk_byte_count = available_byte_count.min(MAX_FORWARD_DATA_BYTE_COUNT);
-    let chunk_bytes: Vec<u8> = stream
-        .outgoing
-        .kept_bytes
-        .iter()
-        .skip(sent_offset)
-        .take(chunk_byte_count)
-        .copied()
-        .collect();
+    let chunk_bytes = copy_byte_range(
+        &stream.outgoing.kept_bytes,
+        sent_offset..sent_offset + chunk_byte_count,
+    );
     let sent_byte_count_before_chunk = stream.outgoing.sent_byte_count;
     Some(LinkWriterStep::Data {
         stream_id,

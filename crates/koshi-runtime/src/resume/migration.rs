@@ -2176,14 +2176,15 @@ fn migrate_synchronized_output(transport: &mut Value) -> Result<(), StorageError
     rename_json_field(json_fields, "bytes", "normalized_bytes");
     let terminal_input =
         get_required_json_field(json_fields, "terminal_input", "synchronized_output")?;
+    let terminal_input_fields = get_json_object(terminal_input, "terminal_input")?;
+    for removed_field_name in ["tail", "tail_len", "tail_next"] {
+        terminal_input_fields.remove(removed_field_name);
+    }
     rename_json_fields(
-        get_json_object(terminal_input, "terminal_input")?,
+        terminal_input_fields,
         &[
             ("state", "input_state"),
             ("utf8_continuations", "remaining_utf8_continuation_count"),
-            ("tail", "trailing_bytes"),
-            ("tail_len", "trailing_byte_count"),
-            ("tail_next", "trailing_start_index"),
         ],
     );
     Ok(())

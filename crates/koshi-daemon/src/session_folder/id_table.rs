@@ -440,6 +440,32 @@ impl IdTable {
             .copied()
     }
 
+    /// The standing id of the entry at `path_names`, names from the root, with
+    /// no touch. `None` when a name of the path has no id.
+    pub(crate) fn find_entry_id_by_path(&self, path_names: &[String]) -> Option<u64> {
+        path_names
+            .iter()
+            .try_fold(ROOT_ENTRY_ID, |parent_entry_id, entry_name| {
+                self.find_entry_id(parent_entry_id, entry_name)
+            })
+    }
+
+    /// The id of each entry that stands directly in the folder
+    /// `folder_entry_id`, lowest first, with no touch.
+    pub(crate) fn list_child_entry_ids(&self, folder_entry_id: u64) -> Vec<u64> {
+        let mut child_entry_ids: Vec<u64> = self
+            .child_entry_ids_by_parent_entry_id
+            .get(&folder_entry_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            // The root is its own parent.
+            .filter(|child_entry_id| *child_entry_id != ROOT_ENTRY_ID)
+            .collect();
+        child_entry_ids.sort_unstable();
+        child_entry_ids
+    }
+
     /// Validate the parent and counter before a new assignment.
     pub(crate) fn can_assign(&self, parent_entry_id: u64) -> bool {
         self.record_by_entry_id.contains_key(&parent_entry_id) && self.next_entry_id < u64::MAX

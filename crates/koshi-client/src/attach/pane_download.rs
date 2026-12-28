@@ -209,12 +209,11 @@ impl Uplink {
             &sanitize_reported_text(&offer_summary.first_entry_name),
             offer_summary.top_level_entry_count,
         );
-        let file_transfer_config = &client.get_client_config().file_transfer;
-        let download_directory = file_transfer_config
-            .download_directory
-            .clone()
-            .or_else(koshi_paths::resolve_download_directory);
-        let should_ask_before_download = file_transfer_config.should_ask_before_download;
+        let download_directory = client.find_download_directory();
+        let should_ask_before_download = client
+            .get_client_config()
+            .file_transfer
+            .should_ask_before_download;
         let question_text = format_download_question_text(
             &self.session_name,
             &download_subject,
@@ -545,15 +544,9 @@ impl Uplink {
     }
 
     /// Start the save of the offer `download_id` into this viewer's download
-    /// folder: `download-folder`, else the download folder of the OS
-    /// ([`koshi_paths::resolve_download_directory`]).
+    /// folder ([`Client::find_download_directory`]).
     fn save_download(&mut self, client: &mut Client, download_id: TransferId) {
-        let download_directory = client
-            .get_client_config()
-            .file_transfer
-            .download_directory
-            .clone()
-            .or_else(koshi_paths::resolve_download_directory);
+        let download_directory = client.find_download_directory();
         self.start_download_attempt(
             client,
             download_id,

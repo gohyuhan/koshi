@@ -121,6 +121,35 @@ pub enum NotificationSubject {
     /// The question whether to open a session file whose name the clicked text
     /// does not show, not answered yet. Only a viewer's own queue holds it.
     ClickedFile,
+    /// An edit that waits in the session folder of this viewer's server, and
+    /// that this viewer has not answered. Only a viewer's own queue holds it.
+    WaitingEdit {
+        /// The number of the edit in the folder's outbox.
+        entry_number: u64,
+        /// What the entry asks.
+        waiting_edit_question: WaitingEditQuestion,
+    },
+}
+
+/// What an entry about a waiting edit of a session folder asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitingEditQuestion {
+    /// Whether to send the edit.
+    SendEdit,
+    /// Which file wins: the server's file changed since the edit started.
+    ReplaceChangedFile {
+        /// The name of the server that the answers show.
+        server_reference: String,
+        /// The file name the edit gets when it is saved beside the server's
+        /// file, such as `report (laptop).pdf`.
+        copy_file_name: String,
+    },
+    /// Where the edit goes: the server's file is gone.
+    RestoreDeletedFile,
+    /// Where the edit goes: the server never saves it.
+    KeepRefusedEdit,
+    /// Whether to keep an edit whose stored files do not read.
+    KeepUnreadableEdit,
 }
 
 /// One run of a queue owner: a new value each time an owner starts a queue
@@ -180,8 +209,9 @@ pub struct NotificationEntry {
     /// What the entry reports on: `Client` for a join or leave notice,
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
     /// download this viewer has not answered, `OpenRequest`,
-    /// `ViewerSocketRequest`, `ClipboardReadRequest`, `RemoteActionRequest` or
-    /// `ClickedFile` for another question this viewer has not answered, and `None` for every other entry.
+    /// `ViewerSocketRequest`, `ClipboardReadRequest`, `RemoteActionRequest`,
+    /// `ClickedFile` or `WaitingEdit` for another question this viewer has not
+    /// answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
 
@@ -200,7 +230,8 @@ impl NotificationEntry {
                 | NotificationSubject::ViewerSocketRequest { .. }
                 | NotificationSubject::ClipboardReadRequest { .. }
                 | NotificationSubject::RemoteActionRequest
-                | NotificationSubject::ClickedFile,
+                | NotificationSubject::ClickedFile
+                | NotificationSubject::WaitingEdit { .. },
             )
             | None => None,
         }

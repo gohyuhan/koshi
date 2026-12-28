@@ -456,9 +456,18 @@ pub fn validate_transfer_entries(
 /// bytes of `{"relative_path":"a","entry_kind":"File","byte_count":1,...}`.
 #[must_use]
 pub fn compute_transfer_entry_byte_count(transfer_entry: &TransferEntry) -> usize {
+    count_json_bytes(transfer_entry)
+}
+
+/// The bytes of the JSON that encodes `json_source`, counted as they are
+/// written, with nothing kept.
+///
+/// # Panics
+/// Panics when `json_source` does not encode, such as a map whose keys are not
+/// text.
+pub(crate) fn count_json_bytes(json_source: &impl Serialize) -> usize {
     let mut byte_counter = ByteCounter { byte_count: 0 };
-    serde_json::to_writer(&mut byte_counter, transfer_entry)
-        .expect("a transfer entry encodes to JSON");
+    serde_json::to_writer(&mut byte_counter, json_source).expect("the source encodes to JSON");
     byte_counter.byte_count
 }
 
@@ -520,10 +529,13 @@ pub fn pick_free_name(wanted_name: &str, taken_lowercase_names: &HashSet<String>
     }
 }
 
+/// The most bytes of a file name on Linux, macOS and Windows file systems.
+const MAX_FILE_NAME_BYTE_COUNT: usize = 255;
+
 /// The name of copy `copy_number` of `wanted_name`, counting from `1`:
-/// `wanted_name` itself for `1`, and `<stem> (<copy_number>)<extension>` for
-/// every later copy. The extension starts at the last `.` that is not the
-/// first character. An upload and a download name their copies with it.
+/// `wanted_name` itself for `1`, and the name [`format_marked_name`] gives
+/// with `copy_number` for every later copy. An upload, a download and a kept
+/// edit name their copies with it.
 ///
 /// - `"report.pdf"`, `1` → `"report.pdf"`
 /// - `"report.pdf"`, `2` → `"report (2).pdf"`
@@ -534,11 +546,36 @@ pub fn format_copy_name(wanted_name: &str, copy_number: u64) -> String {
     if copy_number <= 1 {
         return wanted_name.to_string();
     }
+    format_marked_name(wanted_name, &copy_number.to_string())
+}
+
+/// `<stem> (<mark_text>)<extension>` of `wanted_name`. The extension starts at
+/// the last `.` that is not the first character. A name over 255 bytes loses
+/// characters from the end of its stem until it has 255 bytes at most. An
+/// extension that leaves no byte for the stem counts as part of the stem.
+/// `mark_text` has 200 bytes at most.
+///
+/// - `"report.pdf"`, `"laptop"` → `"report (laptop).pdf"`
+/// - `"notes"`, `"laptop 2"` → `"notes (laptop 2)"`
+/// - 250 times `a` and `.txt`, `"laptop"` → 242 times `a` and ` (laptop).txt`
+#[must_use]
+pub fn format_marked_name(wanted_name: &str, mark_text: &str) -> String {
+    let name_mark = format!(" ({mark_text})");
+    let stem_limit = MAX_FILE_NAME_BYTE_COUNT.saturating_sub(name_mark.len());
     let (name_stem, name_extension) = match wanted_name.rfind('.') {
-        Some(dot_index) if dot_index > 0 => wanted_name.split_at(dot_index),
+        Some(dot_index) if dot_index > 0 && wanted_name.len() - dot_index < stem_limit => {
+            wanted_name.split_at(dot_index)
+        }
         _ => (wanted_name, ""),
     };
-    format!("{name_stem} ({copy_number}){name_extension}")
+    let mut stem_byte_count = name_stem.len().min(stem_limit - name_extension.len());
+    while !name_stem.is_char_boundary(stem_byte_count) {
+        stem_byte_count -= 1;
+    }
+    format!(
+        "{}{name_mark}{name_extension}",
+        &name_stem[..stem_byte_count]
+    )
 }
 
 /// The device names Windows reserves in every folder, matched without regard

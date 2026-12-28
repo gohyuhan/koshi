@@ -85,6 +85,9 @@ pub mod remote_wire;
 /// sessions, the handshake that opens a router connection, and the fixed
 /// names the router serves under.
 pub mod router;
+/// What the router and a terminal tell each other about one session folder, and
+/// where the folder keeps its state.
+pub mod session_folder;
 /// The pane-supervisor protocol: the messages a session server drives the
 /// process holding its panes with, the events that process sends back, the
 /// handshake that opens the link, and the address it listens on.

@@ -66,9 +66,9 @@ const TLS_READ_BUFFER_BYTE_COUNT: usize = 16 * 1024;
 /// the time left until `deadline`. The other timeout stays as it is. `None`
 /// returns at once and leaves both timeouts as they are.
 ///
-/// The handshake sets one before each of its reads and writes; on Windows,
-/// each read and write of a split stream does too. Each call reads the time
-/// left again.
+/// The handshake sets the write timeout before each of its writes. On
+/// Windows, each handshake read and each read and write of a split stream sets
+/// one too. Each call reads the time left again.
 ///
 /// # Errors
 /// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time` when
@@ -457,9 +457,9 @@ impl TlsWriter {
 /// under the same `wait_deadline`.
 ///
 /// # Errors
-/// [`io::ErrorKind::TimedOut`] when less than 1 ms is left before
-/// `wait_deadline` or the socket is not ready before it, and otherwise the
-/// failure of `poll`.
+/// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time`
+/// when the socket is not ready until less than 1 ms is left before
+/// `wait_deadline`, and otherwise the failure of `poll`.
 #[cfg(unix)]
 fn wait_for_socket_ready(
     socket: &impl AsFd,
@@ -486,15 +486,11 @@ fn wait_for_socket_ready(
         if ready_socket_count > 0 {
             return Ok(());
         }
-        if ready_socket_count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the socket was not ready before the deadline",
-            ));
-        }
-        let poll_error = io::Error::last_os_error();
-        if poll_error.kind() != io::ErrorKind::Interrupted {
-            return Err(poll_error);
+        if ready_socket_count < 0 {
+            let poll_error = io::Error::last_os_error();
+            if poll_error.kind() != io::ErrorKind::Interrupted {
+                return Err(poll_error);
+            }
         }
     }
 }
@@ -503,41 +499,72 @@ fn wait_for_socket_ready(
 /// `read_deadline` to hold a byte, or as long as it takes with `None`.
 /// Returns how many bytes it read: `0` at the end of the stream.
 ///
-/// On Unix the socket is non-blocking ([`split_tls_stream`]): `poll` waits
-/// for a byte (`wait_for_socket_ready`), and a read that finds none after
-/// all waits again under the same `read_deadline`. On Windows the read
-/// timeout of `socket` is set to the time left until `read_deadline` first
-/// ([`set_socket_timeout_until`]); `None` leaves it as it is.
+/// On Unix each read takes only the bytes that are there (`MSG_DONTWAIT`),
+/// on a blocking and on a non-blocking socket. A read that finds none waits
+/// in `poll` (`wait_for_socket_ready`), then reads again under the same
+/// `read_deadline`. The socket's own read timeout plays no part. On Windows
+/// the read timeout of `socket` is set to the time left until
+/// `read_deadline` first ([`set_socket_timeout_until`]); `None` leaves it as
+/// it is.
 ///
 /// # Errors
-/// [`io::ErrorKind::TimedOut`] when less than 1 ms is left before
-/// `read_deadline` or no byte comes before it; on Windows, the socket's own
-/// timeout error when `read_deadline` passes during the read. Otherwise the
-/// read's own failure.
+/// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time`
+/// when less than 1 ms is left before `read_deadline`, also with bytes
+/// waiting on the socket; on Windows, the socket's own timeout error when
+/// `read_deadline` passes during the read. Otherwise the read's own failure.
 pub(crate) fn read_socket_bytes_before(
-    #[cfg(unix)] mut socket_reader: impl Read + AsFd,
-    #[cfg(windows)] socket: &TcpStream,
+    #[cfg(unix)] socket: &impl AsFd,
+    #[cfg(windows)] mut socket: &TcpStream,
     socket_read_bytes: &mut [u8],
     read_deadline: Option<Instant>,
 ) -> io::Result<usize> {
-    #[cfg(windows)]
-    let mut socket_reader = socket;
     #[cfg(unix)]
     loop {
-        wait_for_socket_ready(&socket_reader, libc::POLLIN, read_deadline)?;
-        match socket_reader.read(socket_read_bytes) {
-            Err(read_error)
-                if matches!(
-                    read_error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
-            read_result => return read_result,
+        if let Some(read_deadline) = read_deadline {
+            compute_remaining_duration_until(read_deadline)?;
+        }
+        // SAFETY: the pointer and the length name `socket_read_bytes`, which
+        // is borrowed for the call, and `socket` is borrowed, so its
+        // descriptor is open.
+        let read_byte_count = unsafe {
+            libc::recv(
+                socket.as_fd().as_raw_fd(),
+                socket_read_bytes.as_mut_ptr().cast(),
+                socket_read_bytes.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if let Ok(read_byte_count) = usize::try_from(read_byte_count) {
+            return Ok(read_byte_count);
+        }
+        let read_error = io::Error::last_os_error();
+        match read_error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                wait_for_socket_ready(socket, libc::POLLIN, read_deadline)?;
+            }
+            _ => return Err(read_error),
         }
     }
     #[cfg(windows)]
     {
         set_socket_timeout_until(socket, read_deadline, TcpStream::set_read_timeout)?;
-        socket_reader.read(socket_read_bytes)
+        socket.read(socket_read_bytes)
+    }
+}
+
+/// Reads a borrowed socket. Each read waits for a byte or the end of the
+/// stream for as long as it takes, as `read_socket_bytes_before` states for
+/// no deadline. A shutdown of either end of the socket ends the wait. Unix
+/// only.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PolledSocketReader<'socket, Socket>(pub &'socket Socket);
+
+#[cfg(unix)]
+impl<Socket: AsFd> Read for PolledSocketReader<'_, Socket> {
+    fn read(&mut self, socket_read_bytes: &mut [u8]) -> io::Result<usize> {
+        read_socket_bytes_before(self.0, socket_read_bytes, None)
     }
 }
 
@@ -654,12 +681,7 @@ struct BoundedSocket<'a> {
 
 impl Read for BoundedSocket<'_> {
     fn read(&mut self, encrypted_buffer: &mut [u8]) -> io::Result<usize> {
-        set_socket_timeout_until(
-            self.socket,
-            Some(self.deadline),
-            TcpStream::set_read_timeout,
-        )?;
-        self.socket.read(encrypted_buffer)
+        read_socket_bytes_before(&*self.socket, encrypted_buffer, Some(self.deadline))
     }
 }
 
@@ -680,10 +702,11 @@ impl Write for BoundedSocket<'_> {
 
 /// Run the TLS handshake on `socket` until it is done or `deadline` passes.
 ///
-/// Every blocking read and write inside the handshake is given the time left
-/// until `deadline` when it starts. A deadline already reached returns before
-/// the socket is touched. The read timeout the last read set and the write
-/// timeout the last write set stay on `socket` after the handshake.
+/// Every read and write inside the handshake is given the time left until
+/// `deadline` when it starts. A deadline already reached returns before the
+/// socket is touched. The write timeout the last write set stays on `socket`
+/// after the handshake, and on Windows so does the read timeout the last read
+/// set.
 ///
 /// # Errors
 /// [`io::ErrorKind::TimedOut`] with the text `the TLS handshake did not

@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 use fs4::{FileExt, TryLockError};
 use koshi_ipc::file_service::{validate_written_ranges, FileServiceRefusal, WrittenRange};
+use koshi_ipc::session_folder::compute_fnv1a_64_hex;
 use serde::{Deserialize, Serialize};
 
 use super::write::{
@@ -180,17 +181,6 @@ pub(crate) struct WriteJournal {
     journal_folder: PathBuf,
     journal_lock_file: File,
     deferred_restore_holds: Mutex<Vec<DeferredRestoreHold>>,
-}
-
-/// The 64-bit FNV-1a hash of `input_bytes`, as 16 lowercase hex
-/// characters.
-pub(crate) fn compute_fnv1a_64_hex(input_bytes: &[u8]) -> String {
-    let mut input_hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for input_byte in input_bytes {
-        input_hash ^= u64::from(*input_byte);
-        input_hash = input_hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{input_hash:016x}")
 }
 
 /// The owner key of one runtime directory: the 64-bit FNV-1a hash of

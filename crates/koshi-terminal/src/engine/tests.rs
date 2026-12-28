@@ -36,6 +36,9 @@ impl SynchronizedOutputTransport {
     }
 }
 
+const BEGIN_SYNCHRONIZED_OUTPUT_BYTES: &[u8; 8] = b"\x1b[?2026h";
+const END_SYNCHRONIZED_OUTPUT_BYTES: &[u8; 8] = b"\x1b[?2026l";
+
 /// The bytes the PTY reader hands the runtime in one go, so a scale test feeds
 /// the engine the same chunk size a running pane does.
 const READ_CHUNK_BYTE_COUNT: usize = 8192;
@@ -1075,6 +1078,234 @@ fn overdue_synchronized_bytes_are_released_before_new_input() {
         .is_none());
 }
 
+/// The query for the state of synchronized output, and its two answers.
+const SYNCHRONIZED_OUTPUT_QUERY_BYTES: &[u8] = b"\x1b[?2026$p";
+const SYNCHRONIZED_OUTPUT_SET_REPLY: &[u8] = b"\x1b[?2026;1$y";
+const SYNCHRONIZED_OUTPUT_RESET_REPLY: &[u8] = b"\x1b[?2026;2$y";
+
+/// The device query replies of one chunk read at `read_instant`, or `None`
+/// while synchronized output holds it.
+fn collect_replies_at(
+    engine: &mut TerminalEngine,
+    terminal_input_bytes: &[u8],
+    read_instant: Instant,
+) -> Option<Vec<u8>> {
+    engine
+        .process_pty_output_at(terminal_input_bytes, read_instant)
+        .map(|terminal_advance| terminal_advance.device_query_replies)
+}
+
+#[test]
+fn a_synchronized_output_query_reports_the_update_that_is_open_where_it_stands() {
+    let read_instant = Instant::now();
+    let mut engine = build_test_terminal_engine();
+    let query_bytes = SYNCHRONIZED_OUTPUT_QUERY_BYTES;
+
+    assert_eq!(
+        collect_replies_at(&mut engine, query_bytes, read_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+    let _ = engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, read_instant);
+    assert_eq!(
+        collect_replies_at(&mut engine, query_bytes, read_instant),
+        None
+    );
+    assert_eq!(
+        collect_replies_at(
+            &mut engine,
+            &[END_SYNCHRONIZED_OUTPUT_BYTES, query_bytes].concat(),
+            read_instant
+        ),
+        Some(
+            [
+                SYNCHRONIZED_OUTPUT_SET_REPLY,
+                SYNCHRONIZED_OUTPUT_RESET_REPLY
+            ]
+            .concat()
+        )
+    );
+}
+
+#[test]
+fn a_synchronized_output_query_reports_reset_after_an_update_that_never_ended() {
+    let begin_instant = Instant::now();
+    let timeout_instant = begin_instant + SYNCHRONIZED_OUTPUT_TIMEOUT_DURATION;
+    let query_bytes = SYNCHRONIZED_OUTPUT_QUERY_BYTES;
+
+    let mut timed_out_engine = build_test_terminal_engine();
+    let _ = timed_out_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    assert_eq!(
+        collect_replies_at(&mut timed_out_engine, query_bytes, timeout_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+
+    let mut expired_engine = build_test_terminal_engine();
+    let _ = expired_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    assert!(expired_engine
+        .expire_synchronized_output(timeout_instant)
+        .is_some());
+    assert_eq!(
+        collect_replies_at(&mut expired_engine, query_bytes, timeout_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+
+    let mut full_engine = build_test_terminal_engine();
+    let _ = full_engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, begin_instant);
+    let mut full_chunk_bytes = vec![b'x'; MAX_SYNCHRONIZED_OUTPUT_BYTE_COUNT];
+    full_chunk_bytes.extend_from_slice(query_bytes);
+    assert_eq!(
+        collect_replies_at(&mut full_engine, &full_chunk_bytes, begin_instant).as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+}
+
+/// The controls that open an update beside `CSI ? 2026 h`: each one sets
+/// `2026` in a mode list, or writes the list another way.
+const BEGIN_CONTROL_FORMS: [&[u8]; 7] = [
+    b"\x1b[?1;2026h",
+    b"\x1b[?2026;25h",
+    b"\x1b[?1;2026;25h",
+    b"\x1b[?02026h",
+    b"\x1b[?2026:1h",
+    b"\x1b[?20\n26h",
+    b"\x9b?1;2026h",
+];
+
+#[test]
+fn a_mode_list_with_synchronized_output_holds_and_reports_the_update_at_every_byte_split() {
+    let read_instant = Instant::now();
+    for begin_control in BEGIN_CONTROL_FORMS {
+        for split_byte_count in 0..=begin_control.len() {
+            let mut engine = build_test_terminal_engine();
+            let (first_bytes, last_bytes) = begin_control.split_at(split_byte_count);
+            let _ = engine.process_pty_output_at(first_bytes, read_instant);
+            let _ = engine.process_pty_output_at(last_bytes, read_instant);
+            assert_eq!(
+                collect_replies_at(
+                    &mut engine,
+                    &[b"X", SYNCHRONIZED_OUTPUT_QUERY_BYTES].concat(),
+                    read_instant
+                ),
+                None,
+                "{begin_control:?} split at {split_byte_count}"
+            );
+
+            assert_eq!(
+                collect_replies_at(&mut engine, END_SYNCHRONIZED_OUTPUT_BYTES, read_instant)
+                    .as_deref(),
+                Some(SYNCHRONIZED_OUTPUT_SET_REPLY),
+                "{begin_control:?} split at {split_byte_count}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mode_list_that_resets_synchronized_output_releases_the_update_at_every_byte_split() {
+    let read_instant = Instant::now();
+    let end_control = b"\x1b[?12;2026l";
+    for split_byte_count in 0..end_control.len() {
+        let mut engine = build_test_terminal_engine();
+        let _ = engine.process_pty_output_at(BEGIN_SYNCHRONIZED_OUTPUT_BYTES, read_instant);
+        let (first_bytes, last_bytes) = end_control.split_at(split_byte_count);
+        let held_bytes = [b"X", first_bytes].concat();
+        assert_eq!(
+            engine.process_pty_output_at(&held_bytes, read_instant),
+            None
+        );
+        assert_eq!(get_terminal_cell_character(&engine, 0, 0), ' ');
+
+        assert_eq!(
+            collect_replies_at(
+                &mut engine,
+                &[last_bytes, SYNCHRONIZED_OUTPUT_QUERY_BYTES].concat(),
+                read_instant
+            )
+            .as_deref(),
+            Some(SYNCHRONIZED_OUTPUT_RESET_REPLY),
+            "split at {split_byte_count}"
+        );
+        assert_eq!(get_terminal_cell_character(&engine, 0, 0), 'X');
+    }
+}
+
+#[test]
+fn a_control_that_sets_no_synchronized_output_mode_holds_nothing_and_reports_reset() {
+    let read_instant = Instant::now();
+    let long_mode_list = format!("\x1b[?{}2026h", "1;".repeat(32));
+    let other_controls: [&[u8]; 7] = [
+        b"\x1b[2026h",
+        b"\x1b[?12026h",
+        b"\x1b[?1:2026h",
+        b"\x1b[?2026$h",
+        b"\x1b[>2026h",
+        b"\x1b[?2026\x18h",
+        long_mode_list.as_bytes(),
+    ];
+    for other_control in other_controls {
+        let mut engine = build_test_terminal_engine();
+        assert_eq!(
+            collect_replies_at(
+                &mut engine,
+                &[other_control, SYNCHRONIZED_OUTPUT_QUERY_BYTES].concat(),
+                read_instant
+            )
+            .as_deref(),
+            Some(SYNCHRONIZED_OUTPUT_RESET_REPLY),
+            "{other_control:?}"
+        );
+        assert_eq!(
+            engine.get_next_synchronized_output_delay(read_instant),
+            None,
+            "{other_control:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mode_list_that_a_process_swap_cuts_still_ends_the_update() {
+    let read_instant = Instant::now();
+    let wall_clock_timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let mut engine = build_test_terminal_engine();
+    let _ = engine.process_pty_output_at(b"\x1b[?1;2026hX\x1b[?12;20", read_instant);
+    let mut transport_json = serde_json::to_value(
+        engine
+            .get_synchronized_output_transport_at(read_instant, wall_clock_timestamp)
+            .expect("the open update has transport state"),
+    )
+    .expect("the transport serializes");
+    assert_eq!(
+        transport_json["terminal_input"],
+        serde_json::json!({"input_state": "Csi", "remaining_utf8_continuation_count": 0})
+    );
+    // Format 6 also holds the last 8 bytes.
+    transport_json["terminal_input"]["trailing_bytes"] =
+        serde_json::json!([27, 91, 63, 49, 50, 59, 50, 48]);
+    transport_json["terminal_input"]["trailing_byte_count"] = serde_json::json!(8);
+    transport_json["terminal_input"]["trailing_start_index"] = serde_json::json!(0);
+    let undecoded_terminal_bytes = engine.get_undecoded_terminal_bytes().to_vec();
+    let mut restored_engine = TerminalEngine::from_carried_state(
+        engine.into_terminal_state(),
+        &undecoded_terminal_bytes,
+        &[],
+        GraphicsTransportState::default(),
+        Some(serde_json::from_value(transport_json).expect("the transport deserializes")),
+        read_instant,
+        wall_clock_timestamp,
+    );
+
+    assert_eq!(
+        collect_replies_at(
+            &mut restored_engine,
+            &[b"26l", SYNCHRONIZED_OUTPUT_QUERY_BYTES].concat(),
+            read_instant
+        )
+        .as_deref(),
+        Some(SYNCHRONIZED_OUTPUT_RESET_REPLY)
+    );
+    assert_eq!(get_terminal_cell_character(&restored_engine, 0, 0), 'X');
+}
+
 #[test]
 fn synchronized_output_releases_when_the_byte_bound_is_reached() {
     let test_timestamp = Instant::now();
@@ -1201,16 +1432,6 @@ fn synchronized_output_transport_rejects_impossible_scanner_state() {
 
     serialized_transport["terminal_input"]["remaining_utf8_continuation_count"] =
         serde_json::json!(0);
-    serialized_transport["terminal_input"]["trailing_byte_count"] = serde_json::json!(0);
-    serialized_transport["terminal_input"]["trailing_start_index"] = serde_json::json!(7);
-    assert_eq!(
-        serde_json::from_value::<SynchronizedOutputTransport>(serialized_transport.clone())
-            .unwrap_err()
-            .to_string(),
-        "terminal-input scanner tail is invalid"
-    );
-
-    serialized_transport["terminal_input"]["trailing_start_index"] = serde_json::json!(0);
     serialized_transport["normalized_bytes"] = serde_json::json!([]);
     assert_eq!(
         serde_json::from_value::<SynchronizedOutputTransport>(serialized_transport)
@@ -1688,28 +1909,6 @@ fn c1_string_end_and_split_utf8_stay_exact_across_two_process_swaps() {
         restored_engine.get_terminal_state(),
         uninterrupted_engine.get_terminal_state()
     );
-}
-
-#[test]
-fn malformed_synchronized_modes_remain_ordinary_terminal_input() {
-    for malformed_terminal_input_bytes in [
-        &b"\x1b[?2026;1hX"[..],
-        &b"\x1b[?1;2026hX"[..],
-        &b"\x1b[?2026:1hX"[..],
-        &b"\x1b[?02026hX"[..],
-    ] {
-        let test_timestamp = Instant::now();
-        let mut engine = build_test_terminal_engine();
-        let has_advanced_terminal_state = engine
-            .process_pty_output_at(malformed_terminal_input_bytes, test_timestamp)
-            .is_some();
-
-        assert!(has_advanced_terminal_state);
-        assert_eq!(get_terminal_cell_character(&engine, 0, 0), 'X');
-        assert!(engine
-            .get_synchronized_output_transport(test_timestamp)
-            .is_none());
-    }
 }
 
 fn assert_graphics_event_after_utf8_prefix(

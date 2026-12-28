@@ -30,9 +30,9 @@
 //! record. The head names the byte count. A file that shrinks during
 //! the read pads the rest of the announced count with zero bytes, then
 //! the trailer follows. The trailer carries the version read after
-//! the copy. It differs from the head version when the length
-//! changed. A read error during the copy ends the
-//! stream with no trailer.
+//! the copy, and how many of the raw bytes came from the file. The version
+//! differs from the head version when the length changed. A read error during
+//! the copy ends the stream with no trailer.
 //!
 //! A path on the wire is a list of names from a root. A file version is
 //! an opaque string the serving side makes and compares. The viewer
@@ -47,16 +47,17 @@
 //!
 //! A watch stream opens with `OpenWatchStream`, carries
 //! [`FileServiceWatchRecord`](crate::file_service::FileServiceWatchRecord) records from the serving side only,
-//! and ends with the connection. A folder gets a watch only from a
-//! listing made while the watch stream stands. The watch stands before
-//! the listing reads the folder, so an `EntryChanged` record for a
-//! listed folder can arrive before that folder's `FolderListed` record.
+//! and ends with the connection. While the watch stream stands, a folder
+//! gets a watch from its listing, and from a `ReadAttributes` of an entry in
+//! it. The watch stands before the serving side reads the folder, so an
+//! `EntryChanged` record for the folder can arrive before the `FolderListed`
+//! or `Attributes` record that names its watch number.
 
 use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// How many calls of one file service connection run at once: 16. A
 /// call runs from its stream open until the serving side has written its
@@ -78,11 +79,19 @@ pub const MAX_LISTED_NAME_COUNT_PER_RECORD: usize = 1024;
 /// The most payload bytes one call record holds: 16 MiB.
 pub const MAX_FILE_SERVICE_RECORD_BYTE_COUNT: u32 = 16 * 1024 * 1024;
 
-/// The most payload bytes one call (request) record holds: 32 KiB. A
-/// call holds one path. A path holds at most 4096 bytes of names, and
-/// JSON escaping grows each byte to at most 6 bytes: 24 KiB, inside
-/// this cap with room to spare.
+/// The most payload bytes one call (request) record holds: 32 KiB.
 pub const MAX_CALL_RECORD_BYTE_COUNT: u32 = 32 * 1024;
+
+/// The most bytes one entry name holds in UTF-8: 1024.
+pub const MAX_ENTRY_NAME_BYTE_COUNT: usize = 1024;
+
+/// The most bytes the names of one path hold together in UTF-8: the size of
+/// one call record. No call can carry a longer path.
+pub const MAX_PATH_NAMES_BYTE_COUNT: usize = MAX_CALL_RECORD_BYTE_COUNT as usize;
+
+/// The most bytes one file version or one entry identity key holds: 1024. A
+/// record of the serving side with a longer one does not decode.
+pub const MAX_VERSION_TEXT_BYTE_COUNT: usize = 1024;
 
 /// How long a folder counts as listed for the subtree rule of a listing:
 /// 1 second.
@@ -104,6 +113,10 @@ pub enum FileServiceCall {
     ListFolder {
         /// The folder's path: names from a root.
         path_names: Vec<String>,
+        /// The most entries the folder may hold. A folder with more
+        /// answers [`FileServiceRefusal::TooManyEntries`]. `None` lists a
+        /// folder of every size.
+        maximum_entry_count: Option<u64>,
     },
     /// Read one byte range of one regular file.
     ReadRange {
@@ -152,6 +165,20 @@ pub enum FileServiceCall {
         /// The permission bits the caller asks for.
         unix_mode: u32,
     },
+    /// Set the permission bits of one regular file or one folder.
+    ///
+    /// The viewer sees no execute bit of a file. A file keeps each execute
+    /// bit whose read bit `unix_mode` holds, and `0o644` on a file with the
+    /// mode `0o755` changes nothing. A set-user-id, set-group-id or sticky
+    /// bit stays when `unix_mode` holds it, and a call that adds one is
+    /// refused. A Windows serving machine makes a file read-only when
+    /// `unix_mode` holds no write bit, and changes nothing else.
+    SetUnixMode {
+        /// The entry's path: names from a root.
+        path_names: Vec<String>,
+        /// The permission bits the caller asks for.
+        unix_mode: u32,
+    },
     /// Create one symbolic link.
     CreateLink {
         /// The link's path: names from a root.
@@ -174,6 +201,9 @@ pub enum FileServiceCall {
     /// renamed after a look finds no entry at the destination name: an
     /// empty folder that another program makes there in between is
     /// replaced.
+    ///
+    /// A regular file that replaces a regular file gets the execute bits of
+    /// the file it replaces, each one whose read bit it has.
     Rename {
         /// The entry's path: names from a root.
         from_path_names: Vec<String>,
@@ -232,6 +262,15 @@ pub enum FileServiceAnswer {
         entry_name: String,
         /// The entry's attributes.
         attributes: FileServiceAttributes,
+        /// The folder that holds the entry. A root is its own folder. `None`
+        /// in the answer to every call but `ReadAttributes`.
+        parent_folder: Option<Box<FolderWatchState>>,
+    },
+    /// Answers `ReadAttributes` when the folder of the path stands and holds
+    /// no entry under the stored name.
+    EntryAbsent {
+        /// The folder that holds no such entry.
+        parent_folder: FolderWatchState,
     },
     /// One record of a `ListFolder` answer: at most
     /// [`MAX_LISTED_NAME_COUNT_PER_RECORD`] names of one folder across
@@ -251,11 +290,8 @@ pub enum FileServiceAnswer {
     FolderListed {
         /// The folder: names from a root.
         folder_path_names: Vec<String>,
-        /// The number of the change watch on the folder for this
-        /// connection. `None` when no watch stands, no watch
-        /// stream stands, the limit leaves no place, or the file
-        /// system is not trusted.
-        change_watch_number: Option<u64>,
+        /// The folder itself.
+        folder: FolderWatchState,
     },
     /// Closes a `ListFolder` answer.
     ListingEnd,
@@ -263,6 +299,7 @@ pub enum FileServiceAnswer {
     RangeHead {
         /// The file's version before the read, as the serving side made
         /// it. The viewer compares it against the trailer's version.
+        #[serde(deserialize_with = "deserialize_version_text")]
         file_version: String,
         /// How many raw bytes follow this record. A read cut short by a
         /// shrinking file pads the rest of this count with zero bytes.
@@ -271,7 +308,11 @@ pub enum FileServiceAnswer {
     /// Closes a byte range answer, after the raw bytes.
     RangeTrailer {
         /// The file's version after the read.
+        #[serde(deserialize_with = "deserialize_version_text")]
         file_version: String,
+        /// How many of the raw bytes the file held. The bytes after them are
+        /// padding.
+        file_byte_count: u64,
     },
     /// Answers `ReadLink`.
     LinkTarget {
@@ -282,9 +323,19 @@ pub enum FileServiceAnswer {
         /// space.
         contained_link_target_names: Option<Vec<String>>,
     },
+    /// Answers `SetUnixMode`.
+    UnixModeSet {
+        /// The entry's attributes after the call.
+        attributes: FileServiceAttributes,
+        /// The entry's version before the call. `None` when the length or
+        /// the modified time changed during the call.
+        #[serde(default, deserialize_with = "deserialize_optional_version_text")]
+        replaced_version: Option<String>,
+    },
     /// Answers `WriteSessionFile`.
     Saved {
         /// The file's version after the write.
+        #[serde(deserialize_with = "deserialize_version_text")]
         new_version: String,
     },
     /// Answers `Delete`.
@@ -294,6 +345,20 @@ pub enum FileServiceAnswer {
         /// Why the serving side refused.
         refusal: FileServiceRefusal,
     },
+}
+
+/// One folder that an answer about its entries names. The serving side
+/// installs the change watch first, then reads the folder's own attributes,
+/// then reads the entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderWatchState {
+    /// The folder's own attributes.
+    pub folder_attributes: FileServiceAttributes,
+    /// The number of the change watch on the folder for this
+    /// connection. `None` when no watch stands, no watch
+    /// stream stands, the limit leaves no place, or the file
+    /// system is not trusted.
+    pub change_watch_number: Option<u64>,
 }
 
 /// Why the serving side refused one call.
@@ -308,6 +373,9 @@ pub enum FileServiceRefusal {
     NotFound,
     /// The path names no folder where a folder is required.
     NotFolder,
+    /// The folder holds more entries than `maximum_entry_count` of the
+    /// `ListFolder` call.
+    TooManyEntries,
     /// The path names no regular file where a regular file is required.
     NotRegularFile,
     /// The path names no symbolic link where a link is required.
@@ -382,6 +450,19 @@ pub enum FileServiceWatchRecord {
         /// The entry's attributes. `None` when the entry does not
         /// stand or cannot be read at the moment the router reads it.
         attributes: Option<FileServiceAttributes>,
+        /// The watched folder's own attributes, read before the entry's.
+        /// `None` when the folder cannot be read at that moment.
+        folder_attributes: Option<FileServiceAttributes>,
+    },
+    /// The attributes of a watched folder itself changed.
+    FolderChanged {
+        /// The watch number from the listing.
+        watch_number: u64,
+        /// The watched folder: names from a root.
+        folder_path_names: Vec<String>,
+        /// The folder's own attributes. `None` when the folder cannot be
+        /// read at the moment the router reads it.
+        folder_attributes: Option<FileServiceAttributes>,
     },
     /// The watch on one folder ended.
     WatchEnded {
@@ -394,6 +475,41 @@ pub enum FileServiceWatchRecord {
     /// connection's change queue overflowed, or the router's system
     /// watcher reported an error or a rescan.
     WatchesLost,
+}
+
+impl FileServiceWatchRecord {
+    /// This record with names that a viewer can use. A changed entry whose own
+    /// name breaks a name rule gives [`Self::FolderChanged`]. `None` for a
+    /// folder path that breaks a rule of [`validate_path_names`].
+    pub fn into_valid_record(self) -> Option<Self> {
+        let folder_path_names = match &self {
+            Self::EntryChanged {
+                folder_path_names, ..
+            }
+            | Self::FolderChanged {
+                folder_path_names, ..
+            }
+            | Self::WatchEnded {
+                folder_path_names, ..
+            } => folder_path_names,
+            Self::WatchesLost => return Some(self),
+        };
+        validate_path_names(folder_path_names, false).ok()?;
+        match self {
+            Self::EntryChanged {
+                watch_number,
+                folder_path_names,
+                entry_name,
+                folder_attributes,
+                ..
+            } if validate_one_path_name(&entry_name, false).is_err() => Some(Self::FolderChanged {
+                watch_number,
+                folder_path_names,
+                folder_attributes,
+            }),
+            valid_record => Some(valid_record),
+        }
+    }
 }
 
 /// What changed about one entry of a watched folder.
@@ -486,11 +602,13 @@ pub struct FileServiceAttributes {
     pub file_length_bytes: u64,
     /// The entry's version, as the serving side made it. The viewer
     /// stores it and compares it for equality only.
+    #[serde(deserialize_with = "deserialize_version_text")]
     pub file_version: String,
     /// The entry's identity, as the serving side made it. The value
     /// stays the same while the entry stays the same entry, across
     /// rename and content changes. The viewer compares it for
     /// equality only.
+    #[serde(deserialize_with = "deserialize_version_text")]
     pub entry_identity_key: String,
     /// The entry's permission bits. A socket, a FIFO and a device carry
     /// no read or write bit.
@@ -507,6 +625,37 @@ pub struct FileServiceEntry {
     pub entry_name: String,
     /// The entry's attributes.
     pub attributes: FileServiceAttributes,
+}
+
+/// Read a file version or an entry identity key. A text of more than
+/// [`MAX_VERSION_TEXT_BYTE_COUNT`] bytes is an error.
+fn deserialize_version_text<'de, TextDeserializer: Deserializer<'de>>(
+    text_deserializer: TextDeserializer,
+) -> Result<String, TextDeserializer::Error> {
+    let version_text = String::deserialize(text_deserializer)?;
+    if version_text.len() > MAX_VERSION_TEXT_BYTE_COUNT {
+        return Err(serde::de::Error::custom("a version text is too long"));
+    }
+    Ok(version_text)
+}
+
+/// [`deserialize_version_text`] for a version that can be absent.
+fn deserialize_optional_version_text<'de, TextDeserializer: Deserializer<'de>>(
+    text_deserializer: TextDeserializer,
+) -> Result<Option<String>, TextDeserializer::Error> {
+    #[derive(Deserialize)]
+    struct VersionText(#[serde(deserialize_with = "deserialize_version_text")] String);
+
+    let version_text = Option::<VersionText>::deserialize(text_deserializer)?;
+    Ok(version_text.map(|VersionText(version_text)| version_text))
+}
+
+/// The execute bits of `file_mode` whose read bit `read_mode` holds:
+/// `0o755` with `0o644` gives `0o111`, and with `0o600` gives `0o100`.
+#[must_use]
+pub fn select_readable_execute_bits(file_mode: u32, read_mode: u32) -> u32 {
+    let readable_execute_bits = (read_mode & 0o444) >> 2;
+    file_mode & readable_execute_bits
 }
 
 /// Write one file service record to `writer`: a 4-byte big-endian
@@ -614,9 +763,10 @@ pub fn build_path_names(path: &Path) -> Result<Vec<String>, String> {
 }
 
 /// Whether `path_names` is a usable path: no name is empty, `.` or `..`,
-/// and no name holds `/`, `\` or a NUL character. With drive roots, the
-/// first name is one drive letter and the rest follow the name rules of
-/// a drive machine.
+/// no name holds `/`, `\` or a NUL character, no name is longer than
+/// [`MAX_ENTRY_NAME_BYTE_COUNT`], and the names together are not longer than
+/// [`MAX_PATH_NAMES_BYTE_COUNT`]. With drive roots, the first name is one
+/// drive letter and the rest follow the name rules of a drive machine.
 ///
 /// Returns the drive letter, uppercase, where drive roots apply. `None`
 /// on a one-root machine.
@@ -628,6 +778,10 @@ pub fn validate_path_names(
     path_names: &[String],
     has_drive_roots: bool,
 ) -> Result<Option<char>, FileServiceRefusal> {
+    let path_byte_count: usize = path_names.iter().map(String::len).sum();
+    if path_byte_count > MAX_PATH_NAMES_BYTE_COUNT {
+        return Err(FileServiceRefusal::InvalidName);
+    }
     let names_to_validate = if has_drive_roots {
         let Some(first_name) = path_names.first() else {
             return Err(FileServiceRefusal::InvalidName);
@@ -664,6 +818,7 @@ fn validate_one_path_name(
     has_drive_roots: bool,
 ) -> Result<(), FileServiceRefusal> {
     if path_name.is_empty()
+        || path_name.len() > MAX_ENTRY_NAME_BYTE_COUNT
         || path_name == "."
         || path_name == ".."
         || path_name.contains('/')
@@ -676,7 +831,7 @@ fn validate_one_path_name(
         let has_windows_forbidden_character = path_name.chars().any(|name_character| {
             matches!(name_character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
         });
-        let ends_with_dot_or_space = path_name.ends_with('.') || path_name.ends_with(' ');
+        let has_trailing_dot_or_space = path_name.ends_with('.') || path_name.ends_with(' ');
         let name_stem = path_name.split('.').next().unwrap_or(path_name);
         let is_reserved_device_name = [
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
@@ -684,7 +839,7 @@ fn validate_one_path_name(
         ]
         .iter()
         .any(|reserved_name| reserved_name.eq_ignore_ascii_case(name_stem));
-        if has_windows_forbidden_character || ends_with_dot_or_space || is_reserved_device_name {
+        if has_windows_forbidden_character || has_trailing_dot_or_space || is_reserved_device_name {
             return Err(FileServiceRefusal::InvalidName);
         }
     }

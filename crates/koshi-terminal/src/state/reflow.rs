@@ -744,11 +744,11 @@ fn is_wide_glyph_first(row_cells: &[Cell]) -> bool {
 /// Store each wide glyph of `line_cells` narrow, and drop the width-0 cell
 /// right after it, as a one-column row holds them. Every other cell stays.
 fn narrow_wide_glyphs(line_cells: &mut Vec<Cell>) {
-    let mut follows_wide_glyph = false;
+    let mut is_after_wide_glyph = false;
     line_cells.retain_mut(|line_cell| {
-        let is_wide_glyph_continuation = follows_wide_glyph && line_cell.get_display_width() == 0;
-        follows_wide_glyph = !is_wide_glyph_continuation && line_cell.get_display_width() == 2;
-        if follows_wide_glyph {
+        let is_wide_glyph_continuation = is_after_wide_glyph && line_cell.get_display_width() == 0;
+        is_after_wide_glyph = !is_wide_glyph_continuation && line_cell.get_display_width() == 2;
+        if is_after_wide_glyph {
             *line_cell = rebuild_cell_with_width(line_cell, 1);
         }
         !is_wide_glyph_continuation

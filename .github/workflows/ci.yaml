@@ -129,3 +129,27 @@ jobs:
           else
             sudo -E env "PATH=$PATH" cargo test -p koshi-daemon --all-features --locked -- --ignored full_disk
           fi
+
+      # The mounted folder tests need /dev/fuse and fusermount3 on Linux, which
+      # the fuse3 package holds, and mount_nfs on macOS.
+      - name: Mounted session folder
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install --yes fuse3
+            cargo test -p koshi-daemon --all-features --locked -- --ignored a_mounted_session_folder
+          fi
+          cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored
+
+      # The address watch tests add documentation addresses to the loopback
+      # interface: they need root, or admin on Windows, where the runner already
+      # runs elevated.
+      - name: Remote address watch
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cargo test -p koshi-host --all-features --locked -- --ignored address_watch
+          else
+            sudo -E env "PATH=$PATH" cargo test -p koshi-host --all-features --locked -- --ignored address_watch
+          fi

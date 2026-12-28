@@ -1,15 +1,19 @@
 //! The Linux FUSE file system over one `SessionFolder`.
+//!
+//! One thread repeats each change of the session machine on the mount, and the
+//! system raises its change events for those calls. The file system knows that
+//! thread by the thread id of a request, answers it from what the folder shows
+//! and sends nothing to the session machine.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,10 +25,17 @@ use fuser::{
 };
 use koshi_ipc::file_service::{
     CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
-    FileServiceWatchRecord,
 };
 
-use crate::session_folder::{SessionFolder, SessionFolderError};
+use crate::session_folder::running_changes::run_without_change_wait;
+use crate::session_folder::{
+    FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
+};
+use crate::session_folder_change_replay::{
+    check_call, open_replay_entry, open_replay_file, open_replay_folder, remove_replay_entry,
+    split_replay_path, to_c_name,
+};
+use crate::session_folder_change_threads::ChangeThreads;
 
 const ENTRY_TTL: Duration = Duration::from_secs(1);
 const ROOT_INODE: u64 = 1;
@@ -84,7 +95,10 @@ impl MountedSessionFolder {
         Ok(koshi_ipc::forward_stream::CarriedSocket::UnixFuseDescriptor { descriptor })
     }
 
-    /// Unmount from outside the FUSE thread, then let the session end.
+    /// Unmount from outside the FUSE threads, then wait for them. With
+    /// `is_forced`, the folder leaves its path while an app holds a file of
+    /// it. The FUSE threads then end once the app closes that file, and this
+    /// does not wait for them.
     pub fn unmount_with_system_command(&mut self, is_forced: bool) -> io::Result<()> {
         if self.background.is_none() && self.fuse_descriptor.is_none() {
             return Ok(());
@@ -98,11 +112,21 @@ impl MountedSessionFolder {
                 "fusermount3 exited with {command_status}"
             )));
         }
-        if let Some(background) = self.background.take() {
-            background.join()?;
-        }
         self.fuse_descriptor = None;
-        Ok(())
+        let Some(background) = self.background.take() else {
+            return Ok(());
+        };
+        if !is_forced {
+            return background.join();
+        }
+        std::thread::Builder::new()
+            .name("koshi-session-folder-end".to_string())
+            .spawn(move || {
+                if let Err(end_error) = background.join() {
+                    tracing::warn!(%end_error, "a session folder ended with an error");
+                }
+            })
+            .map(|_| ())
     }
 
     /// Wait for the watch thread after the session folder closed its watch
@@ -156,7 +180,7 @@ impl std::fmt::Display for SessionFolderMountError {
             Self::RootAttributes(error) => {
                 write!(
                     formatter,
-                    "the session folder root could not be read: {error:?}"
+                    "the session folder root could not be read: {error}"
                 )
             }
             Self::AlreadyMounted => write!(formatter, "the session folder is already mounted"),
@@ -166,9 +190,21 @@ impl std::fmt::Display for SessionFolderMountError {
 
 impl std::error::Error for SessionFolderMountError {}
 
-/// Detach a mount left by the previous router process.
+/// List the session folder mounts under `session_folders_directory`.
+pub fn list_mounted_session_folder_paths(
+    session_folders_directory: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo")?;
+    let mut mount_paths = parse_koshi_mount_paths(&mountinfo_text);
+    mount_paths.retain(|mount_path| mount_path.starts_with(session_folders_directory));
+    Ok(mount_paths)
+}
+
+/// Detach the session folder mount at `mount_path` that the previous router
+/// process left. A path that holds no such mount changes nothing.
 pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
-    if !is_mount_point(mount_path)? {
+    let mountinfo_text = fs::read_to_string("/proc/self/mountinfo")?;
+    if !parse_koshi_mount_paths(&mountinfo_text).contains(&mount_path.to_path_buf()) {
         return Ok(());
     }
     let command_status = std::process::Command::new("fusermount3")
@@ -184,18 +220,25 @@ pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn is_mount_point(mount_path: &Path) -> io::Result<bool> {
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    let mount_path_bytes = mount_path.as_os_str().as_bytes();
-    for mountinfo_line in mountinfo.lines() {
-        let Some(mount_point_field) = mountinfo_line.split_whitespace().nth(4) else {
-            continue;
-        };
-        if decode_mountinfo_path(mount_point_field).as_slice() == mount_path_bytes {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The mount paths of the FUSE mounts of koshi in `mountinfo_text`, the text
+/// of `/proc/self/mountinfo`. A line of another file system type gives nothing.
+///
+/// Example: `92 28 0:55 / /home/user/koshi/desk rw,nodev - fuse.koshi koshi rw`
+/// gives `/home/user/koshi/desk`.
+fn parse_koshi_mount_paths(mountinfo_text: &str) -> Vec<PathBuf> {
+    mountinfo_text
+        .lines()
+        .filter_map(|mountinfo_line| {
+            let (mount_fields, file_system_fields) = mountinfo_line.split_once(" - ")?;
+            if file_system_fields.split(' ').next() != Some("fuse.koshi") {
+                return None;
+            }
+            let mount_point_field = mount_fields.split(' ').nth(4)?;
+            Some(PathBuf::from(OsString::from_vec(decode_mountinfo_path(
+                mount_point_field,
+            ))))
+        })
+        .collect()
 }
 
 fn decode_mountinfo_path(mount_point_field: &str) -> Vec<u8> {
@@ -241,7 +284,6 @@ pub fn has_fusermount3() -> bool {
 pub fn mount_session_folder(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
-    watch_records: Receiver<FileServiceWatchRecord>,
 ) -> Result<MountedSessionFolder, SessionFolderMountError> {
     if !has_fusermount3() {
         return Err(SessionFolderMountError::MissingFusermount3);
@@ -265,15 +307,18 @@ pub fn mount_session_folder(
     }
     koshi_paths::ensure_private_directory(&unlinked_file_directory)
         .map_err(SessionFolderMountError::Mount)?;
-    let file_system = SessionFolderFileSystem {
+    let change_replay = Arc::new(ChangeReplay::default());
+    let file_system = SharedFileSystem(Arc::new(SessionFolderFileSystem {
         folder: Arc::clone(&session_folder),
+        change_replay: Arc::clone(&change_replay),
         directory_entries_by_handle: Mutex::new(HashMap::new()),
         next_directory_handle: AtomicU64::new(1),
         file_handles_by_id: Mutex::new(HashMap::new()),
         next_file_handle: AtomicU64::new(1),
         unlinked_file_directory,
         next_unlinked_file_number: AtomicU64::new(1),
-    };
+        change_threads: ChangeThreads::default(),
+    }));
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("koshi".to_string()),
@@ -297,10 +342,11 @@ pub fn mount_session_folder(
     let background = session.spawn().map_err(SessionFolderMountError::Mount)?;
     session_folder.note_mounted(std::time::Instant::now());
     let watch_folder = Arc::clone(&session_folder);
+    let watch_mount_path = mount_path.clone();
     let watch_thread = std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_watch_loop(watch_folder, notifier, watch_records);
+            run_watch_loop(&watch_folder, &watch_mount_path, &change_replay, &notifier);
         })
         .map_err(SessionFolderMountError::Mount)?;
     Ok(MountedSessionFolder {
@@ -313,32 +359,205 @@ pub fn mount_session_folder(
     })
 }
 
+/// What the thread of [`run_watch_loop`] does now.
+#[derive(Default)]
+struct ChangeReplay {
+    /// The id of the thread, as a FUSE request names it. `0` before it starts.
+    thread_id: AtomicU32,
+    /// The entry whose name the thread sees as it was before the change.
+    replayed_entry: Mutex<Option<ReplayedEntry>>,
+}
+
+/// An entry as the replay thread sees it while it makes or removes the entry.
+#[derive(Clone)]
+struct ReplayedEntry {
+    parent_entry_id: u64,
+    entry_name: String,
+    /// `None` before the thread makes the entry.
+    shown_entry: Option<FoundEntry>,
+}
+
+impl ChangeReplay {
+    fn is_replay_request(&self, request: &Request) -> bool {
+        request.pid() == self.thread_id.load(Ordering::SeqCst)
+    }
+
+    /// The replayed entry, for a request of the replay thread.
+    fn find_replayed_entry(&self, request: &Request) -> Option<ReplayedEntry> {
+        if !self.is_replay_request(request) {
+            return None;
+        }
+        self.lock_replayed_entry().clone()
+    }
+
+    /// Run `replay_call` with `replayed_entry` standing until it ends.
+    fn run_with_entry(
+        &self,
+        replayed_entry: ReplayedEntry,
+        replay_call: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        *self.lock_replayed_entry() = Some(replayed_entry);
+        let call_result = replay_call();
+        *self.lock_replayed_entry() = None;
+        call_result
+    }
+
+    fn lock_replayed_entry(&self) -> std::sync::MutexGuard<'_, Option<ReplayedEntry>> {
+        self.replayed_entry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Repeat each change that `folder` gives on the mount, in their order, until
+/// the folder closes. A change whose calls fail raises no event.
 fn run_watch_loop(
-    folder: Arc<SessionFolder>,
-    notifier: Notifier,
-    watch_records: Receiver<FileServiceWatchRecord>,
+    folder: &SessionFolder,
+    mount_path: &Path,
+    change_replay: &ChangeReplay,
+    notifier: &Notifier,
 ) {
-    while let Ok(watch_record) = watch_records.recv() {
-        match watch_record {
-            FileServiceWatchRecord::EntryChanged {
-                folder_path_names,
-                entry_name,
-                ..
-            } => {
-                let mut path_names = folder_path_names;
-                path_names.push(entry_name);
-                if let Some(entry_id) = folder.known_entry_id_for_path(&path_names) {
-                    let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
-                }
-            }
-            FileServiceWatchRecord::WatchEnded { .. } => {
-                let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
-            }
-            FileServiceWatchRecord::WatchesLost => {
-                let _ = notifier.inval_inode(INodeNo(ROOT_INODE), 0, 0);
-            }
+    // SAFETY: gettid has no preconditions. A thread id is above 0.
+    let thread_id = unsafe { libc::gettid() } as u32;
+    change_replay.thread_id.store(thread_id, Ordering::SeqCst);
+    while let Some(change) = folder.wait_for_next_change() {
+        if let Some(entry_id) = folder.known_entry_id_for_path(&change.path_names) {
+            let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
+        }
+        if let Err(replay_error) = replay_change(folder, mount_path, change_replay, &change) {
+            tracing::debug!(%replay_error, "a change on the session machine raised no change event");
         }
     }
+}
+
+/// Repeat `change` on the mount:
+///
+/// - A new file, folder or link: make it. A name that the system knows
+///   already is as for new bytes or new attributes.
+/// - New bytes: set the file to the length it has, or as for new attributes
+///   when the entry is no regular file or does not open for writing.
+/// - New attributes: set the entry to the times it has.
+/// - A removed entry: delete it.
+fn replay_change(
+    folder: &SessionFolder,
+    mount_path: &Path,
+    change_replay: &ChangeReplay,
+    change: &SessionMachineChange,
+) -> io::Result<()> {
+    let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
+    let folder_descriptor = open_replay_folder(mount_path, folder_path_names)?;
+    let build_replayed_entry = |shown_entry| -> io::Result<ReplayedEntry> {
+        Ok(ReplayedEntry {
+            parent_entry_id: read_entry_metadata(&folder_descriptor)?.ino(),
+            entry_name: entry_name.to_string(),
+            shown_entry,
+        })
+    };
+    match &change.change_kind {
+        SessionMachineChangeKind::Created { entry_kind } => {
+            let create_result = change_replay.run_with_entry(build_replayed_entry(None)?, || {
+                create_entry(&folder_descriptor, entry_name, *entry_kind)
+            });
+            if create_result.is_ok() {
+                return Ok(());
+            }
+            match entry_kind {
+                FileEntryKind::RegularFile => set_present_length(&folder_descriptor, entry_name),
+                _ => set_present_times(&folder_descriptor, entry_name),
+            }
+        }
+        SessionMachineChangeKind::ContentChanged => {
+            set_present_length(&folder_descriptor, entry_name)
+                .or_else(|_| set_present_times(&folder_descriptor, entry_name))
+        }
+        SessionMachineChangeKind::AttributesChanged => {
+            set_present_times(&folder_descriptor, entry_name)
+        }
+        SessionMachineChangeKind::Removed { last_attributes } => {
+            let mut replayed_entry = build_replayed_entry(None)?;
+            let entry_id = *folder
+                .assign_listed_entry_ids(replayed_entry.parent_entry_id, &[entry_name.to_string()])
+                .map_err(io::Error::other)?
+                .first()
+                .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
+            replayed_entry.shown_entry = Some(FoundEntry {
+                entry_id,
+                attributes: last_attributes.clone(),
+            });
+            let is_folder = last_attributes.entry_kind == FileEntryKind::Directory;
+            change_replay.run_with_entry(replayed_entry, || {
+                remove_replay_entry(&folder_descriptor, entry_name, is_folder)
+            })
+        }
+    }
+}
+
+/// Make the file, folder or link `entry_name`.
+///
+/// # Errors
+/// `Unsupported` for an entry of another kind, and the error of the call.
+fn create_entry(
+    folder_descriptor: &OwnedFd,
+    entry_name: &str,
+    entry_kind: FileEntryKind,
+) -> io::Result<()> {
+    let c_name = to_c_name(entry_name)?;
+    match entry_kind {
+        FileEntryKind::RegularFile => {
+            let created_file = open_replay_entry(
+                folder_descriptor,
+                entry_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            )?;
+            created_file.set_len(created_file.metadata()?.len())
+        }
+        // SAFETY: the descriptor is open and the name is NUL-terminated.
+        FileEntryKind::Directory => check_call(unsafe {
+            libc::mkdirat(folder_descriptor.as_raw_fd(), c_name.as_ptr(), 0o700)
+        }),
+        // SAFETY: the descriptor is open, and the target and the name are
+        // NUL-terminated.
+        FileEntryKind::SymbolicLink => check_call(unsafe {
+            libc::symlinkat(
+                c".".as_ptr(),
+                folder_descriptor.as_raw_fd(),
+                c_name.as_ptr(),
+            )
+        }),
+        _ => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+/// Set the file `entry_name` to the length it has.
+fn set_present_length(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
+    let (changed_file, metadata) = open_replay_file(folder_descriptor, entry_name)?;
+    changed_file.set_len(metadata.len())
+}
+
+/// Set the entry `entry_name` to the modification time it has. A link is not
+/// followed.
+fn set_present_times(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Result<()> {
+    let opened_entry_file = open_replay_entry(folder_descriptor, entry_name, libc::O_PATH)?;
+    let metadata = opened_entry_file.metadata()?;
+    let modified_time = libc::timespec {
+        tv_sec: metadata.mtime(),
+        tv_nsec: metadata.mtime_nsec(),
+    };
+    let entry_name = to_c_name(entry_name)?;
+    // SAFETY: the descriptor is open, the name is NUL-terminated, and the
+    // times are two values.
+    check_call(unsafe {
+        libc::utimensat(
+            folder_descriptor.as_raw_fd(),
+            entry_name.as_ptr(),
+            [modified_time; 2].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })
+}
+
+fn read_entry_metadata(entry_descriptor: &OwnedFd) -> io::Result<fs::Metadata> {
+    fs::File::from(entry_descriptor.try_clone()?).metadata()
 }
 
 #[derive(Clone)]
@@ -415,15 +634,202 @@ struct OpenFileHandle {
 
 struct SessionFolderFileSystem {
     folder: Arc<SessionFolder>,
+    change_replay: Arc<ChangeReplay>,
     directory_entries_by_handle: Mutex<HashMap<u64, Vec<DirectoryReplyEntry>>>,
     next_directory_handle: AtomicU64,
     file_handles_by_id: Mutex<HashMap<u64, OpenFileHandle>>,
     next_file_handle: AtomicU64,
     unlinked_file_directory: PathBuf,
     next_unlinked_file_number: AtomicU64,
+    change_threads: ChangeThreads,
+}
+
+/// The file system that the FUSE threads and the threads of
+/// [`SharedFileSystem::run_change`] share.
+struct SharedFileSystem(Arc<SessionFolderFileSystem>);
+
+impl std::ops::Deref for SharedFileSystem {
+    type Target = SessionFolderFileSystem;
+
+    fn deref(&self) -> &SessionFolderFileSystem {
+        &self.0
+    }
+}
+
+impl SharedFileSystem {
+    /// Run `change`, which changes an entry on the server and answers its own
+    /// request, as [`ChangeThreads::run`] states. It takes the limit of its wait
+    /// for the send of an edit and for an earlier change, `None` for no limit. A
+    /// change that has to wait while no thread is free answers `EBUSY`.
+    fn run_change(
+        &self,
+        change: impl FnOnce(&SessionFolderFileSystem, Option<Duration>) + Send + 'static,
+    ) {
+        let file_system = Arc::clone(&self.0);
+        self.change_threads.run(None, move |send_wait_limit| {
+            change(&file_system, send_wait_limit);
+        });
+    }
+
+    /// Run `request`, which changes no entry on the server, and give its answer
+    /// to `send_reply`. It runs on this thread, which waits for no change of an
+    /// entry. When it has to wait for one, it runs again as a change. A request
+    /// that edits a file edits it after its last wait, so the edit takes place
+    /// once. A request that has to wait while no thread is free answers `EBUSY`.
+    fn run_request<Answer>(
+        &self,
+        request: impl Fn(&SessionFolderFileSystem) -> Answer + Send + 'static,
+        send_reply: impl FnOnce(&SessionFolderFileSystem, Answer) + Send + 'static,
+    ) {
+        match run_without_change_wait(|| request(self)) {
+            Some(answer) => send_reply(self, answer),
+            None => self.run_change(move |file_system, _| {
+                send_reply(file_system, request(file_system));
+            }),
+        }
+    }
+}
+
+/// Answer a write of `written_byte_count` bytes.
+fn reply_write_end(
+    reply: ReplyWrite,
+    written_byte_count: usize,
+    write_result: Result<(), SessionFolderError>,
+) {
+    match write_result {
+        Ok(()) => reply.written(written_byte_count as u32),
+        Err(error) => reply.error(session_folder_error_to_errno(error)),
+    }
+}
+
+/// Answer a request that finds or makes one entry.
+fn reply_found_entry(reply: ReplyEntry, find_result: Result<FoundEntry, SessionFolderError>) {
+    match find_result {
+        Ok(found) => reply.entry(
+            &ENTRY_TTL,
+            &file_attr(found.entry_id, &found.attributes),
+            Generation(0),
+        ),
+        Err(error) => reply.error(session_folder_error_to_errno(error)),
+    }
+}
+
+/// Answer a request that gives back the attributes of the entry `ino`.
+fn reply_attributes(
+    reply: ReplyAttr,
+    ino: INodeNo,
+    attributes_result: Result<FileServiceAttributes, Errno>,
+) {
+    match attributes_result {
+        Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
+        Err(errno) => reply.error(errno),
+    }
+}
+
+/// Answer a request that gives nothing back but its end.
+fn reply_change_end(reply: ReplyEmpty, change_result: Result<(), Errno>) {
+    match change_result {
+        Ok(()) => reply.ok(),
+        Err(errno) => reply.error(errno),
+    }
 }
 
 impl SessionFolderFileSystem {
+    /// Set the mode and the length of the file or folder `entry_id`, each one
+    /// that is given, and give its attributes. The attributes come before the
+    /// length is set, and no wait follows it. The mode waits for the send of an
+    /// edit for `send_wait_limit` at most.
+    fn set_entry_attributes(
+        &self,
+        entry_id: u64,
+        unix_mode: Option<u32>,
+        file_length_bytes: Option<u64>,
+        send_wait_limit: Option<Duration>,
+    ) -> Result<FileServiceAttributes, Errno> {
+        let mut attributes = match unix_mode {
+            Some(unix_mode) => self
+                .folder
+                .set_unix_mode(entry_id, unix_mode & 0o7777, send_wait_limit)
+                .map_err(session_folder_error_to_errno)?,
+            None => self.read_file_attributes(entry_id)?,
+        };
+        if let Some(file_length_bytes) = file_length_bytes {
+            self.folder
+                .truncate_file(entry_id, file_length_bytes)
+                .map_err(session_folder_error_to_errno)?;
+            attributes.file_length_bytes = file_length_bytes;
+        }
+        Ok(attributes)
+    }
+
+    /// Delete the entry `entry_name` of the folder `parent_entry_id`. A handle
+    /// that an app holds on it keeps its contents. With `needs_folder`, an
+    /// entry that is no folder gives `ENOTDIR`. The delete waits for the send of
+    /// an edit for `send_wait_limit` at most.
+    fn delete_named_entry(
+        &self,
+        parent_entry_id: u64,
+        entry_name: &str,
+        needs_folder: bool,
+        send_wait_limit: Option<Duration>,
+    ) -> Result<(), Errno> {
+        let found = self
+            .folder
+            .lookup_entry(parent_entry_id, entry_name)
+            .map_err(session_folder_error_to_errno)?;
+        if needs_folder && !matches!(found.attributes.entry_kind, FileEntryKind::Directory) {
+            return Err(Errno::ENOTDIR);
+        }
+        let contents = self.capture_open_file_contents(found.entry_id)?;
+        self.folder
+            .delete_entry(found.entry_id, send_wait_limit)
+            .map_err(session_folder_error_to_errno)?;
+        self.mark_open_handles_unlinked(found.entry_id, contents);
+        Ok(())
+    }
+
+    /// Rename the entry `entry_name` of the folder `parent_entry_id` to
+    /// `new_entry_name` in the folder `new_parent_entry_id`. A handle that an
+    /// app holds on a replaced file keeps the contents of that file. The rename
+    /// waits for the send of an edit for `send_wait_limit` at most.
+    fn rename_named_entry(
+        &self,
+        parent_entry_id: u64,
+        entry_name: &str,
+        new_parent_entry_id: u64,
+        new_entry_name: &str,
+        send_wait_limit: Option<Duration>,
+    ) -> Result<(), Errno> {
+        let found = self
+            .folder
+            .lookup_entry(parent_entry_id, entry_name)
+            .map_err(session_folder_error_to_errno)?;
+        let replaced_entry_id = match self
+            .folder
+            .lookup_entry(new_parent_entry_id, new_entry_name)
+        {
+            Ok(replaced) if replaced.entry_id != found.entry_id => Some(replaced.entry_id),
+            Ok(_) | Err(SessionFolderError::Refused(FileServiceRefusal::NotFound)) => None,
+            Err(error) => return Err(session_folder_error_to_errno(error)),
+        };
+        let replaced_contents = match replaced_entry_id {
+            Some(replaced_entry_id) => self.capture_open_file_contents(replaced_entry_id)?,
+            None => None,
+        };
+        self.folder
+            .rename_entry(
+                found.entry_id,
+                new_parent_entry_id,
+                new_entry_name,
+                send_wait_limit,
+            )
+            .map_err(session_folder_error_to_errno)?;
+        if let Some(replaced_entry_id) = replaced_entry_id {
+            self.mark_open_handles_unlinked(replaced_entry_id, replaced_contents);
+        }
+        Ok(())
+    }
+
     fn register_file_handle(&self, entry_id: u64, attributes: FileServiceAttributes) -> FileHandle {
         let file_handle = self.next_file_handle.fetch_add(1, Ordering::SeqCst);
         self.file_handles_by_id
@@ -454,6 +860,36 @@ impl SessionFolderFileSystem {
             .unwrap_or_else(|poison| poison.into_inner())
             .get(&file_handle.0)
             .map(|open_file_handle| open_file_handle.attributes.clone())
+    }
+
+    /// A handle of the file `entry_id` when an app deleted the file and holds it
+    /// open.
+    fn find_unlinked_file_handle(&self, entry_id: u64) -> Option<FileHandle> {
+        self.file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .find(|(_, open_file_handle)| {
+                open_file_handle.entry_id == entry_id
+                    && open_file_handle.unlinked_contents.is_some()
+            })
+            .map(|(file_handle, _)| FileHandle(*file_handle))
+    }
+
+    /// Set the mode that each handle of the deleted open file `entry_id` shows.
+    /// A handle shows no execute bit.
+    fn set_unlinked_file_mode(&self, entry_id: u64, unix_mode: u32) {
+        for open_file_handle in self
+            .file_handles_by_id
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values_mut()
+        {
+            if open_file_handle.entry_id == entry_id && open_file_handle.unlinked_contents.is_some()
+            {
+                open_file_handle.attributes.unix_mode = unix_mode & 0o666;
+            }
+        }
     }
 
     fn create_unlinked_file(&self) -> Result<UnlinkedFile, Errno> {
@@ -700,13 +1136,13 @@ fn refusal_to_errno(refusal: FileServiceRefusal) -> Errno {
     }
 }
 
-impl Filesystem for SessionFolderFileSystem {
+impl Filesystem for SharedFileSystem {
     fn init(&mut self, _request: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.set_max_write(1_048_576);
         Ok(())
     }
 
-    fn lookup(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -714,17 +1150,39 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.lookup_entry(parent.0, &entry_name) {
-            Ok(found) => reply.entry(
-                &ENTRY_TTL,
-                &file_attr(found.entry_id, &found.attributes),
-                Generation(0),
-            ),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
+        let replayed_entry = self
+            .change_replay
+            .find_replayed_entry(request)
+            .filter(|replayed| {
+                replayed.parent_entry_id == parent.0 && replayed.entry_name == entry_name
+            });
+        if let Some(replayed_entry) = replayed_entry {
+            match replayed_entry.shown_entry {
+                Some(shown) => reply.entry(
+                    &Duration::ZERO,
+                    &file_attr(shown.entry_id, &shown.attributes),
+                    Generation(0),
+                ),
+                None => reply.error(Errno::ENOENT),
+            }
+            return;
         }
+        self.run_request(
+            move |file_system| file_system.folder.lookup_entry(parent.0, &entry_name),
+            move |_, find_result| reply_found_entry(reply, find_result),
+        );
     }
 
-    fn getattr(&self, _request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+    fn getattr(&self, request: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let shown_entry = self
+            .change_replay
+            .find_replayed_entry(request)
+            .and_then(|replayed| replayed.shown_entry)
+            .filter(|shown| shown.entry_id == ino.0);
+        if let Some(shown_entry) = shown_entry {
+            reply.attr(&Duration::ZERO, &file_attr(ino.0, &shown_entry.attributes));
+            return;
+        }
         if let Some(contents) = fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
             let file_length_bytes = match contents
                 .lock()
@@ -747,15 +1205,15 @@ impl Filesystem for SessionFolderFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
-        match self.read_file_attributes(ino.0) {
-            Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-            Err(errno) => reply.error(errno),
-        }
+        self.run_request(
+            move |file_system| file_system.read_file_attributes(ino.0),
+            move |_, read_result| reply_attributes(reply, ino, read_result),
+        );
     }
 
     fn setattr(
         &self,
-        _request: &Request,
+        request: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -764,7 +1222,7 @@ impl Filesystem for SessionFolderFileSystem {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        file_handle: Option<FileHandle>,
         crtime: Option<SystemTime>,
         chgtime: Option<SystemTime>,
         bkuptime: Option<SystemTime>,
@@ -772,8 +1230,14 @@ impl Filesystem for SessionFolderFileSystem {
         should_kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let has_unsupported_attribute = mode.is_some()
-            || uid.is_some()
+        if self.change_replay.is_replay_request(request) {
+            self.run_request(
+                move |file_system| file_system.read_file_attributes(ino.0),
+                move |_, read_result| reply_attributes(reply, ino, read_result),
+            );
+            return;
+        }
+        let has_unsupported_attribute = uid.is_some()
             || gid.is_some()
             || atime.is_some()
             || mtime.is_some()
@@ -787,7 +1251,10 @@ impl Filesystem for SessionFolderFileSystem {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
-        if let Some(contents) = _fh.and_then(|file_handle| self.unlinked_contents(file_handle)) {
+        let file_handle = file_handle.or_else(|| self.find_unlinked_file_handle(ino.0));
+        if let Some(contents) =
+            file_handle.and_then(|file_handle| self.unlinked_contents(file_handle))
+        {
             let contents = contents.lock().unwrap_or_else(|poison| poison.into_inner());
             if let Some(new_size) = size {
                 if let Err(error) = contents.truncate(new_size) {
@@ -803,8 +1270,11 @@ impl Filesystem for SessionFolderFileSystem {
                 }
             };
             drop(contents);
+            if let Some(unix_mode) = mode {
+                self.set_unlinked_file_mode(ino.0, unix_mode);
+            }
             let Some(mut attributes) =
-                _fh.and_then(|file_handle| self.file_handle_attributes(file_handle))
+                file_handle.and_then(|file_handle| self.file_handle_attributes(file_handle))
             else {
                 reply.error(Errno::ESTALE);
                 return;
@@ -813,32 +1283,37 @@ impl Filesystem for SessionFolderFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
-        if let Some(new_size) = size {
-            if let Err(error) = self.folder.truncate_file(ino.0, new_size) {
-                reply.error(session_folder_error_to_errno(error));
-                return;
-            }
-        }
-        match self.read_file_attributes(ino.0) {
-            Ok(attributes) => reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes)),
-            Err(errno) => reply.error(errno),
+        if mode.is_some() {
+            self.run_change(move |file_system, send_wait_limit| {
+                let set_result =
+                    file_system.set_entry_attributes(ino.0, mode, size, send_wait_limit);
+                reply_attributes(reply, ino, set_result);
+            });
+        } else {
+            self.run_request(
+                move |file_system| file_system.set_entry_attributes(ino.0, None, size, None),
+                move |_, set_result| reply_attributes(reply, ino, set_result),
+            );
         }
     }
 
     fn readlink(&self, _request: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.folder.read_link(ino.0) {
-            Ok(Some(target_names)) => {
-                let target = target_names.join("/");
-                let target = if target.is_empty() {
-                    ".".to_string()
-                } else {
-                    target
-                };
-                reply.data(target.as_bytes());
-            }
-            Ok(None) => reply.error(Errno::EINVAL),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| file_system.folder.read_link(ino.0),
+            move |_, read_result| match read_result {
+                Ok(Some(target_names)) => {
+                    let target = target_names.join("/");
+                    let target = if target.is_empty() {
+                        ".".to_string()
+                    } else {
+                        target
+                    };
+                    reply.data(target.as_bytes());
+                }
+                Ok(None) => reply.error(Errno::EINVAL),
+                Err(error) => reply.error(session_folder_error_to_errno(error)),
+            },
+        );
     }
 
     fn mknod(
@@ -864,19 +1339,19 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         let unix_mode = (mode & !umask) & 0o777;
-        match self.folder.create_file(parent.0, &entry_name, unix_mode) {
-            Ok(found) => reply.entry(
-                &ENTRY_TTL,
-                &file_attr(found.entry_id, &found.attributes),
-                Generation(0),
-            ),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_change(move |file_system, _| {
+            reply_found_entry(
+                reply,
+                file_system
+                    .folder
+                    .create_file(parent.0, &entry_name, unix_mode),
+            );
+        });
     }
 
     fn mkdir(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -892,17 +1367,20 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         let unix_mode = (mode & !umask) & 0o777;
-        match self.folder.create_folder(parent.0, &entry_name, unix_mode) {
-            Ok(found) => reply.entry(
-                &ENTRY_TTL,
-                &file_attr(found.entry_id, &found.attributes),
-                Generation(0),
-            ),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        let is_replay = self.change_replay.is_replay_request(request);
+        self.run_change(move |file_system, _| {
+            let make_result = if is_replay {
+                file_system.folder.lookup_entry(parent.0, &entry_name)
+            } else {
+                file_system
+                    .folder
+                    .create_folder(parent.0, &entry_name, unix_mode)
+            };
+            reply_found_entry(reply, make_result);
+        });
     }
 
-    fn unlink(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -910,28 +1388,19 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.lookup_entry(parent.0, &entry_name) {
-            Ok(found) => {
-                let contents = match self.capture_open_file_contents(found.entry_id) {
-                    Ok(contents) => contents,
-                    Err(errno) => {
-                        reply.error(errno);
-                        return;
-                    }
-                };
-                match self.folder.delete_entry(found.entry_id) {
-                    Ok(()) => {
-                        self.mark_open_handles_unlinked(found.entry_id, contents);
-                        reply.ok();
-                    }
-                    Err(error) => reply.error(session_folder_error_to_errno(error)),
-                }
-            }
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
+        if self.change_replay.is_replay_request(request) {
+            reply.ok();
+            return;
         }
+        self.run_change(move |file_system, send_wait_limit| {
+            reply_change_end(
+                reply,
+                file_system.delete_named_entry(parent.0, &entry_name, false, send_wait_limit),
+            );
+        });
     }
 
-    fn rmdir(&self, _request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, request: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let entry_name = match name_to_string(name) {
             Ok(entry_name) => entry_name,
             Err(errno) => {
@@ -939,34 +1408,21 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.lookup_entry(parent.0, &entry_name) {
-            Ok(found) => {
-                if !matches!(found.attributes.entry_kind, FileEntryKind::Directory) {
-                    reply.error(Errno::ENOTDIR);
-                    return;
-                }
-                let contents = match self.capture_open_file_contents(found.entry_id) {
-                    Ok(contents) => contents,
-                    Err(errno) => {
-                        reply.error(errno);
-                        return;
-                    }
-                };
-                match self.folder.delete_entry(found.entry_id) {
-                    Ok(()) => {
-                        self.mark_open_handles_unlinked(found.entry_id, contents);
-                        reply.ok();
-                    }
-                    Err(error) => reply.error(session_folder_error_to_errno(error)),
-                }
-            }
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
+        if self.change_replay.is_replay_request(request) {
+            reply.ok();
+            return;
         }
+        self.run_change(move |file_system, send_wait_limit| {
+            reply_change_end(
+                reply,
+                file_system.delete_named_entry(parent.0, &entry_name, true, send_wait_limit),
+            );
+        });
     }
 
     fn symlink(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
@@ -1004,14 +1460,17 @@ impl Filesystem for SessionFolderFileSystem {
                     .collect(),
             }
         };
-        match self.folder.create_link(parent.0, &entry_name, &link_target) {
-            Ok(found) => reply.entry(
-                &ENTRY_TTL,
-                &file_attr(found.entry_id, &found.attributes),
-                Generation(0),
-            ),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        let is_replay = self.change_replay.is_replay_request(request);
+        self.run_change(move |file_system, _| {
+            let make_result = if is_replay {
+                file_system.folder.lookup_entry(parent.0, &entry_name)
+            } else {
+                file_system
+                    .folder
+                    .create_link(parent.0, &entry_name, &link_target)
+            };
+            reply_found_entry(reply, make_result);
+        });
     }
 
     fn rename(
@@ -1043,45 +1502,18 @@ impl Filesystem for SessionFolderFileSystem {
                 return;
             }
         };
-        match self.folder.lookup_entry(parent.0, &entry_name) {
-            Ok(found) => {
-                let replaced_entry_id = match self.folder.lookup_entry(newparent.0, &new_entry_name)
-                {
-                    Ok(replaced) if replaced.entry_id != found.entry_id => Some(replaced.entry_id),
-                    Ok(_) => None,
-                    Err(SessionFolderError::Refused(FileServiceRefusal::NotFound)) => None,
-                    Err(error) => {
-                        reply.error(session_folder_error_to_errno(error));
-                        return;
-                    }
-                };
-                let replaced_contents = match replaced_entry_id {
-                    Some(replaced_entry_id) => {
-                        match self.capture_open_file_contents(replaced_entry_id) {
-                            Ok(contents) => contents,
-                            Err(errno) => {
-                                reply.error(errno);
-                                return;
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                match self
-                    .folder
-                    .rename_entry(found.entry_id, newparent.0, &new_entry_name)
-                {
-                    Ok(_) => {
-                        if let Some(replaced_entry_id) = replaced_entry_id {
-                            self.mark_open_handles_unlinked(replaced_entry_id, replaced_contents);
-                        }
-                        reply.ok();
-                    }
-                    Err(error) => reply.error(session_folder_error_to_errno(error)),
-                }
-            }
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_change(move |file_system, send_wait_limit| {
+            reply_change_end(
+                reply,
+                file_system.rename_named_entry(
+                    parent.0,
+                    &entry_name,
+                    newparent.0,
+                    &new_entry_name,
+                    send_wait_limit,
+                ),
+            );
+        });
     }
 
     fn open(
@@ -1092,13 +1524,16 @@ impl Filesystem for SessionFolderFileSystem {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        match self.folder.open_file(ino.0) {
-            Ok(attributes) => {
-                let file_handle = self.register_file_handle(ino.0, attributes);
-                reply.opened(file_handle, FopenFlags::empty());
-            }
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| file_system.folder.open_file(ino.0),
+            move |file_system, open_result| match open_result {
+                Ok(attributes) => {
+                    let file_handle = file_system.register_file_handle(ino.0, attributes);
+                    reply.opened(file_handle, FopenFlags::empty());
+                }
+                Err(error) => reply.error(session_folder_error_to_errno(error)),
+            },
+        );
     }
 
     fn read(
@@ -1127,14 +1562,19 @@ impl Filesystem for SessionFolderFileSystem {
             .get(&fh.0)
             .map(|open_file_handle| open_file_handle.entry_id)
             .unwrap_or(ino.0);
-        let mut bytes = Vec::new();
-        match self
-            .folder
-            .read_file_range(entry_id, offset, u64::from(size), &mut bytes)
-        {
-            Ok(()) => reply.data(&bytes),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| {
+                let mut bytes = Vec::new();
+                file_system
+                    .folder
+                    .read_file_range(entry_id, offset, u64::from(size), &mut bytes)
+                    .map(|()| bytes)
+            },
+            move |_, read_result| match read_result {
+                Ok(bytes) => reply.data(&bytes),
+                Err(error) => reply.error(session_folder_error_to_errno(error)),
+            },
+        );
     }
 
     fn write(
@@ -1171,28 +1611,46 @@ impl Filesystem for SessionFolderFileSystem {
             .get(&fh.0)
             .map(|open_file_handle| open_file_handle.entry_id)
             .unwrap_or(ino.0);
-        match self.folder.write_file_range(entry_id, offset, data) {
-            Ok(()) => reply.written(data.len() as u32),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
+        // As [`SharedFileSystem::run_request`]. The bytes are copied only for the
+        // write that runs again.
+        let write_result =
+            run_without_change_wait(|| self.folder.write_file_range(entry_id, offset, data));
+        match write_result {
+            Some(write_result) => reply_write_end(reply, data.len(), write_result),
+            None => {
+                let written_bytes = data.to_vec();
+                self.run_change(move |file_system, _| {
+                    let write_result =
+                        file_system
+                            .folder
+                            .write_file_range(entry_id, offset, &written_bytes);
+                    reply_write_end(reply, written_bytes.len(), write_result);
+                });
+            }
         }
     }
 
     fn flush(
         &self,
-        _request: &Request,
+        request: &Request,
         ino: INodeNo,
         fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        if self.unlinked_contents(fh).is_some() {
+        if self.change_replay.is_replay_request(request) || self.unlinked_contents(fh).is_some() {
             reply.ok();
             return;
         }
-        match self.folder.sync_file(ino.0) {
-            Ok(()) => reply.ok(),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| {
+                file_system
+                    .folder
+                    .sync_file(ino.0)
+                    .map_err(session_folder_error_to_errno)
+            },
+            move |_, sync_result| reply_change_end(reply, sync_result),
+        );
     }
 
     fn release(
@@ -1224,26 +1682,39 @@ impl Filesystem for SessionFolderFileSystem {
             reply.ok();
             return;
         }
-        match self.folder.sync_file(ino.0) {
-            Ok(()) => reply.ok(),
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        self.run_request(
+            move |file_system| {
+                file_system
+                    .folder
+                    .sync_file(ino.0)
+                    .map_err(session_folder_error_to_errno)
+            },
+            move |_, sync_result| reply_change_end(reply, sync_result),
+        );
     }
 
     fn opendir(&self, _request: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let entries = match self.build_directory_reply_entries(ino.0) {
-            Ok(entries) => entries,
-            Err(errno) => {
-                reply.error(errno);
-                return;
-            }
-        };
-        let directory_handle = self.next_directory_handle.fetch_add(1, Ordering::SeqCst);
-        self.directory_entries_by_handle
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(directory_handle, entries);
-        reply.opened(FileHandle(directory_handle), FopenFlags::empty());
+        self.run_request(
+            move |file_system| file_system.build_directory_reply_entries(ino.0),
+            move |file_system, list_result| {
+                let entries = match list_result {
+                    Ok(entries) => entries,
+                    Err(errno) => {
+                        reply.error(errno);
+                        return;
+                    }
+                };
+                let directory_handle = file_system
+                    .next_directory_handle
+                    .fetch_add(1, Ordering::SeqCst);
+                file_system
+                    .directory_entries_by_handle
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(directory_handle, entries);
+                reply.opened(FileHandle(directory_handle), FopenFlags::empty());
+            },
+        );
     }
 
     fn readdir(
@@ -1262,20 +1733,21 @@ impl Filesystem for SessionFolderFileSystem {
             .cloned();
         match cached_entries {
             Some(entries) => {
-                Self::reply_directory_entries(&entries, offset, &mut reply);
+                SessionFolderFileSystem::reply_directory_entries(&entries, offset, &mut reply);
                 reply.ok();
             }
-            None => {
-                let entries = match self.build_directory_reply_entries(ino.0) {
-                    Ok(entries) => entries,
-                    Err(errno) => {
-                        reply.error(errno);
-                        return;
+            None => self.run_request(
+                move |file_system| file_system.build_directory_reply_entries(ino.0),
+                move |_, list_result| match list_result {
+                    Ok(entries) => {
+                        SessionFolderFileSystem::reply_directory_entries(
+                            &entries, offset, &mut reply,
+                        );
+                        reply.ok();
                     }
-                };
-                Self::reply_directory_entries(&entries, offset, &mut reply);
-                reply.ok();
-            }
+                    Err(errno) => reply.error(errno),
+                },
+            ),
         }
     }
 
@@ -1329,15 +1801,15 @@ impl Filesystem for SessionFolderFileSystem {
     }
 
     fn access(&self, _request: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
-        match self.read_file_attributes(ino.0) {
-            Ok(_) => reply.ok(),
-            Err(errno) => reply.error(errno),
-        }
+        self.run_request(
+            move |file_system| file_system.read_file_attributes(ino.0).map(|_| ()),
+            move |_, read_result| reply_change_end(reply, read_result),
+        );
     }
 
     fn create(
         &self,
-        _request: &Request,
+        request: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -1355,20 +1827,30 @@ impl Filesystem for SessionFolderFileSystem {
             }
         };
         let unix_mode = (mode & !umask) & 0o777;
-        match self.folder.create_file(parent.0, &entry_name, unix_mode) {
-            Ok(found) => {
-                let file_handle =
-                    self.register_file_handle(found.entry_id, found.attributes.clone());
-                reply.created(
-                    &ENTRY_TTL,
-                    &file_attr(found.entry_id, &found.attributes),
-                    Generation(0),
-                    file_handle,
-                    FopenFlags::empty(),
-                );
+        let is_replay = self.change_replay.is_replay_request(request);
+        self.run_change(move |file_system, _| {
+            let make_result = if is_replay {
+                file_system.folder.lookup_entry(parent.0, &entry_name)
+            } else {
+                file_system
+                    .folder
+                    .create_file(parent.0, &entry_name, unix_mode)
+            };
+            match make_result {
+                Ok(found) => {
+                    let file_handle =
+                        file_system.register_file_handle(found.entry_id, found.attributes.clone());
+                    reply.created(
+                        &ENTRY_TTL,
+                        &file_attr(found.entry_id, &found.attributes),
+                        Generation(0),
+                        file_handle,
+                        FopenFlags::empty(),
+                    );
+                }
+                Err(error) => reply.error(session_folder_error_to_errno(error)),
             }
-            Err(error) => reply.error(session_folder_error_to_errno(error)),
-        }
+        });
     }
 }
 

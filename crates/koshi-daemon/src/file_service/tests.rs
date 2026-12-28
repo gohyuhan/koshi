@@ -101,6 +101,7 @@ pub(super) fn exchange_listing(
         server,
         &FileServiceCall::ListFolder {
             path_names: path_names.to_vec(),
+            maximum_entry_count: None,
         },
     );
     let mut listed_folders: Vec<ListedFolder> = Vec::new();
@@ -136,7 +137,11 @@ pub(super) fn exchange_listing(
             }
             FileServiceAnswer::FolderListed {
                 folder_path_names,
-                change_watch_number,
+                folder:
+                    FolderWatchState {
+                        change_watch_number,
+                        ..
+                    },
             } => {
                 if let Some(last_folder) = listed_folders.last_mut() {
                     if last_folder.folder_path_names == folder_path_names {
@@ -407,12 +412,10 @@ fn read_attributes_carries_the_kind_and_length_of_each_entry_kind() {
             path_names: path_names_of(&test_directory.path().join("missing.txt"), &[]),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         missing_answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+        FileServiceAnswer::EntryAbsent { .. }
+    ));
 }
 
 #[test]
@@ -425,12 +428,7 @@ fn read_attributes_of_a_missing_path_answers_not_found() {
             path_names: path_names_of(&test_directory.path().join("missing"), &[]),
         },
     );
-    assert_eq!(
-        answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+    assert!(matches!(answer, FileServiceAnswer::EntryAbsent { .. }));
 }
 
 #[test]
@@ -616,7 +614,8 @@ fn read_range_returns_the_exact_bytes_of_the_asked_range() {
     assert_eq!(
         trailer_answer,
         Some(FileServiceAnswer::RangeTrailer {
-            file_version: file_version.clone()
+            file_version: file_version.clone(),
+            file_byte_count: 100,
         })
     );
 }
@@ -661,7 +660,8 @@ fn read_range_at_end_of_file_reads_zero_bytes_with_equal_versions() {
     assert_eq!(
         trailer_answer,
         Some(FileServiceAnswer::RangeTrailer {
-            file_version: attributes_before.file_version
+            file_version: attributes_before.file_version,
+            file_byte_count: 0,
         })
     );
 }
@@ -768,9 +768,11 @@ fn read_range_reports_a_changed_trailer_version_when_the_file_changes_mid_read()
         has_mutated: false,
         sink_bytes: Vec::new(),
     };
-    let version_after = copy_range_to_writer(&mut opened_file, 0, 8192, &mut mutating_writer)
-        .expect("the range copies");
+    let (version_after, file_byte_count) =
+        copy_range_to_writer(&mut opened_file, 0, 8192, &mut mutating_writer)
+            .expect("the range copies");
     assert_ne!(version_after, attributes_before.file_version);
+    assert_eq!(file_byte_count, 8192);
     assert_eq!(mutating_writer.sink_bytes.len(), 8192);
 }
 
@@ -788,9 +790,11 @@ fn copy_range_pads_zero_bytes_after_a_short_read() {
         has_mutated: false,
         sink_bytes: Vec::new(),
     };
-    let version_after = copy_range_to_writer(&mut opened_file, 0, 200_000, &mut truncating_writer)
-        .expect("the range copies");
+    let (version_after, file_byte_count) =
+        copy_range_to_writer(&mut opened_file, 0, 200_000, &mut truncating_writer)
+            .expect("the range copies");
     assert_ne!(version_after, attributes_before.file_version);
+    assert_eq!(file_byte_count, 64 * 1024);
     let mut expected_bytes = file_content[..64 * 1024].to_vec();
     expected_bytes.resize(200_000, 0);
     assert_eq!(truncating_writer.sink_bytes, expected_bytes);
@@ -1036,12 +1040,10 @@ fn wrong_case_name_is_not_found_for_every_call_kind() {
             path_names: wrong_case_file_names.clone(),
         },
     );
-    assert_eq!(
+    assert!(matches!(
         attributes_answer,
-        FileServiceAnswer::Refused {
-            refusal: FileServiceRefusal::NotFound
-        }
-    );
+        FileServiceAnswer::EntryAbsent { .. }
+    ));
     let (range_head, range_bytes, _) = exchange_range(&server, &wrong_case_file_names, 0, 4);
     assert_eq!(
         range_head,

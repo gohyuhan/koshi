@@ -1,38 +1,51 @@
 //! The macOS NFSv3 file system over one session folder.
 //!
-//! The router serves NFSv3 over TCP on a loopback port. It mounts the
-//! folder with `/sbin/mount_nfs`. Each file handle is an entry id of
-//! the session folder. A change watch whose name stands in one of the
-//! folder's marks calls the file events call on that marked folder.
+//! The router serves NFSv3 on a Unix socket in the runtime directory, which
+//! this account alone can open. It mounts the folder with
+//! `/sbin/mount_nfs`. The system's NFS client connects to the socket as the
+//! system account, and any other peer is disconnected. Each request names the
+//! account of the app that made the call, and a request of another account is
+//! refused, except a read of attributes by the system account. Each file handle
+//! is an entry id of the session folder.
+//!
+//! One thread repeats each change of the session machine on the mount, and the
+//! system raises its change events for those calls. The server answers them
+//! from what the folder shows and sends nothing to the session machine.
 
-use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use koshi_ipc::file_service::{
-    validate_path_names, EntryChangeKind, FileEntryKind, FileServiceAttributes,
-    FileServiceWatchRecord,
-};
+use koshi_ipc::file_service::FileEntryKind;
+use koshi_ipc::tls::PolledSocketReader;
 
-use crate::session_folder::{SessionFolder, ROOT_ENTRY_ID};
+use crate::session_folder::running_changes::run_without_change_wait;
+use crate::session_folder::{
+    SessionFolder, SessionMachineChange, SessionMachineChangeKind, ROOT_ENTRY_ID,
+};
+use crate::session_folder_change_replay::{
+    check_call, open_replay_file, open_replay_folder, read_replay_entry_status,
+    remove_replay_entry, split_replay_path, to_c_name,
+};
 use crate::session_folder_mount_table::parse_mounted_session_folder_paths;
 use crate::session_folder_nfs_rpc::{
-    add_replay_mark, handle_rpc_record, load_or_create_write_verifier, nfs_time_pair,
-    remove_replay_mark, ReplayMark, SharedServer, MAX_RECORD_BYTE_COUNT,
+    handle_rpc_record, is_change_call, load_or_create_write_verifier, run_marked_call, ReplayMark,
+    SharedServer, MAX_RECORD_BYTE_COUNT, SEND_WAIT_LIMIT,
 };
 
-const NFS_CHECK_WORKER_COUNT: usize = 2;
-const NFS_CHECK_QUEUE_CAPACITY: usize = 16;
+/// The bit of a record mark that names the last part of a record (RFC 5531,
+/// section 11).
+const LAST_FRAGMENT_BIT: u32 = 0x8000_0000;
+
+/// The requests of one connection that run at the same time.
+const NFS_WORKER_COUNT: usize = 8;
 
 /// A mounted session folder served over NFS.
 pub struct MountedSessionFolder {
@@ -58,22 +71,25 @@ pub struct MountedFolderIdentity {
     pub saved_server_name: Option<String>,
 }
 
+/// A running NFS server. Dropping it ends its connections and its threads, and
+/// removes its socket file.
 struct NfsServerHandle {
-    is_shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
-    listener_descriptor: Option<OwnedFd>,
+    listener: Arc<UnixListener>,
+    socket_path: PathBuf,
+    /// Dropping it ends the accept thread.
     wake_sender: Option<UnixStream>,
     shared: Arc<SharedServer>,
 }
 
 impl Drop for NfsServerHandle {
     fn drop(&mut self) {
-        self.is_shutdown.store(true, Ordering::SeqCst);
-        if let Some(mut wake_sender) = self.wake_sender.take() {
-            let _ = wake_sender.write(&[1]);
-        }
+        drop(self.wake_sender.take());
         if let Some(accept_thread) = self.accept_thread.take() {
             let _ = accept_thread.join();
+        }
+        if let Err(remove_error) = fs::remove_file(&self.socket_path) {
+            tracing::warn!(%remove_error, "the NFS socket file was not removed");
         }
     }
 }
@@ -105,11 +121,7 @@ impl MountedSessionFolder {
             .server
             .as_ref()
             .ok_or_else(|| io::Error::other("the mounted folder has no NFS listener"))?;
-        let descriptor = server
-            .listener_descriptor
-            .as_ref()
-            .ok_or_else(|| io::Error::other("the mounted folder has no NFS listener"))?
-            .as_raw_fd();
+        let descriptor = server.listener.as_raw_fd();
         koshi_ipc::forward_stream::set_descriptor_close_on_exec(descriptor, false)?;
         Ok(koshi_ipc::forward_stream::CarriedSocket::UnixNfsListener { descriptor })
     }
@@ -174,16 +186,16 @@ pub fn has_mount_tool() -> bool {
     std::path::Path::new("/sbin/mount_nfs").is_file()
 }
 
-/// List the loopback NFS session folder mounts under `~/koshi`.
-pub fn list_mounted_session_folder_paths() -> io::Result<Vec<PathBuf>> {
+/// List the NFS session folder mounts under
+/// `session_folders_directory`.
+pub fn list_mounted_session_folder_paths(
+    session_folders_directory: &Path,
+) -> io::Result<Vec<PathBuf>> {
     let mount_output = std::process::Command::new("/sbin/mount").output()?;
     let mount_text = String::from_utf8_lossy(&mount_output.stdout);
-    let Some(home_directory) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Ok(Vec::new());
-    };
     Ok(parse_mounted_session_folder_paths(
         &mount_text,
-        &home_directory,
+        session_folders_directory,
     ))
 }
 
@@ -217,11 +229,13 @@ pub fn unmount_carried_mount(mount_path: &Path) -> io::Result<()> {
 }
 
 /// Mount `session_folder` at `mount_path` over NFSv3 and start serving.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+/// The text of a folder that is mounted already, of a mount folder, socket or
+/// thread that could not be created, and of a mount that the system refused.
 pub fn mount_session_folder(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
-    watch_records: Receiver<FileServiceWatchRecord>,
 ) -> Result<MountedSessionFolder, String> {
     if session_folder.is_mounted() {
         return Err("the session folder is already mounted".to_string());
@@ -235,101 +249,80 @@ pub fn mount_session_folder(
     session_folder
         .read_entry_attributes(ROOT_ENTRY_ID)
         .map_err(|error| format!("the session folder root attributes failed: {error}"))?;
-    let listener = bind_nfs_listener()
+    let _ = session_folder.create_file(ROOT_ENTRY_ID, ".metadata_never_index", 0o644);
+    let socket_path = resolve_nfs_socket_path(session_folder.state_folder_path())?;
+    let listener = bind_nfs_listener(&socket_path)
         .map_err(|bind_error| format!("the NFS listener could not bind: {bind_error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|address_error| format!("the NFS listener address failed: {address_error}"))?
-        .port();
-    let write_verifier = load_or_create_write_verifier(session_folder.state_folder_path());
-    let server = start_nfs_server(
-        Arc::clone(&session_folder),
-        listener,
-        u32::from(port),
-        write_verifier,
-    )
-    .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
+    let server = start_nfs_server(Arc::clone(&session_folder), listener, socket_path.clone())
+        .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
     let mount_status = std::process::Command::new("/sbin/mount_nfs")
-        .args([
-            "-o",
-            &format!(
-                "vers=3,tcp,port={port},mountport={port},noac,locallocks,soft,intr,nonlm,noacl,timeo=100,retrans=1,deadtimeout=60"
-            ),
-            "127.0.0.1:/",
-        ])
+        .arg("-o")
+        .arg(format_mount_options(&socket_path))
+        .arg(format!("<{}>:/", socket_path.display()))
         .arg(&mount_path)
-        .status();
-    match mount_status {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            drop(server);
-            return Err(format!("mount_nfs exited with {status}"));
-        }
-        Err(start_error) => {
-            drop(server);
-            return Err(format!("mount_nfs could not start: {start_error}"));
-        }
+        .status()
+        .map_err(|start_error| format!("mount_nfs could not start: {start_error}"))?;
+    if !mount_status.success() {
+        return Err(format!("mount_nfs exited with {mount_status}"));
     }
     session_folder.note_mounted(Instant::now());
-    let _ = session_folder.create_file(ROOT_ENTRY_ID, ".metadata_never_index", 0o644);
-    let watch_folder = Arc::clone(&session_folder);
-    let watch_shared = Arc::clone(&server.shared);
-    let watch_mount_path = mount_path.clone();
-    let watch_thread = match std::thread::Builder::new()
-        .name("koshi-session-folder-watch".to_string())
-        .spawn(move || {
-            run_watch_loop(watch_folder, watch_mount_path, watch_shared, watch_records);
-        }) {
-        Ok(watch_thread) => watch_thread,
-        Err(spawn_error) => {
-            rollback_mounted_folder(&mount_path, server, &session_folder);
-            return Err(format!("the watch thread could not start: {spawn_error}"));
-        }
-    };
-    Ok(MountedSessionFolder {
-        mount_path,
-        session_folder,
-        mount_identity: None,
-        server: Some(server),
-        watch_thread: Some(watch_thread),
-    })
+    start_watch_thread(session_folder, mount_path, server)
 }
 
-/// Start an NFS server over a carried listener descriptor.
+/// The options of `/sbin/mount_nfs` for the server at `socket_path`.
+/// `ticotsord` names a Unix stream socket.
+fn format_mount_options(socket_path: &Path) -> String {
+    let socket_path = socket_path.display();
+    format!(
+        "vers=3,proto=ticotsord,port={socket_path},mountport={socket_path},noac,locallocks,soft,\
+         intr,noacl,timeo=100,retrans=1,deadtimeout=60"
+    )
+}
+
+/// Serve a mount that the previous router process made, over the listener
+/// descriptor it carried.
+///
+/// # Errors
+/// The text of a descriptor that is no bound Unix listener, and of a thread
+/// that could not start.
 pub fn mount_session_folder_with_descriptor(
     session_folder: Arc<SessionFolder>,
     mount_path: PathBuf,
     listener_descriptor: OwnedFd,
-    watch_records: Receiver<FileServiceWatchRecord>,
 ) -> Result<MountedSessionFolder, String> {
     koshi_ipc::forward_stream::set_descriptor_close_on_exec(listener_descriptor.as_raw_fd(), true)
         .map_err(|error| format!("the carried NFS listener descriptor failed: {error}"))?;
-    // SAFETY: the caller gives a listener descriptor that this process owns.
-    let listener = unsafe { TcpListener::from_raw_fd(listener_descriptor.into_raw_fd()) };
-    let port = listener
+    let listener = UnixListener::from(listener_descriptor);
+    let socket_path = listener
         .local_addr()
         .map_err(|address_error| {
             format!("the carried NFS listener address failed: {address_error}")
         })?
-        .port();
+        .as_pathname()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "the carried NFS listener has no socket file".to_string())?;
     if !session_folder.is_mounted() {
         session_folder.note_mounted(Instant::now());
     }
-    let write_verifier = load_or_create_write_verifier(session_folder.state_folder_path());
-    let server = start_nfs_server(
-        Arc::clone(&session_folder),
-        listener,
-        u32::from(port),
-        write_verifier,
-    )
-    .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
+    let server = start_nfs_server(Arc::clone(&session_folder), listener, socket_path)
+        .map_err(|server_error| format!("the NFS server could not start: {server_error}"))?;
+    start_watch_thread(session_folder, mount_path, server)
+}
+
+/// Start the thread that repeats each change that `session_folder` gives on
+/// `mount_path`. A thread that does not start unmounts the folder.
+fn start_watch_thread(
+    session_folder: Arc<SessionFolder>,
+    mount_path: PathBuf,
+    server: NfsServerHandle,
+) -> Result<MountedSessionFolder, String> {
     let watch_folder = Arc::clone(&session_folder);
     let watch_shared = Arc::clone(&server.shared);
     let watch_mount_path = mount_path.clone();
     let watch_thread = match std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
         .spawn(move || {
-            run_watch_loop(watch_folder, watch_mount_path, watch_shared, watch_records);
+            run_watch_loop(watch_folder, watch_mount_path, watch_shared);
         }) {
         Ok(watch_thread) => watch_thread,
         Err(spawn_error) => {
@@ -359,602 +352,342 @@ fn rollback_mounted_folder(
     let _ = session_folder.unmount();
 }
 
-fn run_watch_loop(
-    folder: Arc<SessionFolder>,
-    mount_path: PathBuf,
-    shared: Arc<SharedServer>,
-    watch_records: Receiver<FileServiceWatchRecord>,
-) {
-    while let Ok(watch_record) = watch_records.recv() {
-        let FileServiceWatchRecord::EntryChanged {
-            folder_path_names,
-            entry_name,
-            change_kind,
-            attributes,
-            ..
-        } = watch_record
-        else {
-            continue;
-        };
-        if !is_valid_watch_path(&folder_path_names, &entry_name) {
-            continue;
-        }
-        match change_kind {
-            EntryChangeKind::Created => {
-                let Some(attributes) = attributes else {
-                    continue;
-                };
-                replay_create_entry(
-                    &folder,
-                    &shared,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                    &attributes,
-                );
-            }
-            EntryChangeKind::Removed => {
-                replay_delete_entry(
-                    &folder,
-                    &shared,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                );
-            }
-            EntryChangeKind::Renamed => match attributes {
-                Some(attributes) => replay_create_entry(
-                    &folder,
-                    &shared,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                    &attributes,
-                ),
-                None => replay_delete_entry(
-                    &folder,
-                    &shared,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                ),
-            },
-            EntryChangeKind::ContentChanged => {
-                let Some(attributes) = attributes else {
-                    continue;
-                };
-                let mut path_names = folder_path_names.clone();
-                path_names.push(entry_name.clone());
-                let Some(entry_id) = folder.known_entry_id_for_path(&path_names) else {
-                    continue;
-                };
-                replay_content_change(
-                    &shared,
-                    entry_id,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                    &attributes,
-                );
-            }
-            EntryChangeKind::AttributesChanged => {
-                let Some(attributes) = attributes else {
-                    continue;
-                };
-                let mut path_names = folder_path_names.clone();
-                path_names.push(entry_name.clone());
-                let Some(entry_id) = folder.known_entry_id_for_path(&path_names) else {
-                    continue;
-                };
-                replay_attributes_change(
-                    &shared,
-                    entry_id,
-                    &mount_path,
-                    &folder_path_names,
-                    &entry_name,
-                    &attributes,
-                );
-            }
+/// Repeat each change that `folder` gives on the mount, in their order, until
+/// the folder closes. A change whose calls fail raises no event.
+fn run_watch_loop(folder: Arc<SessionFolder>, mount_path: PathBuf, shared: Arc<SharedServer>) {
+    while let Some(change) = folder.wait_for_next_change() {
+        if let Err(replay_error) = replay_change(&folder, &mount_path, &shared, &change) {
+            tracing::debug!(%replay_error, "a change on the session machine raised no change event");
         }
     }
 }
 
-fn is_valid_watch_path(folder_path_names: &[String], entry_name: &str) -> bool {
-    validate_path_names(folder_path_names, false).is_ok()
-        && validate_path_names(&[entry_name.to_string()], false).is_ok()
-}
-
-fn replay_content_change(
-    shared: &SharedServer,
-    entry_id: u64,
+/// Repeat `change` on the mount:
+///
+/// - New bytes: set the file to the length it has, or as for new attributes
+///   when the entry is no regular file or does not open for writing.
+/// - New attributes, or a new entry: set the entry to the mode it has. A new
+///   regular file is as for new bytes.
+/// - A removed entry: delete it.
+fn replay_change(
+    folder: &SessionFolder,
     mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-    attributes: &FileServiceAttributes,
-) {
-    let Ok(file) = open_replay_entry(mount_path, folder_path_names, entry_name, libc::O_WRONLY, 0)
-    else {
-        return;
-    };
-    let time_pair = nfs_time_pair(attributes.modified_time_unix_ns);
-    let size_mark = ReplayMark::SetattrSize {
-        entry_id,
-        size: attributes.file_length_bytes,
-    };
-    let times_mark = ReplayMark::SetattrTimes {
-        entry_id,
-        atime: Some(time_pair),
-        mtime: Some(time_pair),
-    };
-    add_replay_mark(shared, size_mark.clone());
-    add_replay_mark(shared, times_mark.clone());
-    let modified_time =
-        std::time::UNIX_EPOCH + Duration::from_nanos(attributes.modified_time_unix_ns);
-    let apply_result = file.set_len(attributes.file_length_bytes).and_then(|()| {
-        file.set_times(
-            fs::FileTimes::new()
-                .set_accessed(modified_time)
-                .set_modified(modified_time),
-        )
-    });
-    if apply_result.is_err() {
-        remove_replay_mark(shared, &size_mark);
-        remove_replay_mark(shared, &times_mark);
+    shared: &SharedServer,
+    change: &SessionMachineChange,
+) -> io::Result<()> {
+    let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
+    let folder_descriptor = open_replay_folder(mount_path, folder_path_names)?;
+    match &change.change_kind {
+        SessionMachineChangeKind::ContentChanged
+        | SessionMachineChangeKind::Created {
+            entry_kind: FileEntryKind::RegularFile,
+        } => set_present_length(shared, &folder_descriptor, entry_name)
+            .or_else(|_| set_present_mode(shared, &folder_descriptor, entry_name)),
+        SessionMachineChangeKind::Created { .. } | SessionMachineChangeKind::AttributesChanged => {
+            set_present_mode(shared, &folder_descriptor, entry_name)
+        }
+        SessionMachineChangeKind::Removed { last_attributes } => {
+            let parent_entry_id = read_replay_entry_status(&folder_descriptor, ".")?.st_ino;
+            let entry_id = *folder
+                .assign_listed_entry_ids(parent_entry_id, &[entry_name.to_string()])
+                .map_err(io::Error::other)?
+                .first()
+                .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
+            let mark = ReplayMark::Delete {
+                parent_entry_id,
+                entry_name: entry_name.to_string(),
+                entry_id,
+                last_attributes: last_attributes.clone(),
+            };
+            let is_folder = last_attributes.entry_kind == FileEntryKind::Directory;
+            run_marked_call(shared, mark, || {
+                remove_replay_entry(&folder_descriptor, entry_name, is_folder)
+            })
+        }
     }
 }
 
-fn replay_attributes_change(
+/// Set the file `entry_name` to the length it has.
+fn set_present_length(
     shared: &SharedServer,
-    entry_id: u64,
-    mount_path: &Path,
-    folder_path_names: &[String],
+    folder_descriptor: &OwnedFd,
     entry_name: &str,
-    attributes: &FileServiceAttributes,
-) {
-    let open_flags = if attributes.entry_kind == FileEntryKind::Directory {
-        libc::O_RDONLY | libc::O_DIRECTORY
-    } else {
-        libc::O_RDONLY
+) -> io::Result<()> {
+    let (changed_file, metadata) = open_replay_file(folder_descriptor, entry_name)?;
+    let mark = ReplayMark::SetattrSize {
+        entry_id: metadata.ino(),
+        size: metadata.len(),
     };
-    let Ok(file) = open_replay_entry(mount_path, folder_path_names, entry_name, open_flags, 0)
-    else {
-        return;
+    run_marked_call(shared, mark, || changed_file.set_len(metadata.len()))
+}
+
+/// Set the entry `entry_name` to the mode it has. A link is not followed.
+fn set_present_mode(
+    shared: &SharedServer,
+    folder_descriptor: &OwnedFd,
+    entry_name: &str,
+) -> io::Result<()> {
+    let entry_status = read_replay_entry_status(folder_descriptor, entry_name)?;
+    let mode = entry_status.st_mode & 0o7777;
+    let entry_name = to_c_name(entry_name)?;
+    let mark = ReplayMark::SetattrMode {
+        entry_id: entry_status.st_ino,
+        mode: u32::from(mode),
     };
-    let time_pair = nfs_time_pair(attributes.modified_time_unix_ns);
-    let mode_mark = ReplayMark::SetattrMode {
-        entry_id,
-        mode: attributes.unix_mode & 0o7777,
-    };
-    let times_mark = ReplayMark::SetattrTimes {
-        entry_id,
-        atime: Some(time_pair),
-        mtime: Some(time_pair),
-    };
-    add_replay_mark(shared, mode_mark.clone());
-    add_replay_mark(shared, times_mark.clone());
-    let modified_time =
-        std::time::UNIX_EPOCH + Duration::from_nanos(attributes.modified_time_unix_ns);
-    let apply_result = file
-        .set_permissions(fs::Permissions::from_mode(attributes.unix_mode & 0o7777))
-        .and_then(|()| {
-            file.set_times(
-                fs::FileTimes::new()
-                    .set_accessed(modified_time)
-                    .set_modified(modified_time),
+    run_marked_call(shared, mark, || {
+        // SAFETY: the descriptor is open and the name is NUL-terminated.
+        check_call(unsafe {
+            libc::fchmodat(
+                folder_descriptor.as_raw_fd(),
+                entry_name.as_ptr(),
+                mode,
+                libc::AT_SYMLINK_NOFOLLOW,
             )
-        });
-    if apply_result.is_err() {
-        remove_replay_mark(shared, &mode_mark);
-        remove_replay_mark(shared, &times_mark);
-    }
-}
-
-fn replay_create_entry(
-    folder: &Arc<SessionFolder>,
-    shared: &SharedServer,
-    mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-    attributes: &FileServiceAttributes,
-) {
-    let Some(parent_entry_id) = folder.known_entry_id_for_path(folder_path_names) else {
-        return;
-    };
-    let mark = ReplayMark::Create {
-        parent_entry_id,
-        entry_name: entry_name.to_string(),
-    };
-    add_replay_mark(shared, mark.clone());
-    let create_result = match attributes.entry_kind {
-        FileEntryKind::Directory => create_replay_directory(
-            mount_path,
-            folder_path_names,
-            entry_name,
-            attributes.unix_mode & 0o7777,
-        ),
-        FileEntryKind::RegularFile => open_replay_entry(
-            mount_path,
-            folder_path_names,
-            entry_name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            attributes.unix_mode & 0o7777,
-        )
-        .map(|_created_file| ()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the replay entry kind cannot be created",
-        )),
-    };
-    if create_result.is_err() {
-        remove_replay_mark(shared, &mark);
-    }
-}
-
-fn replay_delete_entry(
-    folder: &Arc<SessionFolder>,
-    shared: &SharedServer,
-    mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-) {
-    let Some(parent_entry_id) = folder.known_entry_id_for_path(folder_path_names) else {
-        return;
-    };
-    let mark = ReplayMark::Delete {
-        parent_entry_id,
-        entry_name: entry_name.to_string(),
-    };
-    add_replay_mark(shared, mark.clone());
-    if remove_replay_entry(mount_path, folder_path_names, entry_name).is_err() {
-        remove_replay_mark(shared, &mark);
-    }
-}
-
-fn c_string_from_name(name: &str) -> io::Result<CString> {
-    CString::new(name).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a replay path name holds a NUL byte",
-        )
+        })
     })
 }
 
-fn open_replay_directory(mount_path: &Path, folder_path_names: &[String]) -> io::Result<OwnedFd> {
-    let root_file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(mount_path)?;
-    // SAFETY: root_file owns the descriptor that into_raw_fd gives the new owner.
-    let mut current_fd = unsafe { OwnedFd::from_raw_fd(root_file.into_raw_fd()) };
-    for folder_name in folder_path_names {
-        let c_name = c_string_from_name(folder_name)?;
-        // SAFETY: current_fd is open and c_name is a valid NUL-terminated name.
-        let next_fd = unsafe {
-            libc::openat(
-                current_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: openat returned a new descriptor that this value now owns.
-        current_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
-    }
-    Ok(current_fd)
-}
-
-fn open_replay_entry(
-    mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-    open_flags: libc::c_int,
-    create_mode: u32,
-) -> io::Result<fs::File> {
-    let parent_fd = open_replay_directory(mount_path, folder_path_names)?;
-    let c_name = c_string_from_name(entry_name)?;
-    // SAFETY: parent_fd is open and c_name is a valid NUL-terminated name.
-    let descriptor = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            open_flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            create_mode as libc::c_uint,
+/// The socket path of the folder whose state is at `state_folder_path`:
+/// `folder-<name of the state folder>.sock` in the runtime directory, such as
+/// `/tmp/koshi-501/folder-0123456789abcdef.sock`.
+///
+/// # Errors
+/// The text of a runtime directory that is not this account's alone, and of a
+/// path with a comma or a `>`, which `/sbin/mount_nfs` does not take.
+fn resolve_nfs_socket_path(state_folder_path: &Path) -> Result<PathBuf, String> {
+    let runtime_directory = koshi_paths::resolve_runtime_directory()
+        .ok_or_else(|| "this machine has no runtime directory".to_string())?;
+    koshi_paths::ensure_private_directory(&runtime_directory).map_err(|directory_error| {
+        format!(
+            "the runtime directory {} is not private: {directory_error}",
+            runtime_directory.display()
         )
-    };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor that this file now owns.
-    Ok(unsafe { fs::File::from_raw_fd(descriptor) })
+    })?;
+    build_nfs_socket_path(&runtime_directory, state_folder_path)
 }
 
-fn create_replay_directory(
-    mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-    create_mode: u32,
-) -> io::Result<()> {
-    let parent_fd = open_replay_directory(mount_path, folder_path_names)?;
-    let c_name = c_string_from_name(entry_name)?;
-    // SAFETY: parent_fd is open and c_name is a valid NUL-terminated name.
-    let mkdir_result = unsafe {
-        libc::mkdirat(
-            parent_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            create_mode as libc::mode_t,
-        )
-    };
-    if mkdir_result < 0 {
-        return Err(io::Error::last_os_error());
+fn build_nfs_socket_path(
+    runtime_directory: &Path,
+    state_folder_path: &Path,
+) -> Result<PathBuf, String> {
+    let state_folder_name = state_folder_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let socket_path = runtime_directory.join(format!("folder-{state_folder_name}.sock"));
+    let is_taken_by_mount_tool = socket_path
+        .to_str()
+        .is_some_and(|socket_path_text| !socket_path_text.contains([',', '>']));
+    if !is_taken_by_mount_tool {
+        return Err(format!(
+            "the macOS mount command does not take the runtime directory {}: its path holds a \
+             comma, a \">\" or a byte that is not UTF-8",
+            runtime_directory.display()
+        ));
     }
-    Ok(())
+    Ok(socket_path)
 }
 
-fn remove_replay_entry(
-    mount_path: &Path,
-    folder_path_names: &[String],
-    entry_name: &str,
-) -> io::Result<()> {
-    let parent_fd = open_replay_directory(mount_path, folder_path_names)?;
-    let c_name = c_string_from_name(entry_name)?;
-    // SAFETY: libc::stat is valid when every field is zero.
-    let mut entry_stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: parent_fd is open and c_name is a valid NUL-terminated name.
-    let stat_result = unsafe {
-        libc::fstatat(
-            parent_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut entry_stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if stat_result < 0 {
-        return Err(io::Error::last_os_error());
+/// Bind `socket_path` in place of a socket file that a killed router left.
+fn bind_nfs_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    match fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
+        Err(remove_error) => return Err(remove_error),
     }
-    let unlink_flags = if (entry_stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-        libc::AT_REMOVEDIR
-    } else {
-        0
-    };
-    // SAFETY: parent_fd is open and c_name is a valid NUL-terminated name.
-    let unlink_result =
-        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_name.as_ptr(), unlink_flags) };
-    if unlink_result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn bind_nfs_listener() -> io::Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", 0))
+    UnixListener::bind(socket_path)
 }
 
 fn start_nfs_server(
     folder: Arc<SessionFolder>,
-    listener: TcpListener,
-    port: u32,
-    write_verifier: u64,
+    listener: UnixListener,
+    socket_path: PathBuf,
 ) -> io::Result<NfsServerHandle> {
-    let is_shutdown = Arc::new(AtomicBool::new(false));
-    let thread_shutdown = Arc::clone(&is_shutdown);
-    let shared = Arc::new(SharedServer::new(folder, port, write_verifier));
-    let listener_clone = listener.try_clone()?;
-    // SAFETY: try_clone returns a new descriptor owned by this wrapper.
-    let listener_descriptor = Some(unsafe { OwnedFd::from_raw_fd(listener_clone.into_raw_fd()) });
-    if let Some(listener_descriptor) = listener_descriptor.as_ref() {
-        koshi_ipc::forward_stream::set_descriptor_close_on_exec(
-            listener_descriptor.as_raw_fd(),
-            true,
-        )?;
-    }
+    let write_verifier = load_or_create_write_verifier(folder.state_folder_path());
+    let shared = Arc::new(SharedServer::new(folder, write_verifier));
+    let listener = Arc::new(listener);
     let (wake_sender, wake_receiver) = UnixStream::pair()?;
-    for wake_descriptor in [wake_sender.as_raw_fd(), wake_receiver.as_raw_fd()] {
-        // SAFETY: wake_descriptor is an open descriptor from UnixStream::pair.
-        unsafe {
-            libc::fcntl(wake_descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    let (check_sender, check_receiver) = sync_channel::<TcpStream>(NFS_CHECK_QUEUE_CAPACITY);
-    let check_receiver = Arc::new(Mutex::new(check_receiver));
-    let check_threads = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
-    for _worker_index in 0..NFS_CHECK_WORKER_COUNT {
-        let worker_receiver = Arc::clone(&check_receiver);
-        let worker_shared = Arc::clone(&shared);
-        let worker_shutdown = Arc::clone(&thread_shutdown);
-        let check_thread = match std::thread::Builder::new()
-            .name("koshi-session-folder-nfs-check".to_string())
-            .spawn(move || loop {
-                let received = {
-                    let receiver = worker_receiver
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner());
-                    receiver.recv()
-                };
-                let Ok(stream) = received else {
-                    break;
-                };
-                if worker_shutdown.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if !koshi_host::socket_table::is_tcp_peer_owned_by_current_user(&stream) {
-                    continue;
-                }
-                let connection_shared = Arc::clone(&worker_shared);
-                let connection_shutdown = Arc::clone(&worker_shutdown);
-                let _ = std::thread::Builder::new()
-                    .name("koshi-session-folder-nfs-client".to_string())
-                    .spawn(move || {
-                        let _ = stream.set_nonblocking(false);
-                        serve_connection(stream, connection_shared, connection_shutdown);
-                    });
-            }) {
-            Ok(check_thread) => check_thread,
-            Err(spawn_error) => {
-                is_shutdown.store(true, Ordering::SeqCst);
-                drop(check_sender);
-                let spawned_check_threads = std::mem::take(
-                    &mut *check_threads
-                        .lock()
-                        .unwrap_or_else(|poison_error| poison_error.into_inner()),
-                );
-                for check_thread in spawned_check_threads {
-                    let _ = check_thread.join();
-                }
-                return Err(spawn_error);
-            }
-        };
-        check_threads
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner())
-            .push(check_thread);
-    }
-    let accept_check_threads = Arc::clone(&check_threads);
-    let accept_thread = match std::thread::Builder::new()
+    let accept_listener = Arc::clone(&listener);
+    let accept_shared = Arc::clone(&shared);
+    let accept_thread = std::thread::Builder::new()
         .name("koshi-session-folder-nfs".to_string())
-        .spawn(move || {
-            let listener_fd = listener.as_raw_fd();
-            let wake_read_fd = wake_receiver.as_raw_fd();
-            loop {
-                if thread_shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut poll_descriptors = [
-                    libc::pollfd {
-                        fd: listener_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: wake_read_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // SAFETY: poll_descriptors points to two initialized pollfd values.
-                let poll_result = unsafe { libc::poll(poll_descriptors.as_mut_ptr(), 2, -1) };
-                if poll_result < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if poll_descriptors[1].revents != 0 {
-                    break;
-                }
-                if poll_descriptors[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0
-                {
-                    continue;
-                }
-                match listener.accept() {
-                    Ok((stream, _peer_address)) => {
-                        let _ = check_sender.try_send(stream);
-                    }
-                    Err(accept_error)
-                        if accept_error.kind() == io::ErrorKind::WouldBlock
-                            || accept_error.kind() == io::ErrorKind::Interrupted =>
-                    {
-                        continue;
-                    }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
-            }
-            drop(check_sender);
-            let joined_check_threads = std::mem::take(
-                &mut *accept_check_threads
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner()),
-            );
-            for check_thread in joined_check_threads {
-                let _ = check_thread.join();
-            }
-        }) {
-        Ok(accept_thread) => accept_thread,
-        Err(spawn_error) => {
-            is_shutdown.store(true, Ordering::SeqCst);
-            let joined_check_threads = std::mem::take(
-                &mut *check_threads
-                    .lock()
-                    .unwrap_or_else(|poison_error| poison_error.into_inner()),
-            );
-            for check_thread in joined_check_threads {
-                let _ = check_thread.join();
-            }
-            return Err(spawn_error);
-        }
-    };
+        .spawn(move || run_accept_loop(&accept_listener, &wake_receiver, &accept_shared))?;
     Ok(NfsServerHandle {
-        is_shutdown,
         accept_thread: Some(accept_thread),
-        listener_descriptor,
+        listener,
+        socket_path,
         wake_sender: Some(wake_sender),
         shared,
     })
 }
 
-fn serve_connection(
-    mut stream: TcpStream,
-    shared: Arc<SharedServer>,
-    is_shutdown: Arc<AtomicBool>,
+/// Serve each connection of the system's NFS client that `listener` takes,
+/// until the other end of `wake_receiver` closes. Then end the connections.
+fn run_accept_loop(
+    listener: &UnixListener,
+    wake_receiver: &UnixStream,
+    shared: &Arc<SharedServer>,
 ) {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .ok();
-    while !is_shutdown.load(Ordering::SeqCst) {
-        let mut length_bytes = [0u8; 4];
-        if !read_exact_record_bytes(&mut stream, &mut length_bytes, &is_shutdown) {
+    let mut open_connections: Vec<Weak<NfsConnection>> = Vec::new();
+    loop {
+        let mut poll_descriptors =
+            [listener.as_raw_fd(), wake_receiver.as_raw_fd()].map(|polled_descriptor| {
+                libc::pollfd {
+                    fd: polled_descriptor,
+                    events: libc::POLLIN,
+                    revents: 0,
+                }
+            });
+        // SAFETY: poll_descriptors points to two initialized pollfd values.
+        let poll_result = unsafe { libc::poll(poll_descriptors.as_mut_ptr(), 2, -1) };
+        if poll_result < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             break;
         }
-        let record_mark = u32::from_be_bytes(length_bytes);
-        if record_mark & 0x8000_0000 == 0 {
+        if poll_descriptors[1].revents != 0 {
             break;
         }
-        let record_byte_count = (record_mark & 0x7fff_ffff) as usize;
-        if record_byte_count > MAX_RECORD_BYTE_COUNT {
-            break;
+        match listener.accept() {
+            Ok((stream, _peer_address)) => {
+                if !koshi_host::socket_table::is_unix_peer_owned_by_system_account(&stream) {
+                    continue;
+                }
+                open_connections.retain(|open_connection| open_connection.strong_count() > 0);
+                let connection = Arc::new(NfsConnection::new(stream));
+                open_connections.push(Arc::downgrade(&connection));
+                if let Err(spawn_error) = start_connection_workers(&connection, shared) {
+                    tracing::warn!(%spawn_error, "an NFS connection could not be served");
+                    connection.close();
+                }
+            }
+            Err(accept_error) if accept_error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
-        let mut request_bytes = vec![0u8; record_byte_count];
-        if !read_exact_record_bytes(&mut stream, &mut request_bytes, &is_shutdown) {
-            break;
-        }
-        let response_bytes = match handle_rpc_record(&request_bytes, &shared) {
-            Some(response_bytes) => response_bytes,
-            None => continue,
-        };
-        let response_length = match u32::try_from(response_bytes.len()) {
-            Ok(length) => length | 0x8000_0000,
-            Err(_) => break,
-        };
-        if stream.write_all(&response_length.to_be_bytes()).is_err() {
-            break;
-        }
-        if stream.write_all(&response_bytes).is_err() {
-            break;
+    }
+    for open_connection in open_connections {
+        if let Some(connection) = open_connection.upgrade() {
+            connection.close();
         }
     }
 }
 
-fn read_exact_record_bytes(
-    stream: &mut TcpStream,
-    bytes: &mut [u8],
-    is_shutdown: &AtomicBool,
-) -> bool {
-    let mut filled_count = 0;
-    while filled_count < bytes.len() {
-        if is_shutdown.load(Ordering::SeqCst) {
-            return false;
-        }
-        match stream.read(&mut bytes[filled_count..]) {
-            Ok(0) => return false,
-            Ok(read_count) => filled_count += read_count,
-            Err(read_error)
-                if read_error.kind() == io::ErrorKind::WouldBlock
-                    || read_error.kind() == io::ErrorKind::TimedOut => {}
-            Err(_) => return false,
+/// One connection of the system's NFS client.
+struct NfsConnection {
+    stream: UnixStream,
+    /// Held while one request record is read.
+    read_lock: Mutex<()>,
+    /// Held while one reply record is written.
+    write_lock: Mutex<()>,
+}
+
+impl NfsConnection {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
         }
     }
-    true
+
+    /// End every read and write of the connection.
+    fn close(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    /// Read the next request record. `None` when the connection ended, and for
+    /// a record that comes in parts or is longer than
+    /// [`MAX_RECORD_BYTE_COUNT`].
+    fn read_record(&self) -> Option<Vec<u8>> {
+        let _read_guard = self
+            .read_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut length_bytes = [0u8; 4];
+        PolledSocketReader(&self.stream)
+            .read_exact(&mut length_bytes)
+            .ok()?;
+        let record_mark = u32::from_be_bytes(length_bytes);
+        let is_last_fragment = record_mark & LAST_FRAGMENT_BIT != 0;
+        let record_byte_count = (record_mark & !LAST_FRAGMENT_BIT) as usize;
+        if !is_last_fragment || record_byte_count > MAX_RECORD_BYTE_COUNT {
+            return None;
+        }
+        let mut record_bytes = vec![0u8; record_byte_count];
+        PolledSocketReader(&self.stream)
+            .read_exact(&mut record_bytes)
+            .ok()?;
+        Some(record_bytes)
+    }
+
+    fn write_record(&self, record_bytes: &[u8]) -> io::Result<()> {
+        let record_byte_count = u32::try_from(record_bytes.len()).map_err(io::Error::other)?;
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (&self.stream).write_all(&(record_byte_count | LAST_FRAGMENT_BIT).to_be_bytes())?;
+        (&self.stream).write_all(record_bytes)
+    }
 }
+
+/// Start [`NFS_WORKER_COUNT`] threads that answer the requests of
+/// `connection`. A request that [`is_change_call`] names runs as
+/// [`ChangeThreads::run`] states. Every other request runs on its worker, which
+/// waits for no change of an entry. When it has to wait for one, it runs again
+/// as a change. A write and a commit edit the file after their last wait, so the
+/// edit takes place once. A reply can pass the reply of an earlier request.
+///
+/// [`ChangeThreads::run`]: crate::session_folder_change_threads::ChangeThreads::run
+fn start_connection_workers(
+    connection: &Arc<NfsConnection>,
+    shared: &Arc<SharedServer>,
+) -> io::Result<()> {
+    for _ in 0..NFS_WORKER_COUNT {
+        let worker_connection = Arc::clone(connection);
+        let worker_shared = Arc::clone(shared);
+        std::thread::Builder::new()
+            .name("koshi-session-folder-nfs-client".to_string())
+            .spawn(move || {
+                while let Some(request_bytes) = worker_connection.read_record() {
+                    if !is_change_call(&request_bytes) {
+                        let response = run_without_change_wait(|| {
+                            handle_rpc_record(&request_bytes, &worker_shared, None)
+                        });
+                        if let Some(response_bytes) = response {
+                            send_response(&worker_connection, response_bytes);
+                            continue;
+                        }
+                    }
+                    let change_connection = Arc::clone(&worker_connection);
+                    let change_shared = Arc::clone(&worker_shared);
+                    worker_shared.change_threads.run(
+                        Some(SEND_WAIT_LIMIT),
+                        move |send_wait_limit| {
+                            send_response(
+                                &change_connection,
+                                handle_rpc_record(&request_bytes, &change_shared, send_wait_limit),
+                            );
+                        },
+                    );
+                }
+                worker_connection.close();
+            })?;
+    }
+    Ok(())
+}
+
+/// Write the reply `response_bytes` to `connection`. `None` writes nothing. A
+/// reply that cannot be written closes the connection.
+fn send_response(connection: &NfsConnection, response_bytes: Option<Vec<u8>>) {
+    let Some(response_bytes) = response_bytes else {
+        return;
+    };
+    if connection.write_record(&response_bytes).is_err() {
+        connection.close();
+    }
+}
+
+#[cfg(test)]
+mod tests;

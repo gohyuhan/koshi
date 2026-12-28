@@ -398,6 +398,21 @@ fn decrqm_reports_the_remaining_stored_flags() {
 }
 
 #[test]
+fn decrqm_reports_whether_a_synchronized_update_is_open() {
+    for (terminal_input_bytes, expected_device_replies) in [
+        (&b"\x1b[?2026$p"[..], &b"\x1b[?2026;2$y"[..]),
+        (b"\x1b[?2026h\x1b[?2026$p", b"\x1b[?2026;1$y"),
+        (b"\x1b[?2026h\x1b[?2026l\x1b[?2026$p", b"\x1b[?2026;2$y"),
+        (b"\x1b[?2026h\x1bc\x1b[?2026$p", b"\x1b[?2026;2$y"),
+    ] {
+        assert_eq!(
+            collect_device_replies_for(terminal_input_bytes),
+            expected_device_replies
+        );
+    }
+}
+
+#[test]
 fn decrqm_reports_an_unstored_mode_as_not_recognized() {
     // ?2/?3/?8 are traced no-ops, ?1048 keeps no queryable mode state, ?9999 is
     // unknown: all report 0.

@@ -2,8 +2,8 @@
 
 #[cfg(target_os = "linux")]
 pub use crate::session_folder_fuse::{
-    has_fusermount3 as has_mount_tool, mount_session_folder, unmount_carried_mount,
-    MountedFolderIdentity, MountedSessionFolder,
+    has_fusermount3 as has_mount_tool, list_mounted_session_folder_paths, mount_session_folder,
+    unmount_carried_mount, MountedFolderIdentity, MountedSessionFolder,
 };
 
 #[cfg(target_os = "macos")]

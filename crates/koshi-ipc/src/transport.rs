@@ -148,6 +148,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
+#[cfg(unix)]
+use crate::tls::{read_socket_bytes_before, PolledSocketReader};
 use crate::wire::{has_exactly_json_fields, Answer};
 
 /// The largest frame payload either side sends or accepts: 16 MiB, for JSON
@@ -1125,7 +1127,7 @@ impl Connection {
     fn build_frame_source(&mut self) -> impl Read + '_ {
         #[cfg(unix)]
         {
-            &*self.socket_stream
+            PolledSocketReader(get_unix_stream(&self.socket_stream))
         }
         #[cfg(windows)]
         {
@@ -1592,24 +1594,12 @@ impl LocalSocketReader {
 }
 
 impl Deadlined for LocalSocketReader {
-    /// Store `deadline`. On Unix `None` also clears the socket's receive
-    /// timeout; a failure to clear it is ignored.
     fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
-        #[cfg(unix)]
-        if deadline.is_none() {
-            let _ = self.socket_stream.set_recv_timeout(None);
-        }
     }
 
-    /// Store `idle_timeout`. On Unix `None` also clears the socket's receive
-    /// timeout; a failure to clear it is ignored.
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         self.idle_timeout = idle_timeout;
-        #[cfg(unix)]
-        if idle_timeout.is_none() {
-            let _ = self.socket_stream.set_recv_timeout(None);
-        }
     }
 }
 
@@ -1617,9 +1607,8 @@ impl Read for LocalSocketReader {
     /// Read from the socket. Under a deadline or an idle timeout the read ends
     /// by the instant [`compute_step_deadline`] gives when it starts.
     ///
-    /// On Unix each attempt first sets the socket's receive timeout to the
-    /// time left; a timed-out attempt is tried again with the new time left
-    /// until less than 1 ms is left. On Windows the read runs while
+    /// On Unix the read waits in `poll` ([`read_socket_bytes_before`]). On
+    /// Windows the read runs while
     /// `PipeStepCanceller` watches that instant, and runs through the pipe's
     /// `PipeDirectionWatch`: a read direction a [`ReadCloser`] closed gives
     /// `Ok(0)`.
@@ -1628,35 +1617,27 @@ impl Read for LocalSocketReader {
     /// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time`
     /// once that instant is reached; otherwise the read's own failure.
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        let Some(step_deadline) = compute_step_deadline(self.deadline, self.idle_timeout) else {
-            #[cfg(unix)]
-            {
-                let mut socket_stream = &*self.socket_stream;
-                return socket_stream.read(read_buffer);
-            }
-            #[cfg(windows)]
-            return self.pipe_read_watch.run_pipe_step(
-                || {
-                    let mut socket_stream = &*self.socket_stream;
-                    socket_stream.read(read_buffer)
-                },
-                || Ok(0),
-            );
-        };
-        let socket_stream = &*self.socket_stream;
+        let step_deadline = compute_step_deadline(self.deadline, self.idle_timeout);
         #[cfg(unix)]
         {
-            run_socket_step_until(
+            read_socket_bytes_before(
+                get_unix_stream(&self.socket_stream),
+                read_buffer,
                 step_deadline,
-                |remaining_duration| socket_stream.set_recv_timeout(Some(remaining_duration)),
-                || {
-                    let mut socket_stream_reference = socket_stream;
-                    socket_stream_reference.read(read_buffer)
-                },
             )
         }
         #[cfg(windows)]
         {
+            let Some(step_deadline) = step_deadline else {
+                return self.pipe_read_watch.run_pipe_step(
+                    || {
+                        let mut socket_stream = &*self.socket_stream;
+                        socket_stream.read(read_buffer)
+                    },
+                    || Ok(0),
+                );
+            };
+            let socket_stream = &*self.socket_stream;
             let pipe_read_watch = &self.pipe_read_watch;
             self.pipe_step_canceller
                 .run_pipe_step_until(step_deadline, || {
@@ -1733,8 +1714,14 @@ impl Deadlined for LocalSocketWriter {
 
 impl Write for LocalSocketWriter {
     /// Write to the socket. Under a deadline or an idle timeout the write ends
-    /// by the instant [`compute_step_deadline`] gives when it starts, the same
-    /// way [`LocalSocketReader`]'s read does.
+    /// by the instant [`compute_step_deadline`] gives when it starts.
+    ///
+    /// On Unix each attempt first sets the socket's send timeout to the time
+    /// left, and a timed-out attempt ([`is_io_timeout`]) is made again with
+    /// the new time left. A timeout the socket refuses leaves the attempt to
+    /// run without it: macOS refuses it on a socket whose peer has closed, and
+    /// a write there fails at once. On Windows the write runs while
+    /// `PipeStepCanceller` watches that instant.
     ///
     /// # Errors
     /// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time`
@@ -1746,14 +1733,15 @@ impl Write for LocalSocketWriter {
         let socket_stream = &self.socket_stream;
         #[cfg(unix)]
         {
-            run_socket_step_until(
-                step_deadline,
-                |remaining_duration| socket_stream.set_send_timeout(Some(remaining_duration)),
-                || {
-                    let mut socket_stream_reference = socket_stream;
-                    socket_stream_reference.write(write_bytes)
-                },
-            )
+            let mut socket_stream_reference = socket_stream;
+            loop {
+                let remaining_duration = compute_remaining_duration_until(step_deadline)?;
+                let _ = socket_stream.set_send_timeout(Some(remaining_duration));
+                match socket_stream_reference.write(write_bytes) {
+                    Err(write_error) if is_io_timeout(&write_error) => {}
+                    write_outcome => return write_outcome,
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -1768,35 +1756,6 @@ impl Write for LocalSocketWriter {
     /// Return `Ok` at once, as [`WritableSocketEnd`]'s flush does.
     fn flush(&mut self) -> io::Result<()> {
         self.socket_stream.flush()
-    }
-}
-
-/// Run `run_step` on a Unix socket so that it ends by `deadline`.
-///
-/// Each attempt first gives `set_socket_timeout` the time left. An attempt
-/// that ends in a timeout ([`is_io_timeout`]) is made again with the new time
-/// left. A timeout the socket refuses leaves the
-/// attempt to run without it: macOS refuses it on a socket whose peer has
-/// closed, and a read there hands back what the peer sent and then the end of
-/// the stream, and a write fails at once.
-///
-/// # Errors
-/// [`io::ErrorKind::TimedOut`] with the text `this step ran out of time` when
-/// less than 1 ms is left before an attempt; otherwise the attempt's own
-/// failure.
-#[cfg(unix)]
-fn run_socket_step_until<StepOutput>(
-    deadline: Instant,
-    set_socket_timeout: impl Fn(Duration) -> io::Result<()>,
-    mut run_step: impl FnMut() -> io::Result<StepOutput>,
-) -> io::Result<StepOutput> {
-    loop {
-        let remaining_duration = compute_remaining_duration_until(deadline)?;
-        let _ = set_socket_timeout(remaining_duration);
-        match run_step() {
-            Err(step_error) if is_io_timeout(&step_error) => {}
-            step_outcome => return step_outcome,
-        }
     }
 }
 
@@ -2702,8 +2661,16 @@ impl ConnectionCloser {
 /// named pipe carries no read direction to shut on its own.
 #[cfg(unix)]
 fn duplicate_unix_socket(socket_stream: &socket::Stream) -> Result<UnixStream, IpcError> {
+    get_unix_stream(socket_stream)
+        .try_clone()
+        .map_err(convert_io_error)
+}
+
+/// The Unix stream `socket_stream` holds. Unix only.
+#[cfg(unix)]
+fn get_unix_stream(socket_stream: &socket::Stream) -> &UnixStream {
     let socket::Stream::UdSocket(unix_socket) = socket_stream;
-    unix_socket.inner().try_clone().map_err(convert_io_error)
+    unix_socket.inner()
 }
 
 /// The writing half of a split [`Connection`]. Reads nothing.
@@ -3129,8 +3096,7 @@ impl Read for RawReader {
     fn read(&mut self, raw_buffer: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
         {
-            let mut socket_stream = &*self.socket_stream;
-            socket_stream.read(raw_buffer)
+            read_socket_bytes_before(get_unix_stream(&self.socket_stream), raw_buffer, None)
         }
         #[cfg(windows)]
         {

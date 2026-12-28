@@ -1,25 +1,42 @@
 //! NFSv3 protocol encoding, decoding, and call handling for a session folder.
 //!
-//! The macOS mount code in `session_folder_nfs` serves these replies over TCP.
+//! The macOS mount code in `session_folder_nfs` serves these replies on a Unix
+//! socket.
 
 use std::fs;
+use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use koshi_ipc::file_service::{
     CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
 };
 
-use crate::session_folder::{SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder::running_changes::run_without_change_wait;
+use crate::session_folder::{FoundEntry, SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder_change_threads::ChangeThreads;
 
 const RPC_VERSION: u32 = 2;
 const NFS_PROGRAM: u32 = 100_003;
 const MOUNT_PROGRAM: u32 = 100_005;
-const PORTMAP_PROGRAM: u32 = 100_000;
 const NFS_VERSION: u32 = 3;
 const MOUNT_VERSION: u32 = 3;
-const PORTMAP_VERSION: u32 = 2;
+
+/// The procedure of each program that carries nothing. The system's NFS client
+/// calls it as the system account to learn whether the server answers.
+const NULL_PROCEDURE: u32 = 0;
+
+const SYSTEM_ACCOUNT_USER_ID: u32 = 0;
+/// The NFS procedures that the system account may call: `GETATTR`, `LOOKUP`,
+/// `ACCESS` and `FSSTAT`. The macOS file event service runs as the system
+/// account and reads the attributes of each changed file with them before it
+/// tells an app about the change. No call here reads, lists or writes a file.
+const SYSTEM_ACCOUNT_PROCEDURES: [u32; 4] = [1, 3, 4, 18];
+
+/// The NFS procedures that change an entry on the server: `SETATTR`, `CREATE`,
+/// `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR` and `RENAME`.
+const CHANGE_PROCEDURES: [u32; 7] = [2, 8, 9, 10, 12, 13, 14];
 
 const NFS3_OK: u32 = 0;
 const NFS3ERR_PERM: u32 = 1;
@@ -38,26 +55,34 @@ const NFS3ERR_STALE: u32 = 70;
 const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_NOT_SYNC: u32 = 10002;
 const NFS3ERR_NOTSUPP: u32 = 10004;
+const NFS3ERR_JUKEBOX: u32 = 10008;
 
 pub(crate) const MAX_RECORD_BYTE_COUNT: usize = 4 * 1024 * 1024;
 const FILE_HANDLE_BYTES: usize = 8;
 const FSINFO_MAX_TRANSFER_BYTE_COUNT: u32 = 65536;
-const REPLAY_MARK_LIFETIME: Duration = Duration::from_secs(2);
+/// How long a rename or a delete waits for the send of the file before it
+/// answers [`NFS3ERR_JUKEBOX`], which makes the system call again after some
+/// seconds. It is shorter than the 10 seconds of the `timeo` mount option.
+pub(crate) const SEND_WAIT_LIMIT: Duration = Duration::from_secs(8);
+/// The most replay marks that stand at the same time.
 const MAX_REPLAY_MARK_COUNT: usize = 1024;
+/// The start of the name that the system's NFS client gives a deleted file
+/// that an app still holds open.
+const DELETED_OPEN_FILE_NAME_PREFIX: &str = ".nfs.";
 
 pub(crate) struct SharedServer {
     pub(crate) folder: Arc<SessionFolder>,
-    pub(crate) port: u32,
     pub(crate) write_verifier: u64,
+    pub(crate) change_threads: ChangeThreads,
     replay_marks: Mutex<Vec<StoredReplayMark>>,
 }
 
 impl SharedServer {
-    pub(crate) fn new(folder: Arc<SessionFolder>, port: u32, write_verifier: u64) -> Self {
+    pub(crate) fn new(folder: Arc<SessionFolder>, write_verifier: u64) -> Self {
         Self {
             folder,
-            port,
             write_verifier,
+            change_threads: ChangeThreads::default(),
             replay_marks: Mutex::new(Vec::new()),
         }
     }
@@ -65,83 +90,151 @@ impl SharedServer {
 
 struct StoredReplayMark {
     mark: ReplayMark,
-    added_at: Instant,
+    /// Whether the system stopped waiting for the marked call.
+    is_abandoned: bool,
 }
 
+/// One call that this process makes on its own mount to raise change events.
+/// The server answers it from what the session folder shows and sends nothing
+/// to the session machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplayMark {
-    SetattrSize {
-        entry_id: u64,
-        size: u64,
-    },
-    SetattrTimes {
-        entry_id: u64,
-        atime: Option<(u32, u32)>,
-        mtime: Option<(u32, u32)>,
-    },
-    SetattrMode {
-        entry_id: u64,
-        mode: u32,
-    },
-    Create {
-        parent_entry_id: u64,
-        entry_name: String,
-    },
+    /// Set the length of a file to the length it has.
+    SetattrSize { entry_id: u64, size: u64 },
+    /// Set the mode of an entry to the mode it has.
+    SetattrMode { entry_id: u64, mode: u32 },
+    /// Delete an entry that the session machine deleted. Until the call ends,
+    /// the entry stands under its name with `last_attributes`.
     Delete {
         parent_entry_id: u64,
         entry_name: String,
+        entry_id: u64,
+        last_attributes: FileServiceAttributes,
     },
 }
 
-fn prune_expired_replay_marks(marks: &mut Vec<StoredReplayMark>) {
-    let now = Instant::now();
-    marks.retain(|stored| now.duration_since(stored.added_at) < REPLAY_MARK_LIFETIME);
+/// What a request that equals a mark is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkedRequest {
+    /// The request of a marked call that runs.
+    Running,
+    /// The request of a marked call that the system stopped waiting for, or
+    /// the same request of an app.
+    Abandoned,
 }
 
+/// Run `replay_call`, one call on the mount, with `mark` standing until the
+/// call ends. When the system stops waiting for the server, the mark stays as
+/// [`MarkedRequest::Abandoned`], and one request takes it.
+///
+/// # Errors
+/// The error of `replay_call`.
+pub(crate) fn run_marked_call(
+    shared: &SharedServer,
+    mark: ReplayMark,
+    replay_call: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    {
+        let mut marks = lock_replay_marks(shared);
+        while marks.len() >= MAX_REPLAY_MARK_COUNT {
+            marks.remove(0);
+        }
+        marks.push(StoredReplayMark {
+            mark: mark.clone(),
+            is_abandoned: false,
+        });
+    }
+    let call_result = replay_call();
+    let is_abandoned = call_result.as_ref().is_err_and(|call_error| {
+        matches!(
+            call_error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        )
+    });
+    let mut marks = lock_replay_marks(shared);
+    if let Some(mark_index) = marks
+        .iter()
+        .position(|stored| !stored.is_abandoned && stored.mark == mark)
+    {
+        if is_abandoned {
+            marks[mark_index].is_abandoned = true;
+        } else {
+            marks.remove(mark_index);
+        }
+    }
+    call_result
+}
+
+/// Remove the mark that `matches`, and say what its request is. The mark of a
+/// running call goes before an abandoned one.
 pub(crate) fn take_replay_mark(
     shared: &SharedServer,
     matches: impl Fn(&ReplayMark) -> bool,
-) -> bool {
-    let mut marks = shared
-        .replay_marks
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner());
-    prune_expired_replay_marks(&mut marks);
-    if let Some(mark_index) = marks.iter().position(|stored| matches(&stored.mark)) {
-        marks.remove(mark_index);
-        return true;
+) -> Option<MarkedRequest> {
+    let mut marks = lock_replay_marks(shared);
+    for (is_abandoned, marked_request) in [
+        (false, MarkedRequest::Running),
+        (true, MarkedRequest::Abandoned),
+    ] {
+        let mark_index = marks
+            .iter()
+            .position(|stored| stored.is_abandoned == is_abandoned && matches(&stored.mark));
+        if let Some(mark_index) = mark_index {
+            marks.remove(mark_index);
+            return Some(marked_request);
+        }
     }
-    false
+    None
 }
 
-pub(crate) fn add_replay_mark(shared: &SharedServer, mark: ReplayMark) {
-    let mut marks = shared
-        .replay_marks
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner());
-    prune_expired_replay_marks(&mut marks);
-    if let Some(mark_index) = marks.iter().position(|stored| stored.mark == mark) {
-        marks.remove(mark_index);
-    }
-    while marks.len() >= MAX_REPLAY_MARK_COUNT {
-        marks.remove(0);
-    }
-    marks.push(StoredReplayMark {
-        mark,
-        added_at: Instant::now(),
-    });
+/// The entry of the running [`ReplayMark::Delete`] that `matches`.
+fn find_entry_in_deletion(
+    shared: &SharedServer,
+    matches: impl Fn(u64, &str, u64) -> bool,
+) -> Option<FoundEntry> {
+    lock_replay_marks(shared)
+        .iter()
+        .filter(|stored| !stored.is_abandoned)
+        .find_map(|stored| match &stored.mark {
+            ReplayMark::Delete {
+                parent_entry_id,
+                entry_name,
+                entry_id,
+                last_attributes,
+            } if matches(*parent_entry_id, entry_name, *entry_id) => Some(FoundEntry {
+                entry_id: *entry_id,
+                attributes: last_attributes.clone(),
+            }),
+            _ => None,
+        })
 }
 
-pub(crate) fn remove_replay_mark(shared: &SharedServer, mark: &ReplayMark) {
-    let mut marks = shared
-        .replay_marks
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner());
-    prune_expired_replay_marks(&mut marks);
-    marks.retain(|stored| &stored.mark != mark);
+/// Take the mark of the delete of `entry_name` in `parent_entry_id`.
+fn take_delete_mark(
+    shared: &SharedServer,
+    parent_entry_id: u64,
+    entry_name: &str,
+) -> Option<MarkedRequest> {
+    take_replay_mark(shared, |mark| {
+        matches!(
+            mark,
+            ReplayMark::Delete {
+                parent_entry_id: marked_parent_entry_id,
+                entry_name: marked_entry_name,
+                ..
+            } if *marked_parent_entry_id == parent_entry_id && marked_entry_name == entry_name
+        )
+    })
 }
 
-pub(crate) fn nfs_time_pair(modified_time_unix_ns: u64) -> (u32, u32) {
+fn lock_replay_marks(shared: &SharedServer) -> MutexGuard<'_, Vec<StoredReplayMark>> {
+    shared
+        .replay_marks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn nfs_time_pair(modified_time_unix_ns: u64) -> (u32, u32) {
     let seconds = u32::try_from(modified_time_unix_ns / 1_000_000_000).unwrap_or(u32::MAX);
     let nanoseconds = (modified_time_unix_ns % 1_000_000_000) as u32;
     (seconds, nanoseconds)
@@ -166,7 +259,37 @@ pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
     u64::from_be_bytes(verifier_bytes)
 }
 
-pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> Option<Vec<u8>> {
+/// Whether `record_bytes` is an NFS call of one of [`CHANGE_PROCEDURES`].
+pub(crate) fn is_change_call(record_bytes: &[u8]) -> bool {
+    let mut reader = XdrReader::new(record_bytes);
+    let mut header_fields = [0u32; 6];
+    for header_field in &mut header_fields {
+        let Ok(field_value) = reader.read_u32() else {
+            return false;
+        };
+        *header_field = field_value;
+    }
+    let [_transaction_id, _message_type, _rpc_version, program, _version, procedure] =
+        header_fields;
+    program == NFS_PROGRAM && CHANGE_PROCEDURES.contains(&procedure)
+}
+
+/// The reply to one request record, or `None` for a record that gets no reply:
+/// one that is no request, or that names no account. A rename, a delete and a
+/// mode change wait for the send of an edit for `send_wait_limit` at most, then
+/// answer [`NFS3ERR_JUKEBOX`]. So does a request that has to wait for a change
+/// while no change thread is free.
+///
+/// An NFS call of an account other than this one is refused, except
+/// [`NULL_PROCEDURE`], and except a call of the system account that is in
+/// [`SYSTEM_ACCOUNT_PROCEDURES`]. The mount program answers every account: the
+/// system's NFS client calls it as the system account, and its answer is the
+/// constant handle of the root folder.
+pub(crate) fn handle_rpc_record(
+    record_bytes: &[u8],
+    shared: &SharedServer,
+    send_wait_limit: Option<Duration>,
+) -> Option<Vec<u8>> {
     let mut reader = XdrReader::new(record_bytes);
     let transaction_id = reader.read_u32().ok()?;
     let message_type = reader.read_u32().ok()?;
@@ -180,16 +303,15 @@ pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> O
     let caller_user_id = read_auth_user_id(&mut reader)?;
     skip_auth(&mut reader).ok()?;
     if rpc_version != RPC_VERSION {
-        return Some(encode_reply_error(transaction_id, 1));
+        return Some(encode_reply_version_mismatch(transaction_id));
     }
-    let account_user_id = current_user_id();
-    if caller_user_id != account_user_id {
+    if program == NFS_PROGRAM && !is_procedure_allowed(procedure, caller_user_id, current_user_id())
+    {
         return Some(encode_reply_auth_error(transaction_id));
     }
     let expected_version = match program {
         NFS_PROGRAM => NFS_VERSION,
         MOUNT_PROGRAM => MOUNT_VERSION,
-        PORTMAP_PROGRAM => PORTMAP_VERSION,
         _ => {
             return Some(encode_program_unavailable(transaction_id));
         }
@@ -202,15 +324,27 @@ pub(crate) fn handle_rpc_record(record_bytes: &[u8], shared: &SharedServer) -> O
         ));
     }
     let result_bytes = match program {
-        NFS_PROGRAM => handle_nfs_call(procedure, &mut reader, shared),
-        MOUNT_PROGRAM => handle_mount_call(procedure, &mut reader, shared),
-        PORTMAP_PROGRAM => handle_portmap_call(procedure, &mut reader, shared),
+        NFS_PROGRAM => handle_nfs_call(procedure, &mut reader, shared, send_wait_limit),
+        MOUNT_PROGRAM => handle_mount_call(procedure, &mut reader),
         _ => return Some(encode_program_unavailable(transaction_id)),
     };
     match result_bytes {
         Some(result_bytes) => Some(encode_success_reply(transaction_id, &result_bytes)),
         None => Some(encode_reply_garbage_args(transaction_id)),
     }
+}
+
+/// Whether the NFS call `procedure` of the account `caller_user_id` is answered
+/// in the session folder of the account `folder_user_id`:
+///
+/// - [`NULL_PROCEDURE`] is answered for every account;
+/// - the account of the folder gets every procedure;
+/// - the system account gets [`SYSTEM_ACCOUNT_PROCEDURES`].
+fn is_procedure_allowed(procedure: u32, caller_user_id: u32, folder_user_id: u32) -> bool {
+    procedure == NULL_PROCEDURE
+        || caller_user_id == folder_user_id
+        || (caller_user_id == SYSTEM_ACCOUNT_USER_ID
+            && SYSTEM_ACCOUNT_PROCEDURES.contains(&procedure))
 }
 
 fn read_auth_user_id(reader: &mut XdrReader) -> Option<u32> {
@@ -225,9 +359,11 @@ fn read_auth_user_id(reader: &mut XdrReader) -> Option<u32> {
     body_reader.read_u32().ok()
 }
 
+/// The reply `MSG_DENIED`, `AUTH_ERROR`, `AUTH_BADCRED` (RFC 5531, section 9).
 fn encode_reply_auth_error(transaction_id: u32) -> Vec<u8> {
     let mut writer = XdrWriter::new();
     writer.write_u32(transaction_id);
+    writer.write_u32(1);
     writer.write_u32(1);
     writer.write_u32(1);
     writer.write_u32(1);
@@ -240,11 +376,16 @@ fn skip_auth(reader: &mut XdrReader) -> Result<(), ()> {
     reader.skip_padded(body_byte_count).map_err(|_| ())
 }
 
-fn encode_reply_error(transaction_id: u32, reply_stat: u32) -> Vec<u8> {
+/// The reply `MSG_DENIED`, `RPC_MISMATCH` with [`RPC_VERSION`] as the lowest and
+/// the highest version (RFC 5531, section 9).
+fn encode_reply_version_mismatch(transaction_id: u32) -> Vec<u8> {
     let mut writer = XdrWriter::new();
     writer.write_u32(transaction_id);
     writer.write_u32(1);
-    writer.write_u32(reply_stat);
+    writer.write_u32(1);
+    writer.write_u32(0);
+    writer.write_u32(RPC_VERSION);
+    writer.write_u32(RPC_VERSION);
     writer.into_bytes()
 }
 
@@ -292,46 +433,7 @@ fn encode_success_reply(transaction_id: u32, result_bytes: &[u8]) -> Vec<u8> {
     writer.into_bytes()
 }
 
-fn handle_portmap_call(
-    procedure: u32,
-    reader: &mut XdrReader,
-    shared: &SharedServer,
-) -> Option<Vec<u8>> {
-    match procedure {
-        0 => Some(Vec::new()),
-        1 | 2 => {
-            let _mapping = reader.read_u32().ok()?;
-            let _port = reader.read_u32().ok()?;
-            let mut writer = XdrWriter::new();
-            writer.write_bool(true);
-            Some(writer.into_bytes())
-        }
-        3 => {
-            let program = reader.read_u32().ok()?;
-            let version = reader.read_u32().ok()?;
-            let protocol = reader.read_u32().ok()?;
-            let _port = reader.read_u32().ok()?;
-            let is_served_service = (program == NFS_PROGRAM || program == MOUNT_PROGRAM)
-                && version == 3
-                && protocol == 6;
-            let mut writer = XdrWriter::new();
-            writer.write_u32(if is_served_service { shared.port } else { 0 });
-            Some(writer.into_bytes())
-        }
-        4 => {
-            let mut writer = XdrWriter::new();
-            writer.write_bool(false);
-            Some(writer.into_bytes())
-        }
-        _ => None,
-    }
-}
-
-fn handle_mount_call(
-    procedure: u32,
-    reader: &mut XdrReader,
-    shared: &SharedServer,
-) -> Option<Vec<u8>> {
+fn handle_mount_call(procedure: u32, reader: &mut XdrReader) -> Option<Vec<u8>> {
     match procedure {
         0 => Some(Vec::new()),
         1 => {
@@ -345,7 +447,6 @@ fn handle_mount_call(
             writer.write_fh(ROOT_ENTRY_ID);
             writer.write_u32(1);
             writer.write_u32(1);
-            let _ = shared;
             Some(writer.into_bytes())
         }
         2 => {
@@ -374,6 +475,7 @@ fn handle_nfs_call(
     procedure: u32,
     reader: &mut XdrReader,
     shared: &SharedServer,
+    send_wait_limit: Option<Duration>,
 ) -> Option<Vec<u8>> {
     let folder = &shared.folder;
     match procedure {
@@ -381,7 +483,7 @@ fn handle_nfs_call(
         1 => {
             let entry_id = reader.read_fh().ok()?;
             let mut writer = XdrWriter::new();
-            match read_attributes(folder, entry_id) {
+            match read_shown_attributes(shared, entry_id) {
                 Ok(attributes) => {
                     writer.write_u32(NFS3_OK);
                     writer.write_fattr3(entry_id, &attributes);
@@ -399,7 +501,35 @@ fn handle_nfs_call(
             } else {
                 None
             };
+            let mode_request = sattr.mode.and_then(|mode| {
+                take_replay_mark(shared, |mark| {
+                    *mark == ReplayMark::SetattrMode { entry_id, mode }
+                })
+            });
+            let size_request = sattr.size.and_then(|size| {
+                take_replay_mark(shared, |mark| {
+                    *mark == ReplayMark::SetattrSize { entry_id, size }
+                })
+            });
             let mut writer = XdrWriter::new();
+            if [mode_request, size_request].contains(&Some(MarkedRequest::Abandoned)) {
+                writer.write_u32(NFS3ERR_JUKEBOX);
+                writer.write_wcc(None, None);
+                return Some(writer.into_bytes());
+            }
+            let new_unix_mode = sattr.mode.filter(|_| mode_request.is_none());
+            let new_size = sattr.size.filter(|_| size_request.is_none());
+            let has_time_change =
+                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
+            let is_replayed_call = (mode_request.is_some() || size_request.is_some())
+                && new_unix_mode.is_none()
+                && new_size.is_none()
+                && !has_time_change
+                && !sattr.has_unsupported_attribute();
+            if is_replayed_call {
+                write_changed_attributes(&mut writer, folder, entry_id, None);
+                return Some(writer.into_bytes());
+            }
             let before_attributes = match read_attributes(folder, entry_id) {
                 Ok(attributes) => attributes,
                 Err(status) => {
@@ -421,81 +551,40 @@ fn handle_nfs_call(
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
             }
-            if let Some(new_mode) = sattr.mode {
-                let is_replayed = take_replay_mark(shared, |mark| {
-                    *mark
-                        == ReplayMark::SetattrMode {
-                            entry_id,
-                            mode: new_mode,
-                        }
-                });
-                if !is_replayed {
-                    writer.write_u32(NFS3ERR_NOTSUPP);
-                    writer.write_wcc(Some(&before_attributes), None);
-                    return Some(writer.into_bytes());
-                }
-            }
-            let has_time_change =
-                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
             if has_time_change {
-                let atime_pair = match sattr.atime {
-                    TimeSetting::ClientTime(pair) => Some(pair),
-                    _ => None,
-                };
-                let mtime_pair = match sattr.mtime {
-                    TimeSetting::ClientTime(pair) => Some(pair),
-                    _ => None,
-                };
-                let can_replay = !matches!(sattr.atime, TimeSetting::ServerTime)
-                    && !matches!(sattr.mtime, TimeSetting::ServerTime);
-                let is_replayed = can_replay
-                    && take_replay_mark(shared, |mark| {
-                        *mark
-                            == ReplayMark::SetattrTimes {
-                                entry_id,
-                                atime: atime_pair,
-                                mtime: mtime_pair,
-                            }
-                    });
-                if !is_replayed {
-                    writer.write_u32(NFS3ERR_NOTSUPP);
+                writer.write_u32(NFS3ERR_NOTSUPP);
+                writer.write_wcc(Some(&before_attributes), None);
+                return Some(writer.into_bytes());
+            }
+            if let Some(unix_mode) = new_unix_mode {
+                if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, send_wait_limit) {
+                    writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(Some(&before_attributes), None);
                     return Some(writer.into_bytes());
                 }
             }
-            if let Some(new_size) = sattr.size {
-                let is_replayed = take_replay_mark(shared, |mark| {
-                    *mark
-                        == ReplayMark::SetattrSize {
-                            entry_id,
-                            size: new_size,
-                        }
-                });
-                if !is_replayed {
-                    if let Err(error) = folder.truncate_file(entry_id, new_size) {
-                        writer.write_u32(session_folder_error_status(&error));
-                        writer.write_wcc(Some(&before_attributes), None);
-                        return Some(writer.into_bytes());
-                    }
-                }
-            }
-            match read_attributes(folder, entry_id) {
-                Ok(attributes) => {
-                    writer.write_u32(NFS3_OK);
-                    writer.write_wcc(Some(&before_attributes), Some((entry_id, &attributes)));
-                }
-                Err(status) => {
-                    writer.write_u32(status);
+            if let Some(new_size) = new_size {
+                if let Err(error) = folder.truncate_file(entry_id, new_size) {
+                    writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(Some(&before_attributes), None);
+                    return Some(writer.into_bytes());
                 }
             }
+            write_changed_attributes(&mut writer, folder, entry_id, Some(&before_attributes));
             Some(writer.into_bytes())
         }
         3 => {
             let parent_entry_id = reader.read_fh().ok()?;
             let entry_name = reader.read_string().ok()?;
             let mut writer = XdrWriter::new();
-            let lookup_result = lookup_child(folder, parent_entry_id, &entry_name);
+            let entry_in_deletion =
+                find_entry_in_deletion(shared, |deleted_parent_entry_id, deleted_name, _| {
+                    deleted_parent_entry_id == parent_entry_id && deleted_name == entry_name
+                });
+            let lookup_result = match entry_in_deletion {
+                Some(found) => Ok(found),
+                None => lookup_child(folder, parent_entry_id, &entry_name),
+            };
             match lookup_result {
                 Ok(found) => {
                     writer.write_u32(NFS3_OK);
@@ -505,7 +594,7 @@ fn handle_nfs_call(
                 }
                 Err(status) => {
                     writer.write_u32(status);
-                    writer.write_post_op_attr_for_entry(folder, parent_entry_id);
+                    writer.write_post_op_attr(parent_entry_id, None);
                 }
             }
             Some(writer.into_bytes())
@@ -514,7 +603,7 @@ fn handle_nfs_call(
             let entry_id = reader.read_fh().ok()?;
             let requested_access = reader.read_u32().ok()?;
             let mut writer = XdrWriter::new();
-            match read_attributes(folder, entry_id) {
+            match read_shown_attributes(shared, entry_id) {
                 Ok(attributes) => {
                     let allowed = allowed_access_bits(&attributes);
                     writer.write_u32(NFS3_OK);
@@ -580,8 +669,9 @@ fn handle_nfs_call(
             match folder.read_file_range(entry_id, offset, requested_byte_count, &mut output_bytes)
             {
                 Ok(()) => {
-                    let eof = offset.saturating_add(output_bytes.len() as u64)
-                        >= attributes.file_length_bytes;
+                    let output_byte_count = output_bytes.len() as u64;
+                    let eof = output_byte_count < requested_byte_count
+                        || offset.saturating_add(output_byte_count) >= attributes.file_length_bytes;
                     writer.write_u32(NFS3_OK);
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     writer.write_u32(output_bytes.len() as u32);
@@ -602,32 +692,27 @@ fn handle_nfs_call(
             let stable_how = reader.read_u32().ok()?;
             let data_bytes = reader.read_opaque().ok()?;
             let mut writer = XdrWriter::new();
-            let before_attributes = read_attributes(folder, entry_id).ok();
+            let before_attributes = read_optional_attributes(folder, entry_id);
             if stable_how > 2 {
                 writer.write_u32(NFS3ERR_INVAL);
                 writer.write_wcc(before_attributes.as_ref(), None);
                 return Some(writer.into_bytes());
             }
-            match folder.write_file_range(entry_id, offset, &data_bytes) {
+            let write_result = if stable_how == 0 {
+                folder.write_file_range(entry_id, offset, &data_bytes)
+            } else {
+                folder.write_and_sync_file_range(entry_id, offset, &data_bytes)
+            };
+            match write_result {
                 Ok(()) => {
-                    let committed_level = if stable_how == 0 { 0 } else { stable_how };
-                    if stable_how != 0 {
-                        if let Err(error) = folder.sync_file(entry_id) {
-                            writer.write_u32(session_folder_error_status(&error));
-                            writer.write_wcc(before_attributes.as_ref(), None);
-                            return Some(writer.into_bytes());
-                        }
-                    }
-                    let after_attributes = read_attributes(folder, entry_id).ok();
-                    writer.write_u32(NFS3_OK);
-                    writer.write_wcc(
+                    write_changed_attributes(
+                        &mut writer,
+                        folder,
+                        entry_id,
                         before_attributes.as_ref(),
-                        after_attributes
-                            .as_ref()
-                            .map(|attributes| (entry_id, attributes)),
                     );
                     writer.write_u32(data_bytes.len() as u32);
-                    writer.write_u32(committed_level);
+                    writer.write_u32(stable_how);
                     writer.write_u64(shared.write_verifier);
                 }
                 Err(error) => {
@@ -653,30 +738,7 @@ fn handle_nfs_call(
             };
             let unix_mode = sattr.mode.unwrap_or(0o644);
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
-            let is_replayed = take_replay_mark(shared, |mark| {
-                *mark
-                    == ReplayMark::Create {
-                        parent_entry_id,
-                        entry_name: entry_name.clone(),
-                    }
-            });
-            if is_replayed {
-                match lookup_child(folder, parent_entry_id, &entry_name) {
-                    Ok(found) => write_create_success(
-                        &mut writer,
-                        folder,
-                        parent_entry_id,
-                        parent_before.as_ref(),
-                        found.entry_id,
-                        &found.attributes,
-                    ),
-                    Err(status) => {
-                        write_create_failure(&mut writer, status, parent_before.as_ref())
-                    }
-                }
-                return Some(writer.into_bytes());
-            }
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let existing = lookup_child(folder, parent_entry_id, &entry_name);
             let mut reused_entry = None;
             match create_how {
@@ -741,7 +803,7 @@ fn handle_nfs_call(
                 },
                 _ => return None,
             }
-            if let Some(found) = reused_entry {
+            if let Some(mut found) = reused_entry {
                 if create_how == 0 {
                     if let Some(new_size) = sattr.size {
                         if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
@@ -752,23 +814,22 @@ fn handle_nfs_call(
                             );
                             return Some(writer.into_bytes());
                         }
+                        found.attributes.file_length_bytes = new_size;
                     }
                 }
-                let child_attributes =
-                    read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
                 write_create_success(
                     &mut writer,
                     folder,
                     parent_entry_id,
                     parent_before.as_ref(),
                     found.entry_id,
-                    &child_attributes,
+                    &found.attributes,
                 );
                 return Some(writer.into_bytes());
             }
             let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
             match create_result {
-                Ok(found) => {
+                Ok(mut found) => {
                     if create_how == 2 {
                         let verifier = exclusive_verifier.unwrap_or(0);
                         if folder
@@ -788,16 +849,15 @@ fn handle_nfs_call(
                             );
                             return Some(writer.into_bytes());
                         }
+                        found.attributes.file_length_bytes = new_size;
                     }
-                    let child_attributes =
-                        read_attributes(folder, found.entry_id).unwrap_or(found.attributes);
                     write_create_success(
                         &mut writer,
                         folder,
                         parent_entry_id,
                         parent_before.as_ref(),
                         found.entry_id,
-                        &child_attributes,
+                        &found.attributes,
                     );
                 }
                 Err(error) => {
@@ -816,30 +876,7 @@ fn handle_nfs_call(
             let sattr = reader.read_sattr3().ok()?;
             let unix_mode = sattr.mode.unwrap_or(0o755);
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
-            let is_replayed = take_replay_mark(shared, |mark| {
-                *mark
-                    == ReplayMark::Create {
-                        parent_entry_id,
-                        entry_name: entry_name.clone(),
-                    }
-            });
-            if is_replayed {
-                match lookup_child(folder, parent_entry_id, &entry_name) {
-                    Ok(found) => write_create_success(
-                        &mut writer,
-                        folder,
-                        parent_entry_id,
-                        parent_before.as_ref(),
-                        found.entry_id,
-                        &found.attributes,
-                    ),
-                    Err(status) => {
-                        write_create_failure(&mut writer, status, parent_before.as_ref())
-                    }
-                }
-                return Some(writer.into_bytes());
-            }
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let create_result = folder.create_folder(parent_entry_id, &entry_name, unix_mode);
             match create_result {
                 Ok(found) => write_create_success(
@@ -873,30 +910,7 @@ fn handle_nfs_call(
                 }
             };
             let mut writer = XdrWriter::new();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
-            let is_replayed = take_replay_mark(shared, |mark| {
-                *mark
-                    == ReplayMark::Create {
-                        parent_entry_id,
-                        entry_name: entry_name.clone(),
-                    }
-            });
-            if is_replayed {
-                match lookup_child(folder, parent_entry_id, &entry_name) {
-                    Ok(found) => write_create_success(
-                        &mut writer,
-                        folder,
-                        parent_entry_id,
-                        parent_before.as_ref(),
-                        found.entry_id,
-                        &found.attributes,
-                    ),
-                    Err(status) => {
-                        write_create_failure(&mut writer, status, parent_before.as_ref())
-                    }
-                }
-                return Some(writer.into_bytes());
-            }
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             let create_result = folder.create_link(parent_entry_id, &entry_name, &link_target);
             match create_result {
                 Ok(found) => write_create_success(
@@ -919,38 +933,24 @@ fn handle_nfs_call(
             let parent_entry_id = reader.read_fh().ok()?;
             let entry_name = reader.read_string().ok()?;
             let mut writer = XdrWriter::new();
-            let before_attributes = read_attributes(folder, parent_entry_id).ok();
-            let is_replayed = take_replay_mark(shared, |mark| {
-                *mark
-                    == ReplayMark::Delete {
-                        parent_entry_id,
-                        entry_name: entry_name.clone(),
-                    }
-            });
-            if is_replayed {
-                let after_attributes = read_attributes(folder, parent_entry_id).ok();
-                writer.write_u32(NFS3_OK);
-                writer.write_wcc(
-                    before_attributes.as_ref(),
-                    after_attributes
-                        .as_ref()
-                        .map(|attributes| (parent_entry_id, attributes)),
-                );
+            if let Some(marked_request) = take_delete_mark(shared, parent_entry_id, &entry_name) {
+                writer.write_u32(match marked_request {
+                    MarkedRequest::Running => NFS3_OK,
+                    MarkedRequest::Abandoned => NFS3ERR_JUKEBOX,
+                });
+                writer.write_wcc(None, None);
                 return Some(writer.into_bytes());
             }
+            let before_attributes = read_optional_attributes(folder, parent_entry_id);
             let child = lookup_child(folder, parent_entry_id, &entry_name);
             match child {
-                Ok(found) => match folder.delete_entry(found.entry_id) {
-                    Ok(()) => {
-                        let after_attributes = read_attributes(folder, parent_entry_id).ok();
-                        writer.write_u32(NFS3_OK);
-                        writer.write_wcc(
-                            before_attributes.as_ref(),
-                            after_attributes
-                                .as_ref()
-                                .map(|attributes| (parent_entry_id, attributes)),
-                        );
-                    }
+                Ok(found) => match folder.delete_entry(found.entry_id, send_wait_limit) {
+                    Ok(()) => write_changed_attributes(
+                        &mut writer,
+                        folder,
+                        parent_entry_id,
+                        before_attributes.as_ref(),
+                    ),
                     Err(error) => {
                         writer.write_u32(session_folder_error_status(&error));
                         writer.write_wcc(before_attributes.as_ref(), None);
@@ -969,15 +969,34 @@ fn handle_nfs_call(
             let new_parent_entry_id = reader.read_fh().ok()?;
             let new_entry_name = reader.read_string().ok()?;
             let mut writer = XdrWriter::new();
-            let old_before = read_attributes(folder, old_parent_entry_id).ok();
-            let new_before = read_attributes(folder, new_parent_entry_id).ok();
+            // The system renames a deleted file that an app holds open. It
+            // takes "no such entry" as the end of the delete.
+            let marked_request = new_entry_name
+                .starts_with(DELETED_OPEN_FILE_NAME_PREFIX)
+                .then(|| take_delete_mark(shared, old_parent_entry_id, &old_entry_name))
+                .flatten();
+            if let Some(marked_request) = marked_request {
+                writer.write_u32(match marked_request {
+                    MarkedRequest::Running => NFS3ERR_NOENT,
+                    MarkedRequest::Abandoned => NFS3ERR_JUKEBOX,
+                });
+                writer.write_wcc(None, None);
+                writer.write_wcc(None, None);
+                return Some(writer.into_bytes());
+            }
+            let old_before = read_optional_attributes(folder, old_parent_entry_id);
+            let new_before = read_optional_attributes(folder, new_parent_entry_id);
             match lookup_child(folder, old_parent_entry_id, &old_entry_name) {
                 Ok(found) => {
-                    match folder.rename_entry(found.entry_id, new_parent_entry_id, &new_entry_name)
-                    {
+                    match folder.rename_entry(
+                        found.entry_id,
+                        new_parent_entry_id,
+                        &new_entry_name,
+                        send_wait_limit,
+                    ) {
                         Ok(_) => {
-                            let old_after = read_attributes(folder, old_parent_entry_id).ok();
-                            let new_after = read_attributes(folder, new_parent_entry_id).ok();
+                            let old_after = read_optional_attributes(folder, old_parent_entry_id);
+                            let new_after = read_optional_attributes(folder, new_parent_entry_id);
                             writer.write_u32(NFS3_OK);
                             writer.write_wcc(
                                 old_before.as_ref(),
@@ -1012,8 +1031,8 @@ fn handle_nfs_call(
             let parent_entry_id = reader.read_fh().ok()?;
             let _entry_name = reader.read_string().ok()?;
             let mut writer = XdrWriter::new();
-            let file_attributes = read_attributes(folder, file_entry_id).ok();
-            let parent_before = read_attributes(folder, parent_entry_id).ok();
+            let file_attributes = read_optional_attributes(folder, file_entry_id);
+            let parent_before = read_optional_attributes(folder, parent_entry_id);
             writer.write_u32(NFS3ERR_NOTSUPP);
             writer.write_post_op_attr(file_entry_id, file_attributes.as_ref());
             writer.write_wcc(parent_before.as_ref(), None);
@@ -1066,7 +1085,7 @@ fn handle_nfs_call(
             writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
             writer.write_u64(0);
             let mut used_bytes = 0usize;
-            let mut wrote_entry = false;
+            let mut has_written_entry = false;
             let mut is_eof = true;
             for (entry_id, entry_name, attributes) in directory_entries {
                 if entry_id <= cookie {
@@ -1074,12 +1093,12 @@ fn handle_nfs_call(
                 }
                 let entry_byte_count =
                     24 + padded_length(entry_name.len()) + if is_plus { 24 + 128 } else { 0 };
-                if wrote_entry && used_bytes + entry_byte_count > count {
+                if has_written_entry && used_bytes + entry_byte_count > count {
                     is_eof = false;
                     break;
                 }
                 used_bytes += entry_byte_count;
-                wrote_entry = true;
+                has_written_entry = true;
                 writer.write_bool(true);
                 writer.write_u64(entry_id);
                 writer.write_string(&entry_name);
@@ -1170,17 +1189,10 @@ fn handle_nfs_call(
             let _count = reader.read_u32().ok()?;
             let mut writer = XdrWriter::new();
             match folder.sync_file(entry_id) {
-                Ok(()) => match read_attributes(folder, entry_id) {
-                    Ok(attributes) => {
-                        writer.write_u32(NFS3_OK);
-                        writer.write_wcc(None, Some((entry_id, &attributes)));
-                        writer.write_u64(shared.write_verifier);
-                    }
-                    Err(status) => {
-                        writer.write_u32(status);
-                        writer.write_wcc(None, None);
-                    }
-                },
+                Ok(()) => {
+                    write_changed_attributes(&mut writer, folder, entry_id, None);
+                    writer.write_u64(shared.write_verifier);
+                }
                 Err(error) => {
                     writer.write_u32(session_folder_error_status(&error));
                     writer.write_wcc(None, None);
@@ -1200,7 +1212,7 @@ fn write_create_success(
     entry_id: u64,
     child_attributes: &FileServiceAttributes,
 ) {
-    let parent_after = read_attributes(folder, parent_entry_id).ok();
+    let parent_after = read_optional_attributes(folder, parent_entry_id);
     writer.write_u32(NFS3_OK);
     writer.write_post_op_fh(Some(entry_id));
     writer.write_post_op_attr(entry_id, Some(child_attributes));
@@ -1227,11 +1239,53 @@ fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceA
         .map_err(|error| session_folder_error_status(&error))
 }
 
+/// The attributes of `entry_id` that a reply can leave out. This read waits for
+/// no change of an entry, and its request does not run again for it. `None` for
+/// an entry that a running change moves, and for one that does not read.
+fn read_optional_attributes(
+    folder: &SessionFolder,
+    entry_id: u64,
+) -> Option<FileServiceAttributes> {
+    run_without_change_wait(|| folder.read_entry_attributes(entry_id))?.ok()
+}
+
+/// Write `NFS3_OK` for a change of `entry_id` that took place, with the
+/// attributes before it and the present ones.
+fn write_changed_attributes(
+    writer: &mut XdrWriter,
+    folder: &SessionFolder,
+    entry_id: u64,
+    before_attributes: Option<&FileServiceAttributes>,
+) {
+    let after_attributes = read_optional_attributes(folder, entry_id);
+    writer.write_u32(NFS3_OK);
+    writer.write_wcc(
+        before_attributes,
+        after_attributes
+            .as_ref()
+            .map(|attributes| (entry_id, attributes)),
+    );
+}
+
+/// The attributes of `entry_id` as the system sees them: the last ones of an
+/// entry in deletion, and the present ones of every other entry.
+fn read_shown_attributes(
+    shared: &SharedServer,
+    entry_id: u64,
+) -> Result<FileServiceAttributes, u32> {
+    match find_entry_in_deletion(shared, |_, _, deleted_entry_id| {
+        deleted_entry_id == entry_id
+    }) {
+        Some(found) => Ok(found.attributes),
+        None => read_attributes(&shared.folder, entry_id),
+    }
+}
+
 fn lookup_child(
     folder: &SessionFolder,
     parent_entry_id: u64,
     entry_name: &str,
-) -> Result<crate::session_folder::FoundEntry, u32> {
+) -> Result<FoundEntry, u32> {
     if entry_name.is_empty() || entry_name.contains('/') || entry_name.contains('\0') {
         return Err(NFS3ERR_INVAL);
     }
@@ -1240,7 +1294,7 @@ fn lookup_child(
     }
     if entry_name == "." {
         let attributes = read_attributes(folder, parent_entry_id)?;
-        return Ok(crate::session_folder::FoundEntry {
+        return Ok(FoundEntry {
             entry_id: parent_entry_id,
             attributes,
         });
@@ -1250,7 +1304,7 @@ fn lookup_child(
             .parent_entry_id(parent_entry_id)
             .unwrap_or(ROOT_ENTRY_ID);
         let attributes = read_attributes(folder, parent_id)?;
-        return Ok(crate::session_folder::FoundEntry {
+        return Ok(FoundEntry {
             entry_id: parent_id,
             attributes,
         });
@@ -1269,8 +1323,12 @@ fn session_folder_error_status(error: &SessionFolderError) -> u32 {
         | SessionFolderError::StateFolder(_)
         | SessionFolderError::MalformedAnswer { .. }
         | SessionFolderError::OutboxEntryNotFound
-        | SessionFolderError::OutboxEntrySending
+        | SessionFolderError::AnswerNotOffered
+        | SessionFolderError::EditChanged
+        | SessionFolderError::EditInUse
+        | SessionFolderError::EditIncomplete
         | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,
+        SessionFolderError::OutboxEntrySending => NFS3ERR_JUKEBOX,
         SessionFolderError::Unreachable => NFS3ERR_IO,
         SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
         SessionFolderError::NoSpaceOnViewerDisk => NFS3ERR_NOSPC,
@@ -1299,7 +1357,7 @@ fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
         FileServiceRefusal::InvalidWrittenRanges => NFS3ERR_INVAL,
         FileServiceRefusal::LinkTargetNotContained => NFS3ERR_INVAL,
         FileServiceRefusal::PermissionDenied => NFS3ERR_PERM,
-        FileServiceRefusal::IoError { .. } => NFS3ERR_IO,
+        FileServiceRefusal::TooManyEntries | FileServiceRefusal::IoError { .. } => NFS3ERR_IO,
     }
 }
 
@@ -1603,10 +1661,10 @@ impl XdrWriter {
     }
 
     fn write_post_op_attr_for_entry(&mut self, folder: &SessionFolder, entry_id: u64) {
-        match read_attributes(folder, entry_id) {
-            Ok(attributes) => self.write_post_op_attr(entry_id, Some(&attributes)),
-            Err(_) => self.write_post_op_attr(entry_id, None),
-        }
+        self.write_post_op_attr(
+            entry_id,
+            read_optional_attributes(folder, entry_id).as_ref(),
+        );
     }
 
     fn write_wcc(

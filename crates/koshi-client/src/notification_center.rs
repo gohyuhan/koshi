@@ -19,13 +19,13 @@ use koshi_core::constant::compute_frame_interval;
 use koshi_core::ids::{PaneId, SessionId};
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_core::notification::{
-    NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity,
+    NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity, WaitingEditQuestion,
 };
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
     find_notification_card_at, find_notification_card_row_range, CardButton,
-    NotificationCenterLayout, QuestionAnswer, QuestionKind, ToastControl,
+    NotificationCenterLayout, QuestionAnswer, QuestionKind, ToastControl, WaitingEditChoice,
 };
 use koshi_renderer::snapshot::{
     CommittedRegions, DrawnNotifications, FrameLayout, LinkStatus, MouseFrame, NotificationButton,
@@ -285,8 +285,9 @@ impl Client {
     }
 
     /// Give the first answer of the question the selected card of the open
-    /// center asks with `is_accepting`, and its last answer otherwise
-    /// ([`QuestionKind::list_answers`]), remove the card's entry, and bring the
+    /// center asks ([`QuestionKind::list_answers`]) with `is_accepting`, and
+    /// [`QuestionKind::get_declining_answer`] otherwise. Neither deletes a
+    /// waiting edit. Then remove the card's entry, and bring the
     /// card selected next into view as `mouse_frame`, the frame this viewer
     /// last painted, lays out the center. Does nothing while the center is
     /// not open, selects no card, or selects a card that asks nothing.
@@ -308,14 +309,13 @@ impl Client {
         else {
             return;
         };
-        let question_answers = question_kind.list_answers();
         let chosen_answer = if is_accepting {
-            question_answers.first()
+            question_kind.list_answers().first().copied()
         } else {
-            question_answers.last()
+            question_kind.get_declining_answer()
         };
         if let Some(chosen_answer) = chosen_answer {
-            self.answer_question_entry(selected_notification_id, *chosen_answer);
+            self.answer_question_entry(selected_notification_id, chosen_answer);
             self.reveal_selected_notification(mouse_frame);
         }
     }
@@ -330,7 +330,7 @@ impl Client {
     ///
     /// Example: `p3 on desk asks to read your clipboard, and koshi could not ask
     /// you: 255 questions wait in this terminal`.
-    fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
+    pub(crate) fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
         self.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
@@ -569,6 +569,45 @@ impl Client {
         self.answered_should_open_clicked_file.take()
     }
 
+    /// Post `text`, arriving at `created_at`, as `waiting_edit_question` about
+    /// the waiting edit `entry_number` of the session folder. It takes the
+    /// place of an earlier question about that edit. The entry queues a toast
+    /// preview while toasts are on and the center is closed.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// other entries ask a question.
+    #[must_use]
+    pub(crate) fn post_waiting_edit_notification(
+        &mut self,
+        text: &str,
+        entry_number: u64,
+        waiting_edit_question: WaitingEditQuestion,
+        created_at: SystemTime,
+    ) -> bool {
+        self.remove_waiting_edit_notification(entry_number);
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_waiting_edit_entry(
+            text,
+            entry_number,
+            waiting_edit_question,
+            created_at,
+            should_show_toasts,
+        )
+    }
+
+    /// Remove the entry that asks about the waiting edit `entry_number`.
+    pub(crate) fn remove_waiting_edit_notification(&mut self, entry_number: u64) {
+        self.notification_history
+            .remove_waiting_edit_entry(entry_number);
+    }
+
+    /// Take the answers to waiting edits queued since the last take, oldest
+    /// first: the entry number of the edit and the choice.
+    pub(crate) fn take_waiting_edit_answers(&mut self) -> Vec<(u64, WaitingEditChoice)> {
+        std::mem::take(&mut self.queued_waiting_edit_answers)
+    }
+
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
@@ -578,8 +617,9 @@ impl Client {
     /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
     /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
     /// a clipboard read answer. `AllowRemoteActions` and `DenyRemoteActions`
-    /// answer whether the server may act on this machine. An answer that the
-    /// entry's question does not offer does nothing.
+    /// answer whether the server may act on this machine. `WaitingEdit` queues
+    /// an answer to a waiting edit. An answer that the entry's question does not
+    /// offer does nothing.
     fn answer_question_entry(
         &mut self,
         notification_id: NotificationId,
@@ -638,6 +678,10 @@ impl Client {
                 self.answer_remote_action_entry(notification_id, false);
                 return;
             }
+            QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
+                self.answer_waiting_edit_entry(notification_id, waiting_edit_choice);
+                return;
+            }
         };
         if self
             .notification_history
@@ -678,6 +722,26 @@ impl Client {
             return;
         }
         self.answered_can_server_act_on_viewer = Some(can_server_act_on_viewer);
+        self.notification_history
+            .dismiss_merged_entry(notification_id);
+    }
+
+    /// Queue `waiting_edit_choice` for the waiting edit the entry
+    /// `notification_id` asks about, and remove the entry. Does nothing for an
+    /// entry about anything else.
+    fn answer_waiting_edit_entry(
+        &mut self,
+        notification_id: NotificationId,
+        waiting_edit_choice: WaitingEditChoice,
+    ) {
+        let Some(entry_number) = self
+            .notification_history
+            .find_entry_waiting_edit_number(notification_id)
+        else {
+            return;
+        };
+        self.queued_waiting_edit_answers
+            .push((entry_number, waiting_edit_choice));
         self.notification_history
             .dismiss_merged_entry(notification_id);
     }

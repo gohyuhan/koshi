@@ -1,14 +1,35 @@
 //! The router's session folder mounts.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::collections::{BTreeMap, HashSet};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, SyncSender};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::{Arc, OnceLock};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::router::RouterResult;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use koshi_ipc::session_folder::{
+    compute_fnv1a_64_hex, SessionFolderChange, SessionFolderEvent, WaitingEdit, WaitingEditAnswer,
+    WaitingEditOutcome, WaitingEditsChange,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use koshi_ipc::transport::ConnectionCloser;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::router::RouterEvent;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::session_folder::{
+    build_waiting_edits, OutboxChange, SaveRefusalReason, SessionFolder, SessionFolderError,
+    SessionFolderSignal, SessionFolderSignalListener,
+};
 
 /// One mounted session folder carried to the next router process.
 pub struct CarriedSessionFolderExport {
@@ -35,7 +56,19 @@ struct MountedFolderRecord {
     /// with no identity.
     server_addresses: Vec<String>,
     saved_server_name: Option<String>,
+    /// The waiting edits at mount time, with the change of each signal since.
+    waiting_edit_by_entry_number: BTreeMap<u64, WaitingEdit>,
     mounted_folder: crate::session_folder_mount::MountedSessionFolder,
+}
+
+/// One terminal that follows the session folder of one server.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct FolderFollower {
+    follower_number: u64,
+    server_identity: String,
+    change_sender: SyncSender<SessionFolderChange>,
+    /// Closes the follower's connection.
+    connection_closer: ConnectionCloser,
 }
 
 /// The router's session folder service.
@@ -49,6 +82,16 @@ pub struct SessionFolderService {
     /// Close requests waiting for a folder open in progress, by mount name.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     close_waiters_by_server_name: std::collections::HashMap<String, Vec<Sender<RouterResult>>>,
+    /// The terminals that follow a folder, mounted or not. Their count for a
+    /// server is the count of terminals attached to it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    folder_followers: Vec<FolderFollower>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    next_follower_number: u64,
+    /// Set once the mounts that an earlier router left are detached. `None`
+    /// when this router detaches none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stale_mounts_detached: Option<Arc<OnceLock<()>>>,
 }
 
 /// What opening a saved server's session folder does next.
@@ -69,6 +112,9 @@ pub struct PreparedFolderMount {
     pub server_identity: String,
     /// The saved server whose folder opens.
     pub saved_server: koshi_ipc::remote_servers::SavedServer,
+    /// Set once the mounts that an earlier router left are detached. The mount
+    /// waits for it.
+    stale_mounts_detached: Option<Arc<OnceLock<()>>>,
 }
 
 impl SessionFolderService {
@@ -103,6 +149,7 @@ impl SessionFolderService {
                 mount_key,
                 server_identity,
                 saved_server,
+                stale_mounts_detached: self.stale_mounts_detached.clone(),
             })))
         }
     }
@@ -127,16 +174,272 @@ impl SessionFolderService {
             .mount_identity()
             .map(|mount_identity| mount_identity.mount_key.clone())
             .unwrap_or(mount_key.clone());
+        let waiting_edit_by_entry_number = build_waiting_edits(
+            mounted_folder.session_folder.list_outbox_entries(),
+            &resolve_copy_label(),
+        )
+        .into_iter()
+        .map(|waiting_edit| (waiting_edit.entry_number, waiting_edit))
+        .collect();
         self.mounted_folder_by_mount_key.insert(
             mount_key,
             MountedFolderRecord {
                 mount_key: record_mount_key,
-                server_identity,
+                server_identity: server_identity.clone(),
                 server_addresses,
                 saved_server_name,
+                waiting_edit_by_entry_number,
                 mounted_folder,
             },
         );
+        self.update_attached_terminal_count(&server_identity, Instant::now());
+        self.send_whole_folder_state(&server_identity, None);
+    }
+
+    /// Add a terminal that follows the folder of `server_reference`, and send
+    /// it the folder's state. `connection_closer` closes the connection of the
+    /// terminal, and is used once the terminal leaves its queue full. Returns
+    /// the number that
+    /// [`remove_folder_follower`](Self::remove_folder_follower) takes.
+    ///
+    /// # Errors
+    /// The text of a saved server that is not found.
+    pub fn add_folder_follower(
+        &mut self,
+        data_directory: &Path,
+        server_reference: &str,
+        change_sender: SyncSender<SessionFolderChange>,
+        connection_closer: ConnectionCloser,
+        now: Instant,
+    ) -> Result<u64, String> {
+        let server_store = load_server_store(data_directory)?;
+        let saved_server = saved_server_for_reference(&server_store, server_reference)?;
+        let server_identity = server_identity_of_saved_server(&saved_server);
+        let follower_number = self.next_follower_number;
+        self.next_follower_number += 1;
+        let whole_list_change = self.list_every_waiting_edit(&server_identity);
+        let _ = change_sender.try_send(self.build_folder_change(
+            &server_identity,
+            whole_list_change,
+            None,
+        ));
+        self.folder_followers.push(FolderFollower {
+            follower_number,
+            server_identity: server_identity.clone(),
+            change_sender,
+            connection_closer,
+        });
+        self.update_attached_terminal_count(&server_identity, now);
+        Ok(follower_number)
+    }
+
+    /// Remove the follower `follower_number`. An unknown number changes nothing.
+    pub fn remove_folder_follower(&mut self, follower_number: u64, now: Instant) {
+        let Some(follower_index) = self
+            .folder_followers
+            .iter()
+            .position(|folder_follower| folder_follower.follower_number == follower_number)
+        else {
+            return;
+        };
+        let folder_follower = self.folder_followers.remove(follower_index);
+        self.update_attached_terminal_count(&folder_follower.server_identity, now);
+    }
+
+    /// The mounted folder of the server `server_identity`.
+    fn find_mounted_folder(&self, server_identity: &str) -> Option<&MountedFolderRecord> {
+        self.mounted_folder_by_mount_key
+            .values()
+            .find(|mounted_folder_record| mounted_folder_record.server_identity == server_identity)
+    }
+
+    /// Give the mounted folder of `server_identity` the count of its
+    /// followers.
+    fn update_attached_terminal_count(&self, server_identity: &str, now: Instant) {
+        let attached_terminal_count = self
+            .folder_followers
+            .iter()
+            .filter(|folder_follower| folder_follower.server_identity == server_identity)
+            .count();
+        if let Some(mounted_folder_record) = self.find_mounted_folder(server_identity) {
+            mounted_folder_record
+                .mounted_folder
+                .session_folder
+                .set_attached_terminal_count(attached_terminal_count, now);
+        }
+    }
+
+    /// Every waiting edit of the folder of `server_identity`, and none for a
+    /// folder that is not mounted.
+    fn list_every_waiting_edit(&self, server_identity: &str) -> WaitingEditsChange {
+        WaitingEditsChange::Every {
+            waiting_edits: self
+                .find_mounted_folder(server_identity)
+                .map(|mounted_folder_record| {
+                    mounted_folder_record
+                        .waiting_edit_by_entry_number
+                        .values()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The change `waiting_edits_change` of the folder of `server_identity`,
+    /// with the rest of the folder's state and `folder_event`.
+    fn build_folder_change(
+        &self,
+        server_identity: &str,
+        waiting_edits_change: WaitingEditsChange,
+        folder_event: Option<SessionFolderEvent>,
+    ) -> SessionFolderChange {
+        match self.find_mounted_folder(server_identity) {
+            Some(mounted_folder_record) => {
+                let mounted_folder = &mounted_folder_record.mounted_folder;
+                SessionFolderChange {
+                    mount_path: Some(mounted_folder.mount_path.clone()),
+                    waiting_edits_change,
+                    is_server_reachable: mounted_folder.session_folder.is_server_reachable(),
+                    folder_event,
+                }
+            }
+            None => SessionFolderChange {
+                mount_path: None,
+                waiting_edits_change,
+                is_server_reachable: true,
+                folder_event,
+            },
+        }
+    }
+
+    /// Send every waiting edit of the folder of `server_identity`, with the rest
+    /// of its state and `folder_event`, to each of its followers.
+    fn send_whole_folder_state(
+        &mut self,
+        server_identity: &str,
+        folder_event: Option<SessionFolderEvent>,
+    ) {
+        let whole_list_change = self.list_every_waiting_edit(server_identity);
+        self.send_folder_change(server_identity, whole_list_change, folder_event);
+    }
+
+    /// Send the change that [`build_folder_change`](Self::build_folder_change)
+    /// gives to each follower of the folder of `server_identity`. A follower
+    /// whose queue is full is removed, and its connection is closed.
+    fn send_folder_change(
+        &mut self,
+        server_identity: &str,
+        waiting_edits_change: WaitingEditsChange,
+        folder_event: Option<SessionFolderEvent>,
+    ) {
+        let has_follower = self
+            .folder_followers
+            .iter()
+            .any(|folder_follower| folder_follower.server_identity == server_identity);
+        if !has_follower {
+            return;
+        }
+        let folder_change =
+            self.build_folder_change(server_identity, waiting_edits_change, folder_event);
+        self.folder_followers.retain(|folder_follower| {
+            if folder_follower.server_identity != server_identity {
+                return true;
+            }
+            let has_taken_change = folder_follower
+                .change_sender
+                .try_send(folder_change.clone())
+                .is_ok();
+            if !has_taken_change {
+                folder_follower.connection_closer.close();
+            }
+            has_taken_change
+        });
+        self.update_attached_terminal_count(server_identity, Instant::now());
+    }
+
+    /// Take `session_folder_signal` of the folder of `server_identity`: tell
+    /// each follower, and unmount the folder by force when desk refused its
+    /// grant. A signal of a folder that is not mounted changes nothing.
+    pub fn apply_folder_signal(
+        &mut self,
+        server_identity: &str,
+        session_folder_signal: SessionFolderSignal,
+    ) {
+        let Some(mounted_folder_record) = self
+            .mounted_folder_by_mount_key
+            .values_mut()
+            .find(|mounted_folder_record| mounted_folder_record.server_identity == server_identity)
+        else {
+            return;
+        };
+        match session_folder_signal {
+            SessionFolderSignal::OutboxChanged { outbox_change } => {
+                let waiting_edits_change = match outbox_change {
+                    OutboxChange::EntriesChanged { outbox_entries } => {
+                        WaitingEditsChange::Changed {
+                            waiting_edits: build_waiting_edits(
+                                outbox_entries,
+                                &resolve_copy_label(),
+                            ),
+                        }
+                    }
+                    OutboxChange::EntryRemoved { entry_number } => {
+                        WaitingEditsChange::Removed { entry_number }
+                    }
+                };
+                waiting_edits_change
+                    .clone()
+                    .apply_to(&mut mounted_folder_record.waiting_edit_by_entry_number);
+                self.send_folder_change(server_identity, waiting_edits_change, None);
+            }
+            SessionFolderSignal::ReachabilityChanged => {
+                self.send_folder_change(server_identity, WaitingEditsChange::Unchanged, None);
+            }
+            SessionFolderSignal::EditSaved { path_names } => self.send_folder_change(
+                server_identity,
+                WaitingEditsChange::Unchanged,
+                Some(SessionFolderEvent::EditSaved { path_names }),
+            ),
+            SessionFolderSignal::GrantRefused => {
+                let session_folder =
+                    Arc::clone(&mounted_folder_record.mounted_folder.session_folder);
+                let mount_key = mounted_folder_record.mount_key.clone();
+                if !session_folder.has_refused_grant() {
+                    return;
+                }
+                if let Err(unmount_error) = self.unmount_folder(&mount_key, true) {
+                    tracing::warn!(%unmount_error, "a session folder with a refused grant did not end cleanly");
+                }
+                let waiting_edit_count = session_folder.list_outbox_entries().len();
+                self.send_whole_folder_state(
+                    server_identity,
+                    Some(SessionFolderEvent::GrantEnded { waiting_edit_count }),
+                );
+            }
+        }
+    }
+
+    /// The mounted folder of `server_reference`, for a thread that applies an
+    /// answer to one of its waiting edits.
+    ///
+    /// # Errors
+    /// The text of a saved server that is not found, and of a folder that is
+    /// not mounted.
+    pub fn find_answered_folder(
+        &self,
+        data_directory: &Path,
+        server_reference: &str,
+    ) -> Result<Arc<SessionFolder>, String> {
+        let server_store = load_server_store(data_directory)?;
+        let saved_server = saved_server_for_reference(&server_store, server_reference)?;
+        self.find_mounted_folder(&server_identity_of_saved_server(&saved_server))
+            .map(|mounted_folder_record| {
+                Arc::clone(&mounted_folder_record.mounted_folder.session_folder)
+            })
+            .ok_or_else(|| {
+                format!("the session folder of {server_reference} is closed; attach again")
+            })
     }
 
     /// Add `response_sender` to the open requests waiting under `mount_key`.
@@ -256,9 +559,7 @@ impl SessionFolderService {
                     .server_identity
                     .strip_prefix("certificate:")
                     .map(|certificate_fingerprint| {
-                        crate::file_service::write_journal::compute_fnv1a_64_hex(
-                            certificate_fingerprint.as_bytes(),
-                        )
+                        compute_fnv1a_64_hex(certificate_fingerprint.as_bytes())
                     })
                     .unwrap_or_default();
                 Some(CarriedSessionFolderExport {
@@ -280,50 +581,49 @@ impl SessionFolderService {
     }
 
     /// Rebuild mounted folders from descriptors carried by the previous router.
+    /// Each folder sends its signals to `router_events_sender`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn restore_carried_session_folders(
+    pub(crate) fn restore_carried_session_folders(
         &mut self,
         data_directory: &Path,
         carried_session_folders: Vec<CarriedSessionFolder>,
+        router_events_sender: &Sender<RouterEvent>,
     ) {
         for carried_session_folder in carried_session_folders {
-            let restore_result =
-                self.restore_carried_session_folder(data_directory, carried_session_folder);
+            let restore_result = self.restore_carried_session_folder(
+                data_directory,
+                carried_session_folder,
+                router_events_sender,
+            );
             if let Err(restore_error) = restore_result {
                 tracing::warn!(%restore_error, "a carried session folder could not be restored");
             }
         }
-        #[cfg(target_os = "macos")]
-        self.detach_stale_session_folder_mounts();
+        self.start_stale_mount_detach();
     }
 
-    #[cfg(target_os = "macos")]
-    fn detach_stale_session_folder_mounts(&self) {
-        let restored_mount_paths: std::collections::HashSet<PathBuf> = self
+    /// Start a thread that detaches each session folder mount that no mounted
+    /// folder of this router serves, as [`detach_stale_session_folder_mounts`]
+    /// states. Each folder that opens from here on waits for it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn start_stale_mount_detach(&mut self) {
+        let served_mount_paths: HashSet<PathBuf> = self
             .mounted_folder_by_mount_key
             .values()
             .map(|record| record.mounted_folder.mount_path.clone())
             .collect();
-        let mounted_session_folder_paths =
-            match crate::session_folder_mount::list_mounted_session_folder_paths() {
-                Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
-                Err(list_error) => {
-                    tracing::warn!(%list_error, "the session folder mounts could not be listed");
-                    return;
-                }
-            };
-        for mount_path in mounted_session_folder_paths {
-            if restored_mount_paths.contains(&mount_path) {
-                continue;
-            }
-            if let Err(unmount_error) =
-                crate::session_folder_mount::unmount_carried_mount(&mount_path)
-            {
-                tracing::warn!(
-                    %unmount_error,
-                    mount_path = %mount_path.display(),
-                    "a stale session folder mount could not be detached"
-                );
+        let stale_mounts_detached = Arc::new(OnceLock::new());
+        let thread_detached = Arc::clone(&stale_mounts_detached);
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-session-folder-detach".to_string())
+            .spawn(move || {
+                detach_stale_session_folder_mounts(&served_mount_paths);
+                let _ = thread_detached.set(());
+            });
+        match spawn_result {
+            Ok(_) => self.stale_mounts_detached = Some(stale_mounts_detached),
+            Err(spawn_error) => {
+                tracing::warn!(%spawn_error, "stale session folder mounts were not detached");
             }
         }
     }
@@ -333,6 +633,7 @@ impl SessionFolderService {
         &mut self,
         data_directory: &Path,
         carried_session_folder: CarriedSessionFolder,
+        router_events_sender: &Sender<RouterEvent>,
     ) -> Result<(), String> {
         use std::os::fd::{FromRawFd, OwnedFd};
         let carried_listener: Option<OwnedFd> = match carried_session_folder.carried_socket {
@@ -383,22 +684,21 @@ impl SessionFolderService {
                 },
             )?;
         }
-        let session_folder = std::sync::Arc::new(
+        let session_folder = Arc::new(
             crate::session_folder::SessionFolder::open_resumed_with_idle_minutes(
                 data_directory,
                 &saved_server,
                 carried_session_folder.idle_minutes,
             )
-            .map_err(|open_error| format!("the session folder could not open: {open_error:?}"))?,
+            .map_err(|open_error| format!("the session folder could not open: {open_error}"))?,
         );
-        let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
-        session_folder.set_watch_record_sender(watch_record_sender);
+        session_folder.set_signal_listener(build_signal_listener(
+            router_events_sender,
+            server_identity_of_saved_server(&saved_server),
+        ));
         #[cfg(target_os = "linux")]
-        let mounted_folder_result = crate::session_folder_mount::mount_session_folder(
-            session_folder,
-            mount_path,
-            watch_record_receiver,
-        );
+        let mounted_folder_result =
+            crate::session_folder_mount::mount_session_folder(session_folder, mount_path);
         #[cfg(target_os = "macos")]
         let mounted_folder_result = match carried_listener {
             Some(listener_descriptor) => {
@@ -406,14 +706,9 @@ impl SessionFolderService {
                     session_folder,
                     mount_path,
                     listener_descriptor,
-                    watch_record_receiver,
                 )
             }
-            None => crate::session_folder_mount::mount_session_folder(
-                session_folder,
-                mount_path,
-                watch_record_receiver,
-            ),
+            None => crate::session_folder_mount::mount_session_folder(session_folder, mount_path),
         };
         let mut mounted_folder = mounted_folder_result
             .map_err(|mount_error| format!("the session folder could not mount: {mount_error}"))?;
@@ -429,7 +724,7 @@ impl SessionFolderService {
 
     /// Unmount every mounted folder whose idle deadline passed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn unmount_idle_folders(&mut self, now: std::time::Instant) {
+    pub fn unmount_idle_folders(&mut self, now: Instant) {
         let idle_mount_keys: Vec<String> = self
             .mounted_folder_by_mount_key
             .iter()
@@ -442,7 +737,7 @@ impl SessionFolderService {
             .map(|(mount_key, _)| mount_key.clone())
             .collect();
         for mount_key in idle_mount_keys {
-            if let Err(unmount_error) = self.close_folder_with_mount_key(&mount_key) {
+            if let Err(unmount_error) = self.unmount_folder(&mount_key, false) {
                 tracing::warn!(%unmount_error, "a session folder could not unmount when idle");
             }
         }
@@ -456,7 +751,7 @@ impl SessionFolderService {
 
     /// The earliest idle-unmount deadline of a mounted folder.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn next_idle_unmount_at(&self) -> Option<std::time::Instant> {
+    pub fn next_idle_unmount_at(&self) -> Option<Instant> {
         self.mounted_folder_by_mount_key
             .values()
             .filter_map(|mounted_folder_record| {
@@ -468,43 +763,164 @@ impl SessionFolderService {
             .min()
     }
 
-    /// Unmount the folder registered under `mount_key`.
+    /// Unmount the folder registered under `mount_key`, and tell its followers.
+    /// An app that holds a file of the folder makes the system refuse the
+    /// unmount, unless `is_forced`. Every write that an app did not finish
+    /// moves to the outbox. An unknown `mount_key` changes nothing.
+    ///
+    /// # Errors
+    /// The text of an unmount the system refused, which leaves the folder
+    /// mounted, and of state that could not be removed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn close_folder_with_mount_key(&mut self, mount_key: &str) -> Result<(), String> {
+    pub fn unmount_folder(&mut self, mount_key: &str, is_forced: bool) -> Result<(), String> {
+        let Some(mut mounted_folder_record) = self.mounted_folder_by_mount_key.remove(mount_key)
+        else {
+            return Ok(());
+        };
+        if let Err(unmount_error) = mounted_folder_record
+            .mounted_folder
+            .unmount_with_system_command(is_forced)
         {
-            let Some(mut mounted_folder_record) =
-                self.mounted_folder_by_mount_key.remove(mount_key)
-            else {
-                return Ok(());
-            };
-            if let Err(unmount_error) = mounted_folder_record
-                .mounted_folder
-                .unmount_with_system_command(false)
-            {
+            if !is_forced {
                 mounted_folder_record
                     .mounted_folder
                     .session_folder
-                    .note_idle_unmount_refused(std::time::Instant::now());
+                    .note_idle_unmount_refused(Instant::now());
                 self.mounted_folder_by_mount_key
                     .insert(mount_key.to_string(), mounted_folder_record);
                 return Err(format!("the system refused the unmount: {unmount_error}"));
             }
-            let unmount_result = mounted_folder_record
-                .mounted_folder
-                .session_folder
-                .unmount();
-            let join_result = mounted_folder_record.mounted_folder.join_watch_thread();
-            unmount_result
-                .map_err(|unmount_error| {
-                    format!("the folder state could not be removed: {unmount_error:?}")
-                })
-                .and(
-                    join_result.map_err(|join_error| {
-                        format!("the watch thread did not stop: {join_error}")
-                    }),
-                )
+            tracing::warn!(%unmount_error, "the forced unmount of a session folder failed");
+        }
+        let end_result = end_unmounted_folder(&mut mounted_folder_record.mounted_folder);
+        self.send_whole_folder_state(&mounted_folder_record.server_identity, None);
+        end_result
+    }
+}
+
+/// Detach each session folder mount under
+/// [`resolve_session_folders_directory`] that is not in `served_mount_paths`. A
+/// router that ended without an unmount leaves such a mount. On macOS, the
+/// system first dials the ended router, and the detach takes some seconds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detach_stale_session_folder_mounts(served_mount_paths: &HashSet<PathBuf>) {
+    let mounted_session_folder_paths =
+        match resolve_session_folders_directory().and_then(|session_folders_directory| {
+            crate::session_folder_mount::list_mounted_session_folder_paths(
+                &session_folders_directory,
+            )
+            .map_err(|list_error| list_error.to_string())
+        }) {
+            Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
+            Err(list_error) => {
+                tracing::warn!(%list_error, "the session folder mounts could not be listed");
+                return;
+            }
+        };
+    for mount_path in mounted_session_folder_paths {
+        if served_mount_paths.contains(&mount_path) {
+            continue;
+        }
+        if let Err(unmount_error) = crate::session_folder_mount::unmount_carried_mount(&mount_path)
+        {
+            tracing::warn!(
+                %unmount_error,
+                mount_path = %mount_path.display(),
+                "a stale session folder mount could not be detached"
+            );
         }
     }
+}
+
+/// Remove the state of a folder that the system unmounted, and wait for its
+/// watch thread.
+///
+/// # Errors
+/// The text of state that could not be removed, and of a watch thread that
+/// panicked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn end_unmounted_folder(
+    mounted_folder: &mut crate::session_folder_mount::MountedSessionFolder,
+) -> Result<(), String> {
+    let unmount_result = mounted_folder.session_folder.unmount();
+    let join_result = mounted_folder.join_watch_thread();
+    unmount_result
+        .map_err(|unmount_error| format!("the folder state could not be removed: {unmount_error}"))
+        .and(
+            join_result
+                .map_err(|join_error| format!("the watch thread did not stop: {join_error}")),
+        )
+}
+
+/// A listener that sends each signal of the folder of `server_identity` to
+/// `router_events_sender`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_signal_listener(
+    router_events_sender: &Sender<RouterEvent>,
+    server_identity: String,
+) -> SessionFolderSignalListener {
+    let router_events_sender = router_events_sender.clone();
+    Arc::new(move |session_folder_signal| {
+        let _ = router_events_sender.send(RouterEvent::SessionFolderSignalled {
+            server_identity: server_identity.clone(),
+            session_folder_signal,
+        });
+    })
+}
+
+/// The most bytes of a hostname up to its first `.` that goes into the name of
+/// a copy: the limit of one label of a domain name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_COPY_LABEL_BYTE_COUNT: usize = 63;
+
+/// The label of a copy this machine saves on a server: the hostname up to its
+/// first `.`, such as `laptop` for `laptop.local`, or `copy` when that part has
+/// more than [`MAX_COPY_LABEL_BYTE_COUNT`] bytes or a file name cannot hold it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_copy_label() -> String {
+    let hostname = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
+    let copy_label = hostname.split('.').next().unwrap_or_default();
+    let is_valid_label = copy_label.len() <= MAX_COPY_LABEL_BYTE_COUNT
+        && koshi_ipc::file_service::validate_path_names(&[copy_label.to_string()], false).is_ok();
+    if is_valid_label {
+        copy_label.to_string()
+    } else {
+        "copy".to_string()
+    }
+}
+
+/// Apply `waiting_edit_answer` to the edit `entry_number` of the file
+/// `path_names` at `edit_revision` in `session_folder`, the folder of
+/// `server_reference`.
+///
+/// # Errors
+/// The text of an answer that did not apply, such as `desk refused it: no
+/// write permission`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn apply_waiting_edit_answer(
+    session_folder: &SessionFolder,
+    server_reference: &str,
+    entry_number: u64,
+    path_names: &[String],
+    edit_revision: u64,
+    waiting_edit_answer: &WaitingEditAnswer,
+) -> Result<WaitingEditOutcome, String> {
+    session_folder
+        .answer_waiting_edit(
+            entry_number,
+            path_names,
+            edit_revision,
+            waiting_edit_answer,
+            &resolve_copy_label(),
+        )
+        .map_err(|answer_error| match answer_error {
+            SessionFolderError::Refused(refusal) => format!(
+                "{server_reference} refused it: {}",
+                SaveRefusalReason::from_refusal(refusal).describe()
+            ),
+            SessionFolderError::Unreachable => format!("{server_reference} is not reachable"),
+            answer_error => answer_error.to_string(),
+        })
 }
 
 /// The saved-server store under `data_directory`, converted first when it is of
@@ -558,11 +974,7 @@ fn state_folder_key_of_saved_server(
     saved_server
         .certificate_fingerprint
         .as_deref()
-        .map(|certificate_fingerprint| {
-            crate::file_service::write_journal::compute_fnv1a_64_hex(
-                certificate_fingerprint.as_bytes(),
-            )
-        })
+        .map(|certificate_fingerprint| compute_fnv1a_64_hex(certificate_fingerprint.as_bytes()))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -598,33 +1010,37 @@ fn server_identity_of_saved_server(
 
 /// Mount one prepared session folder on a worker thread. The `koshi.kdl` in
 /// `config_directory` is read here for the minutes the folder waits with no
-/// attached client before it unmounts.
+/// attached client before it unmounts. The folder sends its signals to
+/// `router_events_sender`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn open_prepared_folder(
+pub(crate) fn open_prepared_folder(
     data_directory: &Path,
     config_directory: Option<&Path>,
     prepared_folder_mount: PreparedFolderMount,
+    router_events_sender: &Sender<RouterEvent>,
 ) -> Result<crate::session_folder_mount::MountedSessionFolder, String> {
     let idle_minutes =
         saved_server_idle_minutes(config_directory, &prepared_folder_mount.saved_server);
-    let session_folder = std::sync::Arc::new(
+    let session_folder = Arc::new(
         crate::session_folder::SessionFolder::open_with_idle_minutes(
             data_directory,
             &prepared_folder_mount.saved_server,
             idle_minutes,
         )
-        .map_err(|open_error| format!("the session folder could not open: {open_error:?}"))?,
+        .map_err(|open_error| format!("the session folder could not open: {open_error}"))?,
     );
+    session_folder.set_signal_listener(build_signal_listener(
+        router_events_sender,
+        prepared_folder_mount.server_identity.clone(),
+    ));
+    if let Some(stale_mounts_detached) = &prepared_folder_mount.stale_mounts_detached {
+        stale_mounts_detached.wait();
+    }
     let mount_path = session_folder_mount_path(&prepared_folder_mount.mount_key)?;
     ensure_mount_path_is_directory(&mount_path)?;
-    let (watch_record_sender, watch_record_receiver) = std::sync::mpsc::channel();
-    session_folder.set_watch_record_sender(watch_record_sender);
-    let mut mounted_folder = crate::session_folder_mount::mount_session_folder(
-        session_folder,
-        mount_path,
-        watch_record_receiver,
-    )
-    .map_err(|mount_error| mount_error.to_string())?;
+    let mut mounted_folder =
+        crate::session_folder_mount::mount_session_folder(session_folder, mount_path)
+            .map_err(|mount_error| mount_error.to_string())?;
     mounted_folder.set_mount_identity(crate::session_folder_mount::MountedFolderIdentity {
         mount_key: prepared_folder_mount.mount_key,
         server_identity: prepared_folder_mount.server_identity,
@@ -661,10 +1077,33 @@ fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn session_folder_mount_path(mount_key: &str) -> Result<PathBuf, String> {
+    Ok(resolve_session_folders_directory()?.join(mount_key))
+}
+
+/// The folder that holds every session folder mount: `~/koshi`, with each
+/// symbolic link in its path resolved, as the mount table of the system names
+/// it. Example: with `/home` a link to `/var/home`, the home folder
+/// `/home/user` gives `/var/home/user/koshi`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_session_folders_directory() -> Result<PathBuf, String> {
     let home_directory = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is not set".to_string())?;
-    Ok(home_directory.join("koshi").join(mount_key))
+    let session_folders_directory = home_directory.join("koshi");
+    match std::fs::canonicalize(&session_folders_directory) {
+        Ok(real_directory) => Ok(real_directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::canonicalize(&home_directory)
+                .map(|real_home_directory| real_home_directory.join("koshi"))
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        format!(
+            "the folder {} could not be read: {error}",
+            session_folders_directory.display()
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

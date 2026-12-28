@@ -721,8 +721,9 @@ and the center consumes every key it does not bind. No key reaches a pane.
 - A card that asks a question holds its answers in its top border and has no
   `✕`. `y` (`core:accept-selected-question`) gives the first answer, such as
   `Allow`, `Open` or `Save`. `n` (`core:decline-selected-question`) gives the
-  last answer, such as `Deny` or `Decline`. A click on an answer gives that
-  answer. Only an answer removes the card: `x` does nothing on it. `y` and
+  last answer, such as `Deny` or `Decline`. Neither key gives `Discard` on a
+  question about an edit that waits for a server. A click on an answer gives
+  that answer. Only an answer removes the card: `x` does nothing on it. `y` and
   `n` do nothing on a card that asks nothing.
 - After an answer, the center selects the next card only when that card asks
   nothing, and else no card. The same holds for a question that ends with no

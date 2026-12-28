@@ -1026,7 +1026,7 @@ pub enum CliCommand {
         /// The saved server, by name or address.
         server_reference: String,
         /// Unmount the folder instead of mounting it.
-        #[arg(long)]
+        #[arg(long = "close")]
         should_close: bool,
     },
     /// Open files, folders, and URLs on the receiving terminal of the pane's

@@ -114,7 +114,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -159,8 +159,11 @@ use koshi_ipc::router::{
     SessionServerReady, DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION,
     ROUTER_RESTARTING_MESSAGE,
 };
+use koshi_ipc::session_folder::SessionFolderChange;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use koshi_ipc::session_folder::WaitingEditAnswer;
 use koshi_ipc::tls;
-use koshi_ipc::transport::{self, Connection, Listener};
+use koshi_ipc::transport::{self, Connection, ConnectionCloser, Listener};
 use koshi_ipc::validate::{reclaim_stale_socket, validate_socket_address};
 
 use koshi_link::config::{
@@ -240,6 +243,20 @@ const SESSION_LIVENESS_CHECK_INTERVAL_DURATION: Duration = Duration::from_secs(3
 /// once. A session asked past it is not asked, and records
 /// [`UnansweredSessionReason::TooManyOtherUserDescriptions`].
 const MAX_OTHER_USER_DESCRIPTIONS_IN_FLIGHT: usize = 16;
+
+/// The most changes of a session folder that wait for one follower to read
+/// them. One more closes the follower's connection.
+const MAX_QUEUED_FOLDER_CHANGE_COUNT: usize = 64;
+
+/// The refusal of a session folder request on a machine with no koshi data
+/// directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NO_DATA_DIRECTORY_MESSAGE: &str = "this machine has no data directory";
+
+/// The refusal of a session folder request on a system koshi mounts no session
+/// folder on.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const NO_SESSION_FOLDER_MESSAGE: &str = "session folders are not available on this machine";
 
 /// How long the accept loop pauses after a failed accept before trying
 /// again.
@@ -777,6 +794,30 @@ pub(crate) enum RouterEvent {
         mount_key: String,
         /// The mounted folder, or why the mount failed.
         outcome: Result<crate::session_folder_mount::MountedSessionFolder, String>,
+    },
+    /// A mounted session folder changed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    SessionFolderSignalled {
+        /// The stable identity of the folder's saved server.
+        server_identity: String,
+        /// What changed.
+        session_folder_signal: crate::session_folder::SessionFolderSignal,
+    },
+    /// A connection asks to follow a session folder.
+    FollowSessionFolder {
+        /// The saved server, by name or address.
+        server_reference: String,
+        /// Takes the folder's state at once, and again after each change.
+        change_sender: SyncSender<SessionFolderChange>,
+        /// Closes the connection when it leaves `change_sender` full.
+        connection_closer: ConnectionCloser,
+        /// Receives the follower's number once, or the refusal.
+        response_sender: Sender<Result<u64, RouterResult>>,
+    },
+    /// The connection of a follower ended.
+    SessionFolderFollowEnded {
+        /// The number the follow was answered with.
+        follower_number: u64,
     },
 }
 
@@ -2030,8 +2071,11 @@ pub fn run_router(
                 }
             })
             .collect();
-        restored_session_folder_service
-            .restore_carried_session_folders(data_directory, carried_session_folders);
+        restored_session_folder_service.restore_carried_session_folders(
+            data_directory,
+            carried_session_folders,
+            &router_events_sender,
+        );
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = carried_session_folders;
@@ -2800,7 +2844,7 @@ fn start_router_accept_thread(
 /// thread the operating system does not start. Each served connection
 /// runs a check of `executable_watch`, as [`check_router_executable_file`]
 /// states, and counts as open in `router_request_gate` until its serving
-/// thread ends. A failed accept is logged at warn level at most once inside
+/// thread ends or it starts to follow a session folder. A failed accept is logged at warn level at most once inside
 /// [`LOG_WINDOW_DURATION`](koshi_observability::repeated_warning::LOG_WINDOW_DURATION).
 fn run_router_accept_loop(
     listener: &Listener,
@@ -2841,7 +2885,7 @@ fn run_router_accept_loop(
             let _ = std::thread::Builder::new()
                 .name("koshi-router-connection".to_string())
                 .spawn(move || {
-                    serve_router_connection(
+                    let session_folder_follow = serve_router_connection(
                         connection,
                         router_connection_token,
                         &router_events_sender,
@@ -2849,6 +2893,10 @@ fn run_router_accept_loop(
                         &admitted_connection,
                         &router_config_access,
                     );
+                    drop(admitted_connection);
+                    if let Some(session_folder_follow) = session_folder_follow {
+                        serve_session_folder_follow(session_folder_follow, &router_events_sender);
+                    }
                 });
         },
     );
@@ -2882,9 +2930,24 @@ fn build_router_restart_trigger(
     }
 }
 
-/// Serve one router connection until its peer hangs up or a fault closes it.
-/// The connection is closed when this returns, and `admitted_connection` is
-/// dropped after that by the caller.
+/// A connection that follows one session folder.
+struct SessionFolderFollow {
+    connection: Connection,
+    /// Closes `connection`.
+    connection_closer: ConnectionCloser,
+    /// The id of the request each change answers.
+    request_id: u64,
+    /// The number the dispatcher gave the follower.
+    follower_number: u64,
+    /// Gives each change to send.
+    change_receiver: Receiver<SessionFolderChange>,
+}
+
+/// Serve one router connection until its peer hangs up, a fault closes it, or
+/// it starts to follow a session folder. The connection is closed when this
+/// returns `None`. A `FollowSessionFolder` that the dispatcher takes gives the
+/// connection back for [`serve_session_folder_follow`]. `admitted_connection`
+/// is dropped after this by the caller.
 ///
 /// [`plane::read_next_request`] makes every decision that is the same on every
 /// koshi protocol — the framing faults, a request kind this build does not
@@ -2909,7 +2972,7 @@ fn serve_router_connection(
     executable_watch: &Arc<ExecutableWatch>,
     admitted_connection: &AdmittedRouterConnection,
     router_config_access: &RouterConfigAccess,
-) {
+) -> Option<SessionFolderFollow> {
     #[cfg(unix)]
     process::block_sigpipe_on_this_thread();
     let mut router_handshake = RouterHandshake::from_connection_token(router_connection_token);
@@ -2927,33 +2990,115 @@ fn serve_router_connection(
                 );
                 continue;
             }
-            RequestDisposition::Stop => return,
+            RequestDisposition::Stop => return None,
             RequestDisposition::Dispatch {
                 request_id,
                 request_kind,
             } => (request_id, request_kind),
         };
 
-        let Some(answer_result) = answer_connection_request(
-            router_events_sender,
-            admitted_connection,
-            router_config_access,
-            request_kind,
-        ) else {
-            return;
+        let answer_result = match request_kind {
+            RouterRequestKind::FollowSessionFolder { server_reference } => {
+                let connection_closer = connection.create_connection_closer().ok()?;
+                let follower_connection_closer = connection_closer.clone();
+                let (change_sender, change_receiver) =
+                    mpsc::sync_channel(MAX_QUEUED_FOLDER_CHANGE_COUNT);
+                let follow_answer = admitted_connection.send_to_dispatcher(
+                    router_events_sender,
+                    Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
+                    |response_sender| RouterEvent::FollowSessionFolder {
+                        server_reference,
+                        change_sender,
+                        connection_closer: follower_connection_closer,
+                        response_sender,
+                    },
+                )?;
+                match follow_answer {
+                    Ok(follower_number) => {
+                        return Some(SessionFolderFollow {
+                            connection,
+                            connection_closer,
+                            request_id,
+                            follower_number,
+                            change_receiver,
+                        });
+                    }
+                    Err(follow_refusal) => follow_refusal,
+                }
+            }
+            request_kind => answer_connection_request(
+                router_events_sender,
+                admitted_connection,
+                router_config_access,
+                request_kind,
+            )?,
         };
         let router_response = RouterResponse {
             request_id: Some(request_id),
             answer_result,
         };
         if connection.send(&router_response).is_err() {
-            return;
+            return None;
         }
         if router_response.answer_result == RouterResult::Restarting {
             // A send that fails means the dispatcher is gone and the router is
             // already exiting.
             let _ = router_events_sender.send(RouterEvent::RestartDue);
         }
+    }
+}
+
+/// Send each change of `session_folder_follow` to its peer until the peer hangs
+/// up, sends anything, or reads too slowly for its queue, then tell the
+/// dispatcher. The connection closes when this returns. The waiting edits of a
+/// change that do not fit in one frame go first, as
+/// [`RouterResult::WaitingEditsPart`] answers. The dispatcher closes the
+/// connection of a peer that leaves its queue full, which ends a send that
+/// waits for the peer.
+fn serve_session_folder_follow(
+    session_folder_follow: SessionFolderFollow,
+    router_events_sender: &Sender<RouterEvent>,
+) {
+    let SessionFolderFollow {
+        connection,
+        connection_closer,
+        request_id,
+        follower_number,
+        change_receiver,
+    } = session_folder_follow;
+    let (mut request_reader, mut response_writer) = connection.split();
+    let change_thread = std::thread::Builder::new()
+        .name("koshi-session-folder-follow".to_string())
+        .spawn(move || {
+            #[cfg(unix)]
+            process::block_sigpipe_on_this_thread();
+            while let Ok(mut folder_change) = change_receiver.recv() {
+                let has_sent_change = folder_change
+                    .take_waiting_edits_parts()
+                    .into_iter()
+                    .map(RouterResult::WaitingEditsPart)
+                    .chain([RouterResult::SessionFolderChanged(folder_change)])
+                    .all(|answer_result| {
+                        let router_response = RouterResponse {
+                            request_id: Some(request_id),
+                            answer_result,
+                        };
+                        response_writer.send(&router_response).is_ok()
+                    });
+                if !has_sent_change {
+                    break;
+                }
+            }
+            connection_closer.close();
+        });
+    if let Err(spawn_error) = &change_thread {
+        tracing::warn!(%spawn_error, "a session folder follow could not start");
+    } else {
+        let _ = request_reader.recv::<serde::de::IgnoredAny>();
+    }
+    let _ = router_events_sender.send(RouterEvent::SessionFolderFollowEnded { follower_number });
+    if let Ok(change_thread) = change_thread {
+        let _ = change_thread.join();
     }
 }
 
@@ -3408,6 +3553,45 @@ fn serve_router_event(
         RouterEvent::SessionFolderOpened { mount_key, outcome } => {
             finish_session_folder_open(remote_state, &mount_key, outcome);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        RouterEvent::SessionFolderSignalled {
+            server_identity,
+            session_folder_signal,
+        } => remote_state
+            .session_folder_service
+            .apply_folder_signal(&server_identity, session_folder_signal),
+        RouterEvent::FollowSessionFolder {
+            server_reference,
+            change_sender,
+            connection_closer,
+            response_sender,
+        } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let follow_result = match &remote_state.data_directory {
+                Some(data_directory) => remote_state.session_folder_service.add_folder_follower(
+                    data_directory,
+                    &server_reference,
+                    change_sender,
+                    connection_closer,
+                    Instant::now(),
+                ),
+                None => Err(NO_DATA_DIRECTORY_MESSAGE.to_string()),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let follow_result = {
+                let _ = (server_reference, change_sender, connection_closer);
+                Err(NO_SESSION_FOLDER_MESSAGE.to_string())
+            };
+            let _ = response_sender.send(follow_result.map_err(build_refused_result));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        RouterEvent::SessionFolderFollowEnded { follower_number } => remote_state
+            .session_folder_service
+            .remove_folder_follower(follower_number, Instant::now()),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        RouterEvent::SessionFolderFollowEnded { follower_number } => {
+            let _ = follower_number;
+        }
     }
 }
 
@@ -3438,15 +3622,8 @@ fn finish_session_folder_open(
             }
             match mounted_folder.unmount_with_system_command(false) {
                 Ok(()) => {
-                    let unmount_result = mounted_folder.session_folder.unmount();
-                    let join_result = mounted_folder.join_watch_thread();
-                    let cleanup_result = unmount_result
-                        .map_err(|unmount_error| {
-                            format!("the folder state could not be removed: {unmount_error:?}")
-                        })
-                        .and(join_result.map_err(|join_error| {
-                            format!("the watch thread did not stop: {join_error}")
-                        }));
+                    let cleanup_result =
+                        crate::session_folder_service::end_unmounted_folder(&mut mounted_folder);
                     for response_sender in open_waiters {
                         let _ = response_sender.send(build_refused_result(format!(
                             "the folder {mount_key} was closed while it opened"
@@ -3460,9 +3637,8 @@ fn finish_session_folder_open(
                         }
                         Err(cleanup_error) => {
                             for response_sender in close_waiters {
-                                let _ = response_sender.send(build_refused_result(format!(
-                                    "the folder state could not be removed: {cleanup_error}"
-                                )));
+                                let _ = response_sender
+                                    .send(build_refused_result(cleanup_error.clone()));
                             }
                         }
                     }
@@ -3514,7 +3690,8 @@ fn finish_session_folder_open(
 /// `config_directory` is the one [`run_router`] was given. A remote status
 /// answer names its `koshi.kdl`, and the thread that opens a session folder
 /// reads it. `shared_sessions_base_directory` is the one
-/// [`RouterEvent::Request`] carries.
+/// [`RouterEvent::Request`] carries. An answer to a waiting edit runs on a
+/// thread of its own ([`start_waiting_edit_answer`]).
 #[allow(clippy::too_many_arguments)]
 fn serve_router_request(
     runtime_directory: &Path,
@@ -3537,6 +3714,9 @@ fn serve_router_request(
         }
         RouterRequestKind::FindTailscaleDevice { .. } => {
             unreachable!("the connection thread finds the device")
+        }
+        RouterRequestKind::FollowSessionFolder { .. } => {
+            unreachable!("a follow is sent as RouterEvent::FollowSessionFolder")
         }
         RouterRequestKind::CreateSession { .. } | RouterRequestKind::AttachLookup { .. }
             if router_sessions.is_restart_pending =>
@@ -3649,9 +3829,8 @@ fn serve_router_request(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 let Some(data_directory) = remote_state.data_directory.clone() else {
-                    let _ = response_sender.send(build_refused_result(
-                        "this machine has no data directory".to_string(),
-                    ));
+                    let _ = response_sender
+                        .send(build_refused_result(NO_DATA_DIRECTORY_MESSAGE.to_string()));
                     return;
                 };
                 match remote_state
@@ -3688,6 +3867,7 @@ fn serve_router_request(
                                     &worker_data_directory,
                                     worker_config_directory.as_deref(),
                                     *prepared_folder_mount,
+                                    &events_sender,
                                 );
                                 let event = RouterEvent::SessionFolderOpened {
                                     mount_key: worker_mount_key,
@@ -3722,9 +3902,8 @@ fn serve_router_request(
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = server_reference;
-                let _ = response_sender.send(build_refused_result(
-                    "session folders are not available on this machine".to_string(),
-                ));
+                let _ = response_sender
+                    .send(build_refused_result(NO_SESSION_FOLDER_MESSAGE.to_string()));
             }
             return;
         }
@@ -3749,12 +3928,12 @@ fn serve_router_request(
                                 }
                                 remote_state
                                     .session_folder_service
-                                    .close_folder_with_mount_key(&mount_key)
+                                    .unmount_folder(&mount_key, false)
                             }
                             Err(refusal_message) => Err(refusal_message),
                         }
                     }
-                    None => Err("this machine has no data directory".to_string()),
+                    None => Err(NO_DATA_DIRECTORY_MESSAGE.to_string()),
                 };
                 let _ = response_sender.send(match close_folder_result {
                     Ok(()) => RouterResult::SessionFolderClosed,
@@ -3764,14 +3943,95 @@ fn serve_router_request(
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = server_reference;
-                let _ = response_sender.send(build_refused_result(
-                    "session folders are not available on this machine".to_string(),
-                ));
+                let _ = response_sender
+                    .send(build_refused_result(NO_SESSION_FOLDER_MESSAGE.to_string()));
+            }
+            return;
+        }
+        RouterRequestKind::AnswerWaitingEdit {
+            server_reference,
+            entry_number,
+            edit_revision,
+            path_names,
+            waiting_edit_answer,
+        } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            start_waiting_edit_answer(
+                remote_state,
+                server_reference,
+                entry_number,
+                edit_revision,
+                path_names,
+                waiting_edit_answer,
+                response_sender,
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (
+                    server_reference,
+                    entry_number,
+                    edit_revision,
+                    path_names,
+                    waiting_edit_answer,
+                );
+                let _ = response_sender
+                    .send(build_refused_result(NO_SESSION_FOLDER_MESSAGE.to_string()));
             }
             return;
         }
     };
     let _ = response_sender.send(router_result);
+}
+
+/// Apply `waiting_edit_answer` to the edit `entry_number` of the file
+/// `path_names` at `edit_revision` in the session folder of
+/// `server_reference`, on a thread of its own, and send the outcome to
+/// `response_sender`. A folder that is not mounted is refused with no thread.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn start_waiting_edit_answer(
+    remote_state: &RemoteState,
+    server_reference: String,
+    entry_number: u64,
+    edit_revision: u64,
+    path_names: Vec<String>,
+    waiting_edit_answer: WaitingEditAnswer,
+    response_sender: Sender<RouterResult>,
+) {
+    let folder_result = match &remote_state.data_directory {
+        Some(data_directory) => remote_state
+            .session_folder_service
+            .find_answered_folder(data_directory, &server_reference),
+        None => Err(NO_DATA_DIRECTORY_MESSAGE.to_string()),
+    };
+    let session_folder = match folder_result {
+        Ok(session_folder) => session_folder,
+        Err(refusal_message) => {
+            let _ = response_sender.send(build_refused_result(refusal_message));
+            return;
+        }
+    };
+    let failed_response_sender = response_sender.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("koshi-waiting-edit-answer".to_string())
+        .spawn(move || {
+            let answer_result = crate::session_folder_service::apply_waiting_edit_answer(
+                &session_folder,
+                &server_reference,
+                entry_number,
+                &path_names,
+                edit_revision,
+                &waiting_edit_answer,
+            );
+            let _ = response_sender.send(match answer_result {
+                Ok(waiting_edit_outcome) => RouterResult::WaitingEditAnswered(waiting_edit_outcome),
+                Err(refusal_message) => build_refused_result(refusal_message),
+            });
+        });
+    if let Err(spawn_error) = spawn_result {
+        let _ = failed_response_sender.send(build_refused_result(format!(
+            "the answer could not start: {spawn_error}"
+        )));
+    }
 }
 
 /// Answer one question from a remote connection the listener is holding.

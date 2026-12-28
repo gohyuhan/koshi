@@ -47,8 +47,8 @@ use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_core::notification::{
     NotificationEntry, NotificationEpoch, NotificationId, NotificationQueue,
     NotificationQueueError, NotificationQueueOwner, NotificationSeverity, NotificationSource,
-    NotificationSubject, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT, MAX_NOTIFICATION_TEXT_BYTE_COUNT,
-    MAX_QUEUED_NOTIFICATION_COUNT,
+    NotificationSubject, WaitingEditQuestion, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT,
+    MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
 };
 use koshi_core::text::sanitize_text_to_byte_count;
 use koshi_ipc::transfer::TransferId;
@@ -1222,6 +1222,53 @@ impl NotificationHistory {
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as `waiting_edit_question` about the waiting edit
+    /// `entry_number`. With `should_show_toasts`, the arrival queues a toast
+    /// preview while the center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
+    pub(crate) fn post_waiting_edit_entry(
+        &mut self,
+        text: &str,
+        entry_number: u64,
+        waiting_edit_question: WaitingEditQuestion,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> bool {
+        self.post_question_entry(
+            text,
+            NotificationSubject::WaitingEdit {
+                entry_number,
+                waiting_edit_question,
+            },
+            created_at,
+            should_show_toasts,
+        )
+    }
+
+    /// Remove the entry that asks about the waiting edit `entry_number`. Does
+    /// nothing when no entry asks about it.
+    pub(crate) fn remove_waiting_edit_entry(&mut self, entry_number: u64) {
+        self.remove_question_entry(|merged_entry| {
+            find_subject_waiting_edit_number(merged_entry) == Some(entry_number)
+        });
+    }
+
+    /// The waiting edit the entry `notification_id` asks about, or `None` for
+    /// an entry the history does not hold and an entry about anything else.
+    #[must_use]
+    pub(crate) fn find_entry_waiting_edit_number(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<u64> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_waiting_edit_number)
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as the question about the open request
     /// `open_on_viewer_request_id`, and take the entry as the newest arrival.
     /// `can_trust_url_scheme` says whether the question offers `Always`.
@@ -1684,7 +1731,8 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile => None,
+        | NotificationSubject::ClickedFile
+        | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
 
@@ -1702,7 +1750,8 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile => None,
+        | NotificationSubject::ClickedFile
+        | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
 
@@ -1720,7 +1769,8 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile => None,
+        | NotificationSubject::ClickedFile
+        | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
 
@@ -1736,6 +1786,23 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile
+        | NotificationSubject::WaitingEdit { .. } => None,
+    }
+}
+
+/// The number of the waiting edit `notification_entry` asks about, or `None`
+/// for an entry about anything else.
+fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> Option<u64> {
+    match notification_entry.subject.as_ref()? {
+        NotificationSubject::WaitingEdit { entry_number, .. } => Some(*entry_number),
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::DownloadOffer { .. }
+        | NotificationSubject::OpenRequest { .. }
+        | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile => None,
     }

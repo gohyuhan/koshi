@@ -21,8 +21,9 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
     FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
-    MAX_RUNNING_CALL_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    FileServiceRefusal, FolderWatchState, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT,
+    MAX_ENTRY_NAME_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
+    MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
@@ -40,6 +41,10 @@ mod tests;
 
 /// The default budget for one call, including the wait for a slot.
 const CALL_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+
+/// The most bytes of a name that the wire cannot carry. The serving side writes
+/// a 3-byte replacement character for each byte that is not UTF-8.
+const MAX_UNREPRESENTABLE_NAME_BYTE_COUNT: usize = 3 * MAX_ENTRY_NAME_BYTE_COUNT;
 
 /// How a file service dial ended without a connection.
 #[derive(Debug)]
@@ -174,6 +179,25 @@ pub struct EntryAttributesAnswer {
     pub attributes: FileServiceAttributes,
 }
 
+/// What desk answered to a mode change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixModeAnswer {
+    /// The entry's attributes after the change.
+    pub attributes: FileServiceAttributes,
+    /// The entry's version before the change. `None` when the length or the
+    /// modified time changed during the call.
+    pub replaced_version: Option<String>,
+}
+
+/// What desk answered about one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStateAnswer {
+    /// The entry at the path. `None` when the folder holds no such entry.
+    pub entry_attributes_answer: Option<EntryAttributesAnswer>,
+    /// The folder that holds the entry. A root is its own folder.
+    pub parent_folder: FolderWatchState,
+}
+
 /// One folder of a listing answer, whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedFolder {
@@ -183,9 +207,8 @@ pub struct ListedFolder {
     pub entries: Vec<FileServiceEntry>,
     /// Names in this folder the wire cannot carry, in read order.
     pub unrepresentable_entry_names: Vec<String>,
-    /// The number of the change watch on this folder for this
-    /// connection, or `None` when no watch stands on the folder.
-    pub change_watch_number: Option<u64>,
+    /// The folder itself: its own attributes and its change watch.
+    pub folder: FolderWatchState,
 }
 
 /// What one finished byte range read delivered.
@@ -195,7 +218,9 @@ pub struct FileRangeAnswer {
     pub head_file_version: String,
     /// The file version from the trailer record, taken after the bytes.
     pub trailer_file_version: String,
-    /// How many bytes the head record announced and the read delivered.
+    /// How many of the delivered bytes the file held. A file that shrinks
+    /// during the read gives fewer than the head record announced, and the
+    /// bytes after them are padding.
     pub byte_count_read: u64,
 }
 
@@ -521,21 +546,29 @@ impl FileServiceConnection {
         path_names: &[String],
         deadline: Instant,
     ) -> Result<EntryAttributesAnswer, FileServiceCallError> {
-        match self.run_simple_call(
+        self.read_entry_state_until(path_names, deadline)?
+            .entry_attributes_answer
+            .ok_or(FileServiceCallError::Refused(FileServiceRefusal::NotFound))
+    }
+
+    /// Read what stands at `path_names`, and the folder that holds it, within
+    /// the caller's deadline.
+    ///
+    /// # Errors
+    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on
+    /// expiry. A path whose folder does not stand is refused with `NotFound`.
+    pub fn read_entry_state_until(
+        &self,
+        path_names: &[String],
+        deadline: Instant,
+    ) -> Result<EntryStateAnswer, FileServiceCallError> {
+        let answer = self.run_simple_call(
             &FileServiceCall::ReadAttributes {
                 path_names: path_names.to_vec(),
             },
             deadline,
-        )? {
-            FileServiceAnswer::Attributes {
-                entry_name,
-                attributes,
-            } => Ok(EntryAttributesAnswer {
-                entry_name,
-                attributes,
-            }),
-            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
-        }
+        )?;
+        build_entry_state_answer(path_names, answer)
     }
 
     /// List the folder at `path_names`. `has_drive_roots` is true on a
@@ -554,11 +587,14 @@ impl FileServiceConnection {
         self.list_folder_until(
             path_names,
             has_drive_roots,
+            None,
             Instant::now() + CALL_TIMEOUT_DURATION,
         )
     }
 
-    /// Run [`Self::list_folder`] within the caller's deadline.
+    /// Run [`Self::list_folder`] within the caller's deadline. A folder with
+    /// more than `maximum_entry_count` entries is refused with
+    /// `TooManyEntries`; `None` lists a folder of every size.
     ///
     /// # Errors
     /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
@@ -566,12 +602,14 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         has_drive_roots: bool,
+        maximum_entry_count: Option<u64>,
         deadline: Instant,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
         let canonical_path_names = canonical_requested_path(path_names, has_drive_roots)?;
         let call_stream = self.open_call_stream(
             &FileServiceCall::ListFolder {
                 path_names: canonical_path_names.clone(),
+                maximum_entry_count,
             },
             deadline,
         )?;
@@ -582,7 +620,8 @@ impl FileServiceConnection {
     /// bytes to `output_writer` as they arrive. The answer reports
     /// the file version from before the bytes and the version from
     /// after them; unequal versions name a read the file changed
-    /// during, and the bytes stand written all the same.
+    /// during, and the bytes stand written all the same. The answer also
+    /// reports how many of the written bytes are the file's.
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -822,6 +861,35 @@ impl FileServiceConnection {
         })
     }
 
+    /// Set the permission bits of the entry at `path_names`, by the rules of
+    /// [`FileServiceCall::SetUnixMode`].
+    ///
+    /// # Errors
+    /// [`FileServiceCallError`] for every way the call ends without
+    /// its answer.
+    pub fn set_unix_mode(
+        &self,
+        path_names: &[String],
+        unix_mode: u32,
+    ) -> Result<UnixModeAnswer, FileServiceCallError> {
+        match self.run_simple_call(
+            &FileServiceCall::SetUnixMode {
+                path_names: path_names.to_vec(),
+                unix_mode,
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )? {
+            FileServiceAnswer::UnixModeSet {
+                attributes,
+                replaced_version,
+            } => Ok(UnixModeAnswer {
+                attributes,
+                replaced_version,
+            }),
+            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+        }
+    }
+
     /// Create one symbolic link at `path_names`. Returns the new
     /// entry's attributes.
     ///
@@ -904,11 +972,6 @@ impl FileServiceConnection {
                 return Err(FileServiceCallError::ConnectionEnded);
             }
         }
-        // No read timeout on the watch stream: the engine closes
-        // the socket when the link ends, so the reader ends at EOF.
-        client_end_socket
-            .set_read_timeout(None)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
         Ok(client_end_socket)
     }
 
@@ -1061,10 +1124,18 @@ fn read_range_answer(
     let trailer_answer: FileServiceAnswer =
         read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
     match trailer_answer {
-        FileServiceAnswer::RangeTrailer { file_version } => Ok(FileRangeAnswer {
+        FileServiceAnswer::RangeTrailer {
+            file_byte_count, ..
+        } if file_byte_count > announced_byte_count => Err(malformed_answer(
+            "the file gave more bytes than the announced count",
+        )),
+        FileServiceAnswer::RangeTrailer {
+            file_version,
+            file_byte_count,
+        } => Ok(FileRangeAnswer {
             head_file_version,
             trailer_file_version: file_version,
-            byte_count_read: announced_byte_count,
+            byte_count_read: file_byte_count,
         }),
         unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
     }
@@ -1083,6 +1154,46 @@ fn canonical_requested_path(
         }
     }
     Ok(canonical_path_names)
+}
+
+/// What `answer` says about the entry at `path_names`. The empty path names the
+/// root, which has no stored name.
+///
+/// # Errors
+/// [`FileServiceCallError::MalformedAnswer`] for a stored name that breaks a name
+/// rule, and for an answer of another call.
+fn build_entry_state_answer(
+    path_names: &[String],
+    answer: FileServiceAnswer,
+) -> Result<EntryStateAnswer, FileServiceCallError> {
+    match answer {
+        FileServiceAnswer::Attributes {
+            entry_name,
+            attributes,
+            parent_folder: Some(parent_folder),
+        } => {
+            let is_valid_name = if path_names.is_empty() {
+                entry_name.is_empty()
+            } else {
+                validate_path_names(std::slice::from_ref(&entry_name), false).is_ok()
+            };
+            if !is_valid_name {
+                return Err(malformed_answer("invalid entry name"));
+            }
+            Ok(EntryStateAnswer {
+                entry_attributes_answer: Some(EntryAttributesAnswer {
+                    entry_name,
+                    attributes,
+                }),
+                parent_folder: *parent_folder,
+            })
+        }
+        FileServiceAnswer::EntryAbsent { parent_folder } => Ok(EntryStateAnswer {
+            entry_attributes_answer: None,
+            parent_folder,
+        }),
+        unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+    }
 }
 
 fn read_listing(
@@ -1122,13 +1233,19 @@ fn read_listing(
                         return Err(malformed_answer("repeated listed name"));
                     }
                 }
+                if unrepresentable_entry_names
+                    .iter()
+                    .any(|entry_name| entry_name.len() > MAX_UNREPRESENTABLE_NAME_BYTE_COUNT)
+                {
+                    return Err(malformed_answer("an unrepresentable name is too long"));
+                }
                 pending_path = Some(folder_path_names);
                 pending_entries.extend(entries);
                 pending_names.extend(unrepresentable_entry_names);
             }
             FileServiceAnswer::FolderListed {
                 folder_path_names,
-                change_watch_number,
+                folder,
             } => {
                 let is_requested_folder = listed_folders.is_empty();
                 let folder_entry_count = pending_entries.len() + pending_names.len();
@@ -1156,7 +1273,7 @@ fn read_listing(
                 stored_names.clear();
                 listed_folders.push(ListedFolder {
                     folder_path_names,
-                    change_watch_number,
+                    folder,
                     entries: std::mem::take(&mut pending_entries),
                     unrepresentable_entry_names: std::mem::take(&mut pending_names),
                 });
@@ -1178,12 +1295,14 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
     let variant_name = match answer {
         FileServiceAnswer::Roots { .. } => "Roots",
         FileServiceAnswer::Attributes { .. } => "Attributes",
+        FileServiceAnswer::EntryAbsent { .. } => "EntryAbsent",
         FileServiceAnswer::FolderEntries { .. } => "FolderEntries",
         FileServiceAnswer::FolderListed { .. } => "FolderListed",
         FileServiceAnswer::ListingEnd => "ListingEnd",
         FileServiceAnswer::RangeHead { .. } => "RangeHead",
         FileServiceAnswer::RangeTrailer { .. } => "RangeTrailer",
         FileServiceAnswer::LinkTarget { .. } => "LinkTarget",
+        FileServiceAnswer::UnixModeSet { .. } => "UnixModeSet",
         FileServiceAnswer::Saved { .. } => "Saved",
         FileServiceAnswer::Deleted => "Deleted",
         FileServiceAnswer::Refused { .. } => "Refused",

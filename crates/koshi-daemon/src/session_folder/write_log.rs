@@ -125,6 +125,24 @@ impl LogSnapshot {
         merge_file_ranges(&self.ranges)
     }
 
+    /// Copy the dirty bytes that intersect `output_slice`, whose first byte
+    /// stands at `start_offset_byte_count`, from `data_file` into it.
+    pub(crate) fn overlay_into(
+        &self,
+        data_file: &File,
+        start_offset_byte_count: u64,
+        output_slice: &mut [u8],
+    ) -> io::Result<()> {
+        let end_offset_byte_count = start_offset_byte_count + output_slice.len() as u64;
+        overlay_ranges_into(
+            &self.ranges,
+            data_file,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            output_slice,
+        )
+    }
+
     /// Copy every dirty range into `target` in bounded chunks.
     pub(crate) fn copy_into_write_log(
         &self,
@@ -169,6 +187,53 @@ impl LogSnapshot {
         }
         Ok(range_bytes)
     }
+}
+
+/// Copy the bytes of `ranges`, which stand in the log file `data_file`, that
+/// intersect `[start_offset_byte_count, end_offset_byte_count)` into
+/// `output_slice`, whose first byte stands at `start_offset_byte_count`.
+fn overlay_ranges_into(
+    ranges: &[SnapshotRange],
+    data_file: &File,
+    start_offset_byte_count: u64,
+    end_offset_byte_count: u64,
+    output_slice: &mut [u8],
+) -> io::Result<()> {
+    for extent in ranges {
+        let Some(extent_end) = extent
+            .start_offset_byte_count
+            .checked_add(extent.byte_count)
+        else {
+            return Err(invalid_log_data());
+        };
+        let overlap_start = extent.start_offset_byte_count.max(start_offset_byte_count);
+        let overlap_end = extent_end.min(end_offset_byte_count);
+        if overlap_start >= overlap_end {
+            continue;
+        }
+        let overlap_byte_count =
+            usize::try_from(overlap_end - overlap_start).map_err(|_| invalid_log_data())?;
+        let output_offset = usize::try_from(overlap_start - start_offset_byte_count)
+            .map_err(|_| invalid_log_data())?;
+        let output_end = output_offset
+            .checked_add(overlap_byte_count)
+            .ok_or_else(invalid_log_data)?;
+        let output_piece = output_slice
+            .get_mut(output_offset..output_end)
+            .ok_or_else(invalid_log_data)?;
+        match extent.data_offset_in_log {
+            Some(data_offset_in_log) => {
+                let log_offset = data_offset_in_log
+                    .checked_add(overlap_start - extent.start_offset_byte_count)
+                    .ok_or_else(invalid_log_data)?;
+                file_read_exact_at(data_file, log_offset, output_piece)?;
+            }
+            None => {
+                output_piece.fill(0);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn invalid_log_data() -> io::Error {
@@ -590,41 +655,13 @@ impl WriteLog {
         end_offset_byte_count: u64,
         output_slice: &mut [u8],
     ) -> io::Result<()> {
-        for extent in &self.extents {
-            let Some(extent_end) = extent
-                .start_offset_byte_count
-                .checked_add(extent.byte_count)
-            else {
-                return Err(invalid_log_data());
-            };
-            let overlap_start = extent.start_offset_byte_count.max(start_offset_byte_count);
-            let overlap_end = extent_end.min(end_offset_byte_count);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            let overlap_byte_count =
-                usize::try_from(overlap_end - overlap_start).map_err(|_| invalid_log_data())?;
-            let output_offset = usize::try_from(overlap_start - start_offset_byte_count)
-                .map_err(|_| invalid_log_data())?;
-            let output_end = output_offset
-                .checked_add(overlap_byte_count)
-                .ok_or_else(invalid_log_data)?;
-            let output_piece = output_slice
-                .get_mut(output_offset..output_end)
-                .ok_or_else(invalid_log_data)?;
-            match extent.data_offset_in_log {
-                Some(data_offset_in_log) => {
-                    let log_offset = data_offset_in_log
-                        .checked_add(overlap_start - extent.start_offset_byte_count)
-                        .ok_or_else(invalid_log_data)?;
-                    file_read_exact_at(&self.data_file, log_offset, output_piece)?;
-                }
-                None => {
-                    output_piece.fill(0);
-                }
-            }
-        }
-        Ok(())
+        overlay_ranges_into(
+            &self.extents,
+            &self.data_file,
+            start_offset_byte_count,
+            end_offset_byte_count,
+            output_slice,
+        )
     }
 }
 
@@ -824,18 +861,18 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
     let mut latest_commit: Option<PendingCommit> = None;
     let mut committed_end_byte_count: u64 = 0;
     let mut cursor: u64 = 0;
-    let mut stopped_early = false;
+    let mut has_stopped_early = false;
     while cursor < file_byte_count {
         let mut kind_byte = [0u8; 1];
         file_read_exact_at(data_file, cursor, &mut kind_byte)?;
         match kind_byte[0] {
             WRITE_RECORD_KIND => {
                 let Some(header_end) = cursor.checked_add(WRITE_RECORD_HEADER_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < header_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut header = [0u8; (WRITE_RECORD_HEADER_BYTE_COUNT - 1) as usize];
@@ -846,16 +883,16 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                     u32::from_le_bytes(header[8..12].try_into().expect("four bytes")) as u64;
                 let data_start = header_end;
                 let Some(record_end) = data_start.checked_add(byte_count) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let Some(new_file_length_bytes) = start_offset_byte_count.checked_add(byte_count)
                 else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 pending_records.push(StagedRecord::Write {
@@ -870,11 +907,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             TRUNCATE_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(TRUNCATE_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 8];
@@ -885,11 +922,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             SHRINK_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(SHRINK_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 24];
@@ -912,11 +949,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             ZERO_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(ZERO_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 16];
@@ -927,7 +964,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                     u64::from_le_bytes(payload[8..16].try_into().expect("eight bytes"));
                 let Some(new_file_length_bytes) = start_offset_byte_count.checked_add(byte_count)
                 else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 pending_records.push(StagedRecord::Zero {
@@ -942,11 +979,11 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             }
             COMMIT_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(COMMIT_RECORD_BYTE_COUNT) else {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 };
                 if file_byte_count < record_end {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let mut payload = [0u8; 12];
@@ -956,7 +993,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                 let expected_crc32 =
                     u32::from_le_bytes(payload[8..12].try_into().expect("four bytes"));
                 if commit_start_byte_count != committed_end_byte_count {
-                    stopped_early = true;
+                    has_stopped_early = true;
                     break;
                 }
                 let actual_crc32 =
@@ -994,13 +1031,13 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                 cursor = record_end;
             }
             _ => {
-                stopped_early = true;
+                has_stopped_early = true;
                 break;
             }
         }
     }
 
-    let has_last_commit_at_end = !stopped_early
+    let has_last_commit_at_end = !has_stopped_early
         && cursor == file_byte_count
         && pending_records.is_empty()
         && latest_commit

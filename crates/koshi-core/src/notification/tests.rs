@@ -509,6 +509,42 @@ fn a_question_with_no_number_is_about_no_pane_and_survives_a_serde_round_trip() 
 }
 
 #[test]
+fn every_waiting_edit_question_is_about_no_pane_and_survives_a_serde_round_trip() {
+    for waiting_edit_question in [
+        WaitingEditQuestion::SendEdit,
+        WaitingEditQuestion::ReplaceChangedFile {
+            server_reference: "desk".to_string(),
+            copy_file_name: "report (laptop).pdf".to_string(),
+        },
+        WaitingEditQuestion::RestoreDeletedFile,
+        WaitingEditQuestion::KeepRefusedEdit,
+        WaitingEditQuestion::KeepUnreadableEdit,
+    ] {
+        let mut own_queue =
+            NotificationQueue::from_owner(NotificationQueueOwner::Client(ClientId::new()));
+        let question_entry = own_queue
+            .post_core_entry(
+                NotificationSeverity::Info,
+                "a",
+                Some(NotificationSubject::WaitingEdit {
+                    entry_number: 7,
+                    waiting_edit_question,
+                }),
+                NonZeroU32::MIN,
+                compute_time_after_unix_epoch(1),
+            )
+            .clone();
+
+        assert_eq!(question_entry.find_subject_pane_id(), None);
+        let question_json = serde_json::to_string(&question_entry).expect("the entry encodes");
+        assert_eq!(
+            serde_json::from_str::<NotificationEntry>(&question_json).expect("the entry decodes"),
+            question_entry
+        );
+    }
+}
+
+#[test]
 fn validating_a_queue_accepts_its_own_entries() {
     let mut notification_queue = create_session_queue();
     notification_queue.post_core_entry(

@@ -1339,7 +1339,7 @@ fn bind_tcp_listen_end(
     for _attempt_index in 0..MAX_TCP_PORT_ALLOCATION_ATTEMPT_COUNT {
         let mut listeners: Vec<TcpListener> = Vec::with_capacity(socket_addresses.len());
         let mut bound_port = requested_port;
-        let mut allocation_collided = false;
+        let mut has_allocation_collided = false;
         let mut bind_refusal: Option<ForwardRegisterRefusal> = None;
         for socket_address in &socket_addresses {
             let target_address = std::net::SocketAddr::new(socket_address.ip(), bound_port);
@@ -1359,7 +1359,7 @@ fn bind_tcp_listen_end(
                 }
                 Err(bind_error) => {
                     if requested_port == 0 && bind_error.kind() == io::ErrorKind::AddrInUse {
-                        allocation_collided = true;
+                        has_allocation_collided = true;
                     } else {
                         let refusal_port = if bound_port != 0 {
                             bound_port
@@ -1375,7 +1375,7 @@ fn bind_tcp_listen_end(
         if let Some(bind_refusal) = bind_refusal {
             return Err(bind_refusal);
         }
-        if allocation_collided {
+        if has_allocation_collided {
             continue;
         }
         if listeners.is_empty() {

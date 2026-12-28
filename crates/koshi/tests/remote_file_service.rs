@@ -9,7 +9,7 @@ mod common;
 
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,11 +28,13 @@ use koshi_ipc::remote_wire::{
     REMOTE_REFUSED,
 };
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
-use koshi_ipc::transport::Connection;
+use koshi_ipc::transport::{is_io_timeout, Connection};
 use koshi_link::file_service_client::{
     dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
 };
+use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
+use common::session_folder_desk::{path_names_of, write_file};
 use common::{
     build_short_test_directory, connect_to_router, create_session, grant_device_access,
     resolve_log_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
@@ -47,7 +49,6 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     #[cfg(unix)]
     {
         let (first_end, second_end) = std::os::unix::net::UnixStream::pair()?;
-        second_end.set_read_timeout(Some(CLIENT_CALL_READ_TIMEOUT_DURATION))?;
         Ok((
             StreamSocket::from_unix_stream(first_end),
             StreamSocket::from_unix_stream(second_end),
@@ -58,7 +59,6 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let listener_address = listener.local_addr()?;
         let client_end = std::net::TcpStream::connect(listener_address)?;
-        client_end.set_read_timeout(Some(CLIENT_CALL_READ_TIMEOUT_DURATION))?;
         let write_end_address = client_end.local_addr()?;
         let server_end = loop {
             let (accepted_stream, peer_address) = listener.accept()?;
@@ -85,7 +85,7 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
 /// engine.
 fn open_idle_call_stream(
     connection: &FileServiceConnection,
-) -> Result<StreamSocket, FileServiceCallError> {
+) -> Result<TimedStreamSocket, FileServiceCallError> {
     let (engine_end_socket, client_end_socket) =
         create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
     let split_socket = split_stream_socket(engine_end_socket)
@@ -99,7 +99,19 @@ fn open_idle_call_stream(
             return Err(FileServiceCallError::ConnectionEnded);
         }
     }
-    Ok(client_end_socket)
+    Ok(TimedStreamSocket::from_stream_socket(
+        client_end_socket,
+        CLIENT_CALL_READ_TIMEOUT_DURATION,
+    ))
+}
+
+/// Whether a read reached the end of its stream: no byte, or a failure other
+/// than a timeout.
+fn has_stream_ended(read_result: &io::Result<usize>) -> bool {
+    match read_result {
+        Ok(read_byte_count) => *read_byte_count == 0,
+        Err(read_error) => !is_io_timeout(read_error),
+    }
 }
 
 /// Every entry of one listing answer, across its folders.
@@ -162,54 +174,6 @@ fn dial(
         &test_session.certificate_fingerprint,
         connection_token,
     )
-}
-
-/// The path names of `path` from its root.
-fn path_names_of(path: &Path) -> Vec<String> {
-    let (parent_path, final_name) = match (path.parent(), path.file_name()) {
-        (Some(parent_path), Some(final_name)) => (
-            parent_path.to_path_buf(),
-            Some(final_name.to_string_lossy().into_owned()),
-        ),
-        _ => (path.to_path_buf(), None),
-    };
-    let canonical_parent_path = std::fs::canonicalize(&parent_path).unwrap_or(parent_path);
-    let mut path_names = component_names_of(&canonical_parent_path);
-    if let Some(final_name) = final_name {
-        path_names.push(final_name);
-    }
-    path_names
-}
-
-/// The stored names of `path`'s components, from a canonical path.
-fn component_names_of(path: &Path) -> Vec<String> {
-    let mut path_names: Vec<String> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix_component) => {
-                let prefix_text = prefix_component.as_os_str().to_string_lossy();
-                let drive_text = prefix_text.strip_prefix("\\\\?\\").unwrap_or(&prefix_text);
-                let mut drive_text_chars = drive_text.chars();
-                if let (Some(drive_letter), Some(':')) =
-                    (drive_text_chars.next(), drive_text_chars.next())
-                {
-                    if drive_text_chars.next().is_none() {
-                        path_names.push(drive_letter.to_ascii_uppercase().to_string());
-                    }
-                }
-            }
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => path_names.push("..".to_string()),
-            Component::Normal(name) => {
-                path_names.push(name.to_string_lossy().into_owned());
-            }
-        }
-    }
-    path_names
-}
-
-fn write_file(path: &Path, content_bytes: &[u8]) {
-    std::fs::write(path, content_bytes).expect("the test file writes");
 }
 
 /// Poll calls on `connection` until one ends with a connection error.
@@ -969,12 +933,11 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
     let file_path = test_session.server_home_directory.path().join("notes.txt");
     write_file(&file_path, b"notes");
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
-    let mut watch_client = connection
+    let watch_client = connection
         .open_watch_stream()
         .expect("the watch stream opens");
-    watch_client
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("the watch read timeout sets");
+    let mut watch_client =
+        TimedStreamSocket::from_stream_socket(watch_client, Duration::from_secs(15));
     let mut waiting_call = open_idle_call_stream(&connection).expect("the waiting call opens");
     let revoke_answer = send_router_request(
         &mut test_session.router_connection,
@@ -990,12 +953,12 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
     let mut end_buffer = [0u8; 1];
     let watch_read = watch_client.read(&mut end_buffer);
     assert!(
-        matches!(watch_read, Ok(0) | Err(_)),
+        has_stream_ended(&watch_read),
         "the watch stream ends at the revoke: {watch_read:?}"
     );
     let call_read = waiting_call.read(&mut end_buffer);
     assert!(
-        matches!(call_read, Ok(0) | Err(_)),
+        has_stream_ended(&call_read),
         "the waiting call ends at the revoke: {call_read:?}"
     );
     assert_eq!(
@@ -1014,18 +977,18 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
     std::fs::create_dir(&folder_path).expect("the folder makes");
     let folder_names = path_names_of(&folder_path);
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
-    let mut watch_client = connection
+    let watch_client = connection
         .open_watch_stream()
         .expect("the watch stream opens");
-    watch_client
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("the watch read timeout sets");
+    let mut watch_client =
+        TimedStreamSocket::from_stream_socket(watch_client, Duration::from_secs(15));
     let listed_folders = connection
         .list_folder(&folder_names, cfg!(windows))
         .expect("the listing answers");
     assert_eq!(listed_folders.len(), 1);
     assert_eq!(listed_folders[0].folder_path_names, folder_names);
     let watch_number = listed_folders[0]
+        .folder
         .change_watch_number
         .expect("the listing carries a watch number");
     write_file(&folder_path.join("made.txt"), b"hi");
@@ -1039,6 +1002,7 @@ fn a_listing_with_a_watch_stream_carries_a_watch_number_and_a_created_file_arriv
             entry_name,
             change_kind,
             attributes,
+            ..
         } = record
         {
             if entry_name == "made.txt" && change_kind == EntryChangeKind::Created {

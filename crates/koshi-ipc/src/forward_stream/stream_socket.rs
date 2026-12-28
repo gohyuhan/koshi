@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -284,7 +284,9 @@ impl StreamSocket {
         }
     }
 
-    /// Read queued bytes or wait for them until `deadline`. On Unix the socket must be nonblocking.
+    /// Read queued bytes or wait for them until `deadline`. On Windows the read timeout of a TCP
+    /// socket stays at the time that was left when the read started, until the next call of this
+    /// method or of [`clear_read_timeout`](Self::clear_read_timeout).
     ///
     /// # Errors
     /// Returns a timeout on expiry, the socket error on failure, or `Unsupported` for a named pipe.
@@ -321,19 +323,18 @@ impl StreamSocket {
         }
     }
 
-    /// Set the read timeout of this socket. A named pipe has no such
-    /// timeout here; the call does nothing there.
+    /// Take away the read timeout that [`read_before`](Self::read_before)
+    /// leaves on a TCP socket on Windows. The call does nothing for a named
+    /// pipe, and nothing on Unix.
     ///
     /// # Errors
-    /// The OS failure of setting the timeout.
-    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            StreamSocket::Tcp(stream) => stream.set_read_timeout(timeout),
-            #[cfg(unix)]
-            StreamSocket::Unix(stream) => stream.set_read_timeout(timeout),
-            #[cfg(windows)]
-            StreamSocket::NamedPipe(_) => Ok(()),
+    /// The OS failure of clearing the timeout.
+    pub fn clear_read_timeout(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let StreamSocket::Tcp(stream) = self {
+            return stream.set_read_timeout(None);
         }
+        Ok(())
     }
 
     /// One more handle to this socket, as [`split_for_workers`](Self::split_for_workers)
@@ -430,11 +431,17 @@ fn get_pipe_handle(stream: &interprocess::local_socket::Stream) -> PipeHandle {
 }
 
 impl Read for StreamSocket {
+    /// Read queued bytes or wait for them for as long as it takes. A shutdown
+    /// of either end of the socket ends the wait. On Windows a read timeout
+    /// that [`read_before`](StreamSocket::read_before) left on a TCP socket
+    /// limits the wait.
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            StreamSocket::Tcp(stream) => stream.read(buffer),
+            StreamSocket::Tcp(stream) => crate::tls::read_socket_bytes_before(stream, buffer, None),
             #[cfg(unix)]
-            StreamSocket::Unix(stream) => stream.read(buffer),
+            StreamSocket::Unix(stream) => {
+                crate::tls::read_socket_bytes_before(stream, buffer, None)
+            }
             #[cfg(windows)]
             StreamSocket::NamedPipe(NamedPipeSocket { stream, pipe_watch }) => {
                 pipe_watch.run_pipe_step(|| stream.read(buffer), || Ok(0))
@@ -526,7 +533,7 @@ pub enum CarriedSocket {
         /// The descriptor number.
         descriptor: i32,
     },
-    /// A listening loopback TCP descriptor for a session folder's NFS
+    /// A listening Unix socket descriptor for a session folder's NFS
     /// server. Unix only.
     #[cfg(unix)]
     UnixNfsListener {

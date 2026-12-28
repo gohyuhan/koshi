@@ -5610,3 +5610,19 @@ fn upload_parses_local_paths() {
         }
     );
 }
+
+#[test]
+fn folder_mounts_a_server_and_close_unmounts_it() {
+    for (argument_values, should_close) in [
+        (vec!["koshi", "folder", "desk"], false),
+        (vec!["koshi", "folder", "desk", "--close"], true),
+    ] {
+        assert_eq!(
+            parse_cli_command(&argument_values),
+            CliCommand::Folder {
+                server_reference: "desk".to_string(),
+                should_close,
+            }
+        );
+    }
+}

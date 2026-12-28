@@ -15,7 +15,13 @@ use sha2::{Digest, Sha256};
 use super::engine::{StreamEntry, StreamOpenState};
 use super::*;
 use crate::remote_wire::{StreamResume, StreamResumeCount};
-use crate::transport::{build_frame_halves, Deadlined, FrameReader, FrameWriter, ReceivedFrame};
+use crate::transport::{
+    build_frame_halves, compute_step_deadline, Deadlined, FrameReader, FrameWriter, ReceivedFrame,
+};
+
+/// More bytes than one stream window and the socket buffers of a program that
+/// does not read can hold: each of the two buffers grows to at most 4 MiB.
+const BYTE_COUNT_PAST_SOCKET_BUFFERS: usize = 16 * 1024 * 1024;
 
 /// How many streams `engine`'s table holds.
 pub(crate) fn count_streams(engine: &ForwardStreamEngine) -> usize {
@@ -243,39 +249,67 @@ pub(crate) const ENGINE_TEST_WAIT_DURATION: Duration = Duration::from_secs(15);
 
 /// One TCP half with deadlines, for the framed link halves.
 struct TcpHalf {
-    stream: TcpStream,
+    socket: StreamSocket,
+    deadline: Option<Instant>,
+    idle_timeout: Option<Duration>,
+}
+
+impl TcpHalf {
+    /// A half over a clone of `stream`, with no deadline and no idle timeout.
+    fn from_tcp_stream(stream: &TcpStream) -> TcpHalf {
+        let cloned_stream = stream.try_clone().expect("clone the stream");
+        TcpHalf {
+            socket: StreamSocket::from_tcp_stream(cloned_stream),
+            deadline: None,
+            idle_timeout: None,
+        }
+    }
+
+    /// Give the stream's writes the time left until the half's limit.
+    fn update_write_timeout(&self) {
+        let write_timeout =
+            compute_step_deadline(self.deadline, self.idle_timeout).map(|step_deadline| {
+                step_deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1))
+            });
+        if let StreamSocket::Tcp(stream) = &self.socket {
+            let _ = stream.set_write_timeout(write_timeout);
+        }
+    }
 }
 
 impl Read for TcpHalf {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buffer)
+        match compute_step_deadline(self.deadline, self.idle_timeout) {
+            Some(step_deadline) => self.socket.read_before(buffer, step_deadline),
+            None => {
+                self.socket.clear_read_timeout()?;
+                self.socket.read(buffer)
+            }
+        }
     }
 }
 
 impl Write for TcpHalf {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
+        self.socket.write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.socket.flush()
     }
 }
 
 impl Deadlined for TcpHalf {
     fn set_deadline(&mut self, deadline: Option<Instant>) {
-        let timeout_duration = deadline.map(|deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
-        let _ = self.stream.set_read_timeout(timeout_duration);
-        let _ = self.stream.set_write_timeout(timeout_duration);
+        self.deadline = deadline;
+        self.update_write_timeout();
     }
 
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
-        let _ = self.stream.set_read_timeout(idle_timeout);
-        let _ = self.stream.set_write_timeout(idle_timeout);
+        self.idle_timeout = idle_timeout;
+        self.update_write_timeout();
     }
 }
 
@@ -290,15 +324,9 @@ pub(crate) fn build_tcp_pair() -> (TcpStream, TcpStream) {
 
 /// Framed halves over one end of a TCP pair.
 pub(crate) fn build_link_halves(stream: &TcpStream) -> (FrameReader, FrameWriter) {
-    let reader_stream = stream.try_clone().expect("clone the link reader end");
-    let writer_stream = stream.try_clone().expect("clone the link writer end");
     build_frame_halves(
-        Box::new(TcpHalf {
-            stream: reader_stream,
-        }),
-        Box::new(TcpHalf {
-            stream: writer_stream,
-        }),
+        Box::new(TcpHalf::from_tcp_stream(stream)),
+        Box::new(TcpHalf::from_tcp_stream(stream)),
     )
 }
 
@@ -906,7 +934,7 @@ fn an_active_stream_moves_sixteen_mebibytes_while_the_other_streams_stay_idle() 
 fn a_stream_whose_peer_never_reads_stops_at_the_window_while_a_second_stream_finishes() {
     let engine_pair = build_engine_pair();
     let viewer_program = open_viewer_stream(&engine_pair, 1);
-    let sent_bytes = vec![0x5au8; 4 * 1024 * 1024];
+    let sent_bytes = vec![0x5au8; BYTE_COUNT_PAST_SOCKET_BUFFERS];
     let writer_program = viewer_program.try_clone().expect("clone");
     let sent_for_writer = sent_bytes.clone();
     let writer_thread = std::thread::spawn(move || {
@@ -959,7 +987,7 @@ fn kept_bytes_stay_at_the_window_in_the_router_to_viewer_direction() {
     let engine_pair = build_engine_pair();
     let viewer_program = open_viewer_stream(&engine_pair, 1);
     let mut router_program = engine_pair.router_program_end(1);
-    let sent_bytes = vec![0xa5u8; 8 * 1024 * 1024];
+    let sent_bytes = vec![0xa5u8; BYTE_COUNT_PAST_SOCKET_BUFFERS];
     let sent_for_writer = sent_bytes.clone();
     let writer_thread = std::thread::spawn(move || {
         let _ = router_program.write_all(&sent_for_writer);
@@ -1015,6 +1043,23 @@ fn a_refused_stream_leaves_the_table_and_closes_the_opener_socket() {
         "the opener socket reads end of input"
     );
     assert!(engine_pair.viewer_engine.is_link_live());
+}
+
+#[test]
+fn the_bytes_behind_a_refused_open_are_ignored_and_the_link_stands() {
+    let engine_pair = build_engine_pair_with(Some(StreamRefusal::ConnectionRefused), false);
+    for stream_id in [1, 3] {
+        let (engine_end_stream, mut program_end_stream) = build_tcp_pair();
+        program_end_stream
+            .write_all(&[0x55; 200 * 1024])
+            .expect("write before the open");
+        assert_eq!(
+            open_test_stream(&engine_pair.viewer_engine, engine_end_stream, 1),
+            stream_id
+        );
+        wait_until(|| count_streams(&engine_pair.viewer_engine) == 0);
+        assert!(engine_pair.viewer_engine.is_link_live());
+    }
 }
 
 #[test]
@@ -1304,53 +1349,11 @@ fn build_raw_peer_pair() -> RawPeerPair {
     }
 }
 
-#[test]
-fn data_waits_for_the_open_answer_and_then_flows() {
-    let mut raw_peer_pair = build_raw_peer_pair();
-    let (engine_end_stream, mut program_end_stream) = build_tcp_pair();
-    assert_eq!(
-        open_test_stream(&raw_peer_pair.viewer_engine, engine_end_stream, 1),
-        1
-    );
-    let open_frame: ForwardControlFrame = match raw_peer_pair
-        .peer_reader
-        .recv_message_or_binary()
-        .expect("read the open")
-    {
-        ReceivedFrame::Message(frame) => frame,
-        ReceivedFrame::Binary(_) => panic!("the open is a control frame"),
-    };
-    assert_eq!(
-        open_frame,
-        ForwardControlFrame::OpenStream {
-            stream_id: 1,
-            forward_id: 1,
-        }
-    );
-    let early_bytes = vec![0x77u8; 100 * 1024];
-    program_end_stream.write_all(&early_bytes).expect("write");
-
-    raw_peer_pair
-        .peer_reader
-        .set_deadline(Some(Instant::now() + Duration::from_millis(300)));
-    let gated_read = raw_peer_pair
-        .peer_reader
-        .recv_message_or_binary::<ForwardControlFrame>();
-    raw_peer_pair.peer_reader.set_deadline(None);
-    assert!(
-        gated_read.is_err(),
-        "no data frame precedes the open answer"
-    );
-
-    raw_peer_pair
-        .peer_writer
-        .send(&ForwardControlFrame::StreamOpened { stream_id: 1 })
-        .expect("answer the open");
-    wait_for_stream_open(&raw_peer_pair.viewer_engine, 1);
+/// Read data frames of stream `1` until they carry `byte_count` bytes.
+fn read_stream_bytes(peer_reader: &mut FrameReader, byte_count: usize) -> Vec<u8> {
     let mut received_bytes = Vec::new();
-    while received_bytes.len() < early_bytes.len() {
-        match raw_peer_pair
-            .peer_reader
+    while received_bytes.len() < byte_count {
+        match peer_reader
             .recv_message_or_binary::<ForwardControlFrame>()
             .expect("read data")
         {
@@ -1362,7 +1365,33 @@ fn data_waits_for_the_open_answer_and_then_flows() {
             ReceivedFrame::Message(frame) => panic!("want data, got {frame:?}"),
         }
     }
-    assert_eq!(received_bytes, early_bytes);
+    received_bytes
+}
+
+#[test]
+fn data_goes_behind_the_open_before_its_answer_and_on_after_it() {
+    let mut raw_peer_pair = build_raw_peer_pair();
+    let mut program_end_stream = open_unanswered_raw_stream(&mut raw_peer_pair);
+    let early_bytes = vec![0x77u8; 100 * 1024];
+    program_end_stream.write_all(&early_bytes).expect("write");
+    assert_eq!(
+        read_stream_bytes(&mut raw_peer_pair.peer_reader, early_bytes.len()),
+        early_bytes
+    );
+    assert_eq!(
+        stream_open_state(&raw_peer_pair.viewer_engine, 1),
+        Some(StreamOpenState::PendingOpen)
+    );
+    raw_peer_pair
+        .peer_writer
+        .send(&ForwardControlFrame::StreamOpened { stream_id: 1 })
+        .expect("answer the open");
+    wait_for_stream_open(&raw_peer_pair.viewer_engine, 1);
+    program_end_stream.write_all(b"after").expect("write");
+    assert_eq!(
+        read_stream_bytes(&mut raw_peer_pair.peer_reader, 5),
+        b"after"
+    );
 }
 
 #[test]
@@ -1507,9 +1536,13 @@ fn open_unanswered_raw_stream(raw_peer_pair: &mut RawPeerPair) -> TcpStream {
 }
 
 #[test]
-fn a_pending_open_the_peer_never_saw_is_sent_again_first_on_the_new_link() {
+fn a_pending_open_the_peer_never_saw_is_sent_again_first_on_the_new_link_with_its_bytes() {
     let mut raw_peer_pair = build_raw_peer_pair();
-    let _program_end_stream = open_unanswered_raw_stream(&mut raw_peer_pair);
+    let mut program_end_stream = open_unanswered_raw_stream(&mut raw_peer_pair);
+    program_end_stream
+        .write_all(b"lost with the link")
+        .expect("write");
+    read_stream_bytes(&mut raw_peer_pair.peer_reader, 18);
     let (viewer_engine, viewer_stream_resume, claimed_generation, prepare_outcome) =
         return_raw_viewer_with(raw_peer_pair, &build_stream_resume(Vec::new()));
     assert_eq!(
@@ -1541,6 +1574,10 @@ fn a_pending_open_the_peer_never_saw_is_sent_again_first_on_the_new_link() {
             stream_id: 1,
             forward_id: 1,
         })
+    );
+    assert_eq!(
+        read_stream_bytes(&mut peer_reader, 18),
+        b"lost with the link"
     );
 }
 
@@ -1976,7 +2013,7 @@ fn prepare_resume_does_not_wait_on_a_stream_whose_destination_never_reads() {
     let _first_viewer_program = open_viewer_stream(&engine_pair, 1);
     let mut third_viewer_program = open_viewer_stream(&engine_pair, 3);
     let mut first_router_program = engine_pair.router_program_end(1);
-    let blocked_bytes = vec![0x5au8; 4 * 1024 * 1024];
+    let blocked_bytes = vec![0x5au8; BYTE_COUNT_PAST_SOCKET_BUFFERS];
     let blocked_for_writer = blocked_bytes.clone();
     std::thread::spawn(move || {
         let _ = first_router_program.write_all(&blocked_for_writer);
@@ -3996,4 +4033,48 @@ fn non_loopback_urls_name_no_port() {
     assert_eq!(find_loopback_url_port("localhost:5173"), None);
     assert_eq!(find_loopback_url_port("http://127.5.0.9:8080/"), None);
     assert_eq!(find_loopback_url_port("http://localhost:0/"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_socket_read_waits_past_the_read_timeout_of_the_socket() {
+    let (tcp_stream, tcp_peer) = build_tcp_pair();
+    tcp_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the TCP read timeout");
+    let (unix_stream, unix_peer) =
+        std::os::unix::net::UnixStream::pair().expect("a Unix socket pair");
+    unix_stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the Unix read timeout");
+
+    for (mut stream_socket, mut peer_socket) in [
+        (
+            StreamSocket::from_tcp_stream(tcp_stream),
+            StreamSocket::from_tcp_stream(tcp_peer),
+        ),
+        (
+            StreamSocket::from_unix_stream(unix_stream),
+            StreamSocket::from_unix_stream(unix_peer),
+        ),
+    ] {
+        let sending_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            peer_socket
+                .write_all(b"late")
+                .expect("the late bytes are sent");
+            peer_socket
+                .shutdown_write()
+                .expect("the peer ends its write direction");
+            peer_socket
+        });
+
+        let mut read_bytes = Vec::new();
+        stream_socket
+            .read_to_end(&mut read_bytes)
+            .expect("the late bytes and the end are read");
+
+        assert_eq!(read_bytes, b"late");
+        drop(sending_thread.join().expect("the sending thread ends"));
+    }
 }

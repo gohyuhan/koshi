@@ -2,7 +2,7 @@
 //! watch makes for writes, creations and renames of the files it watches.
 
 use std::ffi::OsStr;
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, RemoveKind};
 
@@ -147,6 +147,46 @@ fn an_event_counts_for_a_listed_file_or_a_folder_above_it_and_never_for_an_acces
         ),
         &counted_paths
     ));
+}
+
+/// A signal whose events count for `koshi.kdl`.
+fn build_test_signal() -> WatchSignal {
+    let watch_signal = WatchSignal::default();
+    watch_signal.set_counted_paths(vec![PathBuf::from("/home/user/.config/koshi/koshi.kdl")]);
+    watch_signal
+}
+
+/// Note a write to the file `file_name` of the config folder.
+fn note_test_write(watch_signal: &WatchSignal, file_name: &str) {
+    watch_signal.note_event_result(&Ok(build_event(
+        EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+        &[&format!("/home/user/.config/koshi/{file_name}")],
+    )));
+}
+
+#[test]
+fn events_that_come_while_the_thread_is_busy_leave_one_mark() {
+    let watch_signal = build_test_signal();
+    note_test_write(&watch_signal, "koshi.kdl.swp");
+    assert!(!watch_signal.lock_state().has_counted_event);
+
+    for _ in 0..3 {
+        note_test_write(&watch_signal, "koshi.kdl");
+    }
+
+    assert!(watch_signal.wait_for_counted_event());
+    assert!(!watch_signal.lock_state().has_counted_event);
+    assert!(watch_signal.wait_for_settle());
+}
+
+#[test]
+fn a_stopped_signal_ends_each_wait_also_while_an_event_is_marked() {
+    let watch_signal = build_test_signal();
+    note_test_write(&watch_signal, "koshi.kdl");
+    watch_signal.stop();
+
+    assert!(!watch_signal.wait_for_settle());
+    assert!(!watch_signal.wait_for_counted_event());
 }
 
 #[test]

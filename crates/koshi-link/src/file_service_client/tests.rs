@@ -227,7 +227,7 @@ fn listing_rejects_a_duplicate_folder() {
             &mut wire,
             &FileServiceAnswer::FolderListed {
                 folder_path_names: vec![],
-                change_watch_number: None,
+                folder: make_unwatched_folder(),
             },
         )
         .unwrap();
@@ -236,6 +236,85 @@ fn listing_rejects_a_duplicate_folder() {
         read_listing(wire.as_slice(), &[]).err(),
         Some(malformed_answer("invalid or repeated listed folder"))
     );
+}
+
+#[test]
+fn listing_rejects_a_name_past_its_byte_limit() {
+    let read_folder = |entries: Vec<FileServiceEntry>, unrepresentable_entry_names: Vec<String>| {
+        let mut wire = Vec::new();
+        for answer in [
+            FileServiceAnswer::FolderEntries {
+                folder_path_names: Vec::new(),
+                entries,
+                unrepresentable_entry_names,
+            },
+            FileServiceAnswer::FolderListed {
+                folder_path_names: Vec::new(),
+                folder: make_unwatched_folder(),
+            },
+            FileServiceAnswer::ListingEnd,
+        ] {
+            write_file_service_record(&mut wire, &answer).expect("the answer writes");
+        }
+        read_listing(wire.as_slice(), &[]).map(|listed_folders| listed_folders.len())
+    };
+    let longest_name = "a".repeat(MAX_ENTRY_NAME_BYTE_COUNT);
+    let longest_unrepresentable_name = "a".repeat(MAX_UNREPRESENTABLE_NAME_BYTE_COUNT);
+    assert_eq!(
+        read_folder(
+            vec![listed_entry(longest_name.clone())],
+            vec![longest_unrepresentable_name.clone()]
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        read_folder(vec![listed_entry(format!("{longest_name}a"))], Vec::new()),
+        Err(malformed_answer("invalid listed name"))
+    );
+    assert_eq!(
+        read_folder(Vec::new(), vec![format!("{longest_unrepresentable_name}a")]),
+        Err(malformed_answer("an unrepresentable name is too long"))
+    );
+}
+
+#[test]
+fn an_answered_entry_name_that_no_path_can_hold_is_rejected() {
+    let read_answered_name = |path_names: &[String], entry_name: &str| {
+        let answer = FileServiceAnswer::Attributes {
+            entry_name: entry_name.to_string(),
+            attributes: listed_entry(String::new()).attributes,
+            parent_folder: Some(Box::new(make_unwatched_folder())),
+        };
+        build_entry_state_answer(path_names, answer).map(|entry_state| {
+            entry_state
+                .entry_attributes_answer
+                .map(|entry_attributes| entry_attributes.entry_name)
+        })
+    };
+    let file_path_names = ["docs".to_string(), "Notes.md".to_string()];
+    assert_eq!(
+        read_answered_name(&file_path_names, "notes.md"),
+        Ok(Some("notes.md".to_string()))
+    );
+    assert_eq!(read_answered_name(&[], ""), Ok(Some(String::new())));
+    let too_long_name = "a".repeat(MAX_ENTRY_NAME_BYTE_COUNT + 1);
+    for invalid_name in ["", "..", "a/b", &too_long_name] {
+        assert_eq!(
+            read_answered_name(&file_path_names, invalid_name),
+            Err(malformed_answer("invalid entry name"))
+        );
+    }
+    assert_eq!(
+        read_answered_name(&[], "docs"),
+        Err(malformed_answer("invalid entry name"))
+    );
+}
+
+fn make_unwatched_folder() -> FolderWatchState {
+    FolderWatchState {
+        folder_attributes: listed_entry(String::new()).attributes,
+        change_watch_number: None,
+    }
 }
 
 fn listed_entry(entry_name: String) -> FileServiceEntry {
@@ -291,7 +370,7 @@ fn listing_accepts_a_requested_folder_larger_than_the_subtree_limit() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -309,7 +388,7 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -324,7 +403,7 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: subfolder_names,
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();
@@ -356,7 +435,7 @@ fn listing_accepts_a_drive_root_answer_with_a_canonical_drive_letter() {
         &mut wire,
         &FileServiceAnswer::FolderListed {
             folder_path_names: drive_path_names.clone(),
-            change_watch_number: None,
+            folder: make_unwatched_folder(),
         },
     )
     .unwrap();

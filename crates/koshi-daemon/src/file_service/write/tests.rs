@@ -15,6 +15,7 @@ use koshi_ipc::file_service::{
     read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceCall,
     FileServiceRefusal, NotWritableReason,
 };
+use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
 /// Longer than one tick of the clock that stamps file change times.
 #[cfg(unix)]
@@ -91,10 +92,8 @@ fn exchange_call_with_bytes(
     call: &FileServiceCall,
     range_bytes: &[u8],
 ) -> Option<FileServiceAnswer> {
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(server);
     let server_thread = std::thread::spawn(move || {
         serve_one_call(&served_server, server_end);
@@ -530,6 +529,7 @@ fn attributes_answer(file_path: &Path) -> Option<FileServiceAnswer> {
     Some(FileServiceAnswer::Attributes {
         entry_name,
         attributes,
+        parent_folder: None,
     })
 }
 
@@ -789,6 +789,261 @@ fn a_rename_collision_answers_exists_and_a_matching_replace_succeeds() {
     assert_eq!(replace_answer, attributes_answer(&to_path));
     assert_eq!(std::fs::read(&to_path).expect("the file reads"), b"from");
     assert!(!from_path.exists());
+}
+
+#[cfg(unix)]
+fn set_mode(entry_path: &Path, unix_mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(entry_path, std::fs::Permissions::from_mode(unix_mode))
+        .expect("the mode is set");
+}
+
+#[cfg(unix)]
+fn read_unix_mode(entry_path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(entry_path)
+        .expect("the metadata reads")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn ask_for_mode(
+    test_server: &WriteTestServer,
+    entry_path: &Path,
+    unix_mode: u32,
+) -> Option<FileServiceAnswer> {
+    exchange_call(
+        &test_server.server,
+        &FileServiceCall::SetUnixMode {
+            path_names: path_names_of(entry_path, &[]),
+            unix_mode,
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_keeps_the_execute_bits_that_the_viewer_does_not_see() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "run.sh", b"exit 0");
+    for (mode_before, requested_mode, mode_after) in [
+        (0o644, 0o600, 0o600),
+        (0o600, 0o644, 0o644),
+        (0o755, 0o644, 0o755),
+        (0o711, 0o600, 0o711),
+        (0o755, 0o600, 0o700),
+        (0o755, 0o444, 0o555),
+        (0o644, 0o755, 0o755),
+        (0o755, 0o000, 0o000),
+    ] {
+        set_mode(&file_path, mode_before);
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        let Some(FileServiceAnswer::UnixModeSet { attributes, .. }) = answer else {
+            panic!("{mode_before:o} with {requested_mode:o} answered {answer:?}");
+        };
+        assert_eq!(
+            (attributes.unix_mode, read_unix_mode(&file_path)),
+            (mode_after, mode_after),
+            "{mode_before:o} with {requested_mode:o}"
+        );
+    }
+
+    let folder_path = directory.path().join("folder");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    set_mode(&folder_path, 0o755);
+    ask_for_mode(&test_server, &folder_path, 0o700);
+    assert_eq!(read_unix_mode(&folder_path), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_keeps_or_clears_a_special_bit_and_never_adds_one() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_path = directory.path().join("shared");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    set_mode(&folder_path, 0o1755);
+    ask_for_mode(&test_server, &folder_path, 0o1777);
+    assert_eq!(read_unix_mode(&folder_path), 0o1777);
+    ask_for_mode(&test_server, &folder_path, 0o755);
+    assert_eq!(read_unix_mode(&folder_path), 0o755);
+
+    let file_path = make_file(directory.path(), "tool", b"tool");
+    set_mode(&file_path, 0o755);
+    for special_bit in [0o4000, 0o2000, 0o1000] {
+        assert_eq!(
+            ask_for_mode(&test_server, &file_path, special_bit | 0o644),
+            refused_answer(FileServiceRefusal::PermissionDenied)
+        );
+        assert_eq!(read_unix_mode(&file_path), 0o755);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_of_a_link_is_refused_and_leaves_its_target() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let target_path = make_file(directory.path(), "target.txt", b"target");
+    set_mode(&target_path, 0o644);
+    let link_path = directory.path().join("link");
+    std::os::unix::fs::symlink(&target_path, &link_path).expect("the link makes");
+    assert_eq!(
+        ask_for_mode(&test_server, &link_path, 0o600),
+        refused_answer(FileServiceRefusal::PermissionDenied)
+    );
+    assert_eq!(read_unix_mode(&target_path), 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_nothing() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    set_mode(&file_path, 0o644);
+    let path_names = path_names_of(&file_path, &[]);
+    let first_version = version_of(&path_names);
+    std::thread::sleep(FILE_SYSTEM_CLOCK_TICK_WAIT);
+    for (requested_mode, is_version_kept) in [(0o644, true), (0o600, false)] {
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        let Some(FileServiceAnswer::UnixModeSet {
+            attributes,
+            replaced_version,
+        }) = answer
+        else {
+            panic!("{requested_mode:o} answered {answer:?}");
+        };
+        assert_eq!(replaced_version.as_ref(), Some(&first_version));
+        assert_eq!(attributes.file_version, version_of(&path_names));
+        assert_eq!(attributes.file_version == first_version, is_version_kept);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "tool", b"old");
+    set_mode(&file_path, 0o755);
+    let change_target =
+        resolve_change_target(&path_names_of(&file_path, &[])).expect("the target resolves");
+    let find_tool = || {
+        find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+            .expect("the entry is found")
+    };
+    let set_tool_mode = |entry_stat: &EntryStat| {
+        set_mode_in_change_folder(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            entry_stat,
+            0o4755,
+        )
+    };
+
+    let first_stat = find_tool();
+    let replacement_path = make_file(directory.path(), "tool.new", b"new");
+    set_mode(&replacement_path, 0o755);
+    std::fs::rename(&replacement_path, &file_path).expect("the replacement moves");
+    assert_eq!(set_tool_mode(&first_stat), Err(FileServiceRefusal::Changed));
+    assert_eq!(read_unix_mode(&file_path), 0o755);
+
+    let second_stat = find_tool();
+    set_mode(&file_path, 0o700);
+    assert_eq!(
+        set_tool_mode(&second_stat),
+        Err(FileServiceRefusal::Changed)
+    );
+    assert_eq!(read_unix_mode(&file_path), 0o700);
+
+    let third_stat = find_tool();
+    std::fs::remove_file(&file_path).expect("the file goes");
+    assert_eq!(set_tool_mode(&third_stat), Err(FileServiceRefusal::Changed));
+    let target_path = make_file(directory.path(), "target", b"target");
+    set_mode(&target_path, 0o755);
+    std::os::unix::fs::symlink(&target_path, &file_path).expect("the link makes");
+    assert_eq!(set_tool_mode(&third_stat), Err(FileServiceRefusal::Changed));
+    assert_eq!(read_unix_mode(&target_path), 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_and_a_folder_that_their_owner_cannot_read_take_a_mode() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "locked.txt", b"locked");
+    let folder_path = directory.path().join("locked");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    for (entry_path, mode_before, requested_mode) in [
+        (&file_path, 0o000, 0o644),
+        (&file_path, 0o200, 0o600),
+        (&folder_path, 0o300, 0o700),
+        (&folder_path, 0o000, 0o755),
+    ] {
+        set_mode(entry_path, mode_before);
+        let answer = ask_for_mode(&test_server, entry_path, requested_mode);
+        assert!(
+            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            "{mode_before:o} answered {answer:?}"
+        );
+        assert_eq!(read_unix_mode(entry_path), requested_mode);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mode_without_a_write_bit_makes_a_file_read_only_and_a_write_bit_ends_that() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    for (requested_mode, is_read_only) in
+        [(0o644, false), (0o444, true), (0o400, true), (0o600, false)]
+    {
+        let answer = ask_for_mode(&test_server, &file_path, requested_mode);
+        assert!(
+            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            "{answer:?}"
+        );
+        let permissions = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions();
+        assert_eq!(permissions.readonly(), is_read_only, "{requested_mode:o}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaces_a_program_gets_its_execute_bits() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    for (moved_mode, replaced_mode, mode_after) in [
+        (0o644, 0o755, 0o755),
+        (0o600, 0o755, 0o700),
+        (0o644, 0o644, 0o644),
+        (0o755, 0o644, 0o755),
+    ] {
+        let from_path = make_file(directory.path(), "new.tmp", b"new");
+        let to_path = make_file(directory.path(), "run.sh", b"old");
+        set_mode(&from_path, moved_mode);
+        set_mode(&to_path, replaced_mode);
+        let to_names = path_names_of(&to_path, &[]);
+        let answer = exchange_call(
+            &test_server.server,
+            &FileServiceCall::Rename {
+                from_path_names: path_names_of(&from_path, &[]),
+                to_path_names: to_names.clone(),
+                replaced_version: Some(version_of(&to_names)),
+            },
+        );
+        assert_eq!(answer, attributes_answer(&to_path));
+        assert_eq!(
+            read_unix_mode(&to_path),
+            mode_after,
+            "{moved_mode:o} over {replaced_mode:o}"
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1453,6 +1708,58 @@ impl Drop for VirtualDiskGuard {
     }
 }
 
+/// Write four bytes into a new file of `folder_path` as a save does, hold the
+/// written handle for 3 seconds, and check that the version read before its
+/// close is the version of the file after it. FAT32 keeps times in steps of 2
+/// seconds.
+#[cfg(windows)]
+fn assert_close_keeps_the_saved_version(folder_path: &Path) {
+    let file_path = make_file(folder_path, "held.txt", b"abcdefghij");
+    let staging_directory = TempDir::new().expect("the staging directory makes");
+    let staging_path = make_file(staging_directory.path(), "write.staging", b"WXYZ");
+    let mut staging_file = File::open(&staging_path).expect("the staging file opens");
+    let mut target_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file_path)
+        .expect("the target opens");
+    apply_in_place_ranges(
+        &mut target_file,
+        &mut staging_file,
+        &[WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4,
+        }],
+        10,
+    )
+    .expect("the ranges write");
+    let saved_version = file_version_of_opened_file(&target_file).expect("the version reads");
+    std::thread::sleep(Duration::from_secs(3));
+    drop(target_file);
+    assert_eq!(version_of(&path_names_of(&file_path, &[])), saved_version);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_saved_version_stays_when_the_written_handle_closes_later_on_ntfs() {
+    let directory = TempDir::new().expect("the directory makes");
+    assert_close_keeps_the_saved_version(directory.path());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs admin for a virtual disk; run by the virtual disk CI step"]
+fn virtual_disk_fat32_saved_version_stays_when_the_written_handle_closes_later() {
+    let directory = TempDir::new().expect("the directory makes");
+    let (drive_letter, _virtual_disk_guard) =
+        attach_windows_virtual_disk(directory.path(), 64, "fat32");
+    assert_close_keeps_the_saved_version(Path::new(&format!("{drive_letter}:\\")));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "needs admin for a virtual disk; run by the virtual disk CI step"]
@@ -1649,10 +1956,8 @@ fn a_link_swapped_after_the_open_answers_changed_and_the_link_target_keeps_its_b
         .commit_gate
         .start_commit(std::slice::from_ref(&entry_stat.identity_key))
         .expect("the permit takes");
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
     let server_thread = std::thread::spawn(move || {
         serve_one_call(&served_server, server_end);
@@ -2361,10 +2666,9 @@ fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_sav
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
     let base_version = version_of(&path_names);
-    let (mut first_client, first_server_end) = connected_pair();
-    first_client
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (first_client, first_server_end) = connected_pair();
+    let mut first_client =
+        TimedStreamSocket::from_stream_socket(first_client, Duration::from_secs(20));
     let first_served_server = Arc::clone(&test_server.server);
     let first_server_thread = std::thread::spawn(move || {
         serve_one_call(&first_served_server, first_server_end);
@@ -2435,10 +2739,8 @@ fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_re
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
-    let (mut client_end, server_end) = connected_pair();
-    client_end
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("the read timeout sets");
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
     let (served_sender, served_receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -2478,5 +2780,38 @@ fn a_saved_write_leaves_no_staging_file_and_no_record() {
     assert_eq!(
         list_names_ending_with(&journal_folder_of(&test_server), &[".journal", ".staging"]),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn range_bytes_that_come_later_than_the_call_record_limit_are_saved() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    let (client_end, server_end) = connected_pair();
+    let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
+    let served_server = Arc::clone(&test_server.server);
+    let server_thread = std::thread::spawn(move || {
+        serve_one_call(&served_server, server_end);
+    });
+    write_file_service_record(
+        &mut client_end,
+        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
+    )
+    .expect("the call record writes");
+    std::thread::sleep(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_millis(500));
+    client_end
+        .write_all(b"WXYZ")
+        .expect("the range bytes write");
+    let _ = client_end.shutdown_write();
+    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    server_thread.join().expect("the call thread ends");
+
+    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
     );
 }

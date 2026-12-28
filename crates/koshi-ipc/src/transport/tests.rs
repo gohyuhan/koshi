@@ -2548,3 +2548,68 @@ fn every_clone_of_a_connected_tcp_stream_shuts_its_write_side_down() {
     let accepted_streams = accept_thread.join().expect("the accept thread ends");
     assert_eq!(accepted_streams.len(), CONNECT_COUNT);
 }
+
+/// Give `connection`'s socket a read timeout of 20 ms.
+#[cfg(unix)]
+fn set_short_socket_read_timeout(connection: &Connection) {
+    get_unix_stream(&connection.socket_stream)
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("set the socket's read timeout");
+}
+
+/// Send the frame `"late"` on `sender` after 200 ms, on a thread that hands
+/// `sender` back.
+#[cfg(unix)]
+fn send_late_frame(mut sender: Connection) -> thread::JoinHandle<Connection> {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        sender.send(&"late").expect("the late frame is sent");
+        sender
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_whole_connections_read_waits_past_the_read_timeout_of_the_socket() {
+    let (mut caller, peer) = connect_caller_and_peer("late-whole");
+    set_short_socket_read_timeout(&caller);
+    let sending_thread = send_late_frame(peer);
+
+    let received_text: String = caller.recv().expect("the late frame arrives");
+
+    assert_eq!(received_text, "late");
+    drop(sending_thread.join().expect("the sending thread ends"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_split_connections_read_waits_past_the_read_timeout_of_the_socket() {
+    let (caller, peer) = connect_caller_and_peer("late-split");
+    set_short_socket_read_timeout(&caller);
+    let (mut frame_reader, _frame_writer) = caller.split();
+    let sending_thread = send_late_frame(peer);
+
+    let received_text: String = frame_reader.recv().expect("the late frame arrives");
+
+    assert_eq!(received_text, "late");
+    drop(sending_thread.join().expect("the sending thread ends"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_raw_read_waits_past_the_read_timeout_of_the_socket() {
+    use std::io::Read as _;
+
+    let (caller, peer) = connect_caller_and_peer("late-raw");
+    set_short_socket_read_timeout(&caller);
+    let (mut raw_reader, _raw_writer) = caller.split_raw();
+    let sending_thread = send_late_frame(peer);
+
+    let mut frame_bytes = [0u8; 10];
+    raw_reader
+        .read_exact(&mut frame_bytes)
+        .expect("the late frame arrives");
+
+    assert_eq!(&frame_bytes, b"\0\0\0\x06\"late\"");
+    drop(sending_thread.join().expect("the sending thread ends"));
+}

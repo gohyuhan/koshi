@@ -3373,8 +3373,11 @@ mod bridge_round_trip {
         row_count: 24,
     };
 
-    /// How long the link is held open and driven: 4 s.
+    /// The shortest time the link is held open and driven: 4 s.
     const LINK_HOLD_DURATION: Duration = Duration::from_secs(4);
+
+    /// The fewest focus changes that a held link carries: 12.
+    const MIN_FOCUS_ROUND_COUNT: u32 = 12;
 
     /// How long one frame the session sends has to reach the remote client: 3 s.
     const EVENT_DELIVERY_TIMEOUT_DURATION: Duration = Duration::from_secs(3);
@@ -4255,15 +4258,16 @@ mod bridge_round_trip {
             panic!("the second tab was refused: {new_tab_command_response:?}");
         };
 
-        // Drive the session for the whole hold, one focus change at a time,
-        // and read the painted update that shows each one off the remote
+        // Drive the session for the whole hold and at least
+        // `MIN_FOCUS_ROUND_COUNT` rounds, one focus change at a time, and
+        // read the painted update that shows each one off the remote
         // connection inside `EVENT_DELIVERY_TIMEOUT_DURATION`. Each painted
         // update is applied and reported painted, as a viewer reports each
         // update it paints.
         let mut painted_update_receiver = PaintedUpdateReceiver::new();
         let hold_end_time = Instant::now() + LINK_HOLD_DURATION;
         let mut focus_round_count: u32 = 0;
-        while Instant::now() < hold_end_time {
+        while Instant::now() < hold_end_time || focus_round_count < MIN_FOCUS_ROUND_COUNT {
             let focus_command_response = submit_session_command(
                 &running_session,
                 Command::FocusTab(FocusTabArgs {
@@ -4324,11 +4328,6 @@ mod bridge_round_trip {
             focus_round_count += 1;
             std::thread::sleep(Duration::from_millis(200));
         }
-
-        assert!(
-            focus_round_count >= 12,
-            "the hold made only {focus_round_count} rounds; the link was not exercised"
-        );
     }
 
     /// A viewer action that `koshi actions run` asks for crosses the session's

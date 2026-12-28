@@ -1,6 +1,6 @@
 //! Tests for how a file service engine counts running calls when the
-//! viewer opens one more call stream, and refuses a call stream its
-//! handler does not take.
+//! viewer opens one more call stream, refuses a call stream its handler does
+//! not take, and copies queued bytes.
 
 use super::*;
 
@@ -158,4 +158,24 @@ fn a_call_stream_its_handler_refuses_is_refused_and_never_opened() {
         .count();
     assert_eq!(opened_frame_count, 0);
     router_engine.close_all();
+}
+
+#[test]
+fn a_byte_range_is_copied_from_both_halves_of_a_wrapped_queue() {
+    let mut queued_bytes: VecDeque<u8> = VecDeque::with_capacity(8);
+    queued_bytes.extend(b"xxxxxabc");
+    queued_bytes.drain(..5);
+    queued_bytes.extend(b"def");
+    let (front_bytes, back_bytes) = queued_bytes.as_slices();
+    assert_eq!((front_bytes, back_bytes), (&b"abc"[..], &b"def"[..]));
+    for (byte_range, copied_bytes) in [
+        (0..6, &b"abcdef"[..]),
+        (1..4, b"bcd"),
+        (0..3, b"abc"),
+        (3..6, b"def"),
+        (4..5, b"e"),
+        (6..6, b""),
+    ] {
+        assert_eq!(copy_byte_range(&queued_bytes, byte_range), copied_bytes);
+    }
 }

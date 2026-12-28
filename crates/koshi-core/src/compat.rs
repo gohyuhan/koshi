@@ -126,6 +126,14 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `InviteCreated` and `InvitesCancelled` answers, and the
 /// `FindTailscaleDevice` request and its `TailscaleDeviceFound` answer.
 ///
+/// Version 4 adds the session folder requests: `OpenSessionFolder`,
+/// `CloseSessionFolder`, `FollowSessionFolder` and `AnswerWaitingEdit`, with
+/// their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,
+/// `WaitingEditsPart` and `WaitingEditAnswered` answers. A
+/// `FollowSessionFolder` gets one `SessionFolderChanged` at once and one per
+/// change. A change with more waiting edits than one answer takes has
+/// `WaitingEditsPart` answers before it.
+///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
 /// `v0.5.0` router leaves it out, and a `v0.5.0` caller ignores it.
@@ -439,7 +447,10 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// empty maps. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
-/// back with a closed request, an empty body and no overflow.
+/// back with a closed request, an empty body and no overflow. The
+/// `terminal_input` of a synchronized-output group holds `input_state` and
+/// `remaining_utf8_continuation_count`; the last 8 bytes that one of format 6
+/// or older also holds are not read.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

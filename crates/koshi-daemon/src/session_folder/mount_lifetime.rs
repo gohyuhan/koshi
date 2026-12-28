@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct SessionFolderMountLifetime {
     idle_duration: Duration,
     is_mounted: bool,
-    attached_terminal_count: u32,
+    attached_terminal_count: usize,
     idle_since: Option<Instant>,
 }
 
@@ -34,11 +34,6 @@ impl SessionFolderMountLifetime {
         self.is_mounted
     }
 
-    /// The number of attached terminals that hold the folder.
-    pub(crate) fn attached_terminal_count(&self) -> u32 {
-        self.attached_terminal_count
-    }
-
     /// Mount the folder at its first use: an open, a folder link, or
     /// `koshi folder`.
     pub(crate) fn note_first_use(&mut self, now: Instant) {
@@ -51,19 +46,19 @@ impl SessionFolderMountLifetime {
         }
     }
 
-    /// Attach one terminal and hold the folder mounted.
-    pub(crate) fn attach_terminal(&mut self, now: Instant) {
-        self.note_first_use(now);
-        self.attached_terminal_count = self.attached_terminal_count.saturating_add(1);
-        self.idle_since = None;
-    }
-
-    /// Detach one terminal. When none remains, the idle time starts.
-    pub(crate) fn detach_terminal(&mut self, now: Instant) {
-        self.attached_terminal_count = self.attached_terminal_count.saturating_sub(1);
-        if self.attached_terminal_count == 0 {
+    /// Record that `attached_terminal_count` terminals are attached. The idle
+    /// time starts when the last one detaches, and stops while any is attached.
+    pub(crate) fn set_attached_terminal_count(
+        &mut self,
+        attached_terminal_count: usize,
+        now: Instant,
+    ) {
+        if attached_terminal_count > 0 {
+            self.idle_since = None;
+        } else if self.attached_terminal_count > 0 {
             self.idle_since = Some(now);
         }
+        self.attached_terminal_count = attached_terminal_count;
     }
 
     /// The time the folder becomes idle enough to unmount.
@@ -98,12 +93,6 @@ impl SessionFolderMountLifetime {
         self.is_mounted = false;
         self.attached_terminal_count = 0;
         self.idle_since = None;
-    }
-
-    /// Whether a grant end forces an unmount now. A mounted folder
-    /// unmounts at once regardless of attached terminals or outbox.
-    pub(crate) fn should_force_unmount_on_grant_end(&self) -> bool {
-        self.is_mounted
     }
 }
 

@@ -19,8 +19,9 @@ pub const FORWARD_DATA_FRAME_KIND: u8 = 4;
 pub const FORWARD_DATA_FRAME_HEAD_BYTE_COUNT: usize = 5;
 
 /// How many bytes of one stream direction one side holds beyond the peer's
-/// last grant: 256 KiB.
-pub const STREAM_RECEIVE_WINDOW_BYTE_COUNT: u64 = 256 * 1024;
+/// last grant: 2 MiB. One stream moves at most this many bytes per round trip
+/// of the link.
+pub const STREAM_RECEIVE_WINDOW_BYTE_COUNT: u64 = 2 * 1024 * 1024;
 
 /// The most data bytes one forward data frame carries: 64 KiB.
 pub const MAX_FORWARD_DATA_BYTE_COUNT: usize = 64 * 1024;
