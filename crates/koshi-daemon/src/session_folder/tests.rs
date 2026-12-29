@@ -73,7 +73,8 @@ fn sorted_entry_names(folder_path: &Path) -> Vec<String> {
     entry_names
 }
 
-/// The folder that the fake desk answers for every entry: no watch covers it.
+/// The folder that the fake desk answers for an entry whose folder has no
+/// attributes of its own: no watch covers it.
 fn build_unwatched_folder() -> FolderWatchState {
     FolderWatchState {
         folder_attributes: FileServiceAttributes {
@@ -354,10 +355,18 @@ fn serve_fake_desk_connection(
                         }
                         FileServiceCall::ReadAttributes { path_names } => {
                             call_file_changes.run_late_rename(&call_path_attributes, &path_names);
+                            let folder_path_names =
+                                &path_names[..path_names.len().saturating_sub(1)];
+                            let mut parent_folder = build_unwatched_folder();
                             let overridden_attributes = {
                                 let attributes = call_path_attributes
                                     .lock()
                                     .unwrap_or_else(|poison| poison.into_inner());
+                                if let Some(Some(folder_attributes)) =
+                                    attributes.get(folder_path_names)
+                                {
+                                    parent_folder.folder_attributes = folder_attributes.clone();
+                                }
                                 if attributes.is_empty() {
                                     None
                                 } else {
@@ -374,9 +383,7 @@ fn serve_fake_desk_connection(
                                             &FileServiceAnswer::Attributes {
                                                 entry_name,
                                                 attributes,
-                                                parent_folder: Some(Box::new(
-                                                    build_unwatched_folder(),
-                                                )),
+                                                parent_folder: Some(Box::new(parent_folder)),
                                             },
                                         );
                                     }
@@ -412,7 +419,7 @@ fn serve_fake_desk_connection(
                                             modified_time_unix_ns: 1,
                                             entry_identity_key: String::new(),
                                         },
-                                        parent_folder: Some(Box::new(build_unwatched_folder())),
+                                        parent_folder: Some(Box::new(parent_folder)),
                                     },
                                 );
                             }
@@ -2618,6 +2625,25 @@ fn a_single_name_is_a_root_only_on_a_machine_with_drive_roots() {
 }
 
 #[test]
+fn the_root_of_a_machine_with_drive_roots_takes_no_new_entry() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    *lock(&folder.shared.root_kind) = Some(RootKind::DriveRoots);
+
+    let root_attributes = folder
+        .read_entry_attributes(ROOT_ENTRY_ID)
+        .expect("the attributes read");
+
+    assert_eq!(root_attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(root_attributes.unix_mode, 0o555);
+    folder.close();
+}
+
+#[test]
 fn viewer_link_target_inside_root_is_kept() {
     let parent_names = vec!["folder".to_string(), "child".to_string()];
     let target_names = vec!["..".to_string(), "peer".to_string()];
@@ -3023,6 +3049,55 @@ impl SessionFolder {
             .expect("the edit lands");
         let held_rename = folder.hold_test_rename("notes.txt", "renamed.txt");
         ((held_rename, fake_desk), folder, file_entry_id)
+    }
+
+    /// A folder that sends nothing, whose file `notes.txt` has 4 bytes and an edit
+    /// that desk refused with `refusal_reason`. Hands back the desk that serves
+    /// it, the folder and the entry id of the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_with_refused_test_edit(
+        state_directory: &Path,
+        refusal_reason: SaveRefusalReason,
+    ) -> (impl Sized, Arc<SessionFolder>, u64) {
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        let file_entry_id = assign_root_entry_id(&folder, "notes.txt");
+        store_outbox_edit(
+            &folder,
+            &["notes.txt".to_string()],
+            0,
+            b"A",
+            &OutboxEntryState::Refused { refusal_reason },
+        );
+        (fake_desk, folder, file_entry_id)
+    }
+
+    /// A folder whose root shows `root_unix_mode`, and holds the file `notes.txt`
+    /// and the folder `open` of mode `0o755`. Desk watches no folder, and it
+    /// refuses no change. Hands back the desk that serves it, and the folder.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_with_test_root_mode(
+        state_directory: &Path,
+        root_unix_mode: u32,
+    ) -> (impl Sized, Arc<SessionFolder>) {
+        let build_folder_attributes = |unix_mode| FileServiceAttributes {
+            unix_mode,
+            ..build_unwatched_folder().folder_attributes
+        };
+        let path_attributes = HashMap::from([
+            (Vec::new(), Some(build_folder_attributes(root_unix_mode))),
+            (
+                vec!["open".to_string()],
+                Some(build_folder_attributes(0o755)),
+            ),
+            (
+                vec!["notes.txt".to_string()],
+                Some(make_file_attributes("version-1", 4, "")),
+            ),
+        ]);
+        let fake_desk = spawn_fake_desk_with_path_attributes("version-1", path_attributes);
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        (fake_desk, folder)
     }
 
     /// The length that the unfinished edit of `notes.txt` gives the file. `None`

@@ -146,6 +146,14 @@ impl std::error::Error for FileServiceCallError {}
 pub enum FileServiceStreamWriteError {
     /// The call itself ended without its answer.
     Call(FileServiceCallError),
+    /// The write failed after it changed the file's version. The file holds
+    /// the bytes and the mode it had before the call.
+    Undone {
+        /// Why the write failed.
+        refusal: FileServiceRefusal,
+        /// The file's attributes after the call.
+        restored_attributes: Box<FileServiceAttributes>,
+    },
     /// The caller's byte source could not supply the next chunk.
     BodyRead(io::Error),
 }
@@ -154,6 +162,9 @@ impl fmt::Display for FileServiceStreamWriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FileServiceStreamWriteError::Call(call_error) => write!(formatter, "{call_error}"),
+            FileServiceStreamWriteError::Undone { refusal, .. } => {
+                write!(formatter, "the write was undone: {refusal:?}")
+            }
             FileServiceStreamWriteError::BodyRead(body_error) => {
                 write!(formatter, "the write body could not be read: {body_error}")
             }
@@ -165,6 +176,7 @@ impl std::error::Error for FileServiceStreamWriteError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             FileServiceStreamWriteError::Call(call_error) => Some(call_error),
+            FileServiceStreamWriteError::Undone { .. } => None,
             FileServiceStreamWriteError::BodyRead(body_error) => Some(body_error),
         }
     }
@@ -737,6 +749,9 @@ impl FileServiceConnection {
         )
         .map_err(|stream_error| match stream_error {
             FileServiceStreamWriteError::Call(call_error) => call_error,
+            FileServiceStreamWriteError::Undone { refusal, .. } => {
+                FileServiceCallError::Refused(refusal)
+            }
             FileServiceStreamWriteError::BodyRead(body_error) => {
                 if body_error.kind() == io::ErrorKind::UnexpectedEof {
                     FileServiceCallError::MalformedAnswer {
@@ -755,7 +770,9 @@ impl FileServiceConnection {
     ///
     /// # Errors
     /// [`FileServiceStreamWriteError::Call`] for every way the call
-    /// ends without its answer, and
+    /// ends without its answer,
+    /// [`FileServiceStreamWriteError::Undone`] when the file has a new
+    /// version and its old bytes, and
     /// [`FileServiceStreamWriteError::BodyRead`] when the source
     /// cannot supply the expected bytes.
     pub fn write_session_file_streamed<FillSource>(
@@ -821,6 +838,13 @@ impl FileServiceConnection {
             FileServiceAnswer::Refused { refusal } => Err(FileServiceStreamWriteError::Call(
                 FileServiceCallError::Refused(refusal),
             )),
+            FileServiceAnswer::SaveUndone {
+                refusal,
+                restored_attributes,
+            } => Err(FileServiceStreamWriteError::Undone {
+                refusal,
+                restored_attributes: Box::new(restored_attributes),
+            }),
             unexpected_answer => Err(FileServiceStreamWriteError::Call(unexpected_answer_error(
                 &unexpected_answer,
             ))),
@@ -1304,6 +1328,7 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
         FileServiceAnswer::LinkTarget { .. } => "LinkTarget",
         FileServiceAnswer::UnixModeSet { .. } => "UnixModeSet",
         FileServiceAnswer::Saved { .. } => "Saved",
+        FileServiceAnswer::SaveUndone { .. } => "SaveUndone",
         FileServiceAnswer::Deleted => "Deleted",
         FileServiceAnswer::Refused { .. } => "Refused",
     };

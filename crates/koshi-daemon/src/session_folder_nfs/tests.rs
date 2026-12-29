@@ -286,3 +286,12 @@ fn a_record_that_comes_late_is_read_past_the_read_timeout_of_the_socket() {
     );
     drop(sending_thread.join().expect("the sending thread ends"));
 }
+
+#[test]
+fn the_mount_options_name_the_socket_and_let_the_system_decide_access() {
+    assert_eq!(
+        format_mount_options(Path::new("/run/koshi/desk.sock")),
+        "vers=3,proto=ticotsord,port=/run/koshi/desk.sock,mountport=/run/koshi/desk.sock,noac,\
+         locallocks,soft,intr,noacl,noopaque_auth,timeo=100,retrans=1,deadtimeout=60"
+    );
+}

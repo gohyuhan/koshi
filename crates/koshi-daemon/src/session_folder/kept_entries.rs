@@ -887,6 +887,12 @@ impl KeptEntries {
         self.listing(folder_path_names).is_some()
     }
 
+    /// Whether a watch covers the folder now.
+    pub(crate) fn is_folder_watched(&self, folder_path_names: &[String]) -> bool {
+        self.listing(folder_path_names)
+            .is_some_and(KeptListing::is_watched)
+    }
+
     /// Whether another watch than `watch_number` covers the folder now.
     fn is_watch_replaced(&self, folder_path_names: &[String], watch_number: u64) -> bool {
         self.listing(folder_path_names).is_some_and(|listing| {

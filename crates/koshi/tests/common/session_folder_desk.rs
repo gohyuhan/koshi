@@ -19,7 +19,6 @@ use super::{
 /// One router with remote access on, one running session, and one
 /// viewer state directory.
 pub struct SessionFolderTestSession {
-    pub server_home_directory: tempfile::TempDir,
     pub router: Option<RunningRouter>,
     pub router_connection: Connection,
     _session_processes: RunningSessions,
@@ -28,6 +27,7 @@ pub struct SessionFolderTestSession {
     pub runtime_directory: PathBuf,
     pub viewer_state_directory: tempfile::TempDir,
     pub granted_token: ConnectionToken,
+    pub server_home_directory: tempfile::TempDir,
 }
 
 pub fn start_session_folder_test_session() -> SessionFolderTestSession {
@@ -72,10 +72,70 @@ impl SessionFolderTestSession {
             .expect("the session folder opens")
     }
 
+    /// Give or take the write access that desk needs for a save: to its folder
+    /// of running saves.
+    pub fn set_desk_refusing_saves(&self, is_refusing: bool) {
+        let running_saves_path =
+            find_folder_named(self.server_home_directory.path(), "file-service-writes")
+                .expect("desk has a folder of running saves");
+        for folder_entry in std::fs::read_dir(running_saves_path).expect("the folder lists") {
+            let folder_path = folder_entry.expect("the entry lists").path();
+            set_folder_taking_files(&folder_path, !is_refusing);
+        }
+    }
+
     /// End the router process. Dropping `RunningRouter` ends it.
     pub fn end_router(&mut self) {
         drop(self.router.take());
     }
+}
+
+/// Set whether this account can make a file in `folder_path`.
+#[cfg(unix)]
+fn set_folder_taking_files(folder_path: &Path, is_taking_files: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let unix_mode = if is_taking_files { 0o700 } else { 0o500 };
+    std::fs::set_permissions(folder_path, std::fs::Permissions::from_mode(unix_mode))
+        .expect("the mode is set");
+}
+
+/// Set whether this account can make a file in `folder_path`.
+#[cfg(windows)]
+fn set_folder_taking_files(folder_path: &Path, is_taking_files: bool) {
+    let access_arguments = if is_taking_files {
+        ["/remove:d", "*S-1-1-0"]
+    } else {
+        ["/deny", "*S-1-1-0:(WD)"]
+    };
+    let command_output = std::process::Command::new("icacls")
+        .arg(folder_path)
+        .args(access_arguments)
+        .output()
+        .expect("icacls starts");
+    assert!(command_output.status.success(), "{command_output:?}");
+}
+
+/// The folder with the name `folder_name` at any depth under `parent_path`.
+fn find_folder_named(parent_path: &Path, folder_name: &str) -> Option<PathBuf> {
+    let folder_paths: Vec<PathBuf> = std::fs::read_dir(parent_path)
+        .ok()?
+        .filter_map(|folder_entry| folder_entry.ok())
+        .filter(|folder_entry| {
+            folder_entry
+                .file_type()
+                .is_ok_and(|file_type| file_type.is_dir())
+        })
+        .map(|folder_entry| folder_entry.path())
+        .collect();
+    folder_paths
+        .iter()
+        .find(|folder_path| folder_path.ends_with(folder_name))
+        .cloned()
+        .or_else(|| {
+            folder_paths
+                .iter()
+                .find_map(|folder_path| find_folder_named(folder_path, folder_name))
+        })
 }
 
 pub fn grant_token(router_connection: &mut Connection, scope: TokenScope) -> ConnectionToken {

@@ -14,7 +14,9 @@ use koshi_ipc::file_service::{
 };
 
 use crate::session_folder::running_changes::run_without_change_wait;
-use crate::session_folder::{FoundEntry, SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder::{
+    FoundEntry, SaveRefusalReason, SessionFolder, SessionFolderError, ROOT_ENTRY_ID,
+};
 use crate::session_folder_change_threads::ChangeThreads;
 
 const RPC_VERSION: u32 = 2;
@@ -56,6 +58,13 @@ const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_NOT_SYNC: u32 = 10002;
 const NFS3ERR_NOTSUPP: u32 = 10004;
 const NFS3ERR_JUKEBOX: u32 = 10008;
+
+const ACCESS3_READ: u32 = 0x01;
+const ACCESS3_LOOKUP: u32 = 0x02;
+const ACCESS3_MODIFY: u32 = 0x04;
+const ACCESS3_EXTEND: u32 = 0x08;
+const ACCESS3_DELETE: u32 = 0x10;
+const ACCESS3_EXECUTE: u32 = 0x20;
 
 pub(crate) const MAX_RECORD_BYTE_COUNT: usize = 4 * 1024 * 1024;
 const FILE_HANDLE_BYTES: usize = 8;
@@ -1188,7 +1197,13 @@ fn handle_nfs_call(
             let _offset = reader.read_u64().ok()?;
             let _count = reader.read_u32().ok()?;
             let mut writer = XdrWriter::new();
-            match folder.sync_file(entry_id) {
+            // After a refused save, the call fails and the bytes stay where they are.
+            // macOS then sends them again as FILE_SYNC writes. The first of those
+            // moves them to the outbox and gives the app the refusal.
+            let commit_result = folder
+                .check_last_save(entry_id)
+                .and_then(|()| folder.sync_file(entry_id));
+            match commit_result {
                 Ok(()) => {
                     write_changed_attributes(&mut writer, folder, entry_id, None);
                     writer.write_u64(shared.write_verifier);
@@ -1328,6 +1343,12 @@ fn session_folder_error_status(error: &SessionFolderError) -> u32 {
         | SessionFolderError::EditInUse
         | SessionFolderError::EditIncomplete
         | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,
+        SessionFolderError::SaveRefused { refusal_reason } => match refusal_reason {
+            SaveRefusalReason::NoWriteAccess | SaveRefusalReason::PermissionDenied => NFS3ERR_ACCES,
+            SaveRefusalReason::ReadOnlyFileSystem => NFS3ERR_ROFS,
+            SaveRefusalReason::NoSpace => NFS3ERR_NOSPC,
+            _ => NFS3ERR_IO,
+        },
         SessionFolderError::OutboxEntrySending => NFS3ERR_JUKEBOX,
         SessionFolderError::Unreachable => NFS3ERR_IO,
         SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
@@ -1361,13 +1382,27 @@ fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
     }
 }
 
+/// The `ACCESS` bits that the owner bits of `attributes` give. The folder of a
+/// file decides whether the file can be deleted, so a file always gives
+/// `DELETE`.
 fn allowed_access_bits(attributes: &FileServiceAttributes) -> u32 {
-    let mut allowed = 1 | 4 | 8 | 16;
-    if attributes.entry_kind == FileEntryKind::Directory {
-        allowed |= 2;
+    let is_folder = attributes.entry_kind == FileEntryKind::Directory;
+    let mut allowed = 0;
+    if attributes.unix_mode & 0o400 != 0 {
+        allowed |= ACCESS3_READ;
     }
-    if attributes.unix_mode & 0o111 != 0 || attributes.entry_kind == FileEntryKind::Directory {
-        allowed |= 32;
+    if attributes.unix_mode & 0o200 != 0 {
+        allowed |= ACCESS3_MODIFY | ACCESS3_EXTEND;
+    }
+    if attributes.unix_mode & 0o200 != 0 || !is_folder {
+        allowed |= ACCESS3_DELETE;
+    }
+    if attributes.unix_mode & 0o100 != 0 {
+        allowed |= if is_folder {
+            ACCESS3_LOOKUP
+        } else {
+            ACCESS3_EXECUTE
+        };
     }
     allowed
 }

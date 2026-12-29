@@ -62,8 +62,6 @@ const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
 
 /// One router with remote access on and one running session.
 struct ForwardTestSession {
-    /// The test home the router and the session run under.
-    server_home_directory: tempfile::TempDir,
     /// The router serving its remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
@@ -76,6 +74,8 @@ struct ForwardTestSession {
     certificate_fingerprint: String,
     /// The id of the running session.
     session_id: SessionId,
+    /// The test home the router and the session run under.
+    server_home_directory: tempfile::TempDir,
 }
 
 /// Start a router with remote access on under a new test home, and one

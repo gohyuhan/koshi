@@ -95,6 +95,26 @@ fn watched_store() -> KeptEntries {
 }
 
 #[test]
+fn a_folder_is_watched_only_while_a_watch_covers_it() {
+    let folder_path_names = path_names(&["folder"]);
+    let mut kept_entries = watched_store();
+    assert!(kept_entries.is_folder_watched(&folder_path_names));
+    assert!(!kept_entries.is_folder_watched(&path_names(&["unknown"])));
+
+    kept_entries.end_watch_stream();
+    assert!(!kept_entries.is_folder_watched(&folder_path_names));
+
+    let mut unwatched_entries = KeptEntries::new();
+    unwatched_entries.set_current_connection_generation(1);
+    unwatched_entries.store_listing_answer(
+        &[make_listing(&["folder"], Vec::new(), None)],
+        1,
+        unwatched_entries.read_stamp(),
+    );
+    assert!(!unwatched_entries.is_folder_watched(&folder_path_names));
+}
+
+#[test]
 fn watched_folder_second_list_answers_from_kept_listing_with_no_ask() {
     let mut kept_entries = watched_store();
     assert_eq!(

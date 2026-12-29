@@ -533,7 +533,10 @@ pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
 /// `file-service-writes/<owner key>` under the per-user state folder,
 /// mode 0600. The owner key is the FNV-1a 64-bit hash of the router's
 /// runtime folder path, as 16 lowercase hex digits. An in-place write
-/// records the target path, identity, base version, lengths and ranges.
+/// records the target path, identity, base version, lengths and ranges, and
+/// the mode change that opens a read-only target. An open by mode change
+/// records the target path, identity and mode change alone, until the old
+/// bytes are on disk.
 /// `<write id>.staging` holds the uploaded bytes followed by the old
 /// bytes in range order. A rename by link records both paths and the
 /// source identity. The router holds `journal.lock` in its folder.

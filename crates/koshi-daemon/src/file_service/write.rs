@@ -21,7 +21,9 @@ use koshi_ipc::file_service::{
     FileServiceRefusal, NotWritableReason, WrittenRange,
 };
 
-use super::write_journal::{JournaledWriteStep, RecordedFileIdentity, ReplayOutcome, WriteJournal};
+use super::write_journal::{
+    JournaledWriteStep, RecordedFileIdentity, RecordedModeChange, ReplayOutcome, WriteJournal,
+};
 use super::*;
 
 #[cfg(test)]
@@ -465,6 +467,7 @@ pub(crate) fn map_write_io_error(write_error: &io::Error) -> FileServiceRefusal 
     };
     #[cfg(windows)]
     let not_writable_reason = match write_error.raw_os_error() {
+        Some(19) => Some(NotWritableReason::ReadOnlyFileSystem),
         Some(112) => Some(NotWritableReason::NoSpace),
         Some(5) => Some(NotWritableReason::NoWriteAccess),
         Some(32 | 33) => Some(NotWritableReason::HeldOpenByAnotherProgram),
@@ -634,6 +637,9 @@ pub(crate) fn serve_write_session_file_call(
         Err(FileServiceRefusal::NotWritable {
             reason: NotWritableReason::HeldOpenByAnotherProgram,
         }) => {}
+        Err(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoWriteAccess,
+        }) if find_mode_change_for_save(&entry_stat).is_some() => {}
         Err(refusal) => return refused_write(refusal),
     }
     let write_id = match write_journal.create_write_id() {
@@ -679,6 +685,18 @@ struct StagedWrite<'call> {
     file_length_bytes: u64,
 }
 
+impl StagedWrite<'_> {
+    /// The ranges of the old file that the write overwrites or cuts, by
+    /// [`list_backed_up_ranges`].
+    fn list_backed_up_ranges(&self) -> Vec<WrittenRange> {
+        list_backed_up_ranges(
+            self.written_ranges,
+            self.old_file_length_bytes,
+            self.file_length_bytes,
+        )
+    }
+}
+
 /// Receive the range bytes into the staging file, take the commit
 /// permit, look at the target again, and commit in place.
 #[allow(clippy::too_many_arguments)]
@@ -692,7 +710,6 @@ fn receive_and_commit_staged_write(
     staged_write: &StagedWrite<'_>,
     stream_socket: &mut StreamSocket,
 ) -> WriteCallOutcome {
-    let identity_key = entry_stat.identity_key.as_str();
     let mut staging_file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -727,58 +744,628 @@ fn receive_and_commit_staged_write(
             }
         }
     };
-    let (mut opened_file, _commit_metadata) = match open_verified_regular_file_for_commit_at(
-        &change_target.change_folder.folder,
-        &change_target.entry_name,
-        identity_key,
-    ) {
-        Ok(commit_open) => commit_open,
-        Err(refusal) => return refused_write(refusal),
-    };
-    let has_held_version_match = file_version_of_opened_file(&opened_file)
-        .map(|held_version| held_version == base_version)
-        .unwrap_or(false);
-    if !has_held_version_match {
-        return refused_write(FileServiceRefusal::Changed);
-    }
-    if let Err(refusal) = verify_entry_unchanged(
-        &change_target.change_folder,
-        &change_target.entry_name,
-        identity_key,
-        Some(base_version),
-    ) {
-        return refused_write(refusal);
-    }
-    let prepared_commit = match prepare_in_place_commit(
+    let staged_commit = StagedCommit {
+        write_context,
         write_journal,
+        change_target,
         path_names,
         entry_stat,
         base_version,
         staged_write,
-        &mut opened_file,
-    ) {
-        Ok(prepared_commit) => prepared_commit,
-        Err(refusal) => {
-            if !write_journal.can_delete_staging_file(&staged_write.write_id) {
-                write_context.add_restore_hold(
-                    RecordedFileIdentity::from_entry_stat(entry_stat).restore_hold_key(),
-                    staged_write.staging_path.with_extension("journal"),
-                );
-            }
-            return refused_write(refusal);
-        }
     };
-    match apply_prepared_commit(
-        write_context,
-        write_journal,
-        change_target,
-        base_version,
-        staged_write,
-        &mut opened_file,
-        prepared_commit,
-    ) {
+    match staged_commit.commit() {
         Ok(new_version) => saved_write(new_version),
-        Err(refusal) => refused_write(refusal),
+        Err(CommitFailure::Refused(refusal)) => refused_write(refusal),
+        Err(CommitFailure::Undone {
+            refusal,
+            undone_version,
+        }) => match staged_commit.verify_target_name(&undone_version) {
+            Ok(restored_stat) => WriteCallOutcome {
+                outcome: CallServeOutcome::Answered(FileServiceAnswer::SaveUndone {
+                    refusal,
+                    restored_attributes: restored_stat.attributes(),
+                }),
+                staging_path_to_delete_after_answer: None,
+            },
+            Err(_) => refused_write(refusal),
+        },
+    }
+}
+
+/// How one commit failed.
+enum CommitFailure {
+    /// The commit wrote nothing, or another program changed the target, or the
+    /// journal holds the target for a restore.
+    Refused(FileServiceRefusal),
+    /// The target holds its old bytes and its old mode. The commit changed its
+    /// version from the base version to `undone_version`.
+    Undone {
+        refusal: FileServiceRefusal,
+        undone_version: String,
+    },
+}
+
+/// The open target of one commit.
+struct CommitTarget {
+    target_file: File,
+    /// The version of the target before the first written byte.
+    commit_version: String,
+    /// The mode change that opened the target. The journal holds it.
+    mode_change: Option<RecordedModeChange>,
+}
+
+/// One save whose bytes the staging file holds. The commit permit covers the
+/// target.
+struct StagedCommit<'call> {
+    write_context: &'call FileServiceWriteContext,
+    write_journal: &'call WriteJournal,
+    change_target: &'call ChangeTarget,
+    path_names: &'call [String],
+    entry_stat: &'call EntryStat,
+    base_version: &'call str,
+    staged_write: &'call StagedWrite<'call>,
+}
+
+impl StagedCommit<'_> {
+    /// Commit the staged bytes in place, and answer the new version.
+    ///
+    /// 1. Opens the target at the base version.
+    /// 2. Backs up the old bytes, syncs them, and records the commit in the
+    ///    journal.
+    /// 3. Writes the ranges, sets the length, and syncs the target.
+    /// 4. Deletes the journal record.
+    ///
+    /// A failure after the first written byte puts the old bytes back. If that
+    /// fails too, the record and the staging file stay, and the journal holds
+    /// the target.
+    fn commit(&self) -> Result<String, CommitFailure> {
+        let mut commit_target = self.open_commit_target()?;
+        let mut staging_file = self
+            .prepare_commit(&mut commit_target)
+            .map_err(|refusal| self.end_unwritten_commit(&commit_target, refusal))?;
+        let target_file = &mut commit_target.target_file;
+        let apply_result = apply_in_place_ranges(
+            target_file,
+            &mut staging_file,
+            self.staged_write.written_ranges,
+            self.staged_write.file_length_bytes,
+        )
+        .map_err(|write_error| map_write_io_error(&write_error))
+        .and_then(|()| file_version_of_opened_file(target_file));
+        let new_version = match apply_result {
+            Ok(new_version) => new_version,
+            Err(refusal) => return Err(self.roll_back(target_file, &mut staging_file, refusal)),
+        };
+        let write_id = self.staged_write.write_id.as_str();
+        if let Err(record_error) = self.write_journal.delete_write_record(write_id) {
+            let refusal = FileServiceRefusal::IoError {
+                error_detail: record_error.to_string(),
+            };
+            if self.write_journal.can_delete_staging_file(write_id) {
+                // A directory sync can fail after the record is gone.
+                return Err(CommitFailure::Refused(refusal));
+            }
+            return Err(self.roll_back(target_file, &mut staging_file, refusal));
+        }
+        Ok(new_version)
+    }
+
+    /// Open the target for reading and writing at the base version. If only its
+    /// mode refuses that open, and the host account may change the mode, the
+    /// journal records the mode change and
+    /// [`open_regular_file_by_mode_change`] opens the target.
+    fn open_commit_target(&self) -> Result<CommitTarget, CommitFailure> {
+        let open_refusal = match open_verified_regular_file_for_commit_at(
+            &self.change_target.change_folder.folder,
+            &self.change_target.entry_name,
+            &self.entry_stat.identity_key,
+        ) {
+            Ok((target_file, _metadata)) => {
+                let is_at_base_version = file_version_of_opened_file(&target_file)
+                    .is_ok_and(|held_version| held_version == self.base_version);
+                if !is_at_base_version {
+                    return Err(CommitFailure::Refused(FileServiceRefusal::Changed));
+                }
+                self.verify_target_name(self.base_version)
+                    .map_err(CommitFailure::Refused)?;
+                return Ok(CommitTarget {
+                    target_file,
+                    commit_version: self.base_version.to_string(),
+                    mode_change: None,
+                });
+            }
+            Err(refusal) => refusal,
+        };
+        let no_write_access = FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoWriteAccess,
+        };
+        let mode_change = match find_mode_change_for_save(self.entry_stat) {
+            Some(mode_change) if open_refusal == no_write_access => mode_change,
+            _ => return Err(CommitFailure::Refused(open_refusal)),
+        };
+        self.verify_target_name(self.base_version)
+            .map_err(CommitFailure::Refused)?;
+        self.record_mode_change(mode_change).map_err(|refusal| {
+            self.discard_record();
+            CommitFailure::Refused(refusal)
+        })?;
+        let opened_target = open_regular_file_by_mode_change(
+            &self.change_target.change_folder,
+            &self.change_target.entry_name,
+            self.entry_stat,
+            mode_change,
+        );
+        let (target_file, commit_version) = match opened_target {
+            Ok(opened_target) => opened_target,
+            Err(ModeChangeOpenFailure::ModeChanged) => {
+                self.hold_target();
+                return Err(CommitFailure::Refused(FileServiceRefusal::NotWritable {
+                    reason: NotWritableReason::RestorePending,
+                }));
+            }
+            Err(ModeChangeOpenFailure::ModeRestored {
+                refusal,
+                restored_version,
+            }) => {
+                self.discard_record();
+                return Err(self.build_unwritten_failure(&restored_version, refusal));
+            }
+        };
+        let commit_target = CommitTarget {
+            target_file,
+            commit_version,
+            mode_change: Some(mode_change),
+        };
+        self.verify_target_name(&commit_target.commit_version)
+            .map_err(|refusal| self.end_unwritten_commit(&commit_target, refusal))?;
+        Ok(commit_target)
+    }
+
+    /// Back up the bytes that the commit writes over, record the commit, and
+    /// open the staging file.
+    ///
+    /// 1. Refuses `NoSpace` when the target volume holds fewer free bytes
+    ///    than the growth, or the journal volume fewer than the backup.
+    /// 2. Writes the old bytes of the backed-up ranges into the staging
+    ///    file after the received bytes, and syncs the staging file.
+    /// 3. Writes the journal record of the write and syncs it, unless
+    ///    [`Self::record_mode_change`] wrote it.
+    /// 4. Checks that the open target and its name are still at the commit
+    ///    version.
+    fn prepare_commit(&self, commit_target: &mut CommitTarget) -> Result<File, FileServiceRefusal> {
+        let staged_write = self.staged_write;
+        let growth_byte_count = staged_write
+            .file_length_bytes
+            .saturating_sub(staged_write.old_file_length_bytes);
+        if growth_byte_count > 0 {
+            if let Some(free_byte_count) =
+                find_free_bytes_of_file_volume(&commit_target.target_file)
+            {
+                if free_byte_count < growth_byte_count {
+                    return Err(FileServiceRefusal::NotWritable {
+                        reason: NotWritableReason::NoSpace,
+                    });
+                }
+            }
+        }
+        let backed_up_ranges = staged_write.list_backed_up_ranges();
+        let backed_up_byte_count: u64 = backed_up_ranges
+            .iter()
+            .map(|backed_up_range| backed_up_range.byte_count)
+            .sum();
+        if let Ok(journal_free_byte_count) =
+            fs4::available_space(self.write_journal.journal_folder())
+        {
+            if journal_free_byte_count < backed_up_byte_count {
+                return Err(FileServiceRefusal::NotWritable {
+                    reason: NotWritableReason::NoSpace,
+                });
+            }
+        }
+        write_backup_into_staging_file(
+            &mut commit_target.target_file,
+            &backed_up_ranges,
+            &staged_write.staging_path,
+            staged_write.staged_byte_count,
+        )
+        .map_err(|backup_error| map_write_io_error(&backup_error))?;
+        if commit_target.mode_change.is_none() || !backed_up_ranges.is_empty() {
+            self.record_commit(commit_target.mode_change)?;
+        }
+        let commit_version = commit_target.commit_version.as_str();
+        let is_at_commit_version = file_version_of_opened_file(&commit_target.target_file)
+            .is_ok_and(|held_version| held_version == commit_version);
+        if !is_at_commit_version || self.verify_target_name(commit_version).is_err() {
+            return Err(FileServiceRefusal::Changed);
+        }
+        open_verified_staging_file(
+            &staged_write.staging_path,
+            staged_write.staged_byte_count,
+            &backed_up_ranges,
+        )
+        .map_err(|staging_error| map_write_io_error(&staging_error))
+    }
+
+    /// Look at the target by its name again.
+    ///
+    /// # Errors
+    /// The errors of [`verify_entry_unchanged`] for `expected_version`.
+    fn verify_target_name(&self, expected_version: &str) -> Result<EntryStat, FileServiceRefusal> {
+        verify_entry_unchanged(
+            &self.change_target.change_folder,
+            &self.change_target.entry_name,
+            &self.entry_stat.identity_key,
+            Some(expected_version),
+        )
+    }
+
+    /// Write the journal record of the mode change that opens the target, and
+    /// sync it. The staging file holds no backup yet, so the record names no
+    /// range. A commit that overwrites and cuts no old byte needs no backup, and
+    /// records its whole write here.
+    fn record_mode_change(
+        &self,
+        mode_change: RecordedModeChange,
+    ) -> Result<(), FileServiceRefusal> {
+        if self.staged_write.list_backed_up_ranges().is_empty() {
+            return self.record_commit(Some(mode_change));
+        }
+        self.record_write_step(&JournaledWriteStep::OpeningByModeChange {
+            target_path_names: self.path_names.to_vec(),
+            target_identity: RecordedFileIdentity::from_entry_stat(self.entry_stat),
+            mode_change,
+        })
+    }
+
+    /// Write the journal record of the write and sync it. It replaces the record
+    /// of the mode change, if one stands.
+    fn record_commit(
+        &self,
+        mode_change: Option<RecordedModeChange>,
+    ) -> Result<(), FileServiceRefusal> {
+        let staged_write = self.staged_write;
+        self.record_write_step(&JournaledWriteStep::WritingInPlace {
+            target_path_names: self.path_names.to_vec(),
+            target_identity: RecordedFileIdentity::from_entry_stat(self.entry_stat),
+            base_version: self.base_version.to_string(),
+            old_file_length_bytes: staged_write.old_file_length_bytes,
+            file_length_bytes: staged_write.file_length_bytes,
+            written_ranges: staged_write.written_ranges.to_vec(),
+            backed_up_ranges: staged_write.list_backed_up_ranges(),
+            mode_change,
+        })
+    }
+
+    fn record_write_step(&self, write_step: &JournaledWriteStep) -> Result<(), FileServiceRefusal> {
+        self.write_journal
+            .record_write_step(&self.staged_write.write_id, write_step)
+            .map_err(|record_error| FileServiceRefusal::IoError {
+                error_detail: record_error.to_string(),
+            })
+    }
+
+    /// End a commit that opened the target and wrote no byte into it. The mode
+    /// that the open put back reaches the disk, then the journal record goes. If
+    /// the sync fails, the record stays and the journal holds the target.
+    fn end_unwritten_commit(
+        &self,
+        commit_target: &CommitTarget,
+        refusal: FileServiceRefusal,
+    ) -> CommitFailure {
+        let sync_result = match commit_target.mode_change {
+            Some(_) => commit_target.target_file.sync_all(),
+            None => Ok(()),
+        };
+        match sync_result {
+            Ok(()) => self.discard_record(),
+            Err(sync_error) => {
+                tracing::warn!(%sync_error, "the mode of a saved file did not reach the disk");
+                self.hold_target();
+            }
+        }
+        self.build_unwritten_failure(&commit_target.commit_version, refusal)
+    }
+
+    /// The failure of a commit that wrote no byte into the target, which is at
+    /// `current_version` unless `refusal` is `Changed`.
+    fn build_unwritten_failure(
+        &self,
+        current_version: &str,
+        refusal: FileServiceRefusal,
+    ) -> CommitFailure {
+        if current_version == self.base_version || refusal == FileServiceRefusal::Changed {
+            return CommitFailure::Refused(refusal);
+        }
+        CommitFailure::Undone {
+            refusal,
+            undone_version: current_version.to_string(),
+        }
+    }
+
+    /// Put the old bytes back after a commit that failed with `refusal`. A
+    /// failed restore keeps the record and the staging file, and holds the
+    /// target.
+    fn roll_back(
+        &self,
+        target_file: &mut File,
+        staging_file: &mut File,
+        refusal: FileServiceRefusal,
+    ) -> CommitFailure {
+        let staged_write = self.staged_write;
+        if let Err(restore_error) = restore_backed_up_bytes(
+            target_file,
+            staged_write.old_file_length_bytes,
+            staging_file,
+            staged_write.staged_byte_count,
+            &staged_write.list_backed_up_ranges(),
+        ) {
+            tracing::warn!(%restore_error, "an in-place write could not put the old bytes back");
+            self.hold_target();
+            return CommitFailure::Refused(FileServiceRefusal::IoError {
+                error_detail: format!(
+                    "the old bytes could not be put back ({restore_error}); a restore is pending"
+                ),
+            });
+        }
+        self.discard_record();
+        match file_version_of_opened_file(target_file) {
+            Ok(undone_version) => CommitFailure::Undone {
+                refusal,
+                undone_version,
+            },
+            Err(_) => CommitFailure::Refused(refusal),
+        }
+    }
+
+    /// Delete the journal record of the commit, if one stands. A record that
+    /// cannot be deleted holds the target.
+    fn discard_record(&self) {
+        let write_id = self.staged_write.write_id.as_str();
+        if self.write_journal.can_delete_staging_file(write_id) {
+            return;
+        }
+        if let Err(delete_error) = self.write_journal.delete_write_record(write_id) {
+            tracing::warn!(%delete_error, "the write record could not be retired");
+            self.hold_target();
+        }
+    }
+
+    /// Hold the target until its journal record is replayed.
+    fn hold_target(&self) {
+        self.write_context.add_restore_hold(
+            RecordedFileIdentity::from_entry_stat(self.entry_stat).restore_hold_key(),
+            self.staged_write.staging_path.with_extension("journal"),
+        );
+    }
+}
+
+/// The mode change that lets the host account open the file of `entry_stat` for
+/// reading and writing. `None` when the account does not own the file, or when
+/// its mode already allows both.
+#[cfg(unix)]
+pub(super) fn find_mode_change_for_save(entry_stat: &EntryStat) -> Option<RecordedModeChange> {
+    // SAFETY: `geteuid` takes no argument and never fails.
+    let account_user_id = unsafe { libc::geteuid() };
+    let changed_mode = entry_stat.unix_mode | 0o600;
+    let can_mode_change_help =
+        entry_stat.owner_user_id == account_user_id && changed_mode != entry_stat.unix_mode;
+    can_mode_change_help.then_some(RecordedModeChange {
+        original_mode: entry_stat.unix_mode,
+        changed_mode,
+    })
+}
+
+/// The mode change that lets the host account open the file of `entry_stat` for
+/// reading and writing. `None` when the file is not read-only, or when the
+/// account has no right to write it.
+#[cfg(windows)]
+pub(super) fn find_mode_change_for_save(entry_stat: &EntryStat) -> Option<RecordedModeChange> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
+    let has_write_right = entry_stat
+        .effective_access
+        .is_none_or(|effective_access| effective_access & FILE_WRITE_DATA != 0);
+    let is_read_only = entry_stat.unix_mode & 0o222 == 0;
+    (is_read_only && has_write_right).then_some(RecordedModeChange {
+        original_mode: entry_stat.unix_mode,
+        changed_mode: entry_stat.unix_mode | 0o222,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn find_mode_change_for_save(_entry_stat: &EntryStat) -> Option<RecordedModeChange> {
+    None
+}
+
+/// How [`open_regular_file_by_mode_change`] failed.
+pub(super) enum ModeChangeOpenFailure {
+    /// The original mode of the file is not on the disk.
+    ModeChanged,
+    /// The file has its original mode on the disk, or a mode that another
+    /// program gave it.
+    /// `restored_version` is its version.
+    ModeRestored {
+        refusal: FileServiceRefusal,
+        restored_version: String,
+    },
+}
+
+/// Open the file of `entry_stat` for reading and writing, and answer it with its
+/// version. The file has `mode_change.changed_mode` until it is open, and
+/// `mode_change.original_mode` after that. The journal of the caller holds
+/// `mode_change`.
+///
+/// # Errors
+/// `ModeRestored` with `Changed` when another program changed the length, the
+/// modified time, the mode or the name of the file since `entry_stat`.
+pub(super) fn open_regular_file_by_mode_change(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    entry_stat: &EntryStat,
+    mode_change: RecordedModeChange,
+) -> Result<(File, String), ModeChangeOpenFailure> {
+    let identity_key = entry_stat.identity_key.as_str();
+    if let Err(mode_refusal) = set_mode_in_change_folder(
+        change_folder,
+        entry_name,
+        entry_stat,
+        mode_change.changed_mode,
+    ) {
+        return Err(ModeChangeOpenFailure::ModeRestored {
+            refusal: match mode_refusal {
+                FileServiceRefusal::PermissionDenied => FileServiceRefusal::NotWritable {
+                    reason: NotWritableReason::NoWriteAccess,
+                },
+                refusal => refusal,
+            },
+            restored_version: entry_stat.file_version.clone(),
+        });
+    }
+    let open_result =
+        open_verified_regular_file_for_commit_at(&change_folder.folder, entry_name, identity_key);
+    let restore_result = match &open_result {
+        Ok((target_file, _metadata)) => replace_mode_of_held_entry(
+            target_file,
+            identity_key,
+            mode_change.changed_mode,
+            mode_change.original_mode,
+        ),
+        Err(_) => restore_recorded_mode(change_folder, entry_name, identity_key, mode_change),
+    };
+    let held_stat = match (&open_result, &restore_result) {
+        (_, Err(refusal)) if *refusal != FileServiceRefusal::Changed => {
+            tracing::warn!(?refusal, "the mode of a saved file could not be put back");
+            return Err(ModeChangeOpenFailure::ModeChanged);
+        }
+        (Ok((target_file, _metadata)), _) => stat_held_file(target_file),
+        (Err(_), _) => find_entry_in_change_folder(change_folder, entry_name),
+    };
+    let is_unchanged = held_stat.as_ref().is_ok_and(|held_stat| {
+        held_stat.identity_key == entry_stat.identity_key
+            && held_stat.unix_mode == mode_change.original_mode
+            && held_stat.file_length_bytes == entry_stat.file_length_bytes
+            && held_stat.modified_time_unix_ns == entry_stat.modified_time_unix_ns
+    });
+    let current_version = match held_stat {
+        Ok(held_stat) => held_stat.file_version,
+        Err(_) => entry_stat.file_version.clone(),
+    };
+    let refusal = match open_result {
+        Ok((target_file, _metadata)) if is_unchanged => return Ok((target_file, current_version)),
+        Ok((target_file, _metadata)) => {
+            if let Err(sync_error) = target_file.sync_all() {
+                tracing::warn!(%sync_error, "the mode of a saved file did not reach the disk");
+                return Err(ModeChangeOpenFailure::ModeChanged);
+            }
+            FileServiceRefusal::Changed
+        }
+        Err(refusal) if is_unchanged => refusal,
+        Err(_) => FileServiceRefusal::Changed,
+    };
+    Err(ModeChangeOpenFailure::ModeRestored {
+        refusal,
+        restored_version: current_version,
+    })
+}
+
+/// Give the file `entry_name` its original mode while it has the changed mode of
+/// `mode_change`, and sync it. A file that already has its original mode is
+/// synced too. Any other mode stays, with no sync. A file that another Windows
+/// program holds open against writes gets its mode with no sync.
+///
+/// The journal of the caller holds `mode_change`. When the original mode refuses
+/// the open that the sync needs, the file has the changed mode until it is open.
+///
+/// # Errors
+/// [`FileServiceRefusal::Changed`] when the name holds no entry or another one,
+/// and the refusal of a failed mode change, open or sync.
+pub(super) fn restore_recorded_mode(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    identity_key: &str,
+    mode_change: RecordedModeChange,
+) -> Result<(), FileServiceRefusal> {
+    let entry_stat = verify_entry_unchanged(change_folder, entry_name, identity_key, None)?;
+    let has_changed_mode = entry_stat.unix_mode == mode_change.changed_mode;
+    if !has_changed_mode && entry_stat.unix_mode != mode_change.original_mode {
+        return Ok(());
+    }
+    // Windows syncs a file only through a handle that can write it.
+    let sync_access = if cfg!(windows) {
+        FileOpenAccess::ReadWrite
+    } else {
+        FileOpenAccess::Read
+    };
+    let mut open_result =
+        open_verified_regular_file_at(&change_folder.folder, entry_name, identity_key, sync_access)
+            .map(|(held_file, _metadata)| held_file);
+    if has_changed_mode {
+        set_mode_in_change_folder(
+            change_folder,
+            entry_name,
+            &entry_stat,
+            mode_change.original_mode,
+        )?;
+    } else if open_result.is_err() {
+        open_result =
+            open_regular_file_by_mode_change(change_folder, entry_name, &entry_stat, mode_change)
+                .map(|(held_file, _version)| held_file)
+                .map_err(|open_failure| match open_failure {
+                    ModeChangeOpenFailure::ModeChanged => FileServiceRefusal::NotWritable {
+                        reason: NotWritableReason::RestorePending,
+                    },
+                    ModeChangeOpenFailure::ModeRestored { refusal, .. } => refusal,
+                });
+    }
+    match open_result {
+        Ok(held_file) => held_file
+            .sync_all()
+            .map_err(|sync_error| map_write_io_error(&sync_error)),
+        Err(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        }) => Ok(()),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// Sync the names of a folder on Unix. A folder that this account cannot read,
+/// and a file system that syncs no folder, answer `Ok`.
+///
+/// # Errors
+/// Every other error of the open or the sync.
+pub(super) fn sync_change_folder(change_folder: &ChangeFolder) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: the folder handle is open and the name ends at a NUL.
+        let opened_descriptor = unsafe {
+            libc::openat(
+                change_folder.folder.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        let sync_result = if opened_descriptor < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: the descriptor is a new owned descriptor.
+            unsafe { File::from_raw_fd(opened_descriptor) }.sync_all()
+        };
+        match sync_result {
+            Err(sync_error)
+                if matches!(
+                    sync_error.raw_os_error(),
+                    Some(libc::EACCES | libc::EINVAL | libc::ENOTSUP)
+                ) =>
+            {
+                Ok(())
+            }
+            sync_result => sync_result,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = change_folder;
+        Ok(())
     }
 }
 
@@ -1097,7 +1684,9 @@ pub(super) fn open_verified_staging_file(
     Ok(staging_file)
 }
 
-/// Restore the old bytes and length from the verified staging file and sync the target.
+/// Restore the old bytes and length from the verified staging file and sync the
+/// target. On Windows, closing `target_file` then leaves its last write time as
+/// the sync set it.
 pub(super) fn restore_backed_up_bytes(
     target_file: &mut File,
     old_file_length_bytes: u64,
@@ -1117,213 +1706,10 @@ pub(super) fn restore_backed_up_bytes(
         backup_offset_byte_count += backed_up_range.byte_count;
     }
     target_file.set_len(old_file_length_bytes)?;
-    target_file.sync_all()
-}
-
-/// One prepared in-place commit: the backed-up ranges, the old length,
-/// and the recorded identity of the target.
-struct PreparedInPlaceCommit {
-    backed_up_ranges: Vec<WrittenRange>,
-    old_file_length_bytes: u64,
-    target_identity: RecordedFileIdentity,
-}
-
-/// Prepare one in-place commit on `target_file`.
-///
-/// 1. Refuses `NoSpace` when the target volume holds fewer free bytes
-///    than the growth, or the journal volume fewer than the backup.
-/// 2. Writes the old bytes of the backed-up ranges into the staging
-///    file after the received bytes, and syncs the staging file.
-/// 3. Writes the journal record and syncs it.
-fn prepare_in_place_commit(
-    write_journal: &WriteJournal,
-    path_names: &[String],
-    entry_stat: &EntryStat,
-    base_version: &str,
-    staged_write: &StagedWrite<'_>,
-    target_file: &mut File,
-) -> Result<PreparedInPlaceCommit, FileServiceRefusal> {
-    let old_file_length_bytes = staged_write.old_file_length_bytes;
-    let growth_byte_count = staged_write
-        .file_length_bytes
-        .saturating_sub(old_file_length_bytes);
-    if growth_byte_count > 0 {
-        if let Some(free_byte_count) = find_free_bytes_of_file_volume(target_file) {
-            if free_byte_count < growth_byte_count {
-                return Err(FileServiceRefusal::NotWritable {
-                    reason: NotWritableReason::NoSpace,
-                });
-            }
-        }
-    }
-    let backed_up_ranges = list_backed_up_ranges(
-        staged_write.written_ranges,
-        old_file_length_bytes,
-        staged_write.file_length_bytes,
-    );
-    let backed_up_byte_count: u64 = backed_up_ranges
-        .iter()
-        .map(|backed_up_range| backed_up_range.byte_count)
-        .sum();
-    if let Ok(journal_free_byte_count) = fs4::available_space(write_journal.journal_folder()) {
-        if journal_free_byte_count < backed_up_byte_count {
-            return Err(FileServiceRefusal::NotWritable {
-                reason: NotWritableReason::NoSpace,
-            });
-        }
-    }
-    let write_id = staged_write.write_id.as_str();
-    if let Err(backup_error) = write_backup_into_staging_file(
-        target_file,
-        &backed_up_ranges,
-        &staged_write.staging_path,
-        staged_write.staged_byte_count,
-    ) {
-        return Err(map_write_io_error(&backup_error));
-    }
-    let target_identity = RecordedFileIdentity::from_entry_stat(entry_stat);
-    let record_step = JournaledWriteStep::WritingInPlace {
-        target_path_names: path_names.to_vec(),
-        target_identity: target_identity.clone(),
-        base_version: base_version.to_string(),
-        old_file_length_bytes,
-        file_length_bytes: staged_write.file_length_bytes,
-        written_ranges: staged_write.written_ranges.to_vec(),
-        backed_up_ranges: backed_up_ranges.clone(),
-    };
-    if let Err(record_error) = write_journal.record_write_step(write_id, &record_step) {
-        return Err(FileServiceRefusal::IoError {
-            error_detail: record_error.to_string(),
-        });
-    }
-    Ok(PreparedInPlaceCommit {
-        backed_up_ranges,
-        old_file_length_bytes,
-        target_identity,
-    })
-}
-
-/// Apply one prepared in-place commit on `target_file`, the handle
-/// the caller opened for the commit.
-///
-/// 1. Re-verifies `base_version` on the held target handle and on
-///    the name. A changed entry deletes the record and answers
-///    `Changed` with nothing written.
-/// 2. Writes the ranges, sets the length, and syncs the target.
-/// 3. Deletes the journal record.
-///
-/// A failure in step 2 or 3 with the record still present starts a
-/// rollback. A sync error after removal leaves the synced target intact
-/// and answers `IoError`. A successful rollback removes the record
-/// and returns the original refusal. A failed rollback keeps the record
-/// and the staging file, holds the target, and answers `IoError`.
-///
-/// Returns the new version.
-#[allow(clippy::too_many_arguments)]
-fn apply_prepared_commit(
-    write_context: &FileServiceWriteContext,
-    write_journal: &WriteJournal,
-    change_target: &ChangeTarget,
-    base_version: &str,
-    staged_write: &StagedWrite<'_>,
-    target_file: &mut File,
-    prepared_commit: PreparedInPlaceCommit,
-) -> Result<String, FileServiceRefusal> {
-    let PreparedInPlaceCommit {
-        backed_up_ranges,
-        old_file_length_bytes,
-        target_identity,
-    } = prepared_commit;
-    let write_id = staged_write.write_id.as_str();
-    let hold_record = || {
-        write_context.add_restore_hold(
-            target_identity.restore_hold_key(),
-            staged_write.staging_path.with_extension("journal"),
-        );
-    };
-    let discard_prepared = || {
-        if let Err(delete_error) = write_journal.delete_write_record(write_id) {
-            tracing::warn!(%delete_error, "the write record could not be retired");
-            hold_record();
-        }
-    };
-    let has_held_version_match = file_version_of_opened_file(target_file)
-        .map(|held_version| held_version == base_version)
-        .unwrap_or(false);
-    if !has_held_version_match {
-        discard_prepared();
-        return Err(FileServiceRefusal::Changed);
-    }
-    let current_entry_stat = match find_entry_in_change_folder(
-        &change_target.change_folder,
-        &change_target.entry_name,
-    ) {
-        Ok(current_entry_stat) => current_entry_stat,
-        Err(_) => {
-            discard_prepared();
-            return Err(FileServiceRefusal::Changed);
-        }
-    };
-    if current_entry_stat.file_version != base_version {
-        discard_prepared();
-        return Err(FileServiceRefusal::Changed);
-    }
-    let mut staging_file = open_verified_staging_file(
-        &staged_write.staging_path,
-        staged_write.staged_byte_count,
-        &backed_up_ranges,
-    )
-    .map_err(|staging_error| {
-        discard_prepared();
-        map_write_io_error(&staging_error)
-    })?;
-    let write_result = apply_in_place_ranges(
-        target_file,
-        &mut staging_file,
-        staged_write.written_ranges,
-        staged_write.file_length_bytes,
-    );
-    let mut roll_back = |target_file: &mut File, failure_refusal: FileServiceRefusal| {
-        match restore_backed_up_bytes(
-            target_file,
-            old_file_length_bytes,
-            &mut staging_file,
-            staged_write.staged_byte_count,
-            &backed_up_ranges,
-        ) {
-            Ok(()) => {
-                discard_prepared();
-                failure_refusal
-            }
-            Err(restore_error) => {
-                tracing::warn!(%restore_error, "an in-place write could not put the old bytes back");
-                hold_record();
-                FileServiceRefusal::IoError {
-                    error_detail: format!(
-                        "the old bytes could not be put back ({restore_error}); a restore is pending"
-                    ),
-                }
-            }
-        }
-    };
-    if let Err(write_error) = write_result {
-        return Err(roll_back(target_file, map_write_io_error(&write_error)));
-    }
-    let new_version = match file_version_of_opened_file(target_file) {
-        Ok(new_version) => new_version,
-        Err(refusal) => return Err(roll_back(target_file, refusal)),
-    };
-    if let Err(record_error) = write_journal.delete_write_record(write_id) {
-        let refusal = FileServiceRefusal::IoError {
-            error_detail: record_error.to_string(),
-        };
-        if write_journal.can_delete_staging_file(write_id) {
-            // A directory sync can fail after the record is gone.
-            return Err(refusal);
-        }
-        return Err(roll_back(target_file, refusal));
-    }
-    Ok(new_version)
+    target_file.sync_all()?;
+    #[cfg(windows)]
+    keep_last_write_time_at_close(target_file)?;
+    Ok(())
 }
 
 /// Write each staging range at its offset in `target_file`, set its
@@ -1449,18 +1835,24 @@ pub(crate) fn serve_create_folder_call(
     })
 }
 
-/// The mode an entry of mode `current_mode` gets from a `SetUnixMode` call
+/// The mode that the entry of `entry_stat` gets from a `SetUnixMode` call
 /// that asks for `requested_mode`, by the rules of
 /// [`FileServiceCall::SetUnixMode`](koshi_ipc::file_service::FileServiceCall::SetUnixMode).
-fn compute_changed_mode(entry_kind: FileEntryKind, current_mode: u32, requested_mode: u32) -> u32 {
+fn compute_changed_mode(entry_stat: &EntryStat, requested_mode: u32) -> u32 {
+    let current_mode = entry_stat.unix_mode;
+    let is_regular_file = entry_stat.entry_kind == FileEntryKind::RegularFile;
     let kept_special_bits = current_mode & requested_mode & 0o7000;
     let changed_mode = (requested_mode & 0o777) | kept_special_bits;
-    if entry_kind != FileEntryKind::RegularFile {
-        return changed_mode;
-    }
-    let mode_the_viewer_sees = current_mode & !0o111;
+    let mode_the_viewer_sees = if is_regular_file {
+        entry_stat.account_unix_mode & !0o111
+    } else {
+        entry_stat.account_unix_mode
+    };
     if changed_mode == mode_the_viewer_sees {
         return current_mode;
+    }
+    if !is_regular_file {
+        return changed_mode;
     }
     changed_mode | select_readable_execute_bits(current_mode, requested_mode)
 }
@@ -1515,11 +1907,7 @@ fn set_verified_entry_mode(
     if has_new_special_bit {
         return Err(FileServiceRefusal::PermissionDenied);
     }
-    let changed_mode = compute_changed_mode(
-        previous_stat.entry_kind,
-        previous_stat.unix_mode,
-        requested_mode,
-    );
+    let changed_mode = compute_changed_mode(&previous_stat, requested_mode);
     if changed_mode != previous_stat.unix_mode {
         set_mode_in_change_folder(change_folder, entry_name, &previous_stat, changed_mode)?;
     }
@@ -1571,16 +1959,30 @@ fn set_mode_in_change_folder(
     }
     // SAFETY: the descriptor is a new owned descriptor.
     let opened_entry_file = unsafe { File::from_raw_fd(opened_descriptor) };
-    let opened_stat = entry_stat_from_unix_stat(
-        &stat_held_folder(opened_entry_file.as_raw_fd()).map_err(map_io_error_to_refusal)?,
-    );
-    if opened_stat.identity_key != entry_stat.identity_key
-        || opened_stat.unix_mode != entry_stat.unix_mode
-    {
+    replace_mode_of_held_entry(
+        &opened_entry_file,
+        &entry_stat.identity_key,
+        entry_stat.unix_mode,
+        unix_mode,
+    )
+}
+
+/// Set the mode of the entry that `held_file` holds to `unix_mode`.
+///
+/// # Errors
+/// [`FileServiceRefusal::Changed`] when the entry has another identity than
+/// `identity_key`, or another mode than `replaced_mode`. No mode changes then.
+fn replace_mode_of_held_entry(
+    held_file: &File,
+    identity_key: &str,
+    replaced_mode: u32,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    let held_stat = stat_held_file(held_file)?;
+    if held_stat.identity_key != identity_key || held_stat.unix_mode != replaced_mode {
         return Err(FileServiceRefusal::Changed);
     }
-    set_mode_of_opened_entry(&opened_entry_file, unix_mode)
-        .map_err(|mode_error| map_unix_change_error(&mode_error))
+    set_mode_of_opened_entry(held_file, unix_mode)
 }
 
 /// The access that a mode change opens an entry with. `O_PATH` opens an entry
@@ -1590,23 +1992,60 @@ const MODE_CHANGE_ACCESS: libc::c_int = libc::O_PATH;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 const MODE_CHANGE_ACCESS: libc::c_int = libc::O_RDONLY;
 
-/// Set the permission bits of the entry that the `O_PATH` handle
-/// `opened_entry_file` holds, through its `/proc/self/fd` link.
+/// Set the permission bits of the entry that `opened_entry_file` holds, through
+/// its `/proc/self/fd` link. The handle can be an `O_PATH` handle.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_mode_of_opened_entry(opened_entry_file: &File, unix_mode: u32) -> io::Result<()> {
+fn set_mode_of_opened_entry(
+    opened_entry_file: &File,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(
         format!("/proc/self/fd/{}", opened_entry_file.as_raw_fd()),
         std::fs::Permissions::from_mode(unix_mode),
     )
+    .map_err(|mode_error| map_unix_change_error(&mode_error))
 }
 
 /// Set the permission bits of the entry that `opened_entry_file` holds.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn set_mode_of_opened_entry(opened_entry_file: &File, unix_mode: u32) -> io::Result<()> {
+fn set_mode_of_opened_entry(
+    opened_entry_file: &File,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
     use std::os::unix::fs::PermissionsExt;
-    opened_entry_file.set_permissions(std::fs::Permissions::from_mode(unix_mode))
+    opened_entry_file
+        .set_permissions(std::fs::Permissions::from_mode(unix_mode))
+        .map_err(|mode_error| map_unix_change_error(&mode_error))
+}
+
+/// Make the file that `opened_entry_file` holds read-only when `unix_mode`
+/// holds no write bit, and writable when it holds one. The handle needs
+/// `FILE_WRITE_ATTRIBUTES`.
+#[cfg(windows)]
+fn set_mode_of_opened_entry(
+    opened_entry_file: &File,
+    unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    let mut permissions = opened_entry_file
+        .metadata()
+        .map_err(map_io_error_to_refusal)?
+        .permissions();
+    permissions.set_readonly(unix_mode & 0o222 == 0);
+    opened_entry_file
+        .set_permissions(permissions)
+        .map_err(map_io_error_to_refusal)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_mode_of_opened_entry(
+    _opened_entry_file: &File,
+    _unix_mode: u32,
+) -> Result<(), FileServiceRefusal> {
+    Err(FileServiceRefusal::IoError {
+        error_detail: "no mode change on this platform".to_string(),
+    })
 }
 
 /// Set the permission bits of the entry of `entry_stat` through the path
@@ -1655,18 +2094,12 @@ fn set_mode_in_change_folder(
         false,
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
     )?;
-    let opened_stat = windows_entry_stat_of_file(&opened_file)?;
-    if opened_stat.identity_key != entry_stat.identity_key {
-        return Err(FileServiceRefusal::Changed);
-    }
-    let mut permissions = opened_file
-        .metadata()
-        .map_err(map_io_error_to_refusal)?
-        .permissions();
-    permissions.set_readonly(should_be_read_only);
-    opened_file
-        .set_permissions(permissions)
-        .map_err(map_io_error_to_refusal)
+    replace_mode_of_held_entry(
+        &opened_file,
+        &entry_stat.identity_key,
+        entry_stat.unix_mode,
+        unix_mode,
+    )
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2451,7 +2884,9 @@ fn rename_folder_after_free_check(
 ///    `ENOTSUP` or `EOPNOTSUPP` answers `RenameUnsupportedByFileSystem`.
 /// 3. `unlinkat` the source name. If that fails, the destination name
 ///    is removed again when it still holds the source entry.
-/// 4. Delete the journal record, unless both names still stand.
+/// 4. Sync the folder of the removed name, then delete the journal
+///    record. The record stays when both names still stand, or when the
+///    sync fails.
 ///
 /// # Errors
 /// `IoError` when the router holds no write journal or the record
@@ -2512,11 +2947,18 @@ fn rename_by_link(
             _ => Err(map_unix_change_error(&link_error)),
         };
     }
+    let retire_record_after_sync = |changed_folder: &ChangeFolder| {
+        if let Err(retire_error) = sync_change_folder(changed_folder)
+            .and_then(|()| write_journal.delete_write_record(&write_id))
+        {
+            tracing::warn!(%retire_error, "the record of a rename could not be retired");
+        }
+    };
     // SAFETY: the folder handle is open and the name ends at a NUL.
     let unlink_result =
         unsafe { libc::unlinkat(source_folder.folder.as_raw_fd(), from_c_string.as_ptr(), 0) };
     if unlink_result == 0 {
-        let _ = write_journal.delete_write_record(&write_id);
+        retire_record_after_sync(source_folder);
         return Ok(());
     }
     let unlink_error = io::Error::last_os_error();
@@ -2533,7 +2975,7 @@ fn rename_by_link(
         )
         .is_ok();
     if is_link_removed {
-        let _ = write_journal.delete_write_record(&write_id);
+        retire_record_after_sync(destination_folder);
     }
     Err(map_unix_change_error(&unlink_error))
 }

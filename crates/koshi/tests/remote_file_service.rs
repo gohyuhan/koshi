@@ -129,7 +129,6 @@ fn list_folder_entries(
 
 /// One router with remote access on and one running session.
 struct FileServiceTestSession {
-    server_home_directory: tempfile::TempDir,
     _router: RunningRouter,
     router_connection: Connection,
     _session_processes: RunningSessions,
@@ -137,6 +136,7 @@ struct FileServiceTestSession {
     certificate_fingerprint: String,
     session_id: SessionId,
     runtime_directory: PathBuf,
+    server_home_directory: tempfile::TempDir,
 }
 
 fn start_file_service_test_session() -> FileServiceTestSession {

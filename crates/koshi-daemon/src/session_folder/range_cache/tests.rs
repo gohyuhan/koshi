@@ -387,7 +387,8 @@ fn recovery_drops_partial_duplicate_and_oversized_headers() {
         .unwrap();
     let file = path.join(&file_names_in(path)[0]);
     fs::copy(&file, path.join("other.bin")).unwrap();
-    fs::copy(&file, path.join("partial.bin.new")).unwrap();
+    let file_bytes = fs::read(&file).unwrap();
+    fs::write(path.join("cut.bin"), &file_bytes[..file_bytes.len() - 1]).unwrap();
     fs::write(path.join("broken.bin"), u32::MAX.to_be_bytes()).unwrap();
     let recovered = RangeCache::open(path, ONE_MIB_BYTE_COUNT).unwrap();
     assert_eq!(recovered.read_block(&[], "v1", 0, 3), Some(b"abc".to_vec()));

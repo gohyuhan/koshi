@@ -988,6 +988,15 @@ impl Outbox {
             .collect()
     }
 
+    /// The reason with which desk refused the edit of the file `path_names`.
+    /// `None` when no edit of the file stands in the state `Refused`.
+    pub(crate) fn find_refusal_reason(&self, path_names: &[String]) -> Option<SaveRefusalReason> {
+        match self.entry_meta_for_path(path_names)?.outbox_state {
+            OutboxEntryState::Refused { refusal_reason } => Some(refusal_reason),
+            _ => None,
+        }
+    }
+
     /// Whether the entry `entry_number` stands and took no save since
     /// `revision`.
     pub(crate) fn is_entry_at_revision(&self, entry_number: u64, revision: u64) -> bool {
