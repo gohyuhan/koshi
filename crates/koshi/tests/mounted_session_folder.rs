@@ -495,6 +495,337 @@ fn an_app_changes_modes_on_desk_and_a_program_it_saves_stays_a_program() {
     assert_eq!(read_unix_mode(&desk_file), 0o700);
 }
 
+/// The permission bits of `entry_path`.
+fn read_permission_bits(entry_path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(entry_path)
+        .expect("the metadata reads")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// The error kind of an open of `file_path` for writing. `None` when it opens.
+fn find_write_open_error(file_path: &Path) -> Option<std::io::ErrorKind> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file_path)
+        .err()
+        .map(|open_error| open_error.kind())
+}
+
+/// Run `program` with `arguments`, and assert that it succeeds.
+fn run_program(program: &str, arguments: &[&std::ffi::OsStr]) {
+    let program_output = Command::new(program)
+        .args(arguments)
+        .output()
+        .expect("the program starts");
+    assert!(
+        program_output.status.success(),
+        "{program} {arguments:?}: {}",
+        String::from_utf8_lossy(&program_output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_read_only_file_that_an_app_makes_copies_or_moves_into_the_folder_reaches_desk() {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    let mut made_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(mounted_folder.join("made"))
+        .expect("the file is made");
+    made_file
+        .write_all(b"a cut and longer text")
+        .expect("the bytes are taken");
+    made_file.set_len(5).expect("the length is taken");
+    made_file.sync_all().expect("the sync is taken");
+    drop(made_file);
+
+    let laptop_folder = tempfile::tempdir().expect("a folder of the laptop");
+    let copied_path = laptop_folder.path().join("copied");
+    let moved_path = laptop_folder.path().join("moved");
+    for laptop_path in [&copied_path, &moved_path] {
+        write_file(laptop_path, b"from the laptop");
+        std::fs::set_permissions(laptop_path, std::fs::Permissions::from_mode(0o444))
+            .expect("the mode is set");
+    }
+    run_program("cp", &[copied_path.as_os_str(), mounted_folder.as_os_str()]);
+    run_program("mv", &[moved_path.as_os_str(), mounted_folder.as_os_str()]);
+    assert!(!moved_path.exists());
+
+    for (file_name, file_bytes) in [
+        ("made", b"a cut".as_slice()),
+        ("copied", b"from the laptop"),
+        ("moved", b"from the laptop"),
+    ] {
+        let desk_path = subject_folder.join(file_name);
+        wait_for_value(&file_bytes.to_vec(), || {
+            std::fs::read(&desk_path).expect("the desk file reads")
+        });
+        assert_eq!(read_permission_bits(&desk_path), 0o444, "{file_name}");
+        assert_eq!(
+            find_write_open_error(&mounted_folder.join(file_name)),
+            Some(std::io::ErrorKind::PermissionDenied),
+            "{file_name}"
+        );
+    }
+    assert_eq!(
+        std::fs::File::create(mounted_folder.join("made"))
+            .map(|_| ())
+            .map_err(|create_error| create_error.kind()),
+        Err(std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        std::fs::read(mounted_folder.join("made")).expect("the file reads"),
+        b"a cut"
+    );
+
+    std::fs::set_permissions(
+        mounted_folder.join("made"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("the mode is set");
+    std::fs::write(mounted_folder.join("made"), b"writable again").expect("the save is taken");
+    wait_for_value(&b"writable again".to_vec(), || {
+        std::fs::read(subject_folder.join("made")).expect("the desk file reads")
+    });
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_file_that_the_desk_account_cannot_write_does_not_open_for_writing() {
+    let test_session = start_session_folder_test_session();
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(Path::new("/etc/hosts"));
+
+    assert_eq!(read_permission_bits(&mounted_file) & 0o200, 0);
+    assert_eq!(
+        find_write_open_error(&mounted_file),
+        Some(std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        std::fs::read(&mounted_file).expect("the file reads"),
+        std::fs::read("/etc/hosts").expect("the desk file reads")
+    );
+    let new_path = mounted_file.with_file_name("koshi-new-file");
+    assert_eq!(
+        std::fs::File::create_new(new_path)
+            .map(|_| ())
+            .map_err(|create_error| create_error.kind()),
+        Err(std::io::ErrorKind::PermissionDenied)
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn an_app_that_asks_for_its_access_gets_what_the_folder_shows() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |desk_path: &Path, unix_mode| {
+        std::fs::set_permissions(desk_path, std::fs::Permissions::from_mode(unix_mode))
+            .expect("the mode is set");
+    };
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    for (file_name, unix_mode) in [("writable", 0o644), ("read-only", 0o444)] {
+        write_file(&subject_folder.join(file_name), b"bytes");
+        set_mode(&subject_folder.join(file_name), unix_mode);
+    }
+    let closed_folder = subject_folder.join("closed");
+    std::fs::create_dir(&closed_folder).expect("the folder is made");
+    write_file(&closed_folder.join("inside"), b"bytes");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    for (file_name, asked_access, exit_code) in [
+        ("writable", "-r", 0),
+        ("writable", "-w", 0),
+        ("writable", "-x", 1),
+        ("read-only", "-r", 0),
+        ("read-only", "-w", 1),
+    ] {
+        let test_status = Command::new("test")
+            .arg(asked_access)
+            .arg(mounted_folder.join(file_name))
+            .status()
+            .expect("the program starts");
+        assert_eq!(
+            test_status.code(),
+            Some(exit_code),
+            "{file_name} {asked_access}"
+        );
+    }
+
+    let mounted_closed_folder = mounted_folder.join("closed");
+    assert_eq!(list_entry_names(&mounted_closed_folder), ["inside"]);
+    set_mode(&closed_folder, 0o300);
+    wait_for_value(&Some(std::io::ErrorKind::PermissionDenied), || {
+        std::fs::read_dir(&mounted_closed_folder)
+            .err()
+            .map(|list_error| list_error.kind())
+    });
+    set_mode(&closed_folder, 0o700);
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn an_app_that_syncs_a_file_hears_that_desk_refused_its_last_save() {
+    use std::io::Write;
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let desk_path = subject_folder.join("report.txt");
+    write_file(&desk_path, b"old bytes");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(&desk_path);
+    let save_and_sync = |file_bytes: &[u8]| {
+        let mut app_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&mounted_file)
+            .expect("the file opens");
+        app_file.write_all(file_bytes).expect("the bytes are taken");
+        app_file
+            .sync_all()
+            .err()
+            .map(|sync_error| sync_error.kind())
+    };
+
+    test_session.set_desk_refusing_saves(true);
+    assert_eq!(save_and_sync(b"new bytes"), None);
+    wait_for_value(&Some(std::io::ErrorKind::PermissionDenied), || {
+        save_and_sync(b"new bytes")
+    });
+    test_session.set_desk_refusing_saves(false);
+    wait_for_value(&b"new bytes".to_vec(), || {
+        let _ = save_and_sync(b"new bytes");
+        std::fs::read(&desk_path).expect("the desk file reads")
+    });
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn git_commits_in_the_mounted_folder_and_desk_holds_every_object() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    let run_git = |folder_path: &Path, git_arguments: &[&str]| {
+        let git_output = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=user", "-c", "user.email=user@example.com"])
+            .args(["-c", "gc.auto=0", "-C"])
+            .arg(folder_path)
+            .args(git_arguments)
+            .output()
+            .expect("git starts");
+        assert!(
+            git_output.status.success(),
+            "git {git_arguments:?}: {}",
+            String::from_utf8_lossy(&git_output.stderr)
+        );
+        String::from_utf8_lossy(&git_output.stdout).into_owned()
+    };
+
+    run_git(&mounted_folder, &["init", "--quiet"]);
+    for commit_number in 1..=20 {
+        std::fs::write(
+            mounted_folder.join("notes.txt"),
+            format!("the text of commit {commit_number}"),
+        )
+        .expect("the save is taken");
+        run_git(&mounted_folder, &["add", "notes.txt"]);
+        let commit_message = format!("commit {commit_number}");
+        run_git(
+            &mounted_folder,
+            &["commit", "--quiet", "--message", &commit_message],
+        );
+    }
+
+    let count_desk_objects = || {
+        let object_count = run_git(&subject_folder, &["count-objects"]);
+        object_count.split(' ').next().map(str::to_string)
+    };
+    wait_for_value(&Some("60".to_string()), count_desk_objects);
+    wait_for_value(&true, || {
+        Command::new("git")
+            .arg("-C")
+            .arg(&subject_folder)
+            .args(["fsck", "--full", "--strict"])
+            .output()
+            .expect("git starts")
+            .status
+            .success()
+    });
+    assert_eq!(
+        run_git(&subject_folder, &["rev-list", "--count", "HEAD"]),
+        "20\n"
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn an_app_hears_new_bytes_of_a_file_that_it_cannot_write() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let desk_path = subject_folder.join("log.txt");
+    let mut desk_file = std::fs::File::create(&desk_path).expect("the desk file is made");
+    std::fs::set_permissions(&desk_path, std::fs::Permissions::from_mode(0o444))
+        .expect("the mode is set");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    assert_eq!(list_entry_names(&mounted_folder), ["log.txt"]);
+    let (event_sender, event_receiver) = mpsc::channel();
+    let mut app_watcher = notify::recommended_watcher(move |watch_result: notify::Result<_>| {
+        let _ = event_sender.send(watch_result);
+    })
+    .expect("the app can watch");
+    notify::Watcher::watch(
+        &mut app_watcher,
+        &mounted_folder,
+        notify::RecursiveMode::NonRecursive,
+    )
+    .expect("the app watches the folder");
+    while event_receiver.try_recv().is_ok() {}
+
+    desk_file
+        .write_all(b"a new line")
+        .expect("the desk file is written");
+
+    let deadline = Instant::now() + WAIT_DURATION;
+    loop {
+        let watch_event: notify::Event = event_receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the app hears of the change")
+            .expect("the watch works");
+        let is_naming_file = watch_event
+            .paths
+            .iter()
+            .any(|event_path| event_path.ends_with("log.txt"));
+        if is_naming_file && !watch_event.kind.is_access() {
+            break;
+        }
+    }
+    wait_for_value(&b"a new line".to_vec(), || {
+        std::fs::read(mounted_folder.join("log.txt")).expect("the file reads")
+    });
+}
+
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
 fn a_large_file_reads_and_saves_with_the_same_bytes() {

@@ -2618,6 +2618,25 @@ fn a_single_name_is_a_root_only_on_a_machine_with_drive_roots() {
 }
 
 #[test]
+fn the_root_of_a_machine_with_drive_roots_takes_no_new_entry() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    *lock(&folder.shared.root_kind) = Some(RootKind::DriveRoots);
+
+    let root_attributes = folder
+        .read_entry_attributes(ROOT_ENTRY_ID)
+        .expect("the attributes read");
+
+    assert_eq!(root_attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(root_attributes.unix_mode, 0o555);
+    folder.close();
+}
+
+#[test]
 fn viewer_link_target_inside_root_is_kept() {
     let parent_names = vec!["folder".to_string(), "child".to_string()];
     let target_names = vec!["..".to_string(), "peer".to_string()];
@@ -3023,6 +3042,27 @@ impl SessionFolder {
             .expect("the edit lands");
         let held_rename = folder.hold_test_rename("notes.txt", "renamed.txt");
         ((held_rename, fake_desk), folder, file_entry_id)
+    }
+
+    /// A folder that sends nothing, whose file `notes.txt` has 4 bytes and an edit
+    /// that desk refused with `refusal_reason`. Hands back the desk that serves
+    /// it, the folder and the entry id of the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_with_refused_test_edit(
+        state_directory: &Path,
+        refusal_reason: SaveRefusalReason,
+    ) -> (impl Sized, Arc<SessionFolder>, u64) {
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        let file_entry_id = assign_root_entry_id(&folder, "notes.txt");
+        store_outbox_edit(
+            &folder,
+            &["notes.txt".to_string()],
+            0,
+            b"A",
+            &OutboxEntryState::Refused { refusal_reason },
+        );
+        (fake_desk, folder, file_entry_id)
     }
 
     /// The length that the unfinished edit of `notes.txt` gives the file. `None`

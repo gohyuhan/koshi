@@ -25,8 +25,9 @@ use koshi_ipc::session_folder::compute_fnv1a_64_hex;
 use serde::{Deserialize, Serialize};
 
 use super::write::{
-    find_entry_in_change_folder, open_change_folder, open_verified_staging_file,
-    remove_entry_in_change_folder, restore_backed_up_bytes,
+    find_entry_in_change_folder, find_mode_change_for_save, open_change_folder,
+    open_regular_file_by_mode_change, open_verified_staging_file, remove_entry_in_change_folder,
+    restore_backed_up_bytes, restore_recorded_mode, ChangeFolder,
 };
 use super::*;
 
@@ -57,6 +58,9 @@ pub(crate) enum JournaledWriteStep {
     /// order from offset 0, then the old bytes of `backed_up_ranges`
     /// the same way. `base_version` is the target version at the
     /// backup. The write sets the length `file_length_bytes`.
+    ///
+    /// With `mode_change`, the record stands before the mode changes and
+    /// before the old bytes are in `<id>.staging`.
     WritingInPlace {
         target_path_names: Vec<String>,
         target_identity: RecordedFileIdentity,
@@ -65,6 +69,7 @@ pub(crate) enum JournaledWriteStep {
         file_length_bytes: u64,
         written_ranges: Vec<WrittenRange>,
         backed_up_ranges: Vec<WrittenRange>,
+        mode_change: Option<RecordedModeChange>,
     },
     /// A no-replace rename links the source entry to the destination
     /// name, then removes the source name.
@@ -73,6 +78,14 @@ pub(crate) enum JournaledWriteStep {
         to_path_names: Vec<String>,
         source_identity: RecordedFileIdentity,
     },
+}
+
+/// The mode that a commit gives its target to open it, and the mode that the
+/// target gets back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordedModeChange {
+    pub(crate) original_mode: u32,
+    pub(crate) changed_mode: u32,
 }
 
 /// The identity a journal record names one file by: its volume
@@ -272,17 +285,7 @@ impl WriteJournal {
         write_id: &str,
         write_step: &JournaledWriteStep,
     ) -> io::Result<()> {
-        let record = WriteJournalRecord {
-            journal_format: WRITE_JOURNAL_FORMAT_VERSION,
-            write_step: write_step.clone(),
-        };
-        let record_bytes = serde_json::to_vec(&record)
-            .map_err(|encode_error| io::Error::new(io::ErrorKind::InvalidData, encode_error))?;
-        koshi_storage::atomic::write_atomic(
-            &resolve_record_path(&self.journal_folder, write_id),
-            &record_bytes,
-        )
-        .map_err(|storage_error| io::Error::other(storage_error.to_string()))
+        write_record_file(&self.journal_folder, write_id, write_step)
     }
 
     /// Delete one write record and sync the journal folder on Unix.
@@ -478,6 +481,26 @@ fn resolve_record_path(journal_folder: &Path, write_id: &str) -> PathBuf {
     journal_folder.join(format!("{write_id}.journal"))
 }
 
+/// Write the record file of one write id in place of the one that stands, and
+/// sync it.
+fn write_record_file(
+    journal_folder: &Path,
+    write_id: &str,
+    write_step: &JournaledWriteStep,
+) -> io::Result<()> {
+    let record = WriteJournalRecord {
+        journal_format: WRITE_JOURNAL_FORMAT_VERSION,
+        write_step: write_step.clone(),
+    };
+    let record_bytes = serde_json::to_vec(&record)
+        .map_err(|encode_error| io::Error::new(io::ErrorKind::InvalidData, encode_error))?;
+    koshi_storage::atomic::write_atomic(
+        &resolve_record_path(journal_folder, write_id),
+        &record_bytes,
+    )
+    .map_err(|storage_error| io::Error::other(storage_error.to_string()))
+}
+
 /// Delete the staging file of one write id.
 fn delete_staging_file_of_record(journal_folder: &Path, write_id: &str) {
     let _ = std::fs::remove_file(journal_folder.join(format!("{write_id}.staging")));
@@ -548,6 +571,7 @@ fn replay_record_step(
             file_length_bytes,
             written_ranges,
             backed_up_ranges,
+            mode_change,
         } => replay_writing_in_place_record(&InPlaceRecord {
             target_path_names,
             target_identity,
@@ -560,7 +584,10 @@ fn replay_record_step(
                 .iter()
                 .map(|written_range| written_range.byte_count)
                 .sum(),
-            staging_path: journal_folder.join(format!("{write_id}.staging")),
+            mode_change: *mode_change,
+            write_step,
+            journal_folder,
+            write_id,
         }),
         JournaledWriteStep::RenamingByLink {
             from_path_names,
@@ -682,8 +709,8 @@ fn replay_renaming_by_link_record(
     }
 }
 
-/// One in-place write record, with the path of its staging file and
-/// the offset of the old bytes in it.
+/// One in-place write record, with its write id, its journal folder and
+/// the offset of the old bytes in its staging file.
 struct InPlaceRecord<'record> {
     target_path_names: &'record [String],
     target_identity: &'record RecordedFileIdentity,
@@ -693,16 +720,72 @@ struct InPlaceRecord<'record> {
     written_ranges: &'record [WrittenRange],
     backed_up_ranges: &'record [WrittenRange],
     backup_start_offset_byte_count: u64,
-    staging_path: PathBuf,
+    mode_change: Option<RecordedModeChange>,
+    write_step: &'record JournaledWriteStep,
+    journal_folder: &'record Path,
+    write_id: &'record str,
 }
 
-/// Put the backed-up bytes of an in-place commit back into the
-/// target. The record is discarded with no write when the target name
+impl InPlaceRecord<'_> {
+    /// Record `mode_change` for this write, unless the record holds it already.
+    fn record_mode_change(&self, mode_change: RecordedModeChange) -> io::Result<()> {
+        if self.mode_change == Some(mode_change) {
+            return Ok(());
+        }
+        let mut write_step = self.write_step.clone();
+        if let JournaledWriteStep::WritingInPlace {
+            mode_change: recorded_mode_change,
+            ..
+        } = &mut write_step
+        {
+            *recorded_mode_change = Some(mode_change);
+        }
+        write_record_file(self.journal_folder, self.write_id, &write_step)
+    }
+
+    /// Open the target for reading and writing. If only its mode refuses that
+    /// open, and the host account may change the mode, the target has the
+    /// changed mode until it is open. `None` when the target does not open.
+    fn open_target_file(
+        &self,
+        change_folder: &ChangeFolder,
+        entry_name: &str,
+        entry_stat: &EntryStat,
+    ) -> Option<File> {
+        let open_refusal = match open_verified_regular_file_for_commit_at(
+            &change_folder.folder,
+            entry_name,
+            &entry_stat.identity_key,
+        ) {
+            Ok((target_file, _metadata)) => return Some(target_file),
+            Err(refusal) => refusal,
+        };
+        let no_write_access = FileServiceRefusal::NotWritable {
+            reason: koshi_ipc::file_service::NotWritableReason::NoWriteAccess,
+        };
+        if open_refusal != no_write_access {
+            return None;
+        }
+        let mode_change = find_mode_change_for_save(entry_stat)?;
+        self.record_mode_change(mode_change).ok()?;
+        open_regular_file_by_mode_change(change_folder, entry_name, entry_stat, mode_change)
+            .ok()
+            .map(|(target_file, _version)| target_file)
+    }
+}
+
+/// Put the mode and the backed-up bytes of an in-place commit back into
+/// the target. The original mode comes back only while the target has the
+/// changed mode of the record.
+///
+/// The record is discarded with no byte written when the target name
 /// is missing or names another file, when the target stands at the
 /// recorded base version (compared without its volume field), when
-/// the staging file is missing, or when the target holds a byte that
-/// is neither its old byte nor a byte this commit wrote. A folder or
-/// target that cannot be read, or a failed restore, defers the record.
+/// the staging file is missing, when a record with a mode change has an
+/// incomplete staging file, or when the target holds a byte that
+/// is neither its old byte nor a byte this commit wrote. If the mode came
+/// back, the outcome is `Restored` instead. A folder or target that cannot
+/// be read, or a failed restore, defers the record.
 fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> ReplayOutcome {
     let Some(entry_name) = in_place_record.target_path_names.last() else {
         return ReplayOutcome::Discarded;
@@ -712,7 +795,7 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
             Ok(change_folder) => change_folder,
             Err(_) => return ReplayOutcome::Deferred,
         };
-    let entry_stat = match find_entry_in_change_folder(&change_folder, entry_name) {
+    let mut entry_stat = match find_entry_in_change_folder(&change_folder, entry_name) {
         Ok(entry_stat) => entry_stat,
         Err(FileServiceRefusal::NotFound) => return ReplayOutcome::Discarded,
         Err(_) => return ReplayOutcome::Deferred,
@@ -724,30 +807,51 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
         tracing::warn!("a write journal target identity differs at replay");
         return ReplayOutcome::Discarded;
     }
+    let mut unwritten_outcome = ReplayOutcome::Discarded;
+    if let Some(mode_change) = in_place_record
+        .mode_change
+        .filter(|mode_change| mode_change.changed_mode == entry_stat.unix_mode)
+    {
+        let identity_key = entry_stat.identity_key.as_str();
+        let restored_stat =
+            restore_recorded_mode(&change_folder, entry_name, identity_key, mode_change)
+                .and_then(|()| find_entry_in_change_folder(&change_folder, entry_name));
+        entry_stat = match restored_stat {
+            Ok(restored_stat) => restored_stat,
+            Err(_) => return ReplayOutcome::Deferred,
+        };
+        unwritten_outcome = ReplayOutcome::Restored;
+    }
     if file_version_without_volume(&entry_stat.file_version)
         == file_version_without_volume(in_place_record.base_version)
     {
         return ReplayOutcome::Discarded;
     }
+    let staging_path = in_place_record
+        .journal_folder
+        .join(format!("{}.staging", in_place_record.write_id));
     let mut staging_file = match open_verified_staging_file(
-        &in_place_record.staging_path,
+        &staging_path,
         in_place_record.backup_start_offset_byte_count,
         in_place_record.backed_up_ranges,
     ) {
         Ok(staging_file) => staging_file,
         Err(open_error) if open_error.kind() == io::ErrorKind::NotFound => {
             tracing::warn!("a write journal record has no staging file; the target stays as it is");
-            return ReplayOutcome::Discarded;
+            return unwritten_outcome;
+        }
+        Err(open_error)
+            if open_error.kind() == io::ErrorKind::InvalidData
+                && in_place_record.mode_change.is_some() =>
+        {
+            return unwritten_outcome;
         }
         Err(_) => return ReplayOutcome::Deferred,
     };
-    let mut target_file = match open_verified_regular_file_for_commit_at(
-        &change_folder.folder,
-        entry_name,
-        &entry_stat.identity_key,
-    ) {
-        Ok((target_file, _metadata)) => target_file,
-        Err(_) => return ReplayOutcome::Deferred,
+    let Some(mut target_file) =
+        in_place_record.open_target_file(&change_folder, entry_name, &entry_stat)
+    else {
+        return ReplayOutcome::Deferred;
     };
     match is_target_holding_old_or_written_bytes(
         &mut target_file,
@@ -757,7 +861,7 @@ fn replay_writing_in_place_record(in_place_record: &InPlaceRecord<'_>) -> Replay
         Ok(true) => {}
         Ok(false) => {
             tracing::warn!("a write journal target holds bytes this write did not write; the target stays as it is");
-            return ReplayOutcome::Discarded;
+            return unwritten_outcome;
         }
         Err(_) => return ReplayOutcome::Deferred,
     }

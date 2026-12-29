@@ -338,6 +338,15 @@ pub enum FileServiceAnswer {
         #[serde(deserialize_with = "deserialize_version_text")]
         new_version: String,
     },
+    /// Answers `WriteSessionFile` when the write failed after it changed the
+    /// file's version. The file holds the bytes and the mode it had before
+    /// the call.
+    SaveUndone {
+        /// Why the write failed.
+        refusal: FileServiceRefusal,
+        /// The file's attributes after the call.
+        restored_attributes: FileServiceAttributes,
+    },
     /// Answers `Delete`.
     Deleted,
     /// Refuses the call.
@@ -610,8 +619,11 @@ pub struct FileServiceAttributes {
     /// equality only.
     #[serde(deserialize_with = "deserialize_version_text")]
     pub entry_identity_key: String,
-    /// The entry's permission bits. A socket, a FIFO and a device carry
-    /// no read or write bit.
+    /// The entry's permission bits. The owner bits say what the serving
+    /// account may do with the entry: a file of another account that it can
+    /// read but not write carries `0o444` for a mode of `0o644`. A Windows
+    /// machine answers that access in the group and other bits too. A socket,
+    /// a FIFO and a device carry no read or write bit.
     pub unix_mode: u32,
     /// The entry's modified time as nanoseconds since the Unix epoch.
     /// A time before the epoch reads as zero.

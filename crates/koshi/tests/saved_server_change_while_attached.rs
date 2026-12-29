@@ -51,8 +51,6 @@ const NO_RECONNECT_CONFIG_TEXT: &str = "remote-reconnect #false\n";
 /// One router with remote access on, one session, and one client attached to
 /// that session through the server saved as `work`.
 struct AttachedViewer {
-    /// The test home every process runs under.
-    home_directory: tempfile::TempDir,
     /// The runtime directory under `home_directory`.
     runtime_directory: std::path::PathBuf,
     /// The router serving the session and the remote listener.
@@ -69,6 +67,8 @@ struct AttachedViewer {
     first_client_id: ClientId,
     /// The `koshi join --remote` client.
     remote_client: RunningClient,
+    /// The test home every process runs under.
+    home_directory: tempfile::TempDir,
 }
 
 /// Start a router whose `koshi.kdl` ends with `remote_config_text`, start one

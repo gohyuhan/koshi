@@ -28,10 +28,14 @@ use koshi_ipc::file_service::{
     MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
+#[cfg(target_os = "macos")]
+mod macos_entry_attributes;
 pub(crate) mod watch;
 pub(crate) mod write;
 pub(crate) mod write_journal;
 use koshi_ipc::forward_stream::{CallStreamHandler, StreamSocket};
+#[cfg(target_os = "macos")]
+use macos_entry_attributes::{stat_held_entry, stat_named_entry, BulkFolderEntries};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
@@ -778,15 +782,23 @@ fn case_probe_name(name: &str) -> String {
     }
 }
 
+/// The owner bits of a mode: read, write and execute.
+#[cfg(unix)]
+const OWNER_ACCESS_BITS: libc::mode_t = 0o700;
+
 /// One entry stat read on Unix: the device number, the file number,
-/// the mode, the link count, the length, the modified and changed
-/// times, and the birth time where the file system reports one.
+/// the mode, what the host account may do with the entry as the owner
+/// bits of a mode, the owner, the link count, the length, the modified
+/// and changed times, and the birth time where the file system reports
+/// one.
 #[cfg(unix)]
 struct UnixEntryStat {
     device_number: u64,
     file_number: u64,
     mode: libc::mode_t,
-    #[cfg_attr(all(unix, target_os = "macos"), allow(dead_code))]
+    account_access_bits: libc::mode_t,
+    owner_user_id: libc::uid_t,
+    #[cfg(not(target_os = "macos"))]
     link_count: u64,
     file_length_bytes: u64,
     modified_seconds: i64,
@@ -796,28 +808,118 @@ struct UnixEntryStat {
     birth_time: Option<(i64, u32)>,
 }
 
-/// One entry stat from one `libc::stat`.
-#[cfg(unix)]
+/// What desk knows about the access to the entries of one folder before it
+/// looks at an entry.
+#[cfg(all(unix, not(target_os = "macos")))]
+struct FolderAccess {
+    /// The account that desk runs as.
+    account_user_id: libc::uid_t,
+    /// Whether the file system of the folder takes no write.
+    is_read_only: bool,
+}
+
+/// Read the [`FolderAccess`] of the open folder `folder_descriptor`. A folder
+/// whose file system cannot be asked reads as read-only.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_folder_access(folder_descriptor: libc::c_int) -> FolderAccess {
+    // SAFETY: an all-zero `statvfs` is a valid empty result buffer.
+    let mut volume_stats = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    // SAFETY: the folder is open and the stats block is writable storage.
+    let stat_result = unsafe { libc::fstatvfs(folder_descriptor, &mut volume_stats) };
+    FolderAccess {
+        // SAFETY: `geteuid` takes no argument and never fails.
+        account_user_id: unsafe { libc::geteuid() },
+        is_read_only: stat_result != 0 || volume_stats.f_flag & libc::ST_RDONLY != 0,
+    }
+}
+
+/// How much of the answer about writes one stat gave.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryWriteState {
+    /// The entry is immutable or append-only.
+    Protected,
+    /// The entry is on the file system of its folder and is neither immutable
+    /// nor append-only.
+    FollowsFolder,
+    /// The stat does not say.
+    Unknown,
+}
+
+/// What the host account may do with an entry, as the owner bits of a mode.
+///
+/// - A link gives its own owner bits.
+/// - An entry of the host account, and every entry when desk runs as `root`,
+///   gives its owner bits.
+/// - Every other entry gives what `can_access` answers for `R_OK`, `W_OK` and
+///   `X_OK`.
+///
+/// The write bit goes when the entry or its file system takes no write.
+/// `can_access(W_OK)` answers that for [`EntryWriteState::Unknown`].
+#[cfg(all(unix, not(target_os = "macos")))]
+fn compute_account_access_bits(
+    folder_access: &FolderAccess,
+    mode: libc::mode_t,
+    owner_user_id: libc::uid_t,
+    entry_write_state: EntryWriteState,
+    can_access: impl Fn(libc::c_int) -> bool,
+) -> libc::mode_t {
+    let owner_bits = mode & OWNER_ACCESS_BITS;
+    if mode & libc::S_IFMT == libc::S_IFLNK {
+        return owner_bits;
+    }
+    let account_user_id = folder_access.account_user_id;
+    let has_owner_bits = account_user_id == 0 || account_user_id == owner_user_id;
+    let mut access_bits = if has_owner_bits {
+        owner_bits
+    } else {
+        [
+            (libc::R_OK, libc::S_IRUSR),
+            (libc::W_OK, libc::S_IWUSR),
+            (libc::X_OK, libc::S_IXUSR),
+        ]
+        .into_iter()
+        .filter(|(access_mode, _)| can_access(*access_mode))
+        .fold(0, |access_bits, (_, owner_bit)| access_bits | owner_bit)
+    };
+    let takes_writes = match entry_write_state {
+        EntryWriteState::Protected => false,
+        EntryWriteState::FollowsFolder => !folder_access.is_read_only,
+        EntryWriteState::Unknown => !has_owner_bits || can_access(libc::W_OK),
+    };
+    if !takes_writes {
+        access_bits &= !libc::S_IWUSR;
+    }
+    access_bits
+}
+
+/// One entry stat from one `libc::stat`, which carries no birth time.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[allow(clippy::unnecessary_cast)]
-fn unix_entry_stat_from_stat(entry_stat: &libc::stat) -> UnixEntryStat {
-    #[cfg(target_vendor = "apple")]
-    let birth_time = birth_time_from_seconds_and_nanoseconds(
-        entry_stat.st_birthtime,
-        entry_stat.st_birthtime_nsec as u32,
-    );
-    #[cfg(not(target_vendor = "apple"))]
-    let birth_time = None;
+fn unix_entry_stat_from_stat(
+    entry_stat: &libc::stat,
+    folder_access: &FolderAccess,
+    can_access: impl Fn(libc::c_int) -> bool,
+) -> UnixEntryStat {
     UnixEntryStat {
         device_number: entry_stat.st_dev as u64,
         file_number: entry_stat.st_ino,
         mode: entry_stat.st_mode,
+        account_access_bits: compute_account_access_bits(
+            folder_access,
+            entry_stat.st_mode,
+            entry_stat.st_uid,
+            EntryWriteState::Unknown,
+            can_access,
+        ),
+        owner_user_id: entry_stat.st_uid,
         link_count: entry_stat.st_nlink as u64,
         file_length_bytes: entry_stat.st_size.max(0) as u64,
         modified_seconds: entry_stat.st_mtime,
         modified_nanoseconds: entry_stat.st_mtime_nsec,
         changed_seconds: entry_stat.st_ctime,
         changed_nanoseconds: entry_stat.st_ctime_nsec,
-        birth_time,
+        birth_time: None,
     }
 }
 
@@ -832,6 +934,8 @@ fn statx_unix_entry_stat(
     folder_descriptor: libc::c_int,
     entry_name_pointer: *const libc::c_char,
     statx_flags: libc::c_int,
+    folder_access: &FolderAccess,
+    can_access: impl Fn(libc::c_int) -> bool,
 ) -> io::Result<UnixEntryStat> {
     // SAFETY: an all-zero `statx` is a valid empty result buffer.
     let mut statx_result = unsafe { std::mem::zeroed::<libc::statx>() };
@@ -859,10 +963,33 @@ fn statx_unix_entry_stat(
     } else {
         None
     };
+    let mode = libc::mode_t::from(statx_result.stx_mode);
+    let protection_attributes = (libc::STATX_ATTR_IMMUTABLE | libc::STATX_ATTR_APPEND) as u64;
+    let mount_root_attribute = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let answered_attributes = statx_result.stx_attributes_mask;
+    let are_all_attributes_answered = answered_attributes
+        & (protection_attributes | mount_root_attribute)
+        == protection_attributes | mount_root_attribute;
+    let entry_write_state = if statx_result.stx_attributes & protection_attributes != 0 {
+        EntryWriteState::Protected
+    } else if are_all_attributes_answered && statx_result.stx_attributes & mount_root_attribute == 0
+    {
+        EntryWriteState::FollowsFolder
+    } else {
+        EntryWriteState::Unknown
+    };
     Ok(UnixEntryStat {
         device_number: device_number as u64,
         file_number: statx_result.stx_ino,
-        mode: libc::mode_t::from(statx_result.stx_mode),
+        mode,
+        account_access_bits: compute_account_access_bits(
+            folder_access,
+            mode,
+            statx_result.stx_uid,
+            entry_write_state,
+            can_access,
+        ),
+        owner_user_id: statx_result.stx_uid,
         link_count: u64::from(statx_result.stx_nlink),
         file_length_bytes: statx_result.stx_size,
         modified_seconds: statx_result.stx_mtime.tv_sec,
@@ -883,20 +1010,53 @@ fn is_statx_unavailable(statx_error: &io::Error) -> bool {
     )
 }
 
-/// Stat one name in a held folder, without following links. Unix only.
+/// Stat one name in a held folder, without following links.
 ///
 /// # Errors
 /// The first failed call.
-#[cfg(unix)]
-fn stat_at_name_pointer(
+#[cfg(all(unix, not(target_os = "macos")))]
+fn stat_named_entry(
     folder_descriptor: libc::c_int,
     entry_name_pointer: *const libc::c_char,
 ) -> io::Result<UnixEntryStat> {
+    stat_folder_entry(
+        folder_descriptor,
+        entry_name_pointer,
+        &read_folder_access(folder_descriptor),
+    )
+}
+
+/// Stat one name in a held folder whose [`FolderAccess`] is
+/// `folder_access`, without following links.
+///
+/// # Errors
+/// The first failed call.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn stat_folder_entry(
+    folder_descriptor: libc::c_int,
+    entry_name_pointer: *const libc::c_char,
+    folder_access: &FolderAccess,
+) -> io::Result<UnixEntryStat> {
+    let can_access = |access_mode: libc::c_int| {
+        // SAFETY: the folder descriptor is open and the name bytes end at a
+        // NUL.
+        let access_result = unsafe {
+            libc::faccessat(
+                folder_descriptor,
+                entry_name_pointer,
+                access_mode,
+                libc::AT_EACCESS,
+            )
+        };
+        access_result == 0
+    };
     #[cfg(target_os = "linux")]
     match statx_unix_entry_stat(
         folder_descriptor,
         entry_name_pointer,
         libc::AT_SYMLINK_NOFOLLOW,
+        folder_access,
+        can_access,
     ) {
         Ok(entry_stat) => return Ok(entry_stat),
         Err(statx_error) if is_statx_unavailable(&statx_error) => {}
@@ -918,30 +1078,61 @@ fn stat_at_name_pointer(
     if stat_result != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unix_entry_stat_from_stat(&entry_stat_block))
+    Ok(unix_entry_stat_from_stat(
+        &entry_stat_block,
+        folder_access,
+        can_access,
+    ))
 }
 
-/// Stat the entry one held folder itself names. Unix only.
+/// Stat the entry that `entry_descriptor` holds.
 ///
 /// # Errors
 /// The first failed call.
-#[cfg(unix)]
-fn stat_held_folder(folder_descriptor: libc::c_int) -> io::Result<UnixEntryStat> {
+#[cfg(all(unix, not(target_os = "macos")))]
+fn stat_held_entry(entry_descriptor: libc::c_int) -> io::Result<UnixEntryStat> {
+    let entry_access = read_folder_access(entry_descriptor);
+    let can_access = |access_mode: libc::c_int| {
+        let held_entry_path = format!("/proc/self/fd/{entry_descriptor}");
+        let Some(held_entry_c_string) = c_string_for_entry_name(&held_entry_path) else {
+            return false;
+        };
+        // SAFETY: the path bytes end at a NUL.
+        let access_result = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                held_entry_c_string.as_ptr(),
+                access_mode,
+                libc::AT_EACCESS,
+            )
+        };
+        access_result == 0
+    };
     #[cfg(target_os = "linux")]
-    match statx_unix_entry_stat(folder_descriptor, c"".as_ptr(), libc::AT_EMPTY_PATH) {
+    match statx_unix_entry_stat(
+        entry_descriptor,
+        c"".as_ptr(),
+        libc::AT_EMPTY_PATH,
+        &entry_access,
+        can_access,
+    ) {
         Ok(entry_stat) => return Ok(entry_stat),
         Err(statx_error) if is_statx_unavailable(&statx_error) => {}
         Err(statx_error) => return Err(statx_error),
     }
     // SAFETY: an all-zero `stat` is a valid empty result buffer.
     let mut entry_stat_block = unsafe { std::mem::zeroed::<libc::stat>() };
-    // SAFETY: the folder descriptor is open and the result block is
+    // SAFETY: the entry descriptor is open and the result block is
     // writable storage of the size the call fills.
-    let stat_result = unsafe { libc::fstat(folder_descriptor, &mut entry_stat_block) };
+    let stat_result = unsafe { libc::fstat(entry_descriptor, &mut entry_stat_block) };
     if stat_result != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unix_entry_stat_from_stat(&entry_stat_block))
+    Ok(unix_entry_stat_from_stat(
+        &entry_stat_block,
+        &entry_access,
+        can_access,
+    ))
 }
 
 /// Stat one name in a held folder, without following links.
@@ -954,7 +1145,7 @@ fn stat_at(parent_folder: &File, entry_name: &str) -> Result<UnixEntryStat, File
     use std::os::fd::AsRawFd;
     let entry_name_c_string =
         c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
-    stat_at_name_pointer(parent_folder.as_raw_fd(), entry_name_c_string.as_ptr())
+    stat_named_entry(parent_folder.as_raw_fd(), entry_name_c_string.as_ptr())
         .map_err(map_io_error_to_refusal)
 }
 
@@ -1048,9 +1239,10 @@ fn open_child_folder_windows(
 #[cfg(windows)]
 fn map_open_status_to_refusal(create_status: i32) -> FileServiceRefusal {
     use windows_sys::Win32::Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_LOCK_NOT_GRANTED, STATUS_NOT_A_DIRECTORY,
-        STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SHARING_VIOLATION,
+        STATUS_ACCESS_DENIED, STATUS_LOCK_NOT_GRANTED, STATUS_MEDIA_WRITE_PROTECTED,
+        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_SHARING_VIOLATION,
     };
     match create_status {
         status
@@ -1067,6 +1259,9 @@ fn map_open_status_to_refusal(create_status: i32) -> FileServiceRefusal {
                 reason: koshi_ipc::file_service::NotWritableReason::HeldOpenByAnotherProgram,
             }
         }
+        status if status == STATUS_MEDIA_WRITE_PROTECTED => FileServiceRefusal::NotWritable {
+            reason: koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem,
+        },
         status if status == STATUS_NOT_SAME_DEVICE => FileServiceRefusal::CrossDevice,
         _ => FileServiceRefusal::IoError {
             error_detail: format!("NTSTATUS {create_status:#010x}"),
@@ -1118,16 +1313,64 @@ fn open_relative_with_disposition_and_share_mode(
     create_disposition: u32,
     share_mode: u32,
 ) -> Result<File, i32> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Wdk::Storage::FileSystem::{
         NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
-    use windows_sys::Win32::Foundation::{
-        HANDLE, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
-    };
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut opened_handle: HANDLE = std::ptr::null_mut();
+    let mut io_status_block = IO_STATUS_BLOCK::default();
+    let create_options = FILE_OPEN_REPARSE_POINT
+        | FILE_SYNCHRONOUS_IO_NONALERT
+        | if should_require_folder {
+            FILE_DIRECTORY_FILE
+        } else {
+            0
+        };
+    // SAFETY: the object attributes live through the call.
+    // `opened_handle` and `io_status_block` are writable storage of the
+    // sizes the call fills.
+    call_with_object_attributes(parent_folder, entry_name, |object_attributes| unsafe {
+        NtCreateFile(
+            &raw mut opened_handle,
+            desired_access | SYNCHRONIZE,
+            object_attributes,
+            &raw mut io_status_block,
+            std::ptr::null(),
+            0,
+            share_mode,
+            create_disposition,
+            create_options,
+            std::ptr::null(),
+            0,
+        )
+    })?;
+    // SAFETY: a negative status opened no handle. A zero or positive
+    // status handed back this handle, owned now by the returned file.
+    Ok(File::from(unsafe {
+        OwnedHandle::from_raw_handle(opened_handle)
+    }))
+}
+
+/// Run `native_call` with the object attributes that name `entry_name` in
+/// `parent_folder`, in any case. Windows only.
+///
+/// # Errors
+/// The negative NTSTATUS that `native_call` answers, and
+/// `STATUS_OBJECT_NAME_INVALID` for a name over 32767 UTF-16 units.
+#[cfg(windows)]
+fn call_with_object_attributes(
+    parent_folder: &File,
+    entry_name: &str,
+    native_call: impl FnOnce(*const windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES) -> i32,
+) -> Result<(), i32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
+    };
     let mut entry_name_wide_characters: Vec<u16> = entry_name.encode_utf16().collect();
     if entry_name_wide_characters.len() > 32767 {
         return Err(STATUS_OBJECT_NAME_INVALID);
@@ -1145,42 +1388,149 @@ fn open_relative_with_disposition_and_share_mode(
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
-    let mut opened_handle: HANDLE = std::ptr::null_mut();
+    let call_status = native_call(&raw const object_attributes);
+    if call_status < 0 {
+        return Err(call_status);
+    }
+    Ok(())
+}
+
+/// The access rights that the host account has to the entry that
+/// `opened_file` holds. `None` when the file system does not answer. The
+/// read-only attribute does not change the answer. Windows only.
+#[cfg(windows)]
+fn read_effective_access_of_file(opened_file: &File) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileStatInformation, NtQueryInformationFile, FILE_STAT_INFORMATION,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut stat_information = FILE_STAT_INFORMATION::default();
     let mut io_status_block = IO_STATUS_BLOCK::default();
-    let create_options = FILE_OPEN_REPARSE_POINT
-        | FILE_SYNCHRONOUS_IO_NONALERT
-        | if should_require_folder {
-            FILE_DIRECTORY_FILE
-        } else {
-            0
-        };
-    // SAFETY: `parent_folder` is an open folder handle for the call.
-    // `unicode_entry_name` borrows `entry_name_wide_characters`, which
-    // lives through the call. `opened_handle` and `io_status_block`
-    // are writable storage of the sizes the call fills.
-    let create_status = unsafe {
-        NtCreateFile(
-            &raw mut opened_handle,
-            desired_access | SYNCHRONIZE,
-            &raw const object_attributes,
+    // SAFETY: the handle is open for as long as `opened_file` lives, and both
+    // blocks are writable storage of the sizes given.
+    let query_status = unsafe {
+        NtQueryInformationFile(
+            opened_file.as_raw_handle(),
             &raw mut io_status_block,
-            std::ptr::null(),
+            (&raw mut stat_information).cast(),
+            std::mem::size_of::<FILE_STAT_INFORMATION>() as u32,
+            FileStatInformation,
+        )
+    };
+    (query_status >= 0).then_some(stat_information.EffectiveAccess)
+}
+
+/// The access rights that the host account has to `entry_name` in
+/// `parent_folder`, read without an open of the entry. `None` when the file
+/// system does not answer. The read-only attribute does not change the answer.
+/// Windows only.
+#[cfg(windows)]
+fn read_effective_access_by_name(parent_folder: &File, entry_name: &str) -> Option<u32> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileStatInformation, NtQueryInformationByName, FILE_STAT_INFORMATION,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut stat_information = FILE_STAT_INFORMATION::default();
+    let mut io_status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: the object attributes live through the call, and both blocks are
+    // writable storage of the sizes given.
+    call_with_object_attributes(parent_folder, entry_name, |object_attributes| unsafe {
+        NtQueryInformationByName(
+            object_attributes,
+            &raw mut io_status_block,
+            (&raw mut stat_information).cast(),
+            std::mem::size_of::<FILE_STAT_INFORMATION>() as u32,
+            FileStatInformation,
+        )
+    })
+    .ok()?;
+    Some(stat_information.EffectiveAccess)
+}
+
+/// Whether the volume of `opened_file` takes no write. A volume that cannot be
+/// asked reads as one that takes none. Windows only.
+#[cfg(windows)]
+fn is_volume_read_only(opened_file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
+    let mut file_system_flags = 0u32;
+    // SAFETY: the handle is open for as long as `opened_file` lives, and
+    // `file_system_flags` is writable storage. The null pointers name answers
+    // that are not asked for.
+    let is_volume_read = unsafe {
+        GetVolumeInformationByHandleW(
+            opened_file.as_raw_handle(),
+            std::ptr::null_mut(),
             0,
-            share_mode,
-            create_disposition,
-            create_options,
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut file_system_flags,
+            std::ptr::null_mut(),
             0,
         )
     };
-    if create_status < 0 {
-        return Err(create_status);
+    is_volume_read == 0 || file_system_flags & FILE_READ_ONLY_VOLUME != 0
+}
+
+/// The mode of one Windows entry from its attributes alone: `0o777` for a
+/// folder, `0o444` for a read-only entry of another kind, else `0o666`.
+/// Windows only.
+#[cfg(windows)]
+fn compute_windows_unix_mode(entry_kind: FileEntryKind, file_attributes: u32) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+    if entry_kind == FileEntryKind::Directory {
+        0o777
+    } else if file_attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        0o444
+    } else {
+        0o666
     }
-    // SAFETY: a negative status opened no handle. A zero or positive
-    // status handed back this handle, owned now by the returned file.
-    Ok(File::from(unsafe {
-        OwnedHandle::from_raw_handle(opened_handle)
-    }))
+}
+
+/// `unix_mode` without each bit that `effective_access` does not give the host
+/// account, and without write bits on a read-only volume. A link keeps its
+/// mode. A folder keeps its write bits when the account may add an entry to it
+/// or delete one from it. With no `effective_access`, which is what a network
+/// drive answers, `unix_mode` alone decides on a volume that takes writes.
+/// Windows only.
+#[cfg(windows)]
+fn compute_windows_account_mode(
+    entry_kind: FileEntryKind,
+    unix_mode: u32,
+    effective_access: Option<u32>,
+    is_volume_read_only: bool,
+) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_READ_DATA, FILE_TRAVERSE,
+        FILE_WRITE_DATA,
+    };
+    if entry_kind == FileEntryKind::SymbolicLink {
+        return unix_mode;
+    }
+    let mut account_mode = unix_mode;
+    if is_volume_read_only {
+        account_mode &= !0o222;
+    }
+    let Some(effective_access) = effective_access else {
+        return account_mode;
+    };
+    let write_rights = if entry_kind == FileEntryKind::Directory {
+        FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD
+    } else {
+        FILE_WRITE_DATA
+    };
+    if effective_access & FILE_READ_DATA == 0 {
+        account_mode &= !0o444;
+    }
+    if effective_access & write_rights == 0 {
+        account_mode &= !0o222;
+    }
+    if effective_access & FILE_TRAVERSE == 0 {
+        account_mode &= !0o111;
+    }
+    account_mode
 }
 
 /// Open `entry_name` relative to `parent_folder` with `NtCreateFile`,
@@ -1476,10 +1826,21 @@ fn get_file_basic_info(
 
 /// One entry's stat: kind, length, mode, modified time, version and
 /// identity key, from one look at the entry.
+///
+/// `unix_mode` is the mode that the file system holds. `account_unix_mode` is
+/// that mode with the owner bits that say what the host account may do.
 pub(crate) struct EntryStat {
     entry_kind: FileEntryKind,
     file_length_bytes: u64,
     unix_mode: u32,
+    account_unix_mode: u32,
+    /// The account that owns the entry.
+    #[cfg(unix)]
+    owner_user_id: libc::uid_t,
+    /// The access rights of the host account, where the file system answers
+    /// them.
+    #[cfg(windows)]
+    effective_access: Option<u32>,
     modified_time_unix_ns: u64,
     file_version: String,
     identity_key: String,
@@ -1496,7 +1857,7 @@ impl EntryStat {
             file_length_bytes: answered_file_length(self.entry_kind, self.file_length_bytes),
             file_version: self.file_version.clone(),
             entry_identity_key: self.identity_key.clone(),
-            unix_mode: answered_unix_mode(self.entry_kind, self.unix_mode),
+            unix_mode: answered_unix_mode(self.entry_kind, self.account_unix_mode),
             modified_time_unix_ns: self.modified_time_unix_ns,
         }
     }
@@ -1532,7 +1893,7 @@ fn stat_entry_unix(resolved: &ResolvedEntryPath) -> Result<EntryStat, FileServic
     let unix_entry_stat = match &resolved.entry_name {
         Some(entry_name) => stat_at(&resolved.parent_folder, entry_name)?,
         None => {
-            stat_held_folder(resolved.parent_folder.as_raw_fd()).map_err(map_io_error_to_refusal)?
+            stat_held_entry(resolved.parent_folder.as_raw_fd()).map_err(map_io_error_to_refusal)?
         }
     };
     Ok(entry_stat_from_unix_stat(&unix_entry_stat))
@@ -1554,11 +1915,16 @@ fn entry_stat_from_unix_stat(unix_entry_stat: &UnixEntryStat) -> EntryStat {
     // `mode_t` is `u16` on macOS and `u32` on Linux.
     #[allow(clippy::useless_conversion)]
     let unix_mode = u32::from(unix_entry_stat.mode) & 0o7777;
+    #[allow(clippy::useless_conversion)]
+    let account_unix_mode =
+        unix_mode & !u32::from(OWNER_ACCESS_BITS) | u32::from(unix_entry_stat.account_access_bits);
     let birth_time_text = format_birth_time(unix_entry_stat.birth_time);
     EntryStat {
         entry_kind,
         file_length_bytes,
         unix_mode,
+        account_unix_mode,
+        owner_user_id: unix_entry_stat.owner_user_id,
         modified_time_unix_ns: unix_time_to_nanoseconds(
             unix_entry_stat.modified_seconds,
             unix_entry_stat.modified_nanoseconds,
@@ -1663,7 +2029,7 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
     let mut by_handle_info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open for as long as `opened_file` lives,
@@ -1691,14 +2057,19 @@ fn windows_entry_stat_of_file(opened_file: &File) -> Result<EntryStat, FileServi
     let modified_time_unix_ns = file_time_ticks_to_unix_ns(basic_info.LastWriteTime);
     let birth_time = file_time_ticks_to_birth_time(basic_info.CreationTime);
     let birth_time_text = format_birth_time(birth_time);
+    let unix_mode = compute_windows_unix_mode(entry_kind, file_attributes);
+    let effective_access = read_effective_access_of_file(opened_file);
     Ok(EntryStat {
         entry_kind,
         file_length_bytes,
-        unix_mode: if file_attributes & FILE_ATTRIBUTE_READONLY != 0 {
-            0o444
-        } else {
-            0o666
-        },
+        unix_mode,
+        account_unix_mode: compute_windows_account_mode(
+            entry_kind,
+            unix_mode,
+            effective_access,
+            is_volume_read_only(opened_file),
+        ),
+        effective_access,
         modified_time_unix_ns,
         file_version: format!(
             "windows:{}:{file_id_hex}:{birth_time_text}:{}:{}:{file_length_bytes}",
@@ -1749,16 +2120,16 @@ fn answered_file_length(entry_kind: FileEntryKind, metadata_length: u64) -> u64 
     }
 }
 
-/// The mode an answer carries for one kind and raw mode. A socket, a
-/// FIFO and a device carry no read or write bit.
-fn answered_unix_mode(entry_kind: FileEntryKind, raw_mode: u32) -> u32 {
+/// The mode an answer carries for one kind and the mode of the host
+/// account. A socket, a FIFO and a device carry no read or write bit.
+fn answered_unix_mode(entry_kind: FileEntryKind, account_unix_mode: u32) -> u32 {
     if matches!(
         entry_kind,
         FileEntryKind::Socket | FileEntryKind::Fifo | FileEntryKind::Device
     ) {
-        raw_mode & !0o666
+        account_unix_mode & !0o666
     } else {
-        raw_mode
+        account_unix_mode
     }
 }
 
@@ -1811,20 +2182,28 @@ fn read_entry_attributes(
 fn read_open_folder_attributes(
     folder_file: &File,
 ) -> Result<FileServiceAttributes, FileServiceRefusal> {
+    Ok(stat_held_file(folder_file)?.attributes())
+}
+
+/// Stat the entry that `held_file` holds.
+///
+/// # Errors
+/// The mapped refusal of the read failure.
+fn stat_held_file(held_file: &File) -> Result<EntryStat, FileServiceRefusal> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let unix_entry_stat =
-            stat_held_folder(folder_file.as_raw_fd()).map_err(map_io_error_to_refusal)?;
-        Ok(entry_stat_from_unix_stat(&unix_entry_stat).attributes())
+            stat_held_entry(held_file.as_raw_fd()).map_err(map_io_error_to_refusal)?;
+        Ok(entry_stat_from_unix_stat(&unix_entry_stat))
     }
     #[cfg(windows)]
     {
-        Ok(windows_entry_stat_of_file(folder_file)?.attributes())
+        windows_entry_stat_of_file(held_file)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = folder_file;
+        let _ = held_file;
         Err(FileServiceRefusal::IoError {
             error_detail: "no entry stat on this platform".to_string(),
         })
@@ -1881,7 +2260,9 @@ enum FolderEntryOutcome {
 /// Iterates one held folder's entries. Each entry is looked at once,
 /// by name inside the held folder.
 enum FolderEntryIterator {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    Macos(BulkFolderEntries),
+    #[cfg(all(unix, not(target_os = "macos")))]
     Unix(UnixFolderEntries),
     #[cfg(windows)]
     Windows(WindowsFolderEntries),
@@ -1894,7 +2275,9 @@ impl Iterator for FolderEntryIterator {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
+            FolderEntryIterator::Macos(bulk_entries) => next_bulk_entry(bulk_entries),
+            #[cfg(all(unix, not(target_os = "macos")))]
             FolderEntryIterator::Unix(unix_entries) => unix_entries.next_entry(),
             #[cfg(windows)]
             FolderEntryIterator::Windows(windows_entries) => windows_entries.next_entry(),
@@ -1904,15 +2287,66 @@ impl Iterator for FolderEntryIterator {
     }
 }
 
+/// The outcome of one entry of a Unix folder: its attributes, or
+/// `Unrepresentable` for a stat that failed and for a name that is not
+/// valid UTF-8. `None` for an entry that is gone.
+#[cfg(unix)]
+fn build_folder_entry_outcome(
+    entry_name_bytes: Vec<u8>,
+    unix_entry_stat: io::Result<UnixEntryStat>,
+) -> Option<FolderEntryOutcome> {
+    let lossy_entry_name = |name_bytes: &[u8]| String::from_utf8_lossy(name_bytes).into_owned();
+    let unix_entry_stat = match unix_entry_stat {
+        Ok(unix_entry_stat) => unix_entry_stat,
+        Err(stat_error) if stat_error.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            return Some(FolderEntryOutcome::Unrepresentable(lossy_entry_name(
+                &entry_name_bytes,
+            )))
+        }
+    };
+    Some(match String::from_utf8(entry_name_bytes) {
+        Ok(entry_name) => FolderEntryOutcome::Entry(FileServiceEntry {
+            entry_name,
+            attributes: entry_stat_from_unix_stat(&unix_entry_stat).attributes(),
+        }),
+        Err(utf8_error) => {
+            FolderEntryOutcome::Unrepresentable(lossy_entry_name(utf8_error.as_bytes()))
+        }
+    })
+}
+
+/// The next entry of one macOS folder, or `None` at its end. An entry that is
+/// gone is skipped.
+#[cfg(target_os = "macos")]
+fn next_bulk_entry(
+    bulk_entries: &mut BulkFolderEntries,
+) -> Option<Result<FolderEntryOutcome, FileServiceRefusal>> {
+    loop {
+        match bulk_entries.read_next_entry() {
+            Ok(Some((entry_name_bytes, unix_entry_stat))) => {
+                if let Some(entry_outcome) =
+                    build_folder_entry_outcome(entry_name_bytes, unix_entry_stat)
+                {
+                    return Some(Ok(entry_outcome));
+                }
+            }
+            Ok(None) => return None,
+            Err(read_error) => return Some(Err(map_io_error_to_refusal(read_error))),
+        }
+    }
+}
+
 /// One Unix folder's entries, read from a held folder handle through
 /// `fdopendir`. The `.` and `..` entries the stream yields are
 /// skipped. Each entry is statted by name inside the held folder.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 struct UnixFolderEntries {
     dir_stream: *mut libc::DIR,
+    folder_access: FolderAccess,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl UnixFolderEntries {
     /// Take ownership of the folder and open its directory stream.
     ///
@@ -1921,6 +2355,7 @@ impl UnixFolderEntries {
     fn open(folder_file: File) -> Result<UnixFolderEntries, FileServiceRefusal> {
         use std::os::fd::IntoRawFd;
         let folder_descriptor = folder_file.into_raw_fd();
+        let folder_access = read_folder_access(folder_descriptor);
         // SAFETY: `folder_descriptor` is a new owned descriptor on a
         // folder. The stream takes its ownership.
         let dir_stream = unsafe { libc::fdopendir(folder_descriptor) };
@@ -1932,13 +2367,14 @@ impl UnixFolderEntries {
             }
             return Err(map_io_error_to_refusal(open_error));
         }
-        Ok(UnixFolderEntries { dir_stream })
+        Ok(UnixFolderEntries {
+            dir_stream,
+            folder_access,
+        })
     }
 
     /// The next entry, or `None` at the end of the folder. An entry
-    /// that vanishes before its stat is skipped. An entry whose stat
-    /// fails for another reason, and an entry whose name is not valid
-    /// UTF-8, answer `Unrepresentable` in lossy UTF-8.
+    /// that vanishes before its stat is skipped.
     fn next_entry(&mut self) -> Option<Result<FolderEntryOutcome, FileServiceRefusal>> {
         loop {
             clear_readdir_errno();
@@ -1965,36 +2401,18 @@ impl UnixFolderEntries {
             // SAFETY: `folder_descriptor` is the held folder. The name
             // bytes end at the NUL inside the entry the stream holds.
             let entry_name_pointer = unsafe { (*dir_entry_pointer).d_name.as_ptr() };
-            let unix_entry_stat = stat_at_name_pointer(folder_descriptor, entry_name_pointer);
-            let unix_entry_stat = match unix_entry_stat {
-                Ok(unix_entry_stat) => unix_entry_stat,
-                Err(stat_error) => {
-                    if stat_error.kind() == io::ErrorKind::NotFound {
-                        continue;
-                    }
-                    return Some(Ok(FolderEntryOutcome::Unrepresentable(
-                        String::from_utf8_lossy(&entry_name_bytes).into_owned(),
-                    )));
-                }
-            };
-            let entry_name = match String::from_utf8(entry_name_bytes.clone()) {
-                Ok(entry_name) => entry_name,
-                Err(_) => {
-                    return Some(Ok(FolderEntryOutcome::Unrepresentable(
-                        String::from_utf8_lossy(&entry_name_bytes).into_owned(),
-                    )));
-                }
-            };
-            let entry_stat = entry_stat_from_unix_stat(&unix_entry_stat);
-            return Some(Ok(FolderEntryOutcome::Entry(FileServiceEntry {
-                entry_name,
-                attributes: entry_stat.attributes(),
-            })));
+            let unix_entry_stat =
+                stat_folder_entry(folder_descriptor, entry_name_pointer, &self.folder_access);
+            if let Some(entry_outcome) =
+                build_folder_entry_outcome(entry_name_bytes, unix_entry_stat)
+            {
+                return Some(Ok(entry_outcome));
+            }
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl Drop for UnixFolderEntries {
     fn drop(&mut self) {
         // SAFETY: `dir_stream` is the stream this iterator opened and
@@ -2002,15 +2420,6 @@ impl Drop for UnixFolderEntries {
         unsafe {
             libc::closedir(self.dir_stream);
         }
-    }
-}
-
-/// Zero the thread's error number before one `readdir` call. macOS only.
-#[cfg(target_os = "macos")]
-fn clear_readdir_errno() {
-    // SAFETY: `__error` names the thread's error storage.
-    unsafe {
-        *libc::__error() = 0;
     }
 }
 
@@ -2043,6 +2452,7 @@ enum WindowsDirectoryInfoClass {
 struct WindowsFolderEntries {
     folder_file: File,
     volume_serial_number: u64,
+    is_volume_read_only: bool,
     directory_info_class: WindowsDirectoryInfoClass,
     directory_info_bytes: Vec<u8>,
     next_entry_byte_index: usize,
@@ -2059,9 +2469,11 @@ impl WindowsFolderEntries {
         let volume_serial_number = read_windows_file_identity(&folder_file)
             .map_err(map_io_error_to_refusal)?
             .volume_serial_number;
+        let is_volume_read_only = is_volume_read_only(&folder_file);
         Ok(WindowsFolderEntries {
             folder_file,
             volume_serial_number,
+            is_volume_read_only,
             directory_info_class: WindowsDirectoryInfoClass::IdExtd,
             directory_info_bytes: Vec::new(),
             next_entry_byte_index: 0,
@@ -2250,11 +2662,12 @@ impl WindowsFolderEntries {
             "windows:{}:{file_id_hex}:{birth_time_text}:{last_write_time}:{change_time}:{file_length_bytes}",
             file_identity.volume_serial_number
         );
-        let raw_mode = if file_attributes & 0x1 != 0 {
-            0o444
-        } else {
-            0o666
-        };
+        let account_unix_mode = compute_windows_account_mode(
+            entry_kind,
+            compute_windows_unix_mode(entry_kind, file_attributes),
+            read_effective_access_by_name(&self.folder_file, &entry_name),
+            self.is_volume_read_only,
+        );
         Ok(FolderEntryOutcome::Entry(FileServiceEntry {
             entry_name,
             attributes: FileServiceAttributes {
@@ -2265,7 +2678,7 @@ impl WindowsFolderEntries {
                     "{}:{file_id_hex}:{birth_time_text}",
                     file_identity.volume_serial_number
                 ),
-                unix_mode: answered_unix_mode(entry_kind, raw_mode),
+                unix_mode: answered_unix_mode(entry_kind, account_unix_mode),
                 modified_time_unix_ns: file_time_ticks_to_unix_ns(last_write_time),
             },
         }))
@@ -2507,7 +2920,13 @@ fn open_listed_folder(path_names: &[String]) -> Result<(Vec<String>, File), File
 
 /// Start reading the entries of one open folder.
 fn read_folder_entries(folder_file: File) -> Result<FolderEntryIterator, FileServiceRefusal> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(FolderEntryIterator::Macos(BulkFolderEntries::new(
+            folder_file,
+        )))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Ok(FolderEntryIterator::Unix(UnixFolderEntries::open(
             folder_file,

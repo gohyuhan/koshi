@@ -2161,6 +2161,13 @@ itself.
   ([koshi.md](koshi.md#remote-server)) with no terminal of your machine attached
   to the server.
 
+The folder shows the permissions that your account on the server has. A file that
+the account can read and not write shows no write permission, and an app that
+opens it to change it gets `Permission denied` at once. Example: `/etc/hosts`
+belongs to `root`, so it opens only for reading. A program that makes a new read-only file, such as
+`git` or `cp`, writes all of its bytes: the permission counts when a file opens,
+not while it is open.
+
 A save goes to the server when the app closes or syncs the file. An edit that
 the server does not take stays on your machine, and each attached terminal shows
 a card that asks what to do:
@@ -2190,6 +2197,11 @@ Some apps save a new file and rename it over the old one. The rename waits until
 the server has the new file. If the server cannot be reached, the app gets an
 error for the rename, and the new file stays on your machine until the server
 takes it.
+
+If the server refused the last save of a file, such as for a full disk, an app
+that saves and syncs the file again gets the reason as an error, once. On macOS,
+the close gives it too. The new edit is sent all the same. A rename of the file
+fails with that reason while the refused edit waits for your answer.
 
 ## Versions
 

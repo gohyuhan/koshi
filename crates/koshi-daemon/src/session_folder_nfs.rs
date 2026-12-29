@@ -270,12 +270,13 @@ pub fn mount_session_folder(
 }
 
 /// The options of `/sbin/mount_nfs` for the server at `socket_path`.
-/// `ticotsord` names a Unix stream socket.
+/// `ticotsord` names a Unix stream socket. With `noopaque_auth`, the system
+/// decides access from the mode and the owner that the server gives.
 fn format_mount_options(socket_path: &Path) -> String {
     let socket_path = socket_path.display();
     format!(
         "vers=3,proto=ticotsord,port={socket_path},mountport={socket_path},noac,locallocks,soft,\
-         intr,noacl,timeo=100,retrans=1,deadtimeout=60"
+         intr,noacl,noopaque_auth,timeo=100,retrans=1,deadtimeout=60"
     )
 }
 

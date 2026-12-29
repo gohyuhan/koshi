@@ -6,8 +6,7 @@
 //! index, byte count). A read checks the header against the key it
 //! asked for; a mismatch or a cut file is a miss and the file is
 //! deleted. A file that the system does not open or read now is a miss
-//! too, and it stays. Blocks are written to a `.new` file and renamed into
-//! place, with no `fsync`.
+//! too, and it stays. Blocks are written with no `fsync`.
 //!
 //! The cache index lock covers the map, the stamp indexes, and byte
 //! reservations. No lock stands across a disk
@@ -241,10 +240,6 @@ impl RangeCache {
                 continue;
             }
             let file_name = folder_entry.file_name().to_string_lossy().into_owned();
-            if !file_name.ends_with(".bin") {
-                std::fs::remove_file(folder_entry.path())?;
-                continue;
-            }
             let Some(header) = read_block_file_header(&folder_entry.path()) else {
                 tracing::warn!("the range cache file {file_name} does not parse; it is deleted");
                 std::fs::remove_file(folder_entry.path())?;
@@ -459,7 +454,7 @@ impl RangeCache {
     /// the reservation and leaves no block for the key.
     ///
     /// # Errors
-    /// The `io` error of writing the `.new` file or renaming it.
+    /// The `io` error of writing the block file.
     pub(crate) fn put_block(
         &self,
         path_names: &[String],
@@ -531,8 +526,7 @@ impl RangeCache {
             return Ok(());
         }
 
-        let new_file_name = format!("{file_name}.new");
-        let new_file_path = self.cache_folder_path.join(&new_file_name);
+        let new_file_path = self.cache_folder_path.join(&file_name);
         let write_result = (|| -> io::Result<()> {
             let mut new_file_options = OpenOptions::new();
             new_file_options.create_new(true).write(true);
@@ -544,9 +538,7 @@ impl RangeCache {
             let mut new_file = new_file_options.open(&new_file_path)?;
             new_file.write_all(&(header_bytes.len() as u32).to_be_bytes())?;
             new_file.write_all(&header_bytes)?;
-            new_file.write_all(block_bytes)?;
-            drop(new_file);
-            std::fs::rename(&new_file_path, self.cache_folder_path.join(&file_name))
+            new_file.write_all(block_bytes)
         })();
         if let Err(write_error) = write_result {
             let _ = std::fs::remove_file(&new_file_path);

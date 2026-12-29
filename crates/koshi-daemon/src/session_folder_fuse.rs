@@ -29,7 +29,8 @@ use koshi_ipc::file_service::{
 
 use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::{
-    FoundEntry, SessionFolder, SessionFolderError, SessionMachineChange, SessionMachineChangeKind,
+    FoundEntry, SaveRefusalReason, SessionFolder, SessionFolderError, SessionMachineChange,
+    SessionMachineChangeKind,
 };
 use crate::session_folder_change_replay::{
     check_call, open_replay_entry, open_replay_file, open_replay_folder, remove_replay_entry,
@@ -327,7 +328,6 @@ pub fn mount_session_folder(
         MountOption::NoSuid,
         MountOption::NoExec,
         MountOption::NoAtime,
-        MountOption::DefaultPermissions,
     ];
     config.acl = SessionACL::Owner;
     config.n_threads = Some(8);
@@ -735,17 +735,33 @@ fn reply_change_end(reply: ReplyEmpty, change_result: Result<(), Errno>) {
 }
 
 impl SessionFolderFileSystem {
+    /// Check that the folder shows `needed_access` for the entry `entry_id`.
+    ///
+    /// # Errors
+    /// `EACCES` when it does not, and the error of the attribute read.
+    fn check_entry_access(&self, entry_id: u64, needed_access: AccessFlags) -> Result<(), Errno> {
+        check_shown_access(&self.read_file_attributes(entry_id)?, needed_access)
+    }
+
     /// Set the mode and the length of the file or folder `entry_id`, each one
     /// that is given, and give its attributes. The attributes come before the
     /// length is set, and no wait follows it. The mode waits for the send of an
     /// edit for `send_wait_limit` at most.
+    ///
+    /// # Errors
+    /// `EACCES` when a length is given, the app names the file by its path, not
+    /// by an open handle, and the file shows no write bit. Nothing changes then.
     fn set_entry_attributes(
         &self,
         entry_id: u64,
+        has_open_handle: bool,
         unix_mode: Option<u32>,
         file_length_bytes: Option<u64>,
         send_wait_limit: Option<Duration>,
     ) -> Result<FileServiceAttributes, Errno> {
+        if file_length_bytes.is_some() && !has_open_handle {
+            self.check_entry_access(entry_id, AccessFlags::W_OK)?;
+        }
         let mut attributes = match unix_mode {
             Some(unix_mode) => self
                 .folder
@@ -1109,7 +1125,39 @@ fn session_folder_error_to_errno(error: SessionFolderError) -> Errno {
         SessionFolderError::NoSpaceOnViewerDisk => Errno::ENOSPC,
         SessionFolderError::OutboxEntrySending => Errno::EBUSY,
         SessionFolderError::Refused(refusal) => refusal_to_errno(refusal),
+        SessionFolderError::SaveRefused { refusal_reason } => match refusal_reason {
+            SaveRefusalReason::NoWriteAccess | SaveRefusalReason::PermissionDenied => Errno::EACCES,
+            SaveRefusalReason::ReadOnlyFileSystem => Errno::EROFS,
+            SaveRefusalReason::NoSpace => Errno::ENOSPC,
+            SaveRefusalReason::HeldOpenByAnotherProgram => Errno::EBUSY,
+            _ => Errno::EIO,
+        },
         _ => Errno::EIO,
+    }
+}
+
+/// The access that an open with `open_flags` needs.
+fn find_opened_access(open_flags: OpenFlags) -> AccessFlags {
+    match open_flags.0 & libc::O_ACCMODE {
+        libc::O_RDONLY => AccessFlags::R_OK,
+        libc::O_WRONLY => AccessFlags::W_OK,
+        _ => AccessFlags::R_OK | AccessFlags::W_OK,
+    }
+}
+
+/// Check that the owner bits of `attributes` give `needed_access`.
+///
+/// # Errors
+/// `EACCES` when one of them is absent.
+fn check_shown_access(
+    attributes: &FileServiceAttributes,
+    needed_access: AccessFlags,
+) -> Result<(), Errno> {
+    let shown_access = AccessFlags::from_bits_truncate(((attributes.unix_mode >> 6) & 0o7) as i32);
+    if shown_access.contains(needed_access) {
+        Ok(())
+    } else {
+        Err(Errno::EACCES)
     }
 }
 
@@ -1283,15 +1331,23 @@ impl Filesystem for SharedFileSystem {
             reply.attr(&ENTRY_TTL, &file_attr(ino.0, &attributes));
             return;
         }
+        let has_open_handle = file_handle.is_some();
         if mode.is_some() {
             self.run_change(move |file_system, send_wait_limit| {
-                let set_result =
-                    file_system.set_entry_attributes(ino.0, mode, size, send_wait_limit);
+                let set_result = file_system.set_entry_attributes(
+                    ino.0,
+                    has_open_handle,
+                    mode,
+                    size,
+                    send_wait_limit,
+                );
                 reply_attributes(reply, ino, set_result);
             });
         } else {
             self.run_request(
-                move |file_system| file_system.set_entry_attributes(ino.0, None, size, None),
+                move |file_system| {
+                    file_system.set_entry_attributes(ino.0, has_open_handle, None, size, None)
+                },
                 move |_, set_result| reply_attributes(reply, ino, set_result),
             );
         }
@@ -1518,20 +1574,33 @@ impl Filesystem for SharedFileSystem {
 
     fn open(
         &self,
-        _request: &Request,
+        request: &Request,
         ino: INodeNo,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        let needed_access = if self.change_replay.is_replay_request(request) {
+            AccessFlags::empty()
+        } else {
+            find_opened_access(flags)
+        };
         self.run_request(
-            move |file_system| file_system.folder.open_file(ino.0),
-            move |file_system, open_result| match open_result {
+            move |file_system| {
+                let attributes = file_system
+                    .folder
+                    .open_file(ino.0)
+                    .map_err(session_folder_error_to_errno)?;
+                check_shown_access(&attributes, needed_access)?;
+                Ok(attributes)
+            },
+            move |file_system, open_result: Result<FileServiceAttributes, Errno>| match open_result
+            {
                 Ok(attributes) => {
                     let file_handle = file_system.register_file_handle(ino.0, attributes);
                     reply.opened(file_handle, FopenFlags::empty());
                 }
-                Err(error) => reply.error(session_folder_error_to_errno(error)),
+                Err(errno) => reply.error(errno),
             },
         );
     }
@@ -1686,7 +1755,7 @@ impl Filesystem for SharedFileSystem {
             move |file_system| {
                 file_system
                     .folder
-                    .sync_file(ino.0)
+                    .confirm_file_sync(ino.0)
                     .map_err(session_folder_error_to_errno)
             },
             move |_, sync_result| reply_change_end(reply, sync_result),
@@ -1695,7 +1764,10 @@ impl Filesystem for SharedFileSystem {
 
     fn opendir(&self, _request: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         self.run_request(
-            move |file_system| file_system.build_directory_reply_entries(ino.0),
+            move |file_system| {
+                file_system.check_entry_access(ino.0, AccessFlags::R_OK)?;
+                file_system.build_directory_reply_entries(ino.0)
+            },
             move |file_system, list_result| {
                 let entries = match list_result {
                     Ok(entries) => entries,
@@ -1800,10 +1872,10 @@ impl Filesystem for SharedFileSystem {
         );
     }
 
-    fn access(&self, _request: &Request, ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, _request: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         self.run_request(
-            move |file_system| file_system.read_file_attributes(ino.0).map(|_| ()),
-            move |_, read_result| reply_change_end(reply, read_result),
+            move |file_system| file_system.check_entry_access(ino.0, mask),
+            move |_, access_result| reply_change_end(reply, access_result),
         );
     }
 

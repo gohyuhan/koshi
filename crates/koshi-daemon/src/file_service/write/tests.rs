@@ -17,8 +17,10 @@ use koshi_ipc::file_service::{
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
+/// A file length that no test volume has free.
+const LENGTH_ABOVE_ANY_FREE_SPACE: u64 = 1 << 60;
+
 /// Longer than one tick of the clock that stamps file change times.
-#[cfg(unix)]
 const FILE_SYSTEM_CLOCK_TICK_WAIT: Duration = Duration::from_millis(20);
 
 struct WriteTestServer {
@@ -253,21 +255,108 @@ fn a_write_to_a_missing_target_answers_not_found() {
     assert_eq!(answer, refused_answer(FileServiceRefusal::NotFound));
 }
 
-#[cfg(unix)]
+/// Set or clear the read-only state of `file_path`: the write bits on Unix, the
+/// read-only attribute on Windows.
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_file_read_only(file_path: &Path, is_read_only: bool) {
+    let mut permissions = std::fs::metadata(file_path)
+        .expect("the metadata reads")
+        .permissions();
+    permissions.set_readonly(is_read_only);
+    std::fs::set_permissions(file_path, permissions).expect("the permissions set");
+}
+
+/// Whether `file_path` refuses a write by its mode or its read-only attribute.
+fn is_file_read_only(file_path: &Path) -> bool {
+    std::fs::metadata(file_path)
+        .expect("the metadata reads")
+        .permissions()
+        .readonly()
+}
+
 #[test]
-fn a_write_to_a_read_only_file_answers_not_writable_and_keeps_the_old_bytes() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_write_to_an_own_read_only_file_saves_the_bytes_and_keeps_the_file_read_only() {
     let test_server = create_write_test_server();
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
-    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o444))
-        .expect("the mode sets");
+    set_file_read_only(&file_path, true);
     let path_names = path_names_of(&file_path, &[]);
     let base_version = version_of(&path_names);
     let answer = exchange_call_with_bytes(
         &test_server.server,
-        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
-        b"WXYZ",
+        &write_call(&path_names, &base_version, 12, &[(0, 4), (10, 2)]),
+        b"WXYZKL",
+    );
+    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghijKL"
+    );
+    assert!(is_file_read_only(&file_path));
+    assert_eq!(
+        list_names_ending_with(&journal_folder_of(&test_server), &[".journal", ".staging"]),
+        Vec::<String>::new()
+    );
+    set_file_read_only(&file_path, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_to_an_own_file_keeps_each_of_its_mode_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    for unix_mode in [0o000, 0o200, 0o400, 0o444, 0o555, 0o466] {
+        let file_path = make_file(directory.path(), &format!("{unix_mode:o}"), b"abcdefghij");
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(unix_mode))
+            .expect("the mode sets");
+        let path_names = path_names_of(&file_path, &[]);
+        let base_version = version_of(&path_names);
+        let answer = exchange_call_with_bytes(
+            &test_server.server,
+            &write_call(&path_names, &base_version, 10, &[(0, 4)]),
+            b"WXYZ",
+        );
+        assert_eq!(
+            answer,
+            saved_answer(&version_of(&path_names)),
+            "{unix_mode:o}"
+        );
+        let saved_mode = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode();
+        assert_eq!(saved_mode & 0o7777, unix_mode);
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600))
+            .expect("the mode sets");
+        assert_eq!(
+            std::fs::read(&file_path).expect("the file reads"),
+            b"WXYZefghij",
+            "{unix_mode:o}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_to_a_file_of_another_account_answers_no_write_access_before_the_bytes() {
+    // SAFETY: `geteuid` takes no argument and never fails.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let test_server = create_write_test_server();
+    let file_path = std::fs::canonicalize("/etc/hosts").expect("the hosts file stands");
+    let old_bytes = std::fs::read(&file_path).expect("the hosts file reads");
+    let path_names = path_names_of(&file_path, &[]);
+    let file_length_bytes = old_bytes.len() as u64;
+    let answer = exchange_call(
+        &test_server.server,
+        &write_call(
+            &path_names,
+            &version_of(&path_names),
+            file_length_bytes,
+            &[(0, file_length_bytes)],
+        ),
     );
     assert_eq!(
         answer,
@@ -275,12 +364,126 @@ fn a_write_to_a_read_only_file_answers_not_writable_and_keeps_the_old_bytes() {
             reason: NotWritableReason::NoWriteAccess
         })
     );
+}
+
+#[test]
+fn a_failed_save_of_a_read_only_file_answers_its_new_version_and_the_next_save_arrives() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    set_file_read_only(&file_path, true);
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    std::thread::sleep(FILE_SYSTEM_CLOCK_TICK_WAIT);
+    let first_answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(
+            &path_names,
+            &base_version,
+            LENGTH_ABOVE_ANY_FREE_SPACE,
+            &[(0, 4)],
+        ),
+        b"WXYZ",
+    );
+    let (_, undone_attributes) =
+        super::super::read_entry_attributes(&path_names).expect("the attributes read");
+    let undone_version = undone_attributes.file_version.clone();
+    assert_ne!(undone_version, base_version);
+    assert_eq!(
+        first_answer,
+        Some(FileServiceAnswer::SaveUndone {
+            refusal: FileServiceRefusal::NotWritable {
+                reason: NotWritableReason::NoSpace
+            },
+            restored_attributes: undone_attributes,
+        })
+    );
+    assert!(is_file_read_only(&file_path));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdefghij"
     );
-    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))
-        .expect("the mode restores");
+    assert_eq!(
+        list_names_ending_with(&journal_folder_of(&test_server), &[".journal"]),
+        Vec::<String>::new()
+    );
+    let second_answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(&path_names, &undone_version, 10, &[(0, 4)]),
+        b"WXYZ",
+    );
+    assert_eq!(second_answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"WXYZefghij"
+    );
+    set_file_read_only(&file_path, false);
+}
+
+#[test]
+fn a_failed_save_that_left_the_version_answers_the_refusal_alone() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    let answer = exchange_call_with_bytes(
+        &test_server.server,
+        &write_call(
+            &path_names,
+            &base_version,
+            LENGTH_ABOVE_ANY_FREE_SPACE,
+            &[(0, 4)],
+        ),
+        b"WXYZ",
+    );
+    assert_eq!(
+        answer,
+        refused_answer(FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoSpace
+        })
+    );
+    assert_eq!(version_of(&path_names), base_version);
+}
+
+#[test]
+fn two_saves_of_one_read_only_file_answer_saved_then_changed() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    set_file_read_only(&file_path, true);
+    let path_names = path_names_of(&file_path, &[]);
+    let base_version = version_of(&path_names);
+    std::thread::sleep(FILE_SYSTEM_CLOCK_TICK_WAIT);
+    let write_threads: Vec<_> = [b"WXYZ", b"QRST"]
+        .into_iter()
+        .map(|range_bytes| {
+            let server = Arc::clone(&test_server.server);
+            let call = write_call(&path_names, &base_version, 10, &[(0, 4)]);
+            std::thread::spawn(move || {
+                let answer = exchange_call_with_bytes(&server, &call, range_bytes);
+                (answer, range_bytes)
+            })
+        })
+        .collect();
+    let (saved_writes, other_writes): (Vec<_>, Vec<_>) = write_threads
+        .into_iter()
+        .map(|write_thread| write_thread.join().expect("the write ends"))
+        .partition(|(answer, _)| *answer == saved_answer(&version_of(&path_names)));
+    assert_eq!(saved_writes.len(), 1);
+    assert_eq!(other_writes.len(), 1);
+    assert_eq!(
+        other_writes[0].0,
+        refused_answer(FileServiceRefusal::Changed)
+    );
+    let mut expected_bytes = saved_writes[0].1.to_vec();
+    expected_bytes.extend_from_slice(b"efghij");
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        expected_bytes
+    );
+    assert!(is_file_read_only(&file_path));
+    set_file_read_only(&file_path, false);
 }
 
 #[test]
@@ -922,6 +1125,88 @@ fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_no
     }
 }
 
+/// The stat of a new file.
+fn make_entry_stat(directory: &TempDir) -> EntryStat {
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let change_target =
+        resolve_change_target(&path_names_of(&file_path, &[])).expect("the target resolves");
+    find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
+        .expect("the entry stats")
+}
+
+#[test]
+fn a_mode_change_to_the_mode_the_viewer_sees_keeps_the_mode_of_the_entry() {
+    let directory = TempDir::new().expect("the directory makes");
+    let mut entry_stat = make_entry_stat(&directory);
+    for (entry_kind, unix_mode, account_unix_mode, requested_mode, changed_mode) in [
+        (FileEntryKind::RegularFile, 0o644, 0o444, 0o444, 0o644),
+        (FileEntryKind::RegularFile, 0o755, 0o555, 0o444, 0o755),
+        (FileEntryKind::RegularFile, 0o644, 0o444, 0o600, 0o600),
+        (FileEntryKind::Directory, 0o755, 0o555, 0o555, 0o755),
+        (FileEntryKind::Directory, 0o755, 0o555, 0o700, 0o700),
+    ] {
+        entry_stat.entry_kind = entry_kind;
+        entry_stat.unix_mode = unix_mode;
+        entry_stat.account_unix_mode = account_unix_mode;
+        assert_eq!(
+            compute_changed_mode(&entry_stat, requested_mode),
+            changed_mode,
+            "{entry_kind:?} {unix_mode:o} {requested_mode:o}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_changes_the_mode_of_an_own_file_that_the_mode_alone_closes() {
+    let directory = TempDir::new().expect("the directory makes");
+    let mut entry_stat = make_entry_stat(&directory);
+    let own_user_id = entry_stat.owner_user_id;
+    for (owner_user_id, unix_mode, changed_mode) in [
+        (own_user_id, 0o444, Some(0o644)),
+        (own_user_id, 0o000, Some(0o600)),
+        (own_user_id, 0o4555, Some(0o4755)),
+        (own_user_id, 0o644, None),
+        (own_user_id + 1, 0o444, None),
+    ] {
+        entry_stat.owner_user_id = owner_user_id;
+        entry_stat.unix_mode = unix_mode;
+        assert_eq!(
+            find_mode_change_for_save(&entry_stat),
+            changed_mode.map(|changed_mode| RecordedModeChange {
+                original_mode: unix_mode,
+                changed_mode,
+            }),
+            "{unix_mode:o}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_save_changes_the_mode_of_a_read_only_file_that_the_account_may_write() {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
+    let directory = TempDir::new().expect("the directory makes");
+    let mut entry_stat = make_entry_stat(&directory);
+    for (effective_access, unix_mode, changed_mode) in [
+        (Some(FILE_READ_DATA | FILE_WRITE_DATA), 0o444, Some(0o666)),
+        (None, 0o444, Some(0o666)),
+        (Some(FILE_READ_DATA), 0o444, None),
+        (Some(FILE_READ_DATA | FILE_WRITE_DATA), 0o666, None),
+    ] {
+        entry_stat.effective_access = effective_access;
+        entry_stat.unix_mode = unix_mode;
+        assert_eq!(
+            find_mode_change_for_save(&entry_stat),
+            changed_mode.map(|changed_mode| RecordedModeChange {
+                original_mode: unix_mode,
+                changed_mode,
+            }),
+            "{effective_access:?} {unix_mode:o}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_mode_change_of_a_name_that_holds_another_entry_changes_no_mode() {
@@ -1232,6 +1517,7 @@ fn create_held_restore_fixture() -> HeldRestoreFixture {
                     start_offset_byte_count: 0,
                     byte_count: 4,
                 }],
+                mode_change: None,
             },
         )
         .expect("the record writes");
@@ -2274,24 +2560,18 @@ fn list_names_ending_with(folder_path: &Path, name_endings: &[&str]) -> Vec<Stri
     entry_names
 }
 
-#[test]
-fn a_change_between_backup_and_write_answers_changed_and_writes_nothing() {
-    check_refused_prepared_commit(false);
+/// One staged commit of `WXYZ` over the first four bytes of a file that holds
+/// `abcdefghij`.
+struct StagedCommitFixture {
+    test_server: WriteTestServer,
+    directory: TempDir,
+    file_path: PathBuf,
+    path_names: Vec<String>,
+    change_target: ChangeTarget,
+    entry_stat: EntryStat,
 }
 
-#[test]
-fn a_short_backup_refuses_the_prepared_commit_before_the_first_target_write() {
-    check_refused_prepared_commit(true);
-}
-
-fn check_refused_prepared_commit(is_backup_short: bool) {
-    let test_server = create_write_test_server();
-    let write_journal = test_server
-        .server
-        .write_context
-        .write_journal
-        .as_ref()
-        .expect("the test server has a journal");
+fn create_staged_commit_fixture() -> StagedCommitFixture {
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
@@ -2299,105 +2579,174 @@ fn check_refused_prepared_commit(is_backup_short: bool) {
     let entry_stat =
         find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
             .expect("the entry stats");
-    let written_ranges = [WrittenRange {
-        start_offset_byte_count: 0,
-        byte_count: 4,
-    }];
-    let staged_write = create_staged_write(write_journal, &written_ranges, Some(b"WXYZ"));
-    let mut opened_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&file_path)
-        .expect("the target opens");
-    let prepared_commit = prepare_in_place_commit(
-        write_journal,
-        &path_names,
-        &entry_stat,
-        &entry_stat.file_version,
-        &staged_write,
-        &mut opened_file,
-    )
-    .expect("the commit prepares");
-    let (expected_refusal, expected_bytes): (FileServiceRefusal, &[u8]) = if is_backup_short {
-        std::fs::write(&staged_write.staging_path, b"WXYZab").expect("the backup shortens");
-        let refusal = FileServiceRefusal::IoError {
-            error_detail: io::Error::from(io::ErrorKind::InvalidData).to_string(),
+    StagedCommitFixture {
+        test_server: create_write_test_server(),
+        directory,
+        file_path,
+        path_names,
+        change_target,
+        entry_stat,
+    }
+}
+
+impl StagedCommitFixture {
+    fn write_journal(&self) -> &WriteJournal {
+        let write_journal = &self.test_server.server.write_context.write_journal;
+        write_journal
+            .as_ref()
+            .expect("the test server has a journal")
+    }
+
+    /// Run `check_commit` on the commit. The staging file holds `staged_bytes`,
+    /// or does not stand with `None`.
+    fn with_staged_commit(
+        &self,
+        staged_bytes: Option<&[u8]>,
+        check_commit: impl FnOnce(&StagedCommit<'_>),
+    ) {
+        let written_ranges = [WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4,
+        }];
+        let staged_write = create_staged_write(self.write_journal(), &written_ranges, staged_bytes);
+        check_commit(&StagedCommit {
+            write_context: &self.test_server.server.write_context,
+            write_journal: self.write_journal(),
+            change_target: &self.change_target,
+            path_names: &self.path_names,
+            entry_stat: &self.entry_stat,
+            base_version: &self.entry_stat.file_version,
+            staged_write: &staged_write,
+        });
+    }
+}
+
+#[test]
+fn a_change_after_the_open_refuses_the_commit_before_the_first_target_write() {
+    let fixture = create_staged_commit_fixture();
+    fixture.with_staged_commit(Some(b"WXYZ"), |staged_commit| {
+        let mut commit_target = CommitTarget {
+            target_file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fixture.file_path)
+                .expect("the target opens"),
+            commit_version: fixture.entry_stat.file_version.clone(),
+            is_commit_recorded: false,
         };
-        (refusal, b"abcdefghij")
-    } else {
-        std::fs::write(&file_path, b"ABCDEFGHIJKL").expect("the other writer writes");
-        (FileServiceRefusal::Changed, b"ABCDEFGHIJKL")
-    };
-    let apply_result = apply_prepared_commit(
-        &test_server.server.write_context,
-        write_journal,
-        &change_target,
-        &entry_stat.file_version,
-        &staged_write,
-        &mut opened_file,
-        prepared_commit,
-    );
-    assert_eq!(apply_result, Err(expected_refusal));
+        std::fs::write(&fixture.file_path, b"ABCDEFGHIJKL").expect("the other writer writes");
+        let prepare_result = staged_commit.prepare_commit(&mut commit_target);
+        assert_eq!(prepare_result.map(|_| ()), Err(FileServiceRefusal::Changed));
+    });
     assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        expected_bytes
+        std::fs::read(&fixture.file_path).expect("the file reads"),
+        b"ABCDEFGHIJKL"
     );
     assert_eq!(
-        list_names_ending_with(directory.path(), &[""]),
+        list_names_ending_with(fixture.directory.path(), &[""]),
         vec!["notes.txt".to_string()]
-    );
-    assert_eq!(
-        list_names_ending_with(write_journal.journal_folder(), &[".journal"]),
-        Vec::<String>::new()
     );
 }
 
 #[test]
 fn an_in_place_commit_with_no_staging_file_refuses_before_any_write_or_record() {
-    let test_server = create_write_test_server();
-    let write_journal = test_server
-        .server
-        .write_context
-        .write_journal
-        .as_ref()
-        .expect("the test server has a journal");
+    let fixture = create_staged_commit_fixture();
+    fixture.with_staged_commit(None, |staged_commit| {
+        let Err(CommitFailure::Refused(refusal)) = staged_commit.commit() else {
+            panic!("the commit is refused at the base version");
+        };
+        assert_eq!(refusal, FileServiceRefusal::NotFound);
+    });
+    assert_eq!(
+        std::fs::read(&fixture.file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    assert_eq!(
+        list_names_ending_with(fixture.write_journal().journal_folder(), &[".journal"]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_rolled_back_commit_puts_the_old_bytes_back_and_answers_their_version() {
+    let fixture = create_staged_commit_fixture();
+    fixture.with_staged_commit(Some(b"WXYZ"), |staged_commit| {
+        let Ok(mut commit_target) = staged_commit.open_commit_target() else {
+            panic!("the target opens");
+        };
+        let mut staging_file = staged_commit
+            .prepare_commit(&mut commit_target)
+            .expect("the commit prepares");
+        apply_in_place_ranges(
+            &mut commit_target.target_file,
+            &mut staging_file,
+            staged_commit.staged_write.written_ranges,
+            staged_commit.staged_write.file_length_bytes,
+        )
+        .expect("the ranges write");
+        assert_eq!(
+            std::fs::read(&fixture.file_path).expect("the file reads"),
+            b"WXYZefghij"
+        );
+        let refusal = FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoSpace,
+        };
+        let commit_failure = staged_commit.roll_back(
+            &mut commit_target.target_file,
+            &mut staging_file,
+            refusal.clone(),
+        );
+        let CommitFailure::Undone {
+            refusal: undone_refusal,
+            undone_version,
+        } = commit_failure
+        else {
+            panic!("the commit is undone");
+        };
+        assert_eq!(undone_refusal, refusal);
+        assert_eq!(undone_version, version_of(&fixture.path_names));
+    });
+    assert_eq!(
+        std::fs::read(&fixture.file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    assert_eq!(
+        list_names_ending_with(fixture.write_journal().journal_folder(), &[".journal"]),
+        Vec::<String>::new()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_that_another_program_set_during_a_commit_stays() {
+    use std::os::unix::fs::PermissionsExt;
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
     let path_names = path_names_of(&file_path, &[]);
     let change_target = resolve_change_target(&path_names).expect("the target resolves");
+    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o640))
+        .expect("the mode sets");
     let entry_stat =
         find_entry_in_change_folder(&change_target.change_folder, &change_target.entry_name)
             .expect("the entry stats");
-    let written_ranges = [WrittenRange {
-        start_offset_byte_count: 0,
-        byte_count: 4,
-    }];
-    let staged_write = create_staged_write(write_journal, &written_ranges, None);
-    let mut target_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&file_path)
-        .expect("the target opens");
-    let prepare_result = prepare_in_place_commit(
-        write_journal,
-        &path_names,
-        &entry_stat,
-        &entry_stat.file_version,
-        &staged_write,
-        &mut target_file,
-    );
+    let mode_change = RecordedModeChange {
+        original_mode: 0o444,
+        changed_mode: 0o644,
+    };
     assert_eq!(
-        prepare_result.map(|_| ()),
-        Err(FileServiceRefusal::NotFound)
+        restore_recorded_mode(
+            &change_target.change_folder,
+            &change_target.entry_name,
+            &entry_stat.identity_key,
+            mode_change,
+        ),
+        Ok(())
     );
-    assert_eq!(
-        std::fs::read(&file_path).expect("the file reads"),
-        b"abcdefghij"
-    );
-    assert_eq!(
-        list_names_ending_with(write_journal.journal_folder(), &[".journal"]),
-        Vec::<String>::new()
-    );
+    let kept_mode = std::fs::metadata(&file_path)
+        .expect("the metadata reads")
+        .permissions()
+        .mode();
+    assert_eq!(kept_mode & 0o7777, 0o640);
 }
 
 #[test]

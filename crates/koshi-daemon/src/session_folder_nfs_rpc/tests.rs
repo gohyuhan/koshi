@@ -1,6 +1,8 @@
 //! Tests for the macOS NFSv3 session folder server.
 
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::session_folder::OutboxEntryState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -248,18 +250,70 @@ fn build_write_arguments(file_entry_id: u64, stable_how: u32) -> XdrWriter {
     arguments
 }
 
+const WRITE_PROCEDURE: u32 = 7;
+const COMMIT_PROCEDURE: u32 = 21;
+
+fn build_commit_arguments(file_entry_id: u64) -> XdrWriter {
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(file_entry_id);
+    arguments.write_u64(0);
+    arguments.write_u32(0);
+    arguments
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_refused_save_fails_the_commit_and_the_first_stable_write_after_it() {
+    const REFUSED_STATE: OutboxEntryState = OutboxEntryState::Refused {
+        refusal_reason: SaveRefusalReason::NoWriteAccess,
+    };
+    const UNSTABLE: u32 = 0;
+    const FILE_SYNC: u32 = 2;
+    let state_directory = make_temp_directory();
+    let (_fake_desk, folder, file_entry_id) = SessionFolder::open_with_refused_test_edit(
+        &state_directory,
+        SaveRefusalReason::NoWriteAccess,
+    );
+    let shared = SharedServer::new(Arc::clone(&folder), 42);
+    let write = |stable_how| {
+        read_call_status(
+            &shared,
+            WRITE_PROCEDURE,
+            build_write_arguments(file_entry_id, stable_how),
+        )
+    };
+    let commit = || {
+        read_call_status(
+            &shared,
+            COMMIT_PROCEDURE,
+            build_commit_arguments(file_entry_id),
+        )
+    };
+    let read_edits = || {
+        let outbox_states: Vec<OutboxEntryState> = folder
+            .list_outbox_entries()
+            .into_iter()
+            .map(|outbox_entry| outbox_entry.outbox_state)
+            .collect();
+        (folder.read_unfinished_test_edit_length(), outbox_states)
+    };
+
+    assert_eq!(write(UNSTABLE), NFS3_OK);
+    assert_eq!(commit(), NFS3ERR_ACCES);
+    assert_eq!(read_edits(), (Some(4), vec![REFUSED_STATE]));
+
+    assert_eq!(write(FILE_SYNC), NFS3ERR_ACCES);
+    assert_eq!(read_edits(), (None, vec![OutboxEntryState::WaitingToSend]));
+
+    assert_eq!(write(FILE_SYNC), NFS3_OK);
+    assert_eq!(commit(), NFS3_OK);
+    folder.close();
+    fs::remove_dir_all(state_directory).expect("remove temp directory");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_write_and_a_commit_run_once_while_the_attributes_of_the_file_wait_for_a_rename() {
-    const COMMIT_PROCEDURE: u32 = 21;
-    const WRITE_PROCEDURE: u32 = 7;
-    let build_commit_arguments = |file_entry_id| {
-        let mut arguments = XdrWriter::new();
-        arguments.write_fh(file_entry_id);
-        arguments.write_u64(0);
-        arguments.write_u32(0);
-        arguments
-    };
     type BuildArguments<'a> = &'a dyn Fn(u64) -> XdrWriter;
     let cases: [(u32, BuildArguments, Option<u64>); 4] = [
         (
@@ -587,4 +641,87 @@ fn a_change_call_is_each_nfs_procedure_that_changes_an_entry() {
     mount_record[12..16].copy_from_slice(&MOUNT_PROGRAM.to_be_bytes());
     assert!(!is_change_call(&mount_record));
     assert!(!is_change_call(&build_nfs_rpc_record(1, 14, 501)[..20]));
+}
+
+fn build_attributes_of(entry_kind: FileEntryKind, unix_mode: u32) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind,
+        file_length_bytes: 0,
+        file_version: "version-1".to_string(),
+        entry_identity_key: "file-1".to_string(),
+        unix_mode,
+        modified_time_unix_ns: 0,
+    }
+}
+
+#[test]
+fn an_access_answer_gives_what_the_owner_bits_give() {
+    let cases = [
+        (FileEntryKind::RegularFile, 0o644, 0x1d),
+        (FileEntryKind::RegularFile, 0o444, 0x11),
+        (FileEntryKind::RegularFile, 0o200, 0x1c),
+        (FileEntryKind::RegularFile, 0o500, 0x31),
+        (FileEntryKind::RegularFile, 0o077, 0x10),
+        (FileEntryKind::Directory, 0o755, 0x1f),
+        (FileEntryKind::Directory, 0o555, 0x03),
+        (FileEntryKind::Directory, 0o444, 0x01),
+        (FileEntryKind::Directory, 0o077, 0x00),
+        (FileEntryKind::SymbolicLink, 0o777, 0x3d),
+    ];
+    for (entry_kind, unix_mode, allowed_bits) in cases {
+        assert_eq!(
+            allowed_access_bits(&build_attributes_of(entry_kind, unix_mode)),
+            allowed_bits,
+            "{entry_kind:?} {unix_mode:o}"
+        );
+    }
+}
+
+#[test]
+fn a_write_and_a_length_change_of_a_file_with_no_write_bit_are_taken() {
+    let state_directory = make_temp_directory();
+    let shared = make_shared(&state_directory, 1);
+    let file_entry_id = shared
+        .folder
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o444)
+        .expect("the file is made")
+        .entry_id;
+
+    let write_status = read_call_status(&shared, 7, build_write_arguments(file_entry_id, 2));
+    let length_status = read_call_status(&shared, 2, build_size_arguments(file_entry_id, 3));
+
+    assert_eq!((write_status, length_status), (NFS3_OK, NFS3_OK));
+    let mut read_bytes = Vec::new();
+    shared
+        .folder
+        .read_file_range(file_entry_id, 0, 10, &mut read_bytes)
+        .expect("the file reads");
+    assert_eq!(read_bytes, b"Z\0\0");
+    let attributes = shared
+        .folder
+        .read_entry_attributes(file_entry_id)
+        .expect("the attributes read");
+    assert_eq!(attributes.unix_mode, 0o444);
+    shared.folder.close();
+    fs::remove_dir_all(state_directory).expect("remove temp directory");
+}
+
+#[test]
+fn a_refused_save_gives_the_status_of_its_reason() {
+    for (refusal_reason, status) in [
+        (SaveRefusalReason::NoWriteAccess, NFS3ERR_ACCES),
+        (SaveRefusalReason::PermissionDenied, NFS3ERR_ACCES),
+        (SaveRefusalReason::ReadOnlyFileSystem, NFS3ERR_ROFS),
+        (SaveRefusalReason::NoSpace, NFS3ERR_NOSPC),
+        (SaveRefusalReason::HeldOpenByAnotherProgram, NFS3ERR_IO),
+        (SaveRefusalReason::RestorePending, NFS3ERR_IO),
+        (SaveRefusalReason::TooLargeForOneRequest, NFS3ERR_IO),
+        (SaveRefusalReason::OtherRefusal, NFS3ERR_IO),
+    ] {
+        assert_eq!(
+            session_folder_error_status(&SessionFolderError::SaveRefused { refusal_reason }),
+            status,
+            "{refusal_reason:?}"
+        );
+    }
 }

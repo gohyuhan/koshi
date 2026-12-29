@@ -105,13 +105,28 @@ fn build_test_file_system(
     }))
 }
 
+/// A folder of a server that takes no connection.
+fn open_folder_of_unreachable_server(state_directory: &Path) -> SessionFolder {
+    let saved_server = SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: ServerAddresses::from_single_address("127.0.0.1:1".to_string()),
+        last_reached_address: None,
+        connection_token: ConnectionToken::from_secret("a secret"),
+        certificate_fingerprint: Some("aa".repeat(32)),
+        added_at: UNIX_EPOCH,
+        last_used_at: None,
+        pending_join: None,
+    };
+    SessionFolder::open(state_directory, &saved_server).expect("the folder opens")
+}
+
 #[test]
 fn a_truncate_that_has_to_wait_for_a_rename_leaves_the_file_as_it_is() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
     let (held_rename, folder, file_entry_id) =
         SessionFolder::open_with_edited_test_file_in_rename(test_directory.path());
     let file_system = build_test_file_system(&folder, test_directory.path());
-    let truncate = || file_system.set_entry_attributes(file_entry_id, None, Some(0), None);
+    let truncate = || file_system.set_entry_attributes(file_entry_id, true, None, Some(0), None);
 
     assert!(run_without_change_wait(truncate).is_none());
     assert_eq!(folder.read_unfinished_test_edit_length(), Some(4));
@@ -129,13 +144,46 @@ fn a_truncate_gives_the_attributes_with_the_new_length() {
     let file_system = build_test_file_system(&folder, test_directory.path());
 
     let attributes = run_without_change_wait(|| {
-        file_system.set_entry_attributes(file_entry_id, None, Some(1), None)
+        file_system.set_entry_attributes(file_entry_id, true, None, Some(1), None)
     })
     .expect("the truncate waits for no change")
     .expect("the truncate lands");
 
     assert_eq!(attributes.file_length_bytes, 1);
     assert_eq!(folder.read_unfinished_test_edit_length(), Some(1));
+    folder.close();
+}
+
+#[test]
+fn a_length_change_by_path_needs_the_write_bit_and_one_by_handle_does_not() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let folder = Arc::new(open_folder_of_unreachable_server(test_directory.path()));
+    let file_entry_id = folder
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o444)
+        .expect("the file is made")
+        .entry_id;
+    let file_system = build_test_file_system(&folder, test_directory.path());
+    let read_mode_and_length = || {
+        let attributes = folder
+            .read_entry_attributes(file_entry_id)
+            .expect("the attributes read");
+        (attributes.unix_mode, attributes.file_length_bytes)
+    };
+
+    for unix_mode in [None, Some(0o600)] {
+        let set_result =
+            file_system.set_entry_attributes(file_entry_id, false, unix_mode, Some(3), None);
+        assert_eq!(
+            set_result.map_err(i32::from).map(|_| ()),
+            Err(libc::EACCES),
+            "{unix_mode:?}"
+        );
+        assert_eq!(read_mode_and_length(), (0o444, 0));
+    }
+    file_system
+        .set_entry_attributes(file_entry_id, true, None, Some(3), None)
+        .expect("the length is set through the open file");
+    assert_eq!(read_mode_and_length(), (0o444, 3));
     folder.close();
 }
 
@@ -151,19 +199,7 @@ fn the_mounted_root_is_named_from_itself() {
 #[test]
 fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
-    let saved_server = SavedServer {
-        server_name: Some("desk".to_string()),
-        server_addresses: ServerAddresses::from_single_address("127.0.0.1:1".to_string()),
-        last_reached_address: None,
-        connection_token: ConnectionToken::from_secret("a secret"),
-        certificate_fingerprint: Some("aa".repeat(32)),
-        added_at: UNIX_EPOCH,
-        last_used_at: None,
-        pending_join: None,
-    };
-    let folder = Arc::new(
-        SessionFolder::open(test_directory.path(), &saved_server).expect("the folder opens"),
-    );
+    let folder = Arc::new(open_folder_of_unreachable_server(test_directory.path()));
     let file_system = build_test_file_system(&folder, test_directory.path());
     let start_request = |request: fn(&SessionFolder)| {
         let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
@@ -198,4 +234,80 @@ fn a_request_leaves_its_thread_only_when_a_rename_stands_in_its_way() {
         test_thread
     );
     folder.close();
+}
+
+/// The attributes of a file with `unix_mode`.
+fn build_file_attributes(unix_mode: u32) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 0,
+        file_version: "version-1".to_string(),
+        entry_identity_key: "file-1".to_string(),
+        unix_mode,
+        modified_time_unix_ns: 0,
+    }
+}
+
+#[test]
+fn an_open_needs_each_access_that_its_flags_name() {
+    let read_and_write = AccessFlags::R_OK | AccessFlags::W_OK;
+    for (open_flags, needed_access) in [
+        (libc::O_RDONLY, AccessFlags::R_OK),
+        (libc::O_WRONLY | libc::O_APPEND, AccessFlags::W_OK),
+        (libc::O_RDWR | libc::O_NONBLOCK, read_and_write),
+        (libc::O_ACCMODE, read_and_write),
+    ] {
+        assert_eq!(
+            find_opened_access(OpenFlags(open_flags)),
+            needed_access,
+            "{open_flags:o}"
+        );
+    }
+}
+
+#[test]
+fn only_the_owner_bits_give_access() {
+    let every_access = AccessFlags::R_OK | AccessFlags::W_OK | AccessFlags::X_OK;
+    for (unix_mode, needed_access, is_allowed) in [
+        (0o644, AccessFlags::W_OK, true),
+        (0o444, AccessFlags::R_OK, true),
+        (0o444, AccessFlags::W_OK, false),
+        (0o466, AccessFlags::W_OK, false),
+        (0o200, AccessFlags::R_OK, false),
+        (0o600, AccessFlags::X_OK, false),
+        (0o700, every_access, true),
+        (0o000, AccessFlags::F_OK, true),
+    ] {
+        let check_result = check_shown_access(&build_file_attributes(unix_mode), needed_access);
+        assert_eq!(
+            check_result.map_err(i32::from),
+            if is_allowed {
+                Ok(())
+            } else {
+                Err(libc::EACCES)
+            },
+            "{unix_mode:o} {needed_access}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_save_gives_the_error_of_its_reason() {
+    for (refusal_reason, errno) in [
+        (SaveRefusalReason::NoWriteAccess, libc::EACCES),
+        (SaveRefusalReason::PermissionDenied, libc::EACCES),
+        (SaveRefusalReason::ReadOnlyFileSystem, libc::EROFS),
+        (SaveRefusalReason::NoSpace, libc::ENOSPC),
+        (SaveRefusalReason::HeldOpenByAnotherProgram, libc::EBUSY),
+        (SaveRefusalReason::RestorePending, libc::EIO),
+        (SaveRefusalReason::TooLargeForOneRequest, libc::EIO),
+        (SaveRefusalReason::OtherRefusal, libc::EIO),
+    ] {
+        let save_error = SessionFolderError::SaveRefused { refusal_reason };
+        assert_eq!(
+            i32::from(session_folder_error_to_errno(save_error)),
+            errno,
+            "{refusal_reason:?}"
+        );
+    }
 }

@@ -351,6 +351,11 @@ pub enum SessionFolderError {
     /// change, and desk no longer has that version. A rename also gives it when
     /// desk did not take the edit of the renamed file.
     EditIncomplete,
+    /// Desk refused the last save of the file. The edit waits in the outbox.
+    SaveRefused {
+        /// Why desk refused the save.
+        refusal_reason: SaveRefusalReason,
+    },
     /// The local store holds no file with that path.
     LocalFileNotFound,
 }
@@ -416,6 +421,9 @@ impl fmt::Display for SessionFolderError {
                     formatter,
                     "this machine no longer holds the whole file, only the changed parts"
                 )
+            }
+            SessionFolderError::SaveRefused { refusal_reason } => {
+                write!(formatter, "{}", refusal_reason.describe())
             }
             SessionFolderError::LocalFileNotFound => {
                 write!(formatter, "the local file does not exist")
@@ -579,14 +587,14 @@ fn write_private_file(file_path: &Path, file_bytes: &[u8]) -> io::Result<()> {
 }
 
 /// The synthetic attributes of a drive machine's root: a folder
-/// with length 0, an empty version and mode 0755.
+/// with length 0, an empty version and mode 0555.
 fn synthetic_drive_root_attributes() -> FileServiceAttributes {
     FileServiceAttributes {
         entry_kind: FileEntryKind::Directory,
         file_length_bytes: 0,
         file_version: String::new(),
         entry_identity_key: String::new(),
-        unix_mode: 0o755,
+        unix_mode: 0o555,
         modified_time_unix_ns: 0,
     }
 }
@@ -2282,8 +2290,8 @@ impl SessionFolder {
     }
 
     /// [`write_file_range`](Self::write_file_range), then
-    /// [`sync_file`](Self::sync_file), under one path guard. A call that has to
-    /// wait for a change of the file waits before it writes.
+    /// [`confirm_file_sync`](Self::confirm_file_sync), under one path guard. A
+    /// call that has to wait for a change of the file waits before it writes.
     ///
     /// # Errors
     /// The errors of both.
@@ -2293,11 +2301,13 @@ impl SessionFolder {
         start_offset_byte_count: u64,
         bytes: &[u8],
     ) -> Result<(), SessionFolderError> {
+        let mut earlier_refusal_reason = None;
         self.write_file_range_then(entry_id, start_offset_byte_count, bytes, |path_names| {
+            earlier_refusal_reason = self.shared.outbox.find_refusal_reason(path_names);
             self.move_spooled_edit_to_outbox(path_names).map(|_| ())
         })?;
         self.shared.wake_outbox_sender();
-        Ok(())
+        report_earlier_refusal(earlier_refusal_reason)
     }
 
     /// Append `bytes` to the spool of the file `entry_id`, then run
@@ -2378,17 +2388,51 @@ impl SessionFolder {
     /// [`SessionFolderError::StateFolder`] when the outbox or spool
     /// cannot hold the write.
     pub fn sync_file(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        self.finish_file_write(entry_id).map(|_| ())
+    }
+
+    /// [`sync_file`](Self::sync_file), for an app that asks whether its bytes
+    /// are safe. The call does not wait for desk.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::SaveRefused`] when desk had refused the last save
+    /// of the file before this call. The bytes of this call are in the outbox
+    /// then too, and a new send starts. The errors of
+    /// [`sync_file`](Self::sync_file) otherwise.
+    pub fn confirm_file_sync(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        report_earlier_refusal(self.finish_file_write(entry_id)?)
+    }
+
+    /// Check that desk did not refuse the last save of the file `entry_id`. The
+    /// call changes nothing.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::SaveRefused`] when it did, and
+    /// [`SessionFolderError::StaleEntryId`] for an unknown id.
+    pub fn check_last_save(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        let _lease = self.begin_call()?;
+        let (path_names, _path_guard) = self.lock_present_path(entry_id, Instant::now())?;
+        report_earlier_refusal(self.shared.outbox.find_refusal_reason(&path_names))
+    }
+
+    /// Run [`sync_file`](Self::sync_file), and give the reason with which desk
+    /// had refused the last save of the file before this call.
+    fn finish_file_write(
+        &self,
+        entry_id: u64,
+    ) -> Result<Option<SaveRefusalReason>, SessionFolderError> {
         let _lease = self.begin_call()?;
         let (path_names, path_guard) = self.lock_present_path(entry_id, Instant::now())?;
         if self.shared.local_store.lookup(&path_names).is_some() {
-            return Ok(());
+            return Ok(None);
         }
+        let earlier_refusal_reason = self.shared.outbox.find_refusal_reason(&path_names);
         let has_finished_write = self.move_spooled_edit_to_outbox(&path_names)?;
         drop(path_guard);
         if has_finished_write {
             self.shared.wake_outbox_sender();
         }
-        Ok(())
+        Ok(earlier_refusal_reason)
     }
 
     /// Move the spooled bytes of the file `path_names` into the outbox. The
@@ -2501,21 +2545,12 @@ impl SessionFolder {
                 }
             };
             let path_guard = self.shared.spool.path_guard(&path_names);
-            let new_version = &answer.attributes.file_version;
             if let Some(replaced_version) = &answer.replaced_version {
-                let base_replacement = BaseReplacement {
+                self.shared.move_edits_to_version(
+                    &path_names,
                     replaced_version,
-                    new_version,
-                    new_unix_mode: answer.attributes.unix_mode,
-                };
-                self.shared
-                    .spool
-                    .replace_base_version(&path_names, &base_replacement)
-                    .map_err(SessionFolderError::StateFolder)?;
-                self.shared
-                    .outbox
-                    .replace_base_version(&path_names, &base_replacement)
-                    .map_err(outbox_error_to_session)?;
+                    &answer.attributes,
+                )?;
             }
             let mut kept = lock(&self.shared.kept_entries);
             let can_apply = kept.can_apply(&path_names, connection_generation, started);
@@ -2524,26 +2559,6 @@ impl SessionFolder {
                 kept.store_entry_attributes(&path_names, answer.attributes.clone());
             }
             drop(kept);
-            if let (Some(replaced_version), Some(edit)) = (
-                &answer.replaced_version,
-                self.shared.describe_local_edits(&path_names),
-            ) {
-                if edit.base_version == *new_version {
-                    self.shared.move_cached_blocks(
-                        &DeskFileVersion {
-                            path_names: &path_names,
-                            file_version: replaced_version,
-                            file_length_bytes: edit.base_file_length_bytes,
-                        },
-                        &DeskFileVersion {
-                            path_names: &path_names,
-                            file_version: new_version,
-                            file_length_bytes: edit.base_file_length_bytes,
-                        },
-                        None,
-                    );
-                }
-            }
             drop(path_guard);
             return Ok(self.present_attributes(&path_names, answer.attributes));
         }
@@ -2926,6 +2941,9 @@ impl SessionFolder {
     /// - [`SessionFolderError::EditIncomplete`] when a send of an edit of the
     ///   entry failed after the rename began, and when the rename replaces a
     ///   file and desk did not take an edit of the entry.
+    /// - [`SessionFolderError::SaveRefused`] when the entry is a file and desk
+    ///   refused its edit. A folder that holds such a file is renamed, and the
+    ///   edit moves with it.
     /// - [`SessionFolderError::Unreachable`] when an earlier send of an edit of
     ///   the entry failed and desk still does not answer.
     /// - The errors of [`Self::create_file`].
@@ -3110,6 +3128,7 @@ impl SessionFolder {
             if shared.has_edit_to_send_under(from_path_names) {
                 return Err(SessionFolderError::OutboxEntrySending);
             }
+            report_earlier_refusal(shared.outbox.find_refusal_reason(from_path_names))?;
             let has_unsent_edit = !shared.outbox.list_states_under(from_path_names).is_empty();
             if replaced_attributes.is_some() && has_unsent_edit {
                 return Err(SessionFolderError::EditIncomplete);
@@ -4505,6 +4524,50 @@ impl SharedSessionFolder {
         });
     }
 
+    /// Move the edits of the file `path_names` that started from
+    /// `replaced_version` to the version of `new_attributes`, which holds the same
+    /// bytes, and move the cached blocks with them. The caller holds the path
+    /// guard.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when an edit cannot be stored.
+    fn move_edits_to_version(
+        &self,
+        path_names: &[String],
+        replaced_version: &str,
+        new_attributes: &FileServiceAttributes,
+    ) -> Result<(), SessionFolderError> {
+        let new_version = new_attributes.file_version.as_str();
+        let base_replacement = BaseReplacement {
+            replaced_version,
+            new_version,
+            new_unix_mode: new_attributes.unix_mode,
+        };
+        self.spool
+            .replace_base_version(path_names, &base_replacement)
+            .map_err(SessionFolderError::StateFolder)?;
+        self.outbox
+            .replace_base_version(path_names, &base_replacement)
+            .map_err(outbox_error_to_session)?;
+        let Some(moved_edit) = self
+            .describe_local_edits(path_names)
+            .filter(|edit| edit.base_version == new_version)
+        else {
+            return Ok(());
+        };
+        let build_file_version = |file_version| DeskFileVersion {
+            path_names,
+            file_version,
+            file_length_bytes: moved_edit.base_file_length_bytes,
+        };
+        self.move_cached_blocks(
+            &build_file_version(replaced_version),
+            &build_file_version(new_version),
+            None,
+        );
+        Ok(())
+    }
+
     /// The caller holds the path guard. The spool sets the visible length.
     /// The oldest pending edit identifies the bytes to read from desk.
     fn describe_local_edits(&self, path: &[String]) -> Option<SpoolDescription> {
@@ -5767,6 +5830,16 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
     }
 }
 
+/// Give the reason with which desk refused an earlier save as an error.
+fn report_earlier_refusal(
+    earlier_refusal_reason: Option<SaveRefusalReason>,
+) -> Result<(), SessionFolderError> {
+    match earlier_refusal_reason {
+        Some(refusal_reason) => Err(SessionFolderError::SaveRefused { refusal_reason }),
+        None => Ok(()),
+    }
+}
+
 fn set_outbox_entry_state_if_revision(
     shared: &Arc<SharedSessionFolder>,
     outbox_claim: outbox::OutboxClaim,
@@ -6013,6 +6086,28 @@ fn send_one_outbox_entry(
             file_service_refusal,
         ))) => {
             let refusal_reason = SaveRefusalReason::from_refusal(file_service_refusal);
+            set_outbox_entry_state_if_revision(
+                shared,
+                send_claim,
+                snapshot.revision,
+                OutboxEntryState::Refused { refusal_reason },
+            )?;
+            Ok(())
+        }
+        Err(FileServiceStreamWriteError::Undone {
+            refusal,
+            restored_attributes,
+        }) => {
+            let path_guard = shared.spool.path_guard(&path_names);
+            lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
+            shared.move_edits_to_version(&path_names, &send_base_version, &restored_attributes)?;
+            lock(&shared.change_events).note_saved_edit(
+                &path_names,
+                &restored_attributes.file_version,
+                false,
+            );
+            drop(path_guard);
+            let refusal_reason = SaveRefusalReason::from_refusal(refusal);
             set_outbox_entry_state_if_revision(
                 shared,
                 send_claim,

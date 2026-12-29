@@ -52,8 +52,6 @@ use common::{
 
 /// One router with remote access on and one running session.
 struct SharedSession {
-    /// The test home the router and the session run under.
-    server_home_directory: tempfile::TempDir,
     /// The router serving the session and the remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
@@ -66,6 +64,8 @@ struct SharedSession {
     certificate_fingerprint: String,
     /// The id of the running session.
     session_id: koshi_core::ids::SessionId,
+    /// The test home the router and the session run under.
+    server_home_directory: tempfile::TempDir,
 }
 
 /// Start a router with remote access on under a new test home, and one

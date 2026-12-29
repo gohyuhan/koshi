@@ -903,6 +903,321 @@ fn two_hard_links_read_the_same_bytes_with_the_same_version() {
     assert_eq!(second_bytes, b"shared bytes");
 }
 
+/// The mode that the listing of `folder_path` and one attribute read both
+/// answer for `entry_name`.
+fn read_answered_mode(folder_path: &Path, entry_name: &str) -> u32 {
+    let server = create_test_call_server();
+    let listed_folders =
+        exchange_listing(&server, &path_names_of(folder_path, &[])).expect("the listing answers");
+    let listed_entry = listed_folders[0]
+        .entries
+        .iter()
+        .find(|entry| entry.entry_name == entry_name)
+        .expect("the entry lists");
+    let (_, read_attributes) = read_entry_attributes(&path_names_of(folder_path, &[entry_name]))
+        .expect("the attributes read");
+    assert_eq!(listed_entry.attributes, read_attributes);
+    read_attributes.unix_mode
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_of_the_host_account_shows_its_own_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let file_path = test_directory.path().join("file.txt");
+    write_file(&file_path, b"text");
+    for unix_mode in [0o644, 0o444, 0o600, 0o200, 0o755, 0o070] {
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(unix_mode))
+            .expect("the mode sets");
+        assert_eq!(
+            read_answered_mode(test_directory.path(), "file.txt"),
+            unix_mode,
+            "{unix_mode:o}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_of_root_shows_the_access_of_the_host_account_in_its_owner_bits() {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata("/etc/hosts").expect("the hosts file reads");
+    // SAFETY: `geteuid` takes no argument and never fails.
+    let account_user_id = unsafe { libc::geteuid() };
+    if account_user_id == 0 || metadata.uid() != 0 || metadata.mode() & 0o777 != 0o644 {
+        return;
+    }
+    let real_folder = std::fs::canonicalize("/etc").expect("the folder resolves");
+    assert_eq!(read_answered_mode(&real_folder, "hosts"), 0o444);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_entry_shows_a_write_bit_when_its_access_and_its_attribute_allow_a_write() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let file_path = test_directory.path().join("file.txt");
+    write_file(&file_path, b"text");
+    std::fs::create_dir(test_directory.path().join("folder")).expect("the folder makes");
+    assert_eq!(read_answered_mode(test_directory.path(), "file.txt"), 0o666);
+    assert_eq!(read_answered_mode(test_directory.path(), "folder"), 0o777);
+
+    let set_read_only = |is_read_only: bool| {
+        let mut permissions = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions();
+        permissions.set_readonly(is_read_only);
+        std::fs::set_permissions(&file_path, permissions).expect("the attribute sets");
+    };
+    set_read_only(true);
+    assert_eq!(read_answered_mode(test_directory.path(), "file.txt"), 0o444);
+    set_read_only(false);
+
+    let icacls_status = std::process::Command::new("icacls")
+        .arg(&file_path)
+        .args(["/deny", "*S-1-1-0:(WD)"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("icacls starts");
+    assert!(icacls_status.success());
+    assert_eq!(read_answered_mode(test_directory.path(), "file.txt"), 0o444);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_mode_loses_each_bit_that_the_effective_access_does_not_give() {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_WRITE_DATA,
+    };
+    const READ_AND_EXECUTE: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    for (entry_kind, unix_mode, effective_access, is_volume_read_only, account_mode) in [
+        (
+            FileEntryKind::RegularFile,
+            0o666,
+            Some(FILE_ALL_ACCESS),
+            false,
+            0o666,
+        ),
+        (
+            FileEntryKind::RegularFile,
+            0o666,
+            Some(FILE_ALL_ACCESS),
+            true,
+            0o444,
+        ),
+        (
+            FileEntryKind::RegularFile,
+            0o444,
+            Some(FILE_ALL_ACCESS),
+            false,
+            0o444,
+        ),
+        (
+            FileEntryKind::RegularFile,
+            0o666,
+            Some(READ_AND_EXECUTE),
+            false,
+            0o444,
+        ),
+        (
+            FileEntryKind::RegularFile,
+            0o666,
+            Some(FILE_WRITE_DATA),
+            false,
+            0o222,
+        ),
+        (FileEntryKind::RegularFile, 0o666, Some(0), false, 0),
+        (FileEntryKind::RegularFile, 0o666, None, false, 0o666),
+        (FileEntryKind::RegularFile, 0o444, None, false, 0o444),
+        (FileEntryKind::RegularFile, 0o666, None, true, 0o444),
+        (
+            FileEntryKind::Directory,
+            0o777,
+            Some(FILE_ALL_ACCESS),
+            false,
+            0o777,
+        ),
+        (
+            FileEntryKind::Directory,
+            0o777,
+            Some(FILE_ALL_ACCESS),
+            true,
+            0o555,
+        ),
+        (
+            FileEntryKind::Directory,
+            0o777,
+            Some(READ_AND_EXECUTE),
+            false,
+            0o555,
+        ),
+        (
+            FileEntryKind::Directory,
+            0o777,
+            Some(READ_AND_EXECUTE | FILE_ADD_SUBDIRECTORY),
+            false,
+            0o777,
+        ),
+        (
+            FileEntryKind::Directory,
+            0o777,
+            Some(READ_AND_EXECUTE | FILE_DELETE_CHILD),
+            false,
+            0o777,
+        ),
+        (FileEntryKind::SymbolicLink, 0o666, Some(0), true, 0o666),
+    ] {
+        assert_eq!(
+            compute_windows_account_mode(
+                entry_kind,
+                unix_mode,
+                effective_access,
+                is_volume_read_only
+            ),
+            account_mode,
+            "{entry_kind:?} {unix_mode:o} {effective_access:?} {is_volume_read_only}"
+        );
+    }
+}
+
+/// Every access question that desk asks for one entry of another account, one
+/// of its own and one when desk runs as root.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn the_account_access_comes_from_the_owner_bits_or_from_the_access_check() {
+    const ACCOUNT_USER_ID: libc::uid_t = 1000;
+    const OTHER_USER_ID: libc::uid_t = 2000;
+    const REGULAR_FILE: libc::mode_t = libc::S_IFREG;
+    use EntryWriteState::{FollowsFolder, Protected, Unknown};
+    let compute = |account_user_id, owner_user_id, mode, is_read_only, write_state, can_write| {
+        let asked_access_modes = std::cell::RefCell::new(Vec::new());
+        let access_bits = compute_account_access_bits(
+            &FolderAccess {
+                account_user_id,
+                is_read_only,
+            },
+            mode,
+            owner_user_id,
+            write_state,
+            |access_mode| {
+                asked_access_modes.borrow_mut().push(access_mode);
+                access_mode == libc::R_OK || access_mode == libc::W_OK && can_write
+            },
+        );
+        (access_bits, asked_access_modes.into_inner())
+    };
+    let every_question = vec![libc::R_OK, libc::W_OK, libc::X_OK];
+    for (account_user_id, owner_user_id, mode, is_read_only, write_state, can_write, expected) in [
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o644,
+            false,
+            FollowsFolder,
+            false,
+            (0o600, vec![]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o444,
+            false,
+            FollowsFolder,
+            true,
+            (0o400, vec![]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o644,
+            true,
+            FollowsFolder,
+            true,
+            (0o400, vec![]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o644,
+            false,
+            Protected,
+            true,
+            (0o400, vec![]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o644,
+            true,
+            Unknown,
+            true,
+            (0o600, vec![libc::W_OK]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            ACCOUNT_USER_ID,
+            0o644,
+            false,
+            Unknown,
+            false,
+            (0o400, vec![libc::W_OK]),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            OTHER_USER_ID,
+            0o664,
+            false,
+            FollowsFolder,
+            true,
+            (0o600, every_question.clone()),
+        ),
+        (
+            ACCOUNT_USER_ID,
+            OTHER_USER_ID,
+            0o644,
+            false,
+            FollowsFolder,
+            false,
+            (0o400, every_question),
+        ),
+        (
+            0,
+            OTHER_USER_ID,
+            0o644,
+            false,
+            FollowsFolder,
+            false,
+            (0o600, vec![]),
+        ),
+        (0, 0, 0o444, false, FollowsFolder, true, (0o400, vec![])),
+    ] {
+        assert_eq!(
+            compute(
+                account_user_id,
+                owner_user_id,
+                REGULAR_FILE | mode,
+                is_read_only,
+                write_state,
+                can_write
+            ),
+            expected,
+            "{account_user_id} {owner_user_id} {mode:o} {is_read_only}"
+        );
+    }
+    assert_eq!(
+        compute(
+            ACCOUNT_USER_ID,
+            OTHER_USER_ID,
+            libc::S_IFLNK | 0o777,
+            true,
+            Protected,
+            false
+        ),
+        (0o700, vec![])
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_fifo_entry_lists_as_fifo_with_length_zero_and_no_access_bits() {
