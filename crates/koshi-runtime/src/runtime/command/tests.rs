@@ -32385,7 +32385,7 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
         };
         let committed_targets: Vec<PanePlacementTarget> = emitted_events
             .into_iter()
-            .filter_map(|event| match event {
+            .filter_map(|emitted_event| match emitted_event {
                 Event::PanePlacementCommitted(placement) => Some(placement.placement_target),
                 _ => None,
             })

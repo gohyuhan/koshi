@@ -232,26 +232,28 @@ fn a_link_from_an_address_this_machine_lost_ends_at_once() {
 #[test]
 fn a_wait_that_took_longer_than_the_machine_was_awake_holds_a_sleep() {
     let ten_seconds = Some(Duration::from_secs(10));
-    for (uptime_ms, clock_ms, wait_duration, expected_is_sleep) in [
+    for (uptime_ms, clock_ms, wait_duration, expected_sleep_ms) in [
         // Awake: the uptime and the clock agree.
-        (10_000, 10_000, ten_seconds, false),
-        (10_000, 10_000, None, false),
+        (10_000, 10_000, ten_seconds, None),
+        (10_000, 10_000, None, None),
         // Linux and macOS: the clock stands still in the sleep.
-        (610_000, 4_000, ten_seconds, true),
-        (610_000, 4_000, None, true),
+        (610_000, 4_000, ten_seconds, Some(606_000)),
+        (610_000, 4_000, None, Some(606_000)),
         // Windows: the clock counts the sleep, and the wait was shorter.
-        (610_000, 610_000, ten_seconds, true),
+        (610_000, 610_000, ten_seconds, Some(600_000)),
         // A wait that ends 5 seconds late is a busy machine.
-        (15_000, 15_000, ten_seconds, false),
-        (15_001, 15_001, ten_seconds, true),
+        (15_000, 15_000, ten_seconds, None),
+        (15_001, 15_001, ten_seconds, Some(5_001)),
+        // The uptime is read a moment before the clock.
+        (9_999, 10_000, None, None),
     ] {
         assert_eq!(
-            is_sleep_in_wait(
+            find_sleep_in_wait(
                 Duration::from_millis(uptime_ms),
                 Duration::from_millis(clock_ms),
                 wait_duration
             ),
-            expected_is_sleep,
+            expected_sleep_ms.map(Duration::from_millis),
             "{uptime_ms} ms of uptime, {clock_ms} ms on the clock, a wait of {wait_duration:?}"
         );
     }

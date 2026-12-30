@@ -129,10 +129,14 @@ impl FollowedFileLists {
         followed_file.last_use_number = self.next_use_number;
         self.path_by_follow_number
             .insert(followed_file.follow_number, file_path.clone());
-        let list = self.list_mut(follow_reason);
-        list.insert(file_path, followed_file);
-        if list.file_by_path.len() > maximum_file_count {
-            let oldest_path = list.path_by_use_number.values().next().cloned();
+        let followed_file_list = self.list_mut(follow_reason);
+        followed_file_list.insert(file_path, followed_file);
+        if followed_file_list.file_by_path.len() > maximum_file_count {
+            let oldest_path = followed_file_list
+                .path_by_use_number
+                .values()
+                .next()
+                .cloned();
             if let Some(oldest_path) = oldest_path {
                 self.take(&oldest_path);
             }

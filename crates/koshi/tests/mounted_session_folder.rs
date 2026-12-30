@@ -937,8 +937,9 @@ fn an_app_changes_no_name_in_a_folder_that_it_cannot_write_and_an_open_file_stil
     )
     .expect("the mode is set");
 
-    let find_error_kind =
-        |change_result: std::io::Result<()>| change_result.err().map(|error| error.kind());
+    let find_error_kind = |change_result: std::io::Result<()>| {
+        change_result.err().map(|change_error| change_error.kind())
+    };
     for file_name in ["new", ".DS_Store", "desktop.ini"] {
         let make_result = std::fs::File::create_new(mounted_closed_folder.join(file_name));
         assert_eq!(

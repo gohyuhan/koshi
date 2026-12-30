@@ -6,7 +6,7 @@ use super::*;
 /// The shown text of `url` when it always asks, or `None` when it does not.
 fn find_asking_text(url: &str) -> Option<String> {
     let checked_url = check_url(url).unwrap_or_else(|| panic!("{url:?} is not refused"));
-    checked_url.must_ask.then_some(checked_url.shown_text)
+    checked_url.should_ask.then_some(checked_url.shown_text)
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn a_plain_url_asks_nothing_and_keeps_its_text() {
             Some(CheckedUrl {
                 url_scheme: url_scheme.to_string(),
                 shown_text: url.to_string(),
-                must_ask: false,
+                should_ask: false,
             }),
             "{url:?}"
         );

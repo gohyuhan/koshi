@@ -305,20 +305,16 @@ impl MachineSleepClock {
         }
     }
 
-    /// Whether this machine slept since the wait started. `false` when the
-    /// system gives no uptime.
-    pub(super) fn has_machine_slept(&self) -> bool {
-        let (Some(started_uptime), Some(ended_uptime)) =
-            (self.started_uptime, MachineUptime::read())
-        else {
-            return false;
-        };
+    /// How long this machine slept since the wait started. `None` when it did not,
+    /// and when the system gives no uptime.
+    pub(super) fn find_sleep_duration(&self) -> Option<Duration> {
+        let (started_uptime, ended_uptime) = self.started_uptime.zip(MachineUptime::read())?;
         let uptime_duration = Duration::from_millis(
             ended_uptime
                 .get_millis()
                 .saturating_sub(started_uptime.get_millis()),
         );
-        is_sleep_in_wait(
+        find_sleep_in_wait(
             uptime_duration,
             self.started_at.elapsed(),
             self.wait_duration,
@@ -326,21 +322,24 @@ impl MachineSleepClock {
     }
 }
 
-/// Whether a wait of at most `wait_duration` holds a sleep of the machine.
-/// `uptime_duration` is how long it took with the time asleep, and
+/// How long the machine slept in a wait of at most `wait_duration`, or `None`
+/// when it was away no longer than [`MIN_SLEEP_DURATION`].
+/// `uptime_duration` is how long the wait took with the time asleep, and
 /// `clock_duration` is how long [`Instant`] says it took, which leaves that
 /// time out on Linux and macOS.
 ///
 /// Example: a wait of at most 10 seconds that took 600 seconds of uptime holds
-/// a sleep on every system.
-fn is_sleep_in_wait(
+/// a sleep of 590 seconds or more on every system.
+fn find_sleep_in_wait(
     uptime_duration: Duration,
     clock_duration: Duration,
     wait_duration: Option<Duration>,
-) -> bool {
+) -> Option<Duration> {
     let awake_duration = match wait_duration {
         Some(wait_duration) => clock_duration.min(wait_duration),
         None => clock_duration,
     };
-    uptime_duration > awake_duration + MIN_SLEEP_DURATION
+    uptime_duration
+        .checked_sub(awake_duration)
+        .filter(|sleep_duration| *sleep_duration > MIN_SLEEP_DURATION)
 }

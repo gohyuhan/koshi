@@ -592,6 +592,71 @@ fn a_renamed_file_that_changed_or_went_on_desk_keeps_every_byte() {
     }
 }
 
+/// Put another file with `content_bytes` at the path of `entry_name` on desk.
+fn replace_desk_file(desk: &OfflineDesk, entry_name: &str, content_bytes: &[u8]) {
+    let new_file_path = desk.subject_folder.join("replacement");
+    write_file(&new_file_path, content_bytes);
+    std::fs::rename(&new_file_path, desk.subject_folder.join(entry_name))
+        .expect("the new file takes the name");
+}
+
+#[test]
+fn a_rename_while_the_link_is_down_leaves_a_file_that_replaced_the_source_on_desk() {
+    let theirs: &[u8] = b"theirs";
+    for (is_edited, moved_bytes) in [(false, DESK_BYTES), (true, b"0123456789AB")] {
+        let desk = OfflineDesk::open();
+        desk.link_relay.take_link_down();
+        desk.rename("notes.md", "moved.md");
+        if is_edited {
+            desk.append("moved.md", b"AB");
+        }
+        replace_desk_file(&desk, "notes.md", theirs);
+
+        desk.reconnect_and_send_all();
+
+        desk.assert_desk_holds(&[
+            ("moved.md", moved_bytes),
+            ("notes.md", theirs),
+            ("other.md", b"other"),
+        ]);
+        assert_eq!(desk.list_names(), ["moved.md", "notes.md", "other.md"]);
+        assert_eq!(desk.read_shown("notes.md"), theirs);
+        desk.folder.close();
+    }
+}
+
+#[test]
+fn a_time_set_while_the_link_is_down_asks_when_another_file_took_the_name_on_desk() {
+    let desk = OfflineDesk::open();
+    let entry_id = desk.lookup("notes.md");
+    desk.link_relay.take_link_down();
+    desk.folder
+        .set_attributes(
+            entry_id,
+            None,
+            EntryTimes {
+                accessed_time: None,
+                modified_time: Some(EntryTime::UnixNanoseconds(1_600_000_000_000_000_000)),
+            },
+            None,
+        )
+        .expect("the time is set");
+    replace_desk_file(&desk, "notes.md", b"theirs");
+    let read_desk_time = || {
+        std::fs::metadata(desk.subject_folder.join("notes.md"))
+            .and_then(|metadata| metadata.modified())
+            .expect("desk reads the time")
+    };
+    let desk_time_before = read_desk_time();
+
+    desk.link_relay.bring_link_up();
+    desk.wait_for_states(&[("notes.md", OutboxEntryState::ChangedOnDesk)]);
+
+    assert_eq!(read_desk_time(), desk_time_before);
+    desk.assert_desk_holds(&[("notes.md", b"theirs"), ("other.md", b"other")]);
+    desk.folder.close();
+}
+
 #[test]
 fn a_new_file_whose_folder_went_on_desk_comes_back_with_its_folder() {
     let desk = OfflineDesk::open();

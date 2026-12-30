@@ -1094,6 +1094,7 @@ fn ask_for_mode(
         &test_server.server,
         &FileServiceCall::SetAttributes {
             path_names: path_names_of(entry_path, &[]),
+            known_version: None,
             unix_mode: Some(unix_mode),
             entry_times: EntryTimes::default(),
         },
@@ -1109,6 +1110,7 @@ fn ask_for_times(
         &test_server.server,
         &FileServiceCall::SetAttributes {
             path_names: path_names_of(entry_path, &[]),
+            known_version: None,
             unix_mode: None,
             entry_times,
         },
@@ -1165,6 +1167,43 @@ fn a_mode_change_gives_the_entry_exactly_the_asked_mode() {
     set_mode(&folder_path, 0o755);
     ask_for_mode(&test_server, &folder_path, 0o700);
     assert_eq!(read_unix_mode(&folder_path), 0o700);
+}
+
+#[test]
+fn an_attribute_change_that_names_a_version_leaves_another_entry_unchanged() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "build.sh", b"mine");
+    let path_names = path_names_of(&file_path, &[]);
+    let known_version = version_of(&path_names);
+    let set_known_time = |unix_nanoseconds| {
+        exchange_call(
+            &test_server.server,
+            &FileServiceCall::SetAttributes {
+                path_names: path_names.clone(),
+                known_version: Some(known_version.clone()),
+                unix_mode: None,
+                entry_times: modified_at(unix_nanoseconds),
+            },
+        )
+    };
+
+    std::fs::write(&file_path, b"changed bytes").expect("the file changes");
+    let answer = set_known_time(1_000_000_000);
+    assert!(
+        matches!(answer, Some(FileServiceAnswer::AttributesSet { .. })),
+        "{answer:?}"
+    );
+    assert_eq!(read_entry_times(&file_path).1, 1_000_000_000);
+
+    let new_file_path = make_file(directory.path(), "new.sh", b"theirs");
+    std::fs::rename(&new_file_path, &file_path).expect("the new file takes the name");
+    let (_, new_file_time) = read_entry_times(&file_path);
+    assert_eq!(
+        set_known_time(2_000_000_000),
+        refused_answer(FileServiceRefusal::Changed)
+    );
+    assert_eq!(read_entry_times(&file_path).1, new_file_time);
 }
 
 #[cfg(unix)]

@@ -348,6 +348,18 @@ pub enum OutboxChange {
     },
 }
 
+/// What desk has of an edit after a save of it.
+pub(crate) struct SavedEdit<'a> {
+    /// The version of the file on desk.
+    pub file_version: &'a str,
+    pub file_length_bytes: u64,
+    /// The permission bits that the edit gives the file. `None` keeps the mode of
+    /// the base.
+    pub changed_unix_mode: Option<u32>,
+    /// Whether the file on desk has `changed_unix_mode`.
+    pub is_mode_saved: bool,
+}
+
 /// Why an outbox operation failed.
 #[derive(Debug)]
 pub(crate) enum OutboxError {
@@ -421,6 +433,13 @@ impl OutboxEntry {
 pub(crate) struct OutboxClaim {
     outbox_entry: Arc<OutboxEntry>,
     claim_end_counter: Arc<ClaimEndCounter>,
+}
+
+impl OutboxClaim {
+    /// The number of the claimed entry.
+    pub(crate) fn get_entry_number(&self) -> u64 {
+        self.outbox_entry.entry_number
+    }
 }
 
 impl Drop for OutboxClaim {
@@ -1577,25 +1596,24 @@ impl Outbox {
         Ok(())
     }
 
-    /// Record a successful save. When no edit arrived during the send,
-    /// removes the entry and returns `true`. Otherwise moves the base
-    /// to `new_version` with the mode `sent_unix_mode`, keeps the entry
-    /// waiting to send, and returns `false`. `None` keeps the mode of the
-    /// base.
+    /// Record that desk has `saved_edit` of the entry `entry_number` at
+    /// `sent_revision`. When it has the whole edit and no edit arrived during the
+    /// send, removes the entry and returns `true`. Otherwise moves the base to
+    /// the saved file, keeps the entry waiting to send, and returns `false`. A
+    /// mode that desk does not have stays a change of the entry.
     pub(crate) fn finish_save(
         &self,
         entry_number: u64,
         sent_revision: u64,
-        sent_file_length_bytes: u64,
-        sent_unix_mode: Option<u32>,
-        new_version: &str,
+        saved_edit: &SavedEdit<'_>,
     ) -> Result<bool, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        if outbox_entry.revision.load(Ordering::SeqCst) == sent_revision {
+        let is_sent_revision = outbox_entry.revision.load(Ordering::SeqCst) == sent_revision;
+        if is_sent_revision && saved_edit.is_mode_saved {
             self.remove_entry_unlocked(entry_number)?;
             return Ok(true);
         }
@@ -1606,9 +1624,12 @@ impl Outbox {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
-            updated_meta.base_version = new_version.to_string();
-            updated_meta.base_file_length_bytes = sent_file_length_bytes;
-            updated_meta.base_unix_mode = sent_unix_mode.or(updated_meta.base_unix_mode);
+            updated_meta.base_version = saved_edit.file_version.to_string();
+            updated_meta.base_file_length_bytes = saved_edit.file_length_bytes;
+            if saved_edit.is_mode_saved {
+                updated_meta.base_unix_mode =
+                    saved_edit.changed_unix_mode.or(updated_meta.base_unix_mode);
+            }
             updated_meta.outbox_state = OutboxEntryState::WaitingToSend;
             write_meta_file(&meta_file_path, &updated_meta)?;
             *meta = updated_meta;
@@ -1834,10 +1855,10 @@ impl Outbox {
         else {
             return None;
         };
-        let was_reported = outbox_entry
+        let is_already_reported = outbox_entry
             .is_refusal_reported
             .swap(true, Ordering::SeqCst);
-        (!was_reported).then_some(refusal_reason)
+        (!is_already_reported).then_some(refusal_reason)
     }
 
     /// Whether the entry `entry_number` stands and took no save since

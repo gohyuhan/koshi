@@ -118,7 +118,16 @@ fn outbox_finish_save_removes_entry_and_merges_new_write_into_same_entry() {
         .expect("the entry lands");
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert!(outbox
-        .finish_save(entry_number, snapshot.revision, 12, None, "version-2")
+        .finish_save(
+            entry_number,
+            snapshot.revision,
+            &SavedEdit {
+                file_version: "version-2",
+                file_length_bytes: 12,
+                changed_unix_mode: None,
+                is_mode_saved: true,
+            },
+        )
         .expect("the save finishes"));
     assert!(outbox.is_empty());
 

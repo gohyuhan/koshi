@@ -344,6 +344,7 @@ fn dispatch_call(
         }
         FileServiceCall::SetAttributes {
             path_names,
+            known_version,
             unix_mode,
             entry_times,
         } => serve_name_change_outcome(
@@ -351,6 +352,7 @@ fn dispatch_call(
             write::serve_set_attributes_call(
                 &server.write_context,
                 path_names,
+                known_version.as_deref(),
                 *unix_mode,
                 *entry_times,
             ),
@@ -2067,6 +2069,16 @@ pub(crate) fn file_version_without_volume(file_version: &str) -> String {
         version_fields.remove(1);
     }
     version_fields.join(":")
+}
+
+/// Whether `file_version` is a version of the entry that `identity_key` names.
+/// A version holds the identity key of its entry after its first field:
+/// `unix:16:25:7.0:9:0:9:0:4` is a version of the entry `16:25:7.0`.
+pub(crate) fn is_version_of_entry(file_version: &str, identity_key: &str) -> bool {
+    file_version
+        .split_once(':')
+        .and_then(|(_, version_fields)| version_fields.strip_prefix(identity_key))
+        .is_some_and(|change_fields| change_fields.starts_with(':'))
 }
 
 /// Seconds and nanoseconds since the epoch as one nanosecond count, negative

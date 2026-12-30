@@ -181,11 +181,13 @@ fn a_due_warning_posts_one_card() {
     let posted_cards: Vec<(NotificationSeverity, u32, bool)> = client
         .notification_history
         .list_merged_entries()
-        .map(|entry| {
+        .map(|notification_entry| {
             (
-                entry.severity,
-                entry.repeat_count,
-                entry.text.starts_with("access to desk ends in "),
+                notification_entry.severity,
+                notification_entry.repeat_count,
+                notification_entry
+                    .text
+                    .starts_with("access to desk ends in "),
             )
         })
         .collect();

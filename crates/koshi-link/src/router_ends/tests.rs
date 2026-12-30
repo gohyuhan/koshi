@@ -21,18 +21,18 @@ fn the_third_end_in_five_minutes_stops_the_restart() {
     let runtime_directory = tempfile::tempdir().expect("a test directory");
     let mut router_end_log = RouterEndLog::lock(runtime_directory.path()).expect("the log opens");
     let end_seconds = [1_000, 1_100, 1_299];
-    let mut may_start_answers = Vec::new();
+    let mut can_start_answers = Vec::new();
 
     for (router_index, seconds) in end_seconds.into_iter().enumerate() {
         let router_token = ConnectionToken::from_secret(format!("router-{router_index}"));
-        may_start_answers.push(
+        can_start_answers.push(
             router_end_log
                 .count_router_end(Some(&router_token), moment_at(seconds))
                 .expect("the end is counted"),
         );
     }
 
-    assert_eq!(may_start_answers, vec![true, true, false]);
+    assert_eq!(can_start_answers, vec![true, true, false]);
 }
 
 #[test]
@@ -45,12 +45,12 @@ fn an_end_leaves_the_log_after_five_minutes() {
             .expect("the end is counted"));
     }
 
-    let may_start = router_end_log
+    let can_start = router_end_log
         .count_router_end(None, moment_at(1_300))
         .expect("the end is counted");
 
     drop(router_end_log);
-    assert!(may_start);
+    assert!(can_start);
     assert_eq!(
         read_log_text(runtime_directory.path()),
         "1\n1001000 -\n1300000 -\n"
@@ -67,12 +67,12 @@ fn an_end_after_the_clock_reading_leaves_the_log() {
             .expect("the end is counted");
     }
 
-    let may_start = router_end_log
+    let can_start = router_end_log
         .count_router_end(None, moment_at(1_000))
         .expect("the end is counted");
 
     drop(router_end_log);
-    assert!(may_start);
+    assert!(can_start);
     assert_eq!(read_log_text(runtime_directory.path()), "1\n1000000 -\n");
 }
 
@@ -99,7 +99,7 @@ fn the_end_of_one_router_counts_once() {
 fn a_router_that_ended_before_it_answered_counts_each_time() {
     let runtime_directory = tempfile::tempdir().expect("a test directory");
     let mut router_end_log = RouterEndLog::lock(runtime_directory.path()).expect("the log opens");
-    let may_start_answers: Vec<bool> = (0..3)
+    let can_start_answers: Vec<bool> = (0..3)
         .map(|_| {
             router_end_log
                 .count_router_end(None, moment_at(1_000))
@@ -107,7 +107,7 @@ fn a_router_that_ended_before_it_answered_counts_each_time() {
         })
         .collect();
 
-    assert_eq!(may_start_answers, vec![true, true, false]);
+    assert_eq!(can_start_answers, vec![true, true, false]);
 }
 
 #[test]
@@ -124,12 +124,12 @@ fn a_log_of_another_format_or_with_damaged_lines_counts_what_it_can_read() {
     ] {
         std::fs::write(&log_path, log_bytes).expect("the log is written");
 
-        let may_start = RouterEndLog::lock(runtime_directory.path())
+        let can_start = RouterEndLog::lock(runtime_directory.path())
             .expect("the log opens")
             .count_router_end(None, moment_at(1_000))
             .expect("the end is counted");
 
-        assert!(may_start);
+        assert!(can_start);
         assert_eq!(read_log_text(runtime_directory.path()), expected_log_text);
     }
 }

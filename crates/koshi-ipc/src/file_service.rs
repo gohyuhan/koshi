@@ -206,6 +206,10 @@ pub enum FileServiceCall {
     SetAttributes {
         /// The entry's path: names from a root.
         path_names: Vec<String>,
+        /// A version that the viewer read of the entry to change. Another entry
+        /// at the path answers `Changed`. A later version of the same entry is
+        /// changed. `None` changes the entry that stands there.
+        known_version: Option<String>,
         /// The permission bits the caller asks for. `None` leaves the mode.
         unix_mode: Option<u32>,
         /// The times the caller asks for.

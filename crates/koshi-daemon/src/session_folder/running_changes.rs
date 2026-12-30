@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use super::{lock, PendingRename, SharedSessionFolder};
+use super::{lock, OwnNameChange, PendingRename, SharedSessionFolder};
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +43,14 @@ impl FolderChange {
             FolderChange::Delete { path_names }
             | FolderChange::Create { path_names }
             | FolderChange::SetAttributes { path_names } => vec![path_names],
+        }
+    }
+
+    /// The names that this change gives an entry or takes from one.
+    pub(super) fn list_changed_names(&self) -> Vec<Vec<String>> {
+        match self {
+            FolderChange::SetAttributes { .. } => Vec::new(),
+            _ => self.list_paths().into_iter().cloned().collect(),
         }
     }
 
@@ -258,17 +266,24 @@ impl RunningChanges {
 }
 
 /// The place of one change in the table. Dropping it ends the change: the
-/// changes and the requests that wait for it go on, and the edits that it held
-/// go to desk.
+/// watch records that it held are applied, the changes and the requests that wait
+/// for it go on, and the edits that it held go to desk.
 pub(super) struct ChangeTicket {
     shared: Arc<SharedSessionFolder>,
     change_number: u64,
     is_kept: bool,
+    /// Holds the watch records about the names of the change while it runs.
+    own_name_change: Option<OwnNameChange>,
 }
 
 impl ChangeTicket {
     pub(super) fn get_change_number(&self) -> u64 {
         self.change_number
+    }
+
+    /// Hold each watch record about `changed_names` until the change ends.
+    pub(super) fn hold_watch_records_of(&mut self, changed_names: Vec<Vec<String>>) {
+        self.own_name_change = Some(OwnNameChange::begin(&self.shared, changed_names));
     }
 
     /// Wait until no earlier change overlaps this one, then run it.
@@ -296,6 +311,7 @@ impl ChangeTicket {
 
     /// Keep the rename in the table for the next one that needs its paths.
     pub(super) fn leave_unsettled(mut self, pending_rename: Box<PendingRename>) {
+        self.own_name_change = None;
         self.is_kept = true;
         if let Some(own_record) = find_change_record(
             &mut lock(&self.shared.running_changes.change_table),
@@ -312,6 +328,7 @@ impl Drop for ChangeTicket {
         if self.is_kept {
             return;
         }
+        self.own_name_change = None;
         let running_changes = &self.shared.running_changes;
         lock(&running_changes.change_table)
             .change_records
@@ -346,6 +363,7 @@ impl SharedSessionFolder {
             shared: Arc::clone(self),
             change_number,
             is_kept: false,
+            own_name_change: None,
         }
     }
 
@@ -399,6 +417,7 @@ impl SharedSessionFolder {
                     shared: Arc::clone(self),
                     change_number: change_record.change_number,
                     is_kept: false,
+                    own_name_change: None,
                 },
                 pending_rename,
             )),

@@ -276,8 +276,8 @@ fn run_raw_event_drain(
             continue;
         }
         #[cfg(target_os = "macos")]
-        for event in event_results.iter().flatten() {
-            registry.follow_changed_files(event);
+        for raw_event in event_results.iter().flatten() {
+            registry.follow_changed_files(raw_event);
         }
         registry.handle_raw_events(event_results);
     }
@@ -778,13 +778,13 @@ impl FileServiceWatchRegistry {
         }
     }
 
-    /// Follow each file of a watched folder that `event` says got a name or new
+    /// Follow each file of a watched folder that `raw_event` says got a name or new
     /// bytes. Call this before the change is queued: the attributes that its
     /// record carries are then newer than the start of the following.
     #[cfg(target_os = "macos")]
-    fn follow_changed_files(&self, event: &Event) {
+    fn follow_changed_files(&self, raw_event: &Event) {
         let is_new_name_or_content = matches!(
-            map_notify_event_kind(&event.kind),
+            map_notify_event_kind(&raw_event.kind),
             Some(
                 EntryChangeKind::Created
                     | EntryChangeKind::Renamed
@@ -794,7 +794,7 @@ impl FileServiceWatchRegistry {
         if !is_new_name_or_content {
             return;
         }
-        for event_path in &event.paths {
+        for event_path in &raw_event.paths {
             let is_folder_watched = event_path.parent().is_some_and(|folder_path| {
                 self.lock_registry()
                     .registry_state

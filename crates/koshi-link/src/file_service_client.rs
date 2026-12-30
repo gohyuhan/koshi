@@ -979,7 +979,9 @@ impl FileServiceConnection {
     }
 
     /// Set the permission bits, the times, or both of the entry at
-    /// `path_names`, by the rules of [`FileServiceCall::SetAttributes`].
+    /// `path_names`, by the rules of [`FileServiceCall::SetAttributes`]. With
+    /// `known_version`, another entry than the one of that version answers
+    /// [`FileServiceRefusal::Changed`].
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -987,12 +989,14 @@ impl FileServiceConnection {
     pub fn set_attributes(
         &self,
         path_names: &[String],
+        known_version: Option<&str>,
         unix_mode: Option<u32>,
         entry_times: EntryTimes,
     ) -> Result<AttributesSetAnswer, FileServiceCallError> {
         match self.run_simple_call(
             &FileServiceCall::SetAttributes {
                 path_names: path_names.to_vec(),
+                known_version: known_version.map(|version| version.to_string()),
                 unix_mode,
                 entry_times,
             },

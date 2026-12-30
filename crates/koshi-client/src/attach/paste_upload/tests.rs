@@ -850,9 +850,26 @@ fn esc_on_the_question_card_with_no_link_pastes_the_text_on_the_next_link() {
     );
 }
 
-#[test]
-fn an_upload_across_a_long_cut_goes_on_and_loses_the_input_it_held() {
-    let mut client = build_test_client();
+/// Apply the answer to an Attach that arrived at `attach_answered_at`, from a
+/// session that took every input sent to it.
+fn rejoin_at(
+    test_paste_upload: &mut TestPasteUpload,
+    client: &mut Client,
+    attach_answered_at: Option<MachineUptime>,
+) {
+    test_paste_upload.uplink.take_rejoin_answer(
+        client,
+        None,
+        attach_answered_at,
+        Some(0),
+        None,
+        None,
+    );
+}
+
+/// A test uplink with a paste that waits on the question card and holds the
+/// typed `rm`.
+fn build_upload_that_holds_keys(client: &mut Client) -> TestPasteUpload {
     let mut test_paste_upload = TestPasteUpload::new();
     test_paste_upload.uplink.server_label = Some("desk".to_string());
     test_paste_upload.install_flow(
@@ -865,39 +882,88 @@ fn an_upload_across_a_long_cut_goes_on_and_loses_the_input_it_held() {
     );
     test_paste_upload
         .uplink
-        .hold_upload_input(&mut client, build_held_keys("rm"));
-    test_paste_upload.uplink.note_link_lost(&mut client);
-    // When the session answered last is not known.
-    test_paste_upload.uplink.session_answered_at = None;
-
+        .hold_upload_input(client, build_held_keys("rm"));
     test_paste_upload
-        .uplink
-        .note_link_restored(&mut client, None);
-    test_paste_upload.uplink.send_offline_hold(&mut client);
+}
 
-    assert_eq!(test_paste_upload.take_sent_request_kinds(), Vec::new());
-    assert_eq!(
-        list_notice_texts(&client),
-        vec!["2 keys did not reach desk".to_string()]
-    );
-    assert_eq!(
-        find_card(&client).map(|(card_kind, _)| card_kind),
-        Some(PromptCardKind::FileUploadQuestion)
-    );
-    assert!(test_paste_upload.uplink.line_check.is_on);
+#[test]
+fn an_upload_across_a_cut_goes_on_and_keeps_the_input_it_held_for_30_seconds() {
+    let answered_at_ms = 3_600_000;
+    for (session_answered_at_ms, attach_answered_at_ms, is_input_kept) in [
+        (Some(answered_at_ms), Some(answered_at_ms + 30_000), true),
+        (Some(answered_at_ms), Some(answered_at_ms + 30_001), false),
+        (None, Some(answered_at_ms), false),
+        (Some(answered_at_ms), None, false),
+    ] {
+        let mut client = build_test_client();
+        let mut test_paste_upload = build_upload_that_holds_keys(&mut client);
+        test_paste_upload.uplink.note_link_lost(&mut client);
+        test_paste_upload.uplink.session_answered_at =
+            session_answered_at_ms.map(MachineUptime::from_millis);
 
-    test_paste_upload.uplink.run_file_upload_action(
-        &mut client,
-        FileUploadAction::PastePastedText,
-        0,
-        None,
-    );
-    assert_eq!(
-        test_paste_upload.take_sent_request_kinds(),
-        vec![build_paste_request_kind(
-            "/home/user/a.png /home/user/b.log"
-        )]
-    );
+        rejoin_at(
+            &mut test_paste_upload,
+            &mut client,
+            attach_answered_at_ms.map(MachineUptime::from_millis),
+        );
+
+        let case = format!("{session_answered_at_ms:?} then {attach_answered_at_ms:?}");
+        assert_eq!(
+            test_paste_upload.take_sent_request_kinds(),
+            Vec::new(),
+            "{case}"
+        );
+        let (notice_texts, held_request_kinds) = if is_input_kept {
+            (Vec::new(), vec![build_keyboard_request_kind("rm")])
+        } else {
+            (vec!["2 keys did not reach desk".to_string()], Vec::new())
+        };
+        assert_eq!(list_notice_texts(&client), notice_texts, "{case}");
+        assert_eq!(
+            find_card(&client).map(|(card_kind, _)| card_kind),
+            Some(PromptCardKind::FileUploadQuestion),
+            "{case}"
+        );
+        assert_eq!(
+            test_paste_upload.uplink.line_check.is_on, !is_input_kept,
+            "{case}"
+        );
+
+        test_paste_upload.uplink.run_file_upload_action(
+            &mut client,
+            FileUploadAction::PastePastedText,
+            0,
+            None,
+        );
+        let mut expected_request_kinds = vec![build_paste_request_kind(
+            "/home/user/a.png /home/user/b.log",
+        )];
+        expected_request_kinds.extend(held_request_kinds);
+        assert_eq!(
+            test_paste_upload.take_sent_request_kinds(),
+            expected_request_kinds,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_sleep_of_more_than_30_seconds_with_the_link_up_loses_the_input_an_upload_held() {
+    for (sleep_ms, expected_notice_texts) in [
+        (30_000, Vec::new()),
+        (30_001, vec!["2 keys did not reach desk".to_string()]),
+    ] {
+        let mut client = build_test_client();
+        let mut test_paste_upload = build_upload_that_holds_keys(&mut client);
+
+        test_paste_upload
+            .uplink
+            .note_machine_sleep(&mut client, Duration::from_millis(sleep_ms));
+
+        assert_eq!(list_notice_texts(&client), expected_notice_texts);
+        assert!(test_paste_upload.uplink.paste_upload.upload_flow.is_some());
+        assert_eq!(test_paste_upload.take_sent_request_kinds(), Vec::new());
+    }
 }
 
 #[test]

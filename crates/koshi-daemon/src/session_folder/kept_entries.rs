@@ -10,7 +10,9 @@
 //! answer and a record that cross on the way end in the state of the record.
 //! The answer to a change of the viewer's own is the exception: a record that
 //! desk can have made before that change ended does not replace it. When the
-//! two differ, desk is asked at the next use of the entry.
+//! two differ, desk is asked at the next use of the entry. While the viewer's own
+//! rename, create or delete of a name runs, each record about that name is held.
+//! It is applied once the change ended.
 //!
 //! While no connection stands, an entry answers from its last known state: what
 //! its listing held last. Once a connection stands again, desk is asked at the
@@ -44,6 +46,9 @@ pub(crate) const MAX_KEPT_ENTRY_COUNT: usize = 200_000;
 
 /// The maximum paths that track changes during calls.
 const MAX_CHANGED_PATH_COUNT: usize = 4096;
+
+/// The most watch records held. A record beyond that is applied at once.
+const MAX_HELD_RECORD_COUNT: usize = 1024;
 
 /// The most link targets kept.
 const MAX_KEPT_LINK_TARGET_COUNT: usize = 4096;
@@ -156,7 +161,7 @@ struct KeptListing {
     is_complete: bool,
     /// Whether the names of this listing were complete before the watch of the
     /// folder ended.
-    was_complete: bool,
+    has_been_complete: bool,
     /// Whether desk refused to list the folder for one missing name: it holds
     /// more than [`MAX_LISTED_ENTRY_COUNT_ON_MISS`] entries, or it cannot be
     /// listed.
@@ -176,7 +181,7 @@ impl KeptListing {
             last_folder_attributes: None,
             coverage,
             is_complete: false,
-            was_complete: false,
+            has_been_complete: false,
             is_listing_on_miss_refused: false,
         }
     }
@@ -223,7 +228,7 @@ impl KeptListing {
     /// Take the last known state of `previous_listing`, a listing of the same
     /// folder, for each thing that this partial listing does not hold.
     fn take_last_known_state(&mut self, previous_listing: &KeptListing) {
-        self.was_complete = previous_listing.is_complete || previous_listing.was_complete;
+        self.has_been_complete = previous_listing.is_complete || previous_listing.has_been_complete;
         for (name, entry_state) in &previous_listing.entry_state_by_name {
             let last_attributes = match entry_state {
                 KeptEntryState::Present(attributes) => Some(attributes.clone()),
@@ -245,7 +250,7 @@ impl KeptListing {
     /// when it says nothing.
     fn find_last_known_entry_state(&self, name: &str) -> Option<&KeptEntryState> {
         match self.entry_state_by_name.get(name) {
-            None if self.is_complete || self.was_complete => Some(&KeptEntryState::Absent),
+            None if self.is_complete || self.has_been_complete => Some(&KeptEntryState::Absent),
             entry_state => entry_state,
         }
     }
@@ -310,6 +315,15 @@ fn is_same_entry(first: &FileServiceAttributes, second: &FileServiceAttributes) 
     !first.entry_identity_key.is_empty() && first.entry_identity_key == second.entry_identity_key
 }
 
+/// The target of one version of a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeptLinkTarget {
+    /// The version of the link that has the target.
+    file_version: String,
+    /// The names of the target.
+    target_names: Vec<String>,
+}
+
 /// Kept entries, ordered by path and by read time.
 #[derive(Default)]
 pub(crate) struct KeptEntries {
@@ -330,8 +344,13 @@ pub(crate) struct KeptEntries {
     /// The number of every own change that the map no longer holds, or a higher
     /// one. A path that the map does not hold takes this number.
     dropped_own_change_number: u64,
-    /// The names of each link's target, as desk answered them last.
-    link_target_by_path: BTreeMap<Vec<String>, Vec<String>>,
+    /// The names that the viewer's own running changes give an entry or take
+    /// from one. A name stands here once for each such change.
+    own_changing_paths: Vec<Vec<String>>,
+    /// The watch records about those names, oldest first.
+    held_records: Vec<FileServiceWatchRecord>,
+    /// The target of each link, as desk answered it last.
+    link_target_by_path: BTreeMap<Vec<String>, KeptLinkTarget>,
 }
 
 impl KeptEntries {
@@ -350,6 +369,7 @@ impl KeptEntries {
         self.last_answer_number = last_answer_number;
         self.own_change_number_by_path.clear();
         self.dropped_own_change_number = 0;
+        self.held_records.clear();
         self.current_connection_generation = generation;
         self.has_watch_stream = generation != 0;
         self.invalidate_all_folders();
@@ -489,6 +509,69 @@ impl KeptEntries {
                 reported_state,
             },
         );
+    }
+
+    /// Hold each watch record about a name in `paths`, which a change of the
+    /// viewer's own gives an entry or takes from one, until
+    /// [`end_own_name_change`](Self::end_own_name_change).
+    pub(crate) fn begin_own_name_change(&mut self, paths: &[Vec<String>]) {
+        self.own_changing_paths.extend_from_slice(paths);
+    }
+
+    /// End the change that began with `paths`. Gives the held records about names
+    /// that no other running change of the viewer holds, oldest first, for the
+    /// caller to apply under the same lock.
+    pub(crate) fn end_own_name_change(
+        &mut self,
+        paths: &[Vec<String>],
+    ) -> Vec<FileServiceWatchRecord> {
+        for path in paths {
+            let path_index = self
+                .own_changing_paths
+                .iter()
+                .position(|own_changing_path| own_changing_path == path);
+            if let Some(path_index) = path_index {
+                self.own_changing_paths.swap_remove(path_index);
+            }
+        }
+        let (held_records, ended_records) = std::mem::take(&mut self.held_records)
+            .into_iter()
+            .partition(|held_record| self.is_own_name_changing(held_record));
+        self.held_records = held_records;
+        ended_records
+    }
+
+    /// Hold `record` when it is about a name that a running change of the viewer
+    /// holds. Gives back any other record, and one beyond
+    /// [`MAX_HELD_RECORD_COUNT`].
+    pub(crate) fn hold_watch_record(
+        &mut self,
+        record: FileServiceWatchRecord,
+    ) -> Option<FileServiceWatchRecord> {
+        if self.held_records.len() >= MAX_HELD_RECORD_COUNT || !self.is_own_name_changing(&record) {
+            return Some(record);
+        }
+        self.held_records.push(record);
+        None
+    }
+
+    /// Whether `record` is about a name that a running change of the viewer holds.
+    fn is_own_name_changing(&self, record: &FileServiceWatchRecord) -> bool {
+        let FileServiceWatchRecord::EntryChanged {
+            folder_path_names,
+            entry_name,
+            ..
+        } = record
+        else {
+            return false;
+        };
+        self.own_changing_paths.iter().any(|own_changing_path| {
+            own_changing_path
+                .split_last()
+                .is_some_and(|(changing_name, parent)| {
+                    changing_name == entry_name && parent == folder_path_names.as_slice()
+                })
+        })
     }
 
     /// Note that the viewer's own change of the entry at `path` ended. A watch
@@ -917,7 +1000,7 @@ impl KeptEntries {
             if has_connection {
                 listing.is_complete && listing.is_watched()
             } else {
-                listing.is_complete || listing.was_complete
+                listing.is_complete || listing.has_been_complete
             }
         }) {
             return KeptListPlan::AskDesk;
@@ -1088,7 +1171,7 @@ impl KeptEntries {
             last_folder_attributes: None,
             coverage: self.build_answer_coverage(folder.folder.change_watch_number),
             is_complete: true,
-            was_complete: false,
+            has_been_complete: false,
             is_listing_on_miss_refused: false,
         };
         for (name, path_change) in self.list_entry_changes_since(path, started) {
@@ -1280,7 +1363,7 @@ impl KeptEntries {
                 listing.last_folder_attributes =
                     previous_listing.get_last_known_folder_attributes().cloned();
             }
-            if !listing.is_complete && !listing.was_complete {
+            if !listing.is_complete && !listing.has_been_complete {
                 listing.take_last_known_state(previous_listing);
             }
         }
@@ -1440,26 +1523,53 @@ impl KeptEntries {
         );
     }
 
-    /// Keep what desk answered about the target of the link at `path`.
-    pub(crate) fn store_link_target(&mut self, path: &[String], target_names: Vec<String>) {
+    /// Keep `target_names`, which desk answered about the link at `path`, as the
+    /// target of the link's last known version. The call started at `started` on
+    /// the connection `generation`. An answer that a change of the link crossed,
+    /// and one about a link with no known version, is not kept.
+    pub(crate) fn store_link_target(
+        &mut self,
+        path: &[String],
+        target_names: Vec<String>,
+        generation: u64,
+        started: u64,
+    ) {
+        if !self.can_apply(path, generation, started) {
+            return;
+        }
+        let KeptEntryPlan::Answered(link_attributes) = self.plan_last_known_attributes(path) else {
+            return;
+        };
         if self.link_target_by_path.len() >= MAX_KEPT_LINK_TARGET_COUNT {
             self.link_target_by_path.clear();
         }
-        self.link_target_by_path.insert(path.to_vec(), target_names);
+        self.link_target_by_path.insert(
+            path.to_vec(),
+            KeptLinkTarget {
+                file_version: link_attributes.file_version,
+                target_names,
+            },
+        );
     }
 
-    /// The last known target of the link at `path`, while no connection stands.
+    /// The target of the last known version of the link at `path`, while no
+    /// connection stands. `None` when desk answered no target of that version.
     pub(crate) fn find_last_known_link_target(&self, path: &[String]) -> Option<Vec<String>> {
         if self.has_connection() {
             return None;
         }
-        self.link_target_by_path.get(path).cloned()
+        let KeptEntryPlan::Answered(link_attributes) = self.plan_last_known_attributes(path) else {
+            return None;
+        };
+        self.link_target_by_path
+            .get(path)
+            .filter(|link_target| link_target.file_version == link_attributes.file_version)
+            .map(|link_target| link_target.target_names.clone())
     }
 
     pub(crate) fn remove_entry(&mut self, path: &[String]) {
         self.record_change(path);
         self.set_changed_entry(path, KeptEntryState::Absent);
-        self.link_target_by_path.remove(path);
         self.remove_subtree_units(path);
     }
 

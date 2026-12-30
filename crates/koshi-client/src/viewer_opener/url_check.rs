@@ -29,7 +29,7 @@ pub(super) struct CheckedUrl {
     pub(super) shown_text: String,
     /// Whether the person answers a question about this URL whatever
     /// `open-url-schemes` lists.
-    pub(super) must_ask: bool,
+    pub(super) should_ask: bool,
 }
 
 /// The host that an `http` or `https` URL opens.
@@ -49,7 +49,7 @@ enum WebHost {
 ///   `//` and for any scheme;
 /// - an `http` or `https` URL whose host or port a browser refuses.
 ///
-/// [`must_ask`](CheckedUrl::must_ask) is set for:
+/// [`should_ask`](CheckedUrl::should_ask) is set for:
 ///
 /// - the schemes `javascript`, `data` and `vbscript`;
 /// - a URL of any scheme with a hidden character ([`is_hidden_character`]);
@@ -68,22 +68,22 @@ pub(super) fn check_url(url: &str) -> Option<CheckedUrl> {
         return None;
     }
     let mut shown_text = format_visible_text(url);
-    let mut must_ask =
+    let mut should_ask =
         CONTENT_URL_SCHEMES.contains(&url_scheme.as_str()) || url.chars().any(is_hidden_character);
     if url_scheme == "http" || url_scheme == "https" {
         let (user_info, host_text) = split_web_authority(scheme_rest)?;
         let web_host = parse_web_host(host_text)?;
         if is_misleading_web_url(scheme_rest, user_info, host_text, &web_host) {
-            must_ask = true;
+            should_ask = true;
         }
-        if must_ask {
+        if should_ask {
             shown_text.push_str(&format!(" ({})", format_web_host(&web_host)));
         }
     }
     Some(CheckedUrl {
         url_scheme,
         shown_text,
-        must_ask,
+        should_ask,
     })
 }
 

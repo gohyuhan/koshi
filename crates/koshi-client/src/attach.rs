@@ -227,7 +227,7 @@ use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ClientRequest, ClipboardReadOutcome, ConnectionToken, FiredAction,
     IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
-    ViewerOpenOutcome, WireMouseAction,
+    ViewerOpenOutcome, WireMouseAction, MAX_INPUT_AGE_DURATION,
 };
 use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 use koshi_ipc::remote_wire::{AccessTerm, RemoteSessionListing};
@@ -2930,14 +2930,59 @@ impl Uplink {
 
     /// Take `session_uptime` from the answer to an Attach, which arrived at
     /// `attach_answered_at` on this machine's uptime clock.
+    ///
+    /// When the session answered last before that more than
+    /// [`MAX_INPUT_AGE_DURATION`] earlier, or at a time that is not known, the
+    /// input that the paste upload holds is lost
+    /// ([`lose_upload_hold`](Self::lose_upload_hold)).
     fn take_attach_uptime(
         &mut self,
+        client: &mut Client,
         session_uptime: Option<MachineUptime>,
         attach_answered_at: Option<MachineUptime>,
     ) {
-        self.session_answered_at = attach_answered_at;
+        let previous_answered_at =
+            std::mem::replace(&mut self.session_answered_at, attach_answered_at);
+        if !is_input_recent(previous_answered_at, attach_answered_at) {
+            self.lose_upload_hold(client);
+        }
         self.session_clock
             .take_attach_answer(session_uptime, attach_answered_at);
+    }
+
+    /// Apply the answer to the Attach of a new link, which the server handed
+    /// `transfer_ticket` and admitted as `server_access` states. The typed input
+    /// that the session did not take goes up first
+    /// ([`send_untaken_inputs`](Self::send_untaken_inputs)), then the input that
+    /// a finished paste upload held
+    /// ([`note_link_restored`](Self::note_link_restored)), then the input typed
+    /// with no link ([`send_offline_hold`](Self::send_offline_hold)). Input that
+    /// is too old is lost, and one notice says how much.
+    fn take_rejoin_answer(
+        &mut self,
+        client: &mut Client,
+        session_uptime: Option<MachineUptime>,
+        attach_answered_at: Option<MachineUptime>,
+        last_taken_request_id: Option<u64>,
+        server_access: Option<ServerAccess>,
+        transfer_ticket: Option<ConnectionToken>,
+    ) {
+        self.take_attach_uptime(client, session_uptime, attach_answered_at);
+        self.send_untaken_inputs(client, last_taken_request_id, MachineUptime::read());
+        self.take_server_access(client, server_access);
+        self.note_link_restored(client, transfer_ticket);
+        self.send_offline_hold(client);
+    }
+
+    /// Note that this machine slept for `sleep_duration` while a link stood.
+    /// After more than [`MAX_INPUT_AGE_DURATION`], the input that the paste
+    /// upload holds is lost, and a notice says how much
+    /// ([`report_lost_input`](Self::report_lost_input)).
+    fn note_machine_sleep(&mut self, client: &mut Client, sleep_duration: Duration) {
+        if sleep_duration > MAX_INPUT_AGE_DURATION {
+            self.lose_upload_hold(client);
+            self.report_lost_input(client);
+        }
     }
 
     /// Queue one viewer socket stream frame for the writer thread.
@@ -3112,19 +3157,11 @@ impl Uplink {
     /// Note that the attachment holds a link again, on an attach that the
     /// server handed `transfer_ticket`, add 1 to the link serial, and apply it
     /// to the paste upload and the pane downloads.
-    ///
-    /// When the session last answered on the old link more than
-    /// [`MAX_INPUT_AGE_DURATION`](koshi_ipc::protocol::MAX_INPUT_AGE_DURATION)
-    /// ago, the input that the paste upload holds is lost first
-    /// ([`lose_upload_hold`](Self::lose_upload_hold)).
     fn note_link_restored(
         &mut self,
         client: &mut Client,
         transfer_ticket: Option<ConnectionToken>,
     ) {
-        if !is_input_recent(self.session_answered_at, MachineUptime::read()) {
-            self.lose_upload_hold(client);
-        }
         self.is_linked = true;
         self.link_serial += 1;
         self.set_transfer_ticket(transfer_ticket.clone());
@@ -4764,7 +4801,7 @@ fn attach_once(
             &incoming_sender,
         ),
     };
-    uplink.take_attach_uptime(session_uptime, attach_answered_at);
+    uplink.take_attach_uptime(&mut client, session_uptime, attach_answered_at);
     uplink.take_server_access(&mut client, server_access);
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     let saved_server = find_home_saved_server(home);
@@ -5173,8 +5210,12 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 },
             },
         };
+        let sleep_duration = sleep_clock.find_sleep_duration();
+        if let Some(sleep_duration) = sleep_duration {
+            uplink.note_machine_sleep(client, sleep_duration);
+        }
         let mut has_network_changed = network_watch.as_ref().is_some_and(|network_watch| {
-            network_watch.take_network_change() || sleep_clock.has_machine_slept()
+            network_watch.take_network_change() || sleep_duration.is_some()
         });
         // Take a bounded group of queued events. A full group leaves the next
         // event in the channel, so the next pass starts without waiting and
@@ -6047,18 +6088,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             if let Some(is_terminal_focused) = client.find_reported_terminal_focus() {
                 uplink.send_terminal_focus(is_terminal_focused);
             }
-            uplink.take_attach_uptime(
+            uplink.take_rejoin_answer(
+                client,
                 attach_answer.session_uptime,
                 joined_session.attach_answered_at,
-            );
-            uplink.send_untaken_inputs(
-                client,
                 attach_answer.last_taken_request_id,
-                MachineUptime::read(),
+                joined_session.server_access,
+                joined_session.transfer_ticket,
             );
-            uplink.take_server_access(client, joined_session.server_access);
-            uplink.note_link_restored(client, joined_session.transfer_ticket);
-            uplink.send_offline_hold(client);
             // The new connection numbers its rounds from the start, so no
             // answer to a border move written on the old one can arrive. The
             // next move asks for its whole distance from the drag anchor.
@@ -7629,7 +7666,7 @@ fn run_without_link<B: Backend, W: Write>(
                         .recv()
                         .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                 };
-                has_network_changed = sleep_clock.has_machine_slept();
+                has_network_changed = sleep_clock.find_sleep_duration().is_some();
                 match receive_result {
                     Ok(incoming_event) => incoming_event,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,

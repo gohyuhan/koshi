@@ -1631,22 +1631,134 @@ fn an_own_change_that_another_change_crossed_is_asked_for_and_is_the_last_known_
     );
 }
 
+/// A store with a watched listing of `folder`, whose `link` is at `v1` and leads
+/// to `folder/notes.txt`.
+fn store_with_link_target() -> KeptEntries {
+    let mut kept_entries = KeptEntries::new();
+    kept_entries.set_current_connection(1, Arc::default());
+    let started = kept_entries.read_stamp();
+    kept_entries.store_listing_answer(
+        &[make_listing(
+            &["folder"],
+            vec![make_entry("link", "v1"), make_entry("notes.txt", "v1")],
+            Some(12),
+        )],
+        1,
+        started,
+    );
+    let started = kept_entries.read_stamp();
+    kept_entries.store_link_target(
+        &path_names(&["folder", "link"]),
+        path_names(&["folder", "notes.txt"]),
+        1,
+        started,
+    );
+    kept_entries
+}
+
 #[test]
 fn a_link_target_is_known_only_while_no_connection_stands_and_goes_with_its_link() {
     let link_path = path_names(&["folder", "link"]);
-    let target_names = path_names(&["folder", "notes.txt"]);
-    let mut kept_entries = watched_store();
-    kept_entries.store_link_target(&link_path, target_names.clone());
+    let mut kept_entries = store_with_link_target();
     assert_eq!(kept_entries.find_last_known_link_target(&link_path), None);
 
     kept_entries.set_current_connection(0, Arc::default());
     assert_eq!(
         kept_entries.find_last_known_link_target(&link_path),
-        Some(target_names)
+        Some(path_names(&["folder", "notes.txt"]))
     );
 
     kept_entries.remove_entry(&link_path);
     assert_eq!(kept_entries.find_last_known_link_target(&link_path), None);
+}
+
+#[test]
+fn a_link_that_changed_on_desk_has_no_known_target_until_desk_answers_it_again() {
+    let link_path = path_names(&["folder", "link"]);
+    let apply_changes: [fn(&mut KeptEntries); 2] = [
+        |kept_entries| {
+            kept_entries.apply_watch_record(&make_entry_record(
+                12,
+                &["folder"],
+                "link",
+                EntryChangeKind::AttributesChanged,
+                Some(make_attributes("v2")),
+            ));
+        },
+        |kept_entries| {
+            let started = kept_entries.read_stamp();
+            kept_entries.store_listing_answer(
+                &[make_listing(
+                    &["folder"],
+                    vec![make_entry("link", "v2"), make_entry("notes.txt", "v1")],
+                    Some(12),
+                )],
+                1,
+                started,
+            );
+        },
+    ];
+    for apply_change in apply_changes {
+        let mut kept_entries = store_with_link_target();
+        apply_change(&mut kept_entries);
+        kept_entries.set_current_connection(0, Arc::default());
+        assert_eq!(kept_entries.find_last_known_link_target(&link_path), None);
+    }
+}
+
+#[test]
+fn a_link_target_whose_link_changed_during_the_call_is_not_kept() {
+    let link_path = path_names(&["folder", "link"]);
+    let mut kept_entries = watched_store();
+    let started = kept_entries.read_stamp();
+    kept_entries.mark_attributes_unknown(&link_path);
+    kept_entries.settle_own_change(&link_path, Some(&make_attributes("v2")), 1, started);
+    kept_entries.store_link_target(&link_path, path_names(&["folder", "notes.txt"]), 1, started);
+
+    kept_entries.set_current_connection(0, Arc::default());
+    assert_eq!(kept_entries.find_last_known_link_target(&link_path), None);
+}
+
+#[test]
+fn a_record_waits_while_an_own_change_holds_its_name_and_at_most_1024_wait() {
+    let make_record =
+        |entry_name| make_entry_record(12, &["folder"], entry_name, EntryChangeKind::Removed, None);
+    let notes_paths = [path_names(&["folder", "notes.txt"])];
+    let mut kept_entries = watched_store();
+    kept_entries.begin_own_name_change(&notes_paths);
+    kept_entries.begin_own_name_change(&notes_paths);
+
+    assert_eq!(
+        kept_entries.hold_watch_record(make_record("other.txt")),
+        Some(make_record("other.txt"))
+    );
+    assert_eq!(
+        kept_entries.hold_watch_record(make_record("notes.txt")),
+        None
+    );
+    assert_eq!(kept_entries.end_own_name_change(&notes_paths), []);
+    assert_eq!(
+        kept_entries.end_own_name_change(&notes_paths),
+        [make_record("notes.txt")]
+    );
+    assert_eq!(
+        kept_entries.hold_watch_record(make_record("notes.txt")),
+        Some(make_record("notes.txt"))
+    );
+
+    kept_entries.begin_own_name_change(&notes_paths);
+    for _ in 0..MAX_HELD_RECORD_COUNT {
+        assert_eq!(
+            kept_entries.hold_watch_record(make_record("notes.txt")),
+            None
+        );
+    }
+    assert_eq!(
+        kept_entries.hold_watch_record(make_record("notes.txt")),
+        Some(make_record("notes.txt"))
+    );
+    kept_entries.set_current_connection(2, Arc::default());
+    assert_eq!(kept_entries.end_own_name_change(&notes_paths), []);
 }
 
 #[test]

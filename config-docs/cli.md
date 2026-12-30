@@ -1166,9 +1166,10 @@ to it runs it:
   `command not permitted`, then `core:upload-clipboard-image reads or writes
   files on this machine; it runs only from this terminal's own keys`, and
   exits 1.
-- `core:accept-selected-question` and `core:decline-selected-question` answer
-  a question for the person at the client. The client refuses them from
-  `actions run` in every mode: `koshi actions run accept-selected-question`
+- `core:accept-selected-question`, `core:decline-selected-question`,
+  `core:decline-selected-download`, `core:paste-pasted-text`,
+  `core:send-enter` and `core:cancel-enter` answer a question for the person at
+  the client. The client refuses them from `actions run` in every mode: `koshi actions run accept-selected-question`
   prints `command not permitted`, then `core:accept-selected-question answers a
   question for the person at this terminal; it runs only from this terminal's
   own keys`, and exits 1.

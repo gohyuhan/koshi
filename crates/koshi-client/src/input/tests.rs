@@ -4354,6 +4354,13 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
             ClientActionKind::DeclineSelectedQuestion,
             "decline-selected-question",
         ),
+        (ClientActionKind::PastePastedText, "paste-pasted-text"),
+        (
+            ClientActionKind::DeclineSelectedDownload,
+            "decline-selected-download",
+        ),
+        (ClientActionKind::SendEnter, "send-enter"),
+        (ClientActionKind::CancelEnter, "cancel-enter"),
     ];
 
     for lock_mode in [

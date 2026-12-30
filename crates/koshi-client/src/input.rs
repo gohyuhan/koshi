@@ -41,7 +41,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use koshi_config::types::BoundAction;
-use koshi_core::action::{ActionHandlerReference, ActionReference, ClientActionKind};
+use koshi_core::action::{
+    ActionHandlerReference, ActionReference, ClientActionKind, OwnInputReason,
+};
 use koshi_core::command::{
     Command, FocusPaneArgs, FocusTarget, MoveFloatingPaneArgs, PanePlacementAnchor,
     TiledPlacementTarget,
@@ -80,10 +82,9 @@ pub(crate) enum RequestedClientActionFit {
     /// The action ends a mode that is off: it changes nothing, and the viewer
     /// answers that it ran.
     HasItsResult,
-    /// The action reads or writes files on the viewer's machine
-    /// ([`ClientActionKind::is_file_moving_action`]), or answers a question
-    /// of any kind ([`ClientActionKind::is_question_answer_action`]), and the
-    /// viewer refuses it from every request.
+    /// The action reads or writes files on the viewer's machine, or answers a
+    /// question of any kind ([`ClientActionKind::find_own_input_reason`]), and
+    /// the viewer refuses it from every request.
     RunsOnlyFromOwnInput {
         /// The sentence the refusal carries, such as
         /// `core:upload-clipboard-image reads or writes files on this machine;
@@ -443,14 +444,13 @@ impl Client {
     /// run the action ([`resolve_requested_client_action_modes`]):
     ///
     /// - an action that reads or writes files on this machine
-    ///   ([`ClientActionKind::is_file_moving_action`]) is refused in every
-    ///   mode: `core:upload-clipboard-image reads or writes files on this
-    ///   machine; it runs only from this terminal's own keys`;
+    ///   ([`OwnInputReason::MovesFiles`]) is refused in every mode:
+    ///   `core:upload-clipboard-image reads or writes files on this machine; it
+    ///   runs only from this terminal's own keys`;
     /// - an action that answers a question of any kind
-    ///   ([`ClientActionKind::is_question_answer_action`]) is refused in
-    ///   every mode: `core:accept-selected-question answers a question for the
-    ///   person at this terminal; it runs only from this terminal's own
-    ///   keys`;
+    ///   ([`OwnInputReason::AnswersQuestion`]) is refused in every mode:
+    ///   `core:accept-selected-question answers a question for the person at this
+    ///   terminal; it runs only from this terminal's own keys`;
     /// - an action that runs in listed modes runs when one of them owns the
     ///   keyboard: the mode that owns it with the keybinding hint popup
     ///   closed for an action that is no popup action
@@ -471,19 +471,16 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
-        if client_action_kind.is_file_moving_action() {
-            return RequestedClientActionFit::RunsOnlyFromOwnInput {
-                refusal_help: format!(
-                    "{action_reference} reads or writes files on this machine; it runs only \
-                     from this terminal's own keys"
-                ),
+        if let Some(own_input_reason) = client_action_kind.find_own_input_reason() {
+            let reason_text = match own_input_reason {
+                OwnInputReason::MovesFiles => "reads or writes files on this machine",
+                OwnInputReason::AnswersQuestion => {
+                    "answers a question for the person at this terminal"
+                }
             };
-        }
-        if client_action_kind.is_question_answer_action() {
             return RequestedClientActionFit::RunsOnlyFromOwnInput {
                 refusal_help: format!(
-                    "{action_reference} answers a question for the person at this terminal; it \
-                     runs only from this terminal's own keys"
+                    "{action_reference} {reason_text}; it runs only from this terminal's own keys"
                 ),
             };
         }

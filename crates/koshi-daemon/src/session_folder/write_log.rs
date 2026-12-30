@@ -417,7 +417,7 @@ enum ReplayEnd {
 
 /// The result of replaying one write log up to `file_byte_count`.
 struct ReplayResult {
-    state: ReplayState,
+    replay_state: ReplayState,
     end: ReplayEnd,
 }
 
@@ -505,10 +505,10 @@ impl WriteLog {
             data_file,
             data_file_path,
             log_end_offset,
-            file_length_bytes: replay.state.file_length_bytes,
-            has_truncate: replay.state.has_truncate,
-            extents: replay.state.extents,
-            entry_times: replay.state.entry_times,
+            file_length_bytes: replay.replay_state.file_length_bytes,
+            has_truncate: replay.replay_state.has_truncate,
+            extents: replay.replay_state.extents,
+            entry_times: replay.replay_state.entry_times,
             commit_hasher: crc32fast::Hasher::new(),
         })
     }
@@ -585,10 +585,10 @@ impl WriteLog {
                 "the write log rollback range is not fully committed",
             ));
         }
-        self.extents = replay.state.extents;
-        self.file_length_bytes = replay.state.file_length_bytes;
-        self.has_truncate = replay.state.has_truncate;
-        self.entry_times = replay.state.entry_times;
+        self.extents = replay.replay_state.extents;
+        self.file_length_bytes = replay.replay_state.file_length_bytes;
+        self.has_truncate = replay.replay_state.has_truncate;
+        self.entry_times = replay.replay_state.entry_times;
         self.log_end_offset = previous_end;
         self.commit_hasher = crc32fast::Hasher::new();
         self.data_file.sync_all()?;
@@ -941,7 +941,7 @@ impl LogCommit<'_> {
 fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<ReplayResult> {
     if file_byte_count == 0 {
         return Ok(ReplayResult {
-            state: ReplayState::new(),
+            replay_state: ReplayState::new(),
             end: ReplayEnd::Committed,
         });
     }
@@ -1129,7 +1129,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                         ReplayEnd::DamagedBeforeLastCommit
                     };
                     return Ok(ReplayResult {
-                        state: applied_state,
+                        replay_state: applied_state,
                         end,
                     });
                 }
@@ -1164,7 +1164,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             applied_state.apply_record(record);
         }
         return Ok(ReplayResult {
-            state: applied_state,
+            replay_state: applied_state,
             end: ReplayEnd::Committed,
         });
     }
@@ -1198,7 +1198,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
     };
     if has_intact_tail_commit {
         return Ok(ReplayResult {
-            state: applied_state,
+            replay_state: applied_state,
             end: ReplayEnd::DamagedBeforeLastCommit,
         });
     }
@@ -1208,7 +1208,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
         }
     }
     Ok(ReplayResult {
-        state: applied_state,
+        replay_state: applied_state,
         end: ReplayEnd::UnfinishedTail {
             cut_to_byte_count: committed_end_byte_count,
         },

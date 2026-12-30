@@ -810,11 +810,13 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
         },
         FileServiceCall::SetAttributes {
             path_names: name_list(&["run.sh"]),
+            known_version: Some("v3".into()),
             unix_mode: Some(0o755),
             entry_times: EntryTimes::default(),
         },
         FileServiceCall::SetAttributes {
             path_names: name_list(&["old.txt"]),
+            known_version: None,
             unix_mode: None,
             entry_times: EntryTimes {
                 accessed_time: Some(EntryTime::UnixNanoseconds(i64::MIN)),

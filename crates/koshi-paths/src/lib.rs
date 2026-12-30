@@ -455,15 +455,15 @@ pub fn resolve_session_folders_directory() -> Result<PathBuf, String> {
     let session_folders_directory = home_directory.join("koshi");
     match std::fs::canonicalize(&session_folders_directory) {
         Ok(real_directory) => Ok(real_directory),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(resolve_error) if resolve_error.kind() == io::ErrorKind::NotFound => {
             std::fs::canonicalize(&home_directory)
                 .map(|real_home_directory| real_home_directory.join("koshi"))
         }
-        Err(error) => Err(error),
+        Err(resolve_error) => Err(resolve_error),
     }
-    .map_err(|error| {
+    .map_err(|resolve_error| {
         format!(
-            "the folder {} could not be read: {error}",
+            "the folder {} could not be read: {resolve_error}",
             session_folders_directory.display()
         )
     })

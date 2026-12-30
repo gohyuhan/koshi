@@ -30,12 +30,12 @@ use super::outbox::{
 };
 use super::write_log::compute_unix_nanoseconds;
 use super::{
-    compare_rebased_write_content, list_unchanged_ranges, local_store_error_to_session, lock,
-    outbox_error_to_session, read_standing_attributes, set_outbox_entry_state_if_revision,
-    ContentCompareOutcome, DeskFileVersion, LiveConnection, OutboxEntryState, RenameIds,
-    SaveRefusalReason, SessionFolder, SessionFolderError, SessionFolderSignal,
-    SessionMachineChange, SessionMachineChangeKind, SharedSessionFolder,
-    RANGE_CACHE_BLOCK_BYTE_COUNT,
+    build_refused_entry_state, compare_rebased_write_content, list_unchanged_ranges,
+    local_store_error_to_session, lock, outbox_error_to_session, read_standing_attributes,
+    set_outbox_entry_state_if_revision, ContentCompareOutcome, DeskFileVersion, LiveConnection,
+    OutboxEntryState, OwnNameChange, RenameIds, SaveRefusalReason, SessionFolder,
+    SessionFolderError, SessionFolderSignal, SessionMachineChange, SessionMachineChangeKind,
+    SharedSessionFolder, RANGE_CACHE_BLOCK_BYTE_COUNT,
 };
 
 #[cfg(test)]
@@ -57,8 +57,9 @@ enum KnownName {
 enum MoveOutcome {
     /// Desk has the file at its new path, with these attributes.
     Moved(FileServiceAttributes),
-    /// Desk cannot move the file: it is gone from its old path, or the file
-    /// system does not rename it. The viewer's bytes make a new file.
+    /// Desk cannot move the file: it is gone from its old path, another file
+    /// stands there, or the file system does not rename it. The viewer's bytes
+    /// make a new file.
     NeedsNewFile,
     /// The person decides.
     Stopped(OutboxEntryState),
@@ -576,7 +577,7 @@ pub(super) fn send_new_file(
 
 /// Create the empty file of `outbox_meta` on desk. Gives its attributes, or the
 /// state that the entry waits in when desk did not create it. An empty regular
-/// file that stands at the path is the created one, and gets the mode of the
+/// file that stands at the path is the created one, once it has the mode of the
 /// entry.
 fn create_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
@@ -585,6 +586,7 @@ fn create_file_on_desk(
 ) -> Result<Result<FileServiceAttributes, OutboxEntryState>, SessionFolderError> {
     let path_names = &outbox_meta.path_names;
     let unix_mode = outbox_meta.get_shown_mode().unwrap_or(0o600);
+    let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
     run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
         let attributes = match connection.create_file(path_names, unix_mode) {
@@ -602,22 +604,20 @@ fn create_file_on_desk(
                 } else {
                     match connection.set_attributes(
                         path_names,
+                        Some(&standing_attributes.file_version),
                         Some(unix_mode),
                         EntryTimes::default(),
                     ) {
                         Ok(answer) => answer.attributes,
-                        Err(FileServiceCallError::Refused(_)) => standing_attributes,
+                        Err(FileServiceCallError::Refused(refusal)) => {
+                            return Ok(Err(build_refused_entry_state(refusal)));
+                        }
                         Err(call_error) => return Err(call_error),
                     }
                 }
             }
-            Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => {
-                return Ok(Err(OutboxEntryState::GoneFromDesk));
-            }
             Err(FileServiceCallError::Refused(refusal)) => {
-                return Ok(Err(OutboxEntryState::Refused {
-                    refusal_reason: SaveRefusalReason::from_refusal(refusal),
-                }));
+                return Ok(Err(build_refused_entry_state(refusal)));
             }
             Err(call_error) => return Err(call_error),
         };
@@ -631,8 +631,9 @@ fn create_file_on_desk(
     })
 }
 
-/// Move `moved_file` to `to_path_names` on desk. A move that took place in an
-/// earlier call is one that takes place now.
+/// Move `moved_file` to `to_path_names` on desk. Another file at its old path
+/// stays there. A move that took place in an earlier call is one that takes
+/// place now.
 fn move_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
     moved_file: &MovedFile,
@@ -640,36 +641,41 @@ fn move_file_on_desk(
     call_start: Instant,
 ) -> Result<MoveOutcome, SessionFolderError> {
     let from_path_names = &moved_file.path_names;
+    let _own_name_change = OwnNameChange::begin(
+        shared,
+        vec![from_path_names.clone(), to_path_names.to_vec()],
+    );
     run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
-        let attributes = match connection.rename_entry(from_path_names, to_path_names, None, None) {
+        let rename_result = connection.rename_entry(
+            from_path_names,
+            to_path_names,
+            None,
+            Some(&moved_file.attributes.entry_identity_key),
+        );
+        let attributes = match rename_result {
             Ok(attributes) => attributes,
             Err(FileServiceCallError::Refused(refusal)) => {
-                let source_attributes = read_standing_attributes(connection, from_path_names)?;
+                let is_at_old_path = read_standing_attributes(connection, from_path_names)?
+                    .is_some_and(|source_attributes| {
+                        is_moved_entry(moved_file, &source_attributes)
+                    });
                 let destination_attributes = read_standing_attributes(connection, to_path_names)?;
                 match destination_attributes {
                     Some(attributes)
-                        if is_moved_entry(moved_file, &attributes)
-                            && !source_attributes
-                                .as_ref()
-                                .is_some_and(|source| is_moved_entry(moved_file, source)) =>
+                        if !is_at_old_path && is_moved_entry(moved_file, &attributes) =>
                     {
                         attributes
                     }
                     Some(_) => return Ok(MoveOutcome::Stopped(OutboxEntryState::ChangedOnDesk)),
-                    None if source_attributes.is_none() => return Ok(MoveOutcome::NeedsNewFile),
+                    None if !is_at_old_path => return Ok(MoveOutcome::NeedsNewFile),
                     None => {
                         return Ok(match refusal {
-                            FileServiceRefusal::NotFound => {
-                                MoveOutcome::Stopped(OutboxEntryState::GoneFromDesk)
-                            }
                             FileServiceRefusal::CrossDevice
                             | FileServiceRefusal::RenameUnsupportedByFileSystem => {
                                 MoveOutcome::NeedsNewFile
                             }
-                            _ => MoveOutcome::Stopped(OutboxEntryState::Refused {
-                                refusal_reason: SaveRefusalReason::from_refusal(refusal),
-                            }),
+                            refusal => MoveOutcome::Stopped(build_refused_entry_state(refusal)),
                         })
                     }
                 }
@@ -754,6 +760,7 @@ pub(super) fn send_deletion(
     if shared.outbox.is_moved_away(path_names) {
         return Ok(());
     }
+    let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
     let mut deleted_version = snapshot.meta.base_version.clone();
     let kept_reason = loop {
         let delete_result =

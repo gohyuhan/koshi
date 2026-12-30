@@ -242,7 +242,9 @@ fn the_names_of_a_folder_with_no_search_right_read_and_their_stats_are_refused()
     let read_entries: Vec<(CString, Option<i32>)> = bulk_entries
         .into_iter()
         .map(|(entry_name, entry_stat)| {
-            let stat_error = entry_stat.err().and_then(|error| error.raw_os_error());
+            let stat_error = entry_stat
+                .err()
+                .and_then(|stat_error| stat_error.raw_os_error());
             (entry_name, stat_error)
         })
         .collect();

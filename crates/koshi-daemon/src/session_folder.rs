@@ -80,7 +80,7 @@ use kept_entries::{
 use koshi_config::types::DEFAULT_SESSION_FOLDER_IDLE_MINUTES;
 use local_store::{is_viewer_own_name, LocalStore, LocalStoreError};
 use mount_lifetime::SessionFolderMountLifetime;
-use outbox::{Outbox, OutboxError, WaitingName};
+use outbox::{Outbox, OutboxError, SavedEdit, WaitingName};
 use range_cache::{RangeCache, MAX_RANGE_CACHE_BYTE_COUNT, RANGE_CACHE_BLOCK_BYTE_COUNT};
 use read_ahead::{ReadAhead, MAX_CALL_BLOCK_COUNT};
 use running_changes::{ChangeTicket, ChangeWait, FolderChange, RunningChanges};
@@ -2067,9 +2067,10 @@ fn classify_root_kind_failure(call_error: &FileServiceCallError) -> RootKindFail
 }
 
 /// Apply `watch_record` to the kept entries, and hand its change to the change
-/// events. `connection_slot` stays locked until the kept entries hold it. The
-/// folder of the change gets an id when the viewer keeps its listing. A record
-/// with a folder path that breaks a name rule changes nothing.
+/// events. A record about a name that the viewer's own running change holds waits
+/// for the end of that change ([`OwnNameChange`]). `connection_slot` stays locked
+/// until the kept entries hold it. A record with a folder path that breaks a name
+/// rule changes nothing.
 fn take_watch_record(
     shared: &SharedSessionFolder,
     connection_slot: MutexGuard<'_, ConnectionSlot>,
@@ -2079,19 +2080,54 @@ fn take_watch_record(
         return;
     };
     let mut kept_entries = lock(&shared.kept_entries);
-    let described_change = kept_entries.describe_change(&watch_record);
-    let is_folder_kept = described_change.as_ref().is_some_and(|(change, _)| {
-        change
-            .path_names
-            .split_last()
-            .is_some_and(|(_, folder_path_names)| kept_entries.is_folder_kept(folder_path_names))
-    });
-    kept_entries.apply_watch_record(&watch_record);
+    let reported_change = kept_entries
+        .hold_watch_record(watch_record)
+        .and_then(|watch_record| apply_watch_record(&mut kept_entries, &watch_record));
     drop(kept_entries);
     drop(connection_slot);
-    let Some((change, file_version)) = described_change else {
-        return;
-    };
+    if let Some(reported_change) = reported_change {
+        send_reported_change(shared, reported_change);
+    }
+}
+
+/// A change that a watch record reported.
+struct ReportedChange {
+    change: SessionMachineChange,
+    /// The version of the entry after the change.
+    file_version: Option<String>,
+    /// Whether the viewer keeps the listing of the folder of the entry.
+    is_folder_kept: bool,
+}
+
+/// Apply `watch_record` to `kept_entries`. Gives the change that it reports.
+fn apply_watch_record(
+    kept_entries: &mut KeptEntries,
+    watch_record: &FileServiceWatchRecord,
+) -> Option<ReportedChange> {
+    let described_change = kept_entries.describe_change(watch_record);
+    let reported_change = described_change.map(|(change, file_version)| {
+        let is_folder_kept = change
+            .path_names
+            .split_last()
+            .is_some_and(|(_, folder_path_names)| kept_entries.is_folder_kept(folder_path_names));
+        ReportedChange {
+            change,
+            file_version,
+            is_folder_kept,
+        }
+    });
+    kept_entries.apply_watch_record(watch_record);
+    reported_change
+}
+
+/// Hand `reported_change` to the change events. The folder of the change gets an
+/// id when the viewer keeps its listing.
+fn send_reported_change(shared: &SharedSessionFolder, reported_change: ReportedChange) {
+    let ReportedChange {
+        change,
+        file_version,
+        is_folder_kept,
+    } = reported_change;
     if is_folder_kept {
         shared.assign_parent_folder_id(&change.path_names);
     }
@@ -2102,6 +2138,41 @@ fn take_watch_record(
         .is_some()
         || shared.spool.describe(&change.path_names).is_some();
     change_events.note_reported_change(change, file_version, has_unsent_edit);
+}
+
+/// A change of the viewer's own that runs and gives names an entry or takes one
+/// from them. Dropping it ends the change: the watch records that arrived about
+/// those names meanwhile are applied, and each change that is not the viewer's own
+/// goes to the change events. The thread that drops it holds no lock of the folder.
+struct OwnNameChange {
+    shared: Arc<SharedSessionFolder>,
+    paths: Vec<Vec<String>>,
+}
+
+impl OwnNameChange {
+    /// Begin the change of the names `paths`, before its first call to desk.
+    fn begin(shared: &Arc<SharedSessionFolder>, paths: Vec<Vec<String>>) -> Self {
+        lock(&shared.kept_entries).begin_own_name_change(&paths);
+        OwnNameChange {
+            shared: Arc::clone(shared),
+            paths,
+        }
+    }
+}
+
+impl Drop for OwnNameChange {
+    fn drop(&mut self) {
+        let mut kept_entries = lock(&self.shared.kept_entries);
+        let ended_records = kept_entries.end_own_name_change(&self.paths);
+        let reported_changes: Vec<ReportedChange> = ended_records
+            .iter()
+            .filter_map(|ended_record| apply_watch_record(&mut kept_entries, ended_record))
+            .collect();
+        drop(kept_entries);
+        for reported_change in reported_changes {
+            send_reported_change(&self.shared, reported_change);
+        }
+    }
 }
 
 /// The watch reader loop of one connection: read watch records, apply each to
@@ -2796,6 +2867,7 @@ impl SessionFolder {
                 connection,
                 connection_generation,
             } = self.shared.ensure_live_connection(call_start)?;
+            let started = lock(&self.shared.kept_entries).read_stamp();
             match connection.read_link_target_names_until(
                 path_names,
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
@@ -2807,8 +2879,12 @@ impl SessionFolder {
                         &link_target_names,
                     ) {
                         Some(contained_names) => {
-                            lock(&self.shared.kept_entries)
-                                .store_link_target(path_names, contained_names.clone());
+                            lock(&self.shared.kept_entries).store_link_target(
+                                path_names,
+                                contained_names.clone(),
+                                connection_generation,
+                                started,
+                            );
                             Ok(Some(contained_names))
                         }
                         None => Err(SessionFolderError::Refused(
@@ -3213,7 +3289,8 @@ impl SessionFolder {
                 .outbox
                 .reserve_entry(&path_names)
                 .map_err(outbox_error_to_session)?;
-            let answer = match connection.set_attributes(&path_names, unix_mode, entry_times) {
+            let answer = match connection.set_attributes(&path_names, None, unix_mode, entry_times)
+            {
                 Ok(answer) => answer,
                 Err(FileServiceCallError::Refused(refusal)) => {
                     lock(&self.shared.kept_entries).mark_attributes_unknown(&path_names);
@@ -3647,7 +3724,7 @@ impl SessionFolder {
                 .reserve_remove_subtree(&path_names)
                 .map_err(outbox_error_to_session)?;
             let started = lock(&self.shared.kept_entries).read_stamp();
-            let was_delete_sent = is_delete_sent;
+            let is_earlier_delete_sent = is_delete_sent;
             let kept_attributes = if should_ask_desk {
                 None
             } else {
@@ -3669,13 +3746,13 @@ impl SessionFolder {
             match delete_result {
                 Ok(()) => {}
                 Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound))
-                    if was_delete_sent => {}
+                    if is_earlier_delete_sent => {}
                 Err(FileServiceCallError::Refused(
                     FileServiceRefusal::Changed
                     | FileServiceRefusal::NotFound
                     | FileServiceRefusal::NotFolder,
                 )) if has_kept_attributes => {
-                    is_delete_sent = was_delete_sent;
+                    is_delete_sent = is_earlier_delete_sent;
                     should_ask_desk = true;
                     continue;
                 }
@@ -5030,10 +5107,14 @@ impl SharedSessionFolder {
         change: FolderChange,
         change_turn: ChangeTurn,
     ) -> Result<ChangeTicket, SessionFolderError> {
-        let change_ticket = self.queue_change(change);
+        let changed_names = change.list_changed_names();
+        let mut change_ticket = self.queue_change(change);
         loop {
             match change_ticket.wait_for_turn(change_turn.wait_deadline) {
-                ChangeWait::Free { .. } => return Ok(change_ticket),
+                ChangeWait::Free { .. } => {
+                    change_ticket.hold_watch_records_of(changed_names);
+                    return Ok(change_ticket);
+                }
                 ChangeWait::Unsettled(rename_ticket, pending_rename) => {
                     self.settle_rename(rename_ticket, pending_rename)?;
                 }
@@ -6866,13 +6947,15 @@ struct AnsweredFile {
 /// saved bytes. Without a newer edit it takes at most
 /// [`MAX_CACHED_SAVE_BYTE_COUNT`]. Without `is_saved_over_base`, desk already
 /// held the bytes of the edit in another version of the file, and no block
-/// moves.
+/// moves. Without `is_mode_saved`, desk has the bytes and not the mode of the
+/// edit: the entry stays, and starts from the new version.
 fn finish_outbox_save(
     shared: &SharedSessionFolder,
     entry_number: u64,
     snapshot: &outbox::OutboxSnapshot,
     saved_file: Option<&AnsweredFile>,
     is_saved_over_base: bool,
+    is_mode_saved: bool,
 ) -> Result<(), SessionFolderError> {
     let path = &snapshot.meta.path_names;
     let _path_guard = shared.spool.path_guard(path);
@@ -6904,9 +6987,12 @@ fn finish_outbox_save(
         .finish_save(
             entry_number,
             snapshot.revision,
-            snapshot.finished_write.file_length_bytes,
-            snapshot.meta.find_changed_mode(),
-            new_version,
+            &SavedEdit {
+                file_version: new_version,
+                file_length_bytes: snapshot.finished_write.file_length_bytes,
+                changed_unix_mode: snapshot.meta.find_changed_mode(),
+                is_mode_saved,
+            },
         )
         .map_err(outbox_error_to_session)?;
     let has_newer_edit = !is_done || shared.spool.describe(path).is_some();
@@ -6943,10 +7029,30 @@ fn finish_outbox_save(
     Ok(())
 }
 
-/// Give the file of `snapshot` on desk the mode and the times of the edit. Gives
-/// the file as it is then, when it held `expected_version` before.
-/// `None` when it held other bytes, when the edit has neither, and when desk
-/// refused them or has no such file.
+/// The state in which an entry waits after desk refused it with `refusal`.
+fn build_refused_entry_state(refusal: FileServiceRefusal) -> OutboxEntryState {
+    match refusal {
+        FileServiceRefusal::Changed => OutboxEntryState::ChangedOnDesk,
+        FileServiceRefusal::NotFound => OutboxEntryState::GoneFromDesk,
+        refusal => OutboxEntryState::Refused {
+            refusal_reason: SaveRefusalReason::from_refusal(refusal),
+        },
+    }
+}
+
+/// How the call that gives a file on desk the mode and the times of an edit
+/// ended.
+enum EditAttributesOutcome {
+    /// Desk has them, or the edit has neither. Holds the file as it is then,
+    /// when desk changed it and it held the expected version before.
+    Saved(Option<AnsweredFile>),
+    /// Desk did not take them.
+    Refused(FileServiceRefusal),
+}
+
+/// Give the file of `snapshot` on desk the mode and the times of the edit, when
+/// it is the one that `expected_version` names. A file whose bytes changed since
+/// that version takes them too.
 ///
 /// # Errors
 /// The connection errors of the module rules.
@@ -6956,11 +7062,11 @@ fn send_edit_attributes(
     entry_times: EntryTimes,
     expected_version: &str,
     call_start: Instant,
-) -> Result<Option<AnsweredFile>, SessionFolderError> {
+) -> Result<EditAttributesOutcome, SessionFolderError> {
     let path_names = &snapshot.meta.path_names;
     let new_unix_mode = snapshot.meta.find_changed_mode();
     if new_unix_mode.is_none() && entry_times.is_empty() {
-        return Ok(None);
+        return Ok(EditAttributesOutcome::Saved(None));
     }
     loop {
         if shared.is_closed.load(Ordering::SeqCst) || shared.is_past_deadline(call_start) {
@@ -6974,22 +7080,25 @@ fn send_edit_attributes(
             connection_generation,
         } = shared.ensure_live_connection(call_start)?;
         let started = lock(&shared.kept_entries).read_stamp();
-        match connection.set_attributes(path_names, new_unix_mode, entry_times) {
+        match connection.set_attributes(
+            path_names,
+            Some(expected_version),
+            new_unix_mode,
+            entry_times,
+        ) {
             Ok(answer) => {
                 let is_expected_version =
                     answer.replaced_version.as_deref() == Some(expected_version);
-                return Ok(is_expected_version.then_some(AnsweredFile {
-                    attributes: answer.attributes,
-                    connection_generation,
-                    started,
-                }));
+                return Ok(EditAttributesOutcome::Saved(is_expected_version.then_some(
+                    AnsweredFile {
+                        attributes: answer.attributes,
+                        connection_generation,
+                        started,
+                    },
+                )));
             }
             Err(FileServiceCallError::Refused(refusal)) => {
-                tracing::warn!(
-                    ?refusal,
-                    "desk did not take the mode or the times of an edit"
-                );
-                return Ok(None);
+                return Ok(EditAttributesOutcome::Refused(refusal));
             }
             Err(call_error) => {
                 if let Some(session_error) =
@@ -6998,6 +7107,58 @@ fn send_edit_attributes(
                     return Err(session_error);
                 }
             }
+        }
+    }
+}
+
+/// Take the save of `snapshot`, whose bytes desk has in `written_file`, as
+/// [`finish_outbox_save`] states. `attributes_outcome` is how the call for the
+/// mode and the times ended. A mode that desk refused stays in the entry, which
+/// waits in the state `Refused`. When another file or no file stands at the path
+/// by then, the next pass looks at desk again.
+///
+/// # Errors
+/// The state folder errors of the module rules.
+fn settle_written_edit(
+    shared: &Arc<SharedSessionFolder>,
+    send_claim: outbox::OutboxClaim,
+    snapshot: &outbox::OutboxSnapshot,
+    written_file: AnsweredFile,
+    attributes_outcome: EditAttributesOutcome,
+    is_saved_over_base: bool,
+) -> Result<(), SessionFolderError> {
+    let entry_number = send_claim.get_entry_number();
+    match attributes_outcome {
+        EditAttributesOutcome::Saved(changed_file) => finish_outbox_save(
+            shared,
+            entry_number,
+            snapshot,
+            Some(&changed_file.unwrap_or(written_file)),
+            is_saved_over_base,
+            true,
+        ),
+        EditAttributesOutcome::Refused(
+            FileServiceRefusal::Changed | FileServiceRefusal::NotFound,
+        ) => {
+            lock(&shared.kept_entries).mark_attributes_unknown(&snapshot.meta.path_names);
+            shared.wake_outbox_sender();
+            Ok(())
+        }
+        EditAttributesOutcome::Refused(refusal) => {
+            finish_outbox_save(
+                shared,
+                entry_number,
+                snapshot,
+                Some(&written_file),
+                is_saved_over_base,
+                false,
+            )?;
+            set_outbox_entry_state_if_revision(
+                shared,
+                send_claim,
+                snapshot.revision,
+                build_refused_entry_state(refusal),
+            )
         }
     }
 }
@@ -7053,14 +7214,32 @@ fn send_one_outbox_entry(
     }
     let edit_times = snapshot.finished_write.snapshot.entry_times;
     if !snapshot.finished_write.has_new_content() {
-        let changed_file = send_edit_attributes(
+        let attributes_outcome = send_edit_attributes(
             shared,
             &snapshot,
             edit_times,
             &snapshot.meta.base_version,
             call_start,
         )?;
-        return finish_outbox_save(shared, entry_number, &snapshot, changed_file.as_ref(), true);
+        return match attributes_outcome {
+            EditAttributesOutcome::Saved(changed_file) => finish_outbox_save(
+                shared,
+                entry_number,
+                &snapshot,
+                changed_file.as_ref(),
+                true,
+                true,
+            ),
+            EditAttributesOutcome::Refused(refusal) => {
+                lock(&shared.kept_entries).mark_attributes_unknown(&path_names);
+                set_outbox_entry_state_if_revision(
+                    shared,
+                    send_claim,
+                    snapshot.revision,
+                    build_refused_entry_state(refusal),
+                )
+            }
+        };
     }
     let is_known_at_base_version = snapshot.meta.moved_from.is_none()
         && shared
@@ -7175,15 +7354,21 @@ fn send_one_outbox_entry(
                     return Ok(());
                 }
             }
-            let saved_file = send_edit_attributes(
+            let attributes_outcome = send_edit_attributes(
                 shared,
                 &snapshot,
                 edit_times,
                 &desk_attributes.file_version,
                 call_start,
-            )?
-            .unwrap_or(desk_file);
-            return finish_outbox_save(shared, entry_number, &snapshot, Some(&saved_file), false);
+            )?;
+            return settle_written_edit(
+                shared,
+                send_claim,
+                &snapshot,
+                desk_file,
+                attributes_outcome,
+                false,
+            );
         }
     }
     let wire_ranges = build_send_wire_ranges(
@@ -7212,15 +7397,21 @@ fn send_one_outbox_entry(
                 connection_generation,
                 started,
             };
-            let saved_file = send_edit_attributes(
+            let attributes_outcome = send_edit_attributes(
                 shared,
                 &snapshot,
                 EntryTimes::default(),
                 &written_file.attributes.file_version,
                 call_start,
-            )?
-            .unwrap_or(written_file);
-            finish_outbox_save(shared, entry_number, &snapshot, Some(&saved_file), true)
+            )?;
+            settle_written_edit(
+                shared,
+                send_claim,
+                &snapshot,
+                written_file,
+                attributes_outcome,
+                true,
+            )
         }
         Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
             FileServiceRefusal::Changed | FileServiceRefusal::NotFound,
@@ -7229,39 +7420,13 @@ fn send_one_outbox_entry(
             shared.wake_outbox_sender();
             Ok(())
         }
-        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
-            FileServiceRefusal::Changed,
-        ))) => {
+        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(refusal))) => {
             set_outbox_entry_state_if_revision(
                 shared,
                 send_claim,
                 snapshot.revision,
-                OutboxEntryState::ChangedOnDesk,
-            )?;
-            Ok(())
-        }
-        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
-            FileServiceRefusal::NotFound,
-        ))) => {
-            set_outbox_entry_state_if_revision(
-                shared,
-                send_claim,
-                snapshot.revision,
-                OutboxEntryState::GoneFromDesk,
-            )?;
-            Ok(())
-        }
-        Err(FileServiceStreamWriteError::Call(FileServiceCallError::Refused(
-            file_service_refusal,
-        ))) => {
-            let refusal_reason = SaveRefusalReason::from_refusal(file_service_refusal);
-            set_outbox_entry_state_if_revision(
-                shared,
-                send_claim,
-                snapshot.revision,
-                OutboxEntryState::Refused { refusal_reason },
-            )?;
-            Ok(())
+                build_refused_entry_state(refusal),
+            )
         }
         Err(FileServiceStreamWriteError::Undone {
             refusal,

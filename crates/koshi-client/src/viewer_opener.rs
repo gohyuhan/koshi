@@ -115,7 +115,7 @@ pub(crate) fn build_viewer_open_plan(
     options: &ViewerOpenOptions,
 ) -> Result<ViewerOpenPlan, ViewerOpenOutcome> {
     let mut untrusted_url_schemes: Vec<String> = Vec::new();
-    let mut must_ask = options.application_name.is_some()
+    let mut should_ask = options.application_name.is_some()
         || open_situation.recent_open_count + targets.len() > UNASKED_OPEN_LIMIT;
     let mut unforwarded_ports: Vec<u16> = Vec::new();
     let mut target_texts: Vec<String> = Vec::new();
@@ -128,7 +128,7 @@ pub(crate) fn build_viewer_open_plan(
                         ViewerOpenRefusal::InvalidUrl,
                     ));
                 };
-                must_ask |= checked_url.must_ask;
+                should_ask |= checked_url.should_ask;
                 target_texts.push(checked_url.shown_text);
                 let url_scheme = checked_url.url_scheme;
                 if url_scheme == "http" || url_scheme == "https" {
@@ -149,7 +149,7 @@ pub(crate) fn build_viewer_open_plan(
                 ViewerOpenRefusal::WrongTargetKind,
             ));
         }
-        must_ask = true;
+        should_ask = true;
         let path_owner = match open_situation.server_reference {
             Some(server_reference) => format!("{server_reference}'s"),
             None => "the".to_string(),
@@ -162,7 +162,7 @@ pub(crate) fn build_viewer_open_plan(
     unforwarded_ports.retain(|port| !(open_situation.is_port_forwarded)(*port));
     unforwarded_ports.sort_unstable();
     unforwarded_ports.dedup();
-    must_ask |= !unforwarded_ports.is_empty();
+    should_ask |= !unforwarded_ports.is_empty();
     if let (Some(first_target), Some(option_name)) = (
         targets.first(),
         find_unsupported_viewer_open_option(&build_system_viewer_open_options(options)),
@@ -174,14 +174,14 @@ pub(crate) fn build_viewer_open_plan(
             },
         ));
     }
-    if targets.is_empty() || (!must_ask && untrusted_url_schemes.is_empty()) {
+    if targets.is_empty() || (!should_ask && untrusted_url_schemes.is_empty()) {
         return Ok(ViewerOpenPlan {
             open_question: None,
             unforwarded_ports,
         });
     }
     let trusted_url_scheme = match untrusted_url_schemes.as_slice() {
-        [only_url_scheme] if !must_ask => Some(only_url_scheme.clone()),
+        [only_url_scheme] if !should_ask => Some(only_url_scheme.clone()),
         _ => None,
     };
     Ok(ViewerOpenPlan {

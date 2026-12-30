@@ -1011,7 +1011,7 @@ fn read_answered_mode(folder_path: &Path, entry_name: &str) -> u32 {
     let listed_entry = listed_folders[0]
         .entries
         .iter()
-        .find(|entry| entry.entry_name == entry_name)
+        .find(|folder_entry| folder_entry.entry_name == entry_name)
         .expect("the entry lists");
     let (_, read_attributes) = read_entry_attributes(&path_names_of(folder_path, &[entry_name]))
         .expect("the attributes read");

@@ -315,7 +315,7 @@ impl ActiveForwardListeners {
                 ForwardListenEnd::Tcp {
                     bind_address,
                     port: held_port,
-                } => *held_port == port && does_bind_localhost(bind_address.as_deref()),
+                } => *held_port == port && is_localhost_bind(bind_address.as_deref()),
                 ForwardListenEnd::UnixSocket { .. } | ForwardListenEnd::NamedPipe { .. } => false,
             })
     }
@@ -446,7 +446,7 @@ impl ActiveForwardListeners {
 /// Whether a TCP listener on `bind_address` takes the connections to
 /// `localhost`: no address, `*`, `localhost`, `127.0.0.1`, `::1`, `0.0.0.0` and
 /// `::` do.
-fn does_bind_localhost(bind_address: Option<&str>) -> bool {
+fn is_localhost_bind(bind_address: Option<&str>) -> bool {
     match bind_address {
         None | Some("*" | "localhost") => true,
         Some(address_text) => address_text.parse::<IpAddr>().is_ok_and(|ip_address| {

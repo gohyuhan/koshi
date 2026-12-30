@@ -2024,13 +2024,15 @@ fn compute_changed_mode(entry_stat: &EntryStat, requested_mode: u32) -> u32 {
 }
 
 /// Serve one `SetAttributes` call. An entry that already has the mode gets no
-/// mode change.
+/// mode change. With `known_version`, another entry at the path answers
+/// `Changed`.
 ///
 /// A mode for a link, a socket, a FIFO or a device answers `PermissionDenied`,
 /// and so does a mode that adds a set-user-id, set-group-id or sticky bit.
 pub(crate) fn serve_set_attributes_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
+    known_version: Option<&str>,
     unix_mode: Option<u32>,
     entry_times: EntryTimes,
 ) -> CallServeOutcome {
@@ -2045,6 +2047,11 @@ pub(crate) fn serve_set_attributes_call(
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
+    let is_other_entry = known_version
+        .is_some_and(|known_version| !is_version_of_entry(known_version, &entry_stat.identity_key));
+    if is_other_entry {
+        return CallServeOutcome::Refused(FileServiceRefusal::Changed);
+    }
     let can_take_mode = matches!(
         entry_stat.entry_kind,
         FileEntryKind::RegularFile | FileEntryKind::Directory
