@@ -16,6 +16,7 @@ use koshi_ipc::file_service::{
     FolderWatchState, NumberedAnswer,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
+use notify::event::Flag;
 
 fn create_watch_test_server(watch_limit: usize) -> Arc<FileServiceCallServer> {
     let watch_registry = watch::create_watch_registry_with_limit(watch_limit);
@@ -1409,11 +1410,102 @@ fn an_event_enters_the_queue_only_when_it_is_about_a_watched_folder() {
         );
     }
     let rescan_event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
-    assert!(is_about_watched_folder(&watched_folders, &Ok(rescan_event)));
+    for (event_path, info, is_expected) in [
+        (None, None, true),
+        (Some("/"), None, true),
+        (Some("/top/a/b"), None, true),
+        // An entry of a watched folder.
+        (Some("/top/other"), None, true),
+        (Some("/top/other/deep"), None, false),
+        (Some("/top/other/deep"), Some("rescan: user dropped"), true),
+    ] {
+        let mut event = rescan_event.clone();
+        event.paths.extend(event_path.map(PathBuf::from));
+        if let Some(info) = info {
+            event = event.set_info(info);
+        }
+        assert_eq!(
+            is_about_watched_folder(&watched_folders, &Ok(event)),
+            is_expected,
+            "rescan {event_path:?} {info:?}"
+        );
+    }
     assert!(is_about_watched_folder(
         &watched_folders,
         &Err(notify::Error::generic("the watch failed"))
     ));
+}
+
+#[test]
+fn a_flood_in_a_folder_that_nobody_opened_takes_no_place_in_the_event_queue() {
+    let watched_folders = Mutex::new(watch_paths_of(&["/top", "/top/src"]));
+    let (raw_event_sender, raw_event_receiver) = sync_channel(1);
+    let has_overflowed = AtomicBool::new(false);
+    let send_change_of = |event_path: String| {
+        let event = Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(PathBuf::from(event_path));
+        enqueue_watched_event(
+            &watched_folders,
+            &raw_event_sender,
+            &has_overflowed,
+            Ok(event),
+        );
+    };
+    for file_number in 0..5000 {
+        send_change_of(format!("/top/target/debug/{file_number}.o"));
+    }
+    send_change_of("/top/src/main.rs".to_string());
+
+    let queued_event = raw_event_receiver
+        .try_recv()
+        .expect("the change of the source file is queued")
+        .expect("the event is no error");
+    assert_eq!(queued_event.paths, [PathBuf::from("/top/src/main.rs")]);
+    assert!(!has_overflowed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_rescan_of_a_folder_that_nobody_opened_is_a_change_of_its_entry_and_loses_nothing() {
+    let directory = TempDir::new().expect("the directory makes");
+    std::fs::create_dir(directory.path().join("target")).expect("the folder makes");
+    let folder_names = path_names_of(directory.path(), &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    let folder_number = list_folder_watch_number(&server, &folder_names).expect("the number");
+    let rescan_event = Event::new(EventKind::Other)
+        .set_flag(Flag::Rescan)
+        .add_path(build_watch_path(&folder_names).join("target"));
+
+    server
+        .watch_registry
+        .handle_raw_events(vec![Ok(rescan_event.clone())]);
+    let record = read_watch_record_until(&mut watch_client, "the target folder", |record| {
+        assert_ne!(record, &FileServiceWatchRecord::WatchesLost);
+        matches!(
+            record,
+            FileServiceWatchRecord::EntryChanged {
+                watch_number,
+                entry_name,
+                change_kind: EntryChangeKind::ContentChanged,
+                ..
+            } if *watch_number == folder_number && entry_name == "target"
+        )
+    });
+    assert!(matches!(
+        record,
+        FileServiceWatchRecord::EntryChanged {
+            attributes: Some(_),
+            ..
+        }
+    ));
+
+    server
+        .watch_registry
+        .handle_raw_events(vec![Ok(rescan_event.set_info("rescan: kernel dropped"))]);
+    read_watch_record_until(&mut watch_client, "the lost watches", |record| {
+        record == &FileServiceWatchRecord::WatchesLost
+    });
+    end_watch_stream(watch_client, watch_thread);
 }
 
 #[test]
@@ -1560,8 +1652,30 @@ fn a_folder_opened_below_a_watched_folder_starts_no_new_event_stream() {
     end_watch_stream(watch_client, watch_thread);
 }
 
+/// Check that the watches were lost because macOS dropped events. Linux and Windows
+/// report no event of a folder that nobody opened, so nothing is lost there.
+fn assert_system_dropped_events(server: &FileServiceCallServer) {
+    #[cfg(target_os = "macos")]
+    let rescan_event = server
+        .watch_registry
+        .lock_registry()
+        .last_rescan_event
+        .lock()
+        .expect("the rescan event lock")
+        .clone();
+    #[cfg(not(target_os = "macos"))]
+    let rescan_event: Option<Event> = {
+        let _ = server;
+        None
+    };
+    assert!(
+        rescan_event.is_some(),
+        "the watches were lost and macOS dropped no events"
+    );
+}
+
 #[test]
-fn a_busy_folder_that_nobody_opened_loses_no_change_of_an_open_folder() {
+fn a_busy_folder_that_nobody_opened_hides_no_change_of_an_open_folder() {
     const FILE_COUNT: usize = MAX_RAW_EVENT_COUNT + 1000;
     let directory = TempDir::new().expect("the directory makes");
     let source_path = directory.path().join("src");
@@ -1570,19 +1684,28 @@ fn a_busy_folder_that_nobody_opened_loses_no_change_of_an_open_folder() {
     std::fs::create_dir_all(&build_path).expect("the build folder makes");
     let server = create_watch_test_server(128);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
-    for folder_path in [directory.path(), &source_path] {
-        list_folder_watch_number(&server, &path_names_of(folder_path, &[]))
-            .expect("the watch number");
-    }
+    let open_folders = || {
+        for folder_path in [directory.path(), &source_path] {
+            list_folder_watch_number(&server, &path_names_of(folder_path, &[]))
+                .expect("the watch number");
+        }
+    };
+    open_folders();
 
     for file_number in 0..FILE_COUNT {
         std::fs::write(build_path.join(format!("{file_number}.o")), b"x")
             .expect("the build file writes");
     }
-    std::fs::write(source_path.join("main.rs"), b"x").expect("the source file writes");
+    let write_source_file =
+        || std::fs::write(source_path.join("main.rs"), b"x").expect("the source file writes");
+    write_source_file();
 
     read_watch_record_until(&mut watch_client, "the source file", |record| {
-        assert_ne!(record, &FileServiceWatchRecord::WatchesLost);
+        if record == &FileServiceWatchRecord::WatchesLost {
+            assert_system_dropped_events(&server);
+            open_folders();
+            write_source_file();
+        }
         matches!(
             record,
             FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == "main.rs"

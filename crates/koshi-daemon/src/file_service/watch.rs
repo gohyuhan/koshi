@@ -36,7 +36,7 @@ use koshi_ipc::file_service::{
 use koshi_ipc::forward_stream::StreamSocket;
 #[cfg(target_os = "macos")]
 use notify::event::DataChange;
-use notify::event::{Flag, MetadataKind, ModifyKind, RenameMode};
+use notify::event::{MetadataKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, WatchPathConfig, Watcher};
 
 #[cfg(target_os = "macos")]
@@ -111,6 +111,9 @@ struct LockedWatchRegistry {
     /// event stream has a thread of its own.
     #[cfg(all(test, target_os = "macos"))]
     last_event_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    /// The last event for which [`is_rescan_of_watched_folder`] was true.
+    #[cfg(all(test, target_os = "macos"))]
+    last_rescan_event: Arc<Mutex<Option<Event>>>,
 }
 
 /// The router-wide registry of file service change watches. The
@@ -353,9 +356,27 @@ fn is_path_end(event_kind: &EventKind) -> bool {
     )
 }
 
+/// Whether `event` says that changes of a watched folder can be lost. A rescan event
+/// with a path and no reason is about that path and everything below it. With a
+/// reason, such as dropped events, or with no path, it is about every folder.
+fn is_rescan_of_watched_folder(
+    folder_names_by_watch_path: &FolderNamesByWatchPath,
+    event: &Event,
+) -> bool {
+    event.need_rescan()
+        && (event.info().is_some()
+            || event.paths.is_empty()
+            || event.paths.iter().any(|event_path| {
+                list_watched_folders_in(folder_names_by_watch_path, event_path)
+                    .next()
+                    .is_some()
+            }))
+}
+
 /// Whether [`FileServiceWatchRegistry::handle_raw_event_locked`] does something for
-/// `event_result`: it is an error or a rescan, it is about a watched folder or an
-/// entry of one, or it ends the path of a folder that has a watched folder below it.
+/// `event_result`: it is an error or a rescan of a watched folder, it is about a
+/// watched folder or an entry of one, or it ends the path of a folder that has a
+/// watched folder below it.
 #[cfg(any(target_os = "macos", test))]
 fn is_about_watched_folder(
     folder_names_by_watch_path: &FolderNamesByWatchPath,
@@ -364,7 +385,7 @@ fn is_about_watched_folder(
     let Ok(event) = event_result else {
         return true;
     };
-    event.flag() == Some(Flag::Rescan)
+    is_rescan_of_watched_folder(folder_names_by_watch_path, event)
         || event.paths.iter().any(|event_path| {
             folder_names_by_watch_path.contains_key(event_path)
                 || event_path
@@ -391,6 +412,24 @@ fn enqueue_raw_event(
             has_raw_event_queue_overflowed.store(true, Ordering::SeqCst);
         }
         Err(TrySendError::Disconnected(_unused_event)) => {}
+    }
+}
+
+/// [`enqueue_raw_event`] for an event for which [`is_about_watched_folder`] is true.
+/// Another event is dropped.
+#[cfg(any(target_os = "macos", test))]
+fn enqueue_watched_event(
+    folder_names_by_watch_path: &Mutex<FolderNamesByWatchPath>,
+    raw_event_sender: &SyncSender<notify::Result<Event>>,
+    has_raw_event_queue_overflowed: &AtomicBool,
+    event_result: notify::Result<Event>,
+) {
+    if is_about_watched_folder(&lock_watch_paths(folder_names_by_watch_path), &event_result) {
+        enqueue_raw_event(
+            raw_event_sender,
+            has_raw_event_queue_overflowed,
+            event_result,
+        );
     }
 }
 
@@ -478,6 +517,8 @@ pub(crate) fn create_watch_registry_with_limit(
                 unwatch_update_count: 0,
                 #[cfg(all(test, target_os = "macos"))]
                 last_event_thread: Arc::default(),
+                #[cfg(all(test, target_os = "macos"))]
+                last_rescan_event: Arc::default(),
             }),
             raw_event_sender,
             has_raw_event_queue_overflowed,
@@ -1424,8 +1465,9 @@ impl FileServiceWatchRegistry {
         unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
-    /// Handle one drained raw event. An error
-    /// or a rescan event marks every queue lost. An event on path P
+    /// Handle one drained raw event. An error, or a rescan event for which
+    /// [`is_rescan_of_watched_folder`] is true, marks every queue lost. Another
+    /// rescan event is a content change of its path. An event on path P
     /// is an `EntryChanged` on the watch of parent(P), when one
     /// stands. A content or attribute event on a watched folder itself is a
     /// `FolderChanged` on its own watch. A remove or a rename of a folder then ends
@@ -1437,14 +1479,26 @@ impl FileServiceWatchRegistry {
     ) -> Vec<RemovedFolderWatch> {
         let mut removed_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         let event = match event_result {
-            Ok(event) if event.flag() != Some(Flag::Rescan) => event,
+            Ok(event)
+                if !is_rescan_of_watched_folder(
+                    &lock_watch_paths(&registry_state.folder_names_by_watch_path),
+                    &event,
+                ) =>
+            {
+                event
+            }
             _ => {
                 Self::mark_every_connection_lost_locked(registry_state);
                 return removed_folder_watches;
             }
         };
+        let change_kind = if event.need_rescan() {
+            Some(EntryChangeKind::ContentChanged)
+        } else {
+            map_notify_event_kind(&event.kind)
+        };
         for event_path in &event.paths {
-            if let Some(change_kind) = map_notify_event_kind(&event.kind) {
+            if let Some(change_kind) = change_kind {
                 if let (Some(parent_path), Some(entry_name)) = (
                     event_path.parent(),
                     event_path
@@ -1547,19 +1601,30 @@ fn ensure_system_watcher(
         Arc::clone(&locked_registry.registry_state.folder_names_by_watch_path);
     #[cfg(all(test, target_os = "macos"))]
     let last_event_thread = Arc::clone(&locked_registry.last_event_thread);
+    #[cfg(all(test, target_os = "macos"))]
+    let last_rescan_event = Arc::clone(&locked_registry.last_rescan_event);
     match notify::recommended_watcher(move |event_result: notify::Result<Event>| {
         #[cfg(all(test, target_os = "macos"))]
         {
             *last_event_thread.lock().expect("the event thread lock") =
                 Some(std::thread::current().id());
+            if let Ok(event) = &event_result {
+                if is_rescan_of_watched_folder(
+                    &lock_watch_paths(&folder_names_by_watch_path),
+                    event,
+                ) {
+                    *last_rescan_event.lock().expect("the rescan event lock") = Some(event.clone());
+                }
+            }
         }
         #[cfg(target_os = "macos")]
-        if !is_about_watched_folder(
-            &lock_watch_paths(&folder_names_by_watch_path),
-            &event_result,
-        ) {
-            return;
-        }
+        enqueue_watched_event(
+            &folder_names_by_watch_path,
+            &callback_sender,
+            &has_callback_queue_overflowed,
+            event_result,
+        );
+        #[cfg(not(target_os = "macos"))]
         enqueue_raw_event(
             &callback_sender,
             &has_callback_queue_overflowed,
