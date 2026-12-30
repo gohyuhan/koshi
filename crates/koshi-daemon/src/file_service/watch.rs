@@ -4,7 +4,10 @@
 //!
 //! The registry holds one system watcher for the whole router and one
 //! system watch per folder, whatever the number of connections that
-//! watch it. Each connection that watches a folder holds its own watch
+//! watch it. On macOS the system watch of a folder takes in everything below it,
+//! so a watch of a folder below it starts no new system event stream. The events
+//! of folders that nobody watches end in the callback of the system watcher.
+//! Each connection that watches a folder holds its own watch
 //! number for it. A listing of a folder, and a `ReadAttributes` of an entry in
 //! it, install the folder's watch before they read the folder, so every change
 //! after the read reaches the watch stream. A change record can arrive before
@@ -14,9 +17,12 @@
 //! `super::followed_files` states: the folder watch reports the bytes that a
 //! program writes only when the program closes the file.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(any(target_os = "macos", test))]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -35,6 +41,7 @@ use notify::{Event, EventKind, RecursiveMode, WatchPathConfig, Watcher};
 
 #[cfg(target_os = "macos")]
 use super::followed_files::{FollowReason, FollowedFiles};
+use super::write::CommitOverlap;
 use super::{resolve_entry_path, stat_entry, FileServiceCallServer};
 
 #[cfg(test)]
@@ -54,6 +61,18 @@ pub(crate) const WINDOWS_WATCH_LIMIT: usize = 1024;
 /// How many folders one install batch of a listing opens and watches.
 pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize = 64;
 
+/// How the system watcher watches one folder. On macOS a watch takes in everything
+/// below the folder, on the same volume.
+const FOLDER_WATCH_MODE: RecursiveMode = if cfg!(target_os = "macos") {
+    RecursiveMode::Recursive
+} else {
+    RecursiveMode::NonRecursive
+};
+
+/// The names of each watched folder, by its watch path and its canonical watch
+/// path. A folder stands next to every folder below it.
+type FolderNamesByWatchPath = BTreeMap<PathBuf, Vec<String>>;
+
 /// One folder watch of the registry: one system watch and the watch
 /// number of each connection that watches the folder.
 struct FolderWatch {
@@ -68,9 +87,15 @@ struct WatchRegistryState {
     next_watch_number: u64,
     next_listing_sequence: u64,
     folder_watch_by_folder_names: HashMap<Vec<String>, FolderWatch>,
-    folder_names_by_watch_path: HashMap<PathBuf, Vec<String>>,
+    /// The callback of the system watcher reads it too. No call to the system
+    /// watcher runs while this lock is held.
+    folder_names_by_watch_path: Arc<Mutex<FolderNamesByWatchPath>>,
     folder_names_by_listing_sequence: BTreeMap<u64, Vec<String>>,
     change_queue_by_connection_number: HashMap<u64, Arc<ConnectionChangeQueue>>,
+    /// The watch paths whose folder watch ended while a folder below was watched.
+    /// Their system watches stay.
+    #[cfg(any(target_os = "macos", test))]
+    kept_system_watch_paths: BTreeSet<PathBuf>,
 }
 
 /// The one lock of the registry: the registry state and the system
@@ -82,6 +107,10 @@ struct LockedWatchRegistry {
     /// How many updates of the system watcher removed watches.
     #[cfg(test)]
     unwatch_update_count: usize,
+    /// The thread that ran the last callback of the system watcher. Each system
+    /// event stream has a thread of its own.
+    #[cfg(all(test, target_os = "macos"))]
+    last_event_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
 }
 
 /// The router-wide registry of file service change watches. The
@@ -121,12 +150,28 @@ pub(crate) enum QueuedChange {
     },
 }
 
+impl QueuedChange {
+    fn watch_number(&self) -> u64 {
+        match self {
+            QueuedChange::Entry { watch_number, .. }
+            | QueuedChange::Folder { watch_number, .. }
+            | QueuedChange::WatchEnded { watch_number, .. } => *watch_number,
+        }
+    }
+}
+
 /// The queue state of one connection.
 struct ChangeQueueState {
     queued_changes: VecDeque<QueuedChange>,
+    /// The watches whose changes wait for the end of a commit.
+    held_watch_numbers: HashSet<u64>,
     has_lost_changes: bool,
     is_ended: bool,
 }
+
+/// The queue of a connection lost changes.
+#[derive(Debug, PartialEq, Eq)]
+struct ChangesLost;
 
 /// The change queue of one connection, fed by the system watcher and
 /// drained by the connection's writer thread.
@@ -140,6 +185,7 @@ impl ConnectionChangeQueue {
         ConnectionChangeQueue {
             queue_state: Mutex::new(ChangeQueueState {
                 queued_changes: VecDeque::new(),
+                held_watch_numbers: HashSet::new(),
                 has_lost_changes: false,
                 is_ended: false,
             }),
@@ -194,6 +240,52 @@ impl ConnectionChangeQueue {
         self.changed.notify_all();
     }
 
+    /// Wait for the next change of a watch that is not held. `Err(ChangesLost)` says
+    /// that the queue lost changes. `None` says that the queue ended.
+    fn wait_for_next_change(&self) -> Option<Result<QueuedChange, ChangesLost>> {
+        let mut queue_state = self.lock_queue();
+        loop {
+            if queue_state.has_lost_changes {
+                queue_state.has_lost_changes = false;
+                return Some(Err(ChangesLost));
+            }
+            let next_change_position =
+                queue_state.queued_changes.iter().position(|queued_change| {
+                    !queue_state
+                        .held_watch_numbers
+                        .contains(&queued_change.watch_number())
+                });
+            let next_change = next_change_position
+                .and_then(|change_position| queue_state.queued_changes.remove(change_position));
+            if let Some(next_change) = next_change {
+                return Some(Ok(next_change));
+            }
+            if queue_state.is_ended {
+                return None;
+            }
+            queue_state = self
+                .changed
+                .wait(queue_state)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
+    }
+
+    /// Put `queued_change` back at the front, and hold every change of its watch until
+    /// [`release_held_changes`](Self::release_held_changes).
+    fn hold_change(&self, queued_change: QueuedChange) {
+        let mut queue_state = self.lock_queue();
+        queue_state
+            .held_watch_numbers
+            .insert(queued_change.watch_number());
+        queue_state.queued_changes.push_front(queued_change);
+    }
+
+    /// Hold no change of any watch any more.
+    pub(crate) fn release_held_changes(&self) {
+        self.lock_queue().held_watch_numbers.clear();
+        self.changed.notify_all();
+    }
+
     fn is_ended(&self) -> bool {
         self.lock_queue().is_ended
     }
@@ -232,6 +324,57 @@ fn lock_registry(
     locked_registry
         .lock()
         .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
+fn lock_watch_paths(
+    folder_names_by_watch_path: &Mutex<FolderNamesByWatchPath>,
+) -> std::sync::MutexGuard<'_, FolderNamesByWatchPath> {
+    folder_names_by_watch_path
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
+/// The names of the watched folder at `folder_path` and of each one below it.
+fn list_watched_folders_in<'a>(
+    folder_names_by_watch_path: &'a FolderNamesByWatchPath,
+    folder_path: &'a Path,
+) -> impl Iterator<Item = &'a Vec<String>> {
+    folder_names_by_watch_path
+        .range::<Path, _>((Bound::Included(folder_path), Bound::Unbounded))
+        .take_while(move |(watch_path, _)| watch_path.starts_with(folder_path))
+        .map(|(_, folder_path_names)| folder_path_names)
+}
+
+/// Whether an event of `event_kind` says that its path names another entry or none.
+fn is_path_end(event_kind: &EventKind) -> bool {
+    matches!(
+        event_kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
+/// Whether [`FileServiceWatchRegistry::handle_raw_event_locked`] does something for
+/// `event_result`: it is an error or a rescan, it is about a watched folder or an
+/// entry of one, or it ends the path of a folder that has a watched folder below it.
+#[cfg(any(target_os = "macos", test))]
+fn is_about_watched_folder(
+    folder_names_by_watch_path: &FolderNamesByWatchPath,
+    event_result: &notify::Result<Event>,
+) -> bool {
+    let Ok(event) = event_result else {
+        return true;
+    };
+    event.flag() == Some(Flag::Rescan)
+        || event.paths.iter().any(|event_path| {
+            folder_names_by_watch_path.contains_key(event_path)
+                || event_path
+                    .parent()
+                    .is_some_and(|parent_path| folder_names_by_watch_path.contains_key(parent_path))
+                || is_path_end(&event.kind)
+                    && list_watched_folders_in(folder_names_by_watch_path, event_path)
+                        .next()
+                        .is_some()
+        })
 }
 
 /// Enqueue one raw notify event for the drain thread. A full queue
@@ -324,13 +467,17 @@ pub(crate) fn create_watch_registry_with_limit(
                     next_watch_number: 1,
                     next_listing_sequence: 1,
                     folder_watch_by_folder_names: HashMap::new(),
-                    folder_names_by_watch_path: HashMap::new(),
+                    folder_names_by_watch_path: Arc::default(),
                     folder_names_by_listing_sequence: BTreeMap::new(),
                     change_queue_by_connection_number: HashMap::new(),
+                    #[cfg(any(target_os = "macos", test))]
+                    kept_system_watch_paths: BTreeSet::new(),
                 },
                 system_watcher: None,
                 #[cfg(test)]
                 unwatch_update_count: 0,
+                #[cfg(all(test, target_os = "macos"))]
+                last_event_thread: Arc::default(),
             }),
             raw_event_sender,
             has_raw_event_queue_overflowed,
@@ -618,9 +765,11 @@ impl WatchRegistryState {
         let folder_watch = self
             .folder_watch_by_folder_names
             .remove(folder_path_names)?;
+        let mut folder_names_by_watch_path = lock_watch_paths(&self.folder_names_by_watch_path);
         for watch_path in folder_watch.list_watch_paths() {
-            self.folder_names_by_watch_path.remove(watch_path);
+            folder_names_by_watch_path.remove(watch_path);
         }
+        drop(folder_names_by_watch_path);
         self.folder_names_by_listing_sequence
             .remove(&folder_watch.listing_sequence);
         Some(RemovedFolderWatch {
@@ -631,6 +780,31 @@ impl WatchRegistryState {
                 .into_iter()
                 .collect(),
         })
+    }
+
+    /// Take the watch paths whose system watches end, after the folder watches at
+    /// `removed_watch_paths` were removed. The system watch of a folder stays while
+    /// a folder below it is watched: that folder gets its events from it. It ends
+    /// with the last of them.
+    #[cfg(any(target_os = "macos", test))]
+    fn take_ended_system_watches<'a>(
+        &mut self,
+        removed_watch_paths: impl Iterator<Item = &'a PathBuf> + Clone,
+    ) -> Vec<PathBuf> {
+        self.kept_system_watch_paths
+            .extend(removed_watch_paths.clone().cloned());
+        let folder_names_by_watch_path = lock_watch_paths(&self.folder_names_by_watch_path);
+        let mut ended_watch_paths = Vec::new();
+        for folder_path in removed_watch_paths.flat_map(|watch_path| watch_path.ancestors()) {
+            let is_ended = self.kept_system_watch_paths.contains(folder_path)
+                && list_watched_folders_in(&folder_names_by_watch_path, folder_path)
+                    .next()
+                    .is_none();
+            if is_ended {
+                ended_watch_paths.extend(self.kept_system_watch_paths.take(folder_path));
+            }
+        }
+        ended_watch_paths
     }
 
     /// Remove one connection's watch number from every folder watch.
@@ -796,10 +970,13 @@ impl FileServiceWatchRegistry {
         }
         for event_path in &raw_event.paths {
             let is_folder_watched = event_path.parent().is_some_and(|folder_path| {
-                self.lock_registry()
-                    .registry_state
-                    .folder_names_by_watch_path
-                    .contains_key(folder_path)
+                lock_watch_paths(
+                    &self
+                        .lock_registry()
+                        .registry_state
+                        .folder_names_by_watch_path,
+                )
+                .contains_key(folder_path)
             });
             if !is_folder_watched {
                 continue;
@@ -818,11 +995,11 @@ impl FileServiceWatchRegistry {
         let removed_folder_watches = locked_registry
             .registry_state
             .remove_connection_watches(connection_watches.connection_number);
-        connection_watches
-            .change_queue
-            .lock_queue()
-            .queued_changes
-            .clear();
+        {
+            let mut queue_state = connection_watches.change_queue.lock_queue();
+            queue_state.queued_changes.clear();
+            queue_state.held_watch_numbers.clear();
+        }
         unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
@@ -1021,6 +1198,27 @@ impl FileServiceWatchRegistry {
         folders: &[(Vec<String>, &File)],
         watch_numbers: &mut [Option<u64>],
     ) {
+        // The callback of the system watcher drops the events of paths that are not
+        // here, so the paths come before the system watches.
+        for reservation in reservations {
+            let canonical_watch_path = std::fs::canonicalize(&reservation.watch_path)
+                .ok()
+                .filter(|canonical_path| canonical_path != &reservation.watch_path);
+            let registry_state = &mut locked_registry.registry_state;
+            let Some(folder_watch) = registry_state
+                .folder_watch_by_folder_names
+                .get_mut(&reservation.folder_path_names)
+            else {
+                continue;
+            };
+            folder_watch.canonical_watch_path = canonical_watch_path;
+            let mut folder_names_by_watch_path =
+                lock_watch_paths(&registry_state.folder_names_by_watch_path);
+            for watch_path in folder_watch.list_watch_paths() {
+                folder_names_by_watch_path
+                    .insert(watch_path.clone(), reservation.folder_path_names.clone());
+            }
+        }
         let mut is_failed_by_position = vec![true; reservations.len()];
         if ensure_system_watcher(
             locked_registry,
@@ -1036,7 +1234,7 @@ impl FileServiceWatchRegistry {
                 .map(|(reservation_position, reservation)| {
                     notify::PathOp::Watch(
                         reservation.watch_path.clone(),
-                        WatchPathConfig::new(RecursiveMode::NonRecursive)
+                        WatchPathConfig::new(FOLDER_WATCH_MODE)
                             .with_user_data(reservation_position as u64)
                             .with_dereference_symlinks(false),
                     )
@@ -1077,14 +1275,6 @@ impl FileServiceWatchRegistry {
                 is_failed_by_position[reservation_position] = true;
             }
         }
-        let canonical_watch_paths: Vec<Option<PathBuf>> = reservations
-            .iter()
-            .map(|reservation| {
-                std::fs::canonicalize(&reservation.watch_path)
-                    .ok()
-                    .filter(|canonical_path| canonical_path != &reservation.watch_path)
-            })
-            .collect();
         let mut dropped_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         for (reservation_position, reservation) in reservations.iter().enumerate() {
             let folder_path_names = &reservation.folder_path_names;
@@ -1102,25 +1292,6 @@ impl FileServiceWatchRegistry {
                         .remove_folder_watch(folder_path_names),
                 );
                 watch_numbers[reservation.result_index] = None;
-                continue;
-            }
-            let canonical_watch_path = canonical_watch_paths[reservation_position].clone();
-            if let Some(folder_watch) = locked_registry
-                .registry_state
-                .folder_watch_by_folder_names
-                .get_mut(folder_path_names)
-            {
-                folder_watch.canonical_watch_path = canonical_watch_path.clone();
-            }
-            locked_registry
-                .registry_state
-                .folder_names_by_watch_path
-                .insert(reservation.watch_path.clone(), folder_path_names.clone());
-            if let Some(canonical_watch_path) = canonical_watch_path {
-                locked_registry
-                    .registry_state
-                    .folder_names_by_watch_path
-                    .insert(canonical_watch_path, folder_path_names.clone());
             }
         }
         unwatch_removed_folders(locked_registry, &dropped_folder_watches);
@@ -1217,13 +1388,15 @@ impl FileServiceWatchRegistry {
         watch_path: &Path,
         build_change: impl Fn(u64, Vec<String>) -> QueuedChange,
     ) {
-        let Some(folder_path_names) = registry_state.folder_names_by_watch_path.get(watch_path)
-        else {
+        let found_folder_path_names = lock_watch_paths(&registry_state.folder_names_by_watch_path)
+            .get(watch_path)
+            .cloned();
+        let Some(folder_path_names) = found_folder_path_names else {
             return;
         };
         let Some(folder_watch) = registry_state
             .folder_watch_by_folder_names
-            .get(folder_path_names)
+            .get(&folder_path_names)
         else {
             return;
         };
@@ -1255,9 +1428,9 @@ impl FileServiceWatchRegistry {
     /// or a rescan event marks every queue lost. An event on path P
     /// is an `EntryChanged` on the watch of parent(P), when one
     /// stands. A content or attribute event on a watched folder itself is a
-    /// `FolderChanged` on its own watch. A remove or a rename of a watched
-    /// folder itself then ends its folder watch. Returns the folder watches that
-    /// ended. The caller holds the registry lock.
+    /// `FolderChanged` on its own watch. A remove or a rename of a folder then ends
+    /// its folder watch and that of each folder below it. Returns the folder
+    /// watches that ended. The caller holds the registry lock.
     fn handle_raw_event_locked(
         registry_state: &mut WatchRegistryState,
         event_result: notify::Result<Event>,
@@ -1303,19 +1476,16 @@ impl FileServiceWatchRegistry {
                     );
                 }
             }
-            let should_end_folder_watch = matches!(
-                event.kind,
-                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-            );
-            if should_end_folder_watch {
-                if let Some(folder_path_names) = registry_state
-                    .folder_names_by_watch_path
-                    .get(event_path)
-                    .cloned()
-                {
-                    removed_folder_watches
-                        .extend(registry_state.remove_folder_watch(&folder_path_names));
-                }
+            if is_path_end(&event.kind) {
+                let ended_folder_names: Vec<Vec<String>> = list_watched_folders_in(
+                    &lock_watch_paths(&registry_state.folder_names_by_watch_path),
+                    event_path,
+                )
+                .cloned()
+                .collect();
+                removed_folder_watches.extend(ended_folder_names.iter().filter_map(
+                    |folder_path_names| registry_state.remove_folder_watch(folder_path_names),
+                ));
             }
         }
         Self::queue_watch_ended_locked(registry_state, &removed_folder_watches);
@@ -1325,20 +1495,27 @@ impl FileServiceWatchRegistry {
 
 /// Drop the system watch of each folder of `removed_folder_watches` with one
 /// update of the system watcher, and one more update after each path that has no
-/// system watch. The caller holds the registry lock.
+/// system watch. On macOS, [`WatchRegistryState::take_ended_system_watches`] says
+/// which system watches go. The caller holds the registry lock.
 fn unwatch_removed_folders(
     locked_registry: &mut LockedWatchRegistry,
     removed_folder_watches: &[RemovedFolderWatch],
 ) {
+    let removed_watch_paths = removed_folder_watches
+        .iter()
+        .map(|removed_folder_watch| &removed_folder_watch.watch_path);
+    #[cfg(target_os = "macos")]
+    let removed_watch_paths = locked_registry
+        .registry_state
+        .take_ended_system_watches(removed_watch_paths)
+        .into_iter();
+    #[cfg(not(target_os = "macos"))]
+    let removed_watch_paths = removed_watch_paths.cloned();
     let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
         return;
     };
-    let mut watcher_operations: Vec<notify::PathOp> = removed_folder_watches
-        .iter()
-        .map(|removed_folder_watch| {
-            notify::PathOp::Unwatch(removed_folder_watch.watch_path.clone())
-        })
-        .collect();
+    let mut watcher_operations: Vec<notify::PathOp> =
+        removed_watch_paths.map(notify::PathOp::Unwatch).collect();
     while !watcher_operations.is_empty() {
         #[cfg(test)]
         {
@@ -1352,8 +1529,9 @@ fn unwatch_removed_folders(
 }
 
 /// Make the system watcher at the first install. The callback only
-/// enqueues raw events. Answers whether a watcher stands. The caller
-/// holds the registry lock.
+/// enqueues raw events. On macOS it drops the events for which
+/// [`is_about_watched_folder`] is false. Answers whether a watcher stands. The
+/// caller holds the registry lock.
 fn ensure_system_watcher(
     locked_registry: &mut LockedWatchRegistry,
     raw_event_sender: &SyncSender<notify::Result<Event>>,
@@ -1364,7 +1542,24 @@ fn ensure_system_watcher(
     }
     let callback_sender = raw_event_sender.clone();
     let has_callback_queue_overflowed = Arc::clone(has_raw_event_queue_overflowed);
+    #[cfg(target_os = "macos")]
+    let folder_names_by_watch_path =
+        Arc::clone(&locked_registry.registry_state.folder_names_by_watch_path);
+    #[cfg(all(test, target_os = "macos"))]
+    let last_event_thread = Arc::clone(&locked_registry.last_event_thread);
     match notify::recommended_watcher(move |event_result: notify::Result<Event>| {
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            *last_event_thread.lock().expect("the event thread lock") =
+                Some(std::thread::current().id());
+        }
+        #[cfg(target_os = "macos")]
+        if !is_about_watched_folder(
+            &lock_watch_paths(&folder_names_by_watch_path),
+            &event_result,
+        ) {
+            return;
+        }
         enqueue_raw_event(
             &callback_sender,
             &has_callback_queue_overflowed,
@@ -1512,70 +1707,36 @@ pub(crate) fn serve_watch_stream_with_connection(
 
 /// Write the connection's queued changes until its queue ends or a
 /// write fails. A lost queue drops every watch number of the connection
-/// and writes `WatchesLost`.
+/// and writes `WatchesLost`. A change of an entry or a folder that a commit
+/// changes now waits, with the later changes of its watch, until the commit ends.
 fn run_watch_writer(
     server: &FileServiceCallServer,
     connection_watches: &ConnectionWatches,
     writer_socket: &mut StreamSocket,
 ) {
     let change_queue = &connection_watches.change_queue;
-    loop {
-        let queued_change = {
-            let mut queue_state = change_queue.lock_queue();
-            loop {
-                if queue_state.has_lost_changes {
-                    queue_state.has_lost_changes = false;
-                    break None;
+    while let Some(next_change) = change_queue.wait_for_next_change() {
+        let watch_record = match next_change {
+            Ok(queued_change) => match build_watch_record(server, &queued_change) {
+                Ok(watch_record) => watch_record,
+                Err(CommitRunning { identity_key }) => {
+                    change_queue.hold_change(queued_change);
+                    let is_commit_running = server
+                        .write_context
+                        .commit_gate
+                        .release_changes_at_commit_end(&identity_key, change_queue);
+                    if !is_commit_running {
+                        change_queue.release_held_changes();
+                    }
+                    continue;
                 }
-                if let Some(queued_change) = queue_state.queued_changes.pop_front() {
-                    break Some(queued_change);
-                }
-                if queue_state.is_ended {
-                    return;
-                }
-                queue_state = change_queue
-                    .changed
-                    .wait(queue_state)
-                    .unwrap_or_else(|poison_error| poison_error.into_inner());
-            }
-        };
-        let watch_record = match queued_change {
-            None => {
+            },
+            Err(ChangesLost) => {
                 server
                     .watch_registry
                     .drop_lost_connection_watches(connection_watches);
                 FileServiceWatchRecord::WatchesLost
             }
-            Some(QueuedChange::Entry {
-                watch_number,
-                folder_path_names,
-                entry_name,
-                change_kind,
-            }) => FileServiceWatchRecord::EntryChanged {
-                watch_number,
-                last_answer_number: server.last_answer_number.load(Ordering::SeqCst),
-                folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
-                attributes: read_entry_attributes_for_watch(&folder_path_names, &entry_name),
-                folder_path_names,
-                entry_name,
-                change_kind,
-            },
-            Some(QueuedChange::Folder {
-                watch_number,
-                folder_path_names,
-            }) => FileServiceWatchRecord::FolderChanged {
-                watch_number,
-                last_answer_number: server.last_answer_number.load(Ordering::SeqCst),
-                folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
-                folder_path_names,
-            },
-            Some(QueuedChange::WatchEnded {
-                watch_number,
-                folder_path_names,
-            }) => FileServiceWatchRecord::WatchEnded {
-                watch_number,
-                folder_path_names,
-            },
         };
         if write_file_service_record(writer_socket, &watch_record).is_err() {
             change_queue.mark_ended();
@@ -1584,18 +1745,101 @@ fn run_watch_writer(
     }
 }
 
-fn read_folder_attributes_for_watch(folder_path_names: &[String]) -> Option<FileServiceAttributes> {
-    let resolved = resolve_entry_path(folder_path_names).ok()?;
-    Some(stat_entry(&resolved).ok()?.attributes())
+/// A commit runs on the entry `identity_key`.
+struct CommitRunning {
+    identity_key: String,
 }
 
-fn read_entry_attributes_for_watch(
-    folder_path_names: &[String],
-    entry_name: &str,
-) -> Option<FileServiceAttributes> {
-    let mut entry_path_names = folder_path_names.to_vec();
-    entry_path_names.push(entry_name.to_string());
-    let resolved = resolve_entry_path(&entry_path_names).ok()?;
-    let entry_stat = stat_entry(&resolved).ok()?;
-    Some(entry_stat.attributes())
+/// The record of `queued_change`, with the state that the disk has now.
+///
+/// # Errors
+/// [`CommitRunning`] when a commit changes the folder or the entry now.
+fn build_watch_record(
+    server: &FileServiceCallServer,
+    queued_change: &QueuedChange,
+) -> Result<FileServiceWatchRecord, CommitRunning> {
+    Ok(match queued_change {
+        QueuedChange::Entry {
+            watch_number,
+            folder_path_names,
+            entry_name,
+            change_kind,
+        } => {
+            let entry_path_names = [
+                folder_path_names.as_slice(),
+                std::slice::from_ref(entry_name),
+            ]
+            .concat();
+            let (last_answer_number, [folder_attributes, attributes]) =
+                read_committed_attributes(server, [folder_path_names, &entry_path_names])?;
+            FileServiceWatchRecord::EntryChanged {
+                watch_number: *watch_number,
+                last_answer_number,
+                folder_attributes,
+                attributes,
+                folder_path_names: folder_path_names.clone(),
+                entry_name: entry_name.clone(),
+                change_kind: *change_kind,
+            }
+        }
+        QueuedChange::Folder {
+            watch_number,
+            folder_path_names,
+        } => {
+            let (last_answer_number, [folder_attributes]) =
+                read_committed_attributes(server, [folder_path_names])?;
+            FileServiceWatchRecord::FolderChanged {
+                watch_number: *watch_number,
+                last_answer_number,
+                folder_attributes,
+                folder_path_names: folder_path_names.clone(),
+            }
+        }
+        QueuedChange::WatchEnded {
+            watch_number,
+            folder_path_names,
+        } => FileServiceWatchRecord::WatchEnded {
+            watch_number: *watch_number,
+            folder_path_names: folder_path_names.clone(),
+        },
+    })
+}
+
+/// The attributes at each of `path_name_lists`, `None` where no entry stands, and the
+/// last answer number from before the read. No commit changed one of the entries
+/// during the read.
+///
+/// # Errors
+/// [`CommitRunning`] when a commit changes one of the entries now.
+fn read_committed_attributes<const PATH_COUNT: usize>(
+    server: &FileServiceCallServer,
+    path_name_lists: [&[String]; PATH_COUNT],
+) -> Result<(u64, [Option<FileServiceAttributes>; PATH_COUNT]), CommitRunning> {
+    let commit_gate = &server.write_context.commit_gate;
+    loop {
+        let ended_commit_count = commit_gate.count_ended_commits();
+        let last_answer_number = server.last_answer_number.load(Ordering::SeqCst);
+        let entry_stats = path_name_lists.map(|path_names| {
+            resolve_entry_path(path_names)
+                .and_then(|resolved| stat_entry(&resolved))
+                .ok()
+        });
+        let mut has_commit_ended = false;
+        for entry_stat in entry_stats.iter().flatten() {
+            match commit_gate.find_commit_overlap(&entry_stat.identity_key, ended_commit_count) {
+                CommitOverlap::None => {}
+                CommitOverlap::Ended => has_commit_ended = true,
+                CommitOverlap::Running => {
+                    return Err(CommitRunning {
+                        identity_key: entry_stat.identity_key.clone(),
+                    })
+                }
+            }
+        }
+        if !has_commit_ended {
+            let attributes =
+                entry_stats.map(|entry_stat| entry_stat.map(|entry_stat| entry_stat.attributes()));
+            return Ok((last_answer_number, attributes));
+        }
+    }
 }

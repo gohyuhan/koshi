@@ -22,6 +22,7 @@ use koshi_ipc::file_service::{
 };
 use koshi_storage::disk_sync::{sync_file, SyncStrength};
 
+use super::watch::ConnectionChangeQueue;
 use super::write_journal::{
     JournaledWriteStep, RecordedFileIdentity, RecordedModeChange, ReplayOutcome, WriteJournal,
 };
@@ -40,11 +41,25 @@ pub(crate) enum CallServeOutcome {
     StreamEnded,
 }
 
-/// The outcome of one `WriteSessionFile` call, with the staging file
-/// that no journal record names, for deletion after the answer.
+/// The outcome of one `WriteSessionFile` or `SetAttributes` call.
 pub(crate) struct WriteCallOutcome {
     pub(crate) outcome: CallServeOutcome,
+    /// The staging file that no journal record names.
     pub(crate) staging_path_to_delete_after_answer: Option<PathBuf>,
+    /// The permit of the commit. It drops once the answer has its number, so a watch
+    /// record of the entry after the commit names that number or a higher one.
+    pub(crate) commit_permit: Option<CommitPermit>,
+}
+
+impl WriteCallOutcome {
+    /// The outcome of a call that committed nothing.
+    fn from_uncommitted(outcome: CallServeOutcome) -> WriteCallOutcome {
+        WriteCallOutcome {
+            outcome,
+            staging_path_to_delete_after_answer: None,
+            commit_permit: None,
+        }
+    }
 }
 
 /// The state of the commit gate.
@@ -52,6 +67,21 @@ struct CommitGateState {
     is_closed_to_new_commits: bool,
     running_commit_count: usize,
     committing_identity_keys: HashSet<String>,
+    ended_commit_count: u64,
+    /// The change queues that wait for the end of a commit, by an identity key of
+    /// the commit.
+    waiting_change_queues: HashMap<String, Vec<Arc<ConnectionChangeQueue>>>,
+}
+
+/// Whether a commit ran on an entry while a caller read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitOverlap {
+    /// No commit ran on it.
+    None,
+    /// A commit ended during the read. It can be one of another entry.
+    Ended,
+    /// A commit runs on it now.
+    Running,
 }
 
 /// The router-wide gate that admits file service commits, each open of the
@@ -138,6 +168,53 @@ impl FileServiceCommitGate {
         self.target_released.notify_all();
     }
 
+    /// How many commits ended. Take it before a read that
+    /// [`find_commit_overlap`](Self::find_commit_overlap) checks.
+    pub(crate) fn count_ended_commits(&self) -> u64 {
+        lock_commit_gate(&self.gate_state).ended_commit_count
+    }
+
+    /// Whether a commit ran on the entry `identity_key` during a read of it that began
+    /// at `earlier_ended_commit_count` and ended before this call.
+    pub(crate) fn find_commit_overlap(
+        &self,
+        identity_key: &str,
+        earlier_ended_commit_count: u64,
+    ) -> CommitOverlap {
+        let gate_state = lock_commit_gate(&self.gate_state);
+        if gate_state.committing_identity_keys.contains(identity_key) {
+            CommitOverlap::Running
+        } else if gate_state.ended_commit_count != earlier_ended_commit_count {
+            CommitOverlap::Ended
+        } else {
+            CommitOverlap::None
+        }
+    }
+
+    /// Release the held changes of `change_queue` at the end of the commit that runs on
+    /// the entry `identity_key`. Returns `false` when none runs.
+    pub(crate) fn release_changes_at_commit_end(
+        &self,
+        identity_key: &str,
+        change_queue: &Arc<ConnectionChangeQueue>,
+    ) -> bool {
+        let mut gate_state = lock_commit_gate(&self.gate_state);
+        if !gate_state.committing_identity_keys.contains(identity_key) {
+            return false;
+        }
+        let waiting_change_queues = gate_state
+            .waiting_change_queues
+            .entry(identity_key.to_string())
+            .or_default();
+        if !waiting_change_queues
+            .iter()
+            .any(|waiting_change_queue| Arc::ptr_eq(waiting_change_queue, change_queue))
+        {
+            waiting_change_queues.push(Arc::clone(change_queue));
+        }
+        true
+    }
+
     /// Whether one commit runs under the gate.
     pub(crate) fn has_running_commit(&self) -> bool {
         lock_commit_gate(&self.gate_state).running_commit_count > 0
@@ -146,15 +223,26 @@ impl FileServiceCommitGate {
 
 impl Drop for CommitPermit {
     fn drop(&mut self) {
+        let mut released_change_queues = Vec::new();
         let should_send_commits_ended = {
             let mut gate_state = lock_commit_gate(&self.gate.gate_state);
             for identity_key in &self.identity_keys {
                 gate_state.committing_identity_keys.remove(identity_key);
+                released_change_queues.extend(
+                    gate_state
+                        .waiting_change_queues
+                        .remove(identity_key)
+                        .unwrap_or_default(),
+                );
             }
+            gate_state.ended_commit_count += 1;
             gate_state.running_commit_count = gate_state.running_commit_count.saturating_sub(1);
             gate_state.is_closed_to_new_commits && gate_state.running_commit_count == 0
         };
         self.gate.target_released.notify_all();
+        for released_change_queue in released_change_queues {
+            released_change_queue.release_held_changes();
+        }
         if should_send_commits_ended {
             let _ = self
                 .gate
@@ -263,6 +351,8 @@ pub(crate) fn create_write_context(
                 is_closed_to_new_commits: false,
                 running_commit_count: 0,
                 committing_identity_keys: HashSet::new(),
+                ended_commit_count: 0,
+                waiting_change_queues: HashMap::new(),
             }),
             target_released: Condvar::new(),
             commits_ended_sender,
@@ -557,17 +647,7 @@ fn receive_range_bytes(
 }
 
 fn refused_write(refusal: FileServiceRefusal) -> WriteCallOutcome {
-    WriteCallOutcome {
-        outcome: CallServeOutcome::Refused(refusal),
-        staging_path_to_delete_after_answer: None,
-    }
-}
-
-fn saved_write(attributes: FileServiceAttributes) -> WriteCallOutcome {
-    WriteCallOutcome {
-        outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { attributes }),
-        staging_path_to_delete_after_answer: None,
-    }
+    WriteCallOutcome::from_uncommitted(CallServeOutcome::Refused(refusal))
 }
 
 /// Serve one `WriteSessionFile` call. An incomplete upload leaves the
@@ -610,12 +690,7 @@ pub(crate) fn serve_write_session_file_call(
     if write_context.find_restore_holds(&entry_stat).is_some() {
         let _permit = match write_context.start_entry_commit(&[&entry_stat]) {
             Ok(permit) => permit,
-            Err(outcome) => {
-                return WriteCallOutcome {
-                    outcome,
-                    staging_path_to_delete_after_answer: None,
-                }
-            }
+            Err(outcome) => return WriteCallOutcome::from_uncommitted(outcome),
         };
         entry_stat = match verify_entry_unchanged(
             &change_target.change_folder,
@@ -730,24 +805,16 @@ fn receive_and_commit_staged_write(
     ) {
         ReceiveOutcome::Complete => {}
         ReceiveOutcome::StreamEnded => {
-            return WriteCallOutcome {
-                outcome: CallServeOutcome::StreamEnded,
-                staging_path_to_delete_after_answer: None,
-            }
+            return WriteCallOutcome::from_uncommitted(CallServeOutcome::StreamEnded)
         }
         ReceiveOutcome::Failed(receive_error) => {
             return refused_write(map_write_io_error(&receive_error))
         }
     }
     drop(staging_file);
-    let _commit_permit = match write_context.start_entry_commit(&[entry_stat]) {
+    let commit_permit = match write_context.start_entry_commit(&[entry_stat]) {
         Ok(permit) => permit,
-        Err(outcome) => {
-            return WriteCallOutcome {
-                outcome,
-                staging_path_to_delete_after_answer: None,
-            }
-        }
+        Err(outcome) => return WriteCallOutcome::from_uncommitted(outcome),
     };
     let staged_commit = StagedCommit {
         write_context,
@@ -759,22 +826,24 @@ fn receive_and_commit_staged_write(
         staged_write,
         sync_strength: write_journal.find_commit_sync_strength(&change_target.change_folder.folder),
     };
-    match staged_commit.commit() {
-        Ok(saved_attributes) => saved_write(saved_attributes),
-        Err(CommitFailure::Refused(refusal)) => refused_write(refusal),
+    let outcome = match staged_commit.commit() {
+        Ok(attributes) => CallServeOutcome::Answered(FileServiceAnswer::Saved { attributes }),
+        Err(CommitFailure::Refused(refusal)) => CallServeOutcome::Refused(refusal),
         Err(CommitFailure::Undone {
             refusal,
             undone_version,
         }) => match staged_commit.verify_target_name(&undone_version) {
-            Ok(restored_stat) => WriteCallOutcome {
-                outcome: CallServeOutcome::Answered(FileServiceAnswer::SaveUndone {
-                    refusal,
-                    restored_attributes: restored_stat.attributes(),
-                }),
-                staging_path_to_delete_after_answer: None,
-            },
-            Err(_) => refused_write(refusal),
+            Ok(restored_stat) => CallServeOutcome::Answered(FileServiceAnswer::SaveUndone {
+                refusal,
+                restored_attributes: restored_stat.attributes(),
+            }),
+            Err(_) => CallServeOutcome::Refused(refusal),
         },
+    };
+    WriteCallOutcome {
+        outcome,
+        staging_path_to_delete_after_answer: None,
+        commit_permit: Some(commit_permit),
     }
 }
 
@@ -2035,35 +2104,35 @@ pub(crate) fn serve_set_attributes_call(
     known_version: Option<&str>,
     unix_mode: Option<u32>,
     entry_times: EntryTimes,
-) -> CallServeOutcome {
+) -> WriteCallOutcome {
     let change_target = match resolve_change_target(path_names) {
         Ok(change_target) => change_target,
-        Err(refusal) => return CallServeOutcome::Refused(refusal),
+        Err(refusal) => return refused_write(refusal),
     };
     let entry_stat = match find_entry_in_change_folder(
         &change_target.change_folder,
         &change_target.entry_name,
     ) {
         Ok(entry_stat) => entry_stat,
-        Err(refusal) => return CallServeOutcome::Refused(refusal),
+        Err(refusal) => return refused_write(refusal),
     };
     let is_other_entry = known_version
         .is_some_and(|known_version| !is_version_of_entry(known_version, &entry_stat.identity_key));
     if is_other_entry {
-        return CallServeOutcome::Refused(FileServiceRefusal::Changed);
+        return refused_write(FileServiceRefusal::Changed);
     }
     let can_take_mode = matches!(
         entry_stat.entry_kind,
         FileEntryKind::RegularFile | FileEntryKind::Directory
     );
     if unix_mode.is_some() && !can_take_mode {
-        return CallServeOutcome::Refused(FileServiceRefusal::PermissionDenied);
+        return refused_write(FileServiceRefusal::PermissionDenied);
     }
-    let _commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
+    let commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
         Ok(permit) => permit,
-        Err(outcome) => return outcome,
+        Err(outcome) => return WriteCallOutcome::from_uncommitted(outcome),
     };
-    match set_verified_entry_attributes(
+    let outcome = match set_verified_entry_attributes(
         &change_target,
         &entry_stat.identity_key,
         unix_mode,
@@ -2071,6 +2140,11 @@ pub(crate) fn serve_set_attributes_call(
     ) {
         Ok(answer) => CallServeOutcome::Answered(answer),
         Err(refusal) => CallServeOutcome::Refused(refusal),
+    };
+    WriteCallOutcome {
+        outcome,
+        staging_path_to_delete_after_answer: None,
+        commit_permit: Some(commit_permit),
     }
 }
 

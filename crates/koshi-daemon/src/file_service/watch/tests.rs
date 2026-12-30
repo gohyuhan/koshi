@@ -11,9 +11,9 @@ use super::super::{create_call_server, serve_one_call, FileServiceCallServer};
 use super::*;
 use crate::file_service::tests::{connected_pair, path_names_of, read_answer_record};
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, EntryChangeKind, FileEntryKind,
-    FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
-    FolderWatchState,
+    read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime, EntryTimes,
+    FileEntryKind, FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
+    FolderWatchState, NumberedAnswer,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
@@ -462,10 +462,7 @@ fn when_the_watch_stream_ends_every_watch_leaves_the_registry() {
         0
     );
     assert_eq!(
-        locked_registry
-            .registry_state
-            .folder_names_by_watch_path
-            .len(),
+        lock_watch_paths(&locked_registry.registry_state.folder_names_by_watch_path).len(),
         0
     );
     assert_eq!(
@@ -585,9 +582,9 @@ fn a_folder_with_no_system_watch_does_not_keep_the_watch_of_the_folder_after_it(
     let root_directory = TempDir::new().expect("the root makes");
     let server = create_watch_test_server(128);
     let (watch_client, watch_thread) = start_watch_stream(&server);
-    list_folder_watch_number(&server, &path_names_of(root_directory.path(), &[]))
-        .expect("the watch number");
-    let watched_path = build_watch_path(&path_names_of(root_directory.path(), &[]));
+    let folder_names = path_names_of(root_directory.path(), &[]);
+    list_folder_watch_number(&server, &folder_names).expect("the watch number");
+    let watched_path = build_watch_path(&folder_names);
     let make_removed_watch = |watch_path: PathBuf| RemovedFolderWatch {
         folder_path_names: Vec::new(),
         watch_path,
@@ -595,6 +592,10 @@ fn a_folder_with_no_system_watch_does_not_keep_the_watch_of_the_folder_after_it(
     };
     {
         let mut locked_registry = server.watch_registry.lock_registry();
+        locked_registry
+            .registry_state
+            .remove_folder_watch(&folder_names)
+            .expect("the folder watch stands");
         unwatch_removed_folders(
             &mut locked_registry,
             &[
@@ -843,9 +844,6 @@ fn a_parent_watch_sees_a_watched_child_folder_change() {
         list_folder_watch_number(&server, &parent_names).expect("the parent number");
     let _child_number = list_folder_watch_number(&server, &child_names).expect("the child number");
     std::fs::rename(&child_path, parent_path.join("moved")).expect("the child renames");
-    #[cfg(target_os = "macos")]
-    let expected_change_kind = EntryChangeKind::Removed;
-    #[cfg(not(target_os = "macos"))]
     let expected_change_kind = EntryChangeKind::Renamed;
     let record = read_watch_record_until(
         &mut watch_client,
@@ -1368,4 +1366,402 @@ fn a_file_in_a_folder_with_no_watch_is_not_followed() {
         .follow_read_file(&path_names_of(directory.path(), &["log.txt"]));
     server.watch_registry.follow_read_file(&[]);
     assert!(server.watch_registry.followed_files.get().is_none());
+}
+
+/// The watch paths of the watched folders `folder_paths`, each with its path as its name.
+fn watch_paths_of(folder_paths: &[&str]) -> FolderNamesByWatchPath {
+    folder_paths
+        .iter()
+        .map(|folder_path| (PathBuf::from(folder_path), vec![folder_path.to_string()]))
+        .collect()
+}
+
+#[test]
+fn an_event_enters_the_queue_only_when_it_is_about_a_watched_folder() {
+    use notify::event::{CreateKind, RemoveKind};
+    let watched_folders = watch_paths_of(&["/top", "/top/a/b"]);
+    let created = EventKind::Create(CreateKind::File);
+    let removed = EventKind::Remove(RemoveKind::Any);
+    let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+    for (event_kind, event_path, is_expected) in [
+        (created, "/top/file", true),
+        (created, "/top/a/b/file", true),
+        (created, "/top/a", true),
+        (created, "/top", true),
+        // Folder `a` is not watched, and neither is a folder below `b`.
+        (created, "/top/a/file", false),
+        (renamed, "/top/a/file", false),
+        (created, "/top/a/b/c/file", false),
+        (created, "/other/file", false),
+        // A name that only starts like the one of a watched folder.
+        (renamed, "/top/a/bc", false),
+        (created, "/top/ab/file", false),
+        // The end of a path above a watched folder ends that folder too.
+        (created, "/", false),
+        (removed, "/", true),
+        (renamed, "/", true),
+    ] {
+        let event = Event::new(event_kind).add_path(PathBuf::from(event_path));
+        assert_eq!(
+            is_about_watched_folder(&watched_folders, &Ok(event)),
+            is_expected,
+            "{event_kind:?} {event_path}"
+        );
+    }
+    let rescan_event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+    assert!(is_about_watched_folder(&watched_folders, &Ok(rescan_event)));
+    assert!(is_about_watched_folder(
+        &watched_folders,
+        &Err(notify::Error::generic("the watch failed"))
+    ));
+}
+
+#[test]
+fn the_system_watch_of_a_folder_stays_until_no_folder_below_it_is_watched() {
+    let registry = watch::create_watch_registry_with_limit(16);
+    let mut locked_registry = registry.lock_registry();
+    let registry_state = &mut locked_registry.registry_state;
+    let [top_path, nested_path, deep_path, sibling_path] =
+        ["/top", "/top/a", "/top/a/b/c", "/top-other"].map(PathBuf::from);
+    *lock_watch_paths(&registry_state.folder_names_by_watch_path) =
+        watch_paths_of(&["/top", "/top/a", "/top/a/b/c", "/top-other"]);
+    let mut end_folders = |folder_paths: &[&PathBuf]| {
+        for folder_path in folder_paths {
+            lock_watch_paths(&registry_state.folder_names_by_watch_path).remove(*folder_path);
+        }
+        registry_state.take_ended_system_watches(folder_paths.iter().copied())
+    };
+
+    assert_eq!(end_folders(&[&top_path]), [] as [PathBuf; 0]);
+    assert_eq!(end_folders(&[&nested_path]), [] as [PathBuf; 0]);
+    assert_eq!(end_folders(&[&sibling_path]), [sibling_path]);
+    assert_eq!(
+        end_folders(&[&deep_path]),
+        [deep_path.clone(), nested_path.clone(), top_path.clone()]
+    );
+    assert_eq!(end_folders(&[&deep_path]), [deep_path]);
+}
+
+/// End the watch stream of `watch_client`.
+fn end_watch_stream(watch_client: TimedStreamSocket, watch_thread: std::thread::JoinHandle<()>) {
+    let _ = watch_client.shutdown_write();
+    drop(watch_client);
+    watch_thread.join().expect("the watch stream ends");
+}
+
+// Windows moves no folder while a folder below it is watched.
+#[cfg(unix)]
+#[test]
+fn a_moved_folder_ends_the_watch_of_each_watched_folder_below_it() {
+    let directory = TempDir::new().expect("the directory makes");
+    let nested_path = directory.path().join("moved").join("nested");
+    std::fs::create_dir_all(&nested_path).expect("the folders make");
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    list_folder_watch_number(&server, &path_names_of(directory.path(), &[]))
+        .expect("the top number");
+    let nested_names = path_names_of(&nested_path, &[]);
+    let nested_number =
+        list_folder_watch_number(&server, &nested_names).expect("the nested number");
+
+    std::fs::rename(
+        directory.path().join("moved"),
+        directory.path().join("elsewhere"),
+    )
+    .expect("the folder moves");
+
+    let ended_record =
+        read_watch_record_until(&mut watch_client, "the ended nested watch", |record| {
+            matches!(record, FileServiceWatchRecord::WatchEnded { .. })
+        });
+    assert_eq!(
+        ended_record,
+        FileServiceWatchRecord::WatchEnded {
+            watch_number: nested_number,
+            folder_path_names: nested_names,
+        }
+    );
+    end_watch_stream(watch_client, watch_thread);
+}
+
+#[test]
+fn a_folder_reports_its_changes_after_the_watch_of_the_folder_above_it_ended() {
+    let directory = TempDir::new().expect("the directory makes");
+    let nested_path = directory.path().join("nested");
+    std::fs::create_dir(&nested_path).expect("the folder makes");
+    let top_names = path_names_of(directory.path(), &[]);
+    let nested_names = path_names_of(&nested_path, &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    let top_number = list_folder_watch_number(&server, &top_names).expect("the top number");
+    let nested_number =
+        list_folder_watch_number(&server, &nested_names).expect("the nested number");
+
+    server
+        .watch_registry
+        .end_folder_watch(&server, &top_names, Some(top_number));
+    std::fs::write(directory.path().join("unseen.txt"), b"x").expect("the top file writes");
+    std::fs::write(nested_path.join("seen.txt"), b"x").expect("the nested file writes");
+
+    read_watch_record_until(
+        &mut watch_client,
+        "the nested file",
+        |record| match record {
+            FileServiceWatchRecord::EntryChanged {
+                watch_number,
+                entry_name,
+                ..
+            } => {
+                assert_eq!(*watch_number, nested_number, "{entry_name}");
+                entry_name == "seen.txt"
+            }
+            _ => false,
+        },
+    );
+    end_watch_stream(watch_client, watch_thread);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_opened_below_a_watched_folder_starts_no_new_event_stream() {
+    let directory = TempDir::new().expect("the directory makes");
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    list_folder_watch_number(&server, &path_names_of(directory.path(), &[]))
+        .expect("the top number");
+    let mut find_event_thread_after_write = |file_name: &str| {
+        std::fs::write(directory.path().join(file_name), b"x").expect("the file writes");
+        read_watch_record_until(&mut watch_client, "the file", |record| {
+            matches!(
+                record,
+                FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == file_name
+            )
+        });
+        let locked_registry = server.watch_registry.lock_registry();
+        let last_event_thread = *locked_registry
+            .last_event_thread
+            .lock()
+            .expect("the event thread lock");
+        last_event_thread.expect("an event arrived")
+    };
+    let first_event_thread = find_event_thread_after_write("before.txt");
+
+    for folder_number in 0..40 {
+        let nested_path = directory.path().join(format!("f{folder_number}/nested"));
+        std::fs::create_dir_all(&nested_path).expect("the folder makes");
+        list_folder_watch_number(&server, &path_names_of(&nested_path, &[]))
+            .expect("the nested number");
+    }
+
+    assert_eq!(
+        find_event_thread_after_write("after.txt"),
+        first_event_thread
+    );
+    end_watch_stream(watch_client, watch_thread);
+}
+
+#[test]
+fn a_busy_folder_that_nobody_opened_loses_no_change_of_an_open_folder() {
+    const FILE_COUNT: usize = MAX_RAW_EVENT_COUNT + 1000;
+    let directory = TempDir::new().expect("the directory makes");
+    let source_path = directory.path().join("src");
+    let build_path = directory.path().join("target").join("debug");
+    std::fs::create_dir(&source_path).expect("the source folder makes");
+    std::fs::create_dir_all(&build_path).expect("the build folder makes");
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    for folder_path in [directory.path(), &source_path] {
+        list_folder_watch_number(&server, &path_names_of(folder_path, &[]))
+            .expect("the watch number");
+    }
+
+    for file_number in 0..FILE_COUNT {
+        std::fs::write(build_path.join(format!("{file_number}.o")), b"x")
+            .expect("the build file writes");
+    }
+    std::fs::write(source_path.join("main.rs"), b"x").expect("the source file writes");
+
+    read_watch_record_until(&mut watch_client, "the source file", |record| {
+        assert_ne!(record, &FileServiceWatchRecord::WatchesLost);
+        matches!(
+            record,
+            FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == "main.rs"
+        )
+    });
+    end_watch_stream(watch_client, watch_thread);
+}
+
+/// The time of the first and of the last batch of folder watches, as folders open
+/// one after the other below an open folder. Run it with
+/// `cargo test --release -p koshi-daemon -- --ignored --nocapture opens_160_folders`.
+#[test]
+#[ignore = "release performance benchmark"]
+fn opens_160_folders_below_an_open_folder() {
+    const BATCH_FOLDER_COUNT: u32 = 20;
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_paths: Vec<PathBuf> = (0..160)
+        .map(|folder_number| directory.path().join(format!("f{folder_number}")))
+        .collect();
+    for folder_path in &folder_paths {
+        std::fs::create_dir(folder_path).expect("the folder makes");
+    }
+    let server = create_watch_test_server(4096);
+    let (watch_client, watch_thread) = start_watch_stream(&server);
+    list_folder_watch_number(&server, &path_names_of(directory.path(), &[]))
+        .expect("the top number");
+    for (batch_number, batch_paths) in folder_paths.chunks(BATCH_FOLDER_COUNT as usize).enumerate()
+    {
+        let batch_start = Instant::now();
+        for folder_path in batch_paths {
+            list_folder_watch_number(&server, &path_names_of(folder_path, &[]))
+                .expect("the watch number");
+        }
+        println!(
+            "batch {batch_number}: {:?} for each folder",
+            batch_start.elapsed() / BATCH_FOLDER_COUNT
+        );
+    }
+    end_watch_stream(watch_client, watch_thread);
+}
+
+/// The attributes of the entry at `path_names` now.
+fn read_attributes_now(path_names: &[String]) -> FileServiceAttributes {
+    super::super::read_entry_attributes(path_names)
+        .expect("the attributes read")
+        .1
+}
+
+#[test]
+fn a_change_of_a_file_waits_for_the_end_of_a_running_commit_of_the_file() {
+    let directory = TempDir::new().expect("the directory makes");
+    let [saved_folder, other_folder] = ["saved", "other"].map(|folder_name| {
+        let folder_path = directory.path().join(folder_name);
+        std::fs::create_dir(&folder_path).expect("the folder makes");
+        folder_path
+    });
+    let saved_path = saved_folder.join("notes.txt");
+    std::fs::write(&saved_path, b"old").expect("the file writes");
+    let saved_names = path_names_of(&saved_path, &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    for folder_path in [directory.path(), &saved_folder, &other_folder] {
+        list_folder_watch_number(&server, &path_names_of(folder_path, &[]))
+            .expect("the watch number");
+    }
+    let commit_permit = server
+        .write_context
+        .commit_gate
+        .start_commit(&[read_attributes_now(&saved_names).entry_identity_key])
+        .expect("the gate is open");
+
+    std::fs::write(&saved_path, b"half").expect("the half file writes");
+    for round_number in 0..3 {
+        let other_name = format!("theirs{round_number}.txt");
+        std::fs::write(other_folder.join(&other_name), b"x").expect("the other file writes");
+        read_watch_record_until(&mut watch_client, "the other file", |record| {
+            let FileServiceWatchRecord::EntryChanged { entry_name, .. } = record else {
+                return false;
+            };
+            assert_ne!(entry_name, "notes.txt");
+            *entry_name == other_name
+        });
+    }
+    std::fs::write(&saved_path, b"whole file").expect("the whole file writes");
+    let whole_file_attributes = read_attributes_now(&saved_names);
+    server.last_answer_number.store(7, Ordering::SeqCst);
+    drop(commit_permit);
+
+    let file_record = read_watch_record_until(&mut watch_client, "the saved file", |record| {
+        matches!(
+            record,
+            FileServiceWatchRecord::EntryChanged { entry_name, .. } if entry_name == "notes.txt"
+        )
+    });
+    let FileServiceWatchRecord::EntryChanged {
+        attributes,
+        last_answer_number,
+        ..
+    } = file_record
+    else {
+        panic!("the record is {file_record:?}");
+    };
+    assert_eq!(attributes, Some(whole_file_attributes));
+    assert_eq!(last_answer_number, 7);
+    end_watch_stream(watch_client, watch_thread);
+}
+
+#[test]
+fn each_record_of_a_file_with_new_attributes_names_the_answer_that_gave_them() {
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"text").expect("the file writes");
+    let file_names = path_names_of(&file_path, &[]);
+    let server = create_watch_test_server(128);
+    let (mut watch_client, watch_thread) = start_watch_stream(&server);
+    list_folder_watch_number(&server, &path_names_of(directory.path(), &[]))
+        .expect("the watch number");
+    let record_reader = std::thread::spawn(move || {
+        let mut file_records = Vec::new();
+        read_watch_record_until(&mut watch_client, "the end file", |record| {
+            let FileServiceWatchRecord::EntryChanged {
+                entry_name,
+                attributes: Some(attributes),
+                last_answer_number,
+                ..
+            } = record
+            else {
+                return false;
+            };
+            if entry_name == "notes.txt" {
+                file_records.push((attributes.file_version.clone(), *last_answer_number));
+            }
+            entry_name == "end.txt"
+        });
+        (watch_client, file_records)
+    });
+
+    let mut answer_number_by_version =
+        HashMap::from([(read_attributes_now(&file_names).file_version, 0)]);
+    for change_number in 0..200_i64 {
+        let (mut client_end, server_end) = connected_pair();
+        let served_server = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || serve_one_call(&served_server, server_end));
+        write_file_service_record(
+            &mut client_end,
+            &FileServiceCall::SetAttributes {
+                path_names: file_names.clone(),
+                known_version: None,
+                unix_mode: cfg!(unix).then_some(if change_number % 2 == 0 { 0o600 } else { 0o640 }),
+                entry_times: EntryTimes {
+                    accessed_time: None,
+                    modified_time: Some(EntryTime::UnixNanoseconds(
+                        1_700_000_000_000_000_000 + change_number * 1_000_000_000,
+                    )),
+                },
+            },
+        )
+        .expect("the call writes");
+        let _ = client_end.shutdown_write();
+        let numbered_answer: NumberedAnswer =
+            read_file_service_record(&mut client_end).expect("the answer reads");
+        server_thread.join().expect("the call ends");
+        let FileServiceAnswer::AttributesSet { attributes, .. } = numbered_answer.answer else {
+            panic!("the answer is {:?}", numbered_answer.answer);
+        };
+        answer_number_by_version.insert(attributes.file_version, numbered_answer.answer_number);
+    }
+    std::fs::write(directory.path().join("end.txt"), b"x").expect("the end file writes");
+
+    let (watch_client, file_records) = record_reader.join().expect("the reader ends");
+    assert!(!file_records.is_empty());
+    for (file_version, last_answer_number) in file_records {
+        let answer_number = answer_number_by_version
+            .get(&file_version)
+            .unwrap_or_else(|| panic!("no answer gave the version {file_version}"));
+        assert!(
+            last_answer_number >= *answer_number,
+            "{last_answer_number} is before {answer_number}"
+        );
+    }
+    end_watch_stream(watch_client, watch_thread);
 }

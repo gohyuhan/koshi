@@ -187,6 +187,9 @@ struct FakeDeskChanges {
     create_refusal: Mutex<Option<FileServiceRefusal>>,
     /// Why each attribute change is refused. `None` while each one takes place.
     attributes_refusal: Mutex<Option<FileServiceRefusal>>,
+    /// The version that each attribute change gives. `None` while it is
+    /// `version-2`.
+    attributes_version: Mutex<Option<String>>,
     /// The version that each attribute change names.
     attributes_known_versions: Mutex<Vec<Option<String>>>,
     /// The folder of each listing call, and whether the call asks for its
@@ -732,7 +735,8 @@ fn serve_fake_desk_connection(
                             ..
                         } => {
                             call_file_changes.hold_change();
-                            lock(&call_file_changes.attributes_known_versions).push(known_version);
+                            lock(&call_file_changes.attributes_known_versions)
+                                .push(known_version.clone());
                             let attributes_refusal =
                                 lock(&call_file_changes.attributes_refusal).clone();
                             let answer = match attributes_refusal {
@@ -740,9 +744,17 @@ fn serve_fake_desk_connection(
                                 None => FileServiceAnswer::AttributesSet {
                                     attributes: FileServiceAttributes {
                                         unix_mode: unix_mode.unwrap_or(0o644),
-                                        ..make_file_attributes("version-2", 4, "")
+                                        ..make_file_attributes(
+                                            lock(&call_file_changes.attributes_version)
+                                                .as_deref()
+                                                .unwrap_or("version-2"),
+                                            4,
+                                            "",
+                                        )
                                     },
-                                    replaced_version: Some("version-1".to_string()),
+                                    replaced_version: Some(
+                                        known_version.unwrap_or_else(|| "version-1".to_string()),
+                                    ),
                                 },
                             };
                             write_answer_record(&mut stream_socket, answer);
@@ -5140,6 +5152,101 @@ fn a_change_of_another_person_during_an_own_change_of_the_name_reaches_the_apps_
         make_file_attributes("version-3", 9, "")
     );
     folder.close();
+}
+
+/// The changes that reach the apps after `own_change` of `notes.txt` at `version-1`,
+/// which sets its mode, during which desk reported that the file got
+/// `reported_attributes`. The mode change gives the file `version-3`.
+fn list_changes_after_own_mode_change(
+    own_change: impl FnOnce(&SessionFolder) -> Result<(), SessionFolderError> + Send,
+    reported_attributes: FileServiceAttributes,
+) -> Vec<(String, SessionMachineChangeKind)> {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    *lock(&fake_desk.file_changes.attributes_version) = Some("version-3".to_string());
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    run_during_change(
+        &fake_desk,
+        || own_change(&folder),
+        || {
+            take_watch_records(
+                &folder,
+                vec![make_name_record(
+                    "notes.txt",
+                    EntryChangeKind::ContentChanged,
+                    Some(reported_attributes),
+                )],
+            );
+            assert_eq!(take_reported_changes(&folder), []);
+        },
+    )
+    .expect("the change takes place");
+    let reported_changes = take_reported_changes(&folder);
+    folder.close();
+    reported_changes
+}
+
+#[test]
+fn the_version_between_the_save_and_the_mode_change_of_one_edit_is_no_change_for_the_apps() {
+    let send_edit = |folder: &SessionFolder| {
+        let path_names = vec!["notes.txt".to_string()];
+        assign_root_entry_id(folder, "notes.txt");
+        store_outbox_edit(
+            folder,
+            &path_names,
+            1,
+            b"X",
+            &OutboxEntryState::WaitingToSend,
+        );
+        store_outbox_mode(folder, &path_names);
+        let entry_number = folder.list_outbox_entries()[0].entry_number;
+        send_one_outbox_entry(&folder.shared, entry_number)
+    };
+    for (reported_version, expected_changes) in [
+        ("version-2", vec![]),
+        ("version-3", vec![]),
+        (
+            "their-version",
+            vec![(
+                "notes.txt".to_string(),
+                SessionMachineChangeKind::ContentChanged,
+            )],
+        ),
+    ] {
+        assert_eq!(
+            list_changes_after_own_mode_change(
+                send_edit,
+                make_file_attributes(reported_version, 4, "")
+            ),
+            expected_changes,
+            "{reported_version}"
+        );
+    }
+}
+
+#[test]
+fn a_mode_change_that_desk_reports_before_its_answer_is_no_change_for_the_apps() {
+    let set_mode = |folder: &SessionFolder| {
+        let entry_id = assign_root_entry_id(folder, "notes.txt");
+        folder
+            .set_attributes(entry_id, Some(0o600), EntryTimes::default(), None)
+            .map(|_| ())
+    };
+    let own_attributes = FileServiceAttributes {
+        unix_mode: 0o600,
+        ..make_file_attributes("version-3", 4, "")
+    };
+    assert_eq!(
+        list_changes_after_own_mode_change(set_mode, own_attributes),
+        []
+    );
+    assert_eq!(
+        list_changes_after_own_mode_change(set_mode, make_file_attributes("their-version", 9, "")),
+        [(
+            "notes.txt".to_string(),
+            SessionMachineChangeKind::ContentChanged
+        )]
+    );
 }
 
 #[test]

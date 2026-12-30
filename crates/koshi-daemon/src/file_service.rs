@@ -301,21 +301,7 @@ fn dispatch_call(
                 *entry_times,
                 stream_socket,
             );
-            let write_result = match write_outcome.outcome {
-                write::CallServeOutcome::Answered(answer) => {
-                    write_answer(server, stream_socket, answer)
-                }
-                write::CallServeOutcome::Refused(refusal) => write_answer(
-                    server,
-                    stream_socket,
-                    FileServiceAnswer::Refused { refusal },
-                ),
-                write::CallServeOutcome::StreamEnded => Ok(()),
-            };
-            if let Some(staging_path) = &write_outcome.staging_path_to_delete_after_answer {
-                let _ = std::fs::remove_file(staging_path);
-            }
-            write_result
+            serve_write_outcome(server, write_outcome, stream_socket)
         }
         FileServiceCall::CreateFile {
             path_names,
@@ -347,7 +333,7 @@ fn dispatch_call(
             known_version,
             unix_mode,
             entry_times,
-        } => serve_name_change_outcome(
+        } => serve_write_outcome(
             server,
             write::serve_set_attributes_call(
                 &server.write_context,
@@ -397,6 +383,29 @@ fn dispatch_call(
     }
 }
 
+/// Number the answer of one write call outcome, end its commit, write the answer,
+/// and delete the staging file of the outcome.
+fn serve_write_outcome(
+    server: &FileServiceCallServer,
+    write_outcome: write::WriteCallOutcome,
+    stream_socket: &mut StreamSocket,
+) -> Result<(), FileServiceRefusal> {
+    let answer = match write_outcome.outcome {
+        write::CallServeOutcome::Answered(answer) => Some(answer),
+        write::CallServeOutcome::Refused(refusal) => Some(FileServiceAnswer::Refused { refusal }),
+        write::CallServeOutcome::StreamEnded => None,
+    };
+    let numbered_answer = answer.map(|answer| number_answer(server, answer));
+    drop(write_outcome.commit_permit);
+    let write_result = numbered_answer.map_or(Ok(()), |numbered_answer| {
+        write_numbered_answer(stream_socket, &numbered_answer)
+    });
+    if let Some(staging_path) = &write_outcome.staging_path_to_delete_after_answer {
+        let _ = std::fs::remove_file(staging_path);
+    }
+    write_result
+}
+
 /// Write the answer of one name-change call outcome.
 fn serve_name_change_outcome(
     server: &FileServiceCallServer,
@@ -410,19 +419,30 @@ fn serve_name_change_outcome(
     }
 }
 
-/// Write one answer record with the next answer number of the connection. A
-/// write failure reads as an `IoError` refusal: the stream is ending either
-/// way.
+/// Give `answer` the next answer number of the connection.
+fn number_answer(server: &FileServiceCallServer, answer: FileServiceAnswer) -> NumberedAnswer {
+    NumberedAnswer {
+        answer_number: server.last_answer_number.fetch_add(1, Ordering::SeqCst) + 1,
+        answer,
+    }
+}
+
+/// Write one answer record with the next answer number of the connection.
 fn write_answer(
     server: &FileServiceCallServer,
     stream_socket: &mut StreamSocket,
     answer: FileServiceAnswer,
 ) -> Result<(), FileServiceRefusal> {
-    let numbered_answer = NumberedAnswer {
-        answer_number: server.last_answer_number.fetch_add(1, Ordering::SeqCst) + 1,
-        answer,
-    };
-    write_file_service_record(stream_socket, &numbered_answer).map_err(|write_error| {
+    write_numbered_answer(stream_socket, &number_answer(server, answer))
+}
+
+/// Write one answer record. A write failure reads as an `IoError` refusal: the
+/// stream is ending either way.
+fn write_numbered_answer(
+    stream_socket: &mut StreamSocket,
+    numbered_answer: &NumberedAnswer,
+) -> Result<(), FileServiceRefusal> {
+    write_file_service_record(stream_socket, numbered_answer).map_err(|write_error| {
         FileServiceRefusal::IoError {
             error_detail: write_error.to_string(),
         }

@@ -2140,10 +2140,11 @@ fn send_reported_change(shared: &SharedSessionFolder, reported_change: ReportedC
     change_events.note_reported_change(change, file_version, has_unsent_edit);
 }
 
-/// A change of the viewer's own that runs and gives names an entry or takes one
-/// from them. Dropping it ends the change: the watch records that arrived about
-/// those names meanwhile are applied, and each change that is not the viewer's own
-/// goes to the change events. The thread that drops it holds no lock of the folder.
+/// A change of the viewer's own that runs and gives names an entry, takes one from
+/// them, or sets the mode or the times of the entry that they name. Dropping it
+/// ends the change: the watch records that arrived about those names meanwhile are
+/// applied, and each change that is not the viewer's own goes to the change events.
+/// The thread that drops it holds no lock of the folder.
 struct OwnNameChange {
     shared: Arc<SharedSessionFolder>,
     paths: Vec<Vec<String>>,
@@ -3283,6 +3284,7 @@ impl SessionFolder {
                 }
                 ChangeRoute::Desk(live_connection) => live_connection,
             };
+            let _own_name_change = OwnNameChange::begin(&self.shared, vec![path_names.clone()]);
             let started = lock(&self.shared.kept_entries).read_stamp();
             let outbox_reservation = self
                 .shared
@@ -7392,6 +7394,11 @@ fn send_one_outbox_entry(
     );
     match write_result {
         Ok(attributes) => {
+            lock(&shared.change_events).note_saved_edit(
+                &path_names,
+                &attributes.file_version,
+                false,
+            );
             let written_file = AnsweredFile {
                 attributes,
                 connection_generation,

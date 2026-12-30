@@ -521,6 +521,7 @@ fn a_transport_failure_dials_again_by_itself_while_the_attach_link_stands() {
         vec![],
         "a retry that fails again posts no second notice"
     );
+    end_test_worker(&job_sender);
 }
 
 #[test]
