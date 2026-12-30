@@ -10321,12 +10321,13 @@ fn a_certificate_that_cannot_be_read_refuses_the_open_and_names_the_address() {
 
 #[test]
 fn a_record_that_cannot_be_written_gives_the_port_back() {
-    // A folder stands where the remote access record goes.
+    // A folder stands where the remote access record goes. It is empty: the write
+    // takes the right to enter it away, so nothing could be deleted in it.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let remote_access_record_path =
         RemoteAccessRecord::resolve_remote_access_record_path(&data_directory);
-    std::fs::create_dir_all(remote_access_record_path.join("held"))
+    std::fs::create_dir_all(&remote_access_record_path)
         .expect("the folder in the record's place is made");
     let record_write_error = write_remote_access_record_if_absent(&data_directory)
         .expect_err("the record cannot be written");
