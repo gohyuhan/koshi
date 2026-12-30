@@ -112,14 +112,12 @@ fn connection_change_forgets_the_last_session_clipboard_copy() {
 }
 
 #[test]
-fn reset_keeps_the_last_session_clipboard_copy_and_drop_forgets_it() {
+fn a_withdrawal_keeps_the_last_session_clipboard_copy_and_drop_forgets_it() {
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
     clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
 
-    let (request_sender, _request_receiver) = mpsc::channel();
-    let mut uplink = build_test_uplink(request_sender);
-    clipboard_read_requests.reset_clipboard_reads(&mut uplink, &mut client);
+    clipboard_read_requests.withdraw_unlisted_clipboard_reads(&mut client, &[]);
     assert_eq!(
         clipboard_read_requests.last_session_copy,
         Some(SessionCopy::from_copied_text("hi"))
@@ -611,17 +609,23 @@ fn revoked_permission_refuses_pending_requests_and_resync_does_too() {
             is_read_started: true,
         },
     );
-    clipboard_read_requests.reset_clipboard_reads(&mut uplink, &mut client);
-    assert_eq!(
-        expect_clipboard_read_answer(&request_receiver),
-        (
-            12,
-            ClipboardReadOutcome::Refused {
-                refusal: ClipboardReadRefusal::Denied
-            }
-        )
+    clipboard_read_requests.withdraw_unlisted_clipboard_reads(
+        &mut client,
+        &[ViewerRequest::ClipboardRead {
+            clipboard_read_request_id: 12,
+        }],
+    );
+    assert!(clipboard_read_requests
+        .pending_by_request_id
+        .contains_key(&12));
+    clipboard_read_requests.withdraw_unlisted_clipboard_reads(
+        &mut client,
+        &[ViewerRequest::ForwardStart {
+            forward_start_request_id: 12,
+        }],
     );
     assert!(clipboard_read_requests.pending_by_request_id.is_empty());
+    assert!(request_receiver.try_recv().is_err());
 }
 
 #[test]

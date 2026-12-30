@@ -35,7 +35,7 @@ const CLI_ONLY: [&str; 12] = [
 ];
 
 /// The viewer-local actions: each resolves to [`DispatchPlan::ClientAction`].
-const CLIENT_ACTIONS: [&str; 54] = [
+const CLIENT_ACTIONS: [&str; 56] = [
     "begin-pane-placement",
     "select-pane-target-left",
     "select-pane-target-down",
@@ -84,6 +84,8 @@ const CLIENT_ACTIONS: [&str; 54] = [
     "paste-pasted-text",
     "stop-file-upload",
     "upload-clipboard-image",
+    "send-enter",
+    "cancel-enter",
     "toggle-keybinding-hint-popup",
     "close-keybinding-hint-popup",
     "scroll-keybinding-hint-popup-up",
@@ -102,7 +104,7 @@ fn build_new_pane_args() -> NewPaneArgs {
     NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: CLIENT_SPLIT_DIRECTION,
         },
         working_directory: None,
@@ -124,7 +126,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Left,
                 },
                 working_directory: None,
@@ -137,7 +139,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Down,
                 },
                 working_directory: None,
@@ -150,7 +152,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Up,
                 },
                 working_directory: None,
@@ -163,7 +165,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Right,
                 },
                 working_directory: None,
@@ -176,7 +178,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Stacked {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                 },
                 working_directory: None,
                 spawn_spec: None,
@@ -306,10 +308,7 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
         ("toggle-pane-floating", Command::TogglePaneFloating),
         (
             "dock-floating-pane",
-            Command::DockFloatingPane(DockFloatingPaneArgs {
-                pane_id: None,
-                placement_target: None,
-            }),
+            Command::DockFloatingPane(DockFloatingPaneArgs::default()),
         ),
         (
             "pin-pane",

@@ -40,6 +40,7 @@ pub mod config_command;
 pub mod doctor;
 
 /// Reading a yes-or-no answer from the terminal koshi was typed in.
+mod command_end;
 mod prompt;
 
 /// The offline keymap view served by the `koshi keys` queries: the user's
@@ -54,10 +55,6 @@ pub mod output;
 
 /// Process-level session commands that work without an attached pane.
 pub mod session_control;
-
-/// Ending one session for `kill-session`: `Quit` first, then the operating
-/// system for a session process that keeps running.
-pub mod session_end;
 
 /// The `koshi download` and `koshi upload` commands: copy files between
 /// this machine and a session's machine.
@@ -97,5 +94,5 @@ pub mod targeting;
 /// koshi program on disk.
 pub mod updater;
 
-/// Which koshi build is running: this program, and each koshi server.
+/// The build of this koshi program.
 pub mod version;

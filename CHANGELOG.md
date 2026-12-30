@@ -8,10 +8,27 @@ Notable user-facing changes are recorded here.
 - `koshi join --invite` takes that code on the other machine, saves the server under its host name, and opens its sessions. Nobody copies an address, a certificate fingerprint or a secret.
 - **`koshi join` replaces `koshi attach`.** It takes the same session and the same `--remote`.
 - **`koshi invite` replaces `koshi share`.** `koshi invite --list` and `koshi invite --revoke` replace `koshi share list` and `koshi share revoke`. `koshi share grant`, `koshi share open`, `koshi remote new`, `koshi remote set-secret`, `KOSHI_REMOTE_SECRET`, `--certificate-fingerprint` and `--save-as` are gone. Access that you gave before stays, and saved servers keep working.
+- `koshi invite --tailscale` lets one device of your tailnet in with no code, and `koshi join --remote <device>` on that device takes it.
+- **Session folder:** the files of a saved server show at `~/koshi/<server>` on Linux and macOS, and every app opens and saves them there. Ctrl+click on a path in a pane, or `koshi folder <server>`, mounts it. Files that you read before open while the server is away, and saves wait on your machine until it is back. When both sides changed a file, a card asks and no version is lost. Linux needs the `fuse3` package. [config-docs/cli.md](config-docs/cli.md#the-session-folder) states the limits, such as file locks.
+- **Port forwards:** `koshi forward -L` and `-R` carry ports, Unix sockets and named pipes between your machine and a server, from a shell or from a pane. Open connections outlive a dropped link and an update. With `auto-forward-ports #true`, each port that a program in a pane listens on is forwarded to your machine by itself.
+- **`koshi open`** in a pane opens links and files on the machine you sit at, and `xdg-open` and `open` in a pane do the same for links. A harmful link is refused, and one that can hide where it goes asks first.
+- **`koshi paste`**, `OSC 52` and the clipboard tools `pbpaste`, `wl-paste`, `xclip` and `xsel` in a pane read your clipboard after you choose `Allow once`. Copies that a program makes reach it with `pane-clipboard-writes`, and `allow-clipboard-writes #false` refuses them for one server.
+- `git`, `ssh` and `ssh-add` in a pane can use the ssh agent of the machine you sit at. The first use asks, and `koshi forward ssh-agent` shares it while the command runs.
+- The first join to a server asks whether it may act on your machine. Nothing above that acts on it works before you allow it.
+- Desktop notifications of a program in a pane reach the terminal app you sit at, with `system-notifications #true`.
+- `--remote <server>` works with every listing, `inspect`, `detach`, `kill-session`, `server-version` and the pane, tab and input commands, in one request.
 - A saved server holds up to 16 addresses, such as a home address and a VPN address. Each connection tries them until one answers, and an attached terminal reconnects through whichever address works.
+- A dropped link dials until you quit, and at once when your network comes back. What you typed in the meantime is sent once, in order, when it is 30 seconds old or less.
+- The tab bar names the machine of a remote session, and a card warns before your access ends.
+- Commands from a shell reach a session that no terminal shows: `new-tab`, `new-pane` and `run` work there.
+- The router starts again by itself after a crash, and the sessions stay reachable. A router that restarts into a new koshi on a busy machine no longer ends.
+- Messages name the cause and the machine: a session that ended, a server that runs an older koshi, a port in use on the other end, and a missing `fuse3`. `koshi doctor` checks for `fuse3` on Linux.
+- On Windows, Ctrl+C ends a program in a pane of a session that runs in the background.
+- Panes no longer get the `TMUX`, `STY` or `ZELLIJ` variables of the multiplexer that koshi was started in.
+- A download goes to `~/Downloads` when a Linux account names no download folder, and koshi makes that folder when it is missing.
 - Typed text shows at once on a slow link to another machine, before the session answers. It is underlined while it waits, and a password typed at a prompt that hides it is not drawn. `local-echo` in `koshi.kdl` turns it off or keeps it always on.
 - A terminal attached to another machine continues in the new koshi after an update, as the same client, when the old one can no longer connect.
-- **Before you update from v0.7.0:** close the terminals that are attached to another machine. The update converts the saved servers, and a v0.7.0 terminal that is still open cannot reconnect after its connection drops. The session keeps running: attach again once both machines run v0.8.0.
+- **When you update from v0.7.0:** update the machine that runs your sessions first, then the machine you sit at. A v0.7.0 terminal that is attached to another machine ends when its connection drops, and its session keeps running. Run the `koshi attach` command that it prints to open the session again.
 
 ## v0.7.0
 

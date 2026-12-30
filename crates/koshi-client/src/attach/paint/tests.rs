@@ -421,6 +421,8 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
             typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }

@@ -2,6 +2,7 @@
 //! connection they currently open streams on, and the accept threads
 //! that turn each accepted connection into one stream.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -108,7 +109,7 @@ impl std::fmt::Display for StartForwardError {
             }
             StartForwardError::ListenPortLocked { port } => write!(
                 formatter,
-                "another koshi forward on this machine listens on localhost:{port}"
+                "another koshi forward listens on localhost:{port}"
             ),
             StartForwardError::PortLockFailed { port, failure_text } => write!(
                 formatter,
@@ -304,6 +305,21 @@ impl ActiveForwardListeners {
             .collect()
     }
 
+    /// Whether `localhost:<port>` on this machine reaches a `ViewerListen`
+    /// forward of this set, registered or not.
+    #[must_use]
+    pub fn is_localhost_port_held(&self, port: u16) -> bool {
+        self.list_viewer_listen_ends()
+            .iter()
+            .any(|held_listen_end| match held_listen_end {
+                ForwardListenEnd::Tcp {
+                    bind_address,
+                    port: held_port,
+                } => *held_port == port && is_localhost_bind(bind_address.as_deref()),
+                ForwardListenEnd::UnixSocket { .. } | ForwardListenEnd::NamedPipe { .. } => false,
+            })
+    }
+
     /// Stop holding every `ViewerListen` forward whose bound listen end
     /// equals `listen_end`, and return once their accept threads closed
     /// their sockets. Returns the record ids those forwards held on the
@@ -392,6 +408,27 @@ impl ActiveForwardListeners {
         }
     }
 
+    /// End every forward this set holds on this machine, with no round trip to
+    /// the router: every stream of the holder's current connection that belongs
+    /// to one resets, the router opens no new stream for one, and every accept
+    /// thread closed its socket when this returns. Returns one item per
+    /// forward: its record id on that connection, or `None` for a forward not
+    /// registered on it.
+    pub fn end_every_forward(&mut self) -> Vec<Option<u64>> {
+        let ended_forward_ids: Vec<Option<u64>> = self
+            .listeners
+            .iter()
+            .map(|listener| listener.get_forward_id())
+            .collect();
+        if let Some(engine) = self.holder.current_engine() {
+            for ended_forward_id in ended_forward_ids.iter().flatten() {
+                engine.end_held_forward(*ended_forward_id);
+            }
+        }
+        self.close_all_listeners();
+        ended_forward_ids
+    }
+
     /// Stop holding every forward, and return once every accept thread
     /// closed its socket and every port lock is let go.
     pub fn close_all_listeners(&mut self) {
@@ -403,6 +440,20 @@ impl ActiveForwardListeners {
             listener.signal.wait_until_accept_threads_left();
             listener.release_port_lock();
         }
+    }
+}
+
+/// Whether a TCP listener on `bind_address` takes the connections to
+/// `localhost`: no address, `*`, `localhost`, `127.0.0.1`, `::1`, `0.0.0.0` and
+/// `::` do.
+fn is_localhost_bind(bind_address: Option<&str>) -> bool {
+    match bind_address {
+        None | Some("*" | "localhost") => true,
+        Some(address_text) => address_text.parse::<IpAddr>().is_ok_and(|ip_address| {
+            ip_address.is_unspecified()
+                || ip_address == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                || ip_address == IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }),
     }
 }
 

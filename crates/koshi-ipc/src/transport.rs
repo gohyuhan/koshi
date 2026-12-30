@@ -2369,6 +2369,34 @@ pub fn build_frame_halves(
     )
 }
 
+/// A reading half that counts the reads that gave bytes.
+struct CountedReader {
+    /// The half that reads.
+    reader_half: Box<dyn DeadlinedRead>,
+    /// How many reads gave bytes.
+    received_read_count: Arc<AtomicU64>,
+}
+
+impl Read for CountedReader {
+    fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
+        let read_byte_count = self.reader_half.read(read_buffer)?;
+        if read_byte_count > 0 {
+            self.received_read_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(read_byte_count)
+    }
+}
+
+impl Deadlined for CountedReader {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.reader_half.set_deadline(deadline);
+    }
+
+    fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+        self.reader_half.set_idle_timeout(idle_timeout);
+    }
+}
+
 /// The reading half of a split [`Connection`]. Sends nothing.
 pub struct FrameReader {
     reader_half: Box<dyn DeadlinedRead>,
@@ -2405,6 +2433,20 @@ impl FrameReader {
     /// seconds ends the read.
     pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         self.reader_half.set_idle_timeout(idle_timeout);
+    }
+
+    /// Add 1 to `received_read_count` for each read of this half that gives
+    /// bytes, from here on. A frame that arrives in parts counts once or more
+    /// for each part.
+    #[must_use]
+    pub fn count_received_reads(self, received_read_count: Arc<AtomicU64>) -> Self {
+        FrameReader {
+            reader_half: Box::new(CountedReader {
+                reader_half: self.reader_half,
+                received_read_count,
+            }),
+            ..self
+        }
     }
 
     /// Read past every keepalive frame from here on: a binary frame with an

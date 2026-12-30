@@ -150,11 +150,38 @@ pub enum SessionFolderEvent {
         /// The file's path on the server.
         path_names: Vec<String>,
     },
+    /// The server did not delete a file that this machine deleted, and the folder
+    /// shows the file again.
+    DeletionRefused {
+        /// The file's path on the server.
+        path_names: Vec<String>,
+        /// Why, such as `no write permission`.
+        reason_text: String,
+    },
+    /// A program of this machine listed a folder with entries that this machine
+    /// cannot show. A mounted folder names each of its folders once.
+    NamesHidden {
+        /// The names.
+        hidden_names: HiddenNames,
+    },
     /// The server refused this machine's grant, and the folder unmounted.
     GrantEnded {
         /// How many edits stay in the outbox.
         waiting_edit_count: usize,
     },
+}
+
+/// The entries of one folder of the server that the viewer's machine cannot
+/// show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenNames {
+    /// The path of the folder on the server, such as `/home/user/proj`.
+    pub folder_path: String,
+    /// How many entries this machine cannot show. At least 1.
+    pub hidden_name_count: usize,
+    /// The first of those names, at most 3, with U+FFFD for the parts that are
+    /// not valid text.
+    pub first_hidden_names: Vec<String>,
 }
 
 /// One edit that waits in the outbox of a session folder.
@@ -180,6 +207,9 @@ pub enum WaitingEditState {
     /// The router sends the edit once a person answers
     /// [`Send`](WaitingEditAnswer::Send).
     NeedsChoice,
+    /// The file is deleted on this machine. The router deletes the server's file
+    /// once a person answers [`Send`](WaitingEditAnswer::Send).
+    DeletionNeedsChoice,
     /// The server's file changed since the edit started.
     ChangedOnServer {
         /// The file name [`SaveCopy`](WaitingEditAnswer::SaveCopy) gives this
@@ -205,8 +235,8 @@ pub enum WaitingEditState {
 /// A person's answer to a waiting edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaitingEditAnswer {
-    /// Send the edit. Applies to `NeedsChoice`, and to a `Refused` that can be
-    /// sent again.
+    /// Send the edit. Applies to `NeedsChoice`, to `DeletionNeedsChoice`, and to a
+    /// `Refused` that can be sent again.
     Send,
     /// Delete the edit. Applies to every state.
     Discard,

@@ -2,7 +2,7 @@
 
 use super::*;
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::text::format_file_url;
@@ -18,6 +18,15 @@ use crate::runtime::command::tests::{
     build_remote_viewer_runtime, build_runtime_with_fake, create_session_with_attached_client,
 };
 use crate::runtime::delivery_queue::DeliveryReceiver;
+
+/// The caller of a request, on the connection numbered `0`, that takes its
+/// answer from `response_sender`.
+fn build_test_caller(response_sender: Sender<IpcResult>) -> ViewerRequestCaller {
+    ViewerRequestCaller {
+        connection_number: 0,
+        response_sender,
+    }
+}
 
 fn target_url(url: &str) -> ViewerOpenTarget {
     ViewerOpenTarget::Url {
@@ -73,7 +82,7 @@ fn open_on_viewer_for_a_local_same_user_terminal_refuses_handled_locally() {
         None,
         vec![target_url("https://example.com")],
         ViewerOpenOptions::default(),
-        response_sender,
+        build_test_caller(response_sender),
     );
     assert_eq!(
         expect_result(&response_receiver),
@@ -95,7 +104,7 @@ fn open_on_viewer_delivers_to_a_consenting_remote_terminal_and_settles_answers()
         None,
         vec![target_url("https://example.com")],
         ViewerOpenOptions::default(),
-        response_sender,
+        build_test_caller(response_sender),
     );
     let delivery = expect_delivery(&delivery_receiver);
     assert!(
@@ -122,7 +131,7 @@ fn open_on_viewer_delivers_to_a_consenting_remote_terminal_and_settles_answers()
         None,
         vec![target_url("https://example.org")],
         ViewerOpenOptions::default(),
-        response_sender,
+        build_test_caller(response_sender),
     );
     assert!(matches!(
         expect_delivery(&delivery_receiver),
@@ -151,7 +160,8 @@ fn clipboard_read_refuses_without_whole_machine_grant_and_answers_consenting_rem
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        false,
+        build_test_caller(response_sender),
     );
     assert_eq!(
         expect_result(&response_receiver),
@@ -168,7 +178,8 @@ fn clipboard_read_refuses_without_whole_machine_grant_and_answers_consenting_rem
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        false,
+        build_test_caller(response_sender),
     );
     let delivery = expect_delivery(&delivery_receiver);
     assert!(
@@ -207,7 +218,7 @@ fn answer_viewer_requests_at_session_ending_answers_open_and_clipboard() {
         None,
         vec![target_url("https://example.com")],
         ViewerOpenOptions::default(),
-        open_response_sender,
+        build_test_caller(open_response_sender),
     );
     let (clipboard_response_sender, clipboard_response_receiver) = mpsc::channel();
     runtime.read_clipboard_on_receiving_client(
@@ -215,7 +226,8 @@ fn answer_viewer_requests_at_session_ending_answers_open_and_clipboard() {
         pane_id,
         None,
         "c".to_owned(),
-        clipboard_response_sender,
+        false,
+        build_test_caller(clipboard_response_sender),
     );
     runtime.answer_viewer_requests_at_session_ending();
     assert_eq!(
@@ -243,7 +255,8 @@ fn a_viewer_request_waiting_when_the_session_tells_clients_it_restarts_keeps_wai
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        false,
+        build_test_caller(response_sender),
     );
     runtime.announce_restarting();
     assert!(response_receiver.try_recv().is_err());
@@ -276,12 +289,13 @@ fn a_stand_in_clipboard_read_during_restart_reports_restarting_not_kept_text() {
         .insert(session_id, "remembered".to_owned());
     runtime.announce_restarting();
     let (response_sender, response_receiver) = mpsc::channel();
-    runtime.read_clipboard_on_receiving_client_for_stand_in(
+    runtime.read_clipboard_on_receiving_client(
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        true,
+        build_test_caller(response_sender),
     );
     assert_eq!(
         expect_result(&response_receiver),
@@ -294,53 +308,26 @@ fn a_stand_in_clipboard_read_during_restart_reports_restarting_not_kept_text() {
 
 #[test]
 fn osc52_read_replies_name_the_refused_target_and_use_c_for_text() {
-    let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
-    let session_id = SessionId::new();
-    create_session_with_attached_client(
-        &mut runtime,
-        session_id,
-        koshi_core::geometry::Size {
-            column_count: 80,
-            row_count: 24,
-        },
-        SystemTime::UNIX_EPOCH,
-    )
-    .expect("bootstrap the session");
-    let pane_id = runtime.session_by_id[&session_id]
-        .panes
-        .list_pane_records()
-        .next()
-        .expect("the session holds a pane")
-        .get_pane_id();
-    runtime.write_osc52_read_reply(
-        pane_id,
-        "p",
-        &ClipboardReadOutcome::Refused {
-            refusal: ClipboardReadRefusal::Denied,
-        },
-    );
-    runtime.write_osc52_read_reply(
-        pane_id,
-        "p",
-        &ClipboardReadOutcome::Text {
-            clipboard_text: "hi".to_owned(),
-        },
-    );
-    runtime.write_osc52_read_reply(
-        pane_id,
-        "",
-        &ClipboardReadOutcome::Text {
-            clipboard_text: "hi".to_owned(),
-        },
-    );
-    assert_eq!(
-        fake_pty_backend.list_pane_write_bytes(pane_id).unwrap(),
-        vec![
-            b"\x1b]52;p;\x1b\\".to_vec(),
-            b"\x1b]52;c;aGk=\x1b\\".to_vec(),
-            b"\x1b]52;c;aGk=\x1b\\".to_vec(),
-        ]
-    );
+    let text_outcome = ClipboardReadOutcome::Text {
+        clipboard_text: "hi".to_owned(),
+    };
+    for (clipboard_targets, outcome, reply_bytes) in [
+        (
+            "p",
+            ClipboardReadOutcome::Refused {
+                refusal: ClipboardReadRefusal::Denied,
+            },
+            b"\x1b]52;p;\x1b\\".as_slice(),
+        ),
+        ("p", text_outcome.clone(), b"\x1b]52;c;aGk=\x1b\\"),
+        ("", text_outcome, b"\x1b]52;c;aGk=\x1b\\"),
+    ] {
+        assert_eq!(
+            encode_osc52_read_reply(clipboard_targets, &outcome),
+            reply_bytes,
+            "{clipboard_targets:?}"
+        );
+    }
 }
 
 #[test]
@@ -401,7 +388,8 @@ fn clipboard_read_refuses_a_selection_other_than_the_clipboard() {
             pane_id,
             None,
             clipboard_targets.to_owned(),
-            response_sender,
+            false,
+            build_test_caller(response_sender),
         );
         assert_eq!(
             expect_result(&response_receiver),
@@ -423,7 +411,8 @@ fn second_clipboard_read_for_the_same_receiving_client_is_refused() {
         pane_id,
         None,
         "c".to_owned(),
-        first_response_sender,
+        false,
+        build_test_caller(first_response_sender),
     );
     assert!(matches!(
         expect_delivery(&delivery_receiver),
@@ -438,7 +427,8 @@ fn second_clipboard_read_for_the_same_receiving_client_is_refused() {
         pane_id,
         None,
         "c".to_owned(),
-        second_response_sender,
+        false,
+        build_test_caller(second_response_sender),
     );
     assert_eq!(
         expect_result(&second_response_receiver),
@@ -1285,9 +1275,119 @@ fn a_network_path_names_no_session_file() {
     assert_eq!(find_real_file_path(&network_path), None);
 }
 
+/// Request a viewer open of `https://example.com` and then a clipboard read,
+/// each from its own connection: `5` and `6`. Gives the two answer receivers
+/// after the terminal took both requests.
+fn request_open_and_clipboard_read(
+    runtime: &mut Server,
+    pane_id: PaneId,
+    delivery_receiver: &DeliveryReceiver,
+) -> (Receiver<IpcResult>, Receiver<IpcResult>) {
+    let (open_response_sender, open_response_receiver) = mpsc::channel();
+    runtime.open_on_viewer_on_receiving_client(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        vec![target_url("https://example.com")],
+        ViewerOpenOptions::default(),
+        ViewerRequestCaller {
+            connection_number: 5,
+            response_sender: open_response_sender,
+        },
+    );
+    let (read_response_sender, read_response_receiver) = mpsc::channel();
+    runtime.read_clipboard_on_receiving_client(
+        ClientOrigin::Local { is_same_user: true },
+        pane_id,
+        None,
+        "c".to_owned(),
+        false,
+        ViewerRequestCaller {
+            connection_number: 6,
+            response_sender: read_response_sender,
+        },
+    );
+    for _ in 0..2 {
+        let _ = expect_delivery(delivery_receiver);
+    }
+    (open_response_receiver, read_response_receiver)
+}
+
+#[test]
+fn a_caller_that_leaves_withdraws_only_its_own_request() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let _response_receivers =
+        request_open_and_clipboard_read(&mut runtime, pane_id, &delivery_receiver);
+    let open_request = ViewerRequest::OpenOnViewer {
+        open_on_viewer_request_id: 0,
+    };
+    let clipboard_read = ViewerRequest::ClipboardRead {
+        clipboard_read_request_id: 0,
+    };
+    assert_eq!(
+        runtime.list_client_waiting_viewer_requests(client_id),
+        [open_request, clipboard_read]
+    );
+    assert_eq!(
+        runtime.list_client_waiting_viewer_requests(ClientId::new()),
+        []
+    );
+
+    runtime.withdraw_viewer_requests_of_connection(7);
+    assert!(delivery_receiver.try_recv().is_err());
+
+    for (connection_number, withdrawn_request, waiting_requests) in [
+        (5, open_request, vec![clipboard_read]),
+        (6, clipboard_read, Vec::new()),
+    ] {
+        runtime.withdraw_viewer_requests_of_connection(connection_number);
+        assert_eq!(
+            expect_delivery(&delivery_receiver),
+            Delivery::ViewerRequestWithdrawn {
+                viewer_request: withdrawn_request
+            }
+        );
+        assert_eq!(
+            runtime.list_client_waiting_viewer_requests(client_id),
+            waiting_requests
+        );
+    }
+    assert_eq!(runtime.find_earliest_clipboard_read_deadline(), None);
+}
+
+#[test]
+fn a_pane_that_closes_withdraws_the_clipboard_read_of_its_output() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    assert_eq!(
+        runtime.read_clipboard_from_pane_output(pane_id, "c".to_owned()),
+        None
+    );
+    let _ = expect_delivery(&delivery_receiver);
+
+    runtime.withdraw_clipboard_reads_of_pane(PaneId::new());
+    assert!(delivery_receiver.try_recv().is_err());
+    let session_id = runtime
+        .get_session_for_pane(pane_id)
+        .expect("the pane belongs to a session")
+        .session_id;
+    runtime.release_pane_bookkeeping(session_id, pane_id);
+
+    assert_eq!(
+        expect_delivery(&delivery_receiver),
+        Delivery::ViewerRequestWithdrawn {
+            viewer_request: ViewerRequest::ClipboardRead {
+                clipboard_read_request_id: 0,
+            }
+        }
+    );
+    assert_eq!(runtime.list_client_waiting_viewer_requests(client_id), []);
+}
+
 #[test]
 fn clipboard_read_deadline_answers_timed_out_when_overdue() {
-    let (mut runtime, client_id, pane_id, _delivery_receiver) =
+    let (mut runtime, client_id, pane_id, delivery_receiver) =
         build_remote_viewer_runtime(true, true);
     let (response_sender, response_receiver) = mpsc::channel();
     runtime.read_clipboard_on_receiving_client(
@@ -1295,15 +1395,26 @@ fn clipboard_read_deadline_answers_timed_out_when_overdue() {
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        false,
+        build_test_caller(response_sender),
     );
     let deadline = runtime
         .find_earliest_clipboard_read_deadline()
         .expect("a waiting clipboard read has a deadline");
     assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(85));
+    let _ = expect_delivery(&delivery_receiver);
     runtime.answer_overdue_clipboard_reads(deadline - Duration::from_millis(1));
     assert!(response_receiver.try_recv().is_err());
+    assert!(delivery_receiver.try_recv().is_err());
     runtime.answer_overdue_clipboard_reads(deadline);
+    assert_eq!(
+        expect_delivery(&delivery_receiver),
+        Delivery::ViewerRequestWithdrawn {
+            viewer_request: ViewerRequest::ClipboardRead {
+                clipboard_read_request_id: 0,
+            }
+        }
+    );
     assert_eq!(
         expect_result(&response_receiver),
         IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
@@ -1350,7 +1461,7 @@ fn viewer_requests_from_another_local_user_are_refused() {
         None,
         vec![target_url("https://example.com")],
         ViewerOpenOptions::default(),
-        response_sender,
+        build_test_caller(response_sender),
     );
     assert_eq!(
         expect_result(&response_receiver),
@@ -1365,7 +1476,8 @@ fn viewer_requests_from_another_local_user_are_refused() {
         pane_id,
         None,
         "c".to_owned(),
-        response_sender,
+        false,
+        build_test_caller(response_sender),
     );
     assert_eq!(
         expect_result(&response_receiver),

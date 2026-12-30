@@ -16,7 +16,7 @@ use koshi_host::process_tree::{list_process_records, ProcessTreeIndex};
 use koshi_ipc::endpoint::{
     compute_viewer_socket_address, delete_socket_file, is_viewer_socket_path_within_limit,
 };
-use koshi_ipc::transport::{Connection, ConnectionCloser, Listener};
+use koshi_ipc::transport::{Connection, ConnectionCloser, Listener, RawWriter};
 use koshi_ipc::viewer_socket_stream::{ViewerSocketFrame, MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT};
 use koshi_observability::repeated_warning::WarningRateLimiter;
 
@@ -128,14 +128,34 @@ pub(crate) struct ViewerSockets {
     proxy_registry: Arc<Mutex<ViewerSocketProxyRegistry>>,
 }
 
-/// An accepted program connection waiting for its viewer's answer.
+/// An accepted program connection waiting for its viewer's answer. A thread
+/// reads it from the start.
 pub(crate) struct WaitingViewerSocket {
     pub(crate) client_id: ClientId,
     pub(crate) subscriber_id: SubscriberId,
-    pub(crate) pane_id: PaneId,
     pub(crate) variable_name: String,
-    pub(crate) connection: Connection,
+    pub(crate) program_connection: ProgramConnection,
+    /// What the program wrote since it connected.
+    pub(crate) unsent_program_bytes: Vec<u8>,
+    /// Lets the reader thread read on. Held from the read that brings
+    /// `unsent_program_bytes` to [`MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT`].
+    pub(crate) held_acknowledgement_sender: Option<SyncSender<()>>,
     pub(crate) deadline: Instant,
+}
+
+/// The writing end of a program connection that a thread reads.
+pub(crate) struct ProgramConnection {
+    pub(crate) raw_writer: RawWriter,
+    pub(crate) connection_closer: Arc<ConnectionCloser>,
+}
+
+impl ProgramConnection {
+    /// Write the refusal of `variable_name`, then close both directions.
+    fn refuse(mut self, variable_name: &str) {
+        write_viewer_socket_protocol_refusal(&mut self.raw_writer, variable_name);
+        let _ = self.raw_writer.flush();
+        self.connection_closer.close();
+    }
 }
 
 /// A relayed program connection writing bytes to the program and reading
@@ -366,7 +386,7 @@ impl Server {
             delete_socket_file(&socket_address);
         }
         for (_, waiting) in self.viewer_sockets.waiting_by_request_id.drain() {
-            send_viewer_socket_protocol_refusal(waiting.connection, &waiting.variable_name);
+            waiting.program_connection.refuse(&waiting.variable_name);
         }
         for (_, active) in self.viewer_sockets.active_by_request_id.drain() {
             active.connection_closer.close();
@@ -441,7 +461,7 @@ impl Server {
         };
         match self.select_receiving_client(pane_id, Some(last_typist_client_id)) {
             ReceivingChoice::Client(client_id) => {
-                if !self.is_client_remote_viewer_candidate(pane_id, client_id) {
+                if !self.is_client_on_another_machine(pane_id, client_id) {
                     self.proxy_viewer_socket_connection(connection, variable_name);
                     return;
                 }
@@ -481,14 +501,21 @@ impl Server {
             self.proxy_viewer_socket_connection(connection, &variable_name);
             return;
         }
+        let Some(program_connection) =
+            self.start_viewer_socket_reader(viewer_socket_request_id, connection, &variable_name)
+        else {
+            self.notify_viewer_socket_stream_ended(subscriber_id, viewer_socket_request_id);
+            return;
+        };
         self.viewer_sockets.waiting_by_request_id.insert(
             viewer_socket_request_id,
             WaitingViewerSocket {
                 client_id: selected_client_id,
                 subscriber_id,
-                pane_id,
                 variable_name,
-                connection,
+                program_connection,
+                unsent_program_bytes: Vec::new(),
+                held_acknowledgement_sender: None,
                 deadline: Instant::now() + VIEWER_SOCKET_ANSWER_TIMEOUT,
             },
         );
@@ -520,20 +547,15 @@ impl Server {
             return;
         }
         if !is_accepted {
-            let variable_name = waiting.variable_name;
-            send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+            waiting.program_connection.refuse(&waiting.variable_name);
             return;
         }
-        let has_valid_client = self.is_client_remote_viewer_candidate(waiting.pane_id, client_id)
-            && self.find_subscriber_id_by_client_id(client_id) == Some(waiting.subscriber_id);
-        if !has_valid_client {
-            let variable_name = waiting.variable_name;
-            send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+        if self.find_subscriber_id_by_client_id(client_id) != Some(waiting.subscriber_id) {
+            waiting.program_connection.refuse(&waiting.variable_name);
             return;
         }
         let Some(inbox_sender) = self.runtime_inbox_sender.clone() else {
-            let variable_name = waiting.variable_name;
-            send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+            waiting.program_connection.refuse(&waiting.variable_name);
             return;
         };
         self.start_viewer_socket_relay(viewer_socket_request_id, waiting, inbox_sender);
@@ -555,8 +577,7 @@ impl Server {
                 .waiting_by_request_id
                 .remove(&request_id)
             {
-                let variable_name = waiting.variable_name;
-                send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+                waiting.program_connection.refuse(&waiting.variable_name);
             }
         }
         let active_request_ids: Vec<u64> = self
@@ -608,12 +629,36 @@ impl Server {
         }
     }
 
-    /// Forward program bytes to the viewer's receiving terminal.
+    /// Take `bytes` that the program wrote, and let the reader thread read on
+    /// through `acknowledgement_sender`.
+    ///
+    /// While the request waits for the viewer's answer, the bytes are kept. A
+    /// request that keeps [`MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT`] bytes or more
+    /// holds `acknowledgement_sender` until the viewer accepts.
     pub(crate) fn handle_viewer_socket_program_bytes(
         &mut self,
         viewer_socket_request_id: u64,
         bytes: Vec<u8>,
+        acknowledgement_sender: SyncSender<()>,
     ) {
+        if let Some(waiting) = self
+            .viewer_sockets
+            .waiting_by_request_id
+            .get_mut(&viewer_socket_request_id)
+        {
+            waiting.unsent_program_bytes.extend(bytes);
+            if waiting.unsent_program_bytes.len() >= MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT {
+                waiting.held_acknowledgement_sender = Some(acknowledgement_sender);
+                return;
+            }
+        } else {
+            self.send_viewer_socket_program_bytes(viewer_socket_request_id, bytes);
+        }
+        let _ = acknowledgement_sender.try_send(());
+    }
+
+    /// Forward program bytes to the viewer's receiving terminal.
+    fn send_viewer_socket_program_bytes(&mut self, viewer_socket_request_id: u64, bytes: Vec<u8>) {
         let Some(active) = self
             .viewer_sockets
             .active_by_request_id
@@ -638,8 +683,17 @@ impl Server {
         }
     }
 
-    /// Close a relayed stream after its program socket ended.
+    /// End a request that waits for the viewer's answer, or a relayed stream,
+    /// after its program socket ended.
     pub(crate) fn handle_viewer_socket_program_ended(&mut self, viewer_socket_request_id: u64) {
+        if let Some(waiting) = self
+            .viewer_sockets
+            .waiting_by_request_id
+            .remove(&viewer_socket_request_id)
+        {
+            self.notify_viewer_socket_stream_ended(waiting.subscriber_id, viewer_socket_request_id);
+            return;
+        }
         self.close_viewer_socket_stream(viewer_socket_request_id, true);
     }
 
@@ -691,8 +745,7 @@ impl Server {
                 .waiting_by_request_id
                 .remove(&viewer_socket_request_id)
             {
-                let variable_name = waiting.variable_name;
-                send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
+                waiting.program_connection.refuse(&waiting.variable_name);
                 self.notify_viewer_socket_stream_ended(
                     waiting.subscriber_id,
                     viewer_socket_request_id,
@@ -725,87 +778,39 @@ impl Server {
         None
     }
 
-    fn is_client_remote_viewer_candidate(&self, pane_id: PaneId, client_id: ClientId) -> bool {
-        let Some(session) = self.get_session_for_pane(pane_id) else {
-            return false;
-        };
-        let Some(client) = session.clients.get_client_by_id(client_id) else {
-            return false;
-        };
-        if !matches!(
-            client.get_origin(),
-            ClientOrigin::Remote {
-                has_whole_machine_grant: true
-            }
-        ) {
-            return false;
-        }
-        self.viewer_consent_by_client_id
-            .get(&client_id)
-            .is_some_and(|viewer_consent| viewer_consent.can_server_act_on_viewer)
+    /// Whether `client_id` is attached to the session of `pane_id` from another
+    /// machine.
+    fn is_client_on_another_machine(&self, pane_id: PaneId, client_id: ClientId) -> bool {
+        self.get_session_for_pane(pane_id)
+            .and_then(|session| session.clients.get_client_by_id(client_id))
+            .is_some_and(|client| matches!(client.get_origin(), ClientOrigin::Remote { .. }))
     }
 
-    fn start_viewer_socket_relay(
-        &mut self,
+    /// Start the thread that reads `connection`, the program end of the request
+    /// `viewer_socket_request_id`. Each read waits until the dispatcher
+    /// acknowledges the one before. `None` when the thread cannot start: the
+    /// program reads the refusal of `variable_name`.
+    fn start_viewer_socket_reader(
+        &self,
         viewer_socket_request_id: u64,
-        waiting: WaitingViewerSocket,
-        inbox_sender: mpsc::Sender<RuntimeEvent>,
-    ) {
-        let Ok(connection_closer) = waiting.connection.create_connection_closer() else {
-            let variable_name = waiting.variable_name;
-            send_viewer_socket_protocol_refusal(waiting.connection, &variable_name);
-            return;
+        connection: Connection,
+        variable_name: &str,
+    ) -> Option<ProgramConnection> {
+        let (Some(inbox_sender), Ok(connection_closer)) = (
+            self.runtime_inbox_sender.clone(),
+            connection.create_connection_closer(),
+        ) else {
+            send_viewer_socket_protocol_refusal(connection, variable_name);
+            return None;
         };
         let connection_closer = Arc::new(connection_closer);
-        let (mut raw_reader, raw_writer) = waiting.connection.split_raw();
-        let (writer_sender, writer_receiver) =
-            mpsc::sync_channel::<Vec<u8>>(VIEWER_SOCKET_QUEUE_CHUNK_COUNT);
-
-        let writer_connection_closer = Arc::clone(&connection_closer);
-        let raw_writer_holder = Arc::new(Mutex::new(Some(raw_writer)));
-        let worker_raw_writer_holder = Arc::clone(&raw_writer_holder);
-        let writer_finished_inbox_sender = inbox_sender.clone();
-        let writer_spawn_result = thread::Builder::new()
-            .name("koshi-viewer-socket-writer".to_string())
-            .spawn(move || {
-                let mut raw_writer = worker_raw_writer_holder
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                if let Some(raw_writer) = raw_writer.as_mut() {
-                    while let Ok(bytes) = writer_receiver.recv() {
-                        if raw_writer.write_all(&bytes).is_err() {
-                            break;
-                        }
-                        let _ = raw_writer.flush();
-                    }
-                }
-                writer_connection_closer.close();
-                let _ = writer_finished_inbox_sender.send(
-                    RuntimeEvent::ViewerSocketRelayWriterFinished {
-                        viewer_socket_request_id,
-                    },
-                );
-            });
-        if writer_spawn_result.is_err() {
-            let raw_writer = raw_writer_holder
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(mut raw_writer) = raw_writer {
-                write_viewer_socket_protocol_refusal(&mut raw_writer, &waiting.variable_name);
-                let _ = raw_writer.flush();
-            }
-            connection_closer.close();
-            drop(raw_reader);
-            return;
-        }
-
-        let reader_connection_closer = Arc::clone(&connection_closer);
+        let (mut raw_reader, raw_writer) = connection.split_raw();
+        let program_connection = ProgramConnection {
+            raw_writer,
+            connection_closer: Arc::clone(&connection_closer),
+        };
         let is_reader_shut_down = Arc::clone(&self.viewer_sockets.is_listener_shut_down);
-        let reader_variable_name = waiting.variable_name.clone();
-        let reader_writer_sender = writer_sender.clone();
-        let reader_spawn_result = thread::Builder::new()
+        let spawn_result = thread::Builder::new()
             .name("koshi-viewer-socket-reader".to_string())
             .spawn(move || {
                 let mut socket_chunk_bytes = vec![0u8; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT];
@@ -835,30 +840,87 @@ impl Server {
                         Err(_) => break,
                     }
                 }
-                reader_connection_closer.close();
+                connection_closer.close();
                 let _ = inbox_sender.send(RuntimeEvent::ViewerSocketProgramEnded {
                     viewer_socket_request_id,
                 });
             });
-        if reader_spawn_result.is_err() {
-            if reader_variable_name == "SSH_AUTH_SOCK" {
-                let _ = reader_writer_sender.send(vec![0, 0, 0, 1, 5]);
+        if spawn_result.is_err() {
+            program_connection.refuse(variable_name);
+            return None;
+        }
+        Some(program_connection)
+    }
+
+    /// Relay the program connection of `waiting`, which the viewer accepted:
+    /// start the thread that writes to it, and send the viewer what the program
+    /// wrote before.
+    fn start_viewer_socket_relay(
+        &mut self,
+        viewer_socket_request_id: u64,
+        waiting: WaitingViewerSocket,
+        inbox_sender: mpsc::Sender<RuntimeEvent>,
+    ) {
+        let WaitingViewerSocket {
+            client_id,
+            subscriber_id,
+            variable_name,
+            program_connection,
+            unsent_program_bytes,
+            held_acknowledgement_sender,
+            ..
+        } = waiting;
+        let connection_closer = Arc::clone(&program_connection.connection_closer);
+        let (writer_sender, writer_receiver) =
+            mpsc::sync_channel::<Vec<u8>>(VIEWER_SOCKET_QUEUE_CHUNK_COUNT);
+        let program_connection_slot = Arc::new(Mutex::new(Some(program_connection)));
+        let writer_connection_slot = Arc::clone(&program_connection_slot);
+        let spawn_result = thread::Builder::new()
+            .name("koshi-viewer-socket-writer".to_string())
+            .spawn(move || {
+                let program_connection = writer_connection_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(mut program_connection) = program_connection {
+                    while let Ok(bytes) = writer_receiver.recv() {
+                        if program_connection.raw_writer.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        let _ = program_connection.raw_writer.flush();
+                    }
+                    program_connection.connection_closer.close();
+                }
+                let _ = inbox_sender.send(RuntimeEvent::ViewerSocketRelayWriterFinished {
+                    viewer_socket_request_id,
+                });
+            });
+        if spawn_result.is_err() {
+            let program_connection = program_connection_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(program_connection) = program_connection {
+                program_connection.refuse(&variable_name);
             }
-            drop(reader_writer_sender);
-            drop(writer_sender);
+            self.notify_viewer_socket_stream_ended(subscriber_id, viewer_socket_request_id);
             return;
         }
-        drop(reader_writer_sender);
-
         self.viewer_sockets.active_by_request_id.insert(
             viewer_socket_request_id,
             ActiveViewerSocket {
-                client_id: waiting.client_id,
-                subscriber_id: waiting.subscriber_id,
+                client_id,
+                subscriber_id,
                 writer_sender: Some(writer_sender),
                 connection_closer,
             },
         );
+        for chunk_bytes in unsent_program_bytes.chunks(MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT) {
+            self.send_viewer_socket_program_bytes(viewer_socket_request_id, chunk_bytes.to_vec());
+        }
+        if let Some(acknowledgement_sender) = held_acknowledgement_sender {
+            let _ = acknowledgement_sender.try_send(());
+        }
     }
 
     /// Stop a stream after the viewer's local socket ended. The writer

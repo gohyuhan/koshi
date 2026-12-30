@@ -1,4 +1,4 @@
-//! Tests for where the file upload card and its buttons sit.
+//! Tests for where the prompt card and its buttons sit.
 
 use super::*;
 
@@ -9,9 +9,9 @@ fn build_pane_area(column_count: u16, row_count: u16) -> RatatuiRect {
 
 #[test]
 fn a_progress_card_sits_centered_on_the_last_rows_of_the_pane_area() {
-    let card_layout = find_file_upload_card_layout(
-        FileUploadCard {
-            card_kind: FileUploadCardKind::Progress,
+    let card_layout = find_prompt_card_layout(
+        PromptCard {
+            card_kind: PromptCardKind::FileUploadProgress,
             text_column_count: 20,
             hovered_button: None,
         },
@@ -21,7 +21,7 @@ fn a_progress_card_sits_centered_on_the_last_rows_of_the_pane_area() {
 
     assert_eq!(
         card_layout,
-        FileUploadCardLayout {
+        PromptCardLayout {
             card_rect: Rect::from_origin_and_size(
                 Point {
                     column: 24,
@@ -43,7 +43,7 @@ fn a_progress_card_sits_centered_on_the_last_rows_of_the_pane_area() {
                 },
             ),
             button_rects: vec![(
-                FileUploadCardButton::Stop,
+                PromptCardButton::Stop,
                 Rect::from_origin_and_size(
                     Point {
                         column: 48,
@@ -62,7 +62,7 @@ fn a_progress_card_sits_centered_on_the_last_rows_of_the_pane_area() {
             column: 53,
             row: 23
         }),
-        Some(FileUploadCardButton::Stop)
+        Some(PromptCardButton::Stop)
     );
     assert_eq!(
         card_layout.find_button_at(Point {
@@ -75,9 +75,9 @@ fn a_progress_card_sits_centered_on_the_last_rows_of_the_pane_area() {
 
 #[test]
 fn a_question_card_wider_than_the_pane_area_cuts_its_text_and_keeps_both_buttons() {
-    let card_layout = find_file_upload_card_layout(
-        FileUploadCard {
-            card_kind: FileUploadCardKind::Question,
+    let card_layout = find_prompt_card_layout(
+        PromptCard {
+            card_kind: PromptCardKind::FileUploadQuestion,
             text_column_count: 200,
             hovered_button: None,
         },
@@ -97,26 +97,26 @@ fn a_question_card_wider_than_the_pane_area_cuts_its_text_and_keeps_both_buttons
             .map(|(card_button, button_rect)| (*card_button, button_rect.origin.column))
             .collect::<Vec<_>>(),
         vec![
-            (FileUploadCardButton::Upload, 2 + 28 + 2),
-            (FileUploadCardButton::PasteText, 2 + 28 + 2 + 8 + 2),
+            (PromptCardButton::Upload, 2 + 28 + 2),
+            (PromptCardButton::PasteText, 2 + 28 + 2 + 8 + 2),
         ]
     );
 }
 
 #[test]
 fn a_pane_area_with_no_room_for_the_buttons_or_three_rows_draws_no_card() {
-    let progress_card = FileUploadCard {
-        card_kind: FileUploadCardKind::Progress,
+    let progress_card = PromptCard {
+        card_kind: PromptCardKind::FileUploadProgress,
         text_column_count: 5,
         hovered_button: None,
     };
     assert_eq!(
-        find_file_upload_card_layout(progress_card, build_pane_area(12, 10)),
+        find_prompt_card_layout(progress_card, build_pane_area(12, 10)),
         None
     );
-    assert!(find_file_upload_card_layout(progress_card, build_pane_area(13, 10)).is_some());
+    assert!(find_prompt_card_layout(progress_card, build_pane_area(13, 10)).is_some());
     assert_eq!(
-        find_file_upload_card_layout(progress_card, build_pane_area(80, 2)),
+        find_prompt_card_layout(progress_card, build_pane_area(80, 2)),
         None
     );
 }

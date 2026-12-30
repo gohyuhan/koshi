@@ -1933,6 +1933,29 @@ fn the_remote_action_answers_fit_a_toast_and_a_card_of_the_center_s_narrowest_bo
     );
 }
 
+#[test]
+fn the_forward_answers_fit_a_card_of_the_center_s_narrowest_body() {
+    let card_rect = build_test_rect(57, 4, 22, 17);
+    let list_answers = |question_kind| -> Vec<QuestionAnswer> {
+        list_test_card_answer_columns(card_rect, question_kind)
+            .into_iter()
+            .map(|(question_answer, _)| question_answer)
+            .collect()
+    };
+    assert_eq!(
+        list_answers(QuestionKind::ForwardStart),
+        vec![QuestionAnswer::AllowOnce, QuestionAnswer::DenyForwardStart]
+    );
+    assert_eq!(
+        list_answers(QuestionKind::ForwardStartOrRememberTarget),
+        vec![
+            QuestionAnswer::AllowOnce,
+            QuestionAnswer::AlwaysAllowForwardTarget,
+            QuestionAnswer::DenyForwardStart,
+        ]
+    );
+}
+
 /// A question about a waiting edit, its answers from left to right, their full
 /// texts, and their compact texts.
 type WaitingEditQuestionCase = (
@@ -1956,21 +1979,27 @@ fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
             vec![" Send", " Drop", " Show"],
         ),
         (
+            WaitingEditQuestion::SendDeletion,
+            vec![WaitingEditChoice::KeepFile, WaitingEditChoice::Send],
+            vec![" Keep the file", " Send the deletion"],
+            vec![" Keep", " Send"],
+        ),
+        (
             WaitingEditQuestion::ReplaceChangedFile {
                 server_reference: "desk".to_string(),
                 copy_file_name: "report (laptop).pdf".to_string(),
             },
             vec![
+                WaitingEditChoice::SaveCopy,
                 WaitingEditChoice::Overwrite,
                 WaitingEditChoice::Discard,
-                WaitingEditChoice::SaveCopy,
             ],
             vec![
+                " Save mine as report (laptop).pdf",
                 " Overwrite desk",
                 " Discard mine",
-                " Save mine as report (laptop).pdf",
             ],
-            vec![" Mine", " Drop", " Both"],
+            vec![" Both", " Mine", " Drop"],
         ),
         (
             WaitingEditQuestion::RestoreDeletedFile,
@@ -2047,7 +2076,7 @@ fn each_waiting_edit_question_shows_its_full_answers_with_room_and_compact_ones_
 }
 
 #[test]
-fn accepting_or_declining_a_waiting_edit_question_never_deletes_the_edit() {
+fn accepting_or_declining_a_waiting_edit_question_loses_no_file() {
     let accepting_and_declining_choices: Vec<_> = list_waiting_edit_questions()
         .into_iter()
         .map(|(waiting_edit_question, ..)| {
@@ -2062,7 +2091,8 @@ fn accepting_or_declining_a_waiting_edit_question_never_deletes_the_edit() {
         accepting_and_declining_choices,
         [
             (WaitingEditChoice::Send, WaitingEditChoice::Show),
-            (WaitingEditChoice::Overwrite, WaitingEditChoice::SaveCopy),
+            (WaitingEditChoice::KeepFile, WaitingEditChoice::KeepFile),
+            (WaitingEditChoice::SaveCopy, WaitingEditChoice::SaveCopy),
             (
                 WaitingEditChoice::CreateAgain,
                 WaitingEditChoice::KeepOnViewer
@@ -2089,6 +2119,8 @@ fn every_other_question_is_declined_with_its_last_answer() {
             server_reference: "desk".to_string(),
         },
         QuestionKind::ClipboardRead,
+        QuestionKind::ForwardStart,
+        QuestionKind::ForwardStartOrRememberTarget,
         QuestionKind::RemoteActions,
     ] {
         assert_eq!(

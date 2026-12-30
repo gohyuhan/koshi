@@ -1,10 +1,10 @@
-//! The viewer's file upload card, drawn over the panes at the bottom of the
+//! The viewer's prompt card, drawn over the panes at the bottom of the
 //! pane area.
 
 use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 
-use crate::file_upload_card::{FileUploadCard, FileUploadCardLayout};
+use crate::prompt_card::{PromptCard, PromptCardLayout};
 use crate::theme::Theme;
 
 use super::floating::clear_overlay_area;
@@ -15,7 +15,7 @@ use super::{
     draw_pane_border, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows,
 };
 
-/// Draw the card `file_upload_card` at `card_layout` over every cell drawn
+/// Draw the card `prompt_card` at `card_layout` over every cell drawn
 /// before it, in this order:
 ///
 /// 1. Blanks the box ([`clear_overlay_area`]) and draws its border ring in the
@@ -31,9 +31,9 @@ use super::{
 /// Example: a 32-column progress card reads `┌──────────────────────────────┐`,
 /// `│ Uploading a.png to desk · 4% [Stop] │` (cut to its width) and
 /// `└──────────────────────────────┘`.
-pub(super) fn draw_file_upload_card(
-    card_layout: &FileUploadCardLayout,
-    file_upload_card: FileUploadCard,
+pub(super) fn draw_prompt_card(
+    card_layout: &PromptCardLayout,
+    prompt_card: PromptCard,
     card_text: &str,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
@@ -60,7 +60,7 @@ pub(super) fn draw_file_upload_card(
         Style::default(),
     );
     for (card_button, button_rect) in &card_layout.button_rects {
-        let button_style = if file_upload_card.hovered_button == Some(*card_button) {
+        let button_style = if prompt_card.hovered_button == Some(*card_button) {
             compute_hover_border_style(theme)
         } else {
             compute_key_cap_style(theme)

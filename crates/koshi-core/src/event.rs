@@ -485,7 +485,8 @@ pub struct SubscriberLagged {
 pub enum RejectReason {
     /// The resolved target disappeared before the mutation applied.
     TargetGone,
-    /// An explicit target matched more than one entity; never guessed.
+    /// The target matched more than one entity, and none is picked. The help
+    /// of the rejection says how to name one.
     TargetAmbiguous,
     /// An explicit target matched nothing.
     TargetNotFound,
@@ -517,9 +518,7 @@ impl std::fmt::Display for RejectReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RejectReason::TargetGone => formatter.write_str("target no longer exists"),
-            RejectReason::TargetAmbiguous => {
-                formatter.write_str("target matched more than one; specify an explicit id")
-            }
+            RejectReason::TargetAmbiguous => formatter.write_str("target matched more than one"),
             RejectReason::TargetNotFound => formatter.write_str("no target matched"),
             RejectReason::SourceClientStale => formatter.write_str("source client has detached"),
             RejectReason::Unauthorized => formatter.write_str("command not permitted"),

@@ -35,9 +35,6 @@ use koshi_layout::mode::LayoutMode;
 use koshi_layout::regions::SolvedRegions;
 use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::LayoutNode;
-use koshi_renderer::file_upload_card::{
-    find_file_upload_card_layout, FileUploadCard, FileUploadCardKind,
-};
 use koshi_renderer::keybinding_hint_popup::{
     find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupRow,
 };
@@ -45,6 +42,7 @@ use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
     NotificationToastView, NotificationView, ToastTextRowCache,
 };
+use koshi_renderer::prompt_card::{find_prompt_card_layout, PromptCard, PromptCardKind};
 use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, DrawnNotifications, FloatingPane,
     FloatingPaneMoveDraft, FloatingPaneSlot, FloatingPaneTray, GridView, KeybindingHintPopup,
@@ -231,6 +229,8 @@ fn build_render_snapshot(
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -505,9 +505,9 @@ fn every_cell_classifies_as_what_was_painted() {
                         "keybinding hint popup region at ({column_index}, {row_index}) in a frame with no open popup"
                     );
                 }
-                HitRegion::FileUploadCardButton { .. } | HitRegion::FileUploadCard => {
+                HitRegion::PromptCardButton { .. } | HitRegion::PromptCard => {
                     panic!(
-                        "file upload card region at ({column_index}, {row_index}) in a frame with no card"
+                        "prompt card region at ({column_index}, {row_index}) in a frame with no card"
                     );
                 }
                 HitRegion::StackHeader { pane_id } => {
@@ -649,17 +649,17 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
 }
 
 #[test]
-fn every_file_upload_card_cell_classifies_as_what_was_painted() {
+fn every_prompt_card_cell_classifies_as_what_was_painted() {
     let (render_snapshot, ..) = build_tiled_frame();
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
     let card_text = "Upload a.png?";
-    let file_upload_card = FileUploadCard {
-        card_kind: FileUploadCardKind::Question,
+    let prompt_card = PromptCard {
+        card_kind: PromptCardKind::FileUploadQuestion,
         text_column_count: 13,
         hovered_button: None,
     };
     let viewer_chrome = ViewerChrome {
-        file_upload_card: Some(file_upload_card),
+        prompt_card: Some(prompt_card),
         ..ViewerChrome::default()
     };
     let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
@@ -698,8 +698,8 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
     let frame_layout = mouse_frame.build_frame_layout();
     // The pane area of the 60x14 viewport: every row between the tabline and
     // the statusline.
-    let card_layout = find_file_upload_card_layout(
-        file_upload_card,
+    let card_layout = find_prompt_card_layout(
+        prompt_card,
         RatatuiRect::new(0, 1, TEST_VIEWPORT_SIZE.column_count, 12),
     )
     .expect("the test viewport fits the card");
@@ -720,7 +720,7 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
             {
                 assert_eq!(
                     hit_region,
-                    HitRegion::FileUploadCardButton {
+                    HitRegion::PromptCardButton {
                         card_button: *card_button
                     }
                 );
@@ -734,7 +734,7 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
             } else if card_layout.card_rect.is_point_inside(screen_point) {
                 assert_eq!(
                     hit_region,
-                    HitRegion::FileUploadCard,
+                    HitRegion::PromptCard,
                     "({column_index}, {row_index})"
                 );
                 card_cell_count += 1;
@@ -742,7 +742,7 @@ fn every_file_upload_card_cell_classifies_as_what_was_painted() {
                 assert!(
                     !matches!(
                         hit_region,
-                        HitRegion::FileUploadCard | HitRegion::FileUploadCardButton { .. }
+                        HitRegion::PromptCard | HitRegion::PromptCardButton { .. }
                     ),
                     "card region outside the card at ({column_index}, {row_index})"
                 );

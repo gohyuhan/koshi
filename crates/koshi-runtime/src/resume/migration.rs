@@ -15,7 +15,9 @@ use koshi_core::ids::{ClientId, PaneId, SessionId, TabId};
 use koshi_core::naming::{generate_name, NameKind};
 use koshi_core::notification::{NotificationQueue, NotificationQueueOwner, NotificationSeverity};
 use koshi_session::client::compute_default_pane_area_size;
-use koshi_session::session::state::{compute_floating_layout_size, Session};
+use koshi_session::session::state::{
+    compute_floating_layout_size, Session, DEFAULT_LAST_PANE_AREA,
+};
 use koshi_storage::error::StorageError;
 use koshi_terminal::engine::{
     GraphicsEvent, GraphicsTransportState, ResumeFormat5SynchronizedOutputTransport,
@@ -1080,9 +1082,10 @@ fn write_migrated_json(
 /// notification queue and each tab's `solved_tab_size`, and removes each pane
 /// record's `lifecycle` and `close_policy`. Step 5 converts each session's
 /// floating members, tabs and client views, and each saved view, to format 6
-/// ([`migrate_resume_five_to_six`]). Step 6 changes nothing in the session
-/// body: format 7 adds each pane state's hyperlink table, which
-/// [`migrate_previous_pane_state`] inserts. A body saved at format 3 also gets
+/// ([`migrate_resume_five_to_six`]). Step 6 gives each client record and
+/// each saved view its `last_taken_request_id`
+/// ([`migrate_resume_six_to_seven`]); [`migrate_previous_pane_state`] inserts
+/// the hyperlink table that format 7 adds to each pane state. A body saved at format 3 also gets
 /// the step-2 fields before step 3. Steps 2 and 4 add only the fields that are
 /// missing.
 ///
@@ -1104,7 +1107,7 @@ fn apply_resume_migrations(
             }
             4 => migrate_resume_four_to_five(resume_body)?,
             5 => migrate_resume_five_to_six(resume_body)?,
-            6 => {}
+            6 => migrate_resume_six_to_seven(resume_body)?,
             _ => {
                 return Err(build_invalid_resume_error(format!(
                     "no resume migration from format {migration_format}"
@@ -1743,6 +1746,64 @@ pub(super) fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), 
             );
             saved_view_fields.insert("unannounced_arrival".to_string(), Value::Null);
             saved_view_fields.insert("client_id".to_string(), serde_json::json!(ClientId::new()));
+            Ok(())
+        },
+    )
+}
+
+/// Give each client record of each session, and each saved view,
+/// `last_taken_request_id: 0`: a client of format 6 numbered its requests from
+/// the start on each connection. Give each session `last_pane_area`
+/// [`DEFAULT_LAST_PANE_AREA`].
+///
+/// # Errors
+/// Returns an invalid-resume error when a session, a client record or a saved
+/// view is not an object, or misses a field that format 6 writes.
+fn migrate_resume_six_to_seven(resume_body: &mut Value) -> Result<(), StorageError> {
+    let body_fields = get_json_object(resume_body, "body")?;
+    let sessions = get_required_json_field(body_fields, "session_by_id", "body")?;
+    migrate_json_object_members(sessions, "body.session_by_id", |session, session_path| {
+        let clients_path = format!("{session_path}.clients");
+        let session_fields = get_json_object(session, session_path)?;
+        session_fields.insert(
+            "last_pane_area".to_string(),
+            serde_json::json!(DEFAULT_LAST_PANE_AREA),
+        );
+        let clients = get_required_json_field(session_fields, "clients", session_path)?;
+        let client_by_id = get_required_json_field(
+            get_json_object(clients, &clients_path)?,
+            "client_by_id",
+            &clients_path,
+        )?;
+        migrate_json_object_members(
+            client_by_id,
+            &format!("{clients_path}.client_by_id"),
+            |client_record, record_path| {
+                get_json_object(client_record, record_path)?
+                    .insert("last_taken_request_id".to_string(), serde_json::json!(0));
+                Ok(())
+            },
+        )
+    })?;
+    let Some(saved_view_store) = body_fields.get_mut("saved_view_store") else {
+        return Ok(());
+    };
+    let saved_view_records = get_required_json_field(
+        get_json_object(saved_view_store, "body.saved_view_store")?,
+        "saved_view_records",
+        "body.saved_view_store",
+    )?;
+    migrate_json_array_elements(
+        saved_view_records,
+        "body.saved_view_store.saved_view_records",
+        |saved_view_record, record_path| {
+            let saved_view = get_required_json_field(
+                get_json_object(saved_view_record, record_path)?,
+                "saved_view",
+                record_path,
+            )?;
+            get_json_object(saved_view, &format!("{record_path}.saved_view"))?
+                .insert("last_taken_request_id".to_string(), serde_json::json!(0));
             Ok(())
         },
     )

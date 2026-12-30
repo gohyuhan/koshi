@@ -128,7 +128,8 @@ fn default_server_and_client_configs_match_expected_settings() {
             &ModeName::from_text("normal"),
             &ModeName::from_text("notification-center"),
             &ModeName::from_text("pane-move-choice"),
-            &ModeName::from_text("pane-placement")
+            &ModeName::from_text("pane-placement"),
+            &ModeName::from_text("send-enter-question"),
         ]
     );
 
@@ -727,7 +728,7 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction,
             },
             working_directory: None,
@@ -789,7 +790,7 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             Ok(Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Stacked {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                 },
                 working_directory: None,
                 spawn_spec: None,
@@ -827,10 +828,7 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "normal",
             "<C-p> <S-u>",
             "dock-floating-pane",
-            Ok(Command::DockFloatingPane(DockFloatingPaneArgs {
-                pane_id: None,
-                placement_target: None,
-            })),
+            Ok(Command::DockFloatingPane(DockFloatingPaneArgs::default())),
         ),
         build_expected_binding(
             "normal",
@@ -1389,6 +1387,24 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "toggle-keybinding-hint-popup",
             ClientActionKind::ToggleKeybindingHintPopup,
         ),
+        build_expected_client_binding(
+            "send-enter-question",
+            "<C-y>",
+            "send-enter",
+            ClientActionKind::SendEnter,
+        ),
+        build_expected_client_binding(
+            "send-enter-question",
+            "<Esc>",
+            "cancel-enter",
+            ClientActionKind::CancelEnter,
+        ),
+        build_expected_client_binding(
+            "send-enter-question",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
     ]
 }
 
@@ -1490,9 +1506,15 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
         {
             continue;
         }
-        // The file upload card modes run only while their card shows, and
-        // take `<CR>` and `<Esc>` then.
-        if ["file-upload-question", "file-upload-progress"].contains(&mode_name.get_name()) {
+        // The prompt card modes run only while their card shows, and take
+        // `<CR>` and `<Esc>` then.
+        if [
+            "file-upload-question",
+            "file-upload-progress",
+            "send-enter-question",
+        ]
+        .contains(&mode_name.get_name())
+        {
             continue;
         }
         for key_sequence in mode_bindings.bound_action_by_key_sequence.keys() {

@@ -2,7 +2,7 @@
 
 use koshi_core::event::Event;
 
-use crate::session_end::SessionEnding;
+use koshi_core::command::SessionEndReport;
 use koshi_core::text::format_counted_noun;
 
 /// Render the ids created by `command_events`, in event order.
@@ -27,26 +27,26 @@ pub fn render_created_events(command_events: &[Event]) -> String {
 
 /// Render how `kill-session` ended a session, as one line, or nothing.
 ///
-/// - [`SessionEnding::Quit`] with `0`: nothing.
-/// - [`SessionEnding::Quit`] with `2`: `the session quit; koshi ended 2
+/// - [`SessionEndReport::Quit`] with `0`: nothing.
+/// - [`SessionEndReport::Quit`] with `2`: `the session quit; koshi ended 2
 ///   processes it left running`.
-/// - [`SessionEnding::Stopped`] with `IPC unavailable: the session did not
+/// - [`SessionEndReport::Stopped`] with `IPC unavailable: the session did not
 ///   answer in time`, `5000` and `3`: `the session did not quit (IPC
 ///   unavailable: the session did not answer in time); koshi ended its process
 ///   5000 and 3 processes under it`.
 #[must_use]
-pub fn render_session_ending(session_ending: &SessionEnding) -> String {
-    match session_ending {
-        SessionEnding::Quit {
+pub fn render_session_end_report(session_end_report: &SessionEndReport) -> String {
+    match session_end_report {
+        SessionEndReport::Quit {
             stopped_process_count: 0,
         } => String::new(),
-        SessionEnding::Quit {
+        SessionEndReport::Quit {
             stopped_process_count,
         } => format!(
             "the session quit; koshi ended {} it left running\n",
             format_counted_noun(*stopped_process_count, "process", "processes")
         ),
-        SessionEnding::Stopped {
+        SessionEndReport::Stopped {
             kill_session_failure,
             session_process_id,
             stopped_process_count,

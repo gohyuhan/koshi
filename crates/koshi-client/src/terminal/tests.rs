@@ -156,8 +156,8 @@ use koshi_layout::placement::{PlacementTabSizes, SwapTabSizes};
 use koshi_layout::solver::{solve_layout_with_mode, PaneSizing};
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_pty::backend::state::PtyBackend;
-use koshi_renderer::file_upload_card::{FileUploadCard, FileUploadCardKind};
 use koshi_renderer::notification::NotificationCenterEntries;
+use koshi_renderer::prompt_card::{PromptCard, PromptCardKind};
 use koshi_renderer::snapshot::KeybindingHintPopup;
 use koshi_renderer::snapshot::{
     CommittedRegions, GridView, LayoutAreaSnapshot, PaneSlot, PeerSnapshot, PlacementSnapshot,
@@ -5067,7 +5067,7 @@ impl ListedRowPaintCheck {
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
-                        file_upload_card_text: frame_inputs.file_upload_card_text.as_deref(),
+                        prompt_card_text: frame_inputs.prompt_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -5247,7 +5247,7 @@ fn seeded_frames_that_draw_their_changed_rows_write_the_bytes_of_frames_that_dra
                     Command::NewPane(NewPaneArgs {
                         placement: NewPanePlacement::Split {
                             source_pane_id: Some(first_pane_id),
-                            tab_id: None,
+                            tab_reference: None,
                             direction: Direction::Right,
                         },
                         working_directory: None,
@@ -5454,7 +5454,7 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        file_upload_card_text: None,
+        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
@@ -5512,15 +5512,15 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
             frame_inputs.keybinding_hint_popup_content =
                 Some(Arc::new(KeybindingHintPopupContent::default()));
         }),
-        ("the file upload card", |frame_inputs| {
-            frame_inputs.viewer_chrome.file_upload_card = Some(FileUploadCard {
-                card_kind: FileUploadCardKind::Progress,
+        ("the prompt card", |frame_inputs| {
+            frame_inputs.viewer_chrome.prompt_card = Some(PromptCard {
+                card_kind: PromptCardKind::FileUploadProgress,
                 text_column_count: 4,
                 hovered_button: None,
             });
         }),
-        ("the file upload card text", |frame_inputs| {
-            frame_inputs.file_upload_card_text = Some("Uploading a.png to desk · 4%".to_string());
+        ("the prompt card text", |frame_inputs| {
+            frame_inputs.prompt_card_text = Some("Uploading a.png to desk · 4%".to_string());
         }),
     ];
 
@@ -5586,7 +5586,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        file_upload_card_text: None,
+        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
@@ -6110,7 +6110,7 @@ fn apply_image_session_change(
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: Some(image_pane_id),
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Right,
                 },
                 working_directory: None,

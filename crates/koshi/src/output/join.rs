@@ -63,17 +63,6 @@ pub fn render_joined_server(
     format!("{held_name_line}Saved {server_label}. {next_step}\n")
 }
 
-/// The line a join prints for a server that runs no session this machine
-/// reaches: `desk has no session; run \`koshi\` on desk, then \`koshi join
-/// --remote desk\` here`.
-#[must_use]
-pub fn render_server_without_session(server_label: &str) -> String {
-    format!(
-        "{server_label} has no session; run `koshi` on {server_label}, then `koshi join \
-         --remote {server_label}` here\n"
-    )
-}
-
 /// The error text for a server named `server_label` that did not answer a join:
 /// `dial_failure`, then how to finish the join. The command it names holds
 /// `session_argument` when the person named a session.

@@ -369,7 +369,7 @@ impl AutomaticForwardBook {
                 other_refusal,
                 ForwardDirection::ViewerListen,
                 port,
-                &self.server_label,
+                "this machine",
             ),
         };
         Some(ForwardNotice {

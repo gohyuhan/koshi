@@ -57,8 +57,9 @@ use koshi_core::command::{
     SetFloatingPaneMinimizedArgs, SetSelectionArgs, TabTarget, TiledPlacementTarget,
     ToggleFloatingPanePinnedArgs, VisualCommand,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::geometry::{Direction, Point, Rect, Size};
-use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, TabId};
+use koshi_core::ids::{CommandId, FloatingPaneId, PaneId, TabId};
 use koshi_core::key::BindingModifierFlags;
 use koshi_core::mouse::{
     is_mouse_kind_reported, MouseButton, MouseInput, MouseKind, MouseTracking, ScrollDirection,
@@ -390,7 +391,8 @@ impl Client {
                 .filter(|tabline_peek| tabline_peek.active_tab_id == active_tab_id)
                 .map(|tabline_peek| tabline_peek.first_visible_tab_index),
             link_status: self.link_status,
-            is_reconnected_tag_shown: self.reconnected_tag_hidden_at.is_some(),
+            linked_tag: self.find_linked_tag(),
+            server_label: self.server_label.clone(),
             floating_pane_move_draft: match (
                 self.left_button_gesture,
                 self.pane_move_mode,
@@ -425,7 +427,7 @@ impl Client {
             notification_button: self.build_notification_button(),
             notification_toast: self.build_notification_toast(committed_regions),
             keybinding_hint_popup: self.find_shown_keybinding_hint_popup(),
-            file_upload_card: self.find_shown_file_upload_card(),
+            prompt_card: self.find_shown_prompt_card(),
         }
     }
 
@@ -560,8 +562,8 @@ impl Client {
                 | HitRegion::KeybindingHintPopupClose
                 | HitRegion::KeybindingHintPopup
                 | HitRegion::KeybindingHintPopupButton
-                | HitRegion::FileUploadCardButton { .. }
-                | HitRegion::FileUploadCard
+                | HitRegion::PromptCardButton { .. }
+                | HitRegion::PromptCard
                 | HitRegion::Statusline
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
@@ -935,7 +937,7 @@ impl Client {
                     floating_pane_slot.outer_rect.origin,
                     mouse_input.position,
                 );
-                vec![build_focus_pane_action(self.client_id, pane_id)]
+                vec![build_focus_pane_action(pane_id)]
             }
             MouseKind::Drag(MouseButton::Left) => {
                 if let Some(LeftButtonGesture::FloatingPaneMove(floating_pane_handle_drag)) =
@@ -1293,8 +1295,8 @@ impl Client {
                 self.tabline_peek = None;
                 vec![MouseAction::Command(Box::new(Command::FocusTab(
                     FocusTabArgs {
-                        focus_target: TabTarget::Id(tab_id),
-                        client_id: Some(self.client_id),
+                        focus_target: TabTarget::Tab(TabReference::TabId(tab_id)),
+                        client_id: None,
                     },
                 )))]
             }
@@ -1307,7 +1309,7 @@ impl Client {
                 Vec::new()
             }
             HitRegion::StackHeader { pane_id } => {
-                vec![build_focus_pane_action(self.client_id, pane_id)]
+                vec![build_focus_pane_action(pane_id)]
             }
             HitRegion::PaneContent { pane_id } => {
                 self.press_pane_content(pane_id, mouse_input, mouse_frame, current_time)
@@ -1352,7 +1354,7 @@ impl Client {
                     }));
                 }
                 if floating_pane_slot.is_some() {
-                    vec![build_focus_pane_action(self.client_id, pane_id)]
+                    vec![build_focus_pane_action(pane_id)]
                 } else {
                     Vec::new()
                 }
@@ -1372,10 +1374,10 @@ impl Client {
                         mouse_input.position,
                     );
                 }
-                vec![build_focus_pane_action(self.client_id, pane_id)]
+                vec![build_focus_pane_action(pane_id)]
             }
             HitRegion::PaneTitlebar { pane_id } => {
-                vec![build_focus_pane_action(self.client_id, pane_id)]
+                vec![build_focus_pane_action(pane_id)]
             }
             HitRegion::PanePinToggle { pane_id } => {
                 vec![MouseAction::Command(Box::new(
@@ -1437,8 +1439,8 @@ impl Client {
             | HitRegion::KeybindingHintPopupClose
             | HitRegion::KeybindingHintPopup
             | HitRegion::KeybindingHintPopupButton
-            | HitRegion::FileUploadCardButton { .. }
-            | HitRegion::FileUploadCard
+            | HitRegion::PromptCardButton { .. }
+            | HitRegion::PromptCard
             | HitRegion::Statusline
             | HitRegion::None => Vec::new(),
         }
@@ -1469,7 +1471,7 @@ impl Client {
         current_time: Instant,
     ) -> Vec<MouseAction> {
         if mouse_frame.client_snapshot.focused_pane_id != Some(pane_id) {
-            return vec![build_focus_pane_action(self.client_id, pane_id)];
+            return vec![build_focus_pane_action(pane_id)];
         }
         let mouse_tracking = find_mouse_pane(mouse_frame, pane_id)
             .map_or(MouseTracking::Off, |mouse_pane| mouse_pane.mouse_tracking);
@@ -2498,7 +2500,7 @@ pub(crate) fn build_frame_layout_without_overlays(mouse_frame: &MouseFrame) -> F
     viewer_chrome.floating_pane_tray = None;
     viewer_chrome.notification_center = None;
     viewer_chrome.notification_toast = None;
-    viewer_chrome.file_upload_card = None;
+    viewer_chrome.prompt_card = None;
     frame_layout
 }
 
@@ -2514,12 +2516,12 @@ pub(crate) fn build_frame_layout_without_keybinding_hint_popup(
     frame_layout
 }
 
-/// A `FocusPane` for `pane_id`, naming `client_id` so the switch moves that viewer's
-/// focus and no other's.
-pub(crate) fn build_focus_pane_action(client_id: ClientId, pane_id: PaneId) -> MouseAction {
+/// A `FocusPane` for `pane_id` that names no client: it moves the focus of the
+/// viewer that sends it.
+pub(crate) fn build_focus_pane_action(pane_id: PaneId) -> MouseAction {
     MouseAction::Command(Box::new(Command::FocusPane(FocusPaneArgs {
         focus_target: FocusTarget::Pane(pane_id),
-        client_id: Some(client_id),
+        client_id: None,
     })))
 }
 
@@ -2656,15 +2658,15 @@ fn find_pointer_hover(
         ),
         _ => (None, None),
     };
-    let hovered_file_upload_card_button = match hit_region {
-        HitRegion::FileUploadCardButton { card_button } => Some(card_button),
+    let hovered_prompt_card_button = match hit_region {
+        HitRegion::PromptCardButton { card_button } => Some(card_button),
         _ => None,
     };
     PointerHover {
         hovered_pane_id,
         tooltip_hover,
         placement_handle_hover,
-        hovered_file_upload_card_button,
+        hovered_prompt_card_button,
     }
 }
 

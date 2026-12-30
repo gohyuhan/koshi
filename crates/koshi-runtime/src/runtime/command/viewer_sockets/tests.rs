@@ -20,6 +20,7 @@ use koshi_test_support::fixtures::connect_test_socket_pair;
 
 use super::*;
 use crate::runtime::command::tests::build_remote_viewer_runtime;
+use crate::runtime::delivery_queue::DeliveryReceiver;
 use crate::runtime::pty_inbox::InboxSink;
 
 fn build_runtime() -> Server {
@@ -41,6 +42,62 @@ fn create_runtime_directory() -> tempfile::TempDir {
     {
         tempfile::tempdir().expect("create the runtime directory")
     }
+}
+
+/// The writing end of `connection`, whose reading end is dropped.
+fn build_program_connection(connection: Connection) -> ProgramConnection {
+    let connection_closer = connection
+        .create_connection_closer()
+        .expect("duplicate the socket");
+    let (_raw_reader, raw_writer) = connection.split_raw();
+    ProgramConnection {
+        raw_writer,
+        connection_closer: Arc::new(connection_closer),
+    }
+}
+
+/// A remote viewer's runtime with one `SSH_AUTH_SOCK` connection that waits for
+/// the viewer's answer: the runtime, its inbox, the viewer's client id, its
+/// delivery queue, the request number, and the program's end.
+fn build_runtime_with_waiting_viewer_socket() -> (
+    Server,
+    mpsc::Receiver<RuntimeEvent>,
+    ClientId,
+    DeliveryReceiver,
+    u64,
+    Connection,
+) {
+    let (mut runtime, client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    runtime.attach_runtime_inbox_sender(inbox_sender);
+    while delivery_receiver.try_recv().is_ok() {}
+    let (server_connection, program_connection) = connect_test_socket_pair();
+    runtime.route_viewer_socket_for_pane(pane_id, server_connection, "SSH_AUTH_SOCK");
+    let viewer_socket_request_id = match delivery_receiver.try_recv() {
+        Ok(Delivery::ViewerSocketRequested {
+            viewer_socket_request_id,
+            ..
+        }) => viewer_socket_request_id,
+        other_delivery => panic!("the viewer reads the request, got {other_delivery:?}"),
+    };
+    (
+        runtime,
+        inbox_receiver,
+        client_id,
+        delivery_receiver,
+        viewer_socket_request_id,
+        program_connection,
+    )
+}
+
+/// Take the next event of the socket reader thread from `inbox_receiver` and
+/// dispatch it.
+fn dispatch_next_event(runtime: &mut Server, inbox_receiver: &mpsc::Receiver<RuntimeEvent>) {
+    let runtime_event = inbox_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the reader thread reports");
+    let _ = runtime.handle_runtime_event(runtime_event);
 }
 
 fn insert_active_viewer_socket(
@@ -110,9 +167,10 @@ fn stopping_listeners_refuses_waiting_viewer_socket_connections() {
         WaitingViewerSocket {
             client_id: ClientId::new(),
             subscriber_id: SubscriberId::new(),
-            pane_id: PaneId::new(),
             variable_name: "SSH_AUTH_SOCK".to_string(),
-            connection: server_connection,
+            program_connection: build_program_connection(server_connection),
+            unsent_program_bytes: Vec::new(),
+            held_acknowledgement_sender: None,
             deadline: Instant::now() + Duration::from_secs(30),
         },
     );
@@ -331,6 +389,8 @@ fn a_connection_routes_to_the_last_typist_at_connection_time() {
         .find(|client| matches!(client.get_origin(), ClientOrigin::Local { .. }))
         .expect("the session holds a local client")
         .get_client_id();
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+    runtime.attach_runtime_inbox_sender(inbox_sender);
     let (first_server_connection, _first_program_connection) = connect_test_socket_pair();
 
     runtime.route_viewer_socket_for_pane(pane_id, first_server_connection, "SSH_AUTH_SOCK");
@@ -374,6 +434,230 @@ fn a_connection_routes_to_the_last_typist_at_connection_time() {
 }
 
 #[test]
+fn a_terminal_that_did_not_allow_the_server_or_holds_one_session_gets_no_connection() {
+    for (has_whole_machine_grant, can_server_act_on_viewer) in [(true, false), (false, true)] {
+        let (mut runtime, _remote_client_id, pane_id, delivery_receiver) =
+            build_remote_viewer_runtime(has_whole_machine_grant, can_server_act_on_viewer);
+        let (server_connection, program_connection) = connect_test_socket_pair();
+
+        runtime.route_viewer_socket_for_pane(pane_id, server_connection, "SSH_AUTH_SOCK");
+
+        let (mut program_reader, _program_writer) = program_connection.split_raw();
+        let mut failure = [0u8; 5];
+        program_reader
+            .read_exact(&mut failure)
+            .expect("the connection falls back to the missing original socket");
+        assert_eq!(failure, [0, 0, 0, 1, 5]);
+        while let Ok(delivery) = delivery_receiver.try_recv() {
+            assert!(!matches!(delivery, Delivery::ViewerSocketRequested { .. }));
+        }
+        assert!(runtime.viewer_sockets.waiting_by_request_id.is_empty());
+    }
+}
+
+#[test]
+fn a_terminal_on_this_machine_uses_the_original_socket_of_this_machine() {
+    let (mut runtime, remote_client_id, pane_id, delivery_receiver) =
+        build_remote_viewer_runtime(true, true);
+    let local_client_id = runtime
+        .get_session_for_pane(pane_id)
+        .expect("the pane belongs to a session")
+        .clients
+        .list_attached_clients()
+        .find(|client| matches!(client.get_origin(), ClientOrigin::Local { .. }))
+        .expect("the session holds a local client")
+        .get_client_id();
+    runtime
+        .subscriptions
+        .iter_mut()
+        .find(|frame_subscription| frame_subscription.client_id == remote_client_id)
+        .expect("the remote client takes deliveries")
+        .client_id = local_client_id;
+    runtime
+        .last_typist_client_id_by_pane_id
+        .insert(pane_id, local_client_id);
+    let (server_connection, program_connection) = connect_test_socket_pair();
+
+    runtime.route_viewer_socket_for_pane(pane_id, server_connection, "SSH_AUTH_SOCK");
+
+    assert!(runtime.viewer_sockets.waiting_by_request_id.is_empty());
+    while let Ok(delivery) = delivery_receiver.try_recv() {
+        assert!(!matches!(delivery, Delivery::ViewerSocketRequested { .. }));
+    }
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    program_reader
+        .read_exact(&mut failure)
+        .expect("the connection goes to the missing original socket");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+}
+
+#[test]
+fn an_answer_over_a_newer_link_of_the_terminal_refuses_the_program() {
+    let (
+        mut runtime,
+        _inbox_receiver,
+        client_id,
+        _delivery_receiver,
+        viewer_socket_request_id,
+        program_connection,
+    ) = build_runtime_with_waiting_viewer_socket();
+    runtime
+        .subscriptions
+        .iter_mut()
+        .find(|frame_subscription| frame_subscription.client_id == client_id)
+        .expect("the terminal takes deliveries")
+        .subscriber_id = SubscriberId::new();
+
+    runtime.handle_viewer_socket_answer(client_id, viewer_socket_request_id, true);
+
+    assert!(runtime.viewer_sockets.active_by_request_id.is_empty());
+    let (mut program_reader, _program_writer) = program_connection.split_raw();
+    let mut failure = [0u8; 5];
+    program_reader
+        .read_exact(&mut failure)
+        .expect("the program reads the refusal");
+    assert_eq!(failure, [0, 0, 0, 1, 5]);
+}
+
+#[test]
+fn a_program_that_ends_while_the_question_waits_ends_the_request() {
+    let (
+        mut runtime,
+        inbox_receiver,
+        client_id,
+        delivery_receiver,
+        viewer_socket_request_id,
+        program_connection,
+    ) = build_runtime_with_waiting_viewer_socket();
+    let (program_reader, mut program_writer) = program_connection.split_raw();
+    program_writer
+        .write_all(b"list keys")
+        .expect("the program writes its request");
+    dispatch_next_event(&mut runtime, &inbox_receiver);
+    assert_eq!(
+        runtime.viewer_sockets.waiting_by_request_id[&viewer_socket_request_id]
+            .unsent_program_bytes,
+        b"list keys"
+    );
+    assert!(delivery_receiver.try_recv().is_err());
+
+    drop((program_reader, program_writer));
+    dispatch_next_event(&mut runtime, &inbox_receiver);
+
+    let end_delivery = Delivery::ViewerSocketFrame {
+        viewer_socket_request_id,
+        frame: ViewerSocketFrame::End {
+            viewer_socket_request_id,
+        },
+    };
+    assert_eq!(delivery_receiver.try_recv(), Ok(end_delivery.clone()));
+    assert!(runtime.viewer_sockets.waiting_by_request_id.is_empty());
+
+    // An answer that crossed the end on the wire.
+    runtime.handle_viewer_socket_answer(client_id, viewer_socket_request_id, true);
+    assert_eq!(delivery_receiver.try_recv(), Ok(end_delivery));
+    assert!(runtime.viewer_sockets.active_by_request_id.is_empty());
+}
+
+#[test]
+fn an_accepted_request_sends_what_the_program_wrote_before() {
+    let (
+        mut runtime,
+        inbox_receiver,
+        client_id,
+        delivery_receiver,
+        viewer_socket_request_id,
+        program_connection,
+    ) = build_runtime_with_waiting_viewer_socket();
+    let (mut program_reader, mut program_writer) = program_connection.split_raw();
+    program_writer
+        .write_all(b"list keys")
+        .expect("the program writes its request");
+    dispatch_next_event(&mut runtime, &inbox_receiver);
+
+    runtime.handle_viewer_socket_answer(client_id, viewer_socket_request_id, true);
+
+    let build_data_delivery = |program_bytes: &[u8]| Delivery::ViewerSocketFrame {
+        viewer_socket_request_id,
+        frame: ViewerSocketFrame::Data {
+            viewer_socket_request_id,
+            bytes: program_bytes.to_vec(),
+        },
+    };
+    assert_eq!(
+        delivery_receiver.try_recv(),
+        Ok(build_data_delivery(b"list keys"))
+    );
+    program_writer
+        .write_all(b"sign")
+        .expect("the program writes again");
+    dispatch_next_event(&mut runtime, &inbox_receiver);
+    assert_eq!(
+        delivery_receiver.try_recv(),
+        Ok(build_data_delivery(b"sign"))
+    );
+    runtime.handle_viewer_socket_client_frame(
+        client_id,
+        viewer_socket_request_id,
+        ViewerSocketFrame::Data {
+            viewer_socket_request_id,
+            bytes: b"keys".to_vec(),
+        },
+    );
+    let mut answer_bytes = [0u8; 4];
+    program_reader
+        .read_exact(&mut answer_bytes)
+        .expect("the program reads the answer");
+    assert_eq!(&answer_bytes, b"keys");
+    runtime.stop_viewer_socket_listeners();
+}
+
+#[test]
+fn a_waiting_request_holds_the_reader_at_one_full_chunk() {
+    let (
+        mut runtime,
+        _inbox_receiver,
+        client_id,
+        delivery_receiver,
+        viewer_socket_request_id,
+        _program_connection,
+    ) = build_runtime_with_waiting_viewer_socket();
+    let (acknowledgement_sender, acknowledgement_receiver) = mpsc::sync_channel(1);
+    let half_chunk_bytes = vec![b'a'; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT / 2];
+
+    runtime.handle_viewer_socket_program_bytes(
+        viewer_socket_request_id,
+        half_chunk_bytes.clone(),
+        acknowledgement_sender.clone(),
+    );
+    assert_eq!(acknowledgement_receiver.try_recv(), Ok(()));
+    runtime.handle_viewer_socket_program_bytes(
+        viewer_socket_request_id,
+        half_chunk_bytes,
+        acknowledgement_sender,
+    );
+    assert_eq!(
+        acknowledgement_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    );
+
+    runtime.handle_viewer_socket_answer(client_id, viewer_socket_request_id, true);
+    assert_eq!(acknowledgement_receiver.try_recv(), Ok(()));
+    assert_eq!(
+        delivery_receiver.try_recv(),
+        Ok(Delivery::ViewerSocketFrame {
+            viewer_socket_request_id,
+            frame: ViewerSocketFrame::Data {
+                viewer_socket_request_id,
+                bytes: vec![b'a'; MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT],
+            },
+        })
+    );
+    runtime.stop_viewer_socket_listeners();
+}
+
+#[test]
 fn a_connection_after_the_last_typist_left_reaches_no_other_viewer() {
     let (mut runtime, _remote_client_id, pane_id, delivery_receiver) =
         build_remote_viewer_runtime(true, true);
@@ -413,6 +697,7 @@ fn revoking_viewer_consent_closes_active_viewer_socket_streams() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -423,6 +708,7 @@ fn revoking_viewer_consent_closes_active_viewer_socket_streams() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );

@@ -465,7 +465,7 @@ parse when a pass runs, that pass deletes no finished upload.
 |---|---|---|---|
 | `ask-before-upload` | boolean — ask before a drop or a clipboard image uploads to a session that another machine or another account runs ([keybinding.md](keybinding.md#file-upload-card)) | `#false` | ≥ 0.7.0 |
 | `ask-before-download` | boolean — ask before a file that a pane offers downloads to this machine | `#true` | ≥ 0.7.0 |
-| `download-folder` | string — absolute folder that downloads land in | the OS download folder | ≥ 0.7.0 |
+| `download-folder` | string — absolute folder that downloads land in | the OS download folder, and `~/Downloads` where a Linux account names none | ≥ 0.7.0 |
 | `upload-cleanup-days` | integer, `1` to `36500`, or `#false` — days an upload stays on the session machine | `30` | ≥ 0.7.0 |
 
 ## `remote-server`
@@ -483,6 +483,13 @@ server, such as `SSH_AUTH_SOCK`
 ([`viewer-socket-variables`](#viewer-socket-variables)). This terminal shares
 them only with `allow-remote-actions #true` for that server. The question for a
 viewer socket adds a variable to this list when you choose `Always for desk`.
+`allow-forward-targets` lists the ports of this machine that a pane of that
+server may reach through a forward with no question
+([cli.md](cli.md#forwarding-a-port-from-a-pane)). Each target is
+`<host>:<port>`, with the host in lowercase and an IPv6 address in brackets,
+such as `localhost:3000` or `[::1]:3000`. The question for a forward adds a
+target to this list when you choose `Always`. A text that is no such target
+ignores the key with a warning.
 When another koshi terminal on this machine already forwards the same port,
 this terminal shows a notice. It forwards the port once that terminal lets go
 of it. A terminal on another machine shows a program's notification only when
@@ -492,12 +499,21 @@ machine needs `system-notifications #true` alone.
 `session-folder-idle-minutes` is an integer from `1` to `10080`. It sets the
 minutes without an attached terminal before the session folder unmounts. The
 default is `10`.
+`allow-clipboard-writes #false` refuses each copy that a program in a pane of
+that server makes to the clipboard of this machine. The program gets no answer
+from `OSC 52`, and a clipboard tool such as `xclip` prints `client-<id> takes no
+copies from this machine; allow-clipboard-writes`. The key does not depend on
+`allow-remote-actions`. Text that you select and copy yourself still reaches
+your clipboard. A value that is not a boolean is ignored with a warning, and
+copies stay allowed.
 
 ```kdl
 remote-server "desk" {
     allow-remote-actions #true
+    allow-clipboard-writes #false
     session-folder-idle-minutes 30
     share-sockets "SSH_AUTH_SOCK"
+    allow-forward-targets "localhost:3000"
 }
 ```
 
@@ -515,14 +531,18 @@ A block with no string argument is ignored with a warning, such as
 same server is ignored with a warning. An unknown key in a block is ignored
 with a warning. A change applies at once to each server this terminal
 connects to next, and to each connection this terminal already holds.
+When `allow-remote-actions` becomes `#false`, or its block goes, this terminal
+ends every forward that it carries for the server, also while it reconnects.
+The open connections of these forwards close. A notice reads `the forwards of
+desk ended: allow-remote-actions is off`. A forward that a `koshi forward`
+command in a shell of this machine carries stays.
 
 ### The question at the first join
 
 A join to a saved server asks one question when the server's block holds no
 valid `allow-remote-actions`: `Let desk act on this machine? It can open links
-and files, forward its ports, show notifications, and ask for your clipboard
-and ssh agent. Change it later in koshi.kdl.` The question shows as a
-toast and as a card in the
+and files, forward its ports, and ask for your clipboard and ssh agent. Change
+it later in koshi.kdl.` The question shows as a toast and as a card in the
 [notification center](keybinding.md#notification-center). To answer, click
 `Allow` or `Deny`, or press `<A-n>` and then `y` or `n`.
 
@@ -540,7 +560,13 @@ toast and as a card in the
   asks. A read of the text that the session itself copied last does not ask. The
   ssh agent does not ask when `share-sockets` lists it, or while
   `koshi forward ssh-agent` runs for the server.
-- A desktop notification also needs `system-notifications #true`.
+- After `Allow`, a forward that a pane starts still asks when it reaches into
+  this machine or lets other machines in
+  ([cli.md](cli.md#forwarding-a-port-from-a-pane)).
+- After `Allow`, a program can also show a desktop notification when
+  `system-notifications #true` is set.
+- After `Deny`, a program in a pane can still copy text to your clipboard.
+  `allow-clipboard-writes #false` stops that.
 - An answer that another terminal or an editor writes into the file removes the
   question.
 - If koshi cannot write the file, a warning states the reason, such as
@@ -554,8 +580,10 @@ toast and as a card in the
 | Key | Value / type | Default | Since |
 |---|---|---|---|
 | `allow-remote-actions` | boolean — let a program in a pane of this server act on this machine | asked at the first join; off until answered | ≥ 0.8.0 |
+| `allow-clipboard-writes` | boolean — let a program in a pane of this server copy text to the clipboard of this machine | `#true` | ≥ 0.8.0 |
 | `auto-forward-ports` | boolean — forward a port a pane program of this server listens on to this machine | `#false` | ≥ 0.8.0 |
 | `share-sockets` | strings — environment variables whose local sockets this terminal shares with the server, such as `SSH_AUTH_SOCK` | none | ≥ 0.8.0 |
+| `allow-forward-targets` | strings — ports of this machine, as `<host>:<port>`, that a pane of this server may reach through a forward with no question | none | ≥ 0.8.0 |
 | `session-folder-idle-minutes` | integer, `1` to `10080` — minutes without an attached terminal before the session folder unmounts | `10` | ≥ 0.8.0 |
 
 ## `open-url-schemes`
@@ -574,30 +602,53 @@ The terminal checks every target of an open request before it opens any of
 them. With `allow-remote-actions #false` for the server
 ([`remote-server`](#remote-server)), it refuses the request. Otherwise:
 
-1. An `http` or `https` link opens with no question, unless it names a
-   loopback port to forward.
+1. An `http` or `https` link opens with no question.
 2. A link whose scheme this list names opens with no question.
-3. A link of any other scheme, a file, a folder, a request that names an
-   app, and a request that forwards a loopback port ask first. The question
-   names the session, every target, and the app, such as
-   `desk asks to open /home/user/run.sh, zoommtg://x in Terminal`. For a
-   request that forwards loopback ports, the question also names the ports,
-   such as `work asks to open http://localhost:5173/app and forward
-   localhost port 5173 on this machine`.
-4. A target with no scheme, such as `C:\Windows\System32\cmd.exe`, and a
-   `file` link are refused. Nothing in the request opens.
+3. These ask first:
+   - a link of any other scheme;
+   - a file or a folder of the server;
+   - a request that names an app;
+   - a link that names a loopback port that this terminal does not forward yet;
+   - a link whose text can hide where it goes (the table below);
+   - a `javascript`, `data` or `vbscript` link, also when this list names its
+     scheme;
+   - a request that would open more than 5 targets in 10 seconds.
+4. These are refused, and nothing in the request opens:
+   - a target with no scheme, such as `C:\Windows\System32\cmd.exe`;
+   - a `file` link;
+   - a link with a space or a control character;
+   - a link whose user name or host starts with `-`;
+   - an `http` or `https` link with a host or a port that no browser opens.
+
+The question names the pane, the saved server, every target and the app, such
+as `pane …a1b2 on desk asks to open desk's file /home/user/run.sh, zoommtg://x
+in Terminal`. A path is always a path of the server. For a link that names
+loopback ports, the question also names each port to forward, such as `pane
+…a1b2 on desk asks to open http://localhost:5173/app and forward localhost port
+5173 on this machine`.
+
+| A link that can hide where it goes | Example | The question shows |
+|---|---|---|
+| it holds a user name | `https://good.test@evil.test/` | `(host evil.test)` |
+| its host has letters other than English ones, or an `xn--` part | `https://xn--e1awd7f.com` | `(host xn--e1awd7f.com, a name with letters that are not English)` |
+| its host is written with `%` or as an unusual number | `http://2852039166/` | `(host 169.254.169.254)` |
+| its host is a link-local address | `http://169.254.169.254/latest` | `(host 169.254.169.254)` |
+| its host is this machine in another way than `localhost`, `127.0.0.1` or `[::1]` | `http://0.0.0.0:8080/` | `(host 0.0.0.0)` |
+| its host does not follow `//`, or `\` ends it | `https:evil.test` | `(host evil.test)` |
+| it holds a character that shows nothing or turns the text around | `https://good.test/` with `U+202E` | `<U+202E>` in its place |
 
 A question shows ` Open` and ` Deny` on its toast and on its card in the
-notification center. When every target that asks is a link of one scheme,
-the request names no app, and it forwards no loopback port, the question
-shows ` Always` too. `Always` adds that scheme to `open-url-schemes` in this
+notification center. When the one reason to ask is a scheme that this list does
+not name, and every link that asks has that scheme, the question shows
+` Always` too. `Always` adds that scheme to `open-url-schemes` in this
 terminal's `koshi.kdl`, then opens the request. If the file cannot be
 written, the request still opens, and a toast reads
 `open-url-schemes was not saved: <reason>`. A question waits until you
-answer it, or until this terminal's connection to the session ends. At most
+answer it. It goes when the program that asked ends, and when this terminal's
+connection to the session ends. At most
 255 questions wait at once. The next request that asks is refused, and a
-notification says so: `work asks to open zoommtg://join?id=1, and koshi could
-not ask you: 255 questions wait in this terminal`.
+notification says so: `pane …a1b2 on desk asks to open zoommtg://join?id=1, and
+koshi could not ask you: 255 questions wait in this terminal`.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on
@@ -605,7 +656,7 @@ the session machine. A loopback link in the query, such as
 `redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb` of a sign-in page, is
 forwarded too. The request asks first, and the question names each port.
 After `Open`, the terminal forwards each port. A port that this terminal
-already forwards stays as it is. If a port cannot be forwarded, a toast
+already forwards stays as it is and asks nothing. If a port cannot be forwarded, a toast
 gives the reason and the request is refused.
 
 A scheme is one ASCII letter, then letters, digits, `+`, `-` or `.`, two
@@ -689,7 +740,7 @@ this terminal for that server, every connection to `SSH_AUTH_SOCK` also uses
 this terminal's agent with no question. A connection that uses the running
 command alone ends when the command stops. A connection whose variable
 `share-sockets` lists stays open. `koshi forward ssh-agent` stays running
-until Ctrl+C. The viewer checks the command every 250 ms. The viewer allows
+until Ctrl+C, `kill`, or the end of the terminal it runs in. The viewer checks the command every 250 ms. The viewer allows
 at most 1 MiB of queued bytes across all viewer socket streams of one
 attachment.
 
@@ -752,9 +803,10 @@ ways:
 A Mac terminal app that blocks `OSC 52` does not block the first way. With
 `allow #true` on the session's machine, a program in a pane, also in a pane on
 another machine, replaces the clipboard of the Mac with no question. The program
-cannot read the clipboard this way. The Mac has no setting of its own for this:
-with `allow #false` in the `koshi.kdl` of the session's machine, koshi passes no
-copy of a program in a pane on.
+cannot read the clipboard this way. With `allow #false` in the `koshi.kdl` of the
+session's machine, koshi passes no copy of a program in a pane on. With
+`allow-clipboard-writes #false` in the [`remote-server`](#remote-server) block of
+the Mac's own `koshi.kdl`, the Mac takes no copy of a program on that server.
 
 Text that you select with the mouse in koshi and copy reaches the clipboard in
 the same two ways, with `allow #true` and with `allow #false`.
@@ -875,6 +927,14 @@ that decides what they are told.
 | `colorterm` | string — the `COLORTERM` value child programs see | `"truecolor"` | ≥ 0.1.0 |
 | `default-shell` | string — the shell to launch | your `$SHELL` (`%COMSPEC%` on Windows) | ≥ 0.1.0 |
 | `extended-keys` | `"on-request"` or `"always"` — what a pane program receives for a key whose legacy bytes another key also sends | `"on-request"` | ≥ 0.5.0 |
+
+### Variables a pane does not get
+
+A pane does not get the variables that another terminal multiplexer sets for its
+own panes: `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`, `ZELLIJ_PANE_ID` and
+`ZELLIJ_SESSION_NAME`. `TERM_PROGRAM` and `TERM_PROGRAM_VERSION` are removed when
+`TERM_PROGRAM` is `tmux`. Example: with koshi started in tmux, a pane has no
+`TMUX`. With koshi started in Ghostty, a pane has `TERM_PROGRAM=ghostty`.
 
 ### `extended-keys`
 
@@ -1168,22 +1228,63 @@ session on another machine, reached with `koshi join --remote`.
 A link drops when it breaks, or when no byte arrives over it for
 [`remote-link-timeout-ms`](#remote-link-timeout-ms).
 
-On, a link that drops dials that machine again — after 1 second, then 2, 4, 8,
-and 8 before every dial after that — for up to 120 seconds. While it waits, the
+On, a link that drops dials that machine again until the machine answers or you
+quit. The dials come after 1 second, then 2, 4, 8, 16, 32, and 60 seconds before
+every dial after that. While it waits, the
 tab strip reads a tag shaped like `RECONNECTING (attempt 4, retry in 8s)`: the
 first number is the dial it is about to make, and the second is the seconds left
 before that dial. The seconds count down by one each second. While a dial runs,
 the tag reads `RECONNECTING (attempt 4, dialing)`. The attempt number rises by
-one on every dial, so the fourth dial and every dial after it waits the full 8
-seconds. Joining again puts back the tab you were on, the focused pane of
+one on every dial.
+
+The next dial starts at once, and the wait after it is 2 seconds again, when:
+
+- you press a key,
+- an address of your machine changes, as when it joins another Wi-Fi or a VPN
+  starts,
+- your machine wakes from sleep.
+
+At most one dial starts each second. A dial that still runs then gives way to
+the new one. Example: a laptop sleeps on the train for two hours. You open it at
+home, and koshi dials as soon as the laptop is awake.
+
+A change of the network also checks a link that still looks connected. When your
+machine lost the address that the link uses, koshi leaves the link and dials at
+once. Else koshi asks the session for an answer. It keeps the link when an answer
+comes, and it leaves the link when no byte arrives for 2 seconds plus the last
+measured round trip. The [forwards](cli.md#forwarding-a-port-from-a-pane), the paste uploads and
+the pane downloads of the terminal leave a dead link with it, and continue over
+the new one.
+
+Joining again puts back the tab you were on, the focused pane of
 each tab, the fullscreened pane of each tab, and the scroll offset of each pane.
 It also puts back your floating panes: which ones show, where each one sits,
 which ones you pinned or minimized, and which one takes your keys. If that
 floating pane closed while the link was down, your keys go to the shown floating
 pane you focused most recently, else to the tab's focused pane.
-Keys and pastes typed while the link is down are dropped. A resize is not sent
-while the link is down; the link that comes back reports the size the terminal
-has then.
+A resize is not sent while the link is down; the link that comes back reports the
+size the terminal has then.
+
+What you type reaches the session once and in order, or not at all. koshi keeps
+each key, keybinding, paste and click until the session says that it took it.
+When the link comes back, koshi sends again what the session did not take, then
+what you typed while the link was down:
+
+- If the oldest of them is 30 seconds old or newer, all of them go to the session.
+- If the oldest is older than 30 seconds, all of them are dropped. The time counts
+  while your machine sleeps.
+- If they are more than 1024 keys, keybindings and pastes, or more than one frame
+  of pasted text (16 MiB), all of them are dropped.
+- If the session no longer holds your terminal's place, all of them are dropped.
+
+The session checks the age too. It refuses a key that is older than 30 seconds
+when it arrives, and each key after it, until your terminal knows of the refusal.
+Example: you press Enter and close the lid. You open it 10 minutes later, and the
+Enter does not run.
+
+koshi names what was dropped: `12 keys and 1 paste did not reach desk`. The next
+Enter then asks before it goes to the pane
+([Question before Enter](keybinding.md#question-before-enter)).
 
 The quit keybinding (`<leader>q` by default, in normal and locked mode) leaves
 at once while the link is down, also while a dial runs. koshi then prints `left
@@ -1203,10 +1304,15 @@ too. A `koshi remote edit` or a `koshi join
 and a message that names the saved server names it as it is saved at that
 moment: a server saved as `work` and renamed `lab` reads `lab`.
 
-A refusal no dial can change stops the dialing at once, without waiting the 120
-seconds out: the certificate the server presents is not the expected one, the
-server does not admit the token, the token does not reach the session, or the
-two builds share no protocol version. The dialing also stops when no saved
+A server that presents another certificate than the expected one gets nothing
+from koshi, and the dialing goes on: another machine can hold that address on the
+network you are on. koshi says so once in the notification center: the reason,
+then `koshi dials again until you quit`.
+
+An answer no dial can change stops the dialing at once: the server does not
+admit the token, the session has ended or your access does not reach it, or the
+two builds share no protocol version. A terminal whose session ended while the
+link was down says so and exits with code 0. The dialing also stops when no saved
 server is at any of those addresses any more, as after `koshi remote forget` or
 a `koshi remote edit` that replaces every address, when a newer koshi wrote the
 saved servers, and when the saved servers cannot be read. Every identical dial
@@ -1219,7 +1325,7 @@ continues in the new koshi. It prints `koshi: another koshi build is installed
 now; attaching to session <session> again with <path>`, and the new koshi joins
 the session in the same terminal, as the same client while the session still
 holds that client. The new koshi dials again while the link stays down, 2, 4, 8,
-then 8 seconds apart, for up to 120 seconds. A server or a session that still
+then 8 seconds apart, until the server answers. A server or a session that still
 runs an older koshi is dialled again for up to 30 seconds. Ctrl+C stops the
 dialing.
 
@@ -1307,10 +1413,9 @@ Each terminal reads this for itself. It applies only to a terminal viewing a
 session on another machine, reached with `koshi join --remote`. A terminal
 viewing a session on this machine sends no ping and has no time limit.
 
-The terminal sends the session a ping once every third of this time. With
-[`local-echo`](#local-echo) not `never`, the same message also measures the
-round trip. The
-session sends the terminal a pong whenever it has sent the terminal nothing
+The terminal sends the session a ping once every third of this time. The same
+message also measures the round trip, unless an answer to an earlier one is still
+on its way. The session sends the terminal a pong whenever it has sent the terminal nothing
 for a third of this time. A link over which no byte reaches the terminal for
 this long has dropped: with `remote-reconnect` on, the terminal dials again,
 and with it off, the terminal ends. A write from the terminal that puts no
@@ -1324,6 +1429,12 @@ to the session. The connection then leaves the `remote connections` count of
 `koshi doctor`, and the session removes the terminal and keeps that terminal's
 view. The terminal gets the view back when it joins again. That removal never
 ends the session, also with `auto-close-session` on.
+
+When you type and no byte comes back for 3 seconds, the terminal asks the session
+for an answer. After 5 seconds with no byte, the tab strip reads `no answer for
+5s`, and the seconds count up. The tag goes away when a byte arrives. The link
+stays until the time above ends, or until a change of the network shows that it
+is dead ([`remote-reconnect`](#remote-reconnect)).
 
 A paste keeps the link for as long as its bytes keep moving, also when it takes
 longer than this time to send.
@@ -1340,8 +1451,9 @@ other side ends the connection this long after the last one. The move then
 fails or tries again, as after a lost link.
 
 Example: with `remote-link-timeout-ms 30000`, the terminal sends a ping every
-10 seconds. A laptop that loses its network shows `RECONNECTING` at most 30
-seconds after the last byte arrived. The serving machine closes the laptop's
+10 seconds. A laptop that loses its Wi-Fi address shows `RECONNECTING` at once. A
+laptop that keeps its address while the network behind it stops shows
+`RECONNECTING` at most 30 seconds after the last byte arrived. The serving machine closes the laptop's
 connection at most 30 seconds after the last byte from the laptop arrived. A
 paste that takes two minutes to send over a slow link keeps the link. A resumed
 download whose 20 GB of held bytes take 90 seconds to check keeps its
@@ -1480,10 +1592,8 @@ that terminal has not left, so the session keeps running.
 
 A restart into a new build, such as the one `koshi update` starts, is not a
 leaving. Each attached terminal reconnects by itself. Keys and pastes typed
-while it reconnects go to the restarted session once the terminal joins it, in
-the order they were typed. A terminal holds at most 1024 of them, and at most
-one frame of pasted text; past either limit, everything typed during that
-restart is dropped. If the pane that takes your input after the restart is not
+while it reconnects go to the restarted session under the rules of
+[`remote-reconnect`](#remote-reconnect). If the pane that takes your input after the restart is not
 the pane your screen showed, the keys and pastes typed before your screen shows
 the restarted session are dropped, and koshi shows `Keys not sent: your view
 changed as you typed`. A keybinding typed in that time does not run. The quit
@@ -1654,6 +1764,13 @@ The router keeps running while the port is open or waits for its address, with
 no session running too. `koshi doctor` compares the
 address of the router with the line, and names the step when the two differ.
 
+If the router ends while a session runs, a session starts it again within
+seconds, and the port opens again. The terminals of other machines come back by
+themselves. After the router ended 3 times in 5 minutes, no session starts it
+again: each session shows a notification, and the next `koshi list-sessions`
+starts the router. A router that ends while no session runs starts at the next
+koshi command. Koshi does not start with the machine.
+
 The router reads the `koshi.kdl` of the environment that started it, and only
 that file gives the address of the port. When the `koshi` command you run reads
 another `koshi.kdl`, the `remote-listen` line of that file does nothing, and
@@ -1749,6 +1866,7 @@ file-transfer {
 
 // remote-server "desk" {
 //     allow-remote-actions #false
+//     allow-clipboard-writes #false
 //     share-sockets "SSH_AUTH_SOCK"
 // }
 

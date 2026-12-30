@@ -10,7 +10,9 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use koshi_host::address_watch::{is_address_usable, AddressNotice, AddressWatch};
+use koshi_host::address_watch::{
+    is_address_usable, AddressNotice, AddressWatch, FollowedAddresses,
+};
 use koshi_ipc::router::{
     is_bound_to_configured_address, RemoteListenSetting, RemotePortClosedReason,
 };
@@ -96,12 +98,15 @@ impl RemoteState {
         let watch_number = self.next_address_watch_number;
         self.next_address_watch_number += 1;
         let notice_sender = router_events_sender.clone();
-        let started_watch = AddressWatch::start(listen_address.ip(), move |address_notice| {
-            let _ = notice_sender.send(RouterEvent::AddressNotice {
-                watch_number,
-                address_notice,
-            });
-        });
+        let started_watch = AddressWatch::start(
+            FollowedAddresses::One(listen_address.ip()),
+            move |address_notice| {
+                let _ = notice_sender.send(RouterEvent::AddressNotice {
+                    watch_number,
+                    address_notice,
+                });
+            },
+        );
         match started_watch {
             Ok(address_watch) => AddressWatchState::Running {
                 watch_number,

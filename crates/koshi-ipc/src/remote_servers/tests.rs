@@ -34,6 +34,7 @@ fn build_saved_server(server_name: Option<&str>, server_address: &str) -> SavedS
         certificate_fingerprint: Some("ab".repeat(32)),
         added_at: build_timestamp(100),
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -362,6 +363,7 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     });
     store.saved_servers.push(SavedServer {
@@ -372,6 +374,7 @@ fn a_selector_naming_one_record_and_addressing_another_names_neither() {
         certificate_fingerprint: Some("bb".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     });
 
@@ -396,6 +399,7 @@ fn a_selector_matching_one_record_by_both_its_name_and_its_address_is_that_recor
         certificate_fingerprint: Some("cc".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     });
 
@@ -418,6 +422,7 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
         certificate_fingerprint: Some("dd".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     });
     store.saved_servers.push(SavedServer {
@@ -428,6 +433,7 @@ fn an_unambiguous_name_and_an_unambiguous_address_each_find_their_own_record() {
         certificate_fingerprint: Some("ee".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     });
 
@@ -1254,6 +1260,7 @@ fn a_join_of_an_unknown_machine_saves_a_new_server_that_waits_for_its_answer() {
             certificate_fingerprint: Some("ab".repeat(32)),
             added_at: build_timestamp(700),
             last_used_at: None,
+            access_end: None,
             pending_join: Some(PendingJoin {
                 newest_invite: build_pending_invite("code", &[]),
                 earlier_invites: Vec::new(),
@@ -2207,4 +2214,64 @@ fn a_replaced_address_stays_in_a_code_of_another_machine() {
     );
 
     assert_eq!(store.saved_servers, vec![waiting_server]);
+}
+
+#[test]
+fn an_access_term_ends_as_much_later_as_it_has_time_left() {
+    assert_eq!(
+        AccessEnd::from_access_term(
+            Some(AccessTerm {
+                time_left_ms: 3_600_000,
+                lifetime_ms: 86_400_000,
+            }),
+            build_timestamp(500),
+        ),
+        AccessEnd::At(build_timestamp(4_100))
+    );
+    assert_eq!(
+        AccessEnd::from_access_term(None, build_timestamp(500)),
+        AccessEnd::Never
+    );
+}
+
+#[test]
+fn an_access_term_past_the_longest_lifetime_ends_after_that_lifetime() {
+    assert_eq!(
+        AccessEnd::from_access_term(
+            Some(AccessTerm {
+                time_left_ms: u64::MAX,
+                lifetime_ms: u64::MAX,
+            }),
+            build_timestamp(500),
+        ),
+        AccessEnd::At(build_timestamp(500) + MAX_TOKEN_LIFETIME_DURATION)
+    );
+}
+
+#[test]
+fn the_access_end_goes_only_to_the_server_that_holds_the_admitted_secret() {
+    let mut store = ServerStore::new();
+    let admitted_server = build_server_at(Some("work"), &["192.0.2.20:7654"]);
+    let other_server = SavedServer {
+        connection_token: ConnectionToken::from_secret("another secret"),
+        certificate_fingerprint: Some("cd".repeat(32)),
+        ..build_server_at(Some("home"), &["192.0.2.30:7654"])
+    };
+    store.saved_servers = vec![admitted_server.clone(), other_server.clone()];
+
+    store.set_access_end(
+        &admitted_server.connection_token,
+        AccessEnd::At(build_timestamp(900)),
+    );
+
+    assert_eq!(
+        store.saved_servers,
+        vec![
+            SavedServer {
+                access_end: Some(AccessEnd::At(build_timestamp(900))),
+                ..admitted_server
+            },
+            other_server,
+        ]
+    );
 }

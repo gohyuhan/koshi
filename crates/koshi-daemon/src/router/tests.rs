@@ -3332,7 +3332,7 @@ fn a_full_event_queue_does_not_hold_off_a_probe_that_is_due() {
     router_events_sender
         .send(RouterEvent::RestartDue)
         .expect("the restart is queued");
-    let rows_receivers: Vec<Receiver<Vec<RemoteSessionRow>>> = (0..QUEUED_ROW_REQUEST_COUNT)
+    let rows_receivers: Vec<Receiver<RemoteSessionListing>> = (0..QUEUED_ROW_REQUEST_COUNT)
         .map(|_| {
             let (rows_sender, rows_receiver) = mpsc::channel();
             router_events_sender
@@ -3349,7 +3349,11 @@ fn a_full_event_queue_does_not_hold_off_a_probe_that_is_due() {
         probed_session_id,
         build_unwatched_session_record(socket_address),
     )]);
-    let expected_rows = list_remote_session_rows(&session_registry, &TokenScope::HostWide);
+    let expected_rows = RemoteSessionListing {
+        session_rows: list_remote_session_rows(&session_registry, &TokenScope::HostWide),
+        has_whole_machine_grant: true,
+        unanswered_session_count: 0,
+    };
     let loop_thread = std::thread::spawn(move || {
         let mut router_sessions = RouterSessions::from_session_registry(session_registry);
         run_dispatch_loop(
@@ -4417,7 +4421,14 @@ fn a_remote_row_request_answers_at_once_and_lists_a_session_once_its_answer_arri
     };
 
     let first_rows_started_at = Instant::now();
-    assert_eq!(list_session_rows(&mut router_sessions), Vec::new());
+    assert_eq!(
+        list_session_rows(&mut router_sessions),
+        RemoteSessionListing {
+            session_rows: Vec::new(),
+            has_whole_machine_grant: true,
+            unanswered_session_count: 1,
+        }
+    );
     assert!(
         first_rows_started_at.elapsed() < PROMPT_ANSWER_DURATION,
         "the rows do not wait for the unanswered description"
@@ -4438,10 +4449,14 @@ fn a_remote_row_request_answers_at_once_and_lists_a_session_once_its_answer_arri
     );
     assert_eq!(
         list_session_rows(&mut router_sessions),
-        vec![RemoteSessionRow {
-            session_id: unlisted_session_id,
-            session_name: "S-quiet-lake".to_string(),
-        }]
+        RemoteSessionListing {
+            session_rows: vec![RemoteSessionRow {
+                session_id: unlisted_session_id,
+                session_name: "S-quiet-lake".to_string(),
+            }],
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }
     );
     let listener = session_server_thread
         .join()
@@ -5074,7 +5089,10 @@ fn build_remote_state_admitting_one_connection() -> RemoteState {
             remote_connection_id: 0,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: None,
+            },
             connection_role: RemoteConnectionRole::Admitted,
         });
     remote_state
@@ -5133,7 +5151,13 @@ fn a_remote_locate_request_for_a_silent_session_waits_without_holding_the_dispat
 
     assert_eq!(
         receive_located_session(&endpoint_receiver),
-        Ok(Err(LocateRefusal::NotReached))
+        Ok(Err(LocateRefusal::SessionNotReached(
+            RemoteSessionListing {
+                session_rows: Vec::new(),
+                has_whole_machine_grant: true,
+                unanswered_session_count: 1,
+            }
+        )))
     );
     drop(session_listener);
 }
@@ -7664,6 +7688,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         &connection_token,
         "desk",
         &certificate_fingerprint,
+        None,
         DIAL_TIMEOUT_DURATION,
         None,
         None,
@@ -7694,16 +7719,18 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
         &connection_token,
         "desk",
         &certificate_fingerprint,
+        None,
         DIAL_TIMEOUT_DURATION,
         None,
         None,
         || {},
     )
     .expect("the secret is admitted");
-    let remote_session_rows = remote_client::list_remote_sessions(&mut listing_connection)
+    let remote_session_listing = remote_client::list_remote_sessions(&mut listing_connection)
         .expect("the sessions are listed");
     assert_eq!(
-        remote_session_rows
+        remote_session_listing
+            .session_rows
             .iter()
             .map(|remote_session_row| remote_session_row.session_id)
             .collect::<Vec<_>>(),
@@ -7768,14 +7795,132 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     assert_eq!(join_dispatch_loop_thread(loop_thread), RouterExit::Restart);
 }
 
+/// A remote attach of the connection numbered `remote_connection_id`, whose wait
+/// for the sessions in `awaited_session_ids` has ended.
+fn build_waiting_remote_locate(
+    scope: TokenScope,
+    remote_connection_id: u64,
+    session_selector: SessionSelector,
+    awaited_session_ids: &[SessionId],
+) -> WaitingRemoteLocate {
+    WaitingRemoteLocate {
+        scope,
+        remote_connection_id,
+        session_selector,
+        locate_purpose: RemoteLocatePurpose::Attach,
+        link_timeout_ms: None,
+        awaited_session_ids: awaited_session_ids.iter().copied().collect(),
+        answer_deadline: Instant::now(),
+        response_sender: mpsc::channel().0,
+    }
+}
+
+#[test]
+fn an_attach_that_reaches_no_session_names_the_sessions_the_scope_reaches() {
+    // `S-quiet-lake` and `S-loud-river` are listed. Two sessions gave no
+    // answer. A one-session scope sees its own session alone, listed or silent.
+    let reached_session_id = SessionId::new();
+    let other_session_id = SessionId::new();
+    let first_silent_session_id = SessionId::new();
+    let second_silent_session_id = SessionId::new();
+    let gone_session_id = SessionId::new();
+    let runtime_directory = build_test_runtime_directory();
+    let mut router_sessions = RouterSessions::from_session_registry(build_session_registry(&[
+        (reached_session_id, "S-quiet-lake"),
+        (other_session_id, "S-loud-river"),
+    ]));
+    for silent_session_id in [first_silent_session_id, second_silent_session_id] {
+        insert_description_in_flight(
+            &mut router_sessions,
+            silent_session_id,
+            compute_expired_asked_at(),
+        );
+    }
+    let mut remote_state = build_remote_state_admitting_one_connection();
+    let reached_row = RemoteSessionRow {
+        session_id: reached_session_id,
+        session_name: "S-quiet-lake".to_string(),
+    };
+    let other_row = RemoteSessionRow {
+        session_id: other_session_id,
+        session_name: "S-loud-river".to_string(),
+    };
+    let unknown_name = || SessionSelector::SessionName("nosuch".to_string());
+
+    for (scope, session_selector, expected_rows, expected_unanswered_session_count) in [
+        (
+            TokenScope::HostWide,
+            unknown_name(),
+            vec![other_row.clone(), reached_row.clone()],
+            2,
+        ),
+        (
+            TokenScope::HostWide,
+            SessionSelector::SessionId(gone_session_id),
+            vec![other_row.clone(), reached_row.clone()],
+            0,
+        ),
+        (
+            TokenScope::HostWide,
+            SessionSelector::SessionId(first_silent_session_id),
+            vec![other_row, reached_row.clone()],
+            1,
+        ),
+        (
+            TokenScope::Session(reached_session_id),
+            SessionSelector::SessionName("S-loud-river".to_string()),
+            vec![reached_row],
+            0,
+        ),
+        (
+            TokenScope::Session(second_silent_session_id),
+            unknown_name(),
+            Vec::new(),
+            1,
+        ),
+        (
+            TokenScope::Session(gone_session_id),
+            SessionSelector::SessionId(gone_session_id),
+            Vec::new(),
+            0,
+        ),
+    ] {
+        let has_whole_machine_grant = scope == TokenScope::HostWide;
+        let locate_answer = open_located_remote_session(
+            runtime_directory.path(),
+            &router_sessions,
+            &mut remote_state,
+            &build_waiting_remote_locate(
+                scope,
+                0,
+                session_selector.clone(),
+                &[first_silent_session_id, second_silent_session_id],
+            ),
+        )
+        .map(|remote_session_opening| remote_session_opening.located_session);
+        assert_eq!(
+            locate_answer,
+            Err(LocateRefusal::SessionNotReached(RemoteSessionListing {
+                session_rows: expected_rows,
+                has_whole_machine_grant,
+                unanswered_session_count: expected_unanswered_session_count,
+            })),
+            "{session_selector:?}"
+        );
+    }
+}
+
 #[test]
 fn an_attach_that_arrives_after_the_cut_is_refused_rather_than_bridged() {
     // The locate for an attach checks the connection's registration before it
     // resolves the session. Closing the connections for the token hash removes
-    // that registration: the same locate then answers `None`.
+    // that registration: the same locate is then refused, and names no session.
     let runtime_directory = build_test_runtime_directory();
     let session_id = SessionId::new();
-    let session_registry = build_session_registry(&[(session_id, "S-quiet-lake")]);
+    let router_sessions = RouterSessions::from_session_registry(build_session_registry(&[(
+        session_id,
+        "S-quiet-lake",
+    )]));
     let token_hash = "b".repeat(64);
     let mut remote_state = build_no_remote_state();
     let (_caller_stream, served_stream) = build_loopback_connection_pair();
@@ -7787,38 +7932,46 @@ fn an_attach_that_arrives_after_the_cut_is_refused_rather_than_bridged() {
             remote_connection_id: 7,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: None,
+            },
             connection_role: RemoteConnectionRole::Admitted,
         });
+    let remote_locate = build_waiting_remote_locate(
+        TokenScope::HostWide,
+        7,
+        SessionSelector::SessionId(session_id),
+        &[],
+    );
 
-    let remote_session_before_close = locate_remote_session(
+    let remote_session_before_close = open_located_remote_session(
         runtime_directory.path(),
-        &session_registry,
-        &remote_state,
-        &TokenScope::HostWide,
-        7,
-        &SessionSelector::SessionId(session_id),
-    );
+        &router_sessions,
+        &mut remote_state,
+        &remote_locate,
+    )
+    .map(|remote_session_opening| remote_session_opening.located_session);
     remote_state.close_connections_for_token_hashes(&[token_hash]);
-    let remote_session_after_close = locate_remote_session(
+    let remote_session_after_close = open_located_remote_session(
         runtime_directory.path(),
-        &session_registry,
-        &remote_state,
-        &TokenScope::HostWide,
-        7,
-        &SessionSelector::SessionId(session_id),
-    );
+        &router_sessions,
+        &mut remote_state,
+        &remote_locate,
+    )
+    .map(|remote_session_opening| remote_session_opening.located_session);
 
     assert_eq!(
         remote_session_before_close,
-        Some(LocatedSession {
+        Ok(LocatedSession {
             runtime_directory: runtime_directory.path().to_path_buf(),
             session_id,
         }),
         "the same attach reached the session while the connection stood"
     );
     assert_eq!(
-        remote_session_after_close, None,
+        remote_session_after_close,
+        Err(LocateRefusal::ConnectionDropped),
         "the cut connection reaches nothing"
     );
     assert_eq!(
@@ -7908,26 +8061,11 @@ fn an_attach_to_a_session_the_secret_does_not_reach_is_refused() {
         (reached_session_id, "S-quiet-lake"),
         (other_session_id, "S-loud-river"),
     ]);
-    let mut remote_state = build_no_remote_state();
-    let (_caller_stream, served_stream) = build_loopback_connection_pair();
-    remote_state
-        .admitted_remote_connections
-        .push(AdmittedRemoteConnection {
-            token_hash: "c".repeat(64),
-            tcp_stream: served_stream,
-            remote_connection_id: 3,
-            granted_identity: "ada".to_string(),
-            has_whole_machine_grant: true,
-            grant_expires_at: None,
-            connection_role: RemoteConnectionRole::Admitted,
-        });
     let locate_session = |scope: &TokenScope, session_selector: &SessionSelector| {
         locate_remote_session(
             runtime_directory.path(),
             &session_registry,
-            &remote_state,
             scope,
-            3,
             session_selector,
         )
     };
@@ -7979,26 +8117,11 @@ fn an_attach_naming_a_session_this_machine_does_not_run_reaches_nothing() {
     let running_session_id = SessionId::new();
     let runtime_directory = build_test_runtime_directory();
     let session_registry = build_session_registry(&[(running_session_id, "S-quiet-lake")]);
-    let mut remote_state = build_no_remote_state();
-    let (_caller_stream, served_stream) = build_loopback_connection_pair();
-    remote_state
-        .admitted_remote_connections
-        .push(AdmittedRemoteConnection {
-            token_hash: "f".repeat(64),
-            tcp_stream: served_stream,
-            remote_connection_id: 9,
-            granted_identity: "ada".to_string(),
-            has_whole_machine_grant: true,
-            grant_expires_at: None,
-            connection_role: RemoteConnectionRole::Admitted,
-        });
     let locate_session = |session_selector: &SessionSelector| {
         locate_remote_session(
             runtime_directory.path(),
             &session_registry,
-            &remote_state,
             &TokenScope::HostWide,
-            9,
             session_selector,
         )
     };
@@ -8046,26 +8169,11 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
             has_exit_watcher: false,
         },
     );
-    let mut remote_state = build_no_remote_state();
-    let (_caller_stream, served_stream) = build_loopback_connection_pair();
-    remote_state
-        .admitted_remote_connections
-        .push(AdmittedRemoteConnection {
-            token_hash: "a".repeat(64),
-            tcp_stream: served_stream,
-            remote_connection_id: 5,
-            granted_identity: "ada".to_string(),
-            has_whole_machine_grant: true,
-            grant_expires_at: None,
-            connection_role: RemoteConnectionRole::Admitted,
-        });
     let locate_session = |session_selector: &SessionSelector| {
         locate_remote_session(
             runtime_directory.path(),
             &session_registry,
-            &remote_state,
             &TokenScope::HostWide,
-            5,
             session_selector,
         )
     };
@@ -8122,7 +8230,10 @@ fn the_report_that_one_connection_ended_drops_that_registration_and_no_other() {
                 remote_connection_id,
                 granted_identity: "ada".to_string(),
                 has_whole_machine_grant: true,
-                grant_expires_at: None,
+                grant_period: GrantPeriod {
+                    issued_at: SystemTime::UNIX_EPOCH,
+                    expires_at: None,
+                },
                 connection_role: RemoteConnectionRole::Admitted,
             });
     }
@@ -8303,6 +8414,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
         remote_server_response,
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         },
         "the settled version is the highest both ends speak, not the caller's highest"
     );
@@ -8337,6 +8449,7 @@ fn an_admitted_secret_is_registered_with_its_scope_and_stamped_in_the_store() {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: 0,
+            access_term: None,
         })
     );
     assert_eq!(
@@ -8399,6 +8512,7 @@ fn an_admission_carries_the_grant_identity_as_label_text() {
             scope: TokenScope::HostWide,
             granted_identity: "Bob Smith[2J".to_string(),
             remote_connection_id: 0,
+            access_term: None,
         })
     );
 }
@@ -8466,6 +8580,7 @@ fn an_admission_reads_the_store_and_does_not_write_it() {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: 0,
+            access_term: None,
         })
     );
 
@@ -8734,6 +8849,7 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
                 scope: TokenScope::HostWide,
                 granted_identity: "alice".to_string(),
                 remote_connection_id: admission_index as u64,
+                access_term: None,
             }),
             "admission {admission_index} of {MAX_LIVE_REMOTE_CONNECTION_COUNT} takes the next number"
         );
@@ -8834,6 +8950,7 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
             remote_connection_id: MAX_LIVE_REMOTE_CONNECTION_COUNT as u64,
+            access_term: None,
         }),
         "the connection taking that place takes the next number, not the freed one"
     );
@@ -9407,7 +9524,7 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         assert_eq!(
             scene.serve(true),
             RouterResult::RemotePortRefused {
-                open_refusal: open_refusal.clone(),
+                open_refusal: open_refusal.clone().into(),
                 is_remote_access_enabled: false,
                 remote_port: None,
                 config_file_path: Some(scene.config_file_path.clone()),
@@ -9419,7 +9536,7 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         assert_eq!(
             scene.serve(true),
             RouterResult::RemotePortRefused {
-                open_refusal,
+                open_refusal: open_refusal.into(),
                 is_remote_access_enabled: true,
                 remote_port: Some(remote_port.clone()),
                 config_file_path: Some(scene.config_file_path.clone()),
@@ -9507,7 +9624,8 @@ fn a_named_address_that_does_not_open_names_the_port_that_is_still_open() {
         RouterResult::RemotePortRefused {
             open_refusal: format!(
                 "the remote listener could not open {occupied_address}: {bind_error}"
-            ),
+            )
+            .into(),
             is_remote_access_enabled: true,
             remote_port: Some(remote_port.clone()),
             config_file_path: Some(scene.config_file_path.clone()),
@@ -10203,12 +10321,13 @@ fn a_certificate_that_cannot_be_read_refuses_the_open_and_names_the_address() {
 
 #[test]
 fn a_record_that_cannot_be_written_gives_the_port_back() {
-    // A folder stands where the remote access record goes.
+    // A folder stands where the remote access record goes. It is empty: the write
+    // takes the right to enter it away, so nothing could be deleted in it.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let remote_access_record_path =
         RemoteAccessRecord::resolve_remote_access_record_path(&data_directory);
-    std::fs::create_dir_all(remote_access_record_path.join("held"))
+    std::fs::create_dir_all(&remote_access_record_path)
         .expect("the folder in the record's place is made");
     let record_write_error = write_remote_access_record_if_absent(&data_directory)
         .expect_err("the record cannot be written");
@@ -10303,7 +10422,10 @@ fn the_status_names_the_open_address_the_connection_count_and_the_config_file() 
                     remote_connection_id,
                     granted_identity: "ada".to_string(),
                     has_whole_machine_grant: true,
-                    grant_expires_at: None,
+                    grant_period: GrantPeriod {
+                        issued_at: SystemTime::UNIX_EPOCH,
+                        expires_at: None,
+                    },
                     connection_role: RemoteConnectionRole::Admitted,
                 });
             served_stream
@@ -10927,7 +11049,10 @@ fn build_remote_state_with_one_admitted_caller() -> (RemoteState, TcpStream) {
             remote_connection_id: 0,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: Some(build_ada_grant_expires_at()),
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: Some(build_ada_grant_expires_at()),
+            },
             connection_role: RemoteConnectionRole::Admitted,
         });
     remote_state.next_remote_connection_id = 1;
@@ -11758,7 +11883,10 @@ fn a_revoke_ends_a_live_and_an_away_forward_connection() {
             remote_connection_id: 41,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: None,
+            },
             connection_role: RemoteConnectionRole::Forward {
                 forward_engine: live_engine.clone(),
                 current_resume_token_hash: "current-live".to_string(),
@@ -11802,7 +11930,10 @@ fn a_goodbye_ended_forward_connection_closes_its_engine() {
             remote_connection_id: 42,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: None,
+            },
             connection_role: RemoteConnectionRole::Forward {
                 forward_engine: forward_engine.clone(),
                 current_resume_token_hash: "current-live".to_string(),
@@ -11913,7 +12044,10 @@ fn an_idle_window_that_passes_with_a_live_forward_connection_keeps_the_loop_runn
             remote_connection_id: 41,
             granted_identity: "ada".to_string(),
             has_whole_machine_grant: true,
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH,
+                expires_at: None,
+            },
             connection_role: RemoteConnectionRole::Forward {
                 forward_engine: ForwardStreamEngine::try_new(
                     ForwardStreamRole::Router,
@@ -13443,6 +13577,7 @@ fn session_folder_open_completion_answers_every_open_waiter() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     let session_folder =
@@ -13494,6 +13629,7 @@ fn session_folder_open_completion_answers_close_during_open() {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     let session_folder =
@@ -13573,7 +13709,7 @@ fn a_follow_sends_the_edits_that_do_not_fit_one_frame_first_and_ends_when_its_co
     for expected_result in [
         RouterResult::WaitingEditsPart(vec![build_long_edit(1)]),
         RouterResult::WaitingEditsPart(vec![build_long_edit(2)]),
-        RouterResult::SessionFolderChanged(build_change(vec![build_long_edit(3)])),
+        RouterResult::SessionFolderChanged(Box::new(build_change(vec![build_long_edit(3)]))),
     ] {
         let router_response: RouterResponse =
             terminal_connection.recv().expect("an answer arrives");

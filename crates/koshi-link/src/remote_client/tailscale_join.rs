@@ -27,8 +27,8 @@ use super::dial_stage::{format_dial_stage_text, DialStage};
 use super::{
     build_ambiguous_saved_server_error, build_saved_server_not_found_error, classify_dial_failure,
     format_join_arguments, format_saved_server_label, format_unexpected_remote_answer,
-    is_secret_shaped, is_server_address, load_saved_server_store, validate_remote_server_answer,
-    DialError, DIAL_TIMEOUT_DURATION,
+    is_secret_shaped, is_server_address, load_saved_server_store, parse_remote_welcome, DialError,
+    DIAL_TIMEOUT_DURATION,
 };
 use crate::error::CliError;
 use crate::progress_line::ProgressLine;
@@ -470,9 +470,9 @@ fn read_collected_invite(
             })
         }
         unexpected_answer => Err(
-            match validate_remote_server_answer(&reached_address, &unexpected_answer) {
+            match parse_remote_welcome(&reached_address, &unexpected_answer) {
                 Err(dial_error) => dial_error.into(),
-                Ok(()) => CliError::Runtime {
+                Ok(_) => CliError::Runtime {
                     detail: format_unexpected_remote_answer(&reached_address, "Welcome"),
                 },
             },

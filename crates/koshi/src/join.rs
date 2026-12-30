@@ -20,7 +20,7 @@ use std::io::{self, IsTerminal};
 use std::time::SystemTime;
 
 use koshi_client::attach;
-use koshi_core::ids::parse_prefixed_uuid;
+use koshi_core::ids::{parse_owned_session_id, parse_prefixed_uuid};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::invite_code::{InviteCode, INVITE_CODE_PREFIX};
 use koshi_ipc::remote_servers::{SavedServer, ServerStore};
@@ -67,9 +67,18 @@ pub fn refuse_code_on_command_line(
     })
 }
 
-/// The session that `koshi attach session-<uuid>` names. A terminal of koshi 0.6
-/// or 0.7 runs that command to come back after its session restarted into this
-/// build. `server_reference` is the value of `--remote`.
+/// The session that a `koshi attach` of koshi 0.6 or 0.7 names, or `None` for one
+/// that shows the sessions of a server. `server_reference` is the value of
+/// `--remote`.
+///
+/// A terminal of those releases runs `attach session-<uuid>` to come back after
+/// its session restarted into this build. When it ends instead, it prints one of
+/// these commands for the person to run:
+///
+/// - `koshi attach session-<uuid>`
+/// - `koshi attach 1001/session-<uuid>`
+/// - `koshi attach --remote desk`
+/// - `koshi attach --remote desk session-<uuid>`
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] for every other use of `koshi attach`, which names
@@ -77,13 +86,19 @@ pub fn refuse_code_on_command_line(
 pub fn parse_previous_attach_arguments(
     previous_arguments: &[String],
     server_reference: Option<&str>,
-) -> Result<String, CliError> {
-    if let ([session_id_text], None) = (previous_arguments, server_reference) {
-        if session_id_text.starts_with("session-")
-            && parse_prefixed_uuid(session_id_text, "session").is_ok()
-        {
-            return Ok(session_id_text.clone());
+) -> Result<Option<String>, CliError> {
+    match previous_arguments {
+        [] if server_reference.is_some() => return Ok(None),
+        [session_text] => {
+            let is_session_id = session_text.starts_with("session-")
+                && parse_prefixed_uuid(session_text, "session").is_ok();
+            let is_owned_session_id = server_reference.is_none()
+                && matches!(parse_owned_session_id(session_text), Ok(Some(_)));
+            if is_session_id || is_owned_session_id {
+                return Ok(Some(session_text.clone()));
+            }
         }
+        _ => {}
     }
     Err(CliError::InvalidArgs {
         detail: "`koshi attach` is now `koshi join`; it takes the same session and the same \
@@ -228,7 +243,9 @@ pub fn run_join_with_invite(
 ///
 /// `more_address` is an address of the server, as `host:port`, beside the ones the
 /// code holds. Without a terminal, nothing opens, and one line names the command
-/// that opens the sessions, or the session that `session_argument` names.
+/// that opens the sessions, or the session that `session_argument` names. With
+/// no `session_argument`, a server that runs no session is no failure: one line
+/// on standard output names the next command.
 ///
 /// # Errors
 /// As [`run_join_with_invite`] states for the time after the code is read.
@@ -254,10 +271,13 @@ fn join_and_open(
     if !is_terminal_present {
         return Ok(());
     }
-    if !attach::attach_joined_server(joined_server, session_argument, loaded_app_config)? {
-        print!("{}", output::render_server_without_session(&server_label));
+    match attach::attach_joined_server(joined_server, session_argument, loaded_app_config) {
+        Err(CliError::RemoteSessionNotRunning { detail }) if session_argument.is_none() => {
+            println!("{detail}");
+            Ok(())
+        }
+        attach_result => attach_result,
     }
-    Ok(())
 }
 
 /// Whether `invite_code` names the certificate that the router of this user

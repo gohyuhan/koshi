@@ -6,7 +6,7 @@
 //! this module renders can print one.
 
 use super::*;
-use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
+use koshi_ipc::remote_servers::{AccessEnd, SavedServer, ServerAddresses};
 use koshi_ipc::tls::format_certificate_fingerprint;
 
 /// Render a `remote list` answer.
@@ -72,13 +72,23 @@ struct RemoteServerRow {
     /// [`format_utc_timestamp`] writes it, or `None` when none has since it was
     /// saved.
     last_used_at: Option<String>,
+    /// When the access to this server ends, as the server said on the last
+    /// connection: a time as [`format_utc_timestamp`] writes it, `never` for
+    /// access with no end, or `None` when the server has not said it.
+    access_ends_at: Option<String>,
     /// Whether the server has not answered `koshi join --invite` yet.
     is_join_pending: bool,
 }
 
 /// Column headers for saved-server listings, matching
 /// [`render_remote_server_row_cells`].
-const REMOTE_HEADERS: &[&str] = &["name", "addresses", "fingerprint", "last_used"];
+const REMOTE_HEADERS: &[&str] = &[
+    "name",
+    "addresses",
+    "fingerprint",
+    "last_used",
+    "access_ends",
+];
 
 /// One [`SavedServer`] as a listing row, leaving its secret behind.
 fn build_remote_server_row(saved_server: &SavedServer) -> RemoteServerRow {
@@ -90,6 +100,10 @@ fn build_remote_server_row(saved_server: &SavedServer) -> RemoteServerRow {
             .as_deref()
             .map(format_certificate_fingerprint),
         last_used_at: saved_server.last_used_at.map(format_utc_timestamp),
+        access_ends_at: saved_server.access_end.map(|access_end| match access_end {
+            AccessEnd::Never => "never".to_string(),
+            AccessEnd::At(access_ends_at) => format_utc_timestamp(access_ends_at),
+        }),
         is_join_pending: saved_server.pending_join.is_some(),
     }
 }
@@ -106,5 +120,6 @@ fn render_remote_server_row_cells(remote_server_row: &RemoteServerRow) -> Vec<St
         } else {
             format_optional_cell(remote_server_row.last_used_at.as_ref())
         },
+        format_optional_cell(remote_server_row.access_ends_at.as_ref()),
     ]
 }

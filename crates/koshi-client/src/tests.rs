@@ -1623,6 +1623,8 @@ pub(crate) fn build_render_snapshot(
             typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     })
@@ -2682,33 +2684,41 @@ fn the_link_status_shows_on_the_chrome_the_viewer_paints() {
 
     let joined_at = Instant::now();
     client.show_reconnected_tag(joined_at);
-    let is_reconnected_tag_shown = |client: &Client| {
+    let find_linked_tag = |client: &Client| {
         client
             .build_viewer_chrome(
                 active_tab_id,
                 &CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0),
             )
-            .is_reconnected_tag_shown
+            .linked_tag
     };
-    assert!(is_reconnected_tag_shown(&client));
+    assert_eq!(find_linked_tag(&client), Some(LinkedTag::Reconnected));
     assert_eq!(
         client.compute_next_reconnected_tag_wakeup(joined_at),
         Some(Duration::from_secs(2))
     );
     client.hide_expired_reconnected_tag(joined_at + Duration::from_millis(1999));
-    assert!(is_reconnected_tag_shown(&client), "the tag stays 2 seconds");
-    client.hide_expired_reconnected_tag(joined_at + Duration::from_secs(2));
-    assert!(
-        !is_reconnected_tag_shown(&client),
-        "the tag goes at 2 seconds"
+    assert_eq!(
+        find_linked_tag(&client),
+        Some(LinkedTag::Reconnected),
+        "the tag stays 2 seconds"
     );
+    client.hide_expired_reconnected_tag(joined_at + Duration::from_secs(2));
+    assert_eq!(find_linked_tag(&client), None, "the tag goes at 2 seconds");
     assert_eq!(client.compute_next_reconnected_tag_wakeup(joined_at), None);
 
     client.show_reconnected_tag(joined_at);
+    client.set_no_answer_seconds(Some(5));
+    assert_eq!(
+        find_linked_tag(&client),
+        Some(LinkedTag::NoAnswer { waited_seconds: 5 }),
+        "the wait for an answer shows in place of the join"
+    );
     client.set_link_status(LinkStatus::Redialing(reconnecting_state));
-    assert!(
-        !is_reconnected_tag_shown(&client),
-        "a link drop takes the tag away"
+    assert_eq!(
+        find_linked_tag(&client),
+        None,
+        "a link drop takes both tags away"
     );
 }
 

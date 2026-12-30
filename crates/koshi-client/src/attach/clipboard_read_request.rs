@@ -11,13 +11,15 @@
 //!    U+FEFF, every read keeps the U+FEFF the clipboard text starts with.
 //! 3. Otherwise the terminal asks `Allow once` or `Deny`. The whole request
 //!    has a 90 second deadline. The question waits 30 seconds. A denial,
-//!    timeout or lost connection answers a refusal.
+//!    timeout or lost connection answers a refusal. The question goes when the
+//!    program that asked ends.
 //! 4. `Allow once` reads the clipboard again and answers with the text or a
 //!    read failure.
 use super::clipboard_copy::has_clipboard_target;
 use super::{Home, Incoming, Uplink};
 use crate::{Client, ClipboardReadAnswer};
 use koshi_core::ids::PaneId;
+use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::protocol::{ClipboardReadOutcome, ClipboardReadRefusal, IpcRequestKind};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -162,16 +164,38 @@ impl ClipboardReadRequests {
         }
     }
 
-    /// Refuse every pending request as denied, remove every question, and keep
-    /// the last session clipboard copy recorded.
-    pub(super) fn reset_clipboard_reads(&mut self, uplink: &mut Uplink, client: &mut Client) {
-        for (clipboard_read_request_id, _) in std::mem::take(&mut self.pending_by_request_id) {
+    /// Drop the request `clipboard_read_request_id` and its question, and send
+    /// nothing: the program that made it ended, or the session answered it. A
+    /// request that does not wait changes nothing.
+    pub(super) fn withdraw_clipboard_read(
+        &mut self,
+        client: &mut Client,
+        clipboard_read_request_id: u64,
+    ) {
+        if self
+            .pending_by_request_id
+            .remove(&clipboard_read_request_id)
+            .is_some()
+        {
             client.remove_clipboard_read_request_notification(clipboard_read_request_id);
-            send_clipboard_read_refusal(
-                uplink,
+        }
+    }
+
+    /// Withdraw every request that `waiting_viewer_requests`, the requests
+    /// that wait in the session, does not name.
+    pub(super) fn withdraw_unlisted_clipboard_reads(
+        &mut self,
+        client: &mut Client,
+        waiting_viewer_requests: &[ViewerRequest],
+    ) {
+        let held_request_ids: Vec<u64> = self.pending_by_request_id.keys().copied().collect();
+        for clipboard_read_request_id in held_request_ids {
+            let viewer_request = ViewerRequest::ClipboardRead {
                 clipboard_read_request_id,
-                ClipboardReadRefusal::Denied,
-            );
+            };
+            if !waiting_viewer_requests.contains(&viewer_request) {
+                self.withdraw_clipboard_read(client, clipboard_read_request_id);
+            }
         }
     }
 

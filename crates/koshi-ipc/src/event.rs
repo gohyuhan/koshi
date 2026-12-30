@@ -78,6 +78,7 @@ use koshi_core::notification::{NotificationEntry, NotificationQueue};
 use serde::{Deserialize, Serialize};
 
 use crate::frame::FrameImageTransfer;
+use crate::machine_uptime::MachineUptime;
 use crate::transfer::TransferId;
 use crate::wire::{MaybeKnown, WireName, WireVariants};
 
@@ -215,6 +216,10 @@ pub enum SessionEvent {
         /// one for this client; `None` when it holds none. The client
         /// takes the set as its received set.
         pane_listening_ports: Option<Vec<crate::forward_stream::PaneListeningPort>>,
+        /// Every request of a pane command that waits for this client's
+        /// answer, in [`ViewerRequest`] order. The client drops each request it
+        /// holds that the list does not name.
+        waiting_viewer_requests: Vec<ViewerRequest>,
     },
     /// The session's notification queue took one post. Sent once to every
     /// attached client.
@@ -264,6 +269,9 @@ pub enum SessionEvent {
         /// Written as one base64 string.
         #[serde(with = "crate::bytes")]
         copied_bytes: Vec<u8>,
+        /// Whether a program in the pane made the copy, and not the person at
+        /// this client.
+        is_program_copy: bool,
     },
     /// The first bytes of a copy longer than
     /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
@@ -326,6 +334,9 @@ pub enum SessionEvent {
     RoundTripAnswer {
         /// The `request_id` of the answered request.
         request_id: u64,
+        /// The uptime of the session's machine when it wrote this answer, or
+        /// `None` when its system does not give it.
+        session_uptime: Option<MachineUptime>,
     },
     /// The answer to the client's
     /// [`FindPaneLink`](crate::protocol::IpcRequestKind::FindPaneLink).
@@ -372,6 +383,8 @@ pub enum SessionEvent {
     ForwardStartRequested {
         /// The number the answer carries.
         forward_start_request_id: u64,
+        /// The pane whose receiving terminal carries the forward.
+        pane_id: PaneId,
         /// Which machine listens.
         direction: crate::forward_stream::ForwardDirection,
         /// The listen end to start.
@@ -414,6 +427,13 @@ pub enum SessionEvent {
         /// The environment variable whose value names the socket on each machine.
         variable_name: String,
     },
+    /// The pane command that made `viewer_request` of this client ended before
+    /// the client answered it. The client takes the question about it away. Sent
+    /// to that client alone.
+    ViewerRequestWithdrawn {
+        /// The request that waits for no answer.
+        viewer_request: ViewerRequest,
+    },
     /// The whole set of TCP ports pane programs listen on, in port order.
     /// Sent to a client alone, only while it may receive automatic
     /// forwards. The client forwards each port by itself where its
@@ -421,6 +441,26 @@ pub enum SessionEvent {
     PaneListeningPortsChanged {
         /// Every pane listening port, in port order.
         pane_listening_ports: Vec<crate::forward_stream::PaneListeningPort>,
+    },
+}
+
+/// One request of a pane command that a client answers once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ViewerRequest {
+    /// An [`OpenOnViewerRequested`](SessionEvent::OpenOnViewerRequested).
+    OpenOnViewer {
+        /// The number the request carried.
+        open_on_viewer_request_id: u64,
+    },
+    /// A [`ClipboardReadRequested`](SessionEvent::ClipboardReadRequested).
+    ClipboardRead {
+        /// The number the request carried.
+        clipboard_read_request_id: u64,
+    },
+    /// A [`ForwardStartRequested`](SessionEvent::ForwardStartRequested).
+    ForwardStart {
+        /// The number the request carried.
+        forward_start_request_id: u64,
     },
 }
 
@@ -468,6 +508,7 @@ impl SessionEvent {
             SessionEvent::OpenOnViewerRequested { .. } => "OpenOnViewerRequested",
             SessionEvent::ClipboardReadRequested { .. } => "ClipboardReadRequested",
             SessionEvent::ViewerSocketRequested { .. } => "ViewerSocketRequested",
+            SessionEvent::ViewerRequestWithdrawn { .. } => "ViewerRequestWithdrawn",
             SessionEvent::PaneListeningPortsChanged { .. } => "PaneListeningPortsChanged",
         }
     }
@@ -505,6 +546,7 @@ impl WireVariants for SessionEvent {
         "OpenOnViewerRequested",
         "ClipboardReadRequested",
         "ViewerSocketRequested",
+        "ViewerRequestWithdrawn",
         "PaneListeningPortsChanged",
     ];
 }

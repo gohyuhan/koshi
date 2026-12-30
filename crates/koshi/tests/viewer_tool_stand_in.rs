@@ -351,6 +351,7 @@ fn assert_next_clipboard_copy(
             pane_id: session.list_pane_ids()[0],
             clipboard_targets: "c".to_string(),
             copied_bytes: copied_bytes.to_vec(),
+            is_program_copy: true,
         }
     );
 }
@@ -810,8 +811,6 @@ fn a_copy_of_argument_text_whose_commit_gets_no_answer_exits_with_1_and_runs_no_
 /// A `koshi serve-session` process under a fresh test home, whose `PATH`
 /// names only `tools`, a folder in the test home that holds a fake `xclip`.
 struct SessionWithFakeTool {
-    /// The test home. Dropping it removes every file the test made.
-    home_directory: TempDir,
     /// The runtime directory the session serves.
     runtime_directory: PathBuf,
     /// The session the process serves.
@@ -823,6 +822,8 @@ struct SessionWithFakeTool {
     /// The folder that holds the fake `xclip`, and the session's whole `PATH`.
     #[cfg(unix)]
     tool_directory: PathBuf,
+    /// The test home. Dropping it removes every file the test made.
+    home_directory: TempDir,
 }
 
 /// Start a session server under a fresh test home whose `koshi.kdl` holds

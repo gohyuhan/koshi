@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use koshi_client::attach::RedialSchedule;
+use koshi_client::attach::{RedialSchedule, MAX_UNATTENDED_REDIAL_WAIT_DURATION};
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::byte_count::format_byte_count;
 use koshi_core::command::CliExitCode;
@@ -55,6 +55,9 @@ const PROGRESS_LINE_INTERVAL_DURATION: Duration = Duration::from_millis(250);
 /// The file in this user's koshi state folder whose bytes stand for the names
 /// that running `koshi download --remote` commands save.
 const DOWNLOAD_NAME_LOCK_FILE_NAME: &str = "download-names.lock";
+
+/// How long after its connection ended a transfer dials again: 120 seconds.
+const REDIAL_WINDOW_DURATION: Duration = Duration::from_secs(120);
 
 /// Offer `local_paths`, files and folders of this machine, to one terminal
 /// attached to the session of the pane `in_session_context` names: the
@@ -279,13 +282,13 @@ pub fn run_remote_download(
         name_lock_file,
     );
     let mut progress_line = TransferProgressLine::for_standard_error();
-    let mut redial_schedule: Option<RedialSchedule> = None;
+    let mut transfer_redial: Option<TransferRedial> = None;
     loop {
         let (mut frame_reader, frame_writer) =
             match open_remote_attempt(server_reference, "download", link_timeout, None) {
                 Ok(transfer_halves) => transfer_halves,
                 Err(dial_error) => {
-                    wait_after_dial_failure(&mut redial_schedule, "download", dial_error)?;
+                    wait_after_dial_failure(&mut transfer_redial, "download", dial_error)?;
                     continue;
                 }
             };
@@ -313,7 +316,7 @@ pub fn run_remote_download(
             }
             Err(link_ended @ DownloadReceiveError::LinkEnded) => {
                 wait_for_redial(
-                    &mut redial_schedule,
+                    &mut transfer_redial,
                     attempt_progress.has_moved_bytes(),
                     "download",
                     CliError::Runtime {
@@ -389,7 +392,7 @@ pub fn run_remote_upload(
         detail: format!("could not watch for Ctrl+C: {watch_error}"),
     })?;
     let mut progress_line = TransferProgressLine::for_standard_error();
-    let mut redial_schedule: Option<RedialSchedule> = None;
+    let mut transfer_redial: Option<TransferRedial> = None;
     loop {
         let (mut frame_reader, frame_writer) = match open_remote_attempt(
             server_reference,
@@ -400,7 +403,7 @@ pub fn run_remote_upload(
             Ok(transfer_halves) => transfer_halves,
             Err(dial_error) => {
                 transfer_stop.clear_attempt_connection();
-                wait_after_dial_failure(&mut redial_schedule, "upload", dial_error)?;
+                wait_after_dial_failure(&mut transfer_redial, "upload", dial_error)?;
                 continue;
             }
         };
@@ -434,7 +437,7 @@ pub fn run_remote_upload(
             }
             Err(link_ended @ UploadSendError::Sending(TransferSendError::LinkEnded { .. })) => {
                 wait_for_redial(
-                    &mut redial_schedule,
+                    &mut transfer_redial,
                     attempt_progress.has_moved_bytes(),
                     "upload",
                     CliError::Runtime {
@@ -464,9 +467,9 @@ pub fn run_remote_upload(
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying what [`remote_client::resolve_server`]
-/// gives, and carrying [`CliError::Runtime`] reading `desk runs no session
-/// that this token reaches; start one there` for a server that lists no
-/// session. What [`remote_client::connect_saved_server`],
+/// gives. What [`remote_client::build_no_session_error`] gives for a server that
+/// lists no session, as [`DialError::Unreachable`] when a session gave no
+/// answer, and as [`DialError::Refused`] otherwise. What [`remote_client::connect_saved_server`],
 /// [`remote_client::list_remote_sessions`] and
 /// [`remote_client::open_remote_transfer`] give.
 fn open_remote_attempt(
@@ -483,17 +486,20 @@ fn open_remote_attempt(
         transfer_stop,
         None,
     )?;
-    let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
-    let Some(first_session_row) = remote_session_rows.first() else {
-        return Err(DialError::Refused(CliError::Runtime {
-            detail: format!(
-                "{} runs no session that this token reaches; start one there",
-                remote_client::format_saved_server_label(&saved_server_record)
-            ),
-        }));
+    let server_label = remote_client::format_saved_server_label(&saved_server_record);
+    let remote_session_listing = remote_client::list_remote_sessions(&mut remote_link)?;
+    let Some(first_session_row) = remote_session_listing.session_rows.first() else {
+        let no_session_error =
+            remote_client::build_no_session_error(&server_label, None, &remote_session_listing);
+        return Err(if remote_session_listing.unanswered_session_count > 0 {
+            DialError::Unreachable(no_session_error)
+        } else {
+            DialError::Refused(no_session_error)
+        });
     };
     remote_client::open_remote_transfer(
         remote_link,
+        &server_label,
         &SessionSelector::SessionId(first_session_row.session_id),
         link_timeout,
         |live_transfer_connection_count| {
@@ -505,25 +511,47 @@ fn open_remote_attempt(
     )
 }
 
+/// The dials of a `koshi upload --remote` or `koshi download --remote` run
+/// after its connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransferRedial {
+    /// When the connection ended. [`REDIAL_WINDOW_DURATION`] counts from here.
+    started_at: Instant,
+    /// When the next dial goes out.
+    redial_schedule: RedialSchedule,
+}
+
+impl TransferRedial {
+    /// The dials of a run whose connection ended at `ended_at`: the first one 1
+    /// second later, and pauses of at most 8 seconds.
+    fn from_connection_end_at(ended_at: Instant) -> Self {
+        TransferRedial {
+            started_at: ended_at,
+            redial_schedule: RedialSchedule::from_link_drop_at(ended_at)
+                .with_maximum_retry_wait(MAX_UNATTENDED_REDIAL_WAIT_DURATION),
+        }
+    }
+}
+
 /// Wait for the next dial of a `koshi <verb_name> --remote` run whose dial
 /// failed with `dial_error`, as [`wait_for_redial`] says for an attempt that
 /// moved no bytes.
 ///
 /// # Errors
 /// At once, the error [`DialError::Refused`] carries, and the error
-/// [`DialError::Unreachable`] carries while `redial_schedule` is `None`:
+/// [`DialError::Unreachable`] carries while `transfer_redial` is `None`:
 /// no transfer connection of the run has ended yet. What [`wait_for_redial`]
 /// gives.
 fn wait_after_dial_failure(
-    redial_schedule: &mut Option<RedialSchedule>,
+    transfer_redial: &mut Option<TransferRedial>,
     verb_name: &str,
     dial_error: DialError,
 ) -> Result<(), CliError> {
     match dial_error {
         DialError::Refused(dial_refusal) => Err(dial_refusal),
-        DialError::Unreachable(dial_failure) if redial_schedule.is_none() => Err(dial_failure),
+        DialError::Unreachable(dial_failure) if transfer_redial.is_none() => Err(dial_failure),
         DialError::Unreachable(dial_failure) | DialError::Restarting(dial_failure) => {
-            wait_for_redial(redial_schedule, false, verb_name, dial_failure)
+            wait_for_redial(transfer_redial, false, verb_name, dial_failure)
         }
     }
 }
@@ -531,36 +559,42 @@ fn wait_after_dial_failure(
 /// Schedule the next dial of a `koshi <verb_name> --remote` run whose
 /// attempt ended with `attempt_error`, then wait until that dial is due.
 ///
-/// While `redial_schedule` is `None`, and after an attempt that moved bytes
-/// (`has_moved_bytes`), a new [`RedialSchedule`] starts at the end: its
+/// While `transfer_redial` is `None`, and after an attempt that moved bytes
+/// (`has_moved_bytes`), a new [`TransferRedial`] starts at the end: its
 /// dial is due 1 second later. Every other end widens the pause of
-/// `redial_schedule` ([`RedialSchedule::schedule_next_dial`]): 2 seconds,
-/// 4, 8, then 8, inside 120 seconds of the schedule's start. Standard error
+/// `transfer_redial` ([`RedialSchedule::schedule_next_dial`]): 2 seconds,
+/// 4, 8, then 8, inside 120 seconds of its start. Standard error
 /// gets `koshi download: the connection to the session ended; dialing
 /// again`.
 ///
 /// # Errors
 /// `attempt_error`, with no wait, when the widened pause would end 120
-/// seconds or more after the schedule's start.
+/// seconds or more after the start of `transfer_redial`.
 fn wait_for_redial(
-    redial_schedule: &mut Option<RedialSchedule>,
+    transfer_redial: &mut Option<TransferRedial>,
     has_moved_bytes: bool,
     verb_name: &str,
     attempt_error: CliError,
 ) -> Result<(), CliError> {
     let ended_at = Instant::now();
-    let mut next_redial_schedule = match *redial_schedule {
-        Some(mut current_redial_schedule) if !has_moved_bytes => {
-            if !current_redial_schedule.schedule_next_dial(ended_at) {
+    let mut next_transfer_redial = match *transfer_redial {
+        Some(mut current_transfer_redial) if !has_moved_bytes => {
+            let redial_schedule = &mut current_transfer_redial.redial_schedule;
+            redial_schedule.schedule_next_dial(ended_at);
+            let redial_window_end = current_transfer_redial.started_at + REDIAL_WINDOW_DURATION;
+            if redial_schedule
+                .get_next_dial_at()
+                .is_some_and(|next_dial_at| next_dial_at >= redial_window_end)
+            {
                 return Err(attempt_error);
             }
-            current_redial_schedule
+            current_transfer_redial
         }
-        _ => RedialSchedule::from_link_drop_at(ended_at),
+        _ => TransferRedial::from_connection_end_at(ended_at),
     };
     eprintln!("koshi {verb_name}: {attempt_error}; dialing again");
-    next_redial_schedule.wait_for_next_dial();
-    *redial_schedule = Some(next_redial_schedule);
+    next_transfer_redial.redial_schedule.wait_for_next_dial();
+    *transfer_redial = Some(next_transfer_redial);
     Ok(())
 }
 

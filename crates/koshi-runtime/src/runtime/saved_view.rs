@@ -85,6 +85,10 @@ pub struct SavedView {
     /// client detached ([`Client::get_unannounced_arrival`]), or `None` when
     /// they saw it arrive.
     pub unannounced_arrival: Option<ArrivalNotice>,
+    /// The `request_id` of the last input the session took from the client
+    /// ([`Client::get_last_taken_request_id`]). The client that takes the view
+    /// back continues from it.
+    pub last_taken_request_id: u64,
 }
 
 /// One filed view: the sha256 of each token that takes it back, when it stops
@@ -192,6 +196,7 @@ impl SavedViewStore {
                 floating_pane_view_by_floating_pane_id: client.list_floating_pane_views(),
                 shown_floating_pane_ids: client.list_shown_floating_pane_ids().to_vec(),
                 unannounced_arrival: client.get_unannounced_arrival(),
+                last_taken_request_id: client.get_last_taken_request_id(),
             },
         });
         while self.saved_view_records.len() > MAX_SAVED_VIEW_RECORD_COUNT {

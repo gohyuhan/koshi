@@ -41,7 +41,7 @@ fn build_create(path_text: &str) -> FolderChange {
 }
 
 fn build_set_mode(path_text: &str) -> FolderChange {
-    FolderChange::SetMode {
+    FolderChange::SetAttributes {
         path_names: split_path(path_text),
     }
 }
@@ -78,6 +78,7 @@ fn open_test_folder(state_directory: &std::path::Path) -> SessionFolder {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     let folder = SessionFolder::open(state_directory, &saved_server).expect("the folder opens");

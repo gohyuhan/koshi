@@ -71,6 +71,8 @@ fn build_region_test_render_snapshot() -> RenderSnapshot {
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -244,6 +246,7 @@ fn tabline_inputs_borrow_the_session_and_copy_the_client_and_viewer_state() {
     assert_eq!(
         tabline_inputs,
         TablineInputs {
+            server_label: None,
             session_name: "one",
             tabs_metadata: &render_snapshot.session_snapshot.tabs_metadata,
             lock_mode: LockMode::Locked,

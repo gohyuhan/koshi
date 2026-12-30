@@ -25,6 +25,7 @@ fn build_waiting_server(certificate_fingerprint: Option<String>) -> (SavedServer
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: Some(pending_join.clone()),
     };
     (saved_server, pending_join)

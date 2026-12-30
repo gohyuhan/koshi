@@ -731,6 +731,18 @@ pub struct FrameClient {
     /// [`PaintedInputView`](crate::protocol::PaintedInputView) starts it at
     /// that view's dropped count.
     pub dropped_input_request_count: u64,
+    /// The `request_id` of the last input the session took from the client
+    /// ([`IpcRequestKind::is_typed_input`](crate::protocol::IpcRequestKind::is_typed_input)),
+    /// over every connection of its attachment, or `0` before the first. An
+    /// input with this number or a lower one is not sent again.
+    pub last_taken_request_id: u64,
+    /// How many times the session refused the client's input on this
+    /// connection. It refuses an input typed more than
+    /// [`MAX_INPUT_AGE_DURATION`](crate::protocol::MAX_INPUT_AGE_DURATION)
+    /// before it arrives, and an input with no `typed_at`. From then on it
+    /// takes no input until the client answers this count with an
+    /// [`AcceptInputAfterRefusal`](crate::protocol::IpcRequestKind::AcceptInputAfterRefusal).
+    pub input_refusal_count: u64,
 }
 
 /// One pane's content apart from its rows, its cursor and its scroll

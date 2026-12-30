@@ -37,6 +37,7 @@ use koshi_core::ids::PaneId;
 use koshi_core::process::{ExitStatus, KillPolicy};
 use koshi_pty::backend::state::PtyBackend;
 use koshi_pty::portable::PortablePtyBackend;
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -188,6 +189,53 @@ fn a_child_ending_with_an_ntstatus_error_code_reports_the_same_bits() {
     assert_eq!(
         wait_for_pane_exit(&pane_output_recorder, pane_id, Duration::from_secs(15)),
         Some(ExitStatus::ExitCode(0xC000_0005_u32.cast_signed())),
+    );
+}
+
+/// Ctrl+C typed in a pane ends the program that runs there, also when the
+/// process that opens the pane ignores Ctrl+C.
+///
+/// The test makes its own process ignore Ctrl+C, as a server started with
+/// `CREATE_NEW_PROCESS_GROUP` does. `cmd.exe` shows its next prompt only after
+/// `ping -t` ended, and `exit 7` then ends `cmd.exe` with 7.
+#[test]
+fn ctrl_c_ends_a_pane_program_when_the_opening_process_ignores_ctrl_c() {
+    let (pty_backend, pane_output_recorder) = build_pty_backend();
+    let pane_id = PaneId::new();
+    // SAFETY: a NULL handler and `TRUE` name no memory.
+    assert_ne!(unsafe { SetConsoleCtrlHandler(None, 1) }, 0);
+    pty_backend
+        .spawn_pane(pane_id, build_spawn_spec("cmd.exe", &[]), STANDARD_PTY_SIZE)
+        .expect("spawn cmd");
+    pty_backend
+        .write_pane_input(pane_id, b"ping -t 127.0.0.1\r")
+        .expect("write to the pane");
+    let ping_output_text = read_pane_output_until(
+        &pane_output_recorder,
+        pane_id,
+        "TTL=",
+        Duration::from_secs(15),
+    );
+    assert!(
+        ping_output_text.contains("TTL="),
+        "ping never answered; the pane read {ping_output_text:?}",
+    );
+
+    pty_backend
+        .write_pane_input(pane_id, b"\x03")
+        .expect("write to the pane");
+    let prompt_text =
+        read_pane_output_until(&pane_output_recorder, pane_id, ">", Duration::from_secs(15));
+    assert!(
+        prompt_text.contains('>'),
+        "Ctrl+C did not end ping; the pane read {prompt_text:?}",
+    );
+    pty_backend
+        .write_pane_input(pane_id, b"exit 7\r")
+        .expect("write to the pane");
+    assert_eq!(
+        wait_for_pane_exit(&pane_output_recorder, pane_id, Duration::from_secs(15)),
+        Some(ExitStatus::ExitCode(7)),
     );
 }
 

@@ -221,11 +221,139 @@ fn build_file_target(file_name: &str) -> ViewerOpenTarget {
     }
 }
 
+/// The pane whose label reads `pane …a1b2`.
+fn build_asking_pane_id() -> PaneId {
+    PaneId::from_uuid(uuid::Uuid::from_u128(0xa1b2))
+}
+
+/// The plan for `targets` with `options` from a pane on `desk`, for a viewer
+/// that trusts `open_url_schemes`, forwards port 3000 and opened nothing
+/// lately.
+fn plan_open(
+    targets: &[ViewerOpenTarget],
+    options: &ViewerOpenOptions,
+    open_url_schemes: &[String],
+) -> Result<ViewerOpenPlan, ViewerOpenOutcome> {
+    build_viewer_open_plan(
+        &ViewerOpenSituation {
+            pane_id: build_asking_pane_id(),
+            server_reference: Some("desk"),
+            open_url_schemes,
+            is_port_forwarded: &|port| port == 3000,
+            recent_open_count: 0,
+        },
+        targets,
+        options,
+    )
+}
+
+#[test]
+fn a_port_that_is_forwarded_already_asks_nothing() {
+    assert_eq!(
+        plan_open(
+            &[build_url_target("http://localhost:3000/")],
+            &ViewerOpenOptions::default(),
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: None,
+            unforwarded_ports: Vec::new(),
+        })
+    );
+    assert_eq!(
+        plan_open(
+            &[
+                build_url_target("http://localhost:3000/"),
+                build_url_target("http://localhost:5173/"),
+            ],
+            &ViewerOpenOptions::default(),
+            &[],
+        ),
+        Ok(ViewerOpenPlan {
+            open_question: Some(ViewerOpenQuestion {
+                question_text: "pane …a1b2 on desk asks to open http://localhost:3000/, \
+                                http://localhost:5173/ and forward localhost port 5173 on this \
+                                machine"
+                    .to_string(),
+                trusted_url_scheme: None,
+            }),
+            unforwarded_ports: vec![5173],
+        })
+    );
+}
+
+#[test]
+fn a_misleading_url_asks_and_offers_no_always() {
+    for (url, shown_text) in [
+        ("javascript:alert(1)", "javascript:alert(1)"),
+        (
+            "https://user:pw@evil.test@good.test/",
+            "https://user:pw@evil.test@good.test/ (host good.test)",
+        ),
+        ("zoommtg://join\u{202e}?id=1", "zoommtg://join<U+202E>?id=1"),
+    ] {
+        assert_eq!(
+            plan_open(
+                &[build_url_target(url)],
+                &ViewerOpenOptions::default(),
+                &["javascript".to_string()],
+            ),
+            Ok(ViewerOpenPlan {
+                open_question: Some(ViewerOpenQuestion {
+                    question_text: format!("pane …a1b2 on desk asks to open {shown_text}"),
+                    trusted_url_scheme: None,
+                }),
+                unforwarded_ports: Vec::new(),
+            }),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn the_sixth_target_in_ten_seconds_asks_with_no_always() {
+    let plan_after = |recent_open_count: usize, targets: &[ViewerOpenTarget]| {
+        build_viewer_open_plan(
+            &ViewerOpenSituation {
+                pane_id: build_asking_pane_id(),
+                server_reference: None,
+                open_url_schemes: &[],
+                is_port_forwarded: &|_| false,
+                recent_open_count,
+            },
+            targets,
+            &ViewerOpenOptions::default(),
+        )
+        .expect("the plan refuses nothing")
+        .open_question
+    };
+    let page = build_url_target("https://example.com");
+
+    assert_eq!(plan_after(4, std::slice::from_ref(&page)), None);
+    assert_eq!(
+        plan_after(5, &[page]),
+        Some(ViewerOpenQuestion {
+            question_text: "pane …a1b2 asks to open https://example.com. That makes more than 5 \
+                            in 10 seconds"
+                .to_string(),
+            trusted_url_scheme: None,
+        })
+    );
+    assert_eq!(
+        plan_after(5, &[build_url_target("zoommtg://join?id=1")]),
+        Some(ViewerOpenQuestion {
+            question_text: "pane …a1b2 asks to open zoommtg://join?id=1. That makes more than 5 \
+                            in 10 seconds"
+                .to_string(),
+            trusted_url_scheme: None,
+        })
+    );
+}
+
 #[test]
 fn http_and_https_urls_open_with_no_question() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
+        plan_open(
             &[
                 build_url_target("https://example.com"),
                 build_url_target("HTTP://example.com/a")
@@ -235,7 +363,7 @@ fn http_and_https_urls_open_with_no_question() {
         ),
         Ok(ViewerOpenPlan {
             open_question: None,
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -243,9 +371,7 @@ fn http_and_https_urls_open_with_no_question() {
 #[test]
 fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
-            &[
+        plan_open(&[
                 build_url_target(
                     "https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1"
                 ),
@@ -257,10 +383,10 @@ fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1, http://localhost:5173/app, http://[::1]:8080/again and forward localhost ports 5173, 8080 on this machine".to_string(),
+                question_text: "pane …a1b2 on desk asks to open https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1, http://localhost:5173/app, http://[::1]:8080/again and forward localhost ports 5173, 8080 on this machine".to_string(),
                 trusted_url_scheme: None,
             }),
-            loopback_ports: vec![5173, 8080],
+            unforwarded_ports: vec![5173, 8080],
         })
     );
 }
@@ -268,15 +394,14 @@ fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
 #[test]
 fn a_trusted_scheme_opens_with_no_question() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
+        plan_open(
             &[build_url_target("ZoomMtg://join?id=1")],
             &ViewerOpenOptions::default(),
             &["zoommtg".to_string()],
         ),
         Ok(ViewerOpenPlan {
             open_question: None,
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -284,9 +409,7 @@ fn a_trusted_scheme_opens_with_no_question() {
 #[test]
 fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
-            &[
+        plan_open(&[
                 build_url_target("https://example.com"),
                 build_url_target("zoommtg://join?id=1"),
                 build_url_target("ZOOMMTG://join?id=2"),
@@ -296,10 +419,10 @@ fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open https://example.com, zoommtg://join?id=1, ZOOMMTG://join?id=2".to_string(),
+                question_text: "pane …a1b2 on desk asks to open https://example.com, zoommtg://join?id=1, ZOOMMTG://join?id=2".to_string(),
                 trusted_url_scheme: Some("zoommtg".to_string()),
             }),
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -307,8 +430,7 @@ fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
 #[test]
 fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
+        plan_open(
             &[
                 build_url_target("zoommtg://join?id=1"),
                 build_url_target("vscode://file/x"),
@@ -318,10 +440,12 @@ fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open zoommtg://join?id=1, vscode://file/x".to_string(),
+                question_text:
+                    "pane …a1b2 on desk asks to open zoommtg://join?id=1, vscode://file/x"
+                        .to_string(),
                 trusted_url_scheme: None,
             }),
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -330,9 +454,7 @@ fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
 #[test]
 fn a_file_with_an_application_asks_and_names_the_application() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
-            &[build_file_target("run.sh"), build_url_target("zoommtg://x")],
+        plan_open(&[build_file_target("run.sh"), build_url_target("zoommtg://x")],
             &ViewerOpenOptions {
                 application_name: Some("Terminal".to_string()),
                 ..ViewerOpenOptions::default()
@@ -341,11 +463,11 @@ fn a_file_with_an_application_asks_and_names_the_application() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open /home/user/run.sh, zoommtg://x in Terminal"
+                question_text: "pane …a1b2 on desk asks to open desk's file /home/user/run.sh, zoommtg://x in Terminal"
                     .to_string(),
                 trusted_url_scheme: None,
             }),
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -359,18 +481,21 @@ fn a_file_or_a_folder_always_asks() {
     for (target, question_text) in [
         (
             build_file_target("report.pdf"),
-            "work asks to open /home/user/report.pdf",
+            "pane …a1b2 on desk asks to open desk's file /home/user/report.pdf",
         ),
-        (folder_target, "work asks to open /home/user"),
+        (
+            folder_target,
+            "pane …a1b2 on desk asks to open desk's folder /home/user",
+        ),
     ] {
         assert_eq!(
-            build_viewer_open_plan("work", &[target], &ViewerOpenOptions::default(), &[]),
+            plan_open(&[target], &ViewerOpenOptions::default(), &[]),
             Ok(ViewerOpenPlan {
                 open_question: Some(ViewerOpenQuestion {
                     question_text: question_text.to_string(),
                     trusted_url_scheme: None,
                 }),
-                loopback_ports: Vec::new(),
+                unforwarded_ports: Vec::new(),
             })
         );
     }
@@ -380,9 +505,7 @@ fn a_file_or_a_folder_always_asks() {
 #[test]
 fn an_https_url_with_an_application_asks() {
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
-            &[build_url_target("https://example.com")],
+        plan_open(&[build_url_target("https://example.com")],
             &ViewerOpenOptions {
                 application_name: Some("Script\u{1b}[2J Editor".to_string()),
                 ..ViewerOpenOptions::default()
@@ -391,11 +514,11 @@ fn an_https_url_with_an_application_asks() {
         ),
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
-                question_text: "work asks to open https://example.com in Script[2J Editor"
+                question_text: "pane …a1b2 on desk asks to open https://example.com in Script<U+001B>[2J Editor"
                     .to_string(),
                 trusted_url_scheme: None,
             }),
-            loopback_ports: Vec::new(),
+            unforwarded_ports: Vec::new(),
         })
     );
 }
@@ -411,8 +534,7 @@ fn a_text_with_no_scheme_and_a_file_url_are_refused_before_anything_opens() {
     ] {
         let target = build_url_target(url);
         assert_eq!(
-            build_viewer_open_plan(
-                "work",
+            plan_open(
                 &[build_url_target("https://example.com"), target.clone()],
                 &ViewerOpenOptions::default(),
                 &["file".to_string()],
@@ -428,8 +550,7 @@ fn a_text_with_no_scheme_and_a_file_url_are_refused_before_anything_opens() {
 fn a_windows_viewer_refuses_a_file_or_folder_target() {
     let file_target = build_file_target("report.pdf");
     assert_eq!(
-        build_viewer_open_plan(
-            "work",
+        plan_open(
             &[build_url_target("https://example.com"), file_target.clone()],
             &ViewerOpenOptions::default(),
             &[],
@@ -470,12 +591,7 @@ fn options_this_platform_cannot_apply_are_refused() {
     ];
     for (open_options, option_name) in options {
         assert_eq!(
-            build_viewer_open_plan(
-                "work",
-                std::slice::from_ref(&url_target),
-                &open_options,
-                &[]
-            ),
+            plan_open(std::slice::from_ref(&url_target), &open_options, &[]),
             Err(refused_outcome(
                 &url_target,
                 ViewerOpenRefusal::UnsupportedOption {
@@ -523,12 +639,7 @@ fn windows_open_options_are_refused() {
     ];
     for (open_options, option_name) in options {
         assert_eq!(
-            build_viewer_open_plan(
-                "work",
-                std::slice::from_ref(&url_target),
-                &open_options,
-                &[]
-            ),
+            plan_open(std::slice::from_ref(&url_target), &open_options, &[]),
             Err(refused_outcome(
                 &url_target,
                 ViewerOpenRefusal::UnsupportedOption {

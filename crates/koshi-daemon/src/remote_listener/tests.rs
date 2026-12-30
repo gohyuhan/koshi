@@ -18,10 +18,13 @@
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use koshi_ipc::remote_wire::RemoteSessionRow;
+
 use super::*;
 
 use koshi_core::ids::SessionId;
-use koshi_ipc::protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use koshi_ipc::machine_uptime::MachineUptime;
+use koshi_ipc::protocol::{ClientRequest, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use koshi_ipc::remote_state::CERTIFICATE_FILE_FORMAT;
 use koshi_test_support::fixtures::{build_test_runtime_directory, write_printing_program};
 
@@ -949,6 +952,7 @@ fn send_remote_frame_writes_every_byte_to_a_one_byte_writer() {
     // call.
     let remote_server_frame = RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
     };
     let payload_bytes = serde_json::to_vec(&remote_server_frame).expect("the frame encodes");
     let frame_byte_count = u32::try_from(payload_bytes.len()).expect("the answer fits");
@@ -1013,10 +1017,13 @@ fn one_admitted_connection_lists_and_then_attaches() {
                 response_sender,
             })) => {
                 assert_eq!(scope, TokenScope::HostWide);
-                let _ = response_sender.send(vec![RemoteSessionRow {
-                    session_id,
-                    session_name: "S-quiet-lake".to_string(),
-                }]);
+                let _ = response_sender.send(RemoteSessionListing {
+                    session_rows: vec![RemoteSessionRow {
+                        session_id,
+                        session_name: "S-quiet-lake".to_string(),
+                    }],
+                    ..build_empty_session_listing()
+                });
             }
             Ok(RouterEvent::Admission(AdmissionAsk::Locate {
                 scope,
@@ -1053,6 +1060,7 @@ fn one_admitted_connection_lists_and_then_attaches() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 7,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1072,12 +1080,14 @@ fn one_admitted_connection_lists_and_then_attaches() {
     );
     assert_eq!(
         parse_remote_server_frames(&writer.written_frame_bytes),
-        vec![RemoteServerFrame::Sessions {
+        vec![RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "S-quiet-lake".to_string(),
             }],
-        }],
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0
+        })],
         "the list was answered and the attach wrote nothing itself"
     );
     drop(router_events_sender);
@@ -1105,6 +1115,7 @@ fn a_second_hello_on_an_admitted_connection_is_refused() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 3,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1141,6 +1152,7 @@ fn the_hello_of_koshi_0_4_0_on_an_admitted_connection_is_refused() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 3,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1284,6 +1296,7 @@ fn serve_attach_against_locate_answer(
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 11,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1303,12 +1316,43 @@ fn serve_attach_against_locate_answer(
     }
 }
 
+/// The listing of a secret of the whole machine on a server that runs no
+/// session.
+fn build_empty_session_listing() -> RemoteSessionListing {
+    RemoteSessionListing {
+        session_rows: Vec::new(),
+        has_whole_machine_grant: true,
+        unanswered_session_count: 0,
+    }
+}
+
 #[test]
-fn an_attach_the_dispatcher_refuses_ends_the_connection_unattached() {
-    // A session that does not exist and a session the scope does not cover
-    // both reach this loop as the same `LocateRefusal::NotReached`.
+fn an_attach_that_reaches_no_session_is_answered_with_the_sessions_the_scope_covers() {
+    let reached_sessions = RemoteSessionListing {
+        session_rows: vec![RemoteSessionRow {
+            session_id: SessionId::new(),
+            session_name: "S-quiet-lake".to_string(),
+        }],
+        ..build_empty_session_listing()
+    };
+
+    let served_attach = serve_attach_against_locate_answer(
+        Err(LocateRefusal::SessionNotReached(reached_sessions.clone())),
+        Some(30_000),
+    );
+
+    assert_eq!(served_attach.attached_session, SummarizedFramesEnd::Refused);
+    assert_eq!(
+        served_attach.written_server_frames,
+        vec![RemoteServerFrame::SessionNotReached(reached_sessions)],
+    );
+    assert_eq!(served_attach.locate_ask_count, 1);
+}
+
+#[test]
+fn an_attach_whose_connection_was_revoked_ends_unattached() {
     let served_attach =
-        serve_attach_against_locate_answer(Err(LocateRefusal::NotReached), Some(30_000));
+        serve_attach_against_locate_answer(Err(LocateRefusal::ConnectionDropped), Some(30_000));
 
     assert_eq!(served_attach.attached_session, SummarizedFramesEnd::Refused);
     assert_eq!(
@@ -1412,6 +1456,7 @@ fn bytes_an_admitted_connection_sends_that_are_not_a_frame_are_refused() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 5,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1446,6 +1491,7 @@ fn an_admitted_connection_that_hangs_up_is_answered_with_nothing() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 9,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1480,6 +1526,7 @@ fn an_admitted_connection_ends_unanswered_when_the_dispatcher_is_gone() {
         scope: TokenScope::HostWide,
         granted_identity: "ada".to_string(),
         remote_connection_id: 4,
+        access_term: None,
     };
 
     let attached_session = process_admitted_remote_frames(
@@ -1680,6 +1727,7 @@ mod admission_answers {
                                     scope: TokenScope::HostWide,
                                     granted_identity: "ada".to_string(),
                                     remote_connection_id: 7,
+                                    access_term: None,
                                 })
                                 .ok_or(AdmissionRefusal::NotAdmitted),
                         );
@@ -1687,12 +1735,12 @@ mod admission_answers {
                     AdmissionAsk::ListRows {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Vec::new());
+                        let _ = response_sender.send(build_empty_session_listing());
                     }
                     AdmissionAsk::Locate {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(LocateRefusal::NotReached));
+                        let _ = response_sender.send(Err(LocateRefusal::ConnectionDropped));
                     }
                     AdmissionAsk::AdmitTransfer {
                         response_sender, ..
@@ -1703,6 +1751,11 @@ mod admission_answers {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::StartRequest {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(LocateRefusal::ConnectionDropped));
                     }
                     AdmissionAsk::StartInviteCollect { response_sender } => {
                         let _ = response_sender.send(Err(CollectRefusal::NoInvite));
@@ -2216,6 +2269,11 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::StartRequest {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(LocateRefusal::ConnectionDropped));
+                    }
                     AdmissionAsk::StartInviteCollect { response_sender } => {
                         let _ = response_sender.send(Err(CollectRefusal::NoInvite));
                     }
@@ -2367,12 +2425,12 @@ mod admission_answers {
                     AdmissionAsk::ListRows {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Vec::new());
+                        let _ = response_sender.send(build_empty_session_listing());
                     }
                     AdmissionAsk::Locate {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Err(LocateRefusal::NotReached));
+                        let _ = response_sender.send(Err(LocateRefusal::ConnectionDropped));
                     }
                     AdmissionAsk::RemoveConnection { .. } => {}
                 }
@@ -2751,6 +2809,7 @@ mod admission_answers {
                 response_frame,
                 RemoteServerFrame::Welcome {
                     remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                    access_term: None,
                 },
                 "dial {dial_index} is welcomed"
             );
@@ -3191,6 +3250,7 @@ mod admission_answers {
                 ),
                 RemoteServerFrame::Welcome {
                     remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                    access_term: None,
                 },
                 "round {round_index}"
             );
@@ -3218,6 +3278,7 @@ mod admission_answers {
             request_test_remote_listener(&test_remote_listener, &hello),
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             }
         );
         assert_eq!(
@@ -3269,6 +3330,7 @@ mod admission_answers {
             ),
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             }
         );
         request_refusal();
@@ -3302,6 +3364,7 @@ mod admission_answers {
             response_frame,
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             }
         );
     }
@@ -3689,12 +3752,13 @@ mod bridge_round_trip {
                             scope: TokenScope::HostWide,
                             granted_identity: "ada".to_string(),
                             remote_connection_id: 7,
+                            access_term: None,
                         }));
                     }
                     AdmissionAsk::ListRows {
                         response_sender, ..
                     } => {
-                        let _ = response_sender.send(Vec::new());
+                        let _ = response_sender.send(build_empty_session_listing());
                     }
                     AdmissionAsk::Locate {
                         response_sender, ..
@@ -3711,12 +3775,18 @@ mod bridge_round_trip {
                                 located_session.clone(),
                             ),
                             link_timeout_ms: None,
+                            access_term: None,
                         }));
                     }
                     AdmissionAsk::AdmitForward {
                         response_sender, ..
                     } => {
                         let _ = response_sender.send(Err(AdmissionRefusal::NotAdmitted));
+                    }
+                    AdmissionAsk::StartRequest {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(Err(LocateRefusal::ConnectionDropped));
                     }
                     AdmissionAsk::StartInviteCollect { response_sender } => {
                         let _ = response_sender.send(Err(CollectRefusal::NoInvite));
@@ -3812,6 +3882,7 @@ mod bridge_round_trip {
             &ConnectionToken::from_secret("testSecret"),
             "desk",
             &test_remote_listener.certificate_fingerprint,
+            None,
             Duration::from_secs(5),
             None,
             None,
@@ -3897,6 +3968,7 @@ mod bridge_round_trip {
             response_frame,
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             }
         );
         let hello_response: IpcResponse =
@@ -3973,6 +4045,7 @@ mod bridge_round_trip {
                     viewer_consent: koshi_ipc::protocol::ViewerConsent {
                         can_server_act_on_viewer: false,
                         should_auto_forward_ports: false,
+                        can_server_write_clipboard: true,
                         should_show_system_notifications: false,
                     },
                 },
@@ -4096,8 +4169,9 @@ mod bridge_round_trip {
             input_sequence: None,
         };
         writer
-            .send(&IpcRequest {
+            .send(&ClientRequest {
                 request_id: 3,
+                typed_at: MachineUptime::read(),
                 request_kind: IpcRequestKind::Keyboard {
                     key_inputs: vec![shifted_digit.clone()],
                     painted_input_pane_moved_by_others_count: 0,
@@ -4114,8 +4188,9 @@ mod bridge_round_trip {
         // The release of the same key crosses too, and legacy pane delivery
         // writes nothing for it.
         writer
-            .send(&IpcRequest {
+            .send(&ClientRequest {
                 request_id: 4,
+                typed_at: MachineUptime::read(),
                 request_kind: IpcRequestKind::Keyboard {
                     key_inputs: vec![KeyInput {
                         key_event_kind: KeyEventKind::Release,
@@ -4594,7 +4669,7 @@ mod bridge_round_trip {
         assert_eq!(
             detail,
             format!(
-                "session {session_id} did not answer on the server {}",
+                "session {session_id} did not answer on {}",
                 test_remote_listener.remote_listen_address
             )
         );
@@ -4882,8 +4957,9 @@ mod bridge_round_trip {
         let pasted_text = "x".repeat(SLOW_PASTE_BYTE_COUNT);
         let paste_started_at = Instant::now();
         writer
-            .send(&IpcRequest {
+            .send(&ClientRequest {
                 request_id: 3,
+                typed_at: MachineUptime::read(),
                 request_kind: IpcRequestKind::Paste {
                     pasted_text: pasted_text.clone(),
                     painted_input_pane_moved_by_others_count: 0,

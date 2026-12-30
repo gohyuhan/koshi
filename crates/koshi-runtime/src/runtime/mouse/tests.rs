@@ -31,6 +31,7 @@ use koshi_core::command::{
     ClosePaneArgs, FocusTabArgs, GridPosition, MoveFloatingPaneArgs, NewPaneArgs, NewPanePlacement,
     NewTabArgs, Selection, SelectionKind, TabTarget, WriteToPaneArgs,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::geometry::{
     Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, Point, Rect, Size,
 };
@@ -369,7 +370,7 @@ fn a_tab_switch_by_any_route_reveals_the_new_tab() {
         CommandId::new(),
         CommandSource::from_key_binding(client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(first_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(first_tab_id)),
             client_id: Some(client_id),
         }),
     );
@@ -890,7 +891,7 @@ fn split_focused_downward(server: &mut Server, client_id: ClientId) {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             ..build_new_pane_args()
@@ -2699,7 +2700,7 @@ fn stack_pane_onto_focused(server: &mut Server, client_id: ClientId) {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),

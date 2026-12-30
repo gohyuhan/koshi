@@ -25,6 +25,7 @@ fn all_lock_modes_list_each_mode_once_with_its_keymap_name() {
             "notification-center",
             "file-upload-question",
             "file-upload-progress",
+            "send-enter-question",
             "keybinding-hint-popup"
         ]
     );
@@ -66,6 +67,7 @@ fn only_normal_and_locked_pass_unbound_input_to_the_pane() {
         (LockMode::NotificationCenter, false),
         (LockMode::FileUploadQuestion, false),
         (LockMode::FileUploadProgress, false),
+        (LockMode::SendEnterQuestion, false),
         (LockMode::KeybindingHintPopup, false),
     ];
     for (mode, expected_should_pass_unbound_input) in mode_expectations {
@@ -86,6 +88,6 @@ fn decoding_the_keymap_name_is_refused() {
         "unknown variant `locked`, expected one of `Normal`, `Locked`, `PanePlacement`, \
          `PaneMoveChoice`, `FloatingPaneMove`, `FloatingPaneTray`, \
          `NotificationCenter`, `FileUploadQuestion`, `FileUploadProgress`, \
-         `KeybindingHintPopup` at line 1 column 8"
+         `SendEnterQuestion`, `KeybindingHintPopup` at line 1 column 8"
     );
 }

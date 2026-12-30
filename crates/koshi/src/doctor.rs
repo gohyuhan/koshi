@@ -27,6 +27,7 @@ use koshi_core::client::{compute_client_number, TerminalFocus};
 use koshi_core::discovery::ClientDiscovery;
 use koshi_core::process::SpawnSpec;
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
+use koshi_ipc::remote_state::is_remote_access_enabled;
 use koshi_ipc::remote_tokens::TokenStore;
 use koshi_ipc::tls::format_certificate_fingerprint;
 
@@ -184,6 +185,11 @@ const DOCTOR_CHECKS: &[DoctorCheck] = &[
         check_name: "uploads",
         run_check: DoctorCheckRun::One(check_uploads),
     },
+    #[cfg(target_os = "linux")]
+    DoctorCheck {
+        check_name: "session folder",
+        run_check: DoctorCheckRun::One(check_session_folder),
+    },
     DoctorCheck {
         check_name: "terminal focus",
         run_check: DoctorCheckRun::OnePerItem(check_terminal_focus),
@@ -261,6 +267,9 @@ pub struct DoctorContext {
     pub colorterm: Option<String>,
     /// `koshi.kdl`'s `remote-listen` address, or `None` when it names none.
     pub remote_listen_address: Option<SocketAddr>,
+    /// Whether remote access is switched on for this user, as
+    /// [`is_remote_access_enabled`] reads it.
+    pub is_remote_access_enabled: bool,
     /// `koshi.kdl`'s `logging.enabled`.
     pub is_logging_enabled: bool,
     /// How many remote access grants still stand, or the message naming why
@@ -285,9 +294,9 @@ pub struct DoctorContext {
     /// cleaner reads it ([`koshi_link::config::resolve_upload_cleanup_days`]):
     /// `None` keeps every upload.
     pub upload_cleanup_days: Option<u32>,
-    /// The clients attached to the sessions of this machine that the running
-    /// router serves, with their terminal focus, as one discovery request read
-    /// them. `None` when no router answered.
+    /// The clients attached to the sessions of this machine, with their
+    /// terminal focus, as one discovery request read them. `None` when this
+    /// machine reports no home directory.
     pub attached_clients: Option<AttachedClientCensus>,
     /// Variable names every session gives a fixed viewer socket path.
     pub viewer_socket_variables: Vec<String>,
@@ -297,6 +306,8 @@ pub struct DoctorContext {
 /// machine.
 #[derive(Debug, Clone)]
 pub struct AttachedClientCensus {
+    /// How many sessions of this user answered.
+    pub running_session_count: usize,
     /// Each attached client, beside the name of the session it is attached
     /// to.
     pub session_clients: Vec<(String, ClientDiscovery)>,
@@ -392,32 +403,28 @@ impl DoctorContext {
             | RunningRouterRemoteStatus::PreviousRelease
             | RunningRouterRemoteStatus::NoAnswer { .. } => (None, None),
         };
-        let attached_clients = match (runtime_directory.as_deref(), &router_remote_status) {
-            (None, _) | (Some(_), RunningRouterRemoteStatus::NotRunning) => None,
-            (Some(runtime_directory), _) => {
-                let discovered_sessions = fetch_session_overviews_with_waiting_line(
-                    runtime_directory,
-                    shared_sessions_directory.as_deref(),
-                );
-                Some(AttachedClientCensus {
-                    unasked_session_count: discovered_sessions.unasked_session_count,
-                    unread_path_count: discovered_sessions.unread_path_count,
-                    session_clients: discovered_sessions
-                        .sessions
-                        .into_iter()
-                        .flat_map(|session_overview| {
-                            let session_name = session_overview.session.session_name;
-                            session_overview
-                                .clients
-                                .into_iter()
-                                .map(move |client_discovery| {
-                                    (session_name.clone(), client_discovery)
-                                })
-                        })
-                        .collect(),
-                })
+        let attached_clients = runtime_directory.as_deref().map(|runtime_directory| {
+            let discovered_sessions = fetch_session_overviews_with_waiting_line(
+                runtime_directory,
+                shared_sessions_directory.as_deref(),
+            );
+            AttachedClientCensus {
+                running_session_count: discovered_sessions.count_own_sessions(),
+                unasked_session_count: discovered_sessions.unasked_session_count,
+                unread_path_count: discovered_sessions.unread_path_count,
+                session_clients: discovered_sessions
+                    .sessions
+                    .into_iter()
+                    .flat_map(|session_overview| {
+                        let session_name = session_overview.session.session_name;
+                        session_overview
+                            .clients
+                            .into_iter()
+                            .map(move |client_discovery| (session_name.clone(), client_discovery))
+                    })
+                    .collect(),
             }
-        };
+        });
         DoctorContext {
             config_directory,
             app_config_outcome: loaded_app_config.app_config_outcome,
@@ -457,6 +464,8 @@ impl DoctorContext {
                 .and_then(|environment_value| environment_value.into_string().ok())
                 .filter(|environment_value| !environment_value.is_empty()),
             remote_listen_address: server_config.remote_listen_address,
+            is_remote_access_enabled: koshi_paths::resolve_data_directory()
+                .is_some_and(|data_directory| is_remote_access_enabled(&data_directory)),
             is_logging_enabled: server_config.logging.is_enabled,
             standing_grant_count,
             router_remote_status,
@@ -717,12 +726,12 @@ fn check_config(doctor_context: &DoctorContext) -> DoctorOutcome {
 
 fn check_shell(doctor_context: &DoctorContext) -> DoctorOutcome {
     let shell_path = doctor_context.shell.display();
-    match inspect_shell_program(&doctor_context.shell, doctor_context.path_entries.as_ref()) {
-        ShellAvailability::NotExecutable => DoctorOutcome::build_failure_outcome(
+    match inspect_program(&doctor_context.shell, doctor_context.path_entries.as_ref()) {
+        ProgramAvailability::NotExecutable => DoctorOutcome::build_failure_outcome(
             format!("{shell_path} is on this machine and carries no execute bit"),
             &format!("run chmod +x {shell_path}"),
         ),
-        ShellAvailability::Missing => match doctor_context.shell_source {
+        ProgramAvailability::Missing => match doctor_context.shell_source {
             ShellSource::Config => DoctorOutcome::build_failure_outcome(
                 format!("koshi.kdl names {shell_path}, which is not on this machine"),
                 "set terminal.default-shell in koshi.kdl to a shell that exists",
@@ -734,7 +743,7 @@ fn check_shell(doctor_context: &DoctorContext) -> DoctorOutcome {
                 )
             }
         },
-        ShellAvailability::Runnable => match doctor_context.shell_source {
+        ProgramAvailability::Runnable => match doctor_context.shell_source {
             ShellSource::Config => DoctorOutcome::build_success_outcome(format!(
                 "koshi.kdl names {shell_path}, which a new pane runs"
             )),
@@ -817,7 +826,46 @@ fn check_viewer_socket_paths(doctor_context: &DoctorContext) -> Vec<DoctorOutcom
         .collect()
 }
 
+/// The help of a check that fails because no router runs.
+const START_ROUTER_STEP: &str = "run: koshi list-sessions";
+
+/// Why this machine needs a router while none runs: a session of this user
+/// runs, or remote access is on and `koshi.kdl` names a remote listen address.
+/// `None` when a router was found, and when nothing needs one.
+fn find_missing_router_reason(doctor_context: &DoctorContext) -> Option<String> {
+    if !matches!(
+        doctor_context.router_remote_status,
+        RunningRouterRemoteStatus::NotRunning
+    ) {
+        return None;
+    }
+    let running_session_count = doctor_context
+        .attached_clients
+        .as_ref()
+        .map_or(0, |attached_client_census| {
+            attached_client_census.running_session_count
+        });
+    if running_session_count > 0 {
+        return Some(format!(
+            "no router runs beside {}, so no other machine can connect",
+            format_counted_noun(running_session_count, "running session", "running sessions")
+        ));
+    }
+    doctor_context
+        .remote_listen_address
+        .filter(|_| doctor_context.is_remote_access_enabled)
+        .map(|remote_listen_address| {
+            format!(
+                "no router runs, so nothing listens on {remote_listen_address}, the \
+                 `remote-listen` address of koshi.kdl"
+            )
+        })
+}
+
 fn check_router(doctor_context: &DoctorContext) -> DoctorOutcome {
+    if let Some(missing_router_reason) = find_missing_router_reason(doctor_context) {
+        return DoctorOutcome::build_failure_outcome(missing_router_reason, START_ROUTER_STEP);
+    }
     match &doctor_context.router_remote_status {
         RunningRouterRemoteStatus::Answered(_) => DoctorOutcome::build_success_outcome(
             "a router answers on its control socket".to_string(),
@@ -994,9 +1042,12 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
     let remote_access_status = match &doctor_context.router_remote_status {
         RunningRouterRemoteStatus::Answered(remote_access_status) => remote_access_status,
         RunningRouterRemoteStatus::NotRunning => {
-            return DoctorOutcome::build_success_outcome(
-                "no koshi is running, so nothing is listening".to_string(),
-            )
+            let not_listening_reason = "no router runs, so nothing is listening".to_string();
+            return if find_missing_router_reason(doctor_context).is_some() {
+                DoctorOutcome::build_warning_outcome(not_listening_reason, ROUTER_ROW_STEP)
+            } else {
+                DoctorOutcome::build_success_outcome(not_listening_reason)
+            };
         }
         RunningRouterRemoteStatus::PreviousRelease | RunningRouterRemoteStatus::NoAnswer { .. } => {
             return build_unknown_remote_status_outcome()
@@ -1142,7 +1193,7 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
             ))
         }
         RunningRouterRemoteStatus::NotRunning => DoctorOutcome::build_success_outcome(
-            "no koshi is running, so nothing from another machine is connected".to_string(),
+            "no router runs, so nothing from another machine is connected".to_string(),
         ),
         RunningRouterRemoteStatus::PreviousRelease | RunningRouterRemoteStatus::NoAnswer { .. } => {
             build_unknown_remote_status_outcome()
@@ -1150,13 +1201,16 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
     }
 }
 
+/// The help of a remote row that the router row explains.
+const ROUTER_ROW_STEP: &str = "follow the router row's help, then run: koshi doctor";
+
 /// The `warn` answer of a remote row when the running router gave no remote
 /// access status: the reason `the running router did not answer, so this is
 /// not known`, and help that points at the router row.
 fn build_unknown_remote_status_outcome() -> DoctorOutcome {
     DoctorOutcome::build_warning_outcome(
         "the running router did not answer, so this is not known".to_string(),
-        "follow the router row's help, then run: koshi doctor",
+        ROUTER_ROW_STEP,
     )
 }
 
@@ -1261,74 +1315,71 @@ fn find_nearest_existing_path(directory_path: &Path) -> Option<(PathBuf, bool)> 
     Some((existing_path.to_path_buf(), can_create_child_directory))
 }
 
-/// What this machine can do with the program a new pane would run.
+/// What this machine can do with a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellAvailability {
+enum ProgramAvailability {
     /// A regular file this machine can run.
     Runnable,
     /// A regular file carrying no execute bit. Unix only: on Windows a
-    /// regular file is always [`ShellAvailability::Runnable`].
+    /// regular file is always [`ProgramAvailability::Runnable`].
     NotExecutable,
     /// No regular file of that name.
     Missing,
 }
 
-/// What `shell_path` is: [`ShellAvailability::Missing`] when it is absent or is not
-/// a regular file, [`ShellAvailability::NotExecutable`] when it is a regular
-/// file this user may not run, else [`ShellAvailability::Runnable`]. On Unix,
+/// What `program_path` is: [`ProgramAvailability::Missing`] when it is absent or is not
+/// a regular file, [`ProgramAvailability::NotExecutable`] when it is a regular
+/// file this user may not run, else [`ProgramAvailability::Runnable`]. On Unix,
 /// `koshi_host::execute_permission::can_user_execute` says whether this user
 /// may run it.
 ///
 /// `/bin/zsh` at mode `755` is `Runnable`. The same file at mode `644` is
 /// `NotExecutable`, and so is a file at mode `011` this user owns, whose
 /// group and other bits do not apply to its owner.
-fn inspect_shell_file(shell_path: &Path) -> ShellAvailability {
-    let Ok(shell_file_metadata) = std::fs::metadata(shell_path) else {
-        return ShellAvailability::Missing;
+fn inspect_program_file(program_path: &Path) -> ProgramAvailability {
+    let Ok(program_file_metadata) = std::fs::metadata(program_path) else {
+        return ProgramAvailability::Missing;
     };
-    if !shell_file_metadata.is_file() {
-        return ShellAvailability::Missing;
+    if !program_file_metadata.is_file() {
+        return ProgramAvailability::Missing;
     }
     #[cfg(unix)]
-    if !koshi_host::execute_permission::can_user_execute(shell_path) {
-        return ShellAvailability::NotExecutable;
+    if !koshi_host::execute_permission::can_user_execute(program_path) {
+        return ProgramAvailability::NotExecutable;
     }
-    ShellAvailability::Runnable
+    ProgramAvailability::Runnable
 }
 
-/// What this machine can do with `shell_program`: the path itself when it holds
+/// What this machine can do with `program`: the path itself when it holds
 /// a directory, else each `PATH` entry in order.
 ///
-/// A `PATH` search answers [`ShellAvailability::Runnable`] on the first runnable
-/// match, and [`ShellAvailability::NotExecutable`] only when some entry held a
+/// A `PATH` search answers [`ProgramAvailability::Runnable`] on the first runnable
+/// match, and [`ProgramAvailability::NotExecutable`] only when some entry held a
 /// regular file and none held a runnable one. `("/bin/zsh", _)` reads `/bin/zsh`;
 /// `("cmd.exe", "C:\\Windows\\System32")` reads
 /// `C:\Windows\System32\cmd.exe`.
-fn inspect_shell_program(
-    shell_program: &Path,
-    path_entries: Option<&OsString>,
-) -> ShellAvailability {
-    if shell_program
+fn inspect_program(program: &Path, path_entries: Option<&OsString>) -> ProgramAvailability {
+    if program
         .parent()
         .is_some_and(|parent| !parent.as_os_str().is_empty())
     {
-        return inspect_shell_file(shell_program);
+        return inspect_program_file(program);
     }
     let Some(path_entries) = path_entries else {
-        return ShellAvailability::Missing;
+        return ProgramAvailability::Missing;
     };
     let mut has_non_executable_file = false;
     for path_directory in std::env::split_paths(path_entries) {
-        match inspect_shell_file(&path_directory.join(shell_program)) {
-            ShellAvailability::Runnable => return ShellAvailability::Runnable,
-            ShellAvailability::NotExecutable => has_non_executable_file = true,
-            ShellAvailability::Missing => {}
+        match inspect_program_file(&path_directory.join(program)) {
+            ProgramAvailability::Runnable => return ProgramAvailability::Runnable,
+            ProgramAvailability::NotExecutable => has_non_executable_file = true,
+            ProgramAvailability::Missing => {}
         }
     }
     if has_non_executable_file {
-        ShellAvailability::NotExecutable
+        ProgramAvailability::NotExecutable
     } else {
-        ShellAvailability::Missing
+        ProgramAvailability::Missing
     }
 }
 
@@ -1430,8 +1481,30 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
     ))
 }
 
-/// The terminal focus check: `no router runs; no client to check` when no
-/// router answered, `no client is attached` with no attached client,
+/// The session folder check, on Linux: whether `PATH` holds a `fusermount3`
+/// that this user can run. `koshi folder` mounts with it.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn check_session_folder(doctor_context: &DoctorContext) -> DoctorOutcome {
+    match inspect_program(
+        Path::new("fusermount3"),
+        doctor_context.path_entries.as_ref(),
+    ) {
+        ProgramAvailability::Runnable => DoctorOutcome::build_success_outcome(
+            "fusermount3 is here, so koshi folder can show the folder of a server".to_string(),
+        ),
+        ProgramAvailability::NotExecutable | ProgramAvailability::Missing => {
+            DoctorOutcome::build_warning_outcome(
+                "this machine has no fusermount3 that you can run, so koshi folder shows no \
+                 folder"
+                    .to_string(),
+                "install fuse3",
+            )
+        }
+    }
+}
+
+/// The terminal focus check: `this machine reports no home directory, so there
+/// is no client to check` with no census, `no client is attached` with no attached client,
 /// `every attached client reports its terminal focus` when each reports
 /// `Focused` or `Unfocused`, and one warning per client that reports
 /// `Unreported`, naming its session. A listing that some sessions did not
@@ -1445,7 +1518,7 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
 fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
     let Some(attached_client_census) = &doctor_context.attached_clients else {
         return vec![DoctorOutcome::build_success_outcome(
-            "no router runs; no client to check".to_string(),
+            "this machine reports no home directory, so there is no client to check".to_string(),
         )];
     };
     let mut focus_outcomes: Vec<DoctorOutcome> = attached_client_census

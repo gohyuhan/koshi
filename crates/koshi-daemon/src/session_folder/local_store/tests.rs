@@ -48,7 +48,7 @@ fn local_store_read_write_reopen_and_clear() {
             .expect("the read lands");
         assert_eq!(read_bytes, [0, 0, b'b', b'c']);
         let attributes = local_store.lookup(&path_names).expect("the file stands");
-        assert_eq!(attributes.unix_mode, 0o644);
+        assert_eq!(attributes.unix_mode, 0o755);
         assert!(local_store
             .list_children(&[])
             .iter()

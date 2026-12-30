@@ -38,7 +38,20 @@ fn writing_in_place_step(
         file_length_bytes: in_place_shape.file_length_bytes,
         written_ranges: in_place_shape.written_ranges,
         backed_up_ranges: in_place_shape.backed_up_ranges,
+        mode_change: None,
     }
+}
+
+/// The in-place record `write_step` with `recorded_mode_change`.
+#[cfg(unix)]
+fn with_mode_change(
+    mut write_step: JournaledWriteStep,
+    recorded_mode_change: RecordedModeChange,
+) -> JournaledWriteStep {
+    if let JournaledWriteStep::WritingInPlace { mode_change, .. } = &mut write_step {
+        *mode_change = Some(recorded_mode_change);
+    }
+    write_step
 }
 
 /// A 10-byte file that keeps its length, written and backed up at
@@ -101,6 +114,7 @@ fn an_in_place_record_restores_the_old_bytes_and_the_old_length_when_growing() {
                     backed_up_ranges: vec![range_at(0, 4)],
                 },
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -135,6 +149,7 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
                     backed_up_ranges: vec![range_at(4, 6)],
                 },
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -164,7 +179,9 @@ fn replay_leaves_a_shortened_file_untouched_until_the_entire_tail_is_available()
             backed_up_ranges: vec![range_at(1, 2), range_at(4, 6)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"aXYd");
     std::fs::write(&staging_path, b"XYbcefghij").unwrap();
@@ -191,7 +208,9 @@ fn replay_defers_a_staging_length_overflow_before_comparing_target_bytes() {
             backed_up_ranges: vec![range_at(0, 10)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
     assert_eq!(std::fs::read(&staging_path).unwrap(), b"WXYZ");
@@ -215,7 +234,9 @@ fn replay_checks_packed_ranges_across_the_old_end_and_a_gap() {
             backed_up_ranges: vec![range_at(1, 1), range_at(4, 2)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().restored_write_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdef");
 }
@@ -237,7 +258,9 @@ fn replay_rejects_overflowing_ranges_and_mismatched_backups_before_touching_the_
                 ..same_length_shape_writing_first_four_bytes()
             },
         );
-        journal.record_write_step(&write_id, &step).unwrap();
+        journal
+            .record_write_step(&write_id, &step, SyncStrength::Durable)
+            .unwrap();
     }
     assert_eq!(
         journal.replay_write_journal(),
@@ -274,7 +297,9 @@ fn replay_discards_a_record_whose_file_was_replaced() {
                 file_length_bytes: 10,
                 written_ranges: vec![range_at(0, 4)],
                 backed_up_ranges: vec![range_at(0, 4)],
+                mode_change: None,
             },
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -337,9 +362,13 @@ fn a_record_reads_back_equal_and_writes_mode_0600_on_unix() {
         file_length_bytes: 10,
         written_ranges: vec![range_at(0, 4)],
         backed_up_ranges: vec![range_at(0, 4)],
+        mode_change: Some(RecordedModeChange {
+            original_mode: 0o444,
+            changed_mode: 0o644,
+        }),
     };
     journal
-        .record_write_step(write_id, &step)
+        .record_write_step(write_id, &step, SyncStrength::Durable)
         .expect("the record writes");
     let record_bytes = std::fs::read(resolve_record_path(journal.journal_folder(), write_id))
         .expect("the record reads");
@@ -377,6 +406,7 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let away_folder = directory.path().join("sub-away");
@@ -463,6 +493,7 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let held_counts = second_journal.replay_write_journal();
@@ -520,6 +551,7 @@ fn a_renaming_by_link_record_with_both_names_on_the_source_removes_the_source_na
                 &path_names_of(&from_path, &[]),
                 &path_names_of(&to_path, &[]),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -550,6 +582,7 @@ fn a_renaming_by_link_record_with_another_file_at_the_destination_changes_nothin
                 &path_names_of(&from_path, &[]),
                 &path_names_of(&to_path, &[]),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -585,6 +618,7 @@ fn replay_drops_a_record_whose_file_never_changed() {
                 &current_version,
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -616,6 +650,7 @@ fn record_first_four_bytes_write(
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     write_id
@@ -700,7 +735,9 @@ fn replay_keeps_a_target_on_another_volume_when_the_record_has_no_birth_time() {
                 file_length_bytes: in_place_shape.file_length_bytes,
                 written_ranges: in_place_shape.written_ranges,
                 backed_up_ranges: in_place_shape.backed_up_ranges,
+                mode_change: None,
             },
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -884,5 +921,283 @@ fn replaying_a_record_that_no_longer_stands_answers_discarded() {
     assert_eq!(
         journal.replay_record_file(&missing_record_path),
         ReplayOutcome::Discarded
+    );
+}
+
+/// The bytes and the mode that a test file starts with, and what replay leaves.
+#[cfg(unix)]
+struct ModeChangeReplayCase {
+    case_name: &'static str,
+    /// Whether the record states that the old bytes are in the staging file.
+    has_recorded_backup: bool,
+    file_bytes: &'static [u8],
+    file_mode: u32,
+    /// `None` when the staging file does not stand.
+    staging_bytes: Option<&'static [u8]>,
+    expected_counts: WriteJournalReplayCounts,
+    expected_bytes: &'static [u8],
+    expected_mode: u32,
+}
+
+/// Each case replays a record of the write `WXYZ` over `abcdefghij` with the mode
+/// change 0444 to 0644.
+#[cfg(unix)]
+#[test]
+fn replay_of_a_mode_change_restores_the_mode_and_only_the_bytes_that_were_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let restored = WriteJournalReplayCounts {
+        restored_write_count: 1,
+        ..Default::default()
+    };
+    let discarded = WriteJournalReplayCounts {
+        discarded_record_count: 1,
+        ..Default::default()
+    };
+    let cases = [
+        ModeChangeReplayCase {
+            case_name: "stopped before the mode came back",
+            has_recorded_backup: false,
+            file_bytes: b"abcdefghij",
+            file_mode: 0o644,
+            staging_bytes: Some(b"WXYZ"),
+            expected_counts: restored,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "stopped before the mode came back, no staging file",
+            has_recorded_backup: false,
+            file_bytes: b"abcdefghij",
+            file_mode: 0o644,
+            staging_bytes: None,
+            expected_counts: restored,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "stopped during the backup",
+            has_recorded_backup: false,
+            file_bytes: b"abcdefghij",
+            file_mode: 0o444,
+            staging_bytes: Some(b"WXYZab"),
+            expected_counts: discarded,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "the disk lost the bytes of the backup",
+            has_recorded_backup: false,
+            file_bytes: b"WXYZefghij",
+            file_mode: 0o644,
+            staging_bytes: Some(b"WXYZ\0\0\0\0"),
+            expected_counts: restored,
+            expected_bytes: b"WXYZefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "the disk lost the mode that came back before the write",
+            has_recorded_backup: true,
+            file_bytes: b"WXcdefghij",
+            file_mode: 0o644,
+            staging_bytes: Some(b"WXYZabcd"),
+            expected_counts: restored,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "stopped during the write",
+            has_recorded_backup: true,
+            file_bytes: b"WXcdefghij",
+            file_mode: 0o444,
+            staging_bytes: Some(b"WXYZabcd"),
+            expected_counts: restored,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o444,
+        },
+        ModeChangeReplayCase {
+            case_name: "a person set another mode",
+            has_recorded_backup: false,
+            file_bytes: b"abcdefghij",
+            file_mode: 0o640,
+            staging_bytes: Some(b"WXYZ"),
+            expected_counts: discarded,
+            expected_bytes: b"abcdefghij",
+            expected_mode: 0o640,
+        },
+        ModeChangeReplayCase {
+            case_name: "another program wrote the file",
+            has_recorded_backup: true,
+            file_bytes: b"QQcdefghij",
+            file_mode: 0o444,
+            staging_bytes: Some(b"WXYZabcd"),
+            expected_counts: discarded,
+            expected_bytes: b"QQcdefghij",
+            expected_mode: 0o444,
+        },
+    ];
+    for case in cases {
+        let state_directory = TempDir::new().expect("the state makes");
+        let directory = TempDir::new().expect("the directory makes");
+        let file_path = directory.path().join("notes.txt");
+        std::fs::write(&file_path, case.file_bytes).expect("the file writes");
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(case.file_mode))
+            .expect("the mode sets");
+        let journal = open_test_journal(state_directory.path());
+        let write_id = journal.create_write_id().expect("the id makes");
+        if let Some(staging_bytes) = case.staging_bytes {
+            std::fs::write(journal.resolve_staging_path(&write_id), staging_bytes)
+                .expect("the staging writes");
+        }
+        let path_names = path_names_of(&file_path, &[]);
+        let recorded_mode_change = RecordedModeChange {
+            original_mode: 0o444,
+            changed_mode: 0o644,
+        };
+        let write_step = if case.has_recorded_backup {
+            with_mode_change(
+                writing_in_place_step(
+                    &path_names,
+                    "stale-base-version",
+                    same_length_shape_writing_first_four_bytes(),
+                ),
+                recorded_mode_change,
+            )
+        } else {
+            JournaledWriteStep::OpeningByModeChange {
+                target_identity: RecordedFileIdentity::from_entry_stat(&stat_of(&path_names)),
+                target_path_names: path_names,
+                mode_change: recorded_mode_change,
+            }
+        };
+        journal
+            .record_write_step(&write_id, &write_step, SyncStrength::Durable)
+            .expect("the record writes");
+        assert_eq!(
+            journal.replay_write_journal(),
+            case.expected_counts,
+            "{}",
+            case.case_name
+        );
+        let replayed_mode = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode();
+        assert_eq!(
+            replayed_mode & 0o7777,
+            case.expected_mode,
+            "{}",
+            case.case_name
+        );
+        assert_eq!(
+            std::fs::read(&file_path).expect("the file reads"),
+            case.expected_bytes,
+            "{}",
+            case.case_name
+        );
+        assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
+        assert!(!journal.resolve_staging_path(&write_id).exists());
+    }
+}
+
+/// A commit that only adds bytes records its whole write before its staging file is
+/// on disk.
+#[cfg(unix)]
+#[test]
+fn replay_of_an_append_with_a_lost_staging_file_restores_the_mode_and_no_byte() {
+    use std::os::unix::fs::PermissionsExt;
+    for staging_bytes in [None, Some(b"KL".as_slice()), Some(b"\0\0\0\0")] {
+        let state_directory = TempDir::new().expect("the state makes");
+        let directory = TempDir::new().expect("the directory makes");
+        let file_path = directory.path().join("notes.txt");
+        std::fs::write(&file_path, b"abcdefghij").expect("the file writes");
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))
+            .expect("the mode sets");
+        let journal = open_test_journal(state_directory.path());
+        let write_id = journal.create_write_id().expect("the id makes");
+        if let Some(staging_bytes) = staging_bytes {
+            std::fs::write(journal.resolve_staging_path(&write_id), staging_bytes)
+                .expect("the staging writes");
+        }
+        let write_step = with_mode_change(
+            writing_in_place_step(
+                &path_names_of(&file_path, &[]),
+                "stale-base-version",
+                InPlaceShape {
+                    old_file_length_bytes: 10,
+                    file_length_bytes: 14,
+                    written_ranges: vec![range_at(10, 4)],
+                    backed_up_ranges: Vec::new(),
+                },
+            ),
+            RecordedModeChange {
+                original_mode: 0o444,
+                changed_mode: 0o644,
+            },
+        );
+        journal
+            .record_write_step(&write_id, &write_step, SyncStrength::Durable)
+            .expect("the record writes");
+        assert_eq!(
+            journal.replay_write_journal().restored_write_count,
+            1,
+            "{staging_bytes:?}"
+        );
+        let replayed_mode = std::fs::metadata(&file_path)
+            .expect("the metadata reads")
+            .permissions()
+            .mode();
+        assert_eq!(replayed_mode & 0o7777, 0o444, "{staging_bytes:?}");
+        assert_eq!(
+            std::fs::read(&file_path).expect("the file reads"),
+            b"abcdefghij",
+            "{staging_bytes:?}"
+        );
+        assert!(!resolve_record_path(journal.journal_folder(), &write_id).exists());
+    }
+}
+
+#[test]
+fn replay_restores_the_old_bytes_of_a_file_that_became_read_only() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("notes.txt");
+    std::fs::write(&file_path, b"WXYZefghij").expect("the half-written file writes");
+    let journal = open_test_journal(state_directory.path());
+    record_first_four_bytes_write(&journal, &file_path, b"WXYZabcd");
+    let mut permissions = std::fs::metadata(&file_path)
+        .expect("the metadata reads")
+        .permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file_path, permissions.clone()).expect("the permissions set");
+    let counts = journal.replay_write_journal();
+    assert_eq!(counts.restored_write_count, 1);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the file reads"),
+        b"abcdefghij"
+    );
+    let replayed_permissions = std::fs::metadata(&file_path)
+        .expect("the metadata reads")
+        .permissions();
+    assert!(replayed_permissions.readonly());
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&file_path, permissions).expect("the permissions set");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_syncs_in_order_only_beside_the_journal_on_one_disk() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let journal = open_test_journal(state_directory.path());
+    let open_folder = |folder_path: &Path| File::open(folder_path).expect("the folder opens");
+
+    assert_eq!(
+        journal.find_commit_sync_strength(&open_folder(state_directory.path())),
+        SyncStrength::Ordered
+    );
+    // The device folder is a file system of its own.
+    assert_eq!(
+        journal.find_commit_sync_strength(&open_folder(Path::new("/dev"))),
+        SyncStrength::Durable
     );
 }

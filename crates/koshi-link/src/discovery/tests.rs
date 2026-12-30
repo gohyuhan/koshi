@@ -616,14 +616,24 @@ fn inspecting_with_a_session_unasked_reports_the_gap_not_a_miss() {
 }
 
 #[test]
-fn a_session_no_answering_session_matched_is_reported_as_not_running() {
-    let discovery =
-        build_complete_discovery(vec![build_session_overview("quiet-lake", &[("editor", 1)])]);
-
-    match discovery.build_missing_session_error("amber-fox") {
-        CliError::SessionNotFound { session_name } => assert_eq!(session_name, "amber-fox"),
-        unexpected_error => panic!("unexpected error: {unexpected_error}"),
-    }
+fn a_session_no_answering_session_matched_is_reported_with_the_names_of_the_running_ones() {
+    let discovery = build_complete_discovery(vec![
+        build_session_overview("quiet-lake", &[("editor", 1)]),
+        build_session_overview("blue-owl", &[("editor", 1)]),
+        build_session_overview("quiet-lake", &[("editor", 1)]),
+    ]);
+    assert_eq!(
+        discovery
+            .build_missing_session_error("amber-fox")
+            .to_string(),
+        "session amber-fox is not running; running sessions: blue-owl, quiet-lake"
+    );
+    assert_eq!(
+        build_complete_discovery(Vec::new())
+            .build_missing_session_error("amber-fox")
+            .to_string(),
+        "session amber-fox is not running"
+    );
 }
 
 #[test]

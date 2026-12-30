@@ -1049,6 +1049,18 @@ fn core_action_seed_order_kind_scope_and_targets_are_stable() {
             vec![ClientTarget],
         ),
         (
+            "core:send-enter".to_string(),
+            ClientActionKind::SendEnter,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
+            "core:cancel-enter".to_string(),
+            ClientActionKind::CancelEnter,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
             "core:toggle-keybinding-hint-popup".to_string(),
             ClientActionKind::ToggleKeybindingHintPopup,
             Client,
@@ -1280,6 +1292,7 @@ fn hint_tiers_are_stable() {
     hint_tier_by_action_name.sort();
 
     let essential_action_names = [
+        "core:cancel-enter",
         "core:cancel-floating-pane-move",
         "core:cancel-pane-move-choice",
         "core:cancel-pane-placement",
@@ -1296,6 +1309,7 @@ fn hint_tiers_are_stable() {
         "core:new-pane",
         "core:new-tab",
         "core:paste-pasted-text",
+        "core:send-enter",
         "core:stop-file-upload",
         "core:unlock",
         "core:upload-pasted-files",
@@ -1374,6 +1388,7 @@ fn core_action_seed_name_snapshot_is_stable() {
         "core:begin-floating-pane-move",
         "core:begin-pane-placement",
         "core:begin-tiled-pane-placement",
+        "core:cancel-enter",
         "core:cancel-floating-pane-move",
         "core:cancel-pane-move-choice",
         "core:cancel-pane-placement",
@@ -1461,6 +1476,7 @@ fn core_action_seed_name_snapshot_is_stable() {
         "core:select-tray-tile-left",
         "core:select-tray-tile-right",
         "core:select-tray-tile-up",
+        "core:send-enter",
         "core:stop-file-upload",
         "core:toggle-floating-pane-tray",
         "core:toggle-keybinding-hint-popup",

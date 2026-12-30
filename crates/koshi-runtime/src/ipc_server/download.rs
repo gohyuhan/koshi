@@ -46,7 +46,7 @@ static NEXT_OFFER_BINDING_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) enum DownloadOpening<Opened> {
     /// The answer to write. An `OfferDownload` connection keeps serving after
     /// it, and a transfer connection closes.
-    Answered(IpcResponse),
+    Answered(Box<IpcResponse>),
     /// The request opened: the connection carries it alone from here.
     Opened(Opened),
     /// The connection ends: the dispatcher is gone, the session restarts, or
@@ -218,12 +218,12 @@ pub(super) fn open_download_offer(
         match walk_offered_paths(&source_paths, &WorkProgress::default()) {
             Ok(walked_paths) => walked_paths,
             Err(paths_error) => {
-                return DownloadOpening::Answered(build_download_refusal(
+                return DownloadOpening::Answered(Box::new(build_download_refusal(
                     request_id,
                     DownloadRefusal::PathsRefused {
                         error_detail: paths_error.to_string(),
                     },
-                ))
+                )))
             }
         };
     let (update_sender, update_receiver) = mpsc::channel();
@@ -253,10 +253,10 @@ pub(super) fn open_download_offer(
         return DownloadOpening::ConnectionEnds;
     };
     if !matches!(answer_result, IpcResult::DownloadOffered { .. }) {
-        return DownloadOpening::Answered(IpcResponse {
+        return DownloadOpening::Answered(Box::new(IpcResponse {
             request_id,
             answer_result,
-        });
+        }));
     }
     let offered_answer = IpcResponse {
         request_id,
@@ -381,10 +381,10 @@ pub(super) fn open_offered_download(
         .filter(|remote_caller| remote_caller.has_whole_machine_grant)
         .and_then(|remote_caller| remote_caller.transfer_ticket.clone())
     else {
-        return DownloadOpening::Answered(build_download_refusal(
+        return DownloadOpening::Answered(Box::new(build_download_refusal(
             request_id,
             DownloadRefusal::NotAllowed,
-        ));
+        )));
     };
     let dispatch_response = request_dispatcher_response(
         connection_intake,
@@ -401,7 +401,10 @@ pub(super) fn open_offered_download(
     let opened_download = match dispatch_response {
         None => return DownloadOpening::ConnectionEnds,
         Some(Err(download_refusal)) => {
-            return DownloadOpening::Answered(build_download_refusal(request_id, download_refusal))
+            return DownloadOpening::Answered(Box::new(build_download_refusal(
+                request_id,
+                download_refusal,
+            )))
         }
         Some(Ok(opened_download)) => opened_download,
     };
@@ -428,10 +431,10 @@ pub(super) fn open_offered_download(
                     transfer_failure: paths_error
                         .compute_changed_paths_failure(&opened_download.source_paths),
                 });
-                return DownloadOpening::Answered(build_download_refusal(
+                return DownloadOpening::Answered(Box::new(build_download_refusal(
                     request_id,
                     DownloadRefusal::PathsRefused { error_detail },
-                ));
+                )));
             }
         },
     };
@@ -439,13 +442,13 @@ pub(super) fn open_offered_download(
         validate_held_byte_counts(&transfer_inventory, held_byte_count_by_entry)
     else {
         report_transfer_end(DownloadTransferEnd::LinkEnded);
-        return DownloadOpening::Answered(IpcResponse {
+        return DownloadOpening::Answered(Box::new(IpcResponse {
             request_id,
             answer_result: IpcResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::RequestFailed,
                 message: "the held byte counts do not fit the download's files".to_string(),
             }),
-        });
+        }));
     };
     let opened_transfer = OpenedTransfer {
         download_id,
@@ -510,10 +513,10 @@ pub(super) fn list_requested_download(
         .get_remote_caller()
         .is_some_and(|remote_caller| remote_caller.has_whole_machine_grant);
     if !has_whole_machine_grant {
-        return DownloadOpening::Answered(build_download_refusal(
+        return DownloadOpening::Answered(Box::new(build_download_refusal(
             request_id,
             DownloadRefusal::NotAllowed,
-        ));
+        )));
     }
     let mut source_paths = Vec::with_capacity(remote_paths.len());
     for remote_path in remote_paths {
@@ -523,7 +526,7 @@ pub(super) fn list_requested_download(
             continue;
         }
         let Some(home_directory) = home_directory else {
-            return DownloadOpening::Answered(build_download_refusal(
+            return DownloadOpening::Answered(Box::new(build_download_refusal(
                 request_id,
                 DownloadRefusal::PathsRefused {
                     error_detail: format!(
@@ -531,19 +534,19 @@ pub(super) fn list_requested_download(
                         sanitize_reported_text(remote_path)
                     ),
                 },
-            ));
+            )));
         };
         source_paths.push(home_directory.join(remote_path_buf).display().to_string());
     }
     let transfer_inventory = match walk_offered_paths(&source_paths, work_progress) {
         Ok((transfer_inventory, _)) => transfer_inventory,
         Err(paths_error) => {
-            return DownloadOpening::Answered(build_download_refusal(
+            return DownloadOpening::Answered(Box::new(build_download_refusal(
                 request_id,
                 DownloadRefusal::PathsRefused {
                     error_detail: paths_error.to_string(),
                 },
-            ))
+            )))
         }
     };
     let listed_answer = IpcResponse {

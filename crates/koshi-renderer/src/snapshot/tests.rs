@@ -169,6 +169,8 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
         last_applied_placement_command_id: None,
         input_pane_moved_by_others_count: 0,
         dropped_input_request_count: 0,
+        last_taken_request_id: 0,
+        input_refusal_count: 0,
     };
 
     RenderSnapshot {
@@ -652,14 +654,17 @@ fn tabline_inputs_carry_no_reconnect_tag_while_linked_or_awaiting_a_restarted_se
 }
 
 #[test]
-fn the_reconnected_tag_shows_only_while_the_viewer_is_linked() {
+fn a_linked_tag_shows_only_while_the_viewer_is_linked() {
     let render_snapshot = build_render_snapshot_fixture(build_render_snapshot_fixture_grid());
     let reconnecting = Reconnecting {
         attempt: 2,
         retry_in_seconds: None,
     };
     for (link_status, expected_link_tag) in [
-        (LinkStatus::Linked, Some(LinkTag::Reconnected)),
+        (
+            LinkStatus::Linked,
+            Some(LinkTag::Linked(LinkedTag::NoAnswer { waited_seconds: 7 })),
+        ),
         (LinkStatus::AwaitingRestartedSession, None),
         (
             LinkStatus::Redialing(reconnecting),
@@ -668,7 +673,7 @@ fn the_reconnected_tag_shows_only_while_the_viewer_is_linked() {
     ] {
         let viewer_chrome = ViewerChrome {
             link_status,
-            is_reconnected_tag_shown: true,
+            linked_tag: Some(LinkedTag::NoAnswer { waited_seconds: 7 }),
             ..ViewerChrome::default()
         };
         assert_eq!(
@@ -693,7 +698,8 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
             active_input_mode: None,
             tabline_offset: None,
             link_status: LinkStatus::Linked,
-            is_reconnected_tag_shown: false,
+            linked_tag: None,
+            server_label: None,
             is_pane_placement_visible: false,
             placement_source_pane_id: None,
             floating_pane_move_draft: None,
@@ -704,7 +710,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
             },
             notification_toast: None,
             keybinding_hint_popup: None,
-            file_upload_card: None,
+            prompt_card: None,
         }
     );
 }

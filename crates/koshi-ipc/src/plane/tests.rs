@@ -761,6 +761,7 @@ fn an_attach_carries_its_payload_through_to_the_callers_dispatch() {
                     viewer_consent: crate::protocol::ViewerConsent {
                         can_server_act_on_viewer: false,
                         should_auto_forward_ports: false,
+                        can_server_write_clipboard: true,
                         should_show_system_notifications: false,
                     },
                 },
@@ -789,6 +790,7 @@ fn an_attach_carries_its_payload_through_to_the_callers_dispatch() {
                         viewer_consent: crate::protocol::ViewerConsent {
                             can_server_act_on_viewer: false,
                             should_auto_forward_ports: false,
+                            can_server_write_clipboard: true,
                             should_show_system_notifications: false
                         },
                     },

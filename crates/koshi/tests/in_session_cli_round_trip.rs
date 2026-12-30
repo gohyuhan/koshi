@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use koshi::cli::{Cli, ResolvedTargets};
+use koshi::cli::Cli;
 use koshi_core::command::{CliExitCode, Command, CommandEnvelope, CommandResult, CommandSource};
 use koshi_core::constant::GRACEFUL_TIMEOUT_DURATION;
 use koshi_core::event::{
@@ -71,7 +71,7 @@ fn run_cli_invocation(
         .command
         .as_ref()
         .expect("the argv carries a subcommand")
-        .build_action_command(&ResolvedTargets::default(), Direction::Right)
+        .build_action_command(None, Direction::Right)
         .expect("the subcommand is an action verb");
 
     let command_result = submit_session_command(session, client, pane_id, action_command);
@@ -100,7 +100,7 @@ fn run_external_cli_invocation(
         .as_ref()
         .expect("the argv carries a subcommand");
     let (_, action_command) = parsed_command
-        .build_action_command(&ResolvedTargets::default(), Direction::Right)
+        .build_action_command(None, Direction::Right)
         .expect("the subcommand is an action verb");
 
     let command_result = koshi_link::ipc_client::submit_external_command_via_runtime_directory(

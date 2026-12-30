@@ -306,6 +306,7 @@ pub fn migrate_saved_server_file(server_store_path: &Path) -> Result<(), IpcErro
                 certificate_fingerprint: saved_server.certificate_fingerprint,
                 added_at: saved_server.added_at,
                 last_used_at: saved_server.last_used_at,
+                access_end: None,
                 pending_join: None,
             })
             .collect(),
@@ -331,6 +332,7 @@ pub fn migrate_saved_server_file(server_store_path: &Path) -> Result<(), IpcErro
                     certificate_fingerprint: saved_server.fingerprint,
                     added_at: saved_server.added_at,
                     last_used_at: saved_server.last_used_at,
+                    access_end: None,
                     pending_join: None,
                 })
                 .collect()

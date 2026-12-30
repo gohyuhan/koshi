@@ -43,10 +43,16 @@ pub(crate) mod file_service;
 /// to and from one session server.
 pub(crate) mod remote_listener;
 
+/// Running one request of a command typed with `--remote` on another machine:
+/// pick the session among the ones the caller's grant reaches, and answer.
+mod remote_request;
+
 /// The router process: it owns the list of running sessions, starts and
 /// reaps one session server per session, and tells callers where to reach
 /// them.
 pub mod router;
+/// Starting the router again when it ends while a session runs.
+mod router_watch;
 
 /// The thread that holds the runtime files of the router and of a session
 /// server: a shared lock on their folders, and an access time 30 days ahead

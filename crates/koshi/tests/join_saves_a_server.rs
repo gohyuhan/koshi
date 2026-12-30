@@ -22,8 +22,8 @@ use koshi_ipc::remote_invites::InviteRefusal;
 use koshi_ipc::remote_servers::{resolve_server_store_path, SavedServer, ServerStore};
 use koshi_ipc::remote_tokens::hash_connection_token;
 use koshi_ipc::remote_wire::{
-    open_remote_connection, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
-    REMOTE_PROTOCOL_VERSION,
+    open_remote_connection, RemoteClientFrame, RemoteServerFrame, RemoteSessionListing,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 use koshi_test_support::tcp_port::find_unassigned_port;
 use tempfile::TempDir;
@@ -48,6 +48,7 @@ const INVITE_REDEEMED: RemoteServerFrame = RemoteServerFrame::InviteRedeemed {
 /// The answer to a connection whose secret is admitted.
 const WELCOME: RemoteServerFrame = RemoteServerFrame::Welcome {
     remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+    access_term: None,
 };
 
 /// The machine that serves: a test home whose router listens on every IPv4
@@ -479,9 +480,11 @@ fn a_join_finishes_on_an_attach_and_a_server_with_no_session_stays_saved() {
             vec![INVITE_REDEEMED],
             vec![
                 WELCOME,
-                RemoteServerFrame::Sessions {
+                RemoteServerFrame::Sessions(RemoteSessionListing {
                     session_rows: Vec::new(),
-                },
+                    has_whole_machine_grant: true,
+                    unanswered_session_count: 0,
+                }),
             ],
         ]
         .into_iter(),
@@ -494,7 +497,7 @@ fn a_join_finishes_on_an_attach_and_a_server_with_no_session_stays_saved() {
 
     assert_eq!(
         attach_output.exit_code,
-        Some(CliExitCode::RuntimeAction.get_exit_code()),
+        Some(CliExitCode::SessionNotFound.get_exit_code()),
         "{attach_output:?}"
     );
     assert_eq!(
@@ -699,9 +702,11 @@ fn a_connection_sends_every_waiting_code_until_the_server_takes_one() {
                 vec![INVITE_REDEEMED],
                 vec![
                     WELCOME,
-                    RemoteServerFrame::Sessions {
+                    RemoteServerFrame::Sessions(RemoteSessionListing {
                         session_rows: Vec::new(),
-                    },
+                        has_whole_machine_grant: true,
+                        unanswered_session_count: 0,
+                    }),
                 ],
             ]
             .into_iter(),
@@ -889,9 +894,11 @@ fn a_join_with_no_answer_names_the_records_that_a_later_connection_merges() {
             vec![INVITE_REDEEMED],
             vec![
                 WELCOME,
-                RemoteServerFrame::Sessions {
+                RemoteServerFrame::Sessions(RemoteSessionListing {
                     session_rows: Vec::new(),
-                },
+                    has_whole_machine_grant: true,
+                    unanswered_session_count: 0,
+                }),
             ],
         ]
         .into_iter(),
@@ -1004,7 +1011,7 @@ fn a_join_in_a_terminal_of_a_machine_with_no_session_ends_well_and_says_what_to_
     let mut terminal_join = start_terminal_join(joining_home.path());
     terminal_join.type_text(&format!("{}\r", format_code(&invite_code)));
     terminal_join.wait_for_terminal_text("Saved desk. Opening its sessions.");
-    terminal_join.wait_for_terminal_text("desk has no session; run `koshi` on desk, then ");
+    terminal_join.wait_for_terminal_text("desk runs no session; run `koshi` on desk to start one,");
 
     assert_eq!(terminal_join.wait_for_exit().code(), Some(0));
     assert_eq!(
@@ -1073,6 +1080,9 @@ fn a_typed_address_that_is_no_address_is_refused_before_the_code_is_read() {
 #[test]
 fn the_command_a_terminal_of_koshi_0_7_runs_after_a_restart_joins_its_session() {
     let home_directory = build_short_test_directory();
+    let _router = RouterStartedByClient {
+        runtime_directory: resolve_runtime_directory_under_home(home_directory.path()),
+    };
     let session_id_text = "session-11111111-1111-4111-8111-111111111111";
 
     let released_output = run_koshi_under_home(home_directory.path(), &["attach", session_id_text]);
@@ -1086,6 +1096,26 @@ fn the_command_a_terminal_of_koshi_0_7_runs_after_a_restart_joins_its_session() 
         Some(CliExitCode::IpcUnavailable.get_exit_code()),
         "{released_output:?}"
     );
+    for remote_arguments in [
+        &["--remote", "desk"][..],
+        &["--remote", "desk", session_id_text],
+    ] {
+        let printed_command_output = run_koshi_under_home(
+            home_directory.path(),
+            &[&["attach"], remote_arguments].concat(),
+        );
+        assert_eq!(
+            printed_command_output,
+            run_koshi_under_home(
+                home_directory.path(),
+                &[&["join"], remote_arguments].concat()
+            )
+        );
+        assert!(
+            printed_command_output.standard_error.contains("desk"),
+            "{printed_command_output:?}"
+        );
+    }
     assert_eq!(
         run_koshi_under_home(home_directory.path(), &["attach"]),
         build_failed_output(

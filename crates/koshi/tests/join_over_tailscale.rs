@@ -19,8 +19,8 @@ use koshi_ipc::remote_servers::{
     resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
 };
 use koshi_ipc::remote_wire::{
-    RemoteServerFrame, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE,
-    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteServerFrame, RemoteSessionListing, CONNECTION_LIMIT_MESSAGE,
+    CONNECTION_NOT_SERVED_MESSAGE, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
 use koshi_test_support::tcp_port::find_unassigned_port;
 use serde_json::json;
@@ -211,6 +211,15 @@ fn build_joined_output() -> KoshiRunOutput {
     }
 }
 
+/// The failure of a command for the server `server_label`, which runs no
+/// session.
+fn format_no_session_text(server_label: &str) -> String {
+    format!(
+        "{server_label} runs no session; run `koshi` on {server_label} to start one, then `koshi \
+         join --remote {server_label}` here to open it"
+    )
+}
+
 /// What a command that failed with `error_text` prints.
 fn build_failed_output(error_text: &str, cli_exit_code: CliExitCode) -> KoshiRunOutput {
     KoshiRunOutput {
@@ -246,8 +255,8 @@ fn one_command_on_each_machine_saves_desk_and_later_joins_ask_no_tailscale() {
     assert_eq!(
         laptop.join("desk"),
         build_failed_output(
-            "no session is reachable on desk",
-            CliExitCode::RuntimeAction
+            &format_no_session_text("desk"),
+            CliExitCode::SessionNotFound
         ),
         "desk admits laptop and runs no session"
     );
@@ -455,8 +464,8 @@ fn a_code_that_waits_in_a_saved_server_is_used_when_its_device_is_named() {
     assert_eq!(
         laptop.join(&server_reference),
         build_failed_output(
-            &format!("no session is reachable on {server_reference}"),
-            CliExitCode::RuntimeAction
+            &format_no_session_text(&server_reference),
+            CliExitCode::SessionNotFound
         ),
         "desk took the code of office and runs no session"
     );
@@ -545,10 +554,13 @@ fn a_server_saved_under_another_name_at_the_address_of_the_device_is_used() {
     let (server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         },
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: Vec::new(),
-        },
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }),
     ]);
     let laptop = Laptop::new();
     write_saved_server_store(
@@ -564,8 +576,8 @@ fn a_server_saved_under_another_name_at_the_address_of_the_device_is_used() {
     assert_eq!(
         laptop.join(&server_reference),
         build_failed_output(
-            &format!("no session is reachable on {server_reference}"),
-            CliExitCode::RuntimeAction
+            &format_no_session_text(&server_reference),
+            CliExitCode::SessionNotFound
         )
     );
     let saved_office = laptop.load_saved_server();
@@ -698,10 +710,10 @@ fn a_join_that_names_a_session_asks_for_it_when_the_device_lists_none() {
         ],
     );
 
-    terminal_join.wait_for_terminal_text("the token saved for the server");
+    terminal_join.wait_for_terminal_text("koshi: desk runs no session web, and no other session;");
     assert_eq!(
         terminal_join.wait_for_exit().code(),
-        Some(CliExitCode::RuntimeAction.get_exit_code())
+        Some(CliExitCode::SessionNotFound.get_exit_code())
     );
 }
 

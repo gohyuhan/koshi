@@ -71,8 +71,7 @@ fn a_remote_flag_after_an_invite_is_refused_before_anything_is_asked() {
         let (exit_code, stdout, stderr) = run_koshi_with_arguments(&command_arguments);
 
         // `--remote` is global: this spelling parses and reaches koshi's own
-        // check. `--remote` carries `join`, `list-sessions`, `download`,
-        // `upload`, and the action verbs, and `invite` is none of them. Exit 2 is
+        // check, which refuses `invite`. Exit 2 is
         // `CliExitCode::UsageOrConfig`, which `CliError::InvalidArgs` maps to
         // — the same code clap's own usage error uses.
         assert_eq!(
@@ -83,9 +82,9 @@ fn a_remote_flag_after_an_invite_is_refused_before_anything_is_asked() {
         );
         assert_eq!(
             stderr.trim_end(),
-            "koshi: invalid arguments: --remote works with `join`, `list-sessions`, \
-             `download`, `upload`, `forward`, and the action verbs, such as `koshi join --remote \
-             <server>`",
+            "koshi: invalid arguments: --remote works with `join`, the `list-*` commands, \
+             `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, \
+             `forward`, and the action verbs, such as `koshi join --remote <server>`",
             "the refusal names what to type instead"
         );
         assert!(

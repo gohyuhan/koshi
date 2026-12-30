@@ -395,3 +395,23 @@ fn find_drive_path_in_url_path_takes_a_drive_letter_and_a_colon_after_the_slash(
         );
     }
 }
+
+#[test]
+fn a_visible_text_writes_hidden_characters_out_and_marks_its_cut() {
+    assert_eq!(format_visible_text(""), "");
+    assert_eq!(format_visible_text("report 日.pdf"), "report 日.pdf");
+    assert_eq!(
+        format_visible_text("a\u{1b}\u{202E}\u{200B}\u{E0041}b"),
+        "a<U+001B><U+202E><U+200B><U+E0041>b"
+    );
+    assert_eq!(format_visible_text(&"a".repeat(512)), "a".repeat(512));
+    assert_eq!(
+        format_visible_text(&"a".repeat(513)),
+        format!("{}…", "a".repeat(509))
+    );
+    assert_eq!(
+        format_visible_text(&format!("{}\u{202E}b", "a".repeat(505))),
+        format!("{}…", "a".repeat(505)),
+        "a written-out character is never cut inside"
+    );
+}

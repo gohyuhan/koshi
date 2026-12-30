@@ -181,6 +181,11 @@ fn opened_viewer_targets(
     ViewerOpenOutcome::Opened
 }
 
+/// The pane whose label reads `pane …a1b2`.
+fn build_asking_pane_id() -> PaneId {
+    PaneId::from_uuid(uuid::Uuid::from_u128(0xa1b2))
+}
+
 /// The open requests of one attachment to the session `work`, with the
 /// requests its uplink sent and the outcomes its workers sent.
 struct TestViewerOpen {
@@ -227,6 +232,7 @@ impl TestViewerOpen {
             home,
             INITIAL_CONNECTION_INDEX,
             open_on_viewer_request_id,
+            build_asking_pane_id(),
             targets,
             ViewerOpenOptions::default(),
         );
@@ -339,6 +345,79 @@ fn build_question_entry(
 }
 
 #[test]
+fn twenty_links_in_one_second_open_five_and_ask_about_the_rest() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    for open_on_viewer_request_id in 0..20 {
+        test_viewer_open.take_open_request(
+            &build_local_home(),
+            open_on_viewer_request_id,
+            vec![build_url_target("https://example.com")],
+        );
+    }
+
+    let mut opened_request_ids: Vec<u64> = (0..5)
+        .map(|_| test_viewer_open.receive_finished_open().0)
+        .collect();
+    opened_request_ids.sort_unstable();
+    assert_eq!(opened_request_ids, [0, 1, 2, 3, 4]);
+    assert!(test_viewer_open.has_no_finished_open());
+    let question_entries: Vec<_> = (5..20)
+        .map(|open_on_viewer_request_id| {
+            build_question_entry(
+                "pane …a1b2 asks to open https://example.com. That makes more than 5 in 10 \
+                 seconds",
+                open_on_viewer_request_id,
+                false,
+            )
+        })
+        .collect();
+    assert_eq!(test_viewer_open.list_entries(), question_entries);
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}
+
+#[test]
+fn an_opened_target_counts_for_ten_seconds() {
+    let mut viewer_open_requests = TestViewerOpen::new(None).viewer_open_requests;
+    let opened_at = Instant::now();
+    viewer_open_requests.note_recent_opens(2, opened_at);
+    viewer_open_requests.note_recent_opens(8, opened_at + Duration::from_secs(4));
+
+    assert_eq!(
+        viewer_open_requests.count_recent_opens(opened_at + Duration::from_millis(13_999)),
+        5
+    );
+    assert_eq!(
+        viewer_open_requests.count_recent_opens(opened_at + Duration::from_secs(14)),
+        0
+    );
+    viewer_open_requests.note_recent_opens(1, opened_at + Duration::from_secs(14));
+    assert_eq!(viewer_open_requests.recent_open_times.len(), 5);
+    assert_eq!(
+        viewer_open_requests.count_recent_opens(opened_at + Duration::from_secs(15)),
+        1
+    );
+}
+
+#[test]
+fn a_question_names_the_saved_server_of_the_terminal() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        7,
+        vec![build_url_target("http://localhost:5173/")],
+    );
+    assert_eq!(
+        test_viewer_open.list_entries(),
+        vec![build_question_entry(
+            "pane …a1b2 on laptop.local:7654 asks to open http://localhost:5173/ and forward \
+             localhost port 5173 on this machine",
+            7,
+            false
+        )]
+    );
+}
+
+#[test]
 fn a_server_with_no_consent_is_denied_before_the_plan_runs() {
     let mut test_viewer_open = TestViewerOpen::new(None);
     test_viewer_open
@@ -415,7 +494,7 @@ fn an_untrusted_scheme_asks_and_deny_answers_declined_by_viewer() {
     assert_eq!(
         test_viewer_open.list_entries(),
         vec![build_question_entry(
-            "work asks to open zoommtg://join?id=1",
+            "pane …a1b2 asks to open zoommtg://join?id=1",
             7,
             true
         )]
@@ -517,7 +596,7 @@ fn always_with_no_config_folder_opens_and_reports_the_trust_failure() {
     assert_eq!(
         test_viewer_open.list_entries(),
         vec![
-            build_question_entry("work asks to open zoommtg://join?id=1", 7, true),
+            build_question_entry("pane …a1b2 asks to open zoommtg://join?id=1", 7, true),
             (
                 NotificationSeverity::Warning,
                 "open-url-schemes was not saved: this machine has no config folder".to_string(),
@@ -543,7 +622,7 @@ fn always_on_a_question_that_offers_no_always_trusts_nothing() {
     assert_eq!(
         test_viewer_open.list_entries(),
         vec![build_question_entry(
-            "work asks to open zoommtg://join?id=1, vscode://file/x",
+            "pane …a1b2 asks to open zoommtg://join?id=1, vscode://file/x",
             7,
             false
         )]
@@ -612,7 +691,7 @@ fn hold_forwarding_open(test_viewer_open: &mut TestViewerOpen, open_on_viewer_re
                     access_ticket,
                     active_open_slot: build_active_open_slot_for_test(),
                 },
-                loopback_ports: vec![5173],
+                unforwarded_ports: vec![5173],
                 waiting_step: ViewerOpenWaitingStep::Forwarding,
             },
         );
@@ -724,6 +803,59 @@ fn a_new_connection_drops_every_waiting_request_and_its_question() {
         .waiting_open_by_request_id
         .is_empty());
     test_viewer_open.answer(7, ViewerOpenAnswer::Open);
+    assert!(test_viewer_open.has_no_finished_open());
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}
+
+#[test]
+fn a_program_that_ends_takes_its_request_away_and_nothing_opens() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_local_home(),
+        7,
+        vec![build_url_target("zoommtg://join?id=1")],
+    );
+    hold_forwarding_open(&mut test_viewer_open, 8);
+
+    // A resync names the requests that still wait in the session.
+    let withdraw_unlisted =
+        |test_viewer_open: &mut TestViewerOpen, waiting_request_ids: &[u64]| -> Vec<u64> {
+            let waiting_viewer_requests: Vec<ViewerRequest> = waiting_request_ids
+                .iter()
+                .map(|request_id| ViewerRequest::OpenOnViewer {
+                    open_on_viewer_request_id: *request_id,
+                })
+                .collect();
+            test_viewer_open
+                .viewer_open_requests
+                .withdraw_unlisted_open_requests(
+                    &mut test_viewer_open.client,
+                    &waiting_viewer_requests,
+                );
+            test_viewer_open
+                .viewer_open_requests
+                .waiting_open_by_request_id
+                .keys()
+                .copied()
+                .collect()
+        };
+    assert_eq!(withdraw_unlisted(&mut test_viewer_open, &[7, 8]), [7, 8]);
+    assert_eq!(withdraw_unlisted(&mut test_viewer_open, &[7]), [7]);
+    test_viewer_open
+        .viewer_open_requests
+        .withdraw_open_request(&mut test_viewer_open.client, 7);
+
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+    test_viewer_open.answer(7, ViewerOpenAnswer::Open);
+    test_viewer_open
+        .viewer_open_requests
+        .note_open_forwards_settled(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            8,
+            None,
+            false,
+        );
     assert!(test_viewer_open.has_no_finished_open());
     assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
 }

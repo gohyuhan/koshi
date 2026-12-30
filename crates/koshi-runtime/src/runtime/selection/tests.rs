@@ -3,7 +3,7 @@
 //! stores, snaps, and copies what came back.
 
 use super::*;
-use crate::runtime::bus::tests::build_copy_event;
+use crate::runtime::bus::tests::build_person_copy_event;
 use crate::runtime::command::tests::{attach_client_record, create_session_with_attached_client};
 use crate::runtime::delivery_queue::DeliveryReceiver;
 use crate::runtime::snapshot::tests::find_selection_row_spans;
@@ -227,7 +227,7 @@ fn split_pane_rightward(server: &mut Server, client_id: ClientId) -> PaneId {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -2692,7 +2692,7 @@ fn releasing_the_gesture_is_the_copy() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"hello")])
+        Some(vec![build_person_copy_event(pane_id, b"hello")])
     );
     let retained_selection = get_selection(&mut server, client_id, pane_id)
         .expect("the highlight stays; the exit rules end it as usual");
@@ -2749,7 +2749,7 @@ fn copy_release_obeys_disabled_trailing_whitespace_trimming() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"a  ")])
+        Some(vec![build_person_copy_event(pane_id, b"a  ")])
     );
 }
 
@@ -3176,7 +3176,7 @@ fn a_press_on_a_scrolled_view_highlights_the_history_line_the_user_saw() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"line31")]),
+        Some(vec![build_person_copy_event(pane_id, b"line31")]),
         "the highlight is on `line31`, the line the frame's top row showed, and \
          not on the live line that draws there when the view is at the bottom"
     );
@@ -3273,9 +3273,8 @@ fn copying_a_highlight_reaching_past_the_last_line_reads_the_lines_that_are_ther
     let expected_clipboard_text = format!("hello world{}", "\n".repeat(blank_row_count));
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_copy_event(
+        Some(vec![build_person_copy_event(
             pane_id,
-            "c",
             expected_clipboard_text.as_bytes()
         )])
     );
@@ -3338,7 +3337,7 @@ fn a_copy_writes_the_highlighted_text_to_the_outer_terminal_as_osc52() {
     );
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"hello")]),
+        Some(vec![build_person_copy_event(pane_id, b"hello")]),
         "the same highlight copied to the clipboard reaches the client"
     );
 }

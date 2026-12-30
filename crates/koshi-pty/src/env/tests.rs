@@ -1,5 +1,6 @@
-//! Unit tests for [`build_environment_overlay`]: per-shell bootstrap snapshots and explicit
-//! environment-variable override precedence over koshi's own defaults.
+//! Unit tests for [`list_removed_variable_names`], the inherited variables a
+//! child does not get, and for [`build_environment_overlay`]: per-shell bootstrap snapshots and
+//! explicit environment-variable override precedence over koshi's own defaults.
 //!
 //! `build_environment_overlay` returns only koshi's *overlay*; parent-environment preservation and the
 //! Windows case-fold are properties of the spawn path (`portable-pty` on Unix
@@ -278,5 +279,52 @@ fn non_ascii_key_and_value_pass_through_unmodified() {
     assert_eq!(
         environment_overlay.get("ÜBER_変数").map(String::as_str),
         Some("値 🐚")
+    );
+}
+
+#[test]
+fn outer_multiplexer_variables_and_spec_removals_are_removed() {
+    let mut spawn_spec = build_spawn_spec(ShellKind::Bash, BTreeMap::new());
+    spawn_spec.environment_variable_removals = BTreeSet::from(["SECRET".to_string()]);
+    let expected_names = BTreeSet::from(
+        [
+            "SECRET",
+            "STY",
+            "TMUX",
+            "TMUX_PANE",
+            "ZELLIJ",
+            "ZELLIJ_PANE_ID",
+            "ZELLIJ_SESSION_NAME",
+        ]
+        .map(str::to_string),
+    );
+    for inherited_terminal_program in [None, Some(OsStr::new("ghostty")), Some(OsStr::new("Tmux"))]
+    {
+        assert_eq!(
+            list_removed_variable_names(&spawn_spec, inherited_terminal_program),
+            expected_names,
+            "{inherited_terminal_program:?}"
+        );
+    }
+}
+
+#[test]
+fn the_terminal_program_is_removed_only_when_it_is_tmux() {
+    let spawn_spec = build_spawn_spec(ShellKind::Bash, BTreeMap::new());
+    assert_eq!(
+        list_removed_variable_names(&spawn_spec, Some(OsStr::new("tmux"))),
+        BTreeSet::from(
+            [
+                "STY",
+                "TERM_PROGRAM",
+                "TERM_PROGRAM_VERSION",
+                "TMUX",
+                "TMUX_PANE",
+                "ZELLIJ",
+                "ZELLIJ_PANE_ID",
+                "ZELLIJ_SESSION_NAME",
+            ]
+            .map(str::to_string)
+        )
     );
 }

@@ -37,12 +37,22 @@ use koshi_pane::{pane::state::PaneRecord, registry::PaneRegistry};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    client::{compute_floating_pane_size_cap, place_floating_pane, Client, ClientRegistry},
+    client::{
+        compute_default_pane_area_size, compute_floating_pane_size_cap, place_floating_pane,
+        Client, ClientRegistry,
+    },
     error::{FloatingSetError, InvalidTransition, SessionConsistencyError},
     session::cascade::{hand_off_suppressed_floating_focus, hand_off_suppressed_focus},
     session::focus::{build_floating_pane_minimized_changed_events, build_pane_focused_event},
     session::lifecycle::{SessionLifecycle, SessionLifecycleEvent},
 };
+
+/// The [`Session::last_pane_area`] of a session that no client left and whose
+/// first pane set none: the pane area of an `80x24` terminal.
+pub const DEFAULT_LAST_PANE_AREA: Size = compute_default_pane_area_size(Size {
+    column_count: 80,
+    row_count: 24,
+});
 
 /// One layout tree, the size it is solved at, and the tiled solve of the tree
 /// at that size. A floating pane holds one ([`FloatingPane`]). A tab holds its
@@ -806,6 +816,10 @@ pub struct Session {
     /// ([`Tab::list_focus_mru`]). A session seeded without a profile holds
     /// `None`.
     pub starting_tab_id: Option<TabId>,
+    /// The pane area of the last client that left while it had one, else the
+    /// one the session started at. While no client is attached, a new pane is
+    /// sized against it. `80x22` until the session's first pane sets it.
+    pub last_pane_area: Size,
     /// The session's notification queue, owned by
     /// [`NotificationQueueOwner::Session`] naming `session_id`. Every client
     /// attached to the session shows its entries. The resume file carries it,
@@ -831,8 +845,8 @@ pub struct Session {
 impl Session {
     /// A session with no tabs and no panes, holding the supplied client
     /// registry. Starts in `Starting` with `should_start_locked` `false`, no
-    /// `starting_tab_id`, and an empty notification queue in a new epoch.
-    /// `created_at` is supplied by the caller at the
+    /// `starting_tab_id`, `last_pane_area` [`DEFAULT_LAST_PANE_AREA`], and an
+    /// empty notification queue in a new epoch. `created_at` is supplied by the caller at the
     /// creation boundary, never read from the clock here.
     #[must_use]
     pub fn from_identity_and_client_registry(
@@ -851,6 +865,7 @@ impl Session {
             clients: client_registry,
             should_start_locked: false,
             starting_tab_id: None,
+            last_pane_area: DEFAULT_LAST_PANE_AREA,
             notification_queue: NotificationQueue::from_owner(NotificationQueueOwner::Session(
                 session_id,
             )),
@@ -1034,6 +1049,22 @@ impl Session {
         self.starting_tab_id.take()
     }
 
+    /// The tab a client with no saved view opens on: the
+    /// [`starting_tab_id`](Self::starting_tab_id) while the session holds that
+    /// tab, else the tab with the lowest index. `None` for a session with no
+    /// tab.
+    #[must_use]
+    pub fn find_starting_tab_id(&self) -> Option<TabId> {
+        self.starting_tab_id
+            .filter(|tab_id| self.tabs.contains_key(tab_id))
+            .or_else(|| {
+                self.tabs
+                    .values()
+                    .min_by_key(|tab| tab.tab_index)
+                    .map(|tab| tab.tab_id)
+            })
+    }
+
     /// The session's current lifecycle state.
     pub fn get_lifecycle(&self) -> &SessionLifecycle {
         &self.lifecycle
@@ -1117,9 +1148,13 @@ impl Session {
     /// Detach the client `client_id`, returning the removed record (`None` if it
     /// was not attached). When it was the *last* attached client the session
     /// drops to `Detaching` — its tabs and panes stay alive; detaching one of
-    /// several clients leaves the session `Running`.
+    /// several clients leaves the session `Running`. The pane area of a removed
+    /// client that has one becomes [`last_pane_area`](Self::last_pane_area).
     pub fn detach_client(&mut self, client_id: ClientId) -> Option<Client> {
         let detached_client = self.clients.detach_client(client_id);
+        if let Some(pane_area) = detached_client.as_ref().and_then(Client::get_pane_area) {
+            self.last_pane_area = pane_area;
+        }
         if !self.clients.has_clients() {
             // Only a `Running` session moves to `Detaching`. `Starting`,
             // `Detaching`, `Stopping` and `Stopped` reject the event and keep
@@ -1655,12 +1690,14 @@ impl Session {
     /// `desired_size` takes in this session: [`solve_floating_pane_size`]
     /// against the floating viewport of `showing_client_id`, the client that
     /// shows the new floating pane, else against
-    /// [`Session::get_shared_floating_viewport`], else the floating minimum
-    /// while no attached client has a floating viewport. The floating minimum
+    /// [`Session::get_shared_floating_viewport`], else, while no client is
+    /// attached, against [`last_pane_area`](Self::last_pane_area), else the
+    /// floating minimum. The floating minimum
     /// is that of one pane under [`Session::get_pane_sizing`]
     /// ([`compute_floating_pane_minimum_size`]). `Percent(60)` by
-    /// `Percent(60)` with an `80x22` viewport → `48x13`; with no client
-    /// attached and a `2x1` pane minimum → `4x4`.
+    /// `Percent(60)` with an `80x22` viewport → `48x13`, also with no client
+    /// attached and an `80x22` last pane area. With one attached client of
+    /// `3x3` and a `2x1` pane minimum → `4x4`.
     #[must_use]
     pub fn compute_new_floating_pane_size(
         &self,
@@ -1673,10 +1710,13 @@ impl Session {
         let showing_client_floating_viewport = showing_client_id
             .and_then(|showing_client_id| self.clients.get_client_by_id(showing_client_id))
             .and_then(Client::get_floating_viewport);
-        match showing_client_floating_viewport.or_else(|| self.get_shared_floating_viewport()) {
-            Some(shared_floating_viewport) => solve_floating_pane_size(
+        let floating_viewport = showing_client_floating_viewport
+            .or_else(|| self.get_shared_floating_viewport())
+            .or_else(|| (!self.clients.has_clients()).then_some(self.last_pane_area));
+        match floating_viewport {
+            Some(floating_viewport) => solve_floating_pane_size(
                 desired_size,
-                shared_floating_viewport,
+                floating_viewport,
                 floating_pane_minimum_size,
             ),
             None => floating_pane_minimum_size,

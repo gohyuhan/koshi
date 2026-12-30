@@ -1643,10 +1643,7 @@ fn a_left_press_on_the_toast_focus_control_returns_a_focus_pane_for_its_pane() {
             .map(|notification_toast| notification_toast.toast_control),
         Some(Some(ToastControl::FocusPane))
     );
-    assert_eq!(
-        press_answer,
-        Some(vec![build_focus_pane_action(client.client_id, pane_id)])
-    );
+    assert_eq!(press_answer, Some(vec![build_focus_pane_action(pane_id)]));
 }
 
 #[test]
@@ -1742,10 +1739,7 @@ fn a_press_on_the_toast_focus_control_closes_the_open_tray() {
         &painted_mouse_frame,
     );
 
-    assert_eq!(
-        press_answer,
-        Some(vec![build_focus_pane_action(client.client_id, pane_id)])
-    );
+    assert_eq!(press_answer, Some(vec![build_focus_pane_action(pane_id)]));
     assert_eq!(client.floating_pane_tray, None);
 }
 
@@ -1762,10 +1756,7 @@ fn a_left_press_on_a_cards_focus_button_closes_the_center_and_returns_a_focus_pa
         &painted_mouse_frame,
     );
 
-    assert_eq!(
-        press_answer,
-        Some(vec![build_focus_pane_action(client.client_id, pane_id)])
-    );
+    assert_eq!(press_answer, Some(vec![build_focus_pane_action(pane_id)]));
     assert!(!client
         .get_notification_history()
         .is_notification_center_open());
@@ -2054,8 +2045,15 @@ fn a_question_of_a_session_that_finds_no_place_says_so() {
     let now = SystemTime::UNIX_EPOCH;
     let post_questions: [(PostQuestion, String); 3] = [
         (
-            &|client| client.post_open_request_notification("work asks to open a:b", 1, true, now),
-            "work asks to open a:b".to_string(),
+            &|client| {
+                client.post_open_request_notification(
+                    "pane …a1b2 on desk asks to open a:b",
+                    1,
+                    true,
+                    now,
+                )
+            },
+            "pane …a1b2 on desk asks to open a:b".to_string(),
         ),
         (
             &|client| {
@@ -2256,7 +2254,7 @@ pub(crate) fn list_test_download_offer_ids(client: &Client) -> Vec<TransferId> {
 }
 
 /// The question text of the open request every open test here posts.
-const OPEN_REQUEST_QUESTION_TEXT: &str = "work asks to open zoommtg://join?id=1";
+const OPEN_REQUEST_QUESTION_TEXT: &str = "pane …a1b2 on desk asks to open zoommtg://join?id=1";
 
 /// Every open request an entry of `client` asks about, oldest entry first.
 fn list_test_open_request_ids(client: &Client) -> Vec<u64> {
@@ -2554,6 +2552,7 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
 
             assert_eq!(take_queued_test_answers(&mut client), expected_answers);
             assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+            assert!(!client.notification_history.is_notification_center_open());
         }
     }
 }
@@ -2653,8 +2652,9 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
 }
 
 #[test]
-fn an_answered_question_selects_the_next_older_plain_card() {
+fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_stay() {
     let (mut client, mouse_frame) = build_center_client();
+    post_test_remote_action_request(&mut client);
     post_own_entries(&mut client, 1);
     post_test_open_request(&mut client);
     open_center(&mut client, &mouse_frame);
@@ -2662,6 +2662,16 @@ fn an_answered_question_selects_the_next_older_plain_card() {
     client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
     assert_eq!(find_selected_text(&client), Some("entry 0".to_string()));
+    assert!(client.notification_history.is_notification_center_open());
+
+    select_entry_with_text(&mut client, REMOTE_ACTION_QUESTION_TEXT);
+    client.apply_client_action(
+        ClientActionKind::DeclineSelectedQuestion,
+        Some(&mouse_frame),
+    );
+
+    assert!(!client.notification_history.is_notification_center_open());
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
 }
 
 #[test]
@@ -2714,8 +2724,8 @@ fn dismissing_and_clearing_keep_a_question_of_every_kind() {
 
 /// The text of the question whether `desk` may act on this machine.
 const REMOTE_ACTION_QUESTION_TEXT: &str =
-    "Let desk act on this machine? It can open links and files, forward its ports, show \
-     notifications, and ask for your clipboard and ssh agent. Change it later in koshi.kdl.";
+    "Let desk act on this machine? It can open links and files, forward its ports, and ask for \
+     your clipboard and ssh agent. Change it later in koshi.kdl.";
 
 #[test]
 fn the_center_opens_with_its_newest_question_selected_and_in_view() {
@@ -2725,13 +2735,13 @@ fn the_center_opens_with_its_newest_question_selected_and_in_view() {
 
     open_center(&mut client, &mouse_frame);
 
-    // Five cards of 4 rows stand above the question's card of 14 rows, and
+    // Five cards of 4 rows stand above the question's card of 12 rows, and
     // the body holds 17 rows.
     assert_eq!(
         find_selected_text(&client),
         Some(REMOTE_ACTION_QUESTION_TEXT.to_string())
     );
-    assert_eq!(find_scroll_row_offset(&client), Some(17));
+    assert_eq!(find_scroll_row_offset(&client), Some(15));
 
     client.close_notification_center();
     post_test_open_request(&mut client);
@@ -2764,7 +2774,7 @@ fn a_left_press_on_each_remote_action_toast_answer_records_it_and_removes_the_qu
             client.build_notification_toast(&mouse_frame.committed_regions),
             Some(NotificationToast {
                 toast_position: ToastPosition::TopRight,
-                text_row_count: 9,
+                text_row_count: 8,
                 hidden_per_mille: 0,
                 toast_control: Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions)),
             })

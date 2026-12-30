@@ -87,6 +87,9 @@ pub(crate) struct FrameSubscription {
     /// Input sequence numbers sent by this subscriber's client that its frames
     /// carry.
     pub(crate) input_sequence_view: InputSequenceView,
+    /// When a frame goes to the client only to name its last taken input, or
+    /// `None` when a queued frame names it already.
+    pub(crate) input_report_due_at: Option<Instant>,
 }
 
 /// How long an announcement waits for every attached client's writing thread to
@@ -894,6 +897,7 @@ impl Server {
             )),
             peer_input_view: PeerInputView::default(),
             input_sequence_view: InputSequenceView::default(),
+            input_report_due_at: None,
         });
         (delivery_receiver, writer_handoff)
     }
@@ -989,6 +993,7 @@ impl Server {
                 .apply_to_snapshot(&mut snapshot);
             let download_offers = self.list_client_download_offers(client_id);
             let pane_listening_ports = self.find_client_pane_listening_ports(client_id);
+            let waiting_viewer_requests = self.list_client_waiting_viewer_requests(client_id);
             if let Some(queued_frame_number) = self.event_bus.try_resync(
                 desynced_subscriber_id,
                 Box::new(snapshot),
@@ -996,8 +1001,10 @@ impl Server {
                 held_panes,
                 download_offers,
                 pane_listening_ports,
+                waiting_viewer_requests,
             ) {
                 let frame_subscription = &mut self.subscriptions[subscription_index];
+                frame_subscription.input_report_due_at = None;
                 frame_subscription
                     .frame_pace
                     .record_frame_sent(current_time);
@@ -1069,6 +1076,7 @@ impl Server {
                 .try_send_frame(subscriber_id, Box::new(snapshot))
             {
                 let frame_subscription = &mut self.subscriptions[subscription_index];
+                frame_subscription.input_report_due_at = None;
                 frame_subscription
                     .frame_pace
                     .record_frame_sent(current_time);

@@ -44,13 +44,13 @@ use koshi_core::utc_time::format_utc_basic_stamp;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequestKind};
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{OsFamily, TransferEntryKind, TransferId, TransferStop};
-use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
+use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress, MAX_FRAME_BYTE_COUNT};
 use koshi_link::error::CliError;
 use koshi_link::ipc_client;
 use koshi_link::remote_client::{open_ticket_transfer_connection, DialError, SavedServerHandle};
 use koshi_link::talk;
 use koshi_link::upload_sender::{send_upload, UploadSendError};
-use koshi_renderer::file_upload_card::FileUploadCardKind;
+use koshi_renderer::prompt_card::PromptCardKind;
 use koshi_renderer::snapshot::MouseFrame;
 use koshi_runtime::attempt_progress::AttemptProgress;
 use koshi_runtime::transfer_inventory::{
@@ -405,6 +405,14 @@ impl PasteUpload {
         }
     }
 
+    /// End the connection of the running attempt. The attempt ends as a lost
+    /// connection.
+    pub(super) fn end_attempt_connection(&self) {
+        if let Some(upload_flow) = &self.upload_flow {
+            upload_flow.transfer_stop.end_attempt_connection();
+        }
+    }
+
     /// Whether a flow holds every key, binding and paste.
     pub(super) fn is_holding_input(&self) -> bool {
         self.upload_flow.is_some()
@@ -471,7 +479,11 @@ impl Uplink {
     /// - an empty paste, and a paste whose every word is an absolute path,
     ///   start a flow when uploads have a destination
     ///   ([`begin_upload_flow`](Self::begin_upload_flow));
-    /// - every other paste goes up as [`IpcRequestKind::Paste`].
+    /// - every other paste goes to the pane
+    ///   ([`send_pane_paste`](Self::send_pane_paste)).
+    ///
+    /// While an input waits for the answer to the question before an Enter, the
+    /// paste waits behind it.
     ///
     /// `mouse_frame` names the session the card names.
     pub(super) fn submit_paste(
@@ -491,25 +503,49 @@ impl Uplink {
             );
             return;
         }
+        if self.is_input_withheld() {
+            self.send_pane_paste(
+                client,
+                pasted_text,
+                painted_input_pane_moved_by_others_count,
+            );
+            return;
+        }
         match self
             .paste_upload
             .find_paste_source(&pasted_text, painted_input_pane_moved_by_others_count)
         {
             Some(paste_source) => self.begin_upload_flow(client, paste_source, mouse_frame),
-            None => {
-                self.send_request(IpcRequestKind::Paste {
-                    pasted_text,
-                    painted_input_pane_moved_by_others_count,
-                    input_sequence: None,
-                });
-            }
+            None => self.send_pane_paste(
+                client,
+                pasted_text,
+                painted_input_pane_moved_by_others_count,
+            ),
+        }
+    }
+
+    /// Send `pasted_text` to the pane, through the check of the line
+    /// ([`withhold_line_running_input`](Self::withhold_line_running_input)).
+    pub(super) fn send_pane_paste(
+        &mut self,
+        client: &mut Client,
+        pasted_text: String,
+        painted_input_pane_moved_by_others_count: u64,
+    ) {
+        let pane_paste = HeldInput::Paste {
+            pasted_text,
+            painted_input_pane_moved_by_others_count,
+        };
+        if let Some(sent_paste) = self.withhold_line_running_input(client, pane_paste) {
+            self.send_checked_input(client, sent_paste);
         }
     }
 
     /// Hold `held_input` in the flow's hold, oldest first
     /// ([`hold_input_in`]). The first input past what the hold takes drops
-    /// everything held, and every input after it, and posts one `Warning`.
-    /// Holds nothing with no flow.
+    /// everything held, and every input after it, and posts one `Warning`. Each
+    /// dropped lock command puts back the lock mode it changed. Holds nothing
+    /// with no flow.
     pub(super) fn hold_upload_input(&mut self, client: &mut Client, held_input: HeldInput) {
         let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
             roll_back_held_lock_commands(client, std::slice::from_ref(&held_input));
@@ -517,7 +553,8 @@ impl Uplink {
         };
         upload_flow.typed_input_count += count_held_inputs(&held_input);
         let has_prior_input_hold = upload_flow.input_hold.is_some();
-        hold_input_in(&mut upload_flow.input_hold, client, held_input);
+        let dropped_inputs = hold_input_in(&mut upload_flow.input_hold, held_input);
+        roll_back_held_lock_commands(client, &dropped_inputs);
         if has_prior_input_hold && upload_flow.input_hold.is_none() {
             client.post_core_notification(
                 NotificationSeverity::Warning,
@@ -529,19 +566,54 @@ impl Uplink {
         }
     }
 
-    /// Send one held input: through the flow's hold while a flow holds input,
-    /// and else the keys as one [`IpcRequestKind::Keyboard`], a binding's plan
-    /// through [`Uplink::run_dispatch_plan`] with no painted frame, a lock
-    /// command as `SetLockMode` under its own id, which `client` then waits for,
-    /// and a paste through [`submit_paste`](Self::submit_paste). A paste or a
-    /// binding that starts a flow makes every input after it wait in that
-    /// flow's hold.
+    /// Send one input of this viewer to the session:
+    ///
+    /// - into the flow's hold while a flow holds input;
+    /// - into the hold for the next link while no link stands
+    ///   ([`hold_offline_input`](Self::hold_offline_input));
+    /// - a paste through [`submit_paste`](Self::submit_paste);
+    /// - every other input through the check of the line
+    ///   ([`withhold_line_running_input`](Self::withhold_line_running_input)),
+    ///   then as [`send_checked_input`](Self::send_checked_input) sends it.
+    ///
+    /// A paste or a binding that starts a flow makes every input after it wait
+    /// in that flow's hold.
     pub(super) fn send_held_input(&mut self, client: &mut Client, held_input: HeldInput) {
         if self.paste_upload.is_holding_input() {
             self.hold_upload_input(client, held_input);
             return;
         }
-        match held_input {
+        if !self.is_linked {
+            self.hold_offline_input(client, held_input);
+            return;
+        }
+        if let HeldInput::Paste {
+            pasted_text,
+            painted_input_pane_moved_by_others_count,
+        } = held_input
+        {
+            self.submit_paste(
+                client,
+                pasted_text,
+                painted_input_pane_moved_by_others_count,
+                None,
+            );
+            return;
+        }
+        if let Some(sent_input) = self.withhold_line_running_input(client, held_input) {
+            self.send_checked_input(client, sent_input);
+        }
+    }
+
+    /// Send `checked_input` with no further check: the keys as one
+    /// [`IpcRequestKind::Keyboard`], a binding's plan through
+    /// [`Uplink::run_dispatch_plan`] with no painted frame, a lock command as
+    /// `SetLockMode` under its own id, which `client` then waits for, and a
+    /// paste as one [`IpcRequestKind::Paste`]. A paste over
+    /// [`MAX_FRAME_BYTE_COUNT`] on the wire sends nothing and posts a
+    /// `Warning`.
+    pub(super) fn send_checked_input(&mut self, client: &mut Client, checked_input: HeldInput) {
+        match checked_input {
             HeldInput::Keyboard {
                 key_inputs,
                 painted_input_pane_moved_by_others_count,
@@ -575,14 +647,41 @@ impl Uplink {
                 pasted_text,
                 painted_input_pane_moved_by_others_count,
             } => {
-                self.submit_paste(
-                    client,
+                if is_paste_over_frame_cap(&pasted_text) {
+                    client.post_core_notification(
+                        NotificationSeverity::Warning,
+                        "The paste is larger than 16 MiB. Nothing was pasted.",
+                        NonZeroU32::MIN,
+                        SystemTime::now(),
+                    );
+                    return;
+                }
+                self.send_request(IpcRequestKind::Paste {
                     pasted_text,
                     painted_input_pane_moved_by_others_count,
-                    None,
-                );
+                    input_sequence: None,
+                });
             }
         }
+    }
+
+    /// Drop every input the flow holds, and count it as lost
+    /// ([`LostInput`](super::LostInput)). The flow goes on, and holds the input
+    /// typed from here on. Each dropped lock command puts back the lock mode it
+    /// changed. Does nothing with no flow, and with a flow that holds nothing.
+    pub(super) fn lose_upload_hold(&mut self, client: &mut Client) {
+        let Some(upload_flow) = self.paste_upload.upload_flow.as_mut() else {
+            return;
+        };
+        let Some(input_hold) = upload_flow.input_hold.as_mut() else {
+            return;
+        };
+        let lost_inputs = std::mem::take(input_hold).held_inputs;
+        upload_flow.typed_input_count = 0;
+        for held_input in &lost_inputs {
+            self.lost_input.add_held_input(held_input);
+        }
+        roll_back_held_lock_commands(client, &lost_inputs);
     }
 
     /// Run `file_upload_action`, typed against the frame whose move count is
@@ -608,12 +707,12 @@ impl Uplink {
         match file_upload_action {
             FileUploadAction::UploadPastedFiles => self.choose_upload(client),
             FileUploadAction::PastePastedText => {
-                if self.find_upload_step_kind() == Some(FileUploadCardKind::Question) {
+                if self.find_upload_step_kind() == Some(PromptCardKind::FileUploadQuestion) {
                     self.end_flow_with_unchanged_paste(client);
                 }
             }
             FileUploadAction::StopFileUpload => {
-                if self.find_upload_step_kind() == Some(FileUploadCardKind::Progress) {
+                if self.find_upload_step_kind() == Some(PromptCardKind::FileUploadProgress) {
                     self.drop_upload_flow(client, None);
                 }
             }
@@ -645,14 +744,14 @@ impl Uplink {
     /// The card the flow's step shows: the question card while it asks, the
     /// progress card while it uploads or waits to paste, and `None` while it
     /// classifies or with no flow.
-    fn find_upload_step_kind(&self) -> Option<FileUploadCardKind> {
+    fn find_upload_step_kind(&self) -> Option<PromptCardKind> {
         match self.paste_upload.upload_flow.as_ref()?.upload_step {
             UploadStep::Classifying { .. } => None,
-            UploadStep::Asking { .. } => Some(FileUploadCardKind::Question),
+            UploadStep::Asking { .. } => Some(PromptCardKind::FileUploadQuestion),
             UploadStep::Uploading { .. }
             | UploadStep::WaitingToPaste {
                 flow_ending: FlowEnding::RemotePaths { .. },
-            } => Some(FileUploadCardKind::Progress),
+            } => Some(PromptCardKind::FileUploadProgress),
             UploadStep::WaitingToPaste {
                 flow_ending: FlowEnding::UnchangedPaste,
             } => None,
@@ -788,17 +887,17 @@ impl Uplink {
             return;
         };
         upload_flow.transfer_stop.stop();
-        client.clear_file_upload_card();
+        client.clear_prompt_card();
         self.paste_upload
             .finish_terminal_drop(&upload_flow.paste_source, DropOperation::Copied);
         if let Some(unchanged_paste_text) = upload_flow.paste_source.find_unchanged_paste_text() {
-            self.send_request(IpcRequestKind::Paste {
-                pasted_text: unchanged_paste_text.to_string(),
-                painted_input_pane_moved_by_others_count: upload_flow
+            self.send_pane_paste(
+                client,
+                unchanged_paste_text.to_string(),
+                upload_flow
                     .paste_source
                     .get_painted_input_pane_moved_by_others_count(),
-                input_sequence: None,
-            });
+            );
         }
         self.release_input_hold(client, upload_flow.input_hold);
     }
@@ -812,7 +911,7 @@ impl Uplink {
         };
         upload_flow.transfer_stop.stop();
         upload_flow.upload_step = UploadStep::WaitingToPaste { flow_ending };
-        self.update_file_upload_card(client);
+        self.update_prompt_card(client);
     }
 
     /// Send every input `input_hold` held, oldest first
@@ -838,7 +937,7 @@ impl Uplink {
             return;
         };
         upload_flow.transfer_stop.stop();
-        client.clear_file_upload_card();
+        client.clear_prompt_card();
         self.paste_upload
             .finish_terminal_drop(&upload_flow.paste_source, DropOperation::Cancelled);
         if let Some(input_hold) = &upload_flow.input_hold {
@@ -846,7 +945,7 @@ impl Uplink {
         }
         let notice_text = format_dropped_upload_notice(
             &upload_flow.upload_subject,
-            &self.session_name,
+            self.get_session_place(),
             failure_detail,
             upload_flow.typed_input_count,
         );
@@ -870,7 +969,7 @@ impl Uplink {
         };
         if upload_flow.upload_inventory.is_none() {
             *is_upload_chosen = true;
-            self.update_file_upload_card(client);
+            self.update_prompt_card(client);
             return;
         }
         self.start_upload_attempt(client);
@@ -936,7 +1035,7 @@ impl Uplink {
                     if is_upload_waiting {
                         self.start_upload_attempt(client);
                     } else {
-                        self.update_file_upload_card(client);
+                        self.update_prompt_card(client);
                     }
                 }
                 Err(inventory_error) => {
@@ -968,7 +1067,7 @@ impl Uplink {
                 {
                     *running_transfer_count = None;
                 }
-                self.update_file_upload_card(client);
+                self.update_prompt_card(client);
             }
             PasteUploadEvent::TransferWaiting {
                 running_transfer_count: waiting_transfer_count,
@@ -984,7 +1083,7 @@ impl Uplink {
                 {
                     *running_transfer_count = Some(waiting_transfer_count);
                 }
-                self.update_file_upload_card(client);
+                self.update_prompt_card(client);
             }
             PasteUploadEvent::AttemptEnded {
                 link_serial,
@@ -1037,7 +1136,7 @@ impl Uplink {
                 upload_flow.upload_step = UploadStep::Asking {
                     is_upload_chosen: false,
                 };
-                self.update_file_upload_card(client);
+                self.update_prompt_card(client);
             }
             PasteClass::Drop => {
                 upload_flow.upload_step = if client
@@ -1058,7 +1157,7 @@ impl Uplink {
                 {
                     self.start_upload_attempt(client);
                 } else {
-                    self.update_file_upload_card(client);
+                    self.update_prompt_card(client);
                 }
             }
         }
@@ -1104,7 +1203,7 @@ impl Uplink {
                         error_detail,
                     },
                 };
-                self.update_file_upload_card(client);
+                self.update_prompt_card(client);
             }
         }
     }
@@ -1159,7 +1258,7 @@ impl Uplink {
         {
             *give_up_at = None;
         }
-        self.update_file_upload_card(client);
+        self.update_prompt_card(client);
     }
 
     /// Apply a new link to the session ([`Uplink::note_link_restored`]) to
@@ -1182,7 +1281,7 @@ impl Uplink {
             UploadStep::Uploading {
                 upload_attempt: UploadAttempt::WaitingForLink { .. },
             } => self.start_upload_attempt(client),
-            _ => self.update_file_upload_card(client),
+            _ => self.update_prompt_card(client),
         }
     }
 
@@ -1221,7 +1320,7 @@ impl Uplink {
                     error_detail: "the link to the session ended".to_string(),
                 },
             };
-            self.update_file_upload_card(client);
+            self.update_prompt_card(client);
             return;
         }
         let Some(upload_destination) = upload_destination else {
@@ -1284,7 +1383,7 @@ impl Uplink {
                 running_transfer_count: None,
             },
         };
-        self.update_file_upload_card(client);
+        self.update_prompt_card(client);
     }
 
     /// End the flow whose upload finished with `remote_paths`, the final path of
@@ -1330,7 +1429,7 @@ impl Uplink {
         let Some(upload_flow) = self.paste_upload.upload_flow.take() else {
             return;
         };
-        client.clear_file_upload_card();
+        client.clear_prompt_card();
         self.paste_upload
             .finish_terminal_drop(&upload_flow.paste_source, DropOperation::Copied);
         let pasted_text = match &upload_flow.paste_source {
@@ -1392,11 +1491,11 @@ impl Uplink {
             );
             return;
         }
-        self.send_request(IpcRequestKind::Paste {
+        self.send_pane_paste(
+            client,
             pasted_text,
             painted_input_pane_moved_by_others_count,
-            input_sequence: None,
-        });
+        );
         let total_byte_count = upload_flow
             .upload_inventory
             .as_deref()
@@ -1407,7 +1506,7 @@ impl Uplink {
                 "Uploaded {} ({}) to {}: {shown_remote_path}",
                 upload_flow.upload_subject,
                 format_byte_count(total_byte_count),
-                self.session_name
+                self.get_session_place()
             ),
             NonZeroU32::MIN,
             SystemTime::now(),
@@ -1418,23 +1517,23 @@ impl Uplink {
     /// Show the card the flow's step asks for, with its text
     /// ([`format_question_card_text`], [`format_progress_card_text`]), or take
     /// the card down while the flow classifies or with no flow.
-    fn update_file_upload_card(&self, client: &mut Client) {
+    fn update_prompt_card(&self, client: &mut Client) {
         let Some(upload_flow) = self.paste_upload.upload_flow.as_ref() else {
-            client.clear_file_upload_card();
+            client.clear_prompt_card();
             return;
         };
-        let session_name = &self.session_name;
+        let session_place = self.get_session_place();
         let upload_inventory = upload_flow.upload_inventory.as_deref();
         match &upload_flow.upload_step {
             UploadStep::Classifying { .. } => {
-                client.clear_file_upload_card();
+                client.clear_prompt_card();
             }
             UploadStep::Asking { is_upload_chosen } => {
-                client.set_file_upload_card(
-                    FileUploadCardKind::Question,
+                client.set_prompt_card(
+                    PromptCardKind::FileUploadQuestion,
                     format_question_card_text(
                         &upload_flow.upload_subject,
-                        session_name,
+                        session_place,
                         upload_inventory,
                         *is_upload_chosen,
                     ),
@@ -1468,11 +1567,11 @@ impl Uplink {
                     }
                     UploadAttempt::WaitingForLink { .. } => ProgressNote::WaitingForLink,
                 };
-                client.set_file_upload_card(
-                    FileUploadCardKind::Progress,
+                client.set_prompt_card(
+                    PromptCardKind::FileUploadProgress,
                     format_progress_card_text(
                         &upload_flow.upload_subject,
-                        session_name,
+                        session_place,
                         upload_flow.held_byte_count,
                         upload_inventory.map(TransferInventory::get_total_byte_count),
                         progress_note,
@@ -1482,18 +1581,18 @@ impl Uplink {
             UploadStep::WaitingToPaste {
                 flow_ending: FlowEnding::UnchangedPaste,
             } => {
-                client.clear_file_upload_card();
+                client.clear_prompt_card();
             }
             UploadStep::WaitingToPaste {
                 flow_ending: FlowEnding::RemotePaths { .. },
             } => {
                 let total_byte_count =
                     upload_inventory.map(TransferInventory::get_total_byte_count);
-                client.set_file_upload_card(
-                    FileUploadCardKind::Progress,
+                client.set_prompt_card(
+                    PromptCardKind::FileUploadProgress,
                     format_progress_card_text(
                         &upload_flow.upload_subject,
-                        session_name,
+                        session_place,
                         total_byte_count.unwrap_or(0),
                         total_byte_count,
                         ProgressNote::WaitingForLink,
@@ -1525,6 +1624,18 @@ enum ProgressNote {
     },
     /// The attempt waits for a link: `waiting for the link`.
     WaitingForLink,
+}
+
+/// Whether a request that pastes `pasted_text` is over
+/// [`MAX_FRAME_BYTE_COUNT`]. JSON writes one byte of text as six bytes at most.
+fn is_paste_over_frame_cap(pasted_text: &str) -> bool {
+    /// The most bytes a paste request has besides its text.
+    const MAX_PASTE_REQUEST_HEAD_BYTE_COUNT: usize = 1024;
+    let text_byte_limit = MAX_FRAME_BYTE_COUNT as usize - MAX_PASTE_REQUEST_HEAD_BYTE_COUNT;
+    if pasted_text.len() * 6 <= text_byte_limit {
+        return false;
+    }
+    serde_json::to_string(pasted_text).is_ok_and(|wire_text| wire_text.len() > text_byte_limit)
 }
 
 /// How many keys, bindings and pastes `held_input` is: one per key of a
@@ -1595,7 +1706,7 @@ fn format_clipboard_image_file_name(read_at: SystemTime) -> String {
     format!("clipboard-{}.png", format_utc_basic_stamp(read_at))
 }
 
-/// The question card's text for `upload_subject` going to `session_name`:
+/// The question card's text for `upload_subject` going to `session_place`:
 ///
 /// - before the count: `Upload My Docs (counting…) to desk?`, and
 ///   `Upload My Docs (counting; uploads when counted) to desk?` once the
@@ -1607,7 +1718,7 @@ fn format_clipboard_image_file_name(read_at: SystemTime) -> String {
 ///   skipped.
 fn format_question_card_text(
     upload_subject: &str,
-    session_name: &str,
+    session_place: &str,
     upload_inventory: Option<&TransferInventory>,
     is_upload_chosen: bool,
 ) -> String {
@@ -1617,7 +1728,7 @@ fn format_question_card_text(
         } else {
             "counting…"
         };
-        return format!("Upload {upload_subject} ({count_note}) to {session_name}?");
+        return format!("Upload {upload_subject} ({count_note}) to {session_place}?");
     };
     let transfer_entries = upload_inventory.list_transfer_entries();
     let total_size_text = format_byte_count(upload_inventory.get_total_byte_count());
@@ -1631,7 +1742,7 @@ fn format_question_card_text(
             "their paths"
         };
         return format!(
-            "Upload {upload_subject} ({total_size_text}) to {session_name} and paste \
+            "Upload {upload_subject} ({total_size_text}) to {session_place} and paste \
              {path_words} there?"
         );
     }
@@ -1651,11 +1762,11 @@ fn format_question_card_text(
     };
     format!(
         "Upload {upload_subject} ({file_count_text}, {total_size_text}{skipped_text}) to \
-         {session_name}?"
+         {session_place}?"
     )
 }
 
-/// The progress card's text for `upload_subject` going to `session_name`, with
+/// The progress card's text for `upload_subject` going to `session_place`, with
 /// `held_byte_count` of `total_byte_count` bytes held:
 /// `Uploading shot.png to desk · 45% · 2.1 MB/s · 12s left`. The percentage
 /// is rounded down, and an upload of no bytes reads `100%`. `progress_note`
@@ -1667,12 +1778,12 @@ fn format_question_card_text(
 /// counting…`.
 fn format_progress_card_text(
     upload_subject: &str,
-    session_name: &str,
+    session_place: &str,
     held_byte_count: u64,
     total_byte_count: Option<u64>,
     progress_note: ProgressNote,
 ) -> String {
-    let card_head = format!("Uploading {upload_subject} to {session_name}");
+    let card_head = format!("Uploading {upload_subject} to {session_place}");
     let Some(total_byte_count) = total_byte_count else {
         return format!("{card_head} · counting…");
     };
@@ -1721,9 +1832,9 @@ fn format_progress_card_text(
     }
 }
 
-/// `left_second_count` as a card shows the time an upload has left: `12s`
+/// `left_second_count` as a card shows the time that is left: `12s`
 /// under a minute, `3m 5s` under an hour, and `1h 2m` from an hour on.
-fn format_time_left(left_second_count: u64) -> String {
+pub(super) fn format_time_left(left_second_count: u64) -> String {
     let left_minute_count = left_second_count / 60;
     if left_minute_count == 0 {
         return format!("{left_second_count}s");
@@ -1736,20 +1847,20 @@ fn format_time_left(left_second_count: u64) -> String {
 }
 
 /// The notice of a flow that ends with nothing pasted, for `upload_subject`
-/// going to `session_name`: `Could not upload shot.png to desk: <detail>.` for
+/// going to `session_place`: `Could not upload shot.png to desk: <detail>.` for
 /// a failure, and `Stopped uploading shot.png.` for a stop, then ` Nothing was
 /// pasted`, then for `typed_input_count` above zero
 /// `, and the 12 keys typed after the paste were dropped`, or
 /// `, and the 1 key typed after the paste was dropped`, and a period.
 fn format_dropped_upload_notice(
     upload_subject: &str,
-    session_name: &str,
+    session_place: &str,
     failure_detail: Option<&str>,
     typed_input_count: usize,
 ) -> String {
     let notice_head = match failure_detail {
         Some(failure_detail) => format!(
-            "Could not upload {upload_subject} to {session_name}: {}.",
+            "Could not upload {upload_subject} to {session_place}: {}.",
             sanitize_reported_text(failure_detail)
         ),
         None => format!("Stopped uploading {upload_subject}."),

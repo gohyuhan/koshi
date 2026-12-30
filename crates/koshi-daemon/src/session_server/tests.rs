@@ -33,9 +33,11 @@ use koshi_core::process::ExitStatus;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::event::SessionEvent;
 #[cfg(unix)]
+use koshi_ipc::machine_uptime::MachineUptime;
+#[cfg(unix)]
 use koshi_ipc::protocol::{
-    GraphicsCapabilities, IpcErrorCode, IpcErrorPayload, IpcRequest, IpcRequestKind, IpcResponse,
-    IpcResult, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ClientRequest, GraphicsCapabilities, IpcErrorCode, IpcErrorPayload, IpcRequest, IpcRequestKind,
+    IpcResponse, IpcResult, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 #[cfg(unix)]
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, ReceivedFrame};
@@ -217,6 +219,7 @@ fn attach_test_client(server: &mut Server) -> AttachAccepted {
         viewer_consent: koshi_ipc::protocol::ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     });
@@ -502,6 +505,7 @@ fn a_copy_applied_while_the_swap_runs_reaches_the_clients_own_terminal() {
             pane_id,
             clipboard_targets: "c".to_string(),
             copied_bytes: b"hello".to_vec(),
+            is_program_copy: false,
         }]
     );
 }
@@ -2569,6 +2573,7 @@ fn a_line_a_client_sends_after_reading_the_restart_frame_reaches_its_pane_before
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -2613,8 +2618,9 @@ fn a_line_a_client_sends_after_reading_the_restart_frame_reaches_its_pane_before
         != ReceivedFrame::Message(SessionEvent::Restarting)
     {}
     frame_writer
-        .send(&IpcRequest {
+        .send(&ClientRequest {
             request_id: 3,
+            typed_at: MachineUptime::read(),
             request_kind: IpcRequestKind::SubmitCommand {
                 command_envelope: Box::new(CommandEnvelope::from_parts(
                     CommandId::new(),
@@ -2693,7 +2699,7 @@ fn assert_swap_waits_for_the_held_kill_of_a_closed_pane(session_start: SessionSt
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Right,
                 },
                 working_directory: None,

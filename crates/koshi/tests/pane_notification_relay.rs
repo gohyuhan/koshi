@@ -25,8 +25,10 @@ use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::event::SessionEvent;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::protocol::{
-    GraphicsCapabilities, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, ViewerConsent,
+    ClientRequest, GraphicsCapabilities, IpcRequest, IpcRequestKind, IpcResponse, IpcResult,
+    ViewerConsent,
 };
 use koshi_ipc::transport::FrameWriter;
 use koshi_runtime::runtime::painted_update::SessionFrame;
@@ -96,6 +98,7 @@ impl AttachedTestClient {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: false,
                         should_auto_forward_ports: false,
+                        can_server_write_clipboard: true,
                         should_show_system_notifications,
                     },
                 },
@@ -169,8 +172,9 @@ impl AttachedTestClient {
         self.request_writer
             .lock()
             .expect("the request writer")
-            .send(&IpcRequest {
+            .send(&ClientRequest {
                 request_id: 4,
+                typed_at: MachineUptime::read(),
                 request_kind: IpcRequestKind::Keyboard {
                     key_inputs: vec![
                         build_key_input_for_chord(KeyChord::from_parts(

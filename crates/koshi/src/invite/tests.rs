@@ -638,7 +638,8 @@ fn the_lines_around_a_code_name_the_machine_the_session_and_the_end_of_the_acces
          It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.\n\
          It reaches session work only.\n\
          The device then keeps access for 7d, or until `koshi invite --revoke` stops it. `koshi \
-         invite --list` names it.\n"
+         invite --list` names it.\n\
+         For a device of your own, add `--expires never`: its access then has no end.\n"
     );
 }
 
@@ -808,7 +809,8 @@ fn the_lines_of_a_tailscale_invite_name_the_device_the_command_and_the_access() 
          On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with \
          `koshi invite --cancel`.\n\
          The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi \
-         invite --list` names it.\n"
+         invite --list` names it.\n\
+         For a device of your own, add `--expires never`: its access then has no end.\n"
     );
 
     let mut unowned_device = build_invited_device();

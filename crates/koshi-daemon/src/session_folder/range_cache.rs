@@ -2,12 +2,13 @@
 //! per block, keyed by path names, file version and block index,
 //! under a byte limit that evicts the block read longest ago.
 //!
-//! A block file starts with a header (path names, version, block
-//! index, byte count). A read checks the header against the key it
+//! A block file holds the block's bytes, then a trailer (path names,
+//! version, block index, byte count), then the byte count of the trailer. A
+//! block that moves to another path or version keeps its bytes, and only its
+//! trailer is written again. A read checks the trailer against the key it
 //! asked for; a mismatch or a cut file is a miss and the file is
 //! deleted. A file that the system does not open or read now is a miss
-//! too, and it stays. Blocks are written to a `.new` file and renamed into
-//! place, with no `fsync`.
+//! too, and it stays. Blocks are written with no `fsync`.
 //!
 //! The cache index lock covers the map, the stamp indexes, and byte
 //! reservations. No lock stands across a disk
@@ -20,15 +21,15 @@
 //! evictions do not look at it again until an edit goes or changes its base.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use super::lock;
+use super::{lock, DeskFileVersion};
 
 #[cfg(test)]
 mod tests;
@@ -37,11 +38,11 @@ mod tests;
 /// file holds the bytes up to the file length.
 pub(crate) const RANGE_CACHE_BLOCK_BYTE_COUNT: u64 = 256 * 1024;
 
-/// Files consume at least 4 KiB of the cache budget, including the length and header.
-const MIN_BLOCK_COST_BYTES: u64 = 4096;
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Files consume at least 4 KiB of the cache budget, including the trailer and its length.
+pub(crate) const MIN_BLOCK_COST_BYTES: u64 = 4096;
+const MAX_TRAILER_BYTES: usize = 64 * 1024;
 
-/// The cache budget per server, including headers.
+/// The cache budget per server, including trailers.
 pub(crate) const MAX_RANGE_CACHE_BYTE_COUNT: u64 = 1024 * 1024 * 1024;
 
 /// One block's identity: path, version, and block index within the
@@ -154,13 +155,37 @@ impl CacheIndex {
     }
 }
 
-/// The header at the start of every block file.
+/// The trailer after the bytes of every block file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct CacheBlockHeader {
+struct CacheBlockTrailer {
     path_names: Vec<String>,
     file_version: String,
     block_index: u64,
     byte_count: u64,
+}
+
+impl CacheBlockTrailer {
+    fn from_block_key(block_key: &CacheBlockKey, byte_count: u64) -> CacheBlockTrailer {
+        CacheBlockTrailer {
+            path_names: block_key.path_names.clone(),
+            file_version: block_key.file_version.clone(),
+            block_index: block_key.block_index,
+            byte_count,
+        }
+    }
+
+    /// The bytes that stand after the block's bytes: the trailer, then its
+    /// byte count as 4 bytes, highest first. `None` when the trailer is longer
+    /// than [`MAX_TRAILER_BYTES`].
+    fn serialize_with_length(&self) -> io::Result<Option<Vec<u8>>> {
+        let mut trailer_bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if trailer_bytes.len() > MAX_TRAILER_BYTES {
+            return Ok(None);
+        }
+        let trailer_byte_count = trailer_bytes.len() as u32;
+        trailer_bytes.extend(trailer_byte_count.to_be_bytes());
+        Ok(Some(trailer_bytes))
+    }
 }
 
 /// The on-disk byte range cache of one session folder.
@@ -172,55 +197,48 @@ pub(crate) struct RangeCache {
     space_changed: Condvar,
 }
 
-/// Split block file bytes into header and payload. `None` when the
-/// length prefix, the header, or the payload length does not stand.
-fn split_block_bytes(file_bytes: &[u8]) -> Option<(CacheBlockHeader, &[u8])> {
-    let header_length_bytes: [u8; 4] = file_bytes.get(..4)?.try_into().ok()?;
-    let header_byte_count = u32::from_be_bytes(header_length_bytes) as usize;
-    if header_byte_count > MAX_HEADER_BYTES {
+/// Split block file bytes into the block's bytes and the trailer. `None` when
+/// the length, the trailer, or the count of the block's bytes does not stand.
+fn split_block_bytes(file_bytes: &[u8]) -> Option<(&[u8], CacheBlockTrailer)> {
+    let (bytes_before_length, trailer_length_bytes) = file_bytes.split_last_chunk::<4>()?;
+    let trailer_byte_count = u32::from_be_bytes(*trailer_length_bytes) as usize;
+    if trailer_byte_count > MAX_TRAILER_BYTES {
         return None;
     }
-    let header_end = 4usize.checked_add(header_byte_count)?;
-    let header_bytes = file_bytes.get(4..header_end)?;
-    let header: CacheBlockHeader = serde_json::from_slice(header_bytes).ok()?;
-    let payload_bytes = file_bytes.get(header_end..)?;
-    if !(1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&header.byte_count)
-        || payload_bytes.len() as u64 != header.byte_count
-    {
-        return None;
-    }
-    Some((header, payload_bytes))
+    let block_byte_count = bytes_before_length.len().checked_sub(trailer_byte_count)?;
+    let (block_bytes, trailer_bytes) = bytes_before_length.split_at(block_byte_count);
+    let trailer: CacheBlockTrailer = serde_json::from_slice(trailer_bytes).ok()?;
+    let is_whole_block = (1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&trailer.byte_count)
+        && block_byte_count as u64 == trailer.byte_count;
+    is_whole_block.then_some((block_bytes, trailer))
 }
 
-/// Read only the header of one block file: the 4-byte length, the
-/// header bytes, and the payload length from the file metadata,
-/// checked against the header byte count.
-fn read_block_file_header(block_file_path: &Path) -> Option<CacheBlockHeader> {
-    let mut block_file = std::fs::File::open(block_file_path).ok()?;
+/// Read only the trailer of one block file, and check the count of the bytes
+/// before it. `None` when the file does not read or does not parse.
+fn read_block_file_trailer(block_file: &mut File) -> Option<CacheBlockTrailer> {
     let file_byte_count = block_file.metadata().ok()?.len();
-    let mut header_length_bytes = [0u8; 4];
-    block_file.read_exact(&mut header_length_bytes).ok()?;
-    let header_byte_count = u32::from_be_bytes(header_length_bytes) as usize;
-    if header_byte_count > MAX_HEADER_BYTES || header_byte_count as u64 + 4 > file_byte_count {
+    block_file
+        .seek(SeekFrom::Start(file_byte_count.checked_sub(4)?))
+        .ok()?;
+    let mut trailer_length_bytes = [0u8; 4];
+    block_file.read_exact(&mut trailer_length_bytes).ok()?;
+    let trailer_byte_count = u32::from_be_bytes(trailer_length_bytes) as usize;
+    if trailer_byte_count > MAX_TRAILER_BYTES {
         return None;
     }
-    let mut header_bytes = vec![0u8; header_byte_count];
-    block_file.read_exact(&mut header_bytes).ok()?;
-    let header: CacheBlockHeader = serde_json::from_slice(&header_bytes).ok()?;
-    let payload_byte_count = file_byte_count
-        .checked_sub(4)
-        .and_then(|without_length| without_length.checked_sub(header_byte_count as u64))?;
-    if !(1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&header.byte_count)
-        || payload_byte_count != header.byte_count
-    {
-        return None;
-    }
-    Some(header)
+    let block_byte_count = file_byte_count.checked_sub(4 + trailer_byte_count as u64)?;
+    block_file.seek(SeekFrom::Start(block_byte_count)).ok()?;
+    let mut trailer_bytes = vec![0u8; trailer_byte_count];
+    block_file.read_exact(&mut trailer_bytes).ok()?;
+    let trailer: CacheBlockTrailer = serde_json::from_slice(&trailer_bytes).ok()?;
+    let is_whole_block = (1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&trailer.byte_count)
+        && block_byte_count == trailer.byte_count;
+    is_whole_block.then_some(trailer)
 }
 
 impl RangeCache {
     /// Open the cache in `cache_folder_path`, creating it mode 0700.
-    /// The folder is scanned once, reading each block file's header
+    /// The folder is scanned once, reading each block file's trailer
     /// only: each readable block enters the index with use order
     /// from its modified time; each other file is deleted. Blocks
     /// past `maximum_byte_count` leave, least recently used first.
@@ -241,11 +259,10 @@ impl RangeCache {
                 continue;
             }
             let file_name = folder_entry.file_name().to_string_lossy().into_owned();
-            if !file_name.ends_with(".bin") {
-                std::fs::remove_file(folder_entry.path())?;
-                continue;
-            }
-            let Some(header) = read_block_file_header(&folder_entry.path()) else {
+            let trailer = File::open(folder_entry.path())
+                .ok()
+                .and_then(|mut block_file| read_block_file_trailer(&mut block_file));
+            let Some(trailer) = trailer else {
                 tracing::warn!("the range cache file {file_name} does not parse; it is deleted");
                 std::fs::remove_file(folder_entry.path())?;
                 continue;
@@ -256,9 +273,9 @@ impl RangeCache {
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             let byte_count = folder_entry.metadata()?.len().max(MIN_BLOCK_COST_BYTES);
             let block_key = CacheBlockKey {
-                path_names: header.path_names,
-                file_version: header.file_version,
-                block_index: header.block_index,
+                path_names: trailer.path_names,
+                file_version: trailer.file_version,
+                block_index: trailer.block_index,
             };
             scanned_blocks.insert((modified_time, file_name), (block_key, byte_count));
             scanned_bytes += byte_count;
@@ -297,7 +314,7 @@ impl RangeCache {
     }
 
     /// Read the block for the key when the cached block holds
-    /// exactly `expected_byte_count` bytes under that key. A header
+    /// exactly `expected_byte_count` bytes under that key. A trailer
     /// mismatch, a wrong length, or a file that is gone or does not parse
     /// deletes the block and reads as a miss. A file that the system does not
     /// open or read now reads as a miss, and the cache keeps the block. A hit
@@ -315,16 +332,13 @@ impl RangeCache {
             block_index,
         };
         let cached_block_file = {
-            let index = self
-                .index
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let index = lock(&self.index);
             index.block_by_key.get(&block_key)?.clone()
         };
         let block_file_path = self.cache_folder_path.join(&cached_block_file.file_name);
         let mut file_bytes = Vec::new();
-        let read_result = std::fs::File::open(&block_file_path).and_then(|file| {
-            file.take(RANGE_CACHE_BLOCK_BYTE_COUNT + MAX_HEADER_BYTES as u64 + 5)
+        let read_result = File::open(&block_file_path).and_then(|file| {
+            file.take(RANGE_CACHE_BLOCK_BYTE_COUNT + MAX_TRAILER_BYTES as u64 + 5)
                 .read_to_end(&mut file_bytes)
         });
         if let Err(read_error) = read_result {
@@ -337,50 +351,40 @@ impl RangeCache {
                 return None;
             }
         }
-        let Some((header, payload_bytes)) = split_block_bytes(&file_bytes) else {
+        let Some((block_bytes, trailer)) = split_block_bytes(&file_bytes) else {
             tracing::warn!(
                 "the range cache file {} does not parse; it is deleted",
                 cached_block_file.file_name
             );
-            self.forget_block(&block_key, &cached_block_file.file_name);
-            self.unlink_block_file(&cached_block_file.file_name);
+            self.delete_unreadable_block(&block_key, &cached_block_file.file_name);
             return None;
         };
-        let is_header_for_key = header.path_names == path_names
-            && header.file_version == file_version
-            && header.block_index == block_index;
-        if !is_header_for_key || header.byte_count != expected_byte_count {
+        if trailer != CacheBlockTrailer::from_block_key(&block_key, expected_byte_count) {
             tracing::warn!(
                 "the range cache file {} does not match its key; it is deleted",
                 cached_block_file.file_name
             );
-            self.forget_block(&block_key, &cached_block_file.file_name);
-            self.unlink_block_file(&cached_block_file.file_name);
+            self.delete_unreadable_block(&block_key, &cached_block_file.file_name);
             return None;
         }
         {
-            let mut index = self
-                .index
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut index = lock(&self.index);
             if index.block_by_key.get(&block_key)?.file_name != cached_block_file.file_name {
                 return None;
             }
             index.restamp_block(&block_key);
         }
-        Some(payload_bytes.to_vec())
+        Some(block_bytes.to_vec())
     }
 
+    /// Whether the cache holds a block, whatever its file holds now.
     pub(crate) fn has_block(
         &self,
         path_names: &[String],
         file_version: &str,
         block_index: u64,
     ) -> bool {
-        let index = self
-            .index
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let index = lock(&self.index);
         index.block_by_key.contains_key(&CacheBlockKey {
             path_names: path_names.to_vec(),
             file_version: file_version.to_owned(),
@@ -388,13 +392,36 @@ impl RangeCache {
         })
     }
 
+    /// Make a block the last one to leave, as a read of it does. Returns whether
+    /// the cache holds the block.
+    pub(crate) fn mark_block_used(
+        &self,
+        path_names: &[String],
+        file_version: &str,
+        block_index: u64,
+    ) -> bool {
+        let block_key = CacheBlockKey {
+            path_names: path_names.to_vec(),
+            file_version: file_version.to_owned(),
+            block_index,
+        };
+        let mut index = lock(&self.index);
+        index.restamp_block(&block_key);
+        index.block_by_key.contains_key(&block_key)
+    }
+
+    /// The block that an eviction looks at first.
+    #[cfg(test)]
+    pub(crate) fn find_first_block_to_leave(&self) -> Option<(Vec<String>, u64)> {
+        let index = lock(&self.index);
+        let (_, block_key) = index.block_key_by_stamp.first_key_value()?;
+        Some((block_key.path_names.clone(), block_key.block_index))
+    }
+
     /// The index of each block that the cache holds of the version
     /// `file_version` of the file `path_names`, in no order.
     pub(crate) fn list_block_indexes(&self, path_names: &[String], file_version: &str) -> Vec<u64> {
-        let index = self
-            .index
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let index = lock(&self.index);
         index
             .block_by_key
             .keys()
@@ -408,15 +435,11 @@ impl RangeCache {
     /// Remove one block and its file. Does nothing for a block that the cache
     /// does not hold.
     pub(crate) fn remove_block(&self, path_names: &[String], file_version: &str, block_index: u64) {
-        let removed_block = self
-            .index
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove_block(&CacheBlockKey {
-                path_names: path_names.to_vec(),
-                file_version: file_version.to_string(),
-                block_index,
-            });
+        let removed_block = lock(&self.index).remove_block(&CacheBlockKey {
+            path_names: path_names.to_vec(),
+            file_version: file_version.to_string(),
+            block_index,
+        });
         if let Some(removed_block) = removed_block {
             self.unlink_block_file(&removed_block.file_name);
             self.space_changed.notify_all();
@@ -459,7 +482,7 @@ impl RangeCache {
     /// the reservation and leaves no block for the key.
     ///
     /// # Errors
-    /// The `io` error of writing the `.new` file or renaming it.
+    /// The `io` error of writing the block file.
     pub(crate) fn put_block(
         &self,
         path_names: &[String],
@@ -472,35 +495,128 @@ impl RangeCache {
         if block_bytes.is_empty() || block_bytes.len() as u64 > RANGE_CACHE_BLOCK_BYTE_COUNT {
             return Ok(());
         }
-        let header = CacheBlockHeader {
-            path_names: path_names.to_vec(),
-            file_version: file_version.to_owned(),
-            block_index,
-            byte_count: block_bytes.len() as u64,
-        };
-        let header_bytes = serde_json::to_vec(&header).map_err(io::Error::other)?;
-        let stored_byte_count =
-            (4 + header_bytes.len() as u64 + header.byte_count).max(MIN_BLOCK_COST_BYTES);
-        if header_bytes.len() > MAX_HEADER_BYTES || stored_byte_count > self.maximum_byte_count {
-            return Ok(());
-        }
         let block_key = CacheBlockKey {
             path_names: path_names.to_vec(),
             file_version: file_version.to_string(),
             block_index,
         };
+        let trailer = CacheBlockTrailer::from_block_key(&block_key, block_bytes.len() as u64);
+        let Some(trailer_bytes) = trailer.serialize_with_length()? else {
+            return Ok(());
+        };
         let mut random_bytes = [0; 16];
         getrandom::fill(&mut random_bytes)
             .map_err(|random_error| io::Error::other(random_error.to_string()))?;
         let file_name = format!("{:032x}.bin", u128::from_le_bytes(random_bytes));
+        let stored_byte_count =
+            ((block_bytes.len() + trailer_bytes.len()) as u64).max(MIN_BLOCK_COST_BYTES);
+        if !self.reserve_block_room(
+            &block_key,
+            stored_byte_count,
+            read_base_change_count,
+            is_edit_base,
+        ) {
+            return Ok(());
+        }
+        let write_result = (|| -> io::Result<()> {
+            let mut new_file_options = OpenOptions::new();
+            new_file_options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                new_file_options.mode(0o600);
+            }
+            let mut new_file = new_file_options.open(self.cache_folder_path.join(&file_name))?;
+            new_file.write_all(block_bytes)?;
+            new_file.write_all(&trailer_bytes)
+        })();
+        self.finish_reserved_block(block_key, file_name, stored_byte_count, write_result)
+    }
+
+    /// Move the block `block_index` of `old_version` to `new_version`, where it
+    /// has the same bytes. The bytes stay in place, and the trailer after them
+    /// is written again. Does nothing for a block that the cache does not hold.
+    /// A block that finds no room leaves the cache, as in
+    /// [`put_block`](Self::put_block), which describes the two last parameters.
+    ///
+    /// # Errors
+    /// The `io` error of writing the trailer. The block then leaves the cache.
+    pub(super) fn move_block(
+        &self,
+        old_version: &DeskFileVersion<'_>,
+        new_version: &DeskFileVersion<'_>,
+        block_index: u64,
+        read_base_change_count: impl Fn() -> u64,
+        is_edit_base: impl Fn(&[String], &str) -> bool,
+    ) -> io::Result<()> {
+        let build_block_key = |desk_file_version: &DeskFileVersion<'_>| CacheBlockKey {
+            path_names: desk_file_version.path_names.to_vec(),
+            file_version: desk_file_version.file_version.to_string(),
+            block_index,
+        };
+        let old_block_key = build_block_key(old_version);
+        let new_block_key = build_block_key(new_version);
+        let Some(moved_block) = lock(&self.index).remove_block(&old_block_key) else {
+            return Ok(());
+        };
+        self.space_changed.notify_all();
+        let block_byte_count = old_version.compute_block_byte_count(block_index);
+        let new_trailer = CacheBlockTrailer::from_block_key(&new_block_key, block_byte_count);
+        let Some(trailer_bytes) = new_trailer.serialize_with_length()? else {
+            self.unlink_block_file(&moved_block.file_name);
+            return Ok(());
+        };
+        let stored_byte_count =
+            (block_byte_count + trailer_bytes.len() as u64).max(MIN_BLOCK_COST_BYTES);
+        if !self.reserve_block_room(
+            &new_block_key,
+            stored_byte_count,
+            read_base_change_count,
+            is_edit_base,
+        ) {
+            self.unlink_block_file(&moved_block.file_name);
+            return Ok(());
+        }
+        let write_result = (|| -> io::Result<()> {
+            let mut block_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.cache_folder_path.join(&moved_block.file_name))?;
+            let old_trailer = CacheBlockTrailer::from_block_key(&old_block_key, block_byte_count);
+            if read_block_file_trailer(&mut block_file) != Some(old_trailer) {
+                return Err(io::Error::other("the block file does not match its key"));
+            }
+            block_file.set_len(block_byte_count)?;
+            block_file.seek(SeekFrom::Start(block_byte_count))?;
+            block_file.write_all(&trailer_bytes)
+        })();
+        self.finish_reserved_block(
+            new_block_key,
+            moved_block.file_name,
+            stored_byte_count,
+            write_result,
+        )
+    }
+
+    /// Reserve `stored_byte_count` bytes for the block `block_key`, and remove
+    /// the block that stands under it. Makes room as
+    /// [`put_block`](Self::put_block) describes. `false`, with nothing
+    /// reserved, when no room can be made.
+    fn reserve_block_room(
+        &self,
+        block_key: &CacheBlockKey,
+        stored_byte_count: u64,
+        read_base_change_count: impl Fn() -> u64,
+        is_edit_base: impl Fn(&[String], &str) -> bool,
+    ) -> bool {
+        if stored_byte_count > self.maximum_byte_count {
+            return false;
+        }
         let mut evicted_file_names: Vec<String> = Vec::new();
         let has_room = {
-            let mut index = self
-                .index
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut index = lock(&self.index);
             loop {
-                if let Some(previous) = index.remove_block(&block_key) {
+                if let Some(previous) = index.remove_block(block_key) {
                     evicted_file_names.push(previous.file_name);
                 }
                 while index.effective_byte_count() + stored_byte_count > self.maximum_byte_count {
@@ -527,78 +643,61 @@ impl RangeCache {
         for evicted_file_name in &evicted_file_names {
             self.unlink_block_file(evicted_file_name);
         }
-        if !has_room {
-            return Ok(());
-        }
-
-        let new_file_name = format!("{file_name}.new");
-        let new_file_path = self.cache_folder_path.join(&new_file_name);
-        let write_result = (|| -> io::Result<()> {
-            let mut new_file_options = OpenOptions::new();
-            new_file_options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                new_file_options.mode(0o600);
-            }
-            let mut new_file = new_file_options.open(&new_file_path)?;
-            new_file.write_all(&(header_bytes.len() as u32).to_be_bytes())?;
-            new_file.write_all(&header_bytes)?;
-            new_file.write_all(block_bytes)?;
-            drop(new_file);
-            std::fs::rename(&new_file_path, self.cache_folder_path.join(&file_name))
-        })();
-        if let Err(write_error) = write_result {
-            let _ = std::fs::remove_file(&new_file_path);
-            {
-                let mut index = self
-                    .index
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                index.reserved_byte_count -= stored_byte_count;
-            }
-            self.space_changed.notify_all();
-            return Err(write_error);
-        }
-        let replaced = {
-            let mut index = self
-                .index
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            index.reserved_byte_count -= stored_byte_count;
-            let replaced = index.remove_block(&block_key);
-            let use_stamp = index.next_use_stamp;
-            index.next_use_stamp += 1;
-            index.insert_block(
-                block_key,
-                CachedBlockFile {
-                    file_name,
-                    byte_count: stored_byte_count,
-                    last_use_stamp: use_stamp,
-                },
-            );
-            replaced
-        };
-        if let Some(previous) = replaced {
-            self.unlink_block_file(&previous.file_name);
-        }
-        self.space_changed.notify_all();
-        Ok(())
+        has_room
     }
 
-    /// Drop one index entry when it still names `file_name`.
-    fn forget_block(&self, block_key: &CacheBlockKey, file_name: &str) {
-        let mut index = self
-            .index
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if index
-            .block_by_key
-            .get(block_key)
-            .is_some_and(|standing_block| standing_block.file_name == file_name)
+    /// Give back the `stored_byte_count` reserved bytes of `block_key`, and
+    /// put its file `file_name` in the index when `write_result` is `Ok`. An
+    /// error deletes the file and comes back.
+    fn finish_reserved_block(
+        &self,
+        block_key: CacheBlockKey,
+        file_name: String,
+        stored_byte_count: u64,
+        write_result: io::Result<()>,
+    ) -> io::Result<()> {
+        let unneeded_file_name = {
+            let mut index = lock(&self.index);
+            index.reserved_byte_count -= stored_byte_count;
+            if write_result.is_ok() {
+                let replaced_block = index.remove_block(&block_key);
+                let use_stamp = index.next_use_stamp;
+                index.next_use_stamp += 1;
+                index.insert_block(
+                    block_key,
+                    CachedBlockFile {
+                        file_name,
+                        byte_count: stored_byte_count,
+                        last_use_stamp: use_stamp,
+                    },
+                );
+                replaced_block.map(|replaced_block| replaced_block.file_name)
+            } else {
+                Some(file_name)
+            }
+        };
+        if let Some(unneeded_file_name) = unneeded_file_name {
+            self.unlink_block_file(&unneeded_file_name);
+        }
+        self.space_changed.notify_all();
+        write_result
+    }
+
+    /// Remove the block `block_key` and its file `file_name`. Does nothing when
+    /// the block has another file or left the index.
+    fn delete_unreadable_block(&self, block_key: &CacheBlockKey, file_name: &str) {
         {
+            let mut index = lock(&self.index);
+            let is_same_file = index
+                .block_by_key
+                .get(block_key)
+                .is_some_and(|standing_block| standing_block.file_name == file_name);
+            if !is_same_file {
+                return;
+            }
             index.remove_block(block_key);
         }
+        self.unlink_block_file(file_name);
     }
 
     /// Delete one block file by name. A missing file is not an

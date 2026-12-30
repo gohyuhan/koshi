@@ -1,5 +1,8 @@
-//! The outbox: finished writes that wait for desk. An entry stays until
-//! a save succeeds or the person discards it. The outbox has no byte
+//! The outbox: the changes of files that wait for desk. Each entry holds what
+//! one name ends in: an edit, a new file or a deletion. A rename leaves an entry
+//! for the new name and a deletion of the old one, and an open ends a rename that
+//! stopped halfway. An entry stays until desk has the change or the person
+//! discards it. The outbox has no byte
 //! limit and survives unmount. Each entry stores metadata in `<n>.meta`
 //! and log bytes in `<n>.data`. Open deletes a data file with no meta
 //! file. Open deletes a meta file with no data file when its stored
@@ -16,14 +19,18 @@
 //! open of the outbox picks a random number as the first revision of its
 //! entries, so a revision that an earlier open gave names no entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use koshi_ipc::file_service::{FileServiceAttributes, FileServiceRefusal, NotWritableReason};
+use koshi_ipc::file_service::{
+    EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
+    NotWritableReason,
+};
+use koshi_storage::disk_sync::SyncStrength;
 use serde::{Deserialize, Serialize};
 
 use super::lock;
@@ -31,7 +38,7 @@ use super::spool::{
     list_pair_file_numbers, sync_directory, write_meta_file, BaseReplacement, FinishedWrite,
     UnreadableSpoolFile,
 };
-use super::write_log::{WriteLog, WriteLogError};
+use super::write_log::{LogCommit, WriteLog, WriteLogError};
 
 /// What an outbox entry waits for.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,17 +135,179 @@ impl SaveRefusalReason {
     }
 }
 
+/// The base version of a file that the viewer created and desk does not have.
+/// Such a base holds no byte.
+pub(crate) const NEW_FILE_BASE_VERSION: &str = "";
+
+/// What desk has to do for one outbox entry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum OutboxEntryKind {
+    /// The file at the entry's path gets the bytes, the mode and the times of
+    /// the edit.
+    Edit,
+    /// Desk has no entry at the entry's path, and gets the file there.
+    NewFile {
+        /// When the viewer gave the file this name, in nanoseconds since the
+        /// Unix epoch.
+        name_time_unix_ns: i64,
+    },
+    /// The file at the entry's path goes. The base of the entry describes it.
+    Deletion {
+        /// When the viewer deleted or renamed the file, in nanoseconds since the
+        /// Unix epoch.
+        name_time_unix_ns: i64,
+    },
+}
+
+/// The file on desk that a rename moved to the path of an entry on the viewer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct MovedFile {
+    /// Where the file is on desk.
+    pub path_names: Vec<String>,
+    /// Its last known attributes there.
+    pub attributes: FileServiceAttributes,
+}
+
+/// The name of one file as the waiting entries leave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WaitingName {
+    /// The viewer has a file there that desk does not have. The length and the
+    /// times of its edits are not in the attributes.
+    File(FileServiceAttributes),
+    /// The viewer has no file there.
+    Gone,
+}
+
+/// The file on desk that a waiting rename replaces.
+pub(crate) struct ReplacedFile<'a> {
+    pub file_version: &'a str,
+    pub file_length_bytes: u64,
+    pub unix_mode: Option<u32>,
+    /// Every range of the renamed file that its own entry does not cover.
+    pub uncovered_write: &'a FinishedWrite,
+}
+
 /// The stored metadata of one outbox entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct OutboxMeta {
     pub path_names: Vec<String>,
+    pub entry_kind: OutboxEntryKind,
     pub base_version: String,
     pub base_file_length_bytes: u64,
     /// The permission bits of the file at the base version. `None` when they
     /// are not known.
     pub base_unix_mode: Option<u32>,
+    /// The permission bits that an app gave the file. `None` keeps the mode of
+    /// the base.
+    pub new_unix_mode: Option<u32>,
     pub file_length_bytes: u64,
     pub outbox_state: OutboxEntryState,
+    /// Where desk has the file whose bytes this entry holds, when a rename on the
+    /// viewer moved it here. The outbox holds a `Deletion` of that path, and the
+    /// `Deletion` waits for this entry.
+    pub moved_from: Option<MovedFile>,
+    /// The entry that had this path until a rename of this open of the outbox moved
+    /// this entry over it. The next open removes that entry when it still has the
+    /// path, and clears this number.
+    pub replaced_entry_number: Option<u64>,
+}
+
+impl OutboxMeta {
+    /// The file at the entry's path as an edit of the version it started from.
+    fn from_finished_write(finished_write: &FinishedWrite, outbox_state: OutboxEntryState) -> Self {
+        OutboxMeta {
+            path_names: finished_write.path_names.clone(),
+            entry_kind: OutboxEntryKind::Edit,
+            base_version: finished_write.base_version.clone(),
+            base_file_length_bytes: finished_write.base_file_length_bytes,
+            base_unix_mode: finished_write.base_unix_mode,
+            new_unix_mode: None,
+            file_length_bytes: finished_write.file_length_bytes,
+            outbox_state,
+            moved_from: None,
+            replaced_entry_number: None,
+        }
+    }
+
+    /// An entry of `entry_kind` that waits to be sent and changes nothing of the
+    /// file at `path_names`, which has `base_attributes`.
+    fn from_base(
+        path_names: &[String],
+        entry_kind: OutboxEntryKind,
+        base_attributes: &FileServiceAttributes,
+    ) -> Self {
+        OutboxMeta {
+            path_names: path_names.to_vec(),
+            entry_kind,
+            base_version: base_attributes.file_version.clone(),
+            base_file_length_bytes: base_attributes.file_length_bytes,
+            base_unix_mode: Some(base_attributes.unix_mode),
+            new_unix_mode: None,
+            file_length_bytes: base_attributes.file_length_bytes,
+            outbox_state: OutboxEntryState::WaitingToSend,
+            moved_from: None,
+            replaced_entry_number: None,
+        }
+    }
+
+    /// Whether the file of the entry is under `path_names`, on the viewer or on
+    /// desk.
+    fn has_path_under(&self, path_names: &[String]) -> bool {
+        self.path_names.starts_with(path_names)
+            || self
+                .moved_from
+                .as_ref()
+                .is_some_and(|moved_file| moved_file.path_names.starts_with(path_names))
+    }
+
+    fn is_deletion(&self) -> bool {
+        matches!(self.entry_kind, OutboxEntryKind::Deletion { .. })
+    }
+
+    /// The mode that the file has on the viewer. `None` when it is not known.
+    pub(crate) fn get_shown_mode(&self) -> Option<u32> {
+        self.new_unix_mode.or(self.base_unix_mode)
+    }
+
+    /// The mode that desk has to give the file: the one an app gave it, when the
+    /// base has another one.
+    pub(crate) fn find_changed_mode(&self) -> Option<u32> {
+        self.new_unix_mode
+            .filter(|new_unix_mode| Some(*new_unix_mode) != self.base_unix_mode)
+    }
+
+    /// What the entry makes of its name on the viewer. `None` for an edit, which
+    /// leaves the name as desk has it.
+    fn find_waiting_name(&self) -> Option<WaitingName> {
+        match self.entry_kind {
+            OutboxEntryKind::Edit => None,
+            OutboxEntryKind::Deletion { .. } => Some(WaitingName::Gone),
+            OutboxEntryKind::NewFile { name_time_unix_ns } => {
+                Some(WaitingName::File(FileServiceAttributes {
+                    entry_kind: FileEntryKind::RegularFile,
+                    file_length_bytes: self.base_file_length_bytes,
+                    file_version: self.base_version.clone(),
+                    entry_identity_key: String::new(),
+                    unix_mode: self.get_shown_mode().unwrap_or(0o600),
+                    modified_time_unix_ns: self
+                        .moved_from
+                        .as_ref()
+                        .map_or(name_time_unix_ns, |moved_file| {
+                            moved_file.attributes.modified_time_unix_ns
+                        }),
+                }))
+            }
+        }
+    }
+
+    fn find_name_time(&self) -> Option<i64> {
+        match self.entry_kind {
+            OutboxEntryKind::Edit => None,
+            OutboxEntryKind::NewFile { name_time_unix_ns }
+            | OutboxEntryKind::Deletion { name_time_unix_ns } => Some(name_time_unix_ns),
+        }
+    }
 }
 
 /// A point-in-time copy of one outbox entry.
@@ -157,6 +326,8 @@ pub struct OutboxEntrySummary {
     /// bytes never change.
     pub revision: u64,
     pub path_names: Vec<String>,
+    /// What desk has to do for the entry. `Edit` for an unreadable entry.
+    pub entry_kind: OutboxEntryKind,
     pub base_version: String,
     pub file_length_bytes: u64,
     pub outbox_state: OutboxEntryState,
@@ -175,6 +346,18 @@ pub enum OutboxChange {
         /// The number it had.
         entry_number: u64,
     },
+}
+
+/// What desk has of an edit after a save of it.
+pub(crate) struct SavedEdit<'a> {
+    /// The version of the file on desk.
+    pub file_version: &'a str,
+    pub file_length_bytes: u64,
+    /// The permission bits that the edit gives the file. `None` keeps the mode of
+    /// the base.
+    pub changed_unix_mode: Option<u32>,
+    /// Whether the file on desk has `changed_unix_mode`.
+    pub is_mode_saved: bool,
 }
 
 /// Why an outbox operation failed.
@@ -213,11 +396,21 @@ struct OutboxEntry {
     log: Mutex<WriteLog>,
     revision: AtomicU64,
     is_claimed: AtomicBool,
-    /// Whether the last send of the entry failed, and no rename asked for
-    /// another one since.
+    /// Whether the last send of the entry failed, and neither a rename nor a new
+    /// connection asked for another one since.
     has_failed_send: AtomicBool,
+    /// Whether an app got the refusal that the entry stands with.
+    is_refusal_reported: AtomicBool,
     meta_file_path: PathBuf,
     data_file_path: PathBuf,
+}
+
+impl OutboxEntry {
+    /// Delete the files of the entry that stand.
+    fn remove_files(&self) -> io::Result<()> {
+        remove_file_if_present(&self.meta_file_path)?;
+        remove_file_if_present(&self.data_file_path)
+    }
 }
 
 impl OutboxEntry {
@@ -227,6 +420,7 @@ impl OutboxEntry {
             entry_number: self.entry_number,
             revision: self.revision.load(Ordering::SeqCst),
             path_names: meta.path_names,
+            entry_kind: meta.entry_kind,
             base_version: meta.base_version,
             file_length_bytes: meta.file_length_bytes,
             outbox_state: meta.outbox_state,
@@ -239,6 +433,13 @@ impl OutboxEntry {
 pub(crate) struct OutboxClaim {
     outbox_entry: Arc<OutboxEntry>,
     claim_end_counter: Arc<ClaimEndCounter>,
+}
+
+impl OutboxClaim {
+    /// The number of the claimed entry.
+    pub(crate) fn get_entry_number(&self) -> u64 {
+        self.outbox_entry.entry_number
+    }
 }
 
 impl Drop for OutboxClaim {
@@ -306,6 +507,85 @@ impl Drop for OutboxSubtreeReservation {
 struct OutboxIndex {
     entries_by_number: BTreeMap<u64, Arc<OutboxEntry>>,
     number_by_path: BTreeMap<Vec<String>, u64>,
+}
+
+impl OutboxIndex {
+    /// Remove each entry, and its files, that a rename replaced and that still has
+    /// the path of the renamed entry. No entry names a replaced one afterwards.
+    fn remove_replaced_entries(&mut self) -> io::Result<()> {
+        let renamed_entries: Vec<(Arc<OutboxEntry>, u64)> = self
+            .entries_by_number
+            .values()
+            .filter_map(|outbox_entry| {
+                let replaced_entry_number = lock(&outbox_entry.meta).replaced_entry_number?;
+                Some((Arc::clone(outbox_entry), replaced_entry_number))
+            })
+            .collect();
+        for (renamed_entry, replaced_entry_number) in renamed_entries {
+            let mut updated_meta = lock(&renamed_entry.meta).clone();
+            let is_path_shared = self
+                .entries_by_number
+                .get(&replaced_entry_number)
+                .is_some_and(|replaced_entry| {
+                    lock(&replaced_entry.meta).path_names == updated_meta.path_names
+                });
+            if is_path_shared {
+                if let Some(replaced_entry) = self.entries_by_number.remove(&replaced_entry_number)
+                {
+                    replaced_entry.remove_files()?;
+                }
+            }
+            updated_meta.replaced_entry_number = None;
+            write_meta_file(&renamed_entry.meta_file_path, &updated_meta)?;
+            *lock(&renamed_entry.meta) = updated_meta;
+        }
+        Ok(())
+    }
+
+    /// Remove each `Deletion`, and its files, whose path another entry has: the
+    /// rename that stored it did not take place.
+    fn remove_deletions_of_standing_files(&mut self) -> io::Result<()> {
+        let is_deletion = |outbox_entry: &OutboxEntry| lock(&outbox_entry.meta).is_deletion();
+        let standing_paths: BTreeSet<Vec<String>> = self
+            .entries_by_number
+            .values()
+            .filter(|outbox_entry| !is_deletion(outbox_entry))
+            .map(|outbox_entry| lock(&outbox_entry.meta).path_names.clone())
+            .collect();
+        let unused_deletions: Vec<Arc<OutboxEntry>> = self
+            .entries_by_number
+            .values()
+            .filter(|outbox_entry| {
+                is_deletion(outbox_entry)
+                    && standing_paths.contains(&lock(&outbox_entry.meta).path_names)
+            })
+            .cloned()
+            .collect();
+        for unused_deletion in unused_deletions {
+            unused_deletion.remove_files()?;
+            self.entries_by_number.remove(&unused_deletion.entry_number);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// `InvalidData` when two entries name the same path.
+    fn build_number_by_path(&mut self) -> io::Result<()> {
+        for (entry_number, outbox_entry) in &self.entries_by_number {
+            let path_names = lock(&outbox_entry.meta).path_names.clone();
+            if self
+                .number_by_path
+                .insert(path_names, *entry_number)
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "two outbox entries name the same path",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Takes each change of the outbox.
@@ -394,16 +674,6 @@ impl Outbox {
                     continue;
                 }
             };
-            if index
-                .number_by_path
-                .insert(meta.path_names.clone(), entry_number)
-                .is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "two outbox entries name the same path",
-                ));
-            }
             index.entries_by_number.insert(
                 entry_number,
                 Arc::new(OutboxEntry {
@@ -413,11 +683,15 @@ impl Outbox {
                     revision: AtomicU64::new(first_revision),
                     is_claimed: AtomicBool::new(false),
                     has_failed_send: AtomicBool::new(false),
+                    is_refusal_reported: AtomicBool::new(false),
                     meta_file_path,
                     data_file_path,
                 }),
             );
         }
+        index.remove_replaced_entries()?;
+        index.remove_deletions_of_standing_files()?;
+        index.build_number_by_path()?;
         Ok(Outbox {
             folder_path: folder_path.to_path_buf(),
             index: Mutex::new(index),
@@ -516,24 +790,28 @@ impl Outbox {
             let summary_path_names = path_names.clone();
             let outbox_meta = OutboxMeta {
                 path_names,
+                entry_kind: OutboxEntryKind::Edit,
                 base_version,
                 base_file_length_bytes,
                 base_unix_mode,
+                new_unix_mode: None,
+                moved_from: None,
+                replaced_entry_number: None,
                 file_length_bytes: 0,
                 outbox_state: OutboxEntryState::Unreadable {
                     reason_text: reason_text.clone(),
                 },
             };
             write_meta_file(&outbox_meta_path, &outbox_meta)?;
-            sync_directory(&self.folder_path)?;
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
             std::fs::rename(&data_file_path, &outbox_data_path)?;
             if let Some(spool_folder_path) = meta_file_path.parent() {
-                sync_directory(spool_folder_path)?;
+                sync_directory(spool_folder_path, SyncStrength::Durable)?;
             }
-            sync_directory(&self.folder_path)?;
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
             std::fs::remove_file(&meta_file_path)?;
             if let Some(spool_folder_path) = meta_file_path.parent() {
-                sync_directory(spool_folder_path)?;
+                sync_directory(spool_folder_path, SyncStrength::Durable)?;
             }
             self.unreadable_entries
                 .lock()
@@ -569,6 +847,13 @@ impl Outbox {
         index.entries_by_number.get(entry_number).cloned()
     }
 
+    /// The entry of the file `path_names` that holds bytes for it: every entry
+    /// but a `Deletion`.
+    fn find_edit_by_path(&self, path_names: &[String]) -> Option<Arc<OutboxEntry>> {
+        self.find_entry_by_path(path_names)
+            .filter(|outbox_entry| !lock(&outbox_entry.meta).is_deletion())
+    }
+
     pub(super) fn entry_path(&self, entry_number: u64) -> Option<Vec<String>> {
         let outbox_entry = self.find_entry(entry_number)?;
         let meta = lock(&outbox_entry.meta);
@@ -591,58 +876,572 @@ impl Outbox {
             let revision =
                 self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state)?;
             self.report_changed_entries(std::slice::from_ref(&outbox_entry));
-            sync_directory(&self.folder_path)?;
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
             return Ok((outbox_entry.entry_number, revision));
         }
+        let outbox_meta = OutboxMeta::from_finished_write(&finished_write, outbox_state.clone());
+        let (outbox_entry, revision) = self.add_entry_unlocked(outbox_meta, |outbox_entry| {
+            self.append_finished_write_to_entry(outbox_entry, &finished_write, outbox_state)
+        })?;
+        Ok((outbox_entry.entry_number, revision))
+    }
+
+    /// [`store_new_entry`](Self::store_new_entry), then take the entry into the
+    /// index. An entry whose bytes desk has at the path keeps them as its own
+    /// content alone. Returns the entry with the revision that `fill_entry`
+    /// gives. The caller holds `mutation_lock`, and no entry has the path.
+    ///
+    /// # Errors
+    /// The errors of [`store_new_entry`](Self::store_new_entry).
+    fn add_entry_unlocked(
+        &self,
+        outbox_meta: OutboxMeta,
+        fill_entry: impl FnOnce(&OutboxEntry) -> Result<u64, OutboxError>,
+    ) -> Result<(Arc<OutboxEntry>, u64), OutboxError> {
+        self.forget_moved_from(&outbox_meta.path_names)?;
+        let (outbox_entry, revision) = self.store_new_entry(outbox_meta, fill_entry)?;
+        self.index_entry(&outbox_entry);
+        Ok((outbox_entry, revision))
+    }
+
+    /// Make an entry with `outbox_meta` and an empty log, and let `fill_entry`
+    /// write its log and its meta file. The index does not hold the entry.
+    /// Returns the entry with the revision that `fill_entry` gives.
+    ///
+    /// # Errors
+    /// The errors of `fill_entry` and of a folder that cannot be synced, after
+    /// which no file of the entry is left.
+    fn store_new_entry(
+        &self,
+        outbox_meta: OutboxMeta,
+        fill_entry: impl FnOnce(&OutboxEntry) -> Result<u64, OutboxError>,
+    ) -> Result<(Arc<OutboxEntry>, u64), OutboxError> {
         let entry_number = {
-            let mut next_entry_number = self
-                .next_entry_number
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut next_entry_number = lock(&self.next_entry_number);
             let entry_number = *next_entry_number;
             *next_entry_number += 1;
             entry_number
         };
-        let meta_file_path = self.folder_path.join(format!("{entry_number}.meta"));
         let data_file_path = self.folder_path.join(format!("{entry_number}.data"));
         let log = WriteLog::create(data_file_path.clone())?;
         let outbox_entry = Arc::new(OutboxEntry {
             entry_number,
-            meta: Mutex::new(OutboxMeta {
-                path_names: finished_write.path_names.clone(),
-                base_version: finished_write.base_version.clone(),
-                base_file_length_bytes: finished_write.base_file_length_bytes,
-                base_unix_mode: finished_write.base_unix_mode,
-                file_length_bytes: finished_write.file_length_bytes,
-                outbox_state: outbox_state.clone(),
-            }),
+            meta: Mutex::new(outbox_meta),
             log: Mutex::new(log),
             revision: AtomicU64::new(self.first_revision),
             is_claimed: AtomicBool::new(false),
             has_failed_send: AtomicBool::new(false),
-            meta_file_path,
+            is_refusal_reported: AtomicBool::new(false),
+            meta_file_path: self.folder_path.join(format!("{entry_number}.meta")),
             data_file_path,
         });
-        let revision =
-            match self.append_finished_write_to_entry(&outbox_entry, &finished_write, outbox_state)
-            {
-                Ok(revision) => revision,
-                Err(append_error) => {
-                    std::fs::remove_file(&outbox_entry.data_file_path)?;
-                    return Err(append_error);
-                }
-            };
+        let fill_result = fill_entry(&outbox_entry).and_then(|revision| {
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
+            Ok(revision)
+        });
+        match fill_result {
+            Ok(revision) => Ok((outbox_entry, revision)),
+            Err(fill_error) => {
+                outbox_entry.remove_files()?;
+                Err(fill_error)
+            }
+        }
+    }
+
+    /// Take `outbox_entry`, whose files stand, into the index, and report it.
+    fn index_entry(&self, outbox_entry: &Arc<OutboxEntry>) {
+        let path_names = lock(&outbox_entry.meta).path_names.clone();
         let mut index = lock(&self.index);
         index
             .number_by_path
-            .insert(finished_write.path_names, entry_number);
+            .insert(path_names, outbox_entry.entry_number);
         index
             .entries_by_number
-            .insert(entry_number, Arc::clone(&outbox_entry));
+            .insert(outbox_entry.entry_number, Arc::clone(outbox_entry));
         drop(index);
-        self.report_changed_entries(&[outbox_entry]);
-        sync_directory(&self.folder_path)?;
-        Ok((entry_number, revision))
+        self.report_changed_entries(std::slice::from_ref(outbox_entry));
+    }
+
+    /// Append to the log of `outbox_entry` with `append`, and store the meta that
+    /// `change_meta` leaves, as one step. The entry gets the next revision.
+    /// Returns that revision.
+    fn store_entry_change(
+        &self,
+        outbox_entry: &OutboxEntry,
+        append: impl FnOnce(&mut LogCommit<'_>) -> Result<(), WriteLogError>,
+        change_meta: impl FnOnce(&mut OutboxMeta),
+    ) -> Result<u64, OutboxError> {
+        let mut log = lock(&outbox_entry.log);
+        let mut updated_meta = lock(&outbox_entry.meta).clone();
+        change_meta(&mut updated_meta);
+        log.commit_append(append, || {
+            write_meta_file(&outbox_entry.meta_file_path, &updated_meta)
+        })?;
+        *lock(&outbox_entry.meta) = updated_meta;
+        Ok(outbox_entry.revision.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// [`store_entry_change`](Self::store_entry_change) of an entry of the index,
+    /// under the path that `change_meta` leaves. The caller holds
+    /// `mutation_lock`.
+    fn change_entry_unlocked(
+        &self,
+        outbox_entry: &Arc<OutboxEntry>,
+        append: impl FnOnce(&mut LogCommit<'_>) -> Result<(), WriteLogError>,
+        change_meta: impl FnOnce(&mut OutboxMeta),
+    ) -> Result<(), OutboxError> {
+        let previous_path_names = lock(&outbox_entry.meta).path_names.clone();
+        self.store_entry_change(outbox_entry, append, change_meta)?;
+        let path_names = lock(&outbox_entry.meta).path_names.clone();
+        if path_names != previous_path_names {
+            let mut index = lock(&self.index);
+            index.number_by_path.remove(&previous_path_names);
+            index
+                .number_by_path
+                .insert(path_names, outbox_entry.entry_number);
+        }
+        self.report_changed_entries(std::slice::from_ref(outbox_entry));
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
+        Ok(())
+    }
+
+    /// Reserve against sends the entry of each file of `file_paths`, and each
+    /// entry whose bytes desk has at one of them.
+    ///
+    /// # Errors
+    /// [`OutboxError::Sending`] when one of them already has a claim or a
+    /// reservation.
+    pub(crate) fn reserve_files(
+        &self,
+        file_paths: &[&[String]],
+    ) -> Result<OutboxSubtreeReservation, OutboxError> {
+        self.reserve_entries(|outbox_meta| {
+            file_paths.iter().any(|file_path| {
+                outbox_meta.path_names == *file_path || is_moved_from(outbox_meta, file_path)
+            })
+        })
+    }
+
+    /// Give the viewer an empty new file with `unix_mode` at `path_names`, at
+    /// `name_time_unix_ns`. A file there that the viewer deleted becomes an edit
+    /// of desk's file that replaces each byte. The caller reserved the file.
+    ///
+    /// # Errors
+    /// [`OutboxError::WrongState`] when the viewer has a waiting file at the
+    /// path, and a log or a meta file that cannot be written.
+    pub(crate) fn create_file(
+        &self,
+        path_names: &[String],
+        unix_mode: u32,
+        name_time_unix_ns: i64,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
+            let outbox_meta = OutboxMeta {
+                path_names: path_names.to_vec(),
+                entry_kind: OutboxEntryKind::NewFile { name_time_unix_ns },
+                base_version: NEW_FILE_BASE_VERSION.to_string(),
+                base_file_length_bytes: 0,
+                base_unix_mode: Some(unix_mode),
+                new_unix_mode: None,
+                file_length_bytes: 0,
+                outbox_state: OutboxEntryState::WaitingToSend,
+                moved_from: None,
+                replaced_entry_number: None,
+            };
+            self.add_entry_unlocked(outbox_meta, |outbox_entry| {
+                self.store_entry_change(
+                    outbox_entry,
+                    |log| log.append_truncate(0, 0, &self.folder_path),
+                    |_| {},
+                )
+            })?;
+            return Ok(());
+        };
+        let deleted_meta = lock(&outbox_entry.meta).clone();
+        if !deleted_meta.is_deletion() {
+            return Err(OutboxError::WrongState);
+        }
+        self.forget_moved_from(path_names)?;
+        self.change_entry_unlocked(
+            &outbox_entry,
+            |log| log.append_truncate(0, deleted_meta.base_file_length_bytes, &self.folder_path),
+            |outbox_meta| {
+                outbox_meta.entry_kind = OutboxEntryKind::Edit;
+                outbox_meta.new_unix_mode = Some(unix_mode);
+                outbox_meta.file_length_bytes = 0;
+                outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
+            },
+        )
+    }
+
+    /// Delete the viewer's file at `path_names` at `name_time_unix_ns`. A file
+    /// that desk does not have at the path leaves no entry. Any other file leaves
+    /// a `Deletion`: of the version that its edit started from, or of
+    /// `desk_attributes` when no edit of it waits. The caller reserved the file.
+    ///
+    /// # Errors
+    /// [`OutboxError::WrongState`] for a file that is deleted already, and a
+    /// meta file that cannot be written.
+    pub(crate) fn delete_file(
+        &self,
+        path_names: &[String],
+        desk_attributes: &FileServiceAttributes,
+        name_time_unix_ns: i64,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let deletion_kind = OutboxEntryKind::Deletion { name_time_unix_ns };
+        let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
+            let outbox_meta = OutboxMeta::from_base(path_names, deletion_kind, desk_attributes);
+            self.add_entry_unlocked(outbox_meta, |outbox_entry| {
+                self.store_entry_change(outbox_entry, |_| Ok(()), |_| {})
+            })?;
+            return Ok(());
+        };
+        let entry_kind = lock(&outbox_entry.meta).entry_kind;
+        match entry_kind {
+            OutboxEntryKind::NewFile { .. } => {
+                self.remove_entry_unlocked(outbox_entry.entry_number)
+            }
+            OutboxEntryKind::Deletion { .. } => Err(OutboxError::WrongState),
+            OutboxEntryKind::Edit => self.change_entry_unlocked(
+                &outbox_entry,
+                |_| Ok(()),
+                |outbox_meta| {
+                    outbox_meta.entry_kind = deletion_kind;
+                    outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
+                    outbox_meta.moved_from = None;
+                },
+            ),
+        }
+    }
+
+    /// Give the viewer's file at `path_names` the mode `new_unix_mode` and the
+    /// times `entry_times`. A file with no waiting edit gets one that starts from
+    /// `base_attributes` and changes no byte.
+    ///
+    /// # Errors
+    /// A log or a meta file that cannot be written.
+    pub(crate) fn set_file_attributes(
+        &self,
+        path_names: &[String],
+        base_attributes: &FileServiceAttributes,
+        new_unix_mode: Option<u32>,
+        entry_times: EntryTimes,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let append_times =
+            |log: &mut LogCommit<'_>| log.append_times(entry_times, &self.folder_path);
+        let set_mode = |outbox_meta: &mut OutboxMeta| {
+            outbox_meta.new_unix_mode = new_unix_mode.or(outbox_meta.new_unix_mode);
+            outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
+        };
+        match self.find_entry_by_path(path_names) {
+            Some(outbox_entry) => self.change_entry_unlocked(&outbox_entry, append_times, set_mode),
+            None => self
+                .add_entry_unlocked(
+                    OutboxMeta::from_base(path_names, OutboxEntryKind::Edit, base_attributes),
+                    |outbox_entry| self.store_entry_change(outbox_entry, append_times, set_mode),
+                )
+                .map(|_| ()),
+        }
+    }
+
+    /// Move the viewer's file at `from_path_names`, which has a waiting entry, to
+    /// `to_path_names` at `name_time_unix_ns`. `source_attributes` are the last
+    /// known attributes of desk's file at the old path. The caller reserved both
+    /// files.
+    ///
+    /// Where desk has no file at the new path, the entry becomes a `NewFile`.
+    /// Where it has `replaced_file`, the entry becomes an edit of that file that
+    /// replaces each byte. A file that desk has at the old path gets a
+    /// `Deletion`, which is stored first: an open of the outbox removes it while the
+    /// entry still has the old path.
+    ///
+    /// # Errors
+    /// [`OutboxError::NotFound`] with no entry at the old path, and a log or a
+    /// meta file that cannot be written. No file has another name then.
+    pub(crate) fn rename_file(
+        &self,
+        from_path_names: &[String],
+        to_path_names: &[String],
+        source_attributes: &FileServiceAttributes,
+        replaced_file: Option<&ReplacedFile<'_>>,
+        name_time_unix_ns: i64,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self
+            .find_entry_by_path(from_path_names)
+            .ok_or(OutboxError::NotFound)?;
+        let source_meta = lock(&outbox_entry.meta).clone();
+        let is_source_on_desk = source_meta.entry_kind == OutboxEntryKind::Edit;
+        let replaced_entry_number = self
+            .find_entry_by_path(to_path_names)
+            .map(|replaced_entry| replaced_entry.entry_number);
+        self.forget_moved_from(to_path_names)?;
+        let moved_from = if is_source_on_desk {
+            Some(MovedFile {
+                path_names: from_path_names.to_vec(),
+                attributes: source_attributes.clone(),
+            })
+        } else {
+            source_meta.moved_from.clone()
+        };
+        let entry_kind = match replaced_file {
+            Some(_) => OutboxEntryKind::Edit,
+            None => OutboxEntryKind::NewFile { name_time_unix_ns },
+        };
+        let mut entry_times = lock(&outbox_entry.log).get_entry_times();
+        let edit_modified_time = lock(&outbox_entry.log).find_modified_time();
+        if edit_modified_time.is_none() {
+            entry_times.modified_time = Some(EntryTime::UnixNanoseconds(
+                source_attributes.modified_time_unix_ns,
+            ));
+        }
+        let deletion_entry = if is_source_on_desk {
+            let deletion_meta = OutboxMeta {
+                entry_kind: OutboxEntryKind::Deletion { name_time_unix_ns },
+                new_unix_mode: None,
+                file_length_bytes: source_meta.base_file_length_bytes,
+                outbox_state: OutboxEntryState::WaitingToSend,
+                moved_from: None,
+                replaced_entry_number: None,
+                ..source_meta.clone()
+            };
+            let (deletion_entry, _) = self.store_new_entry(deletion_meta, |outbox_entry| {
+                self.store_entry_change(outbox_entry, |_| Ok(()), |_| {})
+            })?;
+            Some(deletion_entry)
+        } else {
+            None
+        };
+        let rename_result = self.change_entry_unlocked(
+            &outbox_entry,
+            |log| {
+                let Some(replaced_file) = replaced_file else {
+                    return Ok(());
+                };
+                self.append_uncovered_write(log, replaced_file.uncovered_write)?;
+                log.append_times(entry_times, &self.folder_path)
+            },
+            |outbox_meta| {
+                outbox_meta.path_names = to_path_names.to_vec();
+                outbox_meta.entry_kind = entry_kind;
+                outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
+                outbox_meta.moved_from = moved_from;
+                outbox_meta.replaced_entry_number = replaced_entry_number;
+                if let Some(replaced_file) = replaced_file {
+                    outbox_meta.new_unix_mode = source_meta.get_shown_mode();
+                    outbox_meta.base_version = replaced_file.file_version.to_string();
+                    outbox_meta.base_file_length_bytes = replaced_file.file_length_bytes;
+                    outbox_meta.base_unix_mode = replaced_file.unix_mode;
+                }
+            },
+        );
+        if let Some(deletion_entry) = deletion_entry {
+            let is_renamed = lock(&outbox_entry.meta).path_names == to_path_names;
+            if is_renamed {
+                self.index_entry(&deletion_entry);
+            } else {
+                deletion_entry.remove_files()?;
+            }
+        }
+        rename_result?;
+        match replaced_entry_number {
+            Some(replaced_entry_number) => self.remove_entry_unlocked(replaced_entry_number),
+            None => Ok(()),
+        }
+    }
+
+    /// Let each entry whose file desk has at `path_names` keep the bytes and the
+    /// modification time as its own alone. The caller holds `mutation_lock`.
+    fn forget_moved_from(&self, path_names: &[String]) -> Result<(), OutboxError> {
+        for outbox_entry in self.list_readable_entries() {
+            let is_holding_file = is_moved_from(&lock(&outbox_entry.meta), path_names);
+            if is_holding_file {
+                self.clear_moved_from_unlocked(&outbox_entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Let the claimed entry `entry_number` keep the bytes and the modification
+    /// time of the file that a rename moved to it as its own alone. Desk's file
+    /// at the old path goes by its `Deletion`.
+    pub(crate) fn clear_moved_from(&self, entry_number: u64) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        self.clear_moved_from_unlocked(&outbox_entry)
+    }
+
+    fn clear_moved_from_unlocked(
+        &self,
+        outbox_entry: &Arc<OutboxEntry>,
+    ) -> Result<(), OutboxError> {
+        let moved_from = lock(&outbox_entry.meta).moved_from.clone();
+        let edit_modified_time = lock(&outbox_entry.log).find_modified_time();
+        let kept_modified_time = match (edit_modified_time, moved_from) {
+            (None, Some(moved_file)) => Some(EntryTime::UnixNanoseconds(
+                moved_file.attributes.modified_time_unix_ns,
+            )),
+            _ => None,
+        };
+        self.change_entry_unlocked(
+            outbox_entry,
+            |log| {
+                log.append_times(
+                    EntryTimes {
+                        accessed_time: None,
+                        modified_time: kept_modified_time,
+                    },
+                    &self.folder_path,
+                )
+            },
+            |outbox_meta| outbox_meta.moved_from = None,
+        )
+    }
+
+    /// Record that desk has the file of the claimed entry `entry_number` at the
+    /// entry's path. The entry becomes an edit that starts from `base_version`
+    /// with `base_file_length_bytes` and `base_unix_mode`. The `Deletion` of the
+    /// path that a rename moved the file from goes first.
+    pub(crate) fn mark_file_on_desk(
+        &self,
+        entry_number: u64,
+        base_version: &str,
+        base_file_length_bytes: u64,
+        base_unix_mode: u32,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        self.remove_moved_deletion(&outbox_entry)?;
+        self.change_entry_unlocked(
+            &outbox_entry,
+            |_| Ok(()),
+            |outbox_meta| {
+                outbox_meta.entry_kind = OutboxEntryKind::Edit;
+                outbox_meta.moved_from = None;
+                outbox_meta.base_version = base_version.to_string();
+                outbox_meta.base_file_length_bytes = base_file_length_bytes;
+                outbox_meta.base_unix_mode = Some(base_unix_mode);
+            },
+        )
+    }
+
+    /// Remove the `Deletion` of the path that a rename moved the file of
+    /// `outbox_entry` from. Returns that path. The caller holds
+    /// `mutation_lock`.
+    fn remove_moved_deletion(
+        &self,
+        outbox_entry: &OutboxEntry,
+    ) -> Result<Option<Vec<String>>, OutboxError> {
+        let moved_from = lock(&outbox_entry.meta).moved_from.clone();
+        let Some(MovedFile { path_names, .. }) = moved_from else {
+            return Ok(None);
+        };
+        let Some(source_entry) = self.find_entry_by_path(&path_names) else {
+            return Ok(None);
+        };
+        if !lock(&source_entry.meta).is_deletion() {
+            return Ok(None);
+        }
+        self.remove_entry_unlocked(source_entry.entry_number)?;
+        Ok(Some(path_names))
+    }
+
+    /// Whether the `Deletion` at `path_names` waits for an entry that took its
+    /// file.
+    pub(crate) fn is_moved_away(&self, path_names: &[String]) -> bool {
+        self.list_readable_entries()
+            .iter()
+            .any(|outbox_entry| is_moved_from(&lock(&outbox_entry.meta), path_names))
+    }
+
+    /// What the waiting entries make of the name `path_names` on the viewer.
+    /// `None` for a name that they leave as desk has it.
+    pub(crate) fn find_waiting_name(&self, path_names: &[String]) -> Option<WaitingName> {
+        let outbox_entry = self.find_entry_by_path(path_names)?;
+        let waiting_name = lock(&outbox_entry.meta).find_waiting_name();
+        waiting_name
+    }
+
+    /// The file `path_names` as the entry that holds bytes for it started from
+    /// it. `None` without such an entry, and for an edit of a file that desk no
+    /// longer has. The length and the times of the edit are not in the
+    /// attributes.
+    pub(crate) fn describe_base_file(
+        &self,
+        path_names: &[String],
+    ) -> Option<FileServiceAttributes> {
+        let outbox_meta = self.entry_meta_for_path(path_names)?;
+        if let Some(WaitingName::File(attributes)) = outbox_meta.find_waiting_name() {
+            return Some(attributes);
+        }
+        if outbox_meta.outbox_state == OutboxEntryState::GoneFromDesk {
+            return None;
+        }
+        Some(FileServiceAttributes {
+            entry_kind: FileEntryKind::RegularFile,
+            file_length_bytes: outbox_meta.base_file_length_bytes,
+            unix_mode: outbox_meta.get_shown_mode().unwrap_or(0o600),
+            file_version: outbox_meta.base_version,
+            entry_identity_key: String::new(),
+            modified_time_unix_ns: 0,
+        })
+    }
+
+    /// The number and the metadata of the entry of the file `path_names`, of any
+    /// kind.
+    pub(crate) fn find_entry_meta(&self, path_names: &[String]) -> Option<(u64, OutboxMeta)> {
+        let outbox_entry = self.find_entry_by_path(path_names)?;
+        let outbox_meta = lock(&outbox_entry.meta).clone();
+        Some((outbox_entry.entry_number, outbox_meta))
+    }
+
+    /// The entry of each file in the folder `folder_path_names`, in name order.
+    fn list_entries_in(&self, folder_path_names: &[String]) -> Vec<Arc<OutboxEntry>> {
+        let index = lock(&self.index);
+        index
+            .number_by_path
+            .range(folder_path_names.to_vec()..)
+            .take_while(|(path_names, _)| path_names.starts_with(folder_path_names))
+            .filter(|(path_names, _)| path_names.len() == folder_path_names.len() + 1)
+            .filter_map(|(_, entry_number)| index.entries_by_number.get(entry_number).cloned())
+            .collect()
+    }
+
+    /// Every name in the folder `folder_path_names` that the waiting entries
+    /// change, in name order.
+    pub(crate) fn list_waiting_names_in(
+        &self,
+        folder_path_names: &[String],
+    ) -> Vec<(String, WaitingName)> {
+        self.list_entries_in(folder_path_names)
+            .iter()
+            .filter_map(|outbox_entry| {
+                let meta = lock(&outbox_entry.meta);
+                Some((meta.path_names.last()?.clone(), meta.find_waiting_name()?))
+            })
+            .collect()
+    }
+
+    /// When the viewer last changed a name in the folder `folder_path_names`, of
+    /// the changes that desk does not have, in nanoseconds since the Unix epoch.
+    pub(crate) fn find_last_name_time_in(&self, folder_path_names: &[String]) -> Option<i64> {
+        self.list_entries_in(folder_path_names)
+            .iter()
+            .filter_map(|outbox_entry| lock(&outbox_entry.meta).find_name_time())
+            .max()
+    }
+
+    /// Whether the entry of the file `path_names` changes a name, or holds the
+    /// bytes of a file that desk has under another name.
+    pub(crate) fn has_waiting_name(&self, path_names: &[String]) -> bool {
+        self.find_entry_by_path(path_names)
+            .is_some_and(|outbox_entry| {
+                let meta = lock(&outbox_entry.meta);
+                meta.entry_kind != OutboxEntryKind::Edit || meta.moved_from.is_some()
+            })
     }
 
     fn append_finished_write_to_entry(
@@ -651,27 +1450,30 @@ impl Outbox {
         finished_write: &FinishedWrite,
         outbox_state: OutboxEntryState,
     ) -> Result<u64, OutboxError> {
-        let mut log = lock(&outbox_entry.log);
-        let mut updated_meta = lock(&outbox_entry.meta).clone();
-        updated_meta.file_length_bytes = finished_write.file_length_bytes;
-        updated_meta.outbox_state = outbox_state;
-        log.commit_append(
+        let should_set_length =
+            lock(&outbox_entry.log).is_empty() || finished_write.has_new_content();
+        let base_file_length_bytes = lock(&outbox_entry.meta).base_file_length_bytes;
+        self.store_entry_change(
+            outbox_entry,
             |log| {
-                log.append_truncate(
-                    finished_write.file_length_bytes,
-                    updated_meta.base_file_length_bytes,
-                    &self.folder_path,
-                )?;
+                if should_set_length {
+                    log.append_truncate(
+                        finished_write.file_length_bytes,
+                        base_file_length_bytes,
+                        &self.folder_path,
+                    )?;
+                }
                 finished_write.snapshot.copy_into_write_log(
                     &finished_write.data_file,
                     log,
                     &self.folder_path,
                 )
             },
-            || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
-        )?;
-        *lock(&outbox_entry.meta) = updated_meta;
-        Ok(outbox_entry.revision.fetch_add(1, Ordering::SeqCst) + 1)
+            |outbox_meta| {
+                outbox_meta.file_length_bytes = finished_write.file_length_bytes;
+                outbox_meta.outbox_state = outbox_state;
+            },
+        )
     }
 
     /// Every readable outbox entry, ordered by entry number, plus the
@@ -709,7 +1511,6 @@ impl Outbox {
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
         let log = lock(&outbox_entry.log);
         let meta = lock(&outbox_entry.meta).clone();
-        let snapshot = log.snapshot();
         let data_file = log.try_clone_data_file()?;
         Ok(OutboxSnapshot {
             meta: meta.clone(),
@@ -719,8 +1520,8 @@ impl Outbox {
                 base_version: meta.base_version,
                 base_file_length_bytes: meta.base_file_length_bytes,
                 base_unix_mode: meta.base_unix_mode,
-                file_length_bytes: snapshot.file_length_bytes,
-                snapshot,
+                file_length_bytes: log.effective_file_length(meta.base_file_length_bytes),
+                snapshot: log.snapshot(),
                 data_file,
             },
         })
@@ -753,10 +1554,13 @@ impl Outbox {
         updated_meta.outbox_state = outbox_state;
         write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
+        outbox_entry
+            .is_refusal_reported
+            .store(false, Ordering::SeqCst);
         drop(meta);
         drop(outbox_claim);
         self.report_changed_entries(&[outbox_entry]);
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(true)
     }
 
@@ -788,27 +1592,28 @@ impl Outbox {
         *meta = updated_meta;
         drop(meta);
         self.report_changed_entries(&[outbox_entry]);
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(())
     }
 
-    /// Record a successful save. When no edit arrived during the send,
-    /// removes the entry and returns `true`. Otherwise moves the base
-    /// to `new_version`, keeps the entry waiting to send, and returns
-    /// `false`.
+    /// Record that desk has `saved_edit` of the entry `entry_number` at
+    /// `sent_revision`. When it has the whole edit and no edit arrived during the
+    /// send, removes the entry and returns `true`. Otherwise moves the base to
+    /// the saved file, keeps the entry waiting to send, and returns `false`. A
+    /// mode that desk does not have stays a change of the entry.
     pub(crate) fn finish_save(
         &self,
         entry_number: u64,
         sent_revision: u64,
-        sent_file_length_bytes: u64,
-        new_version: &str,
+        saved_edit: &SavedEdit<'_>,
     ) -> Result<bool, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        if outbox_entry.revision.load(Ordering::SeqCst) == sent_revision {
+        let is_sent_revision = outbox_entry.revision.load(Ordering::SeqCst) == sent_revision;
+        if is_sent_revision && saved_edit.is_mode_saved {
             self.remove_entry_unlocked(entry_number)?;
             return Ok(true);
         }
@@ -819,14 +1624,18 @@ impl Outbox {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let mut updated_meta = meta.clone();
-            updated_meta.base_version = new_version.to_string();
-            updated_meta.base_file_length_bytes = sent_file_length_bytes;
+            updated_meta.base_version = saved_edit.file_version.to_string();
+            updated_meta.base_file_length_bytes = saved_edit.file_length_bytes;
+            if saved_edit.is_mode_saved {
+                updated_meta.base_unix_mode =
+                    saved_edit.changed_unix_mode.or(updated_meta.base_unix_mode);
+            }
             updated_meta.outbox_state = OutboxEntryState::WaitingToSend;
             write_meta_file(&meta_file_path, &updated_meta)?;
             *meta = updated_meta;
         }
         self.report_changed_entries(&[outbox_entry]);
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(false)
     }
 
@@ -834,7 +1643,8 @@ impl Outbox {
     /// `new_base_attributes` on desk: add the ranges of `uncovered_write` to
     /// its log and mark it waiting to send. `uncovered_write` holds every range
     /// of the edit's file that the log does not cover, so the entry covers its
-    /// whole file afterwards. The caller holds the path guards.
+    /// whole file afterwards. The times of the edit stay. The caller holds the
+    /// path guards.
     ///
     /// # Errors
     /// [`OutboxError::NotFound`] for an unknown entry number, and a log or a
@@ -850,20 +1660,15 @@ impl Outbox {
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
         let previous_meta = lock(&outbox_entry.meta).clone();
         let updated_meta = OutboxMeta {
-            path_names: new_path_names.to_vec(),
-            base_version: new_base_attributes.file_version.clone(),
-            base_file_length_bytes: new_base_attributes.file_length_bytes,
-            base_unix_mode: Some(new_base_attributes.unix_mode),
+            new_unix_mode: previous_meta.new_unix_mode,
             file_length_bytes: previous_meta.file_length_bytes,
-            outbox_state: OutboxEntryState::WaitingToSend,
+            ..OutboxMeta::from_base(new_path_names, OutboxEntryKind::Edit, new_base_attributes)
         };
+        let entry_times = lock(&outbox_entry.log).get_entry_times();
         lock(&outbox_entry.log).commit_append(
             |log| {
-                uncovered_write.snapshot.copy_into_write_log(
-                    &uncovered_write.data_file,
-                    log,
-                    &self.folder_path,
-                )
+                self.append_uncovered_write(log, uncovered_write)?;
+                log.append_times(entry_times, &self.folder_path)
             },
             || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
         )?;
@@ -875,11 +1680,30 @@ impl Outbox {
             .insert(new_path_names.to_vec(), entry_number);
         drop(index);
         self.report_changed_entries(&[outbox_entry]);
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(())
     }
 
-    /// Mark every waiting entry as needing the person's choice.
+    /// Add the ranges of `uncovered_write`, which holds every range of a file that
+    /// `log` does not cover, and the length of that file. The log then gives the
+    /// same file over every base.
+    fn append_uncovered_write(
+        &self,
+        log: &mut LogCommit<'_>,
+        uncovered_write: &FinishedWrite,
+    ) -> Result<(), WriteLogError> {
+        uncovered_write.snapshot.copy_into_write_log(
+            &uncovered_write.data_file,
+            log,
+            &self.folder_path,
+        )?;
+        let file_length_bytes = uncovered_write.file_length_bytes;
+        log.append_truncate(file_length_bytes, file_length_bytes, &self.folder_path)
+    }
+
+    /// Mark every waiting entry as needing the person's choice. The choice about
+    /// a file that a rename moved holds for the `Deletion` of its old path too,
+    /// which stays waiting.
     pub(crate) fn mark_waiting_as_needing_choice(&self) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
@@ -892,21 +1716,19 @@ impl Outbox {
             .collect();
         for entry_number in entry_numbers {
             let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-            let meta_file_path = outbox_entry.meta_file_path.clone();
+            let mut updated_meta = lock(&outbox_entry.meta).clone();
+            let is_deletion_of_moved_file =
+                updated_meta.is_deletion() && self.is_moved_away(&updated_meta.path_names);
+            if updated_meta.outbox_state != OutboxEntryState::WaitingToSend
+                || is_deletion_of_moved_file
             {
-                let mut meta = outbox_entry
-                    .meta
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                if meta.outbox_state == OutboxEntryState::WaitingToSend {
-                    let mut updated_meta = meta.clone();
-                    updated_meta.outbox_state = OutboxEntryState::NeedsChoice;
-                    write_meta_file(&meta_file_path, &updated_meta)?;
-                    *meta = updated_meta;
-                }
+                continue;
             }
+            updated_meta.outbox_state = OutboxEntryState::NeedsChoice;
+            write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
+            *lock(&outbox_entry.meta) = updated_meta;
         }
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(())
     }
 
@@ -979,6 +1801,33 @@ impl Outbox {
         self.claim_end_counter.count_claim_end();
     }
 
+    /// Whether an entry under `path_names` waits to be sent. A `Deletion` that
+    /// waits for the entry that took its file does so while that entry waits to be
+    /// sent.
+    pub(crate) fn has_entry_to_send_under(&self, path_names: &[String]) -> bool {
+        let outbox_metas: Vec<OutboxMeta> = self
+            .list_readable_entries()
+            .iter()
+            .map(|outbox_entry| lock(&outbox_entry.meta).clone())
+            .collect();
+        let is_waiting =
+            |outbox_meta: &OutboxMeta| outbox_meta.outbox_state == OutboxEntryState::WaitingToSend;
+        outbox_metas
+            .iter()
+            .filter(|outbox_meta| {
+                outbox_meta.path_names.starts_with(path_names) && is_waiting(outbox_meta)
+            })
+            .any(|outbox_meta| {
+                outbox_metas
+                    .iter()
+                    .find(|holder_meta| {
+                        outbox_meta.is_deletion()
+                            && is_moved_from(holder_meta, &outbox_meta.path_names)
+                    })
+                    .is_none_or(is_waiting)
+            })
+    }
+
     /// The states of the entries under `path_names`.
     pub(crate) fn list_states_under(&self, path_names: &[String]) -> Vec<OutboxEntryState> {
         self.list_entries()
@@ -986,6 +1835,30 @@ impl Outbox {
             .filter(|outbox_entry| outbox_entry.path_names.starts_with(path_names))
             .map(|outbox_entry| outbox_entry.outbox_state)
             .collect()
+    }
+
+    /// The reason with which desk refused the edit of the file `path_names`.
+    /// `None` when no edit of the file stands in the state `Refused`.
+    pub(crate) fn find_refusal_reason(&self, path_names: &[String]) -> Option<SaveRefusalReason> {
+        match self.entry_meta_for_path(path_names)?.outbox_state {
+            OutboxEntryState::Refused { refusal_reason } => Some(refusal_reason),
+            _ => None,
+        }
+    }
+
+    /// [`find_refusal_reason`](Self::find_refusal_reason), once for each
+    /// refusal: a second call gives `None` until desk refuses the file again.
+    pub(crate) fn take_refusal_reason(&self, path_names: &[String]) -> Option<SaveRefusalReason> {
+        let outbox_entry = self.find_entry_by_path(path_names)?;
+        let OutboxEntryState::Refused { refusal_reason } =
+            lock(&outbox_entry.meta).outbox_state.clone()
+        else {
+            return None;
+        };
+        let is_already_reported = outbox_entry
+            .is_refusal_reported
+            .swap(true, Ordering::SeqCst);
+        (!is_already_reported).then_some(refusal_reason)
     }
 
     /// Whether the entry `entry_number` stands and took no save since
@@ -1015,48 +1888,75 @@ impl Outbox {
         self.wake_claim_waiters();
     }
 
-    /// Whether the last send of an entry under `path_names` failed.
+    /// Whether the last send of an entry failed whose file is under `path_names`
+    /// on the viewer or on desk.
     pub(crate) fn has_failed_send_under(&self, path_names: &[String]) -> bool {
         self.list_readable_entries().iter().any(|outbox_entry| {
             outbox_entry.has_failed_send.load(Ordering::SeqCst)
-                && lock(&outbox_entry.meta).path_names.starts_with(path_names)
+                && lock(&outbox_entry.meta).has_path_under(path_names)
         })
     }
 
-    /// Forget each failed send of an entry under `path_names`. Returns whether
-    /// there was one.
+    /// Forget each failed send that
+    /// [`has_failed_send_under`](Self::has_failed_send_under) finds. Returns
+    /// whether there was one.
     pub(crate) fn clear_failed_sends_under(&self, path_names: &[String]) -> bool {
         let mut has_cleared_failure = false;
         for outbox_entry in self.list_readable_entries() {
-            if lock(&outbox_entry.meta).path_names.starts_with(path_names) {
+            if lock(&outbox_entry.meta).has_path_under(path_names) {
                 has_cleared_failure |= outbox_entry.has_failed_send.swap(false, Ordering::SeqCst);
             }
         }
         has_cleared_failure
     }
 
-    /// Remove the entry that `outbox_claim` holds, and its files.
+    /// Remove the entry `entry_number`, which the caller reserved, and its files.
+    pub(crate) fn remove_reserved_entry(&self, entry_number: u64) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        self.remove_entry_unlocked(entry_number)
+    }
+
+    /// Remove the entry that `outbox_claim` holds, and its files, as
+    /// [`remove_entry`](Self::remove_entry) states.
     pub(crate) fn remove_claimed_entry(
         &self,
         outbox_claim: &OutboxClaim,
-    ) -> Result<(), OutboxError> {
+    ) -> Result<Option<Vec<String>>, OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
-        self.remove_entry_unlocked(outbox_claim.outbox_entry.entry_number)
+        let moved_path_names = self.remove_moved_deletion(&outbox_claim.outbox_entry)?;
+        self.remove_entry_unlocked(outbox_claim.outbox_entry.entry_number)?;
+        Ok(moved_path_names)
     }
 
-    /// Remove one entry and its files. Returns [`OutboxError::Sending`]
-    /// while a send claim or reservation holds the entry.
-    pub(crate) fn remove_entry(&self, entry_number: u64) -> Result<(), OutboxError> {
+    /// Remove one entry and its files. When a rename moved its file here from a
+    /// path where desk still has it, the `Deletion` of that path goes first, and
+    /// the path is returned. When the entry is a `Deletion` itself, the entry that
+    /// took its file keeps the bytes as its own.
+    ///
+    /// # Errors
+    /// [`OutboxError::Sending`] while a send claim or reservation holds the
+    /// entry.
+    pub(crate) fn remove_entry(
+        &self,
+        entry_number: u64,
+    ) -> Result<Option<Vec<String>>, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let mut moved_path_names = None;
         if let Some(outbox_entry) = self.find_entry(entry_number) {
             if outbox_entry.is_claimed.load(Ordering::SeqCst) {
                 return Err(OutboxError::Sending);
             }
+            moved_path_names = self.remove_moved_deletion(&outbox_entry)?;
+            let outbox_meta = lock(&outbox_entry.meta).clone();
+            if outbox_meta.is_deletion() {
+                self.forget_moved_from(&outbox_meta.path_names)?;
+            }
         }
-        self.remove_entry_unlocked(entry_number)
+        self.remove_entry_unlocked(entry_number)?;
+        Ok(moved_path_names)
     }
 
     /// Reserve the outbox entry of the file `path_names` against sends. Returns
@@ -1065,7 +1965,7 @@ impl Outbox {
         &self,
         path_names: &[String],
     ) -> Result<OutboxSubtreeReservation, OutboxError> {
-        self.reserve_entries(|entry_path_names| entry_path_names == path_names)
+        self.reserve_entries(|outbox_meta| outbox_meta.path_names == path_names)
     }
 
     /// Give the edit of the file `path_names` the new version and mode of
@@ -1090,7 +1990,7 @@ impl Outbox {
             *meta = updated_meta;
             drop(meta);
             self.report_changed_entries(&[outbox_entry]);
-            sync_directory(&self.folder_path)?;
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
         }
         Ok(())
     }
@@ -1102,25 +2002,27 @@ impl Outbox {
         &self,
         path_names: &[String],
     ) -> Result<OutboxSubtreeReservation, OutboxError> {
-        self.reserve_entries(|entry_path_names| entry_path_names.starts_with(path_names))
+        self.reserve_entries(|outbox_meta| outbox_meta.path_names.starts_with(path_names))
     }
 
-    /// Reserve every outbox entry under `from_path_names` or
-    /// `to_path_names` against sends. Returns [`OutboxError::Sending`]
+    /// Reserve every outbox entry under `from_path_names` or `to_path_names`,
+    /// and each entry whose file desk has under `from_path_names`, against sends.
+    /// Returns [`OutboxError::Sending`]
     /// when an affected entry already has a claim or reservation.
     pub(crate) fn reserve_rename(
         &self,
         from_path_names: &[String],
         to_path_names: &[String],
     ) -> Result<OutboxSubtreeReservation, OutboxError> {
-        self.reserve_entries(|entry_path_names| {
-            entry_path_names.starts_with(from_path_names)
-                || entry_path_names.starts_with(to_path_names)
+        self.reserve_entries(|outbox_meta| {
+            outbox_meta.has_path_under(from_path_names)
+                || outbox_meta.path_names.starts_with(to_path_names)
         })
     }
 
-    /// Move every entry under `from_path_names` to `to_path_names`, and
-    /// remove the entries `replaced_entry_numbers`. The entry of
+    /// Move every entry under `from_path_names` to `to_path_names`, with the
+    /// paths there that a rename moved files from, and remove the entries
+    /// `replaced_entry_numbers`. The entry of
     /// `from_path_names` itself takes `base_replacement` when it started from
     /// its replaced version, and keeps its base otherwise. `reservation`
     /// ends with this method.
@@ -1138,17 +2040,13 @@ impl Outbox {
             .unwrap_or_else(|poison| poison.into_inner());
         let mut moved_entries = Vec::new();
         for outbox_entry in self.list_readable_entries() {
-            let path_names = outbox_entry
-                .meta
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .path_names
-                .clone();
-            if path_names.starts_with(from_path_names) {
-                let new_path_names =
-                    super::map_path_under(&path_names, from_path_names, to_path_names);
-                moved_entries.push((outbox_entry, path_names, new_path_names));
+            let outbox_meta = lock(&outbox_entry.meta).clone();
+            if !outbox_meta.has_path_under(from_path_names) {
+                continue;
             }
+            let new_path_names =
+                super::map_path_under(&outbox_meta.path_names, from_path_names, to_path_names);
+            moved_entries.push((outbox_entry, outbox_meta.path_names, new_path_names));
         }
         if moved_entries.is_empty() && replaced_entry_numbers.is_empty() {
             return Ok(());
@@ -1166,6 +2064,13 @@ impl Outbox {
                 let mut meta = lock(&outbox_entry.meta);
                 let mut updated_meta = meta.clone();
                 updated_meta.path_names = new_path_names.clone();
+                if let Some(moved_file) = &mut updated_meta.moved_from {
+                    moved_file.path_names = super::map_path_under(
+                        &moved_file.path_names,
+                        from_path_names,
+                        to_path_names,
+                    );
+                }
                 if old_path_names == from_path_names
                     && updated_meta.base_version == base_replacement.replaced_version
                 {
@@ -1185,7 +2090,8 @@ impl Outbox {
                 Ok(())
             },
         );
-        let sync_result = rename_result.and_then(|()| sync_directory(&self.folder_path));
+        let sync_result =
+            rename_result.and_then(|()| sync_directory(&self.folder_path, SyncStrength::Durable));
         drop(reservation);
         self.report_changed_entries(&renamed_entries);
         Ok(sync_result?)
@@ -1208,7 +2114,7 @@ impl Outbox {
 
     fn reserve_entries(
         &self,
-        path_matches: impl Fn(&[String]) -> bool,
+        is_reserved: impl Fn(&OutboxMeta) -> bool,
     ) -> Result<OutboxSubtreeReservation, OutboxError> {
         let _mutation_guard = self
             .mutation_lock
@@ -1222,16 +2128,8 @@ impl Outbox {
             index
                 .entries_by_number
                 .values()
-                .filter_map(|outbox_entry| {
-                    let matches = path_matches(
-                        &outbox_entry
-                            .meta
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .path_names,
-                    );
-                    matches.then(|| Arc::clone(outbox_entry))
-                })
+                .filter(|outbox_entry| is_reserved(&lock(&outbox_entry.meta)))
+                .cloned()
                 .collect()
         };
         if matching_entries
@@ -1251,12 +2149,13 @@ impl Outbox {
 
     fn remove_entry_unlocked(&self, entry_number: u64) -> Result<(), OutboxError> {
         if let Some(outbox_entry) = self.find_entry(entry_number) {
-            remove_file_if_present(&outbox_entry.meta_file_path)?;
-            remove_file_if_present(&outbox_entry.data_file_path)?;
-            sync_directory(&self.folder_path)?;
+            outbox_entry.remove_files()?;
+            sync_directory(&self.folder_path, SyncStrength::Durable)?;
             let meta = lock(&outbox_entry.meta);
             let mut index = lock(&self.index);
-            index.number_by_path.remove(&meta.path_names);
+            if index.number_by_path.get(&meta.path_names) == Some(&entry_number) {
+                index.number_by_path.remove(&meta.path_names);
+            }
             index.entries_by_number.remove(&entry_number);
             drop(index);
             drop(meta);
@@ -1274,7 +2173,7 @@ impl Outbox {
         }
         remove_file_if_present(&self.folder_path.join(format!("{entry_number}.meta")))?;
         remove_file_if_present(&self.folder_path.join(format!("{entry_number}.data")))?;
-        sync_directory(&self.folder_path)?;
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
         self.unreadable_entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1285,14 +2184,14 @@ impl Outbox {
 
     /// Whether the entry for `path_names` started from `file_version`.
     pub(crate) fn is_base_version(&self, path_names: &[String], file_version: &str) -> bool {
-        self.find_entry_by_path(path_names)
+        self.find_edit_by_path(path_names)
             .is_some_and(|outbox_entry| lock(&outbox_entry.meta).base_version == file_version)
     }
 
-    /// The metadata of the outbox entry for `path_names`, when one
-    /// exists.
+    /// The metadata of the outbox entry that holds bytes for the file
+    /// `path_names`, when one exists.
     pub(crate) fn entry_meta_for_path(&self, path_names: &[String]) -> Option<OutboxMeta> {
-        let outbox_entry = self.find_entry_by_path(path_names)?;
+        let outbox_entry = self.find_edit_by_path(path_names)?;
         let meta = outbox_entry
             .meta
             .lock()
@@ -1325,6 +2224,14 @@ impl Outbox {
         );
     }
 
+    /// The modification time that the outbox entry for `path_names` gives its
+    /// file ([`WriteLog::find_modified_time`]).
+    pub(crate) fn find_modified_time(&self, path_names: &[String]) -> Option<i64> {
+        let outbox_entry = self.find_entry_by_path(path_names)?;
+        let modified_time = lock(&outbox_entry.log).find_modified_time();
+        modified_time
+    }
+
     /// Overlay outbox bytes for `path_names` onto `output_slice`.
     pub(crate) fn overlay_into(
         &self,
@@ -1342,6 +2249,15 @@ impl Outbox {
             .unwrap_or_else(|poison| poison.into_inner());
         log.overlay_into(start_offset_byte_count, end_offset_byte_count, output_slice)
     }
+}
+
+/// Whether a rename on the viewer moved the file of `outbox_meta` from
+/// `path_names`, where desk still has it.
+fn is_moved_from(outbox_meta: &OutboxMeta, path_names: &[String]) -> bool {
+    outbox_meta
+        .moved_from
+        .as_ref()
+        .is_some_and(|moved_file| moved_file.path_names == path_names)
 }
 
 /// A random number for the first revision of each entry of one open outbox.
@@ -1362,6 +2278,7 @@ fn unreadable_summary(
         entry_number,
         revision: 0,
         path_names,
+        entry_kind: OutboxEntryKind::Edit,
         base_version: String::new(),
         file_length_bytes: 0,
         outbox_state: OutboxEntryState::Unreadable { reason_text },

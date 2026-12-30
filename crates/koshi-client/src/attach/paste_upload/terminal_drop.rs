@@ -22,7 +22,6 @@ use base64::Engine;
 use koshi_core::notification::NotificationSeverity;
 use koshi_core::text::sanitize_reported_text;
 use koshi_input::host::DragAndDropMessage;
-use koshi_ipc::protocol::IpcRequestKind;
 use koshi_renderer::snapshot::MouseFrame;
 
 use super::{PasteSource, PasteUpload};
@@ -343,9 +342,9 @@ impl Uplink {
             );
             return;
         };
-        if self.paste_upload.is_holding_input() {
+        if self.paste_upload.is_holding_input() || !self.is_linked {
             self.paste_upload.queue_drop_end(DropOperation::Copied);
-            self.hold_upload_input(
+            self.send_held_input(
                 client,
                 HeldInput::Paste {
                     pasted_text,
@@ -365,15 +364,16 @@ impl Uplink {
         );
     }
 
-    /// Send `pasted_text` as a paste, held while a flow holds input.
+    /// Send `pasted_text` as a paste, held while a flow holds input and while no
+    /// link stands.
     fn send_dropped_text(
         &mut self,
         client: &mut Client,
         pasted_text: String,
         painted_input_pane_moved_by_others_count: u64,
     ) {
-        if self.paste_upload.is_holding_input() {
-            self.hold_upload_input(
+        if self.paste_upload.is_holding_input() || !self.is_linked {
+            self.send_held_input(
                 client,
                 HeldInput::Paste {
                     pasted_text,
@@ -382,11 +382,11 @@ impl Uplink {
             );
             return;
         }
-        self.send_request(IpcRequestKind::Paste {
+        self.send_pane_paste(
+            client,
             pasted_text,
             painted_input_pane_moved_by_others_count,
-            input_sequence: None,
-        });
+        );
     }
 }
 

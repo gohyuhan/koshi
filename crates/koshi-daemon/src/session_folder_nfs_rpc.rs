@@ -7,14 +7,18 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use koshi_ipc::file_service::{
-    CreatedLinkTarget, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
+    CreatedLinkTarget, EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes,
+    FileServiceRefusal,
 };
 
 use crate::session_folder::running_changes::run_without_change_wait;
-use crate::session_folder::{FoundEntry, SessionFolder, SessionFolderError, ROOT_ENTRY_ID};
+use crate::session_folder::write_log::compute_unix_nanoseconds;
+use crate::session_folder::{
+    FoundEntry, SaveRefusalReason, SessionFolder, SessionFolderError, ROOT_ENTRY_ID,
+};
 use crate::session_folder_change_threads::ChangeThreads;
 
 const RPC_VERSION: u32 = 2;
@@ -54,8 +58,20 @@ const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
 const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_NOT_SYNC: u32 = 10002;
-const NFS3ERR_NOTSUPP: u32 = 10004;
 const NFS3ERR_JUKEBOX: u32 = 10008;
+/// The macOS error number `ENOTSUP`, "Operation not supported". The macOS NFS
+/// client gives an app a status below 1000 as its error number. It gives
+/// `EIO` for the status `NFS3ERR_NOTSUPP` (10004).
+const MACOS_ENOTSUP: u32 = 45;
+/// The macOS error number `EHOSTDOWN`, "Host is down".
+const MACOS_EHOSTDOWN: u32 = 64;
+
+const ACCESS3_READ: u32 = 0x01;
+const ACCESS3_LOOKUP: u32 = 0x02;
+const ACCESS3_MODIFY: u32 = 0x04;
+const ACCESS3_EXTEND: u32 = 0x08;
+const ACCESS3_DELETE: u32 = 0x10;
+const ACCESS3_EXECUTE: u32 = 0x20;
 
 pub(crate) const MAX_RECORD_BYTE_COUNT: usize = 4 * 1024 * 1024;
 const FILE_HANDLE_BYTES: usize = 8;
@@ -234,10 +250,26 @@ fn lock_replay_marks(shared: &SharedServer) -> MutexGuard<'_, Vec<StoredReplayMa
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn nfs_time_pair(modified_time_unix_ns: u64) -> (u32, u32) {
+/// The seconds and the nanoseconds that NFSv3 carries for a time. A time before
+/// 1970 gives 0 and 0, and one after 2106 gives the last second it can carry.
+fn nfs_time_pair(modified_time_unix_ns: i64) -> (u32, u32) {
+    let Ok(modified_time_unix_ns) = u64::try_from(modified_time_unix_ns) else {
+        return (0, 0);
+    };
     let seconds = u32::try_from(modified_time_unix_ns / 1_000_000_000).unwrap_or(u32::MAX);
     let nanoseconds = (modified_time_unix_ns % 1_000_000_000) as u32;
     (seconds, nanoseconds)
+}
+
+/// The time that the system's NFS client asks for with the low 32 bits
+/// `low_seconds` of its second count: of the times with these bits, the one
+/// nearest to `now_unix_seconds`.
+///
+/// Example: in 2026, `0xffff_ffff` is one second before 1970, and
+/// `0x8000_0000` is in 2038.
+fn resolve_requested_seconds(low_seconds: u32, now_unix_seconds: i64) -> i64 {
+    let distance_from_now = low_seconds.wrapping_sub(now_unix_seconds as u32) as i32;
+    now_unix_seconds + i64::from(distance_from_now)
 }
 
 pub(crate) fn load_or_create_write_verifier(state_folder_path: &Path) -> u64 {
@@ -275,8 +307,8 @@ pub(crate) fn is_change_call(record_bytes: &[u8]) -> bool {
 }
 
 /// The reply to one request record, or `None` for a record that gets no reply:
-/// one that is no request, or that names no account. A rename, a delete and a
-/// mode change wait for the send of an edit for `send_wait_limit` at most, then
+/// one that is no request, or that names no account. A rename, a delete, a
+/// mode change and a time change wait for the send of an edit for `send_wait_limit` at most, then
 /// answer [`NFS3ERR_JUKEBOX`]. So does a request that has to wait for a change
 /// while no change thread is free.
 ///
@@ -519,13 +551,12 @@ fn handle_nfs_call(
             }
             let new_unix_mode = sattr.mode.filter(|_| mode_request.is_none());
             let new_size = sattr.size.filter(|_| size_request.is_none());
-            let has_time_change =
-                sattr.atime != TimeSetting::DontChange || sattr.mtime != TimeSetting::DontChange;
+            let entry_times = sattr.entry_times();
             let is_replayed_call = (mode_request.is_some() || size_request.is_some())
                 && new_unix_mode.is_none()
                 && new_size.is_none()
-                && !has_time_change
-                && !sattr.has_unsupported_attribute();
+                && entry_times.is_empty()
+                && !sattr.has_other_owner();
             if is_replayed_call {
                 write_changed_attributes(&mut writer, folder, entry_id, None);
                 return Some(writer.into_bytes());
@@ -546,29 +577,29 @@ fn handle_nfs_call(
                     return Some(writer.into_bytes());
                 }
             }
-            if sattr.has_unsupported_attribute() {
-                writer.write_u32(NFS3ERR_NOTSUPP);
+            if sattr.has_other_owner() {
+                writer.write_u32(NFS3ERR_PERM);
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
             }
-            if has_time_change {
-                writer.write_u32(NFS3ERR_NOTSUPP);
+            let set_attributes = |unix_mode: Option<u32>, entry_times: EntryTimes| {
+                if unix_mode.is_none() && entry_times.is_empty() {
+                    return Ok(());
+                }
+                folder
+                    .set_attributes(entry_id, unix_mode, entry_times, send_wait_limit)
+                    .map(|_| ())
+            };
+            let set_result = set_attributes(new_unix_mode, EntryTimes::default())
+                .and_then(|()| {
+                    new_size.map_or(Ok(()), |new_size| folder.truncate_file(entry_id, new_size))
+                })
+                .and_then(|()| set_attributes(None, entry_times))
+                .and_then(|()| folder.finish_file_when_quiet(entry_id));
+            if let Err(folder_error) = set_result {
+                writer.write_u32(session_folder_error_status(&folder_error));
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
-            }
-            if let Some(unix_mode) = new_unix_mode {
-                if let Err(error) = folder.set_unix_mode(entry_id, unix_mode, send_wait_limit) {
-                    writer.write_u32(session_folder_error_status(&error));
-                    writer.write_wcc(Some(&before_attributes), None);
-                    return Some(writer.into_bytes());
-                }
-            }
-            if let Some(new_size) = new_size {
-                if let Err(error) = folder.truncate_file(entry_id, new_size) {
-                    writer.write_u32(session_folder_error_status(&error));
-                    writer.write_wcc(Some(&before_attributes), None);
-                    return Some(writer.into_bytes());
-                }
             }
             write_changed_attributes(&mut writer, folder, entry_id, Some(&before_attributes));
             Some(writer.into_bytes())
@@ -635,8 +666,8 @@ fn handle_nfs_call(
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     return Some(writer.into_bytes());
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     return Some(writer.into_bytes());
                 }
@@ -678,8 +709,8 @@ fn handle_nfs_call(
                     writer.write_bool(eof);
                     writer.write_opaque(&output_bytes);
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                 }
             }
@@ -699,7 +730,7 @@ fn handle_nfs_call(
                 return Some(writer.into_bytes());
             }
             let write_result = if stable_how == 0 {
-                folder.write_file_range(entry_id, offset, &data_bytes)
+                folder.write_file_range_and_report_refusal(entry_id, offset, &data_bytes)
             } else {
                 folder.write_and_sync_file_range(entry_id, offset, &data_bytes)
             };
@@ -715,8 +746,8 @@ fn handle_nfs_call(
                     writer.write_u32(stable_how);
                     writer.write_u64(shared.write_verifier);
                 }
-                Err(error) => {
-                    let status = session_folder_error_status(&error);
+                Err(folder_error) => {
+                    let status = session_folder_error_status(&folder_error);
                     writer.write_u32(status);
                     writer.write_wcc(before_attributes.as_ref(), None);
                 }
@@ -803,35 +834,11 @@ fn handle_nfs_call(
                 },
                 _ => return None,
             }
-            if let Some(mut found) = reused_entry {
-                if create_how == 0 {
-                    if let Some(new_size) = sattr.size {
-                        if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
-                            write_create_failure(
-                                &mut writer,
-                                session_folder_error_status(&error),
-                                parent_before.as_ref(),
-                            );
-                            return Some(writer.into_bytes());
-                        }
-                        found.attributes.file_length_bytes = new_size;
-                    }
-                }
-                write_create_success(
-                    &mut writer,
-                    folder,
-                    parent_entry_id,
-                    parent_before.as_ref(),
-                    found.entry_id,
-                    &found.attributes,
-                );
-                return Some(writer.into_bytes());
-            }
-            let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
-            match create_result {
-                Ok(mut found) => {
-                    if create_how == 2 {
-                        let verifier = exclusive_verifier.unwrap_or(0);
+            let create_result = match reused_entry {
+                Some(found) => Ok(found),
+                None => {
+                    let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
+                    if let (Ok(found), Some(verifier)) = (&create_result, exclusive_verifier) {
                         if folder
                             .store_exclusive_create_verifier(found.entry_id, verifier)
                             .is_err()
@@ -840,34 +847,18 @@ fn handle_nfs_call(
                             return Some(writer.into_bytes());
                         }
                     }
-                    if let Some(new_size) = sattr.size {
-                        if let Err(error) = folder.truncate_file(found.entry_id, new_size) {
-                            write_create_failure(
-                                &mut writer,
-                                session_folder_error_status(&error),
-                                parent_before.as_ref(),
-                            );
-                            return Some(writer.into_bytes());
-                        }
-                        found.attributes.file_length_bytes = new_size;
-                    }
-                    write_create_success(
-                        &mut writer,
-                        folder,
-                        parent_entry_id,
-                        parent_before.as_ref(),
-                        found.entry_id,
-                        &found.attributes,
-                    );
+                    create_result
                 }
-                Err(error) => {
-                    write_create_failure(
-                        &mut writer,
-                        session_folder_error_status(&error),
-                        parent_before.as_ref(),
-                    );
-                }
-            }
+            };
+            let create_result = create_result
+                .and_then(|found| set_created_attributes(folder, found, &sattr, send_wait_limit));
+            write_create_reply(
+                &mut writer,
+                folder,
+                parent_entry_id,
+                parent_before.as_ref(),
+                create_result,
+            );
             Some(writer.into_bytes())
         }
         9 => {
@@ -877,28 +868,22 @@ fn handle_nfs_call(
             let unix_mode = sattr.mode.unwrap_or(0o755);
             let mut writer = XdrWriter::new();
             let parent_before = read_optional_attributes(folder, parent_entry_id);
-            let create_result = folder.create_folder(parent_entry_id, &entry_name, unix_mode);
-            match create_result {
-                Ok(found) => write_create_success(
-                    &mut writer,
-                    folder,
-                    parent_entry_id,
-                    parent_before.as_ref(),
-                    found.entry_id,
-                    &found.attributes,
-                ),
-                Err(error) => write_create_failure(
-                    &mut writer,
-                    session_folder_error_status(&error),
-                    parent_before.as_ref(),
-                ),
-            }
+            let create_result = folder
+                .create_folder(parent_entry_id, &entry_name, unix_mode)
+                .and_then(|found| set_created_attributes(folder, found, &sattr, send_wait_limit));
+            write_create_reply(
+                &mut writer,
+                folder,
+                parent_entry_id,
+                parent_before.as_ref(),
+                create_result,
+            );
             Some(writer.into_bytes())
         }
         10 => {
             let parent_entry_id = reader.read_fh().ok()?;
             let entry_name = reader.read_string().ok()?;
-            let _sattr = reader.read_sattr3().ok()?;
+            let sattr = reader.read_sattr3().ok()?;
             let target_text = reader.read_string().ok()?;
             let link_target = if let Some(absolute_target) = target_text.strip_prefix('/') {
                 CreatedLinkTarget::SessionMachinePath {
@@ -911,22 +896,16 @@ fn handle_nfs_call(
             };
             let mut writer = XdrWriter::new();
             let parent_before = read_optional_attributes(folder, parent_entry_id);
-            let create_result = folder.create_link(parent_entry_id, &entry_name, &link_target);
-            match create_result {
-                Ok(found) => write_create_success(
-                    &mut writer,
-                    folder,
-                    parent_entry_id,
-                    parent_before.as_ref(),
-                    found.entry_id,
-                    &found.attributes,
-                ),
-                Err(error) => write_create_failure(
-                    &mut writer,
-                    session_folder_error_status(&error),
-                    parent_before.as_ref(),
-                ),
-            }
+            let create_result = folder
+                .create_link(parent_entry_id, &entry_name, &link_target)
+                .and_then(|found| set_created_attributes(folder, found, &sattr, send_wait_limit));
+            write_create_reply(
+                &mut writer,
+                folder,
+                parent_entry_id,
+                parent_before.as_ref(),
+                create_result,
+            );
             Some(writer.into_bytes())
         }
         12 | 13 => {
@@ -951,8 +930,8 @@ fn handle_nfs_call(
                         parent_entry_id,
                         before_attributes.as_ref(),
                     ),
-                    Err(error) => {
-                        writer.write_u32(session_folder_error_status(&error));
+                    Err(folder_error) => {
+                        writer.write_u32(session_folder_error_status(&folder_error));
                         writer.write_wcc(before_attributes.as_ref(), None);
                     }
                 },
@@ -1011,8 +990,8 @@ fn handle_nfs_call(
                                     .map(|attributes| (new_parent_entry_id, attributes)),
                             );
                         }
-                        Err(error) => {
-                            writer.write_u32(session_folder_error_status(&error));
+                        Err(folder_error) => {
+                            writer.write_u32(session_folder_error_status(&folder_error));
                             writer.write_wcc(old_before.as_ref(), None);
                             writer.write_wcc(new_before.as_ref(), None);
                         }
@@ -1033,7 +1012,7 @@ fn handle_nfs_call(
             let mut writer = XdrWriter::new();
             let file_attributes = read_optional_attributes(folder, file_entry_id);
             let parent_before = read_optional_attributes(folder, parent_entry_id);
-            writer.write_u32(NFS3ERR_NOTSUPP);
+            writer.write_u32(MACOS_ENOTSUP);
             writer.write_post_op_attr(file_entry_id, file_attributes.as_ref());
             writer.write_wcc(parent_before.as_ref(), None);
             Some(writer.into_bytes())
@@ -1055,8 +1034,8 @@ fn handle_nfs_call(
             };
             let listing = match folder.list_folder(folder_entry_id) {
                 Ok(listing) => listing,
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
                     return Some(writer.into_bytes());
                 }
@@ -1068,8 +1047,8 @@ fn handle_nfs_call(
                 .collect();
             let entry_ids = match folder.assign_listed_entry_ids(folder_entry_id, &entry_names) {
                 Ok(entry_ids) => entry_ids,
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
                     return Some(writer.into_bytes());
                 }
@@ -1193,8 +1172,8 @@ fn handle_nfs_call(
                     write_changed_attributes(&mut writer, folder, entry_id, None);
                     writer.write_u64(shared.write_verifier);
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_wcc(None, None);
                 }
             }
@@ -1204,18 +1183,51 @@ fn handle_nfs_call(
     }
 }
 
-fn write_create_success(
+/// Give the entry `found` the length and the times that its create call asks
+/// for. An entry that the call gives neither keeps the attributes of `found`.
+fn set_created_attributes(
+    folder: &SessionFolder,
+    mut found: FoundEntry,
+    sattr: &Sattr3,
+    send_wait_limit: Option<Duration>,
+) -> Result<FoundEntry, SessionFolderError> {
+    if found.attributes.entry_kind == FileEntryKind::RegularFile {
+        if let Some(new_size) = sattr.size {
+            folder.truncate_file(found.entry_id, new_size)?;
+            folder.finish_file_when_quiet(found.entry_id)?;
+            found.attributes.file_length_bytes = new_size;
+        }
+    }
+    let entry_times = sattr.entry_times();
+    if !entry_times.is_empty() {
+        found.attributes =
+            folder.set_attributes(found.entry_id, None, entry_times, send_wait_limit)?;
+    }
+    Ok(found)
+}
+
+fn write_create_reply(
     writer: &mut XdrWriter,
     folder: &SessionFolder,
     parent_entry_id: u64,
     parent_before: Option<&FileServiceAttributes>,
-    entry_id: u64,
-    child_attributes: &FileServiceAttributes,
+    create_result: Result<FoundEntry, SessionFolderError>,
 ) {
+    let found = match create_result {
+        Ok(found) => found,
+        Err(folder_error) => {
+            write_create_failure(
+                writer,
+                session_folder_error_status(&folder_error),
+                parent_before,
+            );
+            return;
+        }
+    };
     let parent_after = read_optional_attributes(folder, parent_entry_id);
     writer.write_u32(NFS3_OK);
-    writer.write_post_op_fh(Some(entry_id));
-    writer.write_post_op_attr(entry_id, Some(child_attributes));
+    writer.write_post_op_fh(Some(found.entry_id));
+    writer.write_post_op_attr(found.entry_id, Some(&found.attributes));
     writer.write_wcc(
         parent_before,
         parent_after
@@ -1236,7 +1248,7 @@ fn write_create_failure(
 fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceAttributes, u32> {
     folder
         .read_entry_attributes(entry_id)
-        .map_err(|error| session_folder_error_status(&error))
+        .map_err(|folder_error| session_folder_error_status(&folder_error))
 }
 
 /// The attributes of `entry_id` that a reply can leave out. This read waits for
@@ -1311,11 +1323,11 @@ fn lookup_child(
     }
     folder
         .lookup_entry(parent_entry_id, entry_name)
-        .map_err(|error| session_folder_error_status(&error))
+        .map_err(|folder_error| session_folder_error_status(&folder_error))
 }
 
-fn session_folder_error_status(error: &SessionFolderError) -> u32 {
-    match error {
+fn session_folder_error_status(folder_error: &SessionFolderError) -> u32 {
+    match folder_error {
         SessionFolderError::Refused(refusal) => refusal_status(refusal),
         SessionFolderError::StaleEntryId => NFS3ERR_STALE,
         SessionFolderError::NoCertificateFingerprint
@@ -1328,8 +1340,14 @@ fn session_folder_error_status(error: &SessionFolderError) -> u32 {
         | SessionFolderError::EditInUse
         | SessionFolderError::EditIncomplete
         | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,
+        SessionFolderError::SaveRefused { refusal_reason } => match refusal_reason {
+            SaveRefusalReason::NoWriteAccess | SaveRefusalReason::PermissionDenied => NFS3ERR_ACCES,
+            SaveRefusalReason::ReadOnlyFileSystem => NFS3ERR_ROFS,
+            SaveRefusalReason::NoSpace => NFS3ERR_NOSPC,
+            _ => NFS3ERR_IO,
+        },
         SessionFolderError::OutboxEntrySending => NFS3ERR_JUKEBOX,
-        SessionFolderError::Unreachable => NFS3ERR_IO,
+        SessionFolderError::Unreachable => MACOS_EHOSTDOWN,
         SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
         SessionFolderError::NoSpaceOnViewerDisk => NFS3ERR_NOSPC,
     }
@@ -1346,7 +1364,7 @@ fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
         FileServiceRefusal::Exists => NFS3ERR_EXIST,
         FileServiceRefusal::NotEmpty => NFS3ERR_NOTEMPTY,
         FileServiceRefusal::CrossDevice => NFS3ERR_XDEV,
-        FileServiceRefusal::RenameUnsupportedByFileSystem => NFS3ERR_NOTSUPP,
+        FileServiceRefusal::RenameUnsupportedByFileSystem => MACOS_ENOTSUP,
         FileServiceRefusal::NotWritable { reason } => match reason {
             koshi_ipc::file_service::NotWritableReason::NoWriteAccess => NFS3ERR_ACCES,
             koshi_ipc::file_service::NotWritableReason::ReadOnlyFileSystem => NFS3ERR_ROFS,
@@ -1361,13 +1379,27 @@ fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
     }
 }
 
+/// The `ACCESS` bits that the owner bits of `attributes` give. The folder of a
+/// file decides whether the file can be deleted, so a file always gives
+/// `DELETE`.
 fn allowed_access_bits(attributes: &FileServiceAttributes) -> u32 {
-    let mut allowed = 1 | 4 | 8 | 16;
-    if attributes.entry_kind == FileEntryKind::Directory {
-        allowed |= 2;
+    let is_folder = attributes.entry_kind == FileEntryKind::Directory;
+    let mut allowed = 0;
+    if attributes.unix_mode & 0o400 != 0 {
+        allowed |= ACCESS3_READ;
     }
-    if attributes.unix_mode & 0o111 != 0 || attributes.entry_kind == FileEntryKind::Directory {
-        allowed |= 32;
+    if attributes.unix_mode & 0o200 != 0 {
+        allowed |= ACCESS3_MODIFY | ACCESS3_EXTEND;
+    }
+    if attributes.unix_mode & 0o200 != 0 || !is_folder {
+        allowed |= ACCESS3_DELETE;
+    }
+    if attributes.unix_mode & 0o100 != 0 {
+        allowed |= if is_folder {
+            ACCESS3_LOOKUP
+        } else {
+            ACCESS3_EXECUTE
+        };
     }
     allowed
 }
@@ -1443,27 +1475,31 @@ fn folder_space(path: &Path) -> (u64, u64, u64) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TimeSetting {
-    #[default]
-    DontChange,
-    ServerTime,
-    ClientTime((u32, u32)),
-}
-
 #[derive(Debug, Clone, Default)]
 struct Sattr3 {
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
     size: Option<u64>,
-    atime: TimeSetting,
-    mtime: TimeSetting,
+    atime: Option<EntryTime>,
+    mtime: Option<EntryTime>,
 }
 
 impl Sattr3 {
-    fn has_unsupported_attribute(&self) -> bool {
-        self.uid.is_some() || self.gid.is_some()
+    fn entry_times(&self) -> EntryTimes {
+        EntryTimes {
+            accessed_time: self.atime,
+            modified_time: self.mtime,
+        }
+    }
+
+    /// Whether the call asks for an owner or a group other than the ones that
+    /// every entry shows.
+    fn has_other_owner(&self) -> bool {
+        self.uid.is_some_and(|user_id| user_id != current_user_id())
+            || self
+                .gid
+                .is_some_and(|group_id| group_id != current_user_group_id())
     }
 }
 
@@ -1553,14 +1589,21 @@ impl<'a> XdrReader<'a> {
         Ok(sattr)
     }
 
-    fn read_time_setting(&mut self) -> Result<TimeSetting, ()> {
+    fn read_time_setting(&mut self) -> Result<Option<EntryTime>, ()> {
         match self.read_u32()? {
-            0 => Ok(TimeSetting::DontChange),
-            1 => Ok(TimeSetting::ServerTime),
+            0 => Ok(None),
+            1 => Ok(Some(EntryTime::Now)),
             2 => {
-                let seconds = self.read_u32()?;
+                let low_seconds = self.read_u32()?;
                 let nanoseconds = self.read_u32()?;
-                Ok(TimeSetting::ClientTime((seconds, nanoseconds)))
+                let now_unix_seconds =
+                    compute_unix_nanoseconds(SystemTime::now()).div_euclid(1_000_000_000);
+                let seconds = resolve_requested_seconds(low_seconds, now_unix_seconds);
+                Ok(Some(EntryTime::UnixNanoseconds(
+                    seconds
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(i64::from(nanoseconds)),
+                )))
             }
             _ => Err(()),
         }
@@ -1639,8 +1682,8 @@ impl XdrWriter {
         };
         let uid = current_user_id();
         let gid = current_user_group_id();
-        let modified_seconds = attributes.modified_time_unix_ns / 1_000_000_000;
-        let modified_nanoseconds = attributes.modified_time_unix_ns % 1_000_000_000;
+        let (modified_seconds, modified_nanoseconds) =
+            nfs_time_pair(attributes.modified_time_unix_ns);
         self.write_u32(file_type);
         self.write_u32(mode_type_bits | (attributes.unix_mode & 0o7777));
         self.write_u32(1);
@@ -1652,12 +1695,10 @@ impl XdrWriter {
         self.write_u32(0);
         self.write_u64(0);
         self.write_u64(entry_id);
-        self.write_u32(modified_seconds as u32);
-        self.write_u32(modified_nanoseconds as u32);
-        self.write_u32(modified_seconds as u32);
-        self.write_u32(modified_nanoseconds as u32);
-        self.write_u32(modified_seconds as u32);
-        self.write_u32(modified_nanoseconds as u32);
+        for _ in ["access time", "modification time", "change time"] {
+            self.write_u32(modified_seconds);
+            self.write_u32(modified_nanoseconds);
+        }
     }
 
     fn write_post_op_attr_for_entry(&mut self, folder: &SessionFolder, entry_id: u64) {

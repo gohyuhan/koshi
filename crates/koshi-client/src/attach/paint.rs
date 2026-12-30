@@ -205,6 +205,8 @@ fn build_render_snapshot_with_images(
                 .client_snapshot
                 .input_pane_moved_by_others_count,
             dropped_input_request_count: painted_frame.client_snapshot.dropped_input_request_count,
+            last_taken_request_id: painted_frame.client_snapshot.last_taken_request_id,
+            input_refusal_count: painted_frame.client_snapshot.input_refusal_count,
         },
         placement_preview,
     }

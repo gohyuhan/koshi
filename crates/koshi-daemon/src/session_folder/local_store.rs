@@ -6,10 +6,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
-use koshi_ipc::file_service::{FileEntryKind, FileServiceAttributes, FileServiceEntry};
+use koshi_ipc::file_service::{EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceEntry};
 use serde::{Deserialize, Serialize};
+
+use super::write_log::compute_unix_nanoseconds;
 
 /// The byte limit of one session folder's local store: 100 MiB.
 pub(crate) const MAX_LOCAL_STORE_BYTE_COUNT: u64 = 100 * 1024 * 1024;
@@ -137,8 +138,7 @@ impl LocalStore {
             .cloned()
     }
 
-    /// Create an empty local file with `unix_mode` and no execute
-    /// bits.
+    /// Create an empty local file with `unix_mode`.
     pub(crate) fn create(
         &self,
         path_names: &[String],
@@ -164,7 +164,7 @@ impl LocalStore {
         let data_file_path = self.folder_path.join(format!("{file_number}.data"));
         let meta = LocalMeta {
             path_names: path_names.to_vec(),
-            unix_mode: unix_mode & !0o111,
+            unix_mode,
         };
         write_local_meta_file(&meta_file_path, &meta)?;
         let file = create_private_file(&data_file_path)?;
@@ -409,7 +409,21 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Set the mode of a local file to `unix_mode` with no execute bits.
+    /// Give a local file each time that `entry_times` holds.
+    pub(crate) fn set_times(
+        &self,
+        path_names: &[String],
+        entry_times: EntryTimes,
+    ) -> Result<(), LocalStoreError> {
+        let local_file = self
+            .find_file(path_names)
+            .ok_or(LocalStoreError::NotFound)?;
+        let local_file_state = super::lock(&local_file.local_file_state);
+        crate::file_service::write::set_times_of_opened_file(&local_file_state.file, entry_times)
+            .map_err(LocalStoreError::Io)
+    }
+
+    /// Set the mode of a local file to `unix_mode`.
     pub(crate) fn set_unix_mode(
         &self,
         path_names: &[String],
@@ -423,7 +437,7 @@ impl LocalStore {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut updated_meta = meta.clone();
-        updated_meta.unix_mode = unix_mode & 0o666;
+        updated_meta.unix_mode = unix_mode & 0o777;
         write_local_meta_file(&local_file.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
         Ok(())
@@ -543,9 +557,7 @@ fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
         .metadata()
         .ok()
         .and_then(|metadata| metadata.modified().ok())
-        .and_then(|modified_time| modified_time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, compute_unix_nanoseconds);
     FileServiceAttributes {
         entry_kind: FileEntryKind::RegularFile,
         file_length_bytes: local_file_state.byte_count,
@@ -558,8 +570,7 @@ fn local_file_attributes(local_file: &LocalFile) -> FileServiceAttributes {
             .meta
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .unix_mode
-            & !0o111,
+            .unix_mode,
         modified_time_unix_ns,
     }
 }

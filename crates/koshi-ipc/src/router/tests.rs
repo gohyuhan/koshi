@@ -401,7 +401,7 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
         ),
         (
             RouterResult::RemotePortRefused {
-                open_refusal: "in use".to_string(),
+                open_refusal: "in use".into(),
                 is_remote_access_enabled: true,
                 remote_port: Some(remote_port),
                 config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
@@ -807,7 +807,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         ),
         (
             RouterResult::RemotePortRefused {
-                open_refusal: "in use".to_string(),
+                open_refusal: "in use".into(),
                 is_remote_access_enabled: false,
                 remote_port: None,
                 config_file_path: None,
@@ -834,12 +834,14 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         ),
         (RouterResult::SessionFolderClosed, "SessionFolderClosed"),
         (
-            RouterResult::SessionFolderChanged(crate::session_folder::SessionFolderChange {
-                mount_path: None,
-                waiting_edits_change: crate::session_folder::WaitingEditsChange::Unchanged,
-                is_server_reachable: true,
-                folder_event: None,
-            }),
+            RouterResult::SessionFolderChanged(Box::new(
+                crate::session_folder::SessionFolderChange {
+                    mount_path: None,
+                    waiting_edits_change: crate::session_folder::WaitingEditsChange::Unchanged,
+                    is_server_reachable: true,
+                    folder_event: None,
+                },
+            )),
             "SessionFolderChanged",
         ),
         (
@@ -1683,7 +1685,7 @@ fn the_router_socket_address_passes_the_trust_check() {
 }
 
 #[test]
-fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
+fn the_router_endpoint_program_lock_and_end_log_files_sit_beside_the_socket() {
     let runtime_directory = Path::new("/run/user/1000/koshi");
 
     assert_eq!(
@@ -1697,6 +1699,10 @@ fn the_router_endpoint_program_and_lock_files_sit_beside_the_socket() {
     assert_eq!(
         resolve_router_lock_path(runtime_directory),
         PathBuf::from("/run/user/1000/koshi/router.lock")
+    );
+    assert_eq!(
+        resolve_router_end_log_path(runtime_directory),
+        PathBuf::from("/run/user/1000/koshi/router.ends")
     );
 }
 

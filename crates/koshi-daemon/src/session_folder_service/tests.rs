@@ -3,12 +3,15 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::*;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_machine_without_a_mount_tool_reads_the_missing_tool_text() {
-    assert_eq!(
-        missing_mount_tool_message("desk"),
-        "this machine has no session folder mount tool, so desk's folder does not show here"
-    );
+fn a_machine_without_a_mount_tool_reads_what_it_lacks() {
+    #[cfg(target_os = "linux")]
+    let expected_message =
+        "this machine cannot show the folder of desk: it has no fusermount3; install fuse3";
+    #[cfg(target_os = "macos")]
+    let expected_message = "this machine cannot show the folder of desk: it has no /sbin/mount_nfs";
+    assert_eq!(missing_mount_tool_message("desk"), expected_message);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -27,6 +30,7 @@ fn build_saved_server(
         certificate_fingerprint: Some(certificate_fingerprint.to_string()),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }

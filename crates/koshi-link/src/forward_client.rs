@@ -11,6 +11,7 @@
 use std::fmt;
 use std::sync::Mutex;
 
+use koshi_host::address_watch::AddressWatch;
 use koshi_ipc::forward_stream::{
     ForwardConnectEnd, ForwardControlAnswer, ForwardControlAskRequest, ForwardControlFrame,
     ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRegisterRefusal,
@@ -22,7 +23,9 @@ use koshi_ipc::remote_wire::{
     RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 
-use crate::remote_client::DIAL_TIMEOUT_DURATION;
+use crate::error::CliError;
+use crate::link_address_watch::start_link_address_watch;
+use crate::remote_client::{find_lasting_refusal, DIAL_TIMEOUT_DURATION};
 
 #[cfg(test)]
 mod tests;
@@ -92,8 +95,11 @@ impl std::error::Error for ForwardControlError {}
 /// Why a forward dial or return failed.
 #[derive(Debug)]
 pub enum ForwardDialError {
-    /// The server refused the connection. `message` is the refusal sentence
-    /// the server sent.
+    /// The server admits no such connection with this secret, or runs another
+    /// release. The error names the cause and the step.
+    NotAdmitted(CliError),
+    /// The server refused the connection for another cause. `message` is the
+    /// refusal sentence the server sent.
     Refused {
         /// The refusal sentence the server sent.
         message: String,
@@ -113,6 +119,9 @@ pub enum ForwardDialError {
 impl fmt::Display for ForwardDialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ForwardDialError::NotAdmitted(lasting_refusal) => {
+                write!(formatter, "{lasting_refusal}")
+            }
             ForwardDialError::Refused { message } => write!(formatter, "{message}"),
             ForwardDialError::Transport(ipc_error) => write!(formatter, "{ipc_error}"),
             ForwardDialError::UnexpectedFrame => {
@@ -161,6 +170,8 @@ pub struct ForwardConnection {
     reached_address: Mutex<String>,
     link_generation: Mutex<u64>,
     return_lock: Mutex<()>,
+    /// The watch of the address that the standing link leaves from.
+    link_address_watch: Mutex<Option<AddressWatch>>,
 }
 
 /// Dial a forward connection to the first of `server_addresses` that presents
@@ -172,7 +183,9 @@ pub struct ForwardConnection {
 /// live attach or the secret of a saved server's grant.
 ///
 /// # Errors
-/// [`ForwardDialError::Refused`] when the server refuses the credential,
+/// [`ForwardDialError::NotAdmitted`] when the server does not admit a grant
+/// secret, or cannot read this release's request,
+/// [`ForwardDialError::Refused`] for every other refusal,
 /// [`ForwardDialError::Transport`] when the dial fails, and
 /// [`ForwardDialError::UnexpectedFrame`] when the answer is no forward
 /// frame.
@@ -181,6 +194,7 @@ pub fn dial_forward_connection(
     expected_certificate_fingerprint: &str,
     forward_credential: ForwardCredential,
 ) -> Result<ForwardConnection, ForwardDialError> {
+    let is_grant_secret = matches!(forward_credential, ForwardCredential::GrantSecret(_));
     let hello_frame = RemoteClientFrame::ForwardHello {
         minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
         maximum_remote_version: REMOTE_PROTOCOL_VERSION,
@@ -192,6 +206,7 @@ pub fn dial_forward_connection(
         frame_writer,
         opening_answer,
         reached_address,
+        local_address,
     } = open_remote_connection(
         server_addresses,
         expected_certificate_fingerprint,
@@ -227,6 +242,11 @@ pub fn dial_forward_connection(
                 return Err(ForwardDialError::ConnectionClosed);
             };
             Ok(ForwardConnection {
+                link_address_watch: Mutex::new(start_link_address_watch(
+                    local_address,
+                    &engine,
+                    link_generation,
+                )),
                 engine,
                 expected_certificate_fingerprint: expected_certificate_fingerprint.to_string(),
                 forward_resume_token: Mutex::new(forward_resume_token),
@@ -235,8 +255,35 @@ pub fn dial_forward_connection(
                 return_lock: Mutex::new(()),
             })
         }
-        RemoteServerFrame::Refused { message, .. } => Err(ForwardDialError::Refused { message }),
-        _ => Err(ForwardDialError::UnexpectedFrame),
+        refused_answer => Err(build_forward_refusal_error(
+            &reached_address,
+            refused_answer,
+            is_grant_secret,
+        )),
+    }
+}
+
+/// The error of a forward dial or return that the server at `reached_address`
+/// answered with `opening_answer` in place of `ForwardAdmitted`.
+///
+/// [`ForwardDialError::NotAdmitted`] carrying what [`find_lasting_refusal`]
+/// gives, but for a transfer ticket (`is_grant_secret` is `false`) that the
+/// server does not admit. That one, and every other `Refused`, gives
+/// [`ForwardDialError::Refused`] with the server's sentence. Any other frame
+/// gives [`ForwardDialError::UnexpectedFrame`].
+fn build_forward_refusal_error(
+    reached_address: &str,
+    opening_answer: RemoteServerFrame,
+    is_grant_secret: bool,
+) -> ForwardDialError {
+    match find_lasting_refusal(reached_address, &opening_answer) {
+        Some(CliError::AccessRefused { .. }) if !is_grant_secret => {}
+        Some(lasting_refusal) => return ForwardDialError::NotAdmitted(lasting_refusal),
+        None => {}
+    }
+    match opening_answer {
+        RemoteServerFrame::Refused { message, .. } => ForwardDialError::Refused { message },
+        _ => ForwardDialError::UnexpectedFrame,
     }
 }
 
@@ -270,8 +317,9 @@ impl ForwardConnection {
     ///
     /// # Errors
     /// [`ForwardDialError::LinkNotDropped`] while the link stands,
-    /// [`ForwardDialError::Refused`] when the server refuses the credential
-    /// (the streams stay held for another attempt),
+    /// [`ForwardDialError::NotAdmitted`] or [`ForwardDialError::Refused`], as
+    /// [`dial_forward_connection`] states them, when the server refuses the
+    /// connection (the streams stay held for another attempt),
     /// [`ForwardDialError::Transport`] when the dial fails (the streams
     /// stay held), [`ForwardDialError::UnexpectedFrame`] for an answer no
     /// forward dial expects, and [`ForwardDialError::ConnectionClosed`]
@@ -302,6 +350,7 @@ impl ForwardConnection {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner())
             .clone();
+        let is_grant_secret = matches!(forward_credential, ForwardCredential::GrantSecret(_));
         let hello_frame = RemoteClientFrame::ForwardHello {
             minimum_remote_version: MIN_REMOTE_PROTOCOL_VERSION,
             maximum_remote_version: REMOTE_PROTOCOL_VERSION,
@@ -316,6 +365,7 @@ impl ForwardConnection {
             frame_writer,
             opening_answer,
             reached_address,
+            local_address,
         } = open_remote_connection(
             server_addresses,
             &self.expected_certificate_fingerprint,
@@ -355,6 +405,15 @@ impl ForwardConnection {
                         .unwrap_or_else(|poison_error| poison_error.into_inner()) =
                         attached_link_generation;
                     *self
+                        .link_address_watch
+                        .lock()
+                        .unwrap_or_else(|poison_error| poison_error.into_inner()) =
+                        start_link_address_watch(
+                            local_address,
+                            &self.engine,
+                            attached_link_generation,
+                        );
+                    *self
                         .forward_resume_token
                         .lock()
                         .unwrap_or_else(|poison_error| poison_error.into_inner()) =
@@ -375,10 +434,11 @@ impl ForwardConnection {
                     Ok(ForwardReturnOutcome::StreamsEnded)
                 }
             },
-            RemoteServerFrame::Refused { message, .. } => {
-                Err(ForwardDialError::Refused { message })
-            }
-            _ => Err(ForwardDialError::UnexpectedFrame),
+            refused_answer => Err(build_forward_refusal_error(
+                &reached_address,
+                refused_answer,
+                is_grant_secret,
+            )),
         }
     }
 
@@ -489,9 +549,10 @@ impl Drop for ForwardConnection {
     }
 }
 
-/// The sentence that names one registration refusal, for the machine
-/// `listen_machine_label` listens on. `connect_port` is the port the
-/// forward connects to, for the listen-on-another-port suggestion.
+/// The sentence that names one registration refusal. `listen_machine_label`
+/// names the machine that `direction` makes listen: this one for
+/// `ViewerListen`, and the server for `RouterListen`. `connect_port` is the
+/// port the forward connects to, for the listen-on-another-port suggestion.
 #[must_use]
 pub fn format_forward_register_refusal(
     refusal: &ForwardRegisterRefusal,
@@ -501,45 +562,31 @@ pub fn format_forward_register_refusal(
 ) -> String {
     match refusal {
         ForwardRegisterRefusal::ListenPortTaken { port } => {
+            let direction_option = match direction {
+                ForwardDirection::ViewerListen => "-L",
+                ForwardDirection::RouterListen => "-R",
+            };
             let suggested_listen_port = (*port).saturating_add(1);
-            match direction {
-                ForwardDirection::ViewerListen => format!(
-                    "localhost:{port} is in use on this machine; koshi forward -L \
-                     {suggested_listen_port}:{connect_port} listens on another port"
-                ),
-                ForwardDirection::RouterListen => format!(
-                    "{listen_machine_label}:{port} is in use on {listen_machine_label}; \
-                     koshi forward -R {suggested_listen_port}:{connect_port} listens on another port"
-                ),
-            }
+            format!(
+                "localhost:{port} is in use on {listen_machine_label}; koshi forward \
+                 {direction_option} {suggested_listen_port}:{connect_port} listens on another port"
+            )
         }
         ForwardRegisterRefusal::ListenPermissionDenied { port } => {
-            format!("this account cannot listen on port {port}")
+            format!("your account on {listen_machine_label} cannot listen on port {port}")
         }
-        ForwardRegisterRefusal::ListenPathTaken { socket_path_names } => {
-            let socket_path_text = format!("/{}", socket_path_names.join("/"));
-            match direction {
-                ForwardDirection::ViewerListen => {
-                    format!("{socket_path_text} is in use on this machine")
-                }
-                ForwardDirection::RouterListen => {
-                    format!("{socket_path_text} is in use on {listen_machine_label}")
-                }
-            }
+        ForwardRegisterRefusal::ListenPathTaken { socket_path_names } => format!(
+            "/{} is in use on {listen_machine_label}",
+            socket_path_names.join("/")
+        ),
+        ForwardRegisterRefusal::PipeTaken { pipe_name } => {
+            format!(r"\\.\pipe\{pipe_name} is in use on {listen_machine_label}")
         }
-        ForwardRegisterRefusal::PipeTaken { pipe_name } => match direction {
-            ForwardDirection::ViewerListen => {
-                format!(r"\\.\pipe\{pipe_name} is in use on this machine")
-            }
-            ForwardDirection::RouterListen => {
-                format!(r"\\.\pipe\{pipe_name} is in use on {listen_machine_label}")
-            }
-        },
         ForwardRegisterRefusal::BindAddressNotAllowed => {
             "an explicit bind address needs a whole-machine grant".to_string()
         }
         ForwardRegisterRefusal::EndKindNotSupported => {
-            "this machine has no such listen end".to_string()
+            format!("{listen_machine_label} has no such listen end")
         }
         ForwardRegisterRefusal::InvalidListenEnd => "the listen end is invalid".to_string(),
         ForwardRegisterRefusal::RecordEndedDuringRegistration => {

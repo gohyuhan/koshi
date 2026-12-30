@@ -3,20 +3,21 @@
 //! A pane command names a pane and, optionally, one receiving terminal. The
 //! session checks that a receiving terminal may act, queues the request on that
 //! terminal's event stream, and answers the caller when the terminal settles
-//! or leaves.
+//! or leaves. When the caller ends before the answer, the session withdraws
+//! the request from the terminal.
 
 use super::*;
 
-use crate::runtime::event::{RuntimeEvent, SessionEnding};
+use crate::runtime::event::{RuntimeEvent, SessionEnding, ViewerRequestCaller};
 use std::collections::{btree_map, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use koshi_core::client::ClientOrigin;
 use koshi_core::text::{find_drive_path_in_url_path, format_file_url, parse_file_url};
+use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::file_service::{build_path_names, validate_path_names};
 use koshi_ipc::protocol::{
     ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResponse,
@@ -69,14 +70,13 @@ struct WaitingLinkLookup {
 struct WaitingOpenOnViewer {
     client_id: ClientId,
     failed_target: ViewerOpenTarget,
-    response_sender: Sender<IpcResult>,
+    caller: ViewerRequestCaller,
 }
 
 #[derive(Debug)]
 struct WaitingClipboardRead {
     client_id: ClientId,
-    response_sender: Option<Sender<IpcResult>>,
-    osc52_pane_id: Option<PaneId>,
+    reply: ClipboardReadReply,
     clipboard_targets: String,
     kept_clipboard_text: Option<String>,
     deadline: Instant,
@@ -116,28 +116,34 @@ impl Server {
         receiving_client_id: Option<ClientId>,
         targets: Vec<ViewerOpenTarget>,
         options: koshi_ipc::protocol::ViewerOpenOptions,
-        response_sender: Sender<IpcResult>,
+        caller: ViewerRequestCaller,
     ) {
         let Some(failed_target) = targets.first().cloned() else {
-            let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
-                code: IpcErrorCode::MalformedRequest,
-                message: "an OpenOnViewer request names at least one target".to_owned(),
-            }));
+            let _ = caller
+                .response_sender
+                .send(IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::MalformedRequest,
+                    message: "an OpenOnViewer request names at least one target".to_owned(),
+                }));
             return;
         };
         let refuse = |failed_target: ViewerOpenTarget, refusal: ViewerOpenRefusal| {
-            let _ = response_sender.send(IpcResult::ViewerOpenResult(ViewerOpenOutcome::Refused {
-                failed_target,
-                refusal,
-            }));
+            let _ = caller.response_sender.send(IpcResult::ViewerOpenResult(
+                ViewerOpenOutcome::Refused {
+                    failed_target,
+                    refusal,
+                },
+            ));
         };
         if self.event_bus.get_ending_notice().get_session_ending()
             == Some(SessionEnding::Restarting)
         {
-            let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
-                code: IpcErrorCode::Restarting,
-                message: SESSION_RESTARTING_MESSAGE.to_owned(),
-            }));
+            let _ = caller
+                .response_sender
+                .send(IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::Restarting,
+                    message: SESSION_RESTARTING_MESSAGE.to_owned(),
+                }));
             return;
         }
         if self.get_session_for_pane(pane_id).is_none() {
@@ -208,53 +214,41 @@ impl Server {
                 WaitingOpenOnViewer {
                     client_id: receiving_client_id,
                     failed_target,
-                    response_sender,
+                    caller,
                 },
             );
     }
 
+    /// Read the clipboard of the terminal that receives for `pane_id`, for
+    /// `caller`. `is_read_stand_in` states whether the caller prints the kept
+    /// clipboard text when that terminal refuses or cannot receive.
     pub(crate) fn read_clipboard_on_receiving_client(
         &mut self,
         caller_origin: ClientOrigin,
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,
         clipboard_targets: String,
-        response_sender: Sender<IpcResult>,
+        is_read_stand_in: bool,
+        caller: ViewerRequestCaller,
     ) {
+        let kept_clipboard_text = if is_read_stand_in {
+            self.find_kept_clipboard_text(pane_id)
+        } else {
+            None
+        };
         let _ = self.request_clipboard_read(
             caller_origin,
             pane_id,
             receiving_client_id,
-            ClipboardReadReply {
-                response_sender: Some(response_sender),
-                osc52_pane_id: None,
-            },
+            ClipboardReadReply::Caller(caller),
             clipboard_targets,
-            false,
+            kept_clipboard_text,
         );
     }
 
-    pub(crate) fn read_clipboard_on_receiving_client_for_stand_in(
-        &mut self,
-        caller_origin: ClientOrigin,
-        pane_id: PaneId,
-        receiving_client_id: Option<ClientId>,
-        clipboard_targets: String,
-        response_sender: Sender<IpcResult>,
-    ) {
-        let _ = self.request_clipboard_read(
-            caller_origin,
-            pane_id,
-            receiving_client_id,
-            ClipboardReadReply {
-                response_sender: Some(response_sender),
-                osc52_pane_id: None,
-            },
-            clipboard_targets,
-            true,
-        );
-    }
-
+    /// Read the clipboard of the terminal that receives for `pane_id`, for an
+    /// OSC 52 read in the pane's output. A read refused at once gives the bytes
+    /// of its answer, for the caller to write to the pane.
     pub(crate) fn read_clipboard_from_pane_output(
         &mut self,
         pane_id: PaneId,
@@ -264,12 +258,9 @@ impl Server {
             ClientOrigin::Local { is_same_user: true },
             pane_id,
             None,
-            ClipboardReadReply {
-                response_sender: None,
-                osc52_pane_id: Some(pane_id),
-            },
+            ClipboardReadReply::PaneOutput { pane_id },
             clipboard_targets,
-            false,
+            None,
         )
     }
 
@@ -280,52 +271,28 @@ impl Server {
         receiving_client_id: Option<ClientId>,
         reply: ClipboardReadReply,
         clipboard_targets: String,
-        is_read_stand_in: bool,
+        kept_clipboard_text: Option<String>,
     ) -> Option<Vec<u8>> {
-        let ClipboardReadReply {
-            response_sender,
-            osc52_pane_id,
-        } = reply;
-        let kept_clipboard_text = if is_read_stand_in {
-            self.find_kept_clipboard_text(pane_id)
-        } else {
-            None
-        };
-        let refused_outcome = |refusal: ClipboardReadRefusal| -> ClipboardReadOutcome {
-            match &kept_clipboard_text {
-                Some(clipboard_text) if should_use_kept_clipboard_text(&refusal) => {
-                    ClipboardReadOutcome::Text {
-                        clipboard_text: clipboard_text.clone(),
-                    }
-                }
-                _ => ClipboardReadOutcome::Refused { refusal },
-            }
-        };
         let refuse = |refusal: ClipboardReadRefusal| -> Option<Vec<u8>> {
-            refuse_immediate_clipboard_read(
-                response_sender.as_ref(),
-                osc52_pane_id,
+            reply.send_outcome(
                 &clipboard_targets,
-                refused_outcome(refusal),
+                kept_clipboard_text.as_deref(),
+                ClipboardReadOutcome::Refused { refusal },
             )
         };
         if self.event_bus.get_ending_notice().get_session_ending()
             == Some(SessionEnding::Restarting)
         {
-            if let Some(response_sender) = response_sender {
-                let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
+            let ClipboardReadReply::Caller(caller) = &reply else {
+                return refuse(ClipboardReadRefusal::TimedOut);
+            };
+            let _ = caller
+                .response_sender
+                .send(IpcResult::Error(IpcErrorPayload {
                     code: IpcErrorCode::Restarting,
                     message: SESSION_RESTARTING_MESSAGE.to_owned(),
                 }));
-            }
-            return osc52_pane_id.map(|_| {
-                encode_osc52_read_reply(
-                    &clipboard_targets,
-                    &ClipboardReadOutcome::Refused {
-                        refusal: ClipboardReadRefusal::TimedOut,
-                    },
-                )
-            });
+            return None;
         }
         if self.get_session_for_pane(pane_id).is_none() {
             return refuse(ClipboardReadRefusal::NoReceivingTerminal);
@@ -374,8 +341,7 @@ impl Server {
                 clipboard_read_request_id,
                 WaitingClipboardRead {
                     client_id: receiving_client_id,
-                    response_sender,
-                    osc52_pane_id,
+                    reply,
                     clipboard_targets,
                     kept_clipboard_text,
                     deadline: Instant::now() + REMOTE_CLIPBOARD_READ_TIMEOUT,
@@ -384,41 +350,22 @@ impl Server {
         None
     }
 
+    /// Answer the clipboard read `waiting` with `outcome`.
     fn settle_clipboard_read(
         &mut self,
-        response_sender: Option<&Sender<IpcResult>>,
-        osc52_pane_id: Option<PaneId>,
-        clipboard_targets: &str,
-        kept_clipboard_text: Option<&str>,
+        waiting: WaitingClipboardRead,
         outcome: ClipboardReadOutcome,
     ) {
-        let outcome = match (outcome, kept_clipboard_text) {
-            (ClipboardReadOutcome::Refused { refusal }, Some(clipboard_text))
-                if should_use_kept_clipboard_text(&refusal) =>
-            {
-                ClipboardReadOutcome::Text {
-                    clipboard_text: clipboard_text.to_owned(),
-                }
-            }
-            (outcome, _) => outcome,
-        };
-        if let Some(response_sender) = response_sender {
-            let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
-            let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
+        let reply_bytes = waiting.reply.send_outcome(
+            &waiting.clipboard_targets,
+            waiting.kept_clipboard_text.as_deref(),
+            outcome,
+        );
+        if let (ClipboardReadReply::PaneOutput { pane_id }, Some(reply_bytes)) =
+            (waiting.reply, reply_bytes)
+        {
+            self.write_osc52_read_reply_bytes(pane_id, &reply_bytes);
         }
-        if let Some(pane_id) = osc52_pane_id {
-            self.write_osc52_read_reply(pane_id, clipboard_targets, &outcome);
-        }
-    }
-
-    pub(crate) fn write_osc52_read_reply(
-        &mut self,
-        pane_id: PaneId,
-        clipboard_targets: &str,
-        outcome: &ClipboardReadOutcome,
-    ) {
-        let reply_bytes = encode_osc52_read_reply(clipboard_targets, outcome);
-        self.write_osc52_read_reply_bytes(pane_id, &reply_bytes);
     }
 
     pub(crate) fn write_osc52_read_reply_bytes(&mut self, pane_id: PaneId, reply_bytes: &[u8]) {
@@ -445,7 +392,8 @@ impl Server {
     }
 
     /// Answer every clipboard read request whose deadline is at or before
-    /// `current_time` with [`ClipboardReadRefusal::TimedOut`].
+    /// `current_time` with [`ClipboardReadRefusal::TimedOut`], and withdraw it
+    /// from its client.
     pub(crate) fn answer_overdue_clipboard_reads(&mut self, current_time: Instant) {
         let overdue_ids: Vec<u64> = self
             .waiting_viewer_requests
@@ -460,11 +408,14 @@ impl Server {
                 .clipboard_read_by_request_id
                 .remove(&clipboard_read_request_id)
             {
+                self.send_viewer_request_withdrawal(
+                    waiting.client_id,
+                    ViewerRequest::ClipboardRead {
+                        clipboard_read_request_id,
+                    },
+                );
                 self.settle_clipboard_read(
-                    waiting.response_sender.as_ref(),
-                    waiting.osc52_pane_id,
-                    &waiting.clipboard_targets,
-                    waiting.kept_clipboard_text.as_deref(),
+                    waiting,
                     ClipboardReadOutcome::Refused {
                         refusal: ClipboardReadRefusal::TimedOut,
                     },
@@ -487,9 +438,6 @@ impl Server {
             };
             return match self.find_viewer_receiving_block(client_id, client.get_origin()) {
                 None => ReceivingChoice::Client(client_id),
-                Some(ReceivingRefusal::MissingAccess) => {
-                    ReceivingChoice::Refused(ReceivingRefusal::MissingAccess, Vec::new())
-                }
                 Some(refusal) => ReceivingChoice::Refused(refusal, Vec::new()),
             };
         }
@@ -533,6 +481,7 @@ impl Server {
             .unwrap_or(ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             });
         match client_origin {
@@ -574,6 +523,7 @@ impl Server {
             _ => return,
         };
         let _ = waiting
+            .caller
             .response_sender
             .send(IpcResult::ViewerOpenResult(outcome));
     }
@@ -596,13 +546,7 @@ impl Server {
             }
             _ => return,
         };
-        self.settle_clipboard_read(
-            waiting.response_sender.as_ref(),
-            waiting.osc52_pane_id,
-            &waiting.clipboard_targets,
-            waiting.kept_clipboard_text.as_deref(),
-            outcome,
-        );
+        self.settle_clipboard_read(waiting, outcome);
     }
 
     pub(crate) fn note_viewer_request_client_departed(&mut self, client_id: ClientId) {
@@ -616,12 +560,13 @@ impl Server {
             .map(|(_, waiting)| waiting)
             .collect();
         for waiting in departed_open_requests {
-            let _ = waiting.response_sender.send(IpcResult::ViewerOpenResult(
-                ViewerOpenOutcome::Refused {
+            let _ = waiting
+                .caller
+                .response_sender
+                .send(IpcResult::ViewerOpenResult(ViewerOpenOutcome::Refused {
                     failed_target: waiting.failed_target,
                     refusal: ViewerOpenRefusal::ReceivingTerminalDisconnected,
-                },
-            ));
+                }));
         }
         let departed_clipboard_reads: Vec<WaitingClipboardRead> = self
             .waiting_viewer_requests
@@ -631,10 +576,7 @@ impl Server {
             .collect();
         for waiting in departed_clipboard_reads {
             self.settle_clipboard_read(
-                waiting.response_sender.as_ref(),
-                waiting.osc52_pane_id,
-                &waiting.clipboard_targets,
-                waiting.kept_clipboard_text.as_deref(),
+                waiting,
                 ClipboardReadOutcome::Refused {
                     refusal: ClipboardReadRefusal::ReceivingTerminalDisconnected,
                 },
@@ -653,12 +595,13 @@ impl Server {
             .map(|(_, waiting)| waiting)
             .collect();
         for waiting in open_requests {
-            let _ = waiting.response_sender.send(IpcResult::ViewerOpenResult(
-                ViewerOpenOutcome::Refused {
+            let _ = waiting
+                .caller
+                .response_sender
+                .send(IpcResult::ViewerOpenResult(ViewerOpenOutcome::Refused {
                     failed_target: waiting.failed_target,
                     refusal: ViewerOpenRefusal::ReceivingTerminalDisconnected,
-                },
-            ));
+                }));
         }
         let clipboard_reads: Vec<WaitingClipboardRead> = self
             .waiting_viewer_requests
@@ -668,15 +611,110 @@ impl Server {
             .collect();
         for waiting in clipboard_reads {
             self.settle_clipboard_read(
-                waiting.response_sender.as_ref(),
-                waiting.osc52_pane_id,
-                &waiting.clipboard_targets,
-                waiting.kept_clipboard_text.as_deref(),
+                waiting,
                 ClipboardReadOutcome::Refused {
                     refusal: ClipboardReadRefusal::ReceivingTerminalDisconnected,
                 },
             );
         }
+    }
+
+    /// Remove every request that the connection filed under
+    /// `connection_number` made and that waits, and tell the client it was
+    /// sent to.
+    pub(crate) fn withdraw_viewer_requests_of_connection(&mut self, connection_number: u64) {
+        let withdrawn_open_requests = self
+            .waiting_viewer_requests
+            .open_on_viewer_by_request_id
+            .extract_if(.., |_, waiting| {
+                waiting.caller.connection_number == connection_number
+            })
+            .map(|(open_on_viewer_request_id, waiting)| {
+                (
+                    waiting.client_id,
+                    ViewerRequest::OpenOnViewer {
+                        open_on_viewer_request_id,
+                    },
+                )
+            });
+        let withdrawn_clipboard_reads = self
+            .waiting_viewer_requests
+            .clipboard_read_by_request_id
+            .extract_if(.., |_, waiting| match &waiting.reply {
+                ClipboardReadReply::Caller(caller) => caller.connection_number == connection_number,
+                ClipboardReadReply::PaneOutput { .. } => false,
+            })
+            .map(build_clipboard_read_withdrawal);
+        let mut withdrawn_requests: Vec<(ClientId, ViewerRequest)> = withdrawn_open_requests
+            .chain(withdrawn_clipboard_reads)
+            .collect();
+        withdrawn_requests.extend(self.remove_forward_start_of_connection(connection_number));
+        for (client_id, viewer_request) in withdrawn_requests {
+            self.send_viewer_request_withdrawal(client_id, viewer_request);
+        }
+    }
+
+    /// Remove every clipboard read that the output of `pane_id` made and that
+    /// waits, and tell the client it was sent to.
+    pub(crate) fn withdraw_clipboard_reads_of_pane(&mut self, pane_id: PaneId) {
+        let withdrawn_requests: Vec<(ClientId, ViewerRequest)> = self
+            .waiting_viewer_requests
+            .clipboard_read_by_request_id
+            .extract_if(.., |_, waiting| match &waiting.reply {
+                ClipboardReadReply::PaneOutput {
+                    pane_id: reading_pane_id,
+                } => *reading_pane_id == pane_id,
+                ClipboardReadReply::Caller(_) => false,
+            })
+            .map(build_clipboard_read_withdrawal)
+            .collect();
+        for (client_id, viewer_request) in withdrawn_requests {
+            self.send_viewer_request_withdrawal(client_id, viewer_request);
+        }
+    }
+
+    /// Put the withdrawal of `viewer_request` on the event queue of
+    /// `client_id`. A client with no live queue gets none.
+    fn send_viewer_request_withdrawal(
+        &mut self,
+        client_id: ClientId,
+        viewer_request: ViewerRequest,
+    ) {
+        if let Some(subscriber_id) = self.find_subscriber_id_by_client_id(client_id) {
+            self.event_bus
+                .send_viewer_request_withdrawal(subscriber_id, viewer_request);
+        }
+    }
+
+    /// Every request of a pane command that waits for the answer of
+    /// `client_id`, in [`ViewerRequest`] order.
+    pub(crate) fn list_client_waiting_viewer_requests(
+        &self,
+        client_id: ClientId,
+    ) -> Vec<ViewerRequest> {
+        let waiting_viewer_requests = &self.waiting_viewer_requests;
+        let open_requests = waiting_viewer_requests
+            .open_on_viewer_by_request_id
+            .iter()
+            .filter(|(_, waiting)| waiting.client_id == client_id)
+            .map(
+                |(open_on_viewer_request_id, _)| ViewerRequest::OpenOnViewer {
+                    open_on_viewer_request_id: *open_on_viewer_request_id,
+                },
+            );
+        let clipboard_reads = waiting_viewer_requests
+            .clipboard_read_by_request_id
+            .iter()
+            .filter(|(_, waiting)| waiting.client_id == client_id)
+            .map(
+                |(clipboard_read_request_id, _)| ViewerRequest::ClipboardRead {
+                    clipboard_read_request_id: *clipboard_read_request_id,
+                },
+            );
+        open_requests
+            .chain(clipboard_reads)
+            .chain(self.list_client_waiting_forward_starts(client_id))
+            .collect()
     }
 
     /// Look for the link at the cell `line_index`/`column_index` of
@@ -1033,11 +1071,65 @@ fn build_session_file_link(possible_file: &PossibleFile, real_path: &Path) -> Op
 #[cfg(test)]
 mod tests;
 
-/// Where a clipboard read sends its answer: to the requesting connection,
-/// or as an `OSC 52` reply into the pane's output.
-struct ClipboardReadReply {
-    response_sender: Option<Sender<IpcResult>>,
-    osc52_pane_id: Option<PaneId>,
+/// Where a clipboard read sends its answer.
+#[derive(Debug)]
+enum ClipboardReadReply {
+    /// To the pane command that made the read.
+    Caller(ViewerRequestCaller),
+    /// As an `OSC 52` reply to the program in the pane `pane_id`, whose output
+    /// made the read.
+    PaneOutput {
+        /// The pane.
+        pane_id: PaneId,
+    },
+}
+
+impl ClipboardReadReply {
+    /// Send `outcome` to the caller, or give the `OSC 52` reply bytes to write
+    /// to the pane. A refusal that [`should_use_kept_clipboard_text`] names
+    /// becomes `kept_clipboard_text`, when there is one.
+    fn send_outcome(
+        &self,
+        clipboard_targets: &str,
+        kept_clipboard_text: Option<&str>,
+        outcome: ClipboardReadOutcome,
+    ) -> Option<Vec<u8>> {
+        let outcome = match (outcome, kept_clipboard_text) {
+            (ClipboardReadOutcome::Refused { refusal }, Some(clipboard_text))
+                if should_use_kept_clipboard_text(&refusal) =>
+            {
+                ClipboardReadOutcome::Text {
+                    clipboard_text: clipboard_text.to_owned(),
+                }
+            }
+            (outcome, _) => outcome,
+        };
+        match self {
+            ClipboardReadReply::Caller(caller) => {
+                let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome);
+                let _ = caller
+                    .response_sender
+                    .send(IpcResult::ClipboardRead(reply_outcome));
+                None
+            }
+            ClipboardReadReply::PaneOutput { .. } => {
+                Some(encode_osc52_read_reply(clipboard_targets, &outcome))
+            }
+        }
+    }
+}
+
+/// The client that the clipboard read `waiting` was sent to, and the request to
+/// withdraw there.
+fn build_clipboard_read_withdrawal(
+    (clipboard_read_request_id, waiting): (u64, WaitingClipboardRead),
+) -> (ClientId, ViewerRequest) {
+    (
+        waiting.client_id,
+        ViewerRequest::ClipboardRead {
+            clipboard_read_request_id,
+        },
+    )
 }
 
 /// Whether a clipboard read refusal from the receiving terminal gets the
@@ -1055,21 +1147,6 @@ fn should_use_kept_clipboard_text(refusal: &ClipboardReadRefusal) -> bool {
             | ClipboardReadRefusal::ReadFailed
             | ClipboardReadRefusal::QuestionLimitReached
     )
-}
-
-/// The next OSC 52 read reply for `pane_id` when `request_clipboard_read`
-/// refuses the request before it reaches a receiving terminal.
-fn refuse_immediate_clipboard_read(
-    response_sender: Option<&Sender<IpcResult>>,
-    osc52_pane_id: Option<PaneId>,
-    clipboard_targets: &str,
-    outcome: ClipboardReadOutcome,
-) -> Option<Vec<u8>> {
-    if let Some(response_sender) = response_sender {
-        let reply_outcome = fit_clipboard_read_outcome_in_reply_frame(outcome.clone());
-        let _ = response_sender.send(IpcResult::ClipboardRead(reply_outcome));
-    }
-    osc52_pane_id.map(|_| encode_osc52_read_reply(clipboard_targets, &outcome))
 }
 
 /// The outcome for one clipboard read reply frame. Text that does not fit in

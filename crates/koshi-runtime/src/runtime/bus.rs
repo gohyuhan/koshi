@@ -94,7 +94,7 @@ use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
     NotificationEntry, NotificationQueue, MAX_QUEUED_NOTIFICATION_COUNT,
 };
-use koshi_ipc::event::{HeldDownloadOffer, SessionEvent};
+use koshi_ipc::event::{HeldDownloadOffer, SessionEvent, ViewerRequest};
 use koshi_ipc::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::snapshot::{Delivery, DownloadOfferDelivery, RenderSnapshot};
@@ -222,6 +222,9 @@ pub(crate) enum HostWrite {
         clipboard_targets: String,
         /// The whole copy.
         copied_bytes: Vec<u8>,
+        /// Whether a program in the pane made the copy, and not the person at
+        /// the client.
+        is_program_copy: bool,
     },
     /// A program notification relayed to the client's terminal.
     ProgramNotification {
@@ -231,8 +234,9 @@ pub(crate) enum HostWrite {
 }
 
 impl HostWrite {
-    /// The copy `copied_bytes` that `pane_id` makes for `clipboard_targets`,
-    /// with the targets in byte order.
+    /// The copy `copied_bytes` made in `pane_id` for `clipboard_targets`, with
+    /// the targets in byte order. `is_program_copy` says that a program in the
+    /// pane made it, and not the person at the client.
     ///
     /// Example: the targets `pc` are kept as `cp`.
     #[must_use]
@@ -240,6 +244,7 @@ impl HostWrite {
         pane_id: PaneId,
         clipboard_targets: &str,
         copied_bytes: Vec<u8>,
+        is_program_copy: bool,
     ) -> HostWrite {
         let mut sorted_targets: Vec<char> = clipboard_targets.chars().collect();
         sorted_targets.sort_unstable();
@@ -247,6 +252,7 @@ impl HostWrite {
             pane_id,
             clipboard_targets: sorted_targets.into_iter().collect(),
             copied_bytes,
+            is_program_copy,
         }
     }
 
@@ -303,6 +309,7 @@ impl WriterHandoff {
                     pane_id,
                     clipboard_targets,
                     mut copied_bytes,
+                    is_program_copy,
                 } => {
                     let part_count =
                         copied_bytes.len().saturating_sub(1) / MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
@@ -319,6 +326,7 @@ impl WriterHandoff {
                         pane_id,
                         clipboard_targets,
                         copied_bytes,
+                        is_program_copy,
                     });
                 }
                 HostWrite::ProgramNotification { host_write_bytes } => {
@@ -717,11 +725,12 @@ impl EventBus {
     /// Put `snapshot`, `notification_queue`, the session's notification
     /// queue, `held_panes`, every pane the session holds,
     /// `download_offers`, every pane download offered to the subscriber's
-    /// client that has not ended, and `pane_listening_ports`, the whole
+    /// client that has not ended, `pane_listening_ports`, the whole
     /// set of pane listening ports the subscriber's client may receive
-    /// automatic forwards of, on desynced subscriber `subscriber_id`'s
-    /// queue and return it to live delivery, reporting how many deliveries it
-    /// missed and carrying the command rejections it held.
+    /// automatic forwards of, and `waiting_viewer_requests`, every request that
+    /// waits for that client's answer, on desynced subscriber
+    /// `subscriber_id`'s queue and return it to live delivery, reporting how
+    /// many deliveries it missed and carrying the command rejections it held.
     ///
     /// Returns the snapshot's frame number on the queue
     /// ([`DeliverySender::try_send_frame`]) once the snapshot is queued.
@@ -729,6 +738,7 @@ impl EventBus {
     /// live, when it awaits its client's attach answer, or when its queue is
     /// full. A full queue marks the subscriber's [`WriterHandoff`] owed a
     /// frame. A subscriber whose receiver is gone is removed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_resync(
         &mut self,
         subscriber_id: SubscriberId,
@@ -737,6 +747,7 @@ impl EventBus {
         held_panes: Vec<HeldPane>,
         download_offers: Vec<DownloadOfferDelivery>,
         pane_listening_ports: Option<Vec<PaneListeningPort>>,
+        waiting_viewer_requests: Vec<ViewerRequest>,
     ) -> Option<u64> {
         let subscriber_index = self.find_subscriber_index(subscriber_id)?;
         let subscriber = &mut self.subscribers[subscriber_index];
@@ -771,6 +782,7 @@ impl EventBus {
                 dropped_command_rejection_count,
                 download_offers,
                 pane_listening_ports,
+                waiting_viewer_requests,
             },
         ) {
             Ok(frame_number) => {
@@ -953,8 +965,8 @@ impl EventBus {
         }
     }
 
-    /// Put one forward start numbered `forward_start_request_id` on a
-    /// live subscriber's queue.
+    /// Put one forward start from `pane_id`, numbered
+    /// `forward_start_request_id`, on a live subscriber's queue.
     ///
     /// Returns `true` when queued. A full queue marks the subscriber
     /// desynced, and a missing, paused or disconnected subscriber
@@ -964,6 +976,7 @@ impl EventBus {
         &mut self,
         subscriber_id: SubscriberId,
         forward_start_request_id: u64,
+        pane_id: PaneId,
         direction: koshi_ipc::forward_stream::ForwardDirection,
         listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
         connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
@@ -972,6 +985,7 @@ impl EventBus {
             subscriber_id,
             Delivery::ForwardStartRequested {
                 forward_start_request_id,
+                pane_id,
                 direction,
                 listen_end,
                 connect_end,
@@ -1176,6 +1190,22 @@ impl EventBus {
             Delivery::DownloadOfferWithdrawn {
                 download_id_bytes: download_id.get_bytes(),
             },
+        );
+    }
+
+    /// Put [`Delivery::ViewerRequestWithdrawn`] for `viewer_request` on a live
+    /// subscriber's queue. A full queue marks the subscriber desynced and drops
+    /// the delivery, and a missing, paused or disconnected subscriber takes
+    /// nothing: a desynced subscriber's next [`Delivery::Snapshot`] does not
+    /// name the request.
+    pub(crate) fn send_viewer_request_withdrawal(
+        &mut self,
+        subscriber_id: SubscriberId,
+        viewer_request: ViewerRequest,
+    ) {
+        let _ = self.try_send_delivery(
+            subscriber_id,
+            Delivery::ViewerRequestWithdrawn { viewer_request },
         );
     }
 
@@ -1493,6 +1523,8 @@ fn hold_command_rejection(
 /// A [`Delivery::PanePlacementCommitted`] becomes
 /// [`SessionEvent::PanePlacementCommitted`] carrying the same command id,
 /// source panes, source and destination tabs, and placement target. A
+/// [`Delivery::ViewerRequestWithdrawn`] becomes
+/// [`SessionEvent::ViewerRequestWithdrawn`] naming the same request. A
 /// [`Delivery::PaneAttentionRaised`] becomes
 /// [`SessionEvent::PaneAttentionRaised`] carrying the same pane, tab, reason
 /// and raise time, and a [`Delivery::PaneAttentionCleared`] becomes
@@ -1548,6 +1580,7 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             dropped_command_rejection_count,
             download_offers,
             pane_listening_ports,
+            waiting_viewer_requests,
             ..
         } => Some(SessionEvent::Resync {
             dropped_event_count: lag_report.dropped_event_count,
@@ -1560,6 +1593,7 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
                 .map(build_held_download_offer)
                 .collect(),
             pane_listening_ports: pane_listening_ports.clone(),
+            waiting_viewer_requests: waiting_viewer_requests.clone(),
         }),
         Delivery::NotificationPosted {
             revision,
@@ -1618,13 +1652,20 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
                 pane_listening_ports: pane_listening_ports.clone(),
             })
         }
+        Delivery::ViewerRequestWithdrawn { viewer_request } => {
+            Some(SessionEvent::ViewerRequestWithdrawn {
+                viewer_request: *viewer_request,
+            })
+        }
         Delivery::ForwardStartRequested {
             forward_start_request_id,
+            pane_id,
             direction,
             listen_end,
             connect_end,
         } => Some(SessionEvent::ForwardStartRequested {
             forward_start_request_id: *forward_start_request_id,
+            pane_id: *pane_id,
             direction: *direction,
             listen_end: listen_end.clone(),
             connect_end: connect_end.clone(),

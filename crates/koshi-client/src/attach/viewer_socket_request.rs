@@ -28,20 +28,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::ids::PaneId;
-use koshi_core::notification::NotificationSeverity;
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::IpcRequestKind;
 use koshi_ipc::transport::{Connection, ConnectionCloser};
 use koshi_ipc::viewer_socket_stream::{ViewerSocketFrame, MAX_VIEWER_SOCKET_CHUNK_BYTE_COUNT};
 
+use super::remote_server_list_save::{RemoteServerListKey, RemoteServerListSaver};
 use super::{
     find_remote_server_config, resolve_config_server_reference, Home, Incoming, Uplink,
     ViewerSocketByteBudget, ViewerSocketBytePermit, ViewerSocketStreamCancellation,
@@ -54,17 +53,12 @@ const VIEWER_SOCKET_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most byte chunks the local socket writer queues for one stream.
 const VIEWER_SOCKET_QUEUE_CHUNK_COUNT: usize = 16;
 
-/// The most share-socket saves the save worker queues.
-const VIEWER_SOCKET_SHARE_SAVE_QUEUE_LIMIT: usize = 16;
-
 /// How often a marker-approved stream checks that `koshi forward ssh-agent`
 /// still holds its marker.
 const VIEWER_SOCKET_MARKER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The viewer socket requests of one attachment.
 pub(super) struct ViewerSocketRequests {
-    /// The viewer's config folder, for an `Always` answer.
-    config_directory: Option<PathBuf>,
     /// The local koshi runtime directory, for `koshi forward ssh-agent` markers.
     runtime_directory: Option<PathBuf>,
     /// The attach loop's incoming channel, for local socket reader threads.
@@ -83,8 +77,8 @@ pub(super) struct ViewerSocketRequests {
     next_forward_ssh_agent_check_at: Option<Instant>,
     /// Queued viewer socket payload bytes shared by every stream.
     viewer_socket_byte_budget: Arc<ViewerSocketByteBudget>,
-    /// The bounded share-socket save worker queue.
-    share_socket_save_sender: Option<mpsc::SyncSender<ViewerSocketShareSaveJob>>,
+    /// Writes the variable of an `Always` answer into `share-sockets`.
+    remote_server_list_saver: RemoteServerListSaver,
 }
 
 /// One viewer socket request whose local socket is opening.
@@ -105,16 +99,6 @@ struct WaitingViewerSocket {
     server_reference: String,
     /// The instant the question removes itself.
     question_deadline: Instant,
-}
-
-/// One `Always` share-socket answer's config write.
-struct ViewerSocketShareSaveJob {
-    /// The viewer's config folder.
-    config_directory: Option<PathBuf>,
-    /// The server whose `share-sockets` receives the variable.
-    server_reference: String,
-    /// The variable added to `share-sockets`.
-    variable_name: String,
 }
 
 /// One viewer socket stream with a live local socket.
@@ -139,7 +123,10 @@ impl ViewerSocketRequests {
         incoming_sender: mpsc::SyncSender<Incoming>,
     ) -> Self {
         ViewerSocketRequests {
-            config_directory,
+            remote_server_list_saver: RemoteServerListSaver::new(
+                config_directory,
+                incoming_sender.clone(),
+            ),
             runtime_directory,
             incoming_sender,
             connection_index: None,
@@ -149,7 +136,6 @@ impl ViewerSocketRequests {
             active_by_request_id: BTreeMap::new(),
             next_forward_ssh_agent_check_at: None,
             viewer_socket_byte_budget: Arc::new(ViewerSocketByteBudget::default()),
-            share_socket_save_sender: None,
         }
     }
 
@@ -275,11 +261,8 @@ impl ViewerSocketRequests {
             send_viewer_socket_answer(uplink, viewer_socket_request_id, false);
             return;
         };
-        let remote_server_config = find_remote_server_config(
-            &client.get_client_config().remote_servers,
-            saved_server.server_name.as_deref(),
-            &saved_server.server_addresses,
-        );
+        let remote_server_config =
+            find_remote_server_config(&client.get_client_config().remote_servers, &saved_server);
         let server_reference = saved_server.get_server_reference().to_string();
         let is_listed_for_sharing = remote_server_config.is_some_and(|remote_server_config| {
             remote_server_config.share_sockets.contains(&variable_name)
@@ -355,7 +338,12 @@ impl ViewerSocketRequests {
                 continue;
             }
             if self.should_always_share(&viewer_socket_answer) {
-                self.queue_share_socket_save(client, &waiting);
+                self.remote_server_list_saver.queue_save(
+                    client,
+                    &waiting.server_reference,
+                    RemoteServerListKey::ShareSockets,
+                    &waiting.variable_name,
+                );
                 client
                     .record_shared_viewer_socket(&waiting.server_reference, &waiting.variable_name);
             }
@@ -606,9 +594,11 @@ impl ViewerSocketRequests {
     }
 
     /// Forward one socket stream frame the session wrote to the local socket.
+    /// The end of a request whose question waits removes the question.
     pub(super) fn handle_session_socket_frame(
         &mut self,
         uplink: &mut Uplink,
+        client: &mut Client,
         connection_index: u64,
         viewer_socket_frame: ViewerSocketFrame,
     ) {
@@ -626,11 +616,21 @@ impl ViewerSocketRequests {
             .get(&viewer_socket_request_id)
             .is_some_and(|active| active.connection_index == connection_index);
         if !is_active_connection {
-            if matches!(viewer_socket_frame, ViewerSocketFrame::End { .. })
-                && self
-                    .pending_connect_by_request_id
-                    .get(&viewer_socket_request_id)
-                    .is_some_and(|pending| pending.connection_index == connection_index)
+            if matches!(viewer_socket_frame, ViewerSocketFrame::Data { .. }) {
+                return;
+            }
+            if self
+                .waiting_by_request_id
+                .get(&viewer_socket_request_id)
+                .is_some_and(|waiting| waiting.connection_index == connection_index)
+            {
+                self.waiting_by_request_id.remove(&viewer_socket_request_id);
+                client.remove_viewer_socket_request_notification(viewer_socket_request_id);
+            }
+            if self
+                .pending_connect_by_request_id
+                .get(&viewer_socket_request_id)
+                .is_some_and(|pending| pending.connection_index == connection_index)
             {
                 self.pending_connect_by_request_id
                     .remove(&viewer_socket_request_id);
@@ -725,30 +725,6 @@ impl ViewerSocketRequests {
     /// Whether an answer shares the variable for every subsequent request.
     fn should_always_share(&self, viewer_socket_answer: &ViewerSocketAnswer) -> bool {
         *viewer_socket_answer == ViewerSocketAnswer::AlwaysShareSocket
-    }
-
-    /// Queue the `share-sockets` config write for `waiting`.
-    fn queue_share_socket_save(&mut self, client: &mut Client, waiting: &WaitingViewerSocket) {
-        let incoming_sender = self.incoming_sender.clone();
-        let share_socket_save_sender = self
-            .share_socket_save_sender
-            .get_or_insert_with(|| start_viewer_socket_share_save_worker(incoming_sender));
-        let job = ViewerSocketShareSaveJob {
-            config_directory: self.config_directory.clone(),
-            server_reference: waiting.server_reference.clone(),
-            variable_name: waiting.variable_name.clone(),
-        };
-        if share_socket_save_sender.try_send(job).is_err() {
-            tracing::warn!(
-                server = %waiting.server_reference,
-                variable = %waiting.variable_name,
-                "the viewer socket save worker queue refused a save"
-            );
-            post_share_socket_save_failure(
-                client,
-                Some("the share-socket save queue refused the request"),
-            );
-        }
     }
 
     /// Open `local_socket_address` for `viewer_socket_request_id` in a
@@ -904,68 +880,6 @@ fn send_viewer_socket_answer(
         viewer_socket_request_id,
         is_accepted,
     });
-}
-
-/// Post `share_socket_save_failure_detail` on `client` as a `Warning`
-/// `share-sockets was not saved: <detail>`.
-pub(super) fn post_share_socket_save_failure(
-    client: &mut Client,
-    share_socket_save_failure_detail: Option<&str>,
-) {
-    if let Some(share_socket_save_failure_detail) = share_socket_save_failure_detail {
-        client.post_core_notification(
-            NotificationSeverity::Warning,
-            &format!("share-sockets was not saved: {share_socket_save_failure_detail}"),
-            NonZeroU32::MIN,
-            SystemTime::now(),
-        );
-    }
-}
-
-/// Start the bounded worker that writes `Always` viewer socket choices.
-fn start_viewer_socket_share_save_worker(
-    incoming_sender: mpsc::SyncSender<Incoming>,
-) -> mpsc::SyncSender<ViewerSocketShareSaveJob> {
-    let (share_socket_save_sender, share_socket_save_receiver) =
-        mpsc::sync_channel::<ViewerSocketShareSaveJob>(VIEWER_SOCKET_SHARE_SAVE_QUEUE_LIMIT);
-    let spawn_result = thread::Builder::new()
-        .name("koshi-viewer-socket-share-save".to_string())
-        .spawn(move || {
-            while let Ok(job) = share_socket_save_receiver.recv() {
-                let share_socket_save_failure_detail = save_share_socket_to_config(
-                    job.config_directory.as_deref(),
-                    &job.server_reference,
-                    &job.variable_name,
-                );
-                let _ = incoming_sender.send(Incoming::ViewerSocketShareSaveFinished {
-                    share_socket_save_failure_detail,
-                });
-            }
-        });
-    if let Err(spawn_error) = spawn_result {
-        tracing::warn!(%spawn_error, "could not start the viewer socket share-save worker");
-    }
-    share_socket_save_sender
-}
-
-/// Add `variable_name` to `share-sockets` for `server_reference` in the
-/// `koshi.kdl` of `config_directory`, and return the failure text, or `None`
-/// once it is there.
-fn save_share_socket_to_config(
-    config_directory: Option<&Path>,
-    server_reference: &str,
-    variable_name: &str,
-) -> Option<String> {
-    let Some(config_directory) = config_directory else {
-        return Some("this machine has no config folder".to_string());
-    };
-    koshi_link::config::add_share_socket_to_config(
-        config_directory,
-        server_reference,
-        variable_name,
-    )
-    .err()
-    .map(|config_error| config_error.to_string())
 }
 
 /// Open the local socket at `socket_address`.

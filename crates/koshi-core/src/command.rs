@@ -11,6 +11,7 @@
 //! process: no `Instant`, no raw OS handles, no `&mut` references, and command
 //! identity is never a free-form `String`.
 
+use crate::command_target::TabReference;
 use crate::event::{Event, RejectReason};
 use crate::geometry::{Direction, FloatingPaneSize, Point};
 use crate::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
@@ -268,7 +269,7 @@ pub struct NewPaneArgs {
 }
 
 /// Where a [`Command::NewPane`] puts the new pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewPanePlacement {
     /// Split a tiled leaf: the anchor leaf divides along `direction` and the
     /// new pane takes one half.
@@ -282,7 +283,7 @@ pub enum NewPanePlacement {
         /// anchor is that tab's most recently focused pane (its first pane in
         /// layout order until one is focused). Ignored when `source_pane_id`
         /// is set: that pane's own tab wins.
-        tab_id: Option<TabId>,
+        tab_reference: Option<TabReference>,
         /// Split direction, always named by the client that issues the
         /// command: the direction its own `layout.new-pane-direction` setting
         /// resolves to, or the one the action or CLI flag states outright.
@@ -295,8 +296,8 @@ pub enum NewPanePlacement {
         /// [`NewPanePlacement::Split`]'s `source_pane_id` does.
         source_pane_id: Option<PaneId>,
         /// Tab the new pane joins when `source_pane_id` names none, read
-        /// exactly as [`NewPanePlacement::Split`]'s `tab_id`.
-        tab_id: Option<TabId>,
+        /// exactly as [`NewPanePlacement::Split`]'s `tab_reference`.
+        tab_reference: Option<TabReference>,
     },
     /// Add a floating pane to the session's floating set.
     Floating {
@@ -348,15 +349,32 @@ pub struct DockFloatingPaneArgs {
     /// an in-session CLI, and the pane that takes the acting client's input
     /// for every other source.
     pub pane_id: Option<PaneId>,
-    /// Where the floating pane's tree goes. `None` takes the insertion beside
-    /// the smallest pane, group or tab span under the center cell of the rect
-    /// the acting client draws the floating pane in, on that span's edge
-    /// nearest the cell, else the insertion at the right edge of that
-    /// client's active tab. A `Stack` target adds every pane of the floating
+    /// Where the floating pane's tree goes.
+    pub dock_destination: DockDestination,
+}
+
+/// Where a [`Command::DockFloatingPane`] puts the tree of its floating pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DockDestination {
+    /// The insertion beside the smallest pane, group or tab span under the
+    /// center cell of the rect the acting client draws the floating pane in,
+    /// on that span's edge nearest the cell, else the insertion at the right
+    /// edge of that client's active tab.
+    #[default]
+    Nearest,
+    /// The `direction` side of a tab, as [`PanePlacementTarget::TabSide`]
+    /// states.
+    TabSide {
+        /// The tab where the tree lands. `None` is the tab the command acts in.
+        tab_reference: Option<TabReference>,
+        /// The side of the tab where the tree lands.
+        direction: Direction,
+    },
+    /// A named destination. A `Stack` target adds every pane of the floating
     /// pane to the target's stack in layout order, and the pane that takes
     /// the acting client's input is open for that client: `[S]` with
     /// `[vim | htop]`, `htop` focused, gives `[S, vim, htop]` with `htop` open.
-    pub placement_target: Option<TiledPlacementTarget>,
+    Tiled(TiledPlacementTarget),
 }
 
 /// Arguments for [`Command::ResizePane`].
@@ -445,6 +463,17 @@ pub enum PanePlacementAnchor {
 pub enum PanePlacementTarget {
     /// Place the source pane in a tab's tiled layout.
     Tiled(TiledPlacementTarget),
+    /// Place the source pane at the `direction` side of a tab. A command with
+    /// this target commits an event that names the
+    /// [`PanePlacementTarget::Tiled`] it became.
+    TabSide {
+        /// The tab where the source pane lands. `None` is the tab the command
+        /// acts in: the tab holding the issuing pane, for an in-session CLI in
+        /// a tiled pane, else the active tab of the acting client.
+        tab_reference: Option<TabReference>,
+        /// The side of the tab where the source pane lands.
+        direction: Direction,
+    },
     /// Make the source pane a new floating pane of its session: undock a
     /// tiled or stacked pane, or move a pane out of a floating pane of 2 or
     /// more panes. The pane keeps its id, its PTY and its terminal state, and
@@ -501,10 +530,10 @@ pub struct NewTabArgs {
 }
 
 /// Arguments for [`Command::CloseTab`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CloseTabArgs {
     /// Tab to close; `None` closes the focused tab.
-    pub tab_id: Option<TabId>,
+    pub tab_reference: Option<TabReference>,
     /// Kill every pane's child immediately. `false` asks each child to stop
     /// and kills it once
     /// [`GRACEFUL_TIMEOUT_DURATION`](crate::constant::GRACEFUL_TIMEOUT_DURATION)
@@ -516,7 +545,7 @@ pub struct CloseTabArgs {
 }
 
 /// Where [`Command::FocusTab`] should move focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabTarget {
     /// The next tab, wrapping around.
     Next,
@@ -524,12 +553,12 @@ pub enum TabTarget {
     Previous,
     /// A zero-based tab index.
     Index(usize),
-    /// A specific tab.
-    Id(TabId),
+    /// One tab of the session, by id or name.
+    Tab(TabReference),
 }
 
 /// Arguments for [`Command::FocusTab`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusTabArgs {
     /// Which tab to focus.
     pub focus_target: TabTarget,
@@ -566,10 +595,10 @@ pub struct ToggleLockModeArgs {
 }
 
 /// Arguments for [`Command::MoveTab`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveTabArgs {
     /// Tab to move; `None` moves the focused tab.
-    pub tab_id: Option<TabId>,
+    pub tab_reference: Option<TabReference>,
     /// Destination zero-based index.
     pub target_tab_index: usize,
 }
@@ -809,10 +838,13 @@ pub enum CommandSource {
     InSessionCli {
         /// Session the issuing CLI process belongs to.
         session_id: SessionId,
-        /// Client that asked for the pane when it was spawned; `None` when the
-        /// pane was created with no designated client (its shell then has no
-        /// `KOSHI_CLIENT_ID` to report). Pane- and session-scoped commands
-        /// work without one; client-scoped commands need an attached client.
+        /// Client the command acts for. The CLI sends the client that asked for
+        /// the pane when it was spawned, or `None` when the pane was created
+        /// with no designated client (its shell then has no `KOSHI_CLIENT_ID`
+        /// to report). The session puts the last attached client that typed in
+        /// the pane in its place, when one did. Pane- and session-scoped
+        /// commands work without one; client-scoped commands need an attached
+        /// client.
         client_id: Option<ClientId>,
         /// Pane the command was issued from.
         pane_id: PaneId,
@@ -1035,9 +1067,29 @@ pub enum CommandResult {
     },
 }
 
+/// How `koshi kill-session` ended one session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionEndReport {
+    /// The session quit. `stopped_process_count` processes started under it
+    /// still ran after that, and koshi ended them.
+    Quit { stopped_process_count: usize },
+    /// The session's process still ran after `KillSession`, and koshi ended
+    /// it.
+    Stopped {
+        /// What `KillSession` gave instead of ending the session, such as
+        /// `IPC unavailable: the session did not answer in time`.
+        kill_session_failure: String,
+        /// The id of the session's process koshi ended.
+        session_process_id: u32,
+        /// How many processes started under the session still ran, and koshi
+        /// ended.
+        stopped_process_count: usize,
+    },
+}
+
 /// Process exit status the external CLI reports. Discriminants are the actual
 /// exit numbers. The full result-to-exit-code wiring lives in the CLI layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CliExitCode {
     /// The command succeeded.
     Success = 0,

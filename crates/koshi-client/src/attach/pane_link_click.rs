@@ -206,7 +206,7 @@ pub(super) fn format_clicked_file_failure(
 ) -> String {
     format_clicked_file_failure_text(
         clicked_file,
-        &resolve_server_reference(saved_server_handle),
+        &saved_server_handle.refresh_server_reference(),
         refusal,
     )
 }
@@ -217,7 +217,10 @@ pub(super) fn format_clicked_file_question(
     clicked_file: &ClickedFile,
     saved_server_handle: &SavedServerHandle,
 ) -> String {
-    format_clicked_file_question_text(clicked_file, &resolve_server_reference(saved_server_handle))
+    format_clicked_file_question_text(
+        clicked_file,
+        &saved_server_handle.refresh_server_reference(),
+    )
 }
 
 /// Why `clicked_file` did not open while no more question could be posted.
@@ -229,18 +232,6 @@ pub(super) fn format_unasked_clicked_file(clicked_file: &ClickedFile) -> String 
         clicked_file.get_file_name(),
         format_waiting_questions_text()
     ))
-}
-
-/// The server `saved_server_handle` follows as this machine saved it, or its
-/// first known address when the store gives no such server.
-fn resolve_server_reference(saved_server_handle: &SavedServerHandle) -> String {
-    saved_server_handle.refresh_saved_server().map_or_else(
-        |_| {
-            let known_addresses = saved_server_handle.list_known_addresses();
-            known_addresses.get_first_address().to_string()
-        },
-        |saved_server| saved_server.get_server_reference().to_string(),
-    )
 }
 
 /// The question about `clicked_file` on the server `server_reference`, the name

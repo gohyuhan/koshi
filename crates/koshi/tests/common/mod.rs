@@ -6,6 +6,8 @@
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
 //! [`session_folder_desk`] starts a desk router and opens session folders on it.
+//! [`saved_desk`] saves a running session's server as `desk`, and reads the
+//! screen of a client that joins it.
 //! [`link_relay`] delays, holds or drops the bytes between a viewer and the
 //! router's remote port.
 //! [`tailscale_stand_in`] gives koshi a `tailscale` that prints the status a test
@@ -28,6 +30,7 @@
 
 pub mod in_process_session;
 pub mod link_relay;
+pub mod saved_desk;
 pub mod session_connection;
 pub mod session_folder_desk;
 pub mod tailscale_stand_in;
@@ -38,18 +41,17 @@ pub mod terminal_client;
 pub mod terminal_client;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use koshi::session_end::list_pane_holder_records;
 use koshi_core::ids::SessionId;
 use koshi_core::process::{PtySize, ShellKind, SpawnSpec};
-use koshi_host::process_tree;
+use koshi_host::process_tree::{self, ProcessRecord};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use koshi_ipc::remote_servers::{
@@ -66,6 +68,8 @@ use koshi_ipc::router::{
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_link::router_ends::RouterEndLog;
+use koshi_link::session_end::list_pane_holder_records;
 use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fixtures::start_program_process;
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
@@ -114,23 +118,36 @@ pub fn terminate_process(process_id: u32) {
     let _ = process_tree::wait_for_processes_to_end(process_records, WAIT_DURATION);
 }
 
-/// End every process holding a pane of the session `session_id`, which serves
-/// `runtime_directory`, and every process under them, and return once each of
-/// them is gone or [`WAIT_DURATION`] has passed. The pane holders are the ones
-/// [`list_pane_holder_records`] finds: the PTY supervisors on Windows, and none
-/// on Linux and macOS, where a session server holds its own panes.
-pub fn end_session_pane_holders(runtime_directory: &Path, session_id: SessionId) {
-    let pane_holder_records = list_pane_holder_records(runtime_directory, session_id);
-    if pane_holder_records.is_empty() {
+/// End every process in `root_records` and every process under them, and return
+/// once each of them is gone or [`WAIT_DURATION`] has passed.
+fn end_process_trees(root_records: Vec<ProcessRecord>) {
+    if root_records.is_empty() {
         return;
     }
-    let mut pane_holder_tree_records = process_tree::list_member_records(
-        &pane_holder_records,
+    let mut tree_records = process_tree::list_member_records(
+        &root_records,
         &process_tree::list_process_records().unwrap_or_default(),
     );
-    pane_holder_tree_records.extend(pane_holder_records);
-    process_tree::stop_processes(&pane_holder_tree_records, Duration::ZERO);
-    let _ = process_tree::wait_for_processes_to_end(&pane_holder_tree_records, WAIT_DURATION);
+    tree_records.extend(root_records);
+    process_tree::stop_processes(&tree_records, Duration::ZERO);
+    let _ = process_tree::wait_for_processes_to_end(&tree_records, WAIT_DURATION);
+}
+
+/// End the process with id `process_id` and every process under it, as
+/// [`end_process_trees`] does. Nothing happens when no process has that id.
+fn end_process_tree(process_id: u32) {
+    end_process_trees(Vec::from_iter(process_tree::find_process_record(
+        process_id,
+    )));
+}
+
+/// End every process holding a pane of the session `session_id`, which serves
+/// `runtime_directory`, and every process under them, as [`end_process_trees`]
+/// does. The pane holders are the ones [`list_pane_holder_records`] finds: the
+/// PTY supervisors on Windows, and none on Linux and macOS, where a session
+/// server holds its own panes.
+fn end_session_pane_holders(runtime_directory: &Path, session_id: SessionId) {
+    end_process_trees(list_pane_holder_records(runtime_directory, session_id));
 }
 
 /// A process the test did not start itself, held by its process id. Dropping it
@@ -146,8 +163,9 @@ impl Drop for RunningProcess {
 }
 
 /// The session servers a test made a router start in `runtime_directory`, one
-/// per session address. Dropping it ends each session server, then the
-/// processes holding that session's panes ([`end_session_pane_holders`]).
+/// per session address. Dropping it ends each session server with the programs
+/// of its panes, then the processes holding that session's panes
+/// ([`end_session_pane_holders`]).
 pub struct RunningSessions {
     pub runtime_directory: PathBuf,
     pub session_addresses: Vec<SessionAddress>,
@@ -156,7 +174,7 @@ pub struct RunningSessions {
 impl Drop for RunningSessions {
     fn drop(&mut self) {
         for session_address in &self.session_addresses {
-            terminate_process(session_address.process_id);
+            end_process_tree(session_address.process_id);
             end_session_pane_holders(&self.runtime_directory, session_address.session_id);
         }
     }
@@ -164,8 +182,8 @@ impl Drop for RunningSessions {
 
 /// A session server the test started as its own `koshi serve-session`
 /// process, serving `session_id` in `runtime_directory`. Dropping it ends that
-/// process, then the processes holding the session's panes
-/// ([`end_session_pane_holders`]).
+/// process with the programs of its panes, then the processes holding the
+/// session's panes ([`end_session_pane_holders`]).
 pub struct SessionProcess {
     pub child_process: Child,
     pub runtime_directory: PathBuf,
@@ -258,7 +276,9 @@ impl SessionProcess {
 
 impl Drop for SessionProcess {
     fn drop(&mut self) {
-        let _ = self.child_process.kill();
+        if !self.has_session_server_exited() {
+            end_process_tree(self.child_process.id());
+        }
         let _ = self.child_process.wait();
         end_session_pane_holders(&self.runtime_directory, self.session_id);
     }
@@ -906,12 +926,27 @@ pub fn grant_device_access(
     scope: TokenScope,
     previous_token: Option<&ConnectionToken>,
 ) -> ConnectionToken {
+    grant_device_access_for(router_connection, identity, scope, previous_token, None)
+}
+
+/// Let a device in as [`grant_device_access`] does, for
+/// `grant_lifetime_duration`, or with no end for `None`.
+///
+/// # Panics
+/// When the router makes no invite, or the invite gives no grant.
+pub fn grant_device_access_for(
+    router_connection: &mut Connection,
+    identity: &str,
+    scope: TokenScope,
+    previous_token: Option<&ConnectionToken>,
+    grant_lifetime_duration: Option<Duration>,
+) -> ConnectionToken {
     let invite_result = send_router_request(
         router_connection,
         RouterRequestKind::CreateInvite {
             invited_identity: Some(identity.to_string()),
             scope,
-            expires_in: None,
+            expires_in: grant_lifetime_duration,
             tailscale_node_id: None,
         },
     );
@@ -1012,6 +1047,13 @@ pub fn build_no_such_session_result(session_id: SessionId) -> RouterResult {
         code: IpcErrorCode::NotFound,
         message: format!("no session {session_id} is running"),
     })
+}
+
+/// Wait until the session that starts the next router lets go of the end log
+/// of `runtime_directory`: that router then answers, and the process that
+/// started it has ended.
+pub fn wait_for_end_log_release(runtime_directory: &Path) {
+    drop(RouterEndLog::lock(runtime_directory).expect("the end log opens"));
 }
 
 /// The router serving `runtime_directory`, which a command started on finding
@@ -1359,6 +1401,7 @@ pub fn build_saved_server(
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -1403,4 +1446,42 @@ pub fn list_saved_server_records(
         )
     })
     .collect()
+}
+
+/// Start the echo server on a loopback port: it echoes every chunk back
+/// slowly enough for a cut to land mid-transfer, and ends its write side
+/// at end of input.
+pub fn start_echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
+    let echo_port = listener.local_addr().expect("the echo address").port();
+    std::thread::spawn(move || {
+        for accepted_stream in listener.incoming() {
+            let Ok(mut echo_stream) = accepted_stream else {
+                continue;
+            };
+            let _ = echo_stream.set_read_timeout(Some(WAIT_DURATION));
+            std::thread::spawn(move || {
+                let mut read_buffer = [0u8; 32768];
+                loop {
+                    match echo_stream.read(&mut read_buffer) {
+                        Ok(0) => {
+                            let _ = echo_stream.shutdown(Shutdown::Write);
+                            return;
+                        }
+                        Ok(read_byte_count) => {
+                            if echo_stream
+                                .write_all(&read_buffer[..read_byte_count])
+                                .is_err()
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    echo_port
 }

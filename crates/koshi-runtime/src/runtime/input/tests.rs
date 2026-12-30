@@ -13,7 +13,11 @@ use crate::runtime::command::tests::{
     attach_second_client, build_floating_new_pane_args, create_floating_pane,
     create_session_with_attached_client, get_command_outcome,
 };
+use crate::runtime::event::RuntimeEvent;
 use crate::runtime::pty_inbox::InboxSink;
+use crate::runtime::render_schedule::tests::{
+    mark_changed_views_then_compute_frame_wait, subscribe_and_push_first_frame,
+};
 use crate::runtime::tests::build_viewer;
 use koshi_config::conflict::KeymapVerdict;
 use koshi_config::layer::{PartialKeybindingsConfig, PartialKoshiConfig, PartialLayoutDefaults};
@@ -1770,7 +1774,7 @@ fn split_pane_for_client(
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(source_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction,
             },
             working_directory: None,
@@ -1959,7 +1963,7 @@ fn each_client_types_into_the_stack_member_its_own_view_opens() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: Some(original_pane_id),
-                tab_id: None,
+                tab_reference: None,
             },
             working_directory: None,
             spawn_spec: None,
@@ -2085,7 +2089,7 @@ fn a_key_reaches_the_pane_stacked_onto_the_focused_pane_of_its_own_tab() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(focused_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -2158,7 +2162,7 @@ fn a_key_reaches_the_stack_member_the_clients_history_opens_after_a_close_in_a_t
     let stack_new_pane = Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Stacked {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
         },
         working_directory: None,
         spawn_spec: None,
@@ -3283,5 +3287,156 @@ fn recording_an_operator_for_a_client_with_no_session_inserts_nothing() {
             .get(&pane_id)
             .map(|operator| &operator.client_id),
         None
+    );
+}
+
+/// The uptime that the session reads when an input arrives.
+const SESSION_UPTIME: MachineUptime = MachineUptime::from_millis(600_000);
+
+#[test]
+fn an_input_is_taken_up_to_thirty_seconds_old_and_an_input_of_unknown_age_is_refused() {
+    let typed_before = |age_ms: u64| {
+        Some(MachineUptime::from_millis(
+            SESSION_UPTIME.get_millis() - age_ms,
+        ))
+    };
+    // When the input was typed, the session's uptime, and whether the session
+    // takes the input.
+    let rows = [
+        (typed_before(0), Some(SESSION_UPTIME), true),
+        (typed_before(30_000), Some(SESSION_UPTIME), true),
+        (typed_before(30_001), Some(SESSION_UPTIME), false),
+        (typed_before(600_000), Some(SESSION_UPTIME), false),
+        (
+            Some(MachineUptime::from_millis(600_001)),
+            Some(SESSION_UPTIME),
+            true,
+        ),
+        (None, Some(SESSION_UPTIME), false),
+        (typed_before(0), None, false),
+    ];
+    for (typed_at, session_uptime, is_taken) in rows {
+        let row_name = format!("{typed_at:?} {session_uptime:?}");
+        let (mut server, _fake_pty_backend, client_id, _viewer) = build_test_server();
+        assert_eq!(
+            server.take_client_input(client_id, 7, typed_at, session_uptime, Instant::now()),
+            is_taken,
+            "{row_name}"
+        );
+        let client = server.get_client_mut(client_id).expect("attached");
+        assert_eq!(
+            (
+                client.get_last_taken_request_id(),
+                client.get_input_refusal_count(),
+                client.is_refusing_input()
+            ),
+            if is_taken {
+                (7, 0, false)
+            } else {
+                (0, 1, true)
+            },
+            "{row_name}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_drops_each_input_until_the_answer_that_names_it() {
+    let (mut server, _fake_pty_backend, client_id, _viewer) = build_test_server();
+    let current_time = Instant::now();
+    let take_recent_input = |server: &mut Server, request_id: u64| {
+        server.take_client_input(
+            client_id,
+            request_id,
+            Some(SESSION_UPTIME),
+            Some(SESSION_UPTIME),
+            current_time,
+        )
+    };
+    let accept_input = |server: &mut Server, input_refusal_count: u64| {
+        let _ = server.handle_runtime_event(RuntimeEvent::ClientAcceptedInputRefusal {
+            client_id,
+            input_refusal_count,
+        });
+    };
+
+    assert!(!server.take_client_input(client_id, 1, None, Some(SESSION_UPTIME), current_time));
+    assert!(!take_recent_input(&mut server, 2));
+    accept_input(&mut server, 0);
+    assert!(!take_recent_input(&mut server, 3));
+    accept_input(&mut server, 1);
+    assert!(take_recent_input(&mut server, 4));
+
+    // The answer to the first refusal does not answer the second.
+    assert!(!server.take_client_input(client_id, 5, None, Some(SESSION_UPTIME), current_time));
+    accept_input(&mut server, 1);
+    assert!(!take_recent_input(&mut server, 6));
+    accept_input(&mut server, 2);
+    assert!(take_recent_input(&mut server, 7));
+    assert_eq!(
+        server
+            .get_client_mut(client_id)
+            .expect("attached")
+            .get_last_taken_request_id(),
+        7
+    );
+}
+
+#[test]
+fn an_input_that_an_ended_connection_brought_is_not_taken_again() {
+    let (mut server, _fake_pty_backend, client_id, _viewer) = build_test_server();
+    let taken_request_ids: Vec<u64> = [5, 6, 5, 6, 7, 7]
+        .into_iter()
+        .filter(|request_id| {
+            server.take_client_input(
+                client_id,
+                *request_id,
+                Some(SESSION_UPTIME),
+                Some(SESSION_UPTIME),
+                Instant::now(),
+            )
+        })
+        .collect();
+
+    assert_eq!(taken_request_ids, [5, 6, 7]);
+    let unknown_client_id = ClientId::new();
+    assert!(!server.take_client_input(
+        unknown_client_id,
+        1,
+        Some(SESSION_UPTIME),
+        Some(SESSION_UPTIME),
+        Instant::now(),
+    ));
+}
+
+#[test]
+fn a_taken_input_that_changes_nothing_is_named_by_a_frame_one_second_later() {
+    let (mut server, _fake_pty_backend, client_id, _viewer) = build_test_server();
+    let taken_at = Instant::now();
+    let _delivery_receiver = subscribe_and_push_first_frame(&mut server, client_id, taken_at);
+    let take_input_at = |server: &mut Server, request_id: u64, current_time: Instant| {
+        assert!(server.take_client_input(
+            client_id,
+            request_id,
+            Some(SESSION_UPTIME),
+            Some(SESSION_UPTIME),
+            current_time,
+        ));
+    };
+    take_input_at(&mut server, 1, taken_at);
+    // A second input does not move the time of the frame.
+    take_input_at(&mut server, 2, taken_at + Duration::from_millis(900));
+
+    let early_time = taken_at + Duration::from_millis(999);
+    server.update_input_sequences(early_time);
+    assert_eq!(
+        mark_changed_views_then_compute_frame_wait(&mut server, client_id, early_time),
+        None
+    );
+    let due_time = taken_at + Duration::from_secs(1);
+    server.update_input_sequences(due_time);
+    assert_eq!(
+        mark_changed_views_then_compute_frame_wait(&mut server, client_id, due_time),
+        Some(Duration::ZERO)
     );
 }

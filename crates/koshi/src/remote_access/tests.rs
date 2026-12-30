@@ -622,7 +622,7 @@ fn a_refusal_keeps_the_port_that_is_still_open() {
             None,
             None,
             vec![RouterResult::RemotePortRefused {
-                open_refusal: open_refusal.to_string(),
+                open_refusal: open_refusal.into(),
                 is_remote_access_enabled,
                 remote_port: open_address_text.map(build_remote_port),
                 config_file_path: None,
@@ -798,7 +798,7 @@ fn a_router_that_reads_another_file_is_reported_once_and_its_answer_stands() {
         (
             None,
             vec![RouterResult::RemotePortRefused {
-                open_refusal: "in use".to_string(),
+                open_refusal: "in use".into(),
                 is_remote_access_enabled: false,
                 remote_port: None,
                 config_file_path: Some(router_config_file_path.to_path_buf()),

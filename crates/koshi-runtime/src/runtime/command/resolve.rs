@@ -70,6 +70,30 @@ impl Server {
         self.resolve_target(&envelope.command, &envelope.command_source, session)
     }
 
+    /// `command_source` naming the client its command acts for. An in-session
+    /// CLI acts for the last attached client that typed in its pane
+    /// (`last_typist_client_id_by_pane_id`), else for the client the CLI sent:
+    /// the one that opened the pane. Every other source stays as it is.
+    ///
+    /// Example: alice opened pane `5`, and bob typed `koshi next-tab` in it.
+    /// The command switches bob's tab. Once bob left the session, a program in
+    /// pane `5` acts for alice.
+    pub(super) fn resolve_command_source(
+        &self,
+        mut command_source: CommandSource,
+    ) -> CommandSource {
+        if let CommandSource::InSessionCli {
+            client_id, pane_id, ..
+        } = &mut command_source
+        {
+            if let Some(last_typist_client_id) = self.last_typist_client_id_by_pane_id.get(pane_id)
+            {
+                *client_id = Some(*last_typist_client_id);
+            }
+        }
+        command_source
+    }
+
     /// The client a client-scoped command acts on.
     ///
     /// The command source's own client wins while it is attached to `session`.
@@ -293,6 +317,20 @@ impl Server {
                         session,
                     )
                     .map(drop),
+                PanePlacementTarget::TabSide {
+                    tab_reference,
+                    direction,
+                } => self
+                    .resolve_tab_side(tab_reference.as_ref(), *direction, command_source, session)
+                    .and_then(|tiled_placement_target| {
+                        self.resolve_tiled_placement_target(
+                            command_args,
+                            &tiled_placement_target,
+                            command_source,
+                            session,
+                        )
+                    })
+                    .map(drop),
                 PanePlacementTarget::Floating { .. } => self
                     .resolve_undock_pane_target(command_args, command_source, session)
                     .map(drop),
@@ -372,19 +410,19 @@ impl Server {
                     session,
                 )
                 .map(drop),
-            Command::NewPane(command_args) => match command_args.placement {
+            Command::NewPane(command_args) => match &command_args.placement {
                 NewPanePlacement::Split {
                     source_pane_id,
-                    tab_id,
+                    tab_reference,
                     ..
                 }
                 | NewPanePlacement::Stacked {
                     source_pane_id,
-                    tab_id,
+                    tab_reference,
                 } => self
                     .resolve_new_pane_source(
-                        source_pane_id,
-                        tab_id,
+                        *source_pane_id,
+                        tab_reference.as_ref(),
                         command_args.client_id,
                         command_source,
                         session,
@@ -397,9 +435,9 @@ impl Server {
                 } => self
                     .resolve_new_floating_pane_target(
                         command_args.client_id,
-                        size,
-                        top_left_cell,
-                        is_pinned,
+                        *size,
+                        *top_left_cell,
+                        *is_pinned,
                         command_source,
                         session,
                     )
@@ -442,10 +480,14 @@ impl Server {
                 .resolve_fullscreen_target(command_source, session)
                 .map(drop),
             Command::CloseTab(command_args) => self
-                .resolve_tab_or_active(command_args.tab_id, command_source, session)
+                .resolve_tab_or_active(command_args.tab_reference.as_ref(), command_source, session)
                 .map(drop),
             Command::MoveTab(command_args) => {
-                self.resolve_tab_or_active(command_args.tab_id, command_source, session)?;
+                self.resolve_tab_or_active(
+                    command_args.tab_reference.as_ref(),
+                    command_source,
+                    session,
+                )?;
                 Self::require_tab_index(
                     Self::require_session(session)?,
                     command_args.target_tab_index,
@@ -607,9 +649,15 @@ impl Server {
             .session_by_id
             .get(&pane_target.session_id)
             .ok_or_else(|| Rejection::from_reason(RejectReason::TargetGone))?;
-        let tiled_placement_target = match &command_args.placement_target {
-            Some(tiled_placement_target) => tiled_placement_target.clone(),
-            None => {
+        let tiled_placement_target = match &command_args.dock_destination {
+            DockDestination::Tiled(tiled_placement_target) => tiled_placement_target.clone(),
+            DockDestination::TabSide {
+                tab_reference,
+                direction,
+            } => {
+                self.resolve_tab_side(tab_reference.as_ref(), *direction, command_source, session)?
+            }
+            DockDestination::Nearest => {
                 let client_id = Self::resolve_view_client(
                     command_source.get_target_client_id(),
                     command_source,
@@ -1303,6 +1351,8 @@ impl Server {
     /// new pane. With neither named, it is [`RejectReason::TargetAmbiguous`].
     /// With A alone attached and no client named, it splits the pane that
     /// takes A's input, and A focuses the new pane, as A's own key does.
+    /// With no client attached and none named, it splits the pane that
+    /// [`Self::resolve_unattended_pane_id`] gives, and no client focuses it.
     ///
     /// A source pane inside a floating pane divides that floating pane's tree.
     /// An `explicit_client_id` that is not attached to the session the new
@@ -1310,16 +1360,17 @@ impl Server {
     pub(super) fn resolve_new_pane_source(
         &self,
         source_pane_id: Option<PaneId>,
-        tab_id: Option<TabId>,
+        tab_reference: Option<&TabReference>,
         explicit_client_id: Option<ClientId>,
         command_source: &CommandSource,
         session: Option<&Session>,
     ) -> Result<NewPaneTarget, Rejection> {
-        match (source_pane_id, tab_id) {
+        match (source_pane_id, tab_reference) {
             // An explicit tab picks where the pane lands; the split anchors on
             // that tab's most recently focused pane.
-            (None, Some(tab_id)) => {
+            (None, Some(tab_reference)) => {
                 let session = Self::require_session(session)?;
+                let tab_id = Self::resolve_tab_reference(session, tab_reference)?;
                 let source_pane_id = Self::resolve_tab_anchor_pane_id(session, tab_id)?;
                 let focus_client_id = Self::resolve_new_pane_focus_client_id(
                     explicit_client_id,
@@ -1342,6 +1393,21 @@ impl Server {
             // default pane takes
             // focuses the new pane. An in-session CLI whose client is gone
             // still splits its pane, and focuses the new pane for no client.
+            (None, None)
+                if explicit_client_id.is_none()
+                    && matches!(command_source, CommandSource::ExternalCli { .. })
+                    && session.is_some_and(|session| !session.clients.has_clients()) =>
+            {
+                let session = Self::require_session(session)?;
+                let (starting_tab_id, source_pane_id) = Self::resolve_unattended_pane_id(session)?;
+                Ok(NewPaneTarget {
+                    session_id: session.session_id,
+                    source_pane_id,
+                    layout_area_id: LayoutAreaId::Tab(starting_tab_id),
+                    focus_client_id: None,
+                    command_source_client_id: None,
+                })
+            }
             (source_pane_id, _) => {
                 let pane_target = self.resolve_pane_target(
                     source_pane_id,
@@ -1405,14 +1471,9 @@ impl Server {
     ///   [`MAX_FLOATING_PANES_PER_SESSION`](koshi_core::constant::MAX_FLOATING_PANES_PER_SESSION)
     ///   floating panes, else [`RejectReason::InvalidState`]
     ///   `a session holds at most 12 floating panes`.
-    /// - The designated client is `client_id` when set, else the command
-    ///   source's client while attached, else the sole attached client
-    ///   ([`Self::resolve_view_client`]). With `client_id` unset and no client
-    ///   attached, there is none.
-    /// - The desired size is `size`, or [`DEFAULT_FLOATING_PANE_SIZE`]. It is
-    ///   solved against the designated client's floating viewport, else the
-    ///   shared floating viewport; with neither the pane takes the floating
-    ///   minimum ([`Session::compute_new_floating_pane_size`]).
+    /// - The designated client is [`Self::resolve_designated_client`]'s.
+    /// - The desired size is `size`, or [`DEFAULT_FLOATING_PANE_SIZE`], solved
+    ///   by [`Session::compute_new_floating_pane_size`].
     /// - The PTY takes [`compute_one_pane_floating_content_size`] of the
     ///   solved outer size: `40x12` → `38x9`.
     /// - The designated client's position is `Moved(top_left_cell)`,
@@ -1427,7 +1488,8 @@ impl Server {
     ///   the client's screen, so it has no position to pin`.
     /// - The working directory comes from the in-session CLI's own pane, else
     ///   from the pane that takes the designated client's input
-    ///   ([`Client::get_active_focused_pane_id`]).
+    ///   ([`Client::get_active_focused_pane_id`]), else
+    ///   [`Self::find_unattended_working_directory_pane_id`]'s.
     pub(super) fn resolve_new_floating_pane_target(
         &self,
         client_id: Option<ClientId>,
@@ -1444,16 +1506,8 @@ impl Server {
                 &FloatingSetError::TooManyPanes.to_string(),
             ));
         }
-        let is_any_client_attached = session.clients.list_attached_clients().next().is_some();
-        let designated_client_id = if client_id.is_none() && !is_any_client_attached {
-            None
-        } else {
-            Some(Self::resolve_view_client(
-                client_id,
-                command_source,
-                session,
-            )?)
-        };
+        let designated_client_id =
+            Self::resolve_designated_client(client_id, command_source, session)?;
         let desired_size = size.unwrap_or(DEFAULT_FLOATING_PANE_SIZE);
         let solved_size =
             session.compute_new_floating_pane_size(desired_size, designated_client_id);
@@ -1486,10 +1540,13 @@ impl Server {
                 FloatingPanePosition::Pinned(drawn_rect.origin)
             }
         };
-        let working_directory_pane_id = match command_source {
-            CommandSource::InSessionCli { pane_id, .. } => Some(*pane_id),
-            _ => designated_client_id
-                .and_then(|client_id| session.clients.get_client_by_id(client_id))
+        let working_directory_pane_id = match (command_source, designated_client_id) {
+            (CommandSource::InSessionCli { .. }, _) | (_, None) => {
+                Self::find_unattended_working_directory_pane_id(command_source, session)
+            }
+            (_, Some(client_id)) => session
+                .clients
+                .get_client_by_id(client_id)
                 .and_then(Client::get_active_focused_pane_id),
         };
         Ok(NewFloatingPaneTarget {
@@ -2144,22 +2201,19 @@ impl Server {
     /// ([`Self::resolve_view_client`]). With clients A and B attached,
     /// `koshi actions run core:close-tab --client <A>` closes A's active tab. Fails
     /// with [`RejectReason::TargetNotFound`] when there is no session context,
-    /// with [`Self::require_tab`]'s refusal when the tab is gone, and with
+    /// with [`Self::resolve_tab_reference`]'s refusal of the named tab, and with
     /// [`RejectReason::InvalidState`]
     /// `<pane> is floating and belongs to no tab` when an in-session CLI's
     /// command source pane floats and no tab is named.
     pub(super) fn resolve_tab_or_active(
         &self,
-        requested_tab_id: Option<TabId>,
+        tab_reference: Option<&TabReference>,
         command_source: &CommandSource,
         session: Option<&Session>,
     ) -> Result<TabId, Rejection> {
         let session = Self::require_session(session)?;
-        match requested_tab_id {
-            Some(tab_id) => {
-                Self::require_tab(session, tab_id)?;
-                Ok(tab_id)
-            }
+        match tab_reference {
+            Some(tab_reference) => Self::resolve_tab_reference(session, tab_reference),
             None => {
                 if let CommandSource::InSessionCli { pane_id, .. } = command_source {
                     Self::require_live_source_pane(session, *pane_id)?;
@@ -2188,6 +2242,71 @@ impl Server {
         }
     }
 
+    /// The insertion at the `direction` side of the tab `tab_reference` names
+    /// ([`Self::resolve_tab_reference`]), else of the tab a command acts in:
+    /// the tab holding the issuing pane, for an in-session CLI in a tiled pane,
+    /// else the active tab of the client the source names, else of the acting
+    /// client ([`Self::resolve_view_client`]). The refusals of both pass
+    /// through.
+    pub(super) fn resolve_tab_side(
+        &self,
+        tab_reference: Option<&TabReference>,
+        direction: Direction,
+        command_source: &CommandSource,
+        session: Option<&Session>,
+    ) -> Result<TiledPlacementTarget, Rejection> {
+        let session = Self::require_session(session)?;
+        let issuing_tab_id = match command_source {
+            CommandSource::InSessionCli { pane_id, .. } => session
+                .find_tab_by_pane_id(*pane_id)
+                .map(|tab| tab.get_tab_id()),
+            _ => None,
+        };
+        let destination_tab_id = match (tab_reference, issuing_tab_id) {
+            (Some(tab_reference), _) => Self::resolve_tab_reference(session, tab_reference)?,
+            (None, Some(issuing_tab_id)) => issuing_tab_id,
+            (None, None) => {
+                let client_id = Self::resolve_view_client(
+                    command_source.get_target_client_id(),
+                    command_source,
+                    session,
+                )?;
+                Self::require_client(session, client_id)?.get_active_tab_id()
+            }
+        };
+        Ok(TiledPlacementTarget::Split {
+            destination_tab_id,
+            anchor: PanePlacementAnchor::Tab,
+            direction,
+        })
+    }
+
+    /// Resolve the client a new tab or a new pane is made for:
+    /// `None` when the command names no client and no client is attached to
+    /// `session`, else [`Self::resolve_view_client`].
+    pub(super) fn resolve_designated_client(
+        explicit_client_id: Option<ClientId>,
+        command_source: &CommandSource,
+        session: &Session,
+    ) -> Result<Option<ClientId>, Rejection> {
+        if explicit_client_id.is_none() && !session.clients.has_clients() {
+            return Ok(None);
+        }
+        Self::resolve_view_client(explicit_client_id, command_source, session).map(Some)
+    }
+
+    /// The pane that stands in for a focused pane while no client is attached
+    /// to `session`: the anchor pane ([`Self::resolve_tab_anchor_pane_id`]) of
+    /// the tab the next client opens on ([`Session::find_starting_tab_id`]).
+    /// [`RejectReason::TargetNotFound`] for a session with no tab.
+    fn resolve_unattended_pane_id(session: &Session) -> Result<(TabId, PaneId), Rejection> {
+        let starting_tab_id = session
+            .find_starting_tab_id()
+            .ok_or_else(|| Rejection::from_reason(RejectReason::TargetNotFound))?;
+        let anchor_pane_id = Self::resolve_tab_anchor_pane_id(session, starting_tab_id)?;
+        Ok((starting_tab_id, anchor_pane_id))
+    }
+
     /// Resolve the client a tab-view command acts for: the explicit `client`
     /// argument when set — it wins even over an in-session issuer, and one not
     /// attached to the acting session is [`RejectReason::TargetNotFound`] with
@@ -2214,20 +2333,61 @@ impl Server {
         }
     }
 
-    /// Resolve the [`Command::NewTab`] target: the session the tab joins and
-    /// the client that switches onto it ([`Self::resolve_view_client`]).
-    /// Validation and [`Self::handle_new_tab`] both call it.
+    /// Resolve the [`Command::NewTab`] target: the session the tab joins, the
+    /// client that switches onto it ([`Self::resolve_designated_client`]), the
+    /// pane area of that client, else the session's
+    /// [`last_pane_area`](Session::last_pane_area), and the pane whose working
+    /// directory the tab opens in. A client reporting [`PaneArea::Starving`]
+    /// is [`Self::build_no_tab_room_rejection`]. Validation and
+    /// [`Self::handle_new_tab`] both call it.
     pub(super) fn resolve_new_tab_target(
         command_args: &NewTabArgs,
         command_source: &CommandSource,
         session: Option<&Session>,
     ) -> Result<NewTabTarget, Rejection> {
         let session = Self::require_session(session)?;
-        let client_id = Self::resolve_view_client(command_args.client_id, command_source, session)?;
+        let client_id =
+            Self::resolve_designated_client(command_args.client_id, command_source, session)?;
+        let (pane_area, working_directory_pane_id) = match client_id {
+            Some(client_id) => {
+                let client = Self::require_client(session, client_id)?;
+                let pane_area = client
+                    .get_pane_area()
+                    .ok_or_else(Self::build_no_tab_room_rejection)?;
+                (pane_area, client.get_active_focused_pane_id())
+            }
+            None => (
+                session.last_pane_area,
+                Self::find_unattended_working_directory_pane_id(command_source, session),
+            ),
+        };
         Ok(NewTabTarget {
             session_id: session.session_id,
             client_id,
+            pane_area,
+            working_directory_pane_id,
         })
+    }
+
+    /// The refusal of a new tab whose pane area holds no pane.
+    pub(super) fn build_no_tab_room_rejection() -> Rejection {
+        Rejection::from_reason_and_help(RejectReason::MinimumSize, "not enough space for a new tab")
+    }
+
+    /// The pane whose working directory a new tab or a new floating pane opens
+    /// in while no client is attached to `session`: the issuing pane of an
+    /// in-session CLI, else the pane [`Self::resolve_unattended_pane_id`]
+    /// gives.
+    fn find_unattended_working_directory_pane_id(
+        command_source: &CommandSource,
+        session: &Session,
+    ) -> Option<PaneId> {
+        match command_source {
+            CommandSource::InSessionCli { pane_id, .. } => Some(*pane_id),
+            _ => Self::resolve_unattended_pane_id(session)
+                .ok()
+                .map(|(_, pane_id)| pane_id),
+        }
     }
 
     /// Resolve the [`Command::TogglePaneFullscreen`] target: the pane the zoom
@@ -2291,8 +2451,8 @@ impl Server {
 
     /// Resolve the [`Command::FocusTab`] target: the client whose view
     /// switches ([`Self::resolve_view_client`]) and the concrete tab the
-    /// target names — an id the session does not hold is
-    /// [`Self::require_tab`]'s refusal, an index past the last tab is
+    /// target names — an id or a name that names no tab of the session is
+    /// [`Self::resolve_tab_reference`]'s refusal, an index past the last tab is
     /// [`Self::require_tab_index`]'s refusal, and `Next`/`Previous` step
     /// from the *target* client's active tab, wrapping at the ends. Validation
     /// and [`Self::handle_focus_tab`] both call it.
@@ -2304,14 +2464,13 @@ impl Server {
         let session = Self::require_session(session)?;
         let client_id = Self::resolve_view_client(command_args.client_id, command_source, session)?;
         let client = Self::require_client(session, client_id)?;
-        let tab_target = match command_args.focus_target {
-            TabTarget::Id(tab_id) => {
-                Self::require_tab(session, tab_id)?;
-                tab_ops::TabTarget::Id(tab_id)
+        let tab_target = match &command_args.focus_target {
+            TabTarget::Tab(tab_reference) => {
+                tab_ops::TabTarget::Id(Self::resolve_tab_reference(session, tab_reference)?)
             }
             TabTarget::Index(tab_index) => {
-                Self::require_tab_index(session, tab_index)?;
-                tab_ops::TabTarget::Index(tab_index)
+                Self::require_tab_index(session, *tab_index)?;
+                tab_ops::TabTarget::Index(*tab_index)
             }
             TabTarget::Next => tab_ops::TabTarget::Next,
             TabTarget::Previous => tab_ops::TabTarget::Previous,
@@ -2395,6 +2554,55 @@ impl Server {
         session.tabs.get(&tab_id).ok_or_else(|| {
             build_member_not_in_session_rejection(session, SessionMemberId::Tab(tab_id))
         })
+    }
+
+    /// The tab of `session` that `tab_reference` names: the id of a tab the
+    /// session holds, or the display name of exactly one of its tabs.
+    ///
+    /// An id the session does not hold is [`Self::require_tab`]'s refusal. A
+    /// name of no tab is [`RejectReason::TargetNotFound`] with the help ``no
+    /// tab named `logs` in session `work` ``. A name of several tabs is
+    /// [`RejectReason::TargetAmbiguous`], and its help lists their ids in tab
+    /// order: ``several tabs are named `logs` in session `work`: tab-<uuid>,
+    /// tab-<uuid>; use the tab id``.
+    pub(super) fn resolve_tab_reference(
+        session: &Session,
+        tab_reference: &TabReference,
+    ) -> Result<TabId, Rejection> {
+        let tab_name = match tab_reference {
+            TabReference::TabId(tab_id) => {
+                return Self::require_tab(session, *tab_id).map(Tab::get_tab_id);
+            }
+            TabReference::TabName(tab_name) => tab_name,
+        };
+        let mut matching_tabs: Vec<&Tab> = session
+            .tabs
+            .values()
+            .filter(|tab| tab.get_tab_name() == tab_name)
+            .collect();
+        matching_tabs.sort_by_key(|tab| tab.get_tab_index());
+        let session_name = &session.session_name;
+        match matching_tabs.as_slice() {
+            [only_tab] => Ok(only_tab.get_tab_id()),
+            [] => Err(Rejection::from_reason_and_help(
+                RejectReason::TargetNotFound,
+                &format!("no tab named `{tab_name}` in session `{session_name}`"),
+            )),
+            several_tabs => {
+                let tab_ids_text = several_tabs
+                    .iter()
+                    .map(|tab| tab.get_tab_id().to_string())
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                Err(Rejection::from_reason_and_help(
+                    RejectReason::TargetAmbiguous,
+                    &format!(
+                        "several tabs are named `{tab_name}` in session `{session_name}`: \
+                         {tab_ids_text}; use the tab id"
+                    ),
+                ))
+            }
+        }
     }
 
     /// Confirm a tab sits at display position `tab_index` in `session`, whose

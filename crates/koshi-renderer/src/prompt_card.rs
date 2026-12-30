@@ -1,19 +1,29 @@
-//! The file upload card: the question card a paste of files can open, and the
-//! progress card an upload shows, drawn at the bottom of the pane area. This
-//! module places the card and its buttons; [`crate::render_frame`] draws it.
+//! The prompt card, drawn at the bottom of the pane area: the question a paste
+//! of files can open, the progress of an upload, and the question before an
+//! Enter goes to a pane after typed input was lost. This module places the card
+//! and its buttons; [`crate::render_frame`] draws it.
 
 use ratatui::layout::Rect as RatatuiRect;
 
 use koshi_core::geometry::{Point, Rect, Size};
 
-/// The question card's button that uploads the pasted files.
+/// The file upload question's button that uploads the pasted files.
 pub const UPLOAD_BUTTON_TEXT: &str = "[Upload]";
 
-/// The question card's button that pastes the text as it was pasted.
+/// The file upload question's button that pastes the text as it was pasted.
 pub const PASTE_TEXT_BUTTON_TEXT: &str = "[Paste the text]";
 
 /// The progress card's button that stops the upload.
 pub const STOP_BUTTON_TEXT: &str = "[Stop]";
+
+/// The send-Enter question's button that sends the withheld Enter.
+pub const SEND_ENTER_BUTTON_TEXT: &str = "[Send Enter]";
+
+/// The send-Enter question's button that sends the withheld paste.
+pub const SEND_PASTE_BUTTON_TEXT: &str = "[Send paste]";
+
+/// The send-Enter question's button that sends nothing.
+pub const CANCEL_BUTTON_TEXT: &str = "[Cancel]";
 
 /// The blank cells between the card's text and its first button, and between
 /// two buttons.
@@ -23,62 +33,80 @@ const CARD_GAP_COLUMN_COUNT: u16 = 2;
 /// border.
 const CARD_ROW_COUNT: u16 = 3;
 
-/// Which file upload card a viewer shows.
+/// Which prompt card a viewer shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileUploadCardKind {
-    /// The question card, with [`UPLOAD_BUTTON_TEXT`] and
+pub enum PromptCardKind {
+    /// The file upload question, with [`UPLOAD_BUTTON_TEXT`] and
     /// [`PASTE_TEXT_BUTTON_TEXT`].
-    Question,
-    /// The progress card, with [`STOP_BUTTON_TEXT`].
-    Progress,
+    FileUploadQuestion,
+    /// The file upload progress, with [`STOP_BUTTON_TEXT`].
+    FileUploadProgress,
+    /// The question whether a withheld Enter goes to the pane, with
+    /// [`SEND_ENTER_BUTTON_TEXT`] and [`CANCEL_BUTTON_TEXT`].
+    SendEnterQuestion,
+    /// The question whether a withheld paste that holds a line break goes to
+    /// the pane, with [`SEND_PASTE_BUTTON_TEXT`] and [`CANCEL_BUTTON_TEXT`].
+    SendPasteQuestion,
 }
 
-/// One button of a file upload card.
+/// One button of a prompt card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileUploadCardButton {
+pub enum PromptCardButton {
     /// [`UPLOAD_BUTTON_TEXT`]: runs `core:upload-pasted-files`.
     Upload,
     /// [`PASTE_TEXT_BUTTON_TEXT`]: runs `core:paste-pasted-text`.
     PasteText,
     /// [`STOP_BUTTON_TEXT`]: runs `core:stop-file-upload`.
     Stop,
+    /// [`SEND_ENTER_BUTTON_TEXT`]: runs `core:send-enter`.
+    SendEnter,
+    /// [`SEND_PASTE_BUTTON_TEXT`]: runs `core:send-enter`.
+    SendPaste,
+    /// [`CANCEL_BUTTON_TEXT`]: runs `core:cancel-enter`.
+    Cancel,
 }
 
-impl FileUploadCardButton {
+impl PromptCardButton {
     /// The text the button shows.
     #[must_use]
     pub fn get_button_text(self) -> &'static str {
         match self {
-            FileUploadCardButton::Upload => UPLOAD_BUTTON_TEXT,
-            FileUploadCardButton::PasteText => PASTE_TEXT_BUTTON_TEXT,
-            FileUploadCardButton::Stop => STOP_BUTTON_TEXT,
+            PromptCardButton::Upload => UPLOAD_BUTTON_TEXT,
+            PromptCardButton::PasteText => PASTE_TEXT_BUTTON_TEXT,
+            PromptCardButton::Stop => STOP_BUTTON_TEXT,
+            PromptCardButton::SendEnter => SEND_ENTER_BUTTON_TEXT,
+            PromptCardButton::SendPaste => SEND_PASTE_BUTTON_TEXT,
+            PromptCardButton::Cancel => CANCEL_BUTTON_TEXT,
         }
     }
 }
 
-/// The file upload card one frame draws.
+/// The prompt card one frame draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileUploadCard {
+pub struct PromptCard {
     /// Which card it is.
-    pub card_kind: FileUploadCardKind,
+    pub card_kind: PromptCardKind,
     /// The cells the card's text takes when drawn whole.
     pub text_column_count: u16,
     /// The button the viewer's pointer is over, drawn in the hover style.
-    pub hovered_button: Option<FileUploadCardButton>,
+    pub hovered_button: Option<PromptCardButton>,
 }
 
-impl FileUploadCardKind {
-    /// The card's buttons, left to right: [`FileUploadCardButton::Upload`] and
-    /// [`FileUploadCardButton::PasteText`] on the question card,
-    /// [`FileUploadCardButton::Stop`] on the progress card.
+impl PromptCardKind {
+    /// The card's buttons, left to right.
     #[must_use]
-    pub fn list_buttons(self) -> &'static [FileUploadCardButton] {
+    pub fn list_buttons(self) -> &'static [PromptCardButton] {
         match self {
-            FileUploadCardKind::Question => &[
-                FileUploadCardButton::Upload,
-                FileUploadCardButton::PasteText,
-            ],
-            FileUploadCardKind::Progress => &[FileUploadCardButton::Stop],
+            PromptCardKind::FileUploadQuestion => {
+                &[PromptCardButton::Upload, PromptCardButton::PasteText]
+            }
+            PromptCardKind::FileUploadProgress => &[PromptCardButton::Stop],
+            PromptCardKind::SendEnterQuestion => {
+                &[PromptCardButton::SendEnter, PromptCardButton::Cancel]
+            }
+            PromptCardKind::SendPasteQuestion => {
+                &[PromptCardButton::SendPaste, PromptCardButton::Cancel]
+            }
         }
     }
 }
@@ -86,19 +114,19 @@ impl FileUploadCardKind {
 /// Where the card and its parts sit on the viewer's screen. Every rect counts
 /// screen cells from the viewer's top-left cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileUploadCardLayout {
+pub struct PromptCardLayout {
     /// The card's whole box, its border ring included.
     pub card_rect: Rect,
     /// The cells of the text row the text may take, one row tall.
     pub text_rect: Rect,
     /// Each button with its cells, left to right.
-    pub button_rects: Vec<(FileUploadCardButton, Rect)>,
+    pub button_rects: Vec<(PromptCardButton, Rect)>,
 }
 
-impl FileUploadCardLayout {
+impl PromptCardLayout {
     /// The button at `screen_point`, or `None` off every button.
     #[must_use]
-    pub fn find_button_at(&self, screen_point: Point) -> Option<FileUploadCardButton> {
+    pub fn find_button_at(&self, screen_point: Point) -> Option<PromptCardButton> {
         self.button_rects
             .iter()
             .find(|(_, button_rect)| button_rect.is_point_inside(screen_point))
@@ -106,7 +134,7 @@ impl FileUploadCardLayout {
     }
 }
 
-/// The layout of `file_upload_card` over `pane_area`, the screen cells of the
+/// The layout of `prompt_card` over `pane_area`, the screen cells of the
 /// pane area.
 ///
 /// The card is 3 rows tall and sits on the last 3 rows of the pane area,
@@ -121,11 +149,11 @@ impl FileUploadCardLayout {
 /// `(0, 1)` is 32 columns wide at `(24, 22)`: text at `(26, 23)`, 20 wide, and
 /// `[Stop]` at `(48, 23)`.
 #[must_use]
-pub fn find_file_upload_card_layout(
-    file_upload_card: FileUploadCard,
+pub fn find_prompt_card_layout(
+    prompt_card: PromptCard,
     pane_area: RatatuiRect,
-) -> Option<FileUploadCardLayout> {
-    let card_buttons = file_upload_card.card_kind.list_buttons();
+) -> Option<PromptCardLayout> {
+    let card_buttons = prompt_card.card_kind.list_buttons();
     let buttons_column_count: u16 = card_buttons
         .iter()
         .map(|card_button| button_text_column_count(*card_button))
@@ -137,7 +165,7 @@ pub fn find_file_upload_card_layout(
         return None;
     }
     let card_column_count = frame_column_count
-        .saturating_add(file_upload_card.text_column_count)
+        .saturating_add(prompt_card.text_column_count)
         .clamp(least_card_column_count, pane_area.width);
     let card_rect = Rect::from_origin_and_size(
         Point {
@@ -180,7 +208,7 @@ pub fn find_file_upload_card_layout(
         ));
         button_column += button_column_count + CARD_GAP_COLUMN_COUNT;
     }
-    Some(FileUploadCardLayout {
+    Some(PromptCardLayout {
         card_rect,
         text_rect,
         button_rects,
@@ -189,7 +217,7 @@ pub fn find_file_upload_card_layout(
 
 /// The cells `card_button`'s text takes: each button text is ASCII, one cell a
 /// character.
-fn button_text_column_count(card_button: FileUploadCardButton) -> u16 {
+fn button_text_column_count(card_button: PromptCardButton) -> u16 {
     card_button.get_button_text().len() as u16
 }
 

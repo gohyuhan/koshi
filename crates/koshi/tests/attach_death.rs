@@ -108,11 +108,11 @@ fn a_killed_session_server_ends_the_attaching_client_with_the_death_message() {
     let home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     let session_id = SessionId::new();
-    let mut session_process =
-        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
     let _client_started_router = RouterStartedByClient {
         runtime_directory: runtime_directory.clone(),
     };
+    let mut session_process =
+        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
@@ -145,11 +145,11 @@ fn an_attaching_client_comes_back_after_the_session_replaces_its_image() {
     let home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     let session_id = SessionId::new();
-    let _session_process =
-        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
     let _client_started_router = RouterStartedByClient {
         runtime_directory: runtime_directory.clone(),
     };
+    let _session_process =
+        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
@@ -254,11 +254,11 @@ fn a_detach_ends_the_attaching_client_with_a_success() {
     let home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     let session_id = SessionId::new();
-    let _session_process =
-        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
     let _client_started_router = RouterStartedByClient {
         runtime_directory: runtime_directory.clone(),
     };
+    let _session_process =
+        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut attaching_client = start_attaching_client(home_directory.path(), session_id);
@@ -403,11 +403,11 @@ fn an_attaching_client_ignores_stop_signals_and_ends_by_a_termination_signal() {
     let home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     let session_id = SessionId::new();
-    let _session_process =
-        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
     let _client_started_router = RouterStartedByClient {
         runtime_directory: runtime_directory.clone(),
     };
+    let _session_process =
+        start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
 
     wait_for_session_server(&runtime_directory, session_id);
     let mut terminal_attaching_client = start_terminal_koshi_command(

@@ -259,6 +259,29 @@ fn several_clients_and_no_client_named_is_refused_as_ambiguous() {
 }
 
 #[test]
+fn a_request_from_a_pane_goes_to_the_client_that_typed_last_in_it() {
+    let (mut runtime, first_client_id) = build_runtime_with_one_client();
+    let (session_id, _, pane_id) = get_only_session_slot(&runtime);
+    let second_client_id = attach_second_client(&mut runtime, first_client_id, None);
+    let (first_delivery_receiver, _) = runtime.subscribe(first_client_id, 60, None);
+    let (second_delivery_receiver, _) = runtime.subscribe(second_client_id, 60, None);
+    runtime.handle_attach_answer_received(first_client_id);
+    runtime.handle_attach_answer_received(second_client_id);
+    runtime.record_pane_typist(second_client_id, pane_id);
+
+    let (response_sender, _response_receiver) = mpsc::channel();
+    runtime.request_client_action(
+        CommandId::new(),
+        &build_in_session_source(session_id, Some(first_client_id), pane_id),
+        build_toggle_notification_center_reference(),
+        response_sender,
+    );
+
+    assert_eq!(take_client_action_request_id(&second_delivery_receiver), 0);
+    assert!(first_delivery_receiver.try_recv().is_err());
+}
+
+#[test]
 fn a_client_awaiting_reconnect_is_refused_as_reconnecting() {
     let (mut runtime, client_id) = build_runtime_with_one_client();
     let (session_id, _, _) = get_only_session_slot(&runtime);

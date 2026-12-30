@@ -41,7 +41,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use koshi_config::types::BoundAction;
-use koshi_core::action::{ActionHandlerReference, ActionReference, ClientActionKind};
+use koshi_core::action::{
+    ActionHandlerReference, ActionReference, ClientActionKind, OwnInputReason,
+};
 use koshi_core::command::{
     Command, FocusPaneArgs, FocusTarget, MoveFloatingPaneArgs, PanePlacementAnchor,
     TiledPlacementTarget,
@@ -80,10 +82,9 @@ pub(crate) enum RequestedClientActionFit {
     /// The action ends a mode that is off: it changes nothing, and the viewer
     /// answers that it ran.
     HasItsResult,
-    /// The action reads or writes files on the viewer's machine
-    /// ([`ClientActionKind::is_file_moving_action`]), or answers a question
-    /// of any kind ([`ClientActionKind::is_question_answer_action`]), and the
-    /// viewer refuses it from every request.
+    /// The action reads or writes files on the viewer's machine, or answers a
+    /// question of any kind ([`ClientActionKind::find_own_input_reason`]), and
+    /// the viewer refuses it from every request.
     RunsOnlyFromOwnInput {
         /// The sentence the refusal carries, such as
         /// `core:upload-clipboard-image reads or writes files on this machine;
@@ -184,6 +185,8 @@ pub(crate) fn resolve_requested_client_action_modes(
         ClientActionKind::PastePastedText => Ends(LockMode::FileUploadQuestion),
         ClientActionKind::StopFileUpload => Ends(LockMode::FileUploadProgress),
         ClientActionKind::UploadClipboardImage => RunsIn(BASE_INPUT_MODES),
+        ClientActionKind::SendEnter => RunsIn(&[LockMode::SendEnterQuestion]),
+        ClientActionKind::CancelEnter => Ends(LockMode::SendEnterQuestion),
     }
 }
 
@@ -376,19 +379,18 @@ impl Client {
     /// Return the keymap mode that owns this viewer's keyboard with the
     /// keybinding hint popup closed.
     ///
-    /// The file upload card, the floating pane tray, the open notification
-    /// center, pane placement mode, the move chooser, and floating pane move
+    /// The prompt card, the floating pane tray, the open notification center, pane placement mode, the move chooser, and floating pane move
     /// mode are local submodes layered over the stored normal or locked mode
     /// ([`find_viewer_local_input_mode`](Self::find_viewer_local_input_mode)).
     /// Entering one changes key resolution only; it does not change the
-    /// session lock state. The file upload card's mode owns the keyboard
+    /// session lock state. The prompt card's mode owns the keyboard
     /// whatever the link does. Every other submode owns it only while the
     /// viewer is [`LinkStatus::Linked`]: with no link, the stored base mode
     /// does, and `<C-q>` in the default keymap reaches `core:quit`.
     #[must_use]
     pub(crate) fn get_input_mode_under_keybinding_hint_popup(&self) -> LockMode {
-        if let Some(file_upload_card_mode) = self.find_file_upload_card_mode() {
-            return file_upload_card_mode;
+        if let Some(prompt_card_mode) = self.find_prompt_card_mode() {
+            return prompt_card_mode;
         }
         if self.link_status != LinkStatus::Linked {
             return self.lock_mode;
@@ -407,7 +409,8 @@ impl Client {
     /// is open, `PanePlacement` while pane placement mode is active,
     /// `PaneMoveChoice` while the move chooser is on, and
     /// `FloatingPaneMove` while floating pane move mode is on. `None` when no
-    /// submode is on.
+    /// submode is on, and under the question before an Enter: the keys it does
+    /// not bind go to the pane.
     #[must_use]
     pub(crate) fn find_viewer_local_input_mode(&self) -> Option<LockMode> {
         std::iter::once(LockMode::KeybindingHintPopup)
@@ -430,9 +433,9 @@ impl Client {
                 matches!(self.pane_move_mode, Some(PaneMoveMode::FloatingPaneMove(_)))
             }
             LockMode::KeybindingHintPopup => self.keybinding_hint_popup.is_some(),
-            LockMode::FileUploadQuestion | LockMode::FileUploadProgress => {
-                self.find_file_upload_card_mode() == Some(lock_mode)
-            }
+            LockMode::FileUploadQuestion
+            | LockMode::FileUploadProgress
+            | LockMode::SendEnterQuestion => self.find_prompt_card_mode() == Some(lock_mode),
         }
     }
 
@@ -441,14 +444,13 @@ impl Client {
     /// run the action ([`resolve_requested_client_action_modes`]):
     ///
     /// - an action that reads or writes files on this machine
-    ///   ([`ClientActionKind::is_file_moving_action`]) is refused in every
-    ///   mode: `core:upload-clipboard-image reads or writes files on this
-    ///   machine; it runs only from this terminal's own keys`;
+    ///   ([`OwnInputReason::MovesFiles`]) is refused in every mode:
+    ///   `core:upload-clipboard-image reads or writes files on this machine; it
+    ///   runs only from this terminal's own keys`;
     /// - an action that answers a question of any kind
-    ///   ([`ClientActionKind::is_question_answer_action`]) is refused in
-    ///   every mode: `core:accept-selected-question answers a question for the
-    ///   person at this terminal; it runs only from this terminal's own
-    ///   keys`;
+    ///   ([`OwnInputReason::AnswersQuestion`]) is refused in every mode:
+    ///   `core:accept-selected-question answers a question for the person at this
+    ///   terminal; it runs only from this terminal's own keys`;
     /// - an action that runs in listed modes runs when one of them owns the
     ///   keyboard: the mode that owns it with the keybinding hint popup
     ///   closed for an action that is no popup action
@@ -469,19 +471,16 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
-        if client_action_kind.is_file_moving_action() {
-            return RequestedClientActionFit::RunsOnlyFromOwnInput {
-                refusal_help: format!(
-                    "{action_reference} reads or writes files on this machine; it runs only \
-                     from this terminal's own keys"
-                ),
+        if let Some(own_input_reason) = client_action_kind.find_own_input_reason() {
+            let reason_text = match own_input_reason {
+                OwnInputReason::MovesFiles => "reads or writes files on this machine",
+                OwnInputReason::AnswersQuestion => {
+                    "answers a question for the person at this terminal"
+                }
             };
-        }
-        if client_action_kind.is_question_answer_action() {
             return RequestedClientActionFit::RunsOnlyFromOwnInput {
                 refusal_help: format!(
-                    "{action_reference} answers a question for the person at this terminal; it \
-                     runs only from this terminal's own keys"
+                    "{action_reference} {reason_text}; it runs only from this terminal's own keys"
                 ),
             };
         }
@@ -842,6 +841,12 @@ impl Client {
             ClientActionKind::UploadClipboardImage => PlacementInputAction::FileUpload {
                 file_upload_action: FileUploadAction::UploadClipboardImage,
             },
+            ClientActionKind::SendEnter => {
+                PlacementInputAction::AnswerSendEnterQuestion { should_send: true }
+            }
+            ClientActionKind::CancelEnter => {
+                PlacementInputAction::AnswerSendEnterQuestion { should_send: false }
+            }
             ClientActionKind::CloseKeybindingHintPopup => {
                 self.close_keybinding_hint_popup();
                 PlacementInputAction::Consumed
@@ -1203,7 +1208,7 @@ impl Client {
             command_id: CommandId::new(),
             command: Command::FocusPane(FocusPaneArgs {
                 focus_target: FocusTarget::Pane(pane_id),
-                client_id: Some(self.client_id),
+                client_id: None,
             }),
         }
     }
@@ -1572,7 +1577,7 @@ impl Client {
     /// open sequence but toggles the keybinding hint popup on its own fires
     /// that toggle and keeps the sequence open, which the popup reads when it
     /// opens: `<C-p>` then `<A-/>` fires
-    /// `core:toggle-keybinding-hint-popup`. Under a file upload card, a sequence whose
+    /// `core:toggle-keybinding-hint-popup`. Under a prompt card, a sequence whose
     /// first chord the card's mode binds resolves in the card's mode, and every
     /// other sequence resolves in the base mode: `Esc` on the progress card fires
     /// `core:stop-file-upload`, and `a` over normal mode yields
@@ -1733,7 +1738,7 @@ impl Client {
     /// The keymap mode that resolves a key sequence whose first chord is
     /// `first_chord`: the mode that owns the keyboard
     /// ([`get_active_input_mode`](Self::get_active_input_mode)), except under a
-    /// file upload card. There, a sequence whose first chord the card's mode
+    /// prompt card. There, a sequence whose first chord the card's mode
     /// binds, alone or as a prefix, resolves in the card's mode, and every other
     /// sequence resolves in the stored base mode. Example: on the question card,
     /// `Enter` resolves in `file-upload-question`, and `<C-t>` resolves in
@@ -1742,7 +1747,9 @@ impl Client {
         let active_input_mode = self.get_active_input_mode();
         if !matches!(
             active_input_mode,
-            LockMode::FileUploadQuestion | LockMode::FileUploadProgress
+            LockMode::FileUploadQuestion
+                | LockMode::FileUploadProgress
+                | LockMode::SendEnterQuestion
         ) {
             return active_input_mode;
         }

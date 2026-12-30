@@ -713,6 +713,73 @@ fn detach_client_returns_the_exact_record_it_removed() {
 }
 
 #[test]
+fn last_pane_area_is_the_pane_area_of_the_client_that_left_last_with_room_for_a_pane() {
+    let tab_id = TabId::new();
+    let mut session = build_empty_session();
+    assert_eq!(
+        session.last_pane_area,
+        Size {
+            column_count: 80,
+            row_count: 22
+        }
+    );
+    let wide_client_id = attach_viewer(&mut session, tab_id, 120, 42);
+    let narrow_client_id = attach_viewer(&mut session, tab_id, 100, 32);
+    let starving_client_id =
+        attach_viewer_with_pane_area(&mut session, tab_id, 60, 20, Some(PaneArea::Starving));
+
+    for (leaving_client_id, expected_pane_area) in [
+        (
+            narrow_client_id,
+            Size {
+                column_count: 100,
+                row_count: 30,
+            },
+        ),
+        (
+            wide_client_id,
+            Size {
+                column_count: 120,
+                row_count: 40,
+            },
+        ),
+        (
+            starving_client_id,
+            Size {
+                column_count: 120,
+                row_count: 40,
+            },
+        ),
+        (
+            ClientId::new(),
+            Size {
+                column_count: 120,
+                row_count: 40,
+            },
+        ),
+    ] {
+        session.detach_client(leaving_client_id);
+        assert_eq!(session.last_pane_area, expected_pane_area);
+    }
+}
+
+#[test]
+fn find_starting_tab_id_gives_the_named_tab_while_it_is_open_else_the_lowest_index() {
+    let mut session = build_empty_session();
+    assert_eq!(session.find_starting_tab_id(), None);
+
+    let first_tab_id = get_created_tab_id(&commit_test_tab(&mut session, "one".to_string()));
+    let second_tab_id = get_created_tab_id(&commit_test_tab(&mut session, "two".to_string()));
+    assert_eq!(session.find_starting_tab_id(), Some(first_tab_id));
+
+    session.starting_tab_id = Some(second_tab_id);
+    assert_eq!(session.find_starting_tab_id(), Some(second_tab_id));
+
+    session.starting_tab_id = Some(TabId::new());
+    assert_eq!(session.find_starting_tab_id(), Some(first_tab_id));
+}
+
+#[test]
 fn detach_client_on_an_unattached_id_returns_none() {
     let mut session = build_empty_session();
 
@@ -5983,6 +6050,36 @@ fn a_floating_pane_takes_the_size_of_the_clients_that_show_it_and_of_every_clien
             column_count: 48,
             row_count: 13,
         }
+    );
+}
+
+#[test]
+fn a_new_floating_pane_with_no_client_attached_takes_its_size_from_the_last_pane_area() {
+    let tab_id = TabId::new();
+    let mut session = build_empty_session();
+    let sixty_percent_size = FloatingPaneSize {
+        width: build_percent_dimension(60),
+        height: build_percent_dimension(60),
+    };
+    let client_id = attach_viewer(&mut session, tab_id, 120, 42);
+    session.detach_client(client_id);
+
+    assert_eq!(
+        session.compute_new_floating_pane_size(sixty_percent_size, None),
+        Size {
+            column_count: 72,
+            row_count: 24,
+        }
+    );
+
+    // A client that is attached with no room for a pane gives the minimum, not
+    // the last pane area.
+    let _ = attach_viewer_with_pane_area(&mut session, tab_id, 120, 42, Some(PaneArea::Starving));
+    assert_eq!(
+        session.compute_new_floating_pane_size(sixty_percent_size, None),
+        compute_floating_pane_minimum_size(compute_border_inclusive_minimum(
+            session.pane_sizing.minimum_size
+        ))
     );
 }
 

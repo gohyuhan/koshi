@@ -6,7 +6,8 @@
 //! - [`ids`] — one typed id per entity, [`geometry`] — cell coordinates and
 //!   rectangles, [`constant`] — numeric bounds several crates share.
 //! - [`command`] — every mutation that can be requested, with the envelope one
-//!   travels in; [`event`] — every completed fact the runtime emits, with the
+//!   travels in; [`command_target`] — how a command names a session, a tab or
+//!   a client; [`event`] — every completed fact the runtime emits, with the
 //!   privacy tier an input event carries.
 //! - [`action`] — the action names a user binds or types, [`registry`] — the
 //!   live table of them, [`resolve`] — turning one into a command.
@@ -45,6 +46,7 @@ pub mod byte_count;
 pub mod client;
 pub mod clipboard;
 pub mod command;
+pub mod command_target;
 pub mod compat;
 pub mod constant;
 pub mod discovery;

@@ -53,11 +53,8 @@ pub(super) fn ask_remote_action_question(
     let Some(saved_server) = saved_server else {
         return;
     };
-    let remote_server_config = find_remote_server_config(
-        &client.get_client_config().remote_servers,
-        saved_server.server_name.as_deref(),
-        &saved_server.server_addresses,
-    );
+    let remote_server_config =
+        find_remote_server_config(&client.get_client_config().remote_servers, saved_server);
     if remote_server_config.is_some_and(|config| config.can_server_act_on_viewer.is_some()) {
         return;
     }
@@ -110,11 +107,8 @@ pub(super) fn start_remote_action_save(
             return None;
         }
     };
-    let remote_server_config = find_remote_server_config(
-        &client.get_client_config().remote_servers,
-        saved_server.server_name.as_deref(),
-        &saved_server.server_addresses,
-    );
+    let remote_server_config =
+        find_remote_server_config(&client.get_client_config().remote_servers, &saved_server);
     let server_reference = resolve_config_server_reference(remote_server_config, &saved_server);
     let config_directory = config_directory.to_path_buf();
     let incoming_sender = incoming_sender.clone();

@@ -159,7 +159,7 @@ fn resolve_core_action(
         "new-pane-stacked" => Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             working_directory: None,
             spawn_spec: None,
@@ -268,7 +268,7 @@ fn build_new_pane_command(direction: Direction) -> Command {
     Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction,
         },
         working_directory: None,

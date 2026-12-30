@@ -81,6 +81,7 @@ pub fn build_attach_request() -> IpcRequest {
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -256,7 +257,7 @@ pub fn create_pane(
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,

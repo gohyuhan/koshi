@@ -33,8 +33,25 @@ fn reads_in_order_open_a_window_that_doubles_to_its_limit() {
     let mut read_ahead = ReadAhead::default();
     assert_eq!(
         read_blocks(&mut read_ahead, 0..70),
-        [2..6, 6..12, 12..24, 24..48, 48..96, 96..128]
+        [
+            2..6,
+            6..12,
+            12..24,
+            24..47,
+            47..86,
+            86..93,
+            93..100,
+            100..107,
+            107..114,
+            114..121,
+            121..128
+        ]
     );
+}
+
+#[test]
+fn the_answer_of_a_full_call_fits_in_the_receive_window_of_its_stream() {
+    assert_eq!(MAX_CALL_BLOCK_COUNT, 7);
 }
 
 #[test]

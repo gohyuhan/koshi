@@ -1039,6 +1039,54 @@ fn a_frame_writer_counts_every_byte_of_each_whole_frame_it_wrote() {
 }
 
 #[test]
+fn a_counted_frame_reader_counts_each_read_that_gave_bytes_and_passes_on_each_limit() {
+    let mut framed_bytes: Vec<u8> = Vec::new();
+    write_message(&mut framed_bytes, &build_hello_request(5)).expect("frame");
+    let read_deadline = Arc::new(Mutex::new(None));
+    let read_idle_timeout = Arc::new(Mutex::new(None));
+    let build_recorded_stream = |read_bytes: Vec<u8>| RecordedStream {
+        read_cursor: Cursor::new(read_bytes),
+        written_bytes: Arc::new(Mutex::new(Vec::new())),
+        deadline: Arc::clone(&read_deadline),
+        idle_timeout: Arc::clone(&read_idle_timeout),
+    };
+    let (reader, _writer) = build_frame_halves(
+        Box::new(build_recorded_stream(framed_bytes)),
+        Box::new(build_recorded_stream(Vec::new())),
+    );
+    let received_read_count = Arc::new(AtomicU64::new(0));
+    let mut reader = reader.count_received_reads(Arc::clone(&received_read_count));
+
+    let received_request: IpcRequest = reader.recv().expect("the frame is read whole");
+    assert_eq!(received_request, build_hello_request(5));
+    assert_eq!(
+        received_read_count.load(Ordering::SeqCst),
+        2,
+        "the length prefix and the payload"
+    );
+
+    let Err(IpcError::Disconnected) = reader.recv::<IpcRequest>() else {
+        panic!("the stream ended");
+    };
+    assert_eq!(
+        received_read_count.load(Ordering::SeqCst),
+        2,
+        "the end of the stream gives no bytes"
+    );
+    let deadline_instant = Instant::now();
+    reader.set_deadline(Some(deadline_instant));
+    reader.set_idle_timeout(Some(Duration::from_secs(3)));
+    assert_eq!(
+        *read_deadline.lock().expect("deadline"),
+        Some(deadline_instant)
+    );
+    assert_eq!(
+        *read_idle_timeout.lock().expect("idle timeout"),
+        Some(Duration::from_secs(3))
+    );
+}
+
+#[test]
 fn frame_halves_speak_the_frame_shape_and_hand_each_limit_to_its_half() {
     let mut framed: Vec<u8> = Vec::new();
     write_message(&mut framed, &build_hello_request(5)).expect("frame");

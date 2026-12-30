@@ -26,8 +26,8 @@ use koshi_image::{AnimationFrame, FrameDelay, LoopPolicy};
 use koshi_ipc::image_chunk::IMAGE_CHUNK_FRAME_HEAD_BYTE_COUNT;
 use koshi_ipc::layout::SessionLayout;
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, FiredAction, GraphicsCapabilities, IpcRequest,
-    PaintedInputView, PaneLink, RemoteCaller, ViewerOpenOutcome, ViewerOpenRefusal,
+    ClientRequest, ClipboardReadOutcome, ClipboardReadRefusal, FiredAction, GraphicsCapabilities,
+    IpcRequest, PaintedInputView, PaneLink, RemoteCaller, ViewerOpenOutcome, ViewerOpenRefusal,
     WireMouseAction, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::transfer::{
@@ -196,7 +196,42 @@ fn build_attach_accepted(
         ending_notice,
         resume_token: ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN),
         pane_area: None,
+        last_taken_request_id: None,
     }
+}
+
+/// Assert that `answer_result` is the `Attached` answer of
+/// [`build_attach_accepted`] for `client_id` in `session_id`, with
+/// `expected_client_origin` and an uptime this machine reached.
+fn assert_attached(
+    answer_result: IpcResult,
+    client_id: ClientId,
+    session_id: SessionId,
+    expected_client_origin: ClientOrigin,
+) {
+    let IpcResult::Attached { session_uptime, .. } = &answer_result else {
+        panic!("the answer is no Attached: {answer_result:?}");
+    };
+    let session_uptime = *session_uptime;
+    assert!(session_uptime.is_some());
+    assert!(session_uptime <= MachineUptime::read());
+    assert_eq!(
+        answer_result,
+        IpcResult::Attached {
+            held_panes: Vec::new(),
+            client_id,
+            session_id,
+            notification_queue: build_fixed_epoch_notification_queue(
+                NotificationQueueOwner::Session(session_id),
+            ),
+            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
+            pane_area: None,
+            client_origin: expected_client_origin,
+            session_os_family: OsFamily::get_own(),
+            last_taken_request_id: None,
+            session_uptime,
+        }
+    );
 }
 
 /// One image-bearing frame for an attached stream.
@@ -277,6 +312,8 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -1429,10 +1466,38 @@ fn build_attach_request(
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
     }
+}
+
+/// Wait up to 5 seconds for the next event at the dispatcher, and return the
+/// input it carries. Panics when the event is not an input of `client_id` that
+/// came with `request_id` and `typed_at`.
+fn receive_client_input(
+    received_runtime_events: &Receiver<RuntimeEvent>,
+    client_id: ClientId,
+    request_id: u64,
+    typed_at: Option<MachineUptime>,
+) -> RuntimeEvent {
+    let RuntimeEvent::ClientInput {
+        client_id: received_client_id,
+        request_id: received_request_id,
+        typed_at: received_typed_at,
+        input_event,
+    } = received_runtime_events
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the input reached the dispatcher")
+    else {
+        panic!("expected ClientInput");
+    };
+    assert_eq!(
+        (received_client_id, received_request_id, received_typed_at),
+        (client_id, request_id, typed_at)
+    );
+    *input_event
 }
 
 /// Open a connection, say hello, attach on it with `Prepare` and `Commit`,
@@ -1481,6 +1546,7 @@ fn attach_test_client_with_graphics(
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -1488,20 +1554,11 @@ fn attach_test_client_with_graphics(
     );
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
     assert_eq!(attach_reply.request_id, Some(2));
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: ClientOrigin::Local { is_same_user: true },
-            session_os_family: OsFamily::get_own(),
-        },
+        client_id,
+        session_id,
+        ClientOrigin::Local { is_same_user: true },
     );
     send_attach_answer_received(&mut connection, 4);
     connection
@@ -1555,6 +1612,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -3018,21 +3076,17 @@ fn spawn_reporting_dispatcher(
                     }
                 }
                 RuntimeEvent::IpcOpenOnViewer {
-                    targets,
-                    response_sender,
-                    ..
+                    targets, caller, ..
                 } => {
-                    let _ = response_sender.send(IpcResult::ViewerOpenResult(
+                    let _ = caller.response_sender.send(IpcResult::ViewerOpenResult(
                         ViewerOpenOutcome::Refused {
                             failed_target: targets.into_iter().next().expect("one target"),
                             refusal: ViewerOpenRefusal::NoReceivingTerminal,
                         },
                     ));
                 }
-                RuntimeEvent::IpcClipboardRead {
-                    response_sender, ..
-                } => {
-                    let _ = response_sender.send(IpcResult::ClipboardRead(
+                RuntimeEvent::IpcClipboardRead { caller, .. } => {
+                    let _ = caller.response_sender.send(IpcResult::ClipboardRead(
                         ClipboardReadOutcome::Refused {
                             refusal: ClipboardReadRefusal::NoReceivingTerminal,
                         },
@@ -3649,9 +3703,7 @@ fn a_peer_speaking_the_previous_protocol_is_refused_and_the_session_keeps_servin
         client_id: received_client_id,
         key_inputs: received_key_inputs,
         ..
-    } = received_runtime_events
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the keyboard request reached the dispatcher")
+    } = receive_client_input(&received_runtime_events, client_id, 3, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -3705,9 +3757,7 @@ fn an_attached_connection_carries_every_field_of_the_key_input() {
         client_id: received_client_id,
         key_inputs: received_key_inputs,
         ..
-    } = received_runtime_events
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the keyboard request reached the dispatcher")
+    } = receive_client_input(&received_runtime_events, client_id, 3, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -3966,9 +4016,11 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         painted_input_pane_moved_by_others_count: 2,
     };
 
+    let typed_at = MachineUptime::read();
     connection
-        .send(&IpcRequest {
+        .send(&ClientRequest {
             request_id: 3,
+            typed_at,
             request_kind: IpcRequestKind::Keyboard {
                 key_inputs: vec![build_key_input_for_chord(pressed_key_chord)],
                 painted_input_pane_moved_by_others_count: 4,
@@ -3979,7 +4031,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         client_id: keyboard_client_id,
         key_inputs,
         painted_input_pane_moved_by_others_count: keyboard_painted_count,
-    } = received_runtime_events.recv().expect("key press event")
+    } = receive_client_input(&received_runtime_events, client_id, 3, typed_at)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -4027,7 +4079,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         command_envelope: dispatched_command_envelope,
         fired_action: dispatched_fired_action,
         response_sender,
-    } = received_runtime_events.recv().expect("submit event")
+    } = receive_client_input(&received_runtime_events, client_id, 5, None)
     else {
         panic!("expected Ipc");
     };
@@ -4068,7 +4120,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         request_id,
         mouse_actions,
         input_sequence: mouse_input_sequence,
-    } = received_runtime_events.recv().expect("mouse round event")
+    } = receive_client_input(&received_runtime_events, client_id, 6, None)
     else {
         panic!("expected ClientMouse");
     };
@@ -4092,7 +4144,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         pasted_text,
         painted_input_pane_moved_by_others_count: paste_painted_count,
         input_sequence: paste_input_sequence,
-    } = received_runtime_events.recv().expect("paste event")
+    } = receive_client_input(&received_runtime_events, client_id, 7, None)
     else {
         panic!("expected ClientPaste");
     };
@@ -4115,9 +4167,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         request_id,
         mouse_actions,
         input_sequence: numbered_mouse_input_sequence,
-    } = received_runtime_events
-        .recv()
-        .expect("numbered mouse round")
+    } = receive_client_input(&received_runtime_events, client_id, 8, None)
     else {
         panic!("expected ClientMouse");
     };
@@ -4194,9 +4244,7 @@ fn a_request_kind_this_build_lacks_on_an_attached_connection_is_dropped_and_the_
         client_id: keyboard_client_id,
         key_inputs,
         ..
-    } = received_runtime_events
-        .recv_timeout(Duration::from_secs(5))
-        .expect("key press event")
+    } = receive_client_input(&received_runtime_events, client_id, 4, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -4236,9 +4284,7 @@ fn a_malformed_frame_on_an_attached_connection_is_dropped_and_the_stream_goes_on
         client_id: keyboard_client_id,
         key_inputs,
         ..
-    } = received_runtime_events
-        .recv_timeout(Duration::from_secs(5))
-        .expect("key press event")
+    } = receive_client_input(&received_runtime_events, client_id, 3, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -4987,22 +5033,13 @@ fn attach_as_other_user(
     assert_eq!(hello_response.answer_result, build_accepted_hello_result());
     send_committed_request(caller_connection, build_attach_request(None, None));
     let attach_response: IpcResponse = caller_connection.recv().expect("attach reply");
-    assert_eq!(
+    assert_attached(
         attach_response.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: ClientOrigin::Local {
-                is_same_user: false,
-            },
-            session_os_family: OsFamily::get_own(),
-        }
+        client_id,
+        session_id,
+        ClientOrigin::Local {
+            is_same_user: false,
+        },
     );
     send_attach_answer_received(caller_connection, 4);
 }
@@ -5126,7 +5163,7 @@ fn an_attached_client_of_another_local_user_is_detached_when_the_setting_goes_of
         client_id: keyboard_client_id,
         key_inputs,
         ..
-    } = received_runtime_events.recv().expect("key press event")
+    } = receive_client_input(&received_runtime_events, client_id, 3, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -5761,14 +5798,12 @@ fn every_key_a_client_sent_reaches_the_dispatcher_before_that_client_leaves() {
         })
         .expect("send leaving");
 
-    for typed_key_chord in typed_key_chords {
+    for (request_id, typed_key_chord) in (3..).zip(typed_key_chords) {
         let RuntimeEvent::ClientKeyboard {
             client_id: keyboard_client_id,
             key_inputs,
             ..
-        } = received_runtime_events
-            .recv_timeout(Duration::from_secs(5))
-            .expect("key press event")
+        } = receive_client_input(&received_runtime_events, client_id, request_id, None)
         else {
             panic!("expected ClientKeyboard");
         };
@@ -5987,9 +6022,7 @@ fn rotating_the_token_hands_requests_to_the_dispatcher_again_after_they_were_ref
         client_id: keyboard_client_id,
         key_inputs,
         ..
-    } = received_runtime_events
-        .recv_timeout(Duration::from_secs(5))
-        .expect("key press")
+    } = receive_client_input(&received_runtime_events, client_id, 5, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -6176,7 +6209,7 @@ fn a_key_a_client_sends_while_requests_are_refused_never_reaches_the_dispatcher(
         client_id: keyboard_client_id,
         key_inputs,
         ..
-    } = received_runtime_events.recv().expect("key press event")
+    } = receive_client_input(&received_runtime_events, client_id, 3, None)
     else {
         panic!("expected ClientKeyboard");
     };
@@ -6639,20 +6672,11 @@ fn attach_saying_remote(
 
     send_committed_request(&mut connection, build_attach_request(None, None));
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: expected_client_origin,
-            session_os_family: OsFamily::get_own(),
-        },
+        client_id,
+        session_id,
+        expected_client_origin,
     );
     send_attach_answer_received(&mut connection, 4);
     connection
@@ -7771,25 +7795,16 @@ fn open_attached_connection_over_link(
     );
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
     assert_eq!(attach_reply.request_id, Some(2));
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: if is_remote {
-                ClientOrigin::Remote {
-                    has_whole_machine_grant: false,
-                }
-            } else {
-                ClientOrigin::Local { is_same_user: true }
-            },
-            session_os_family: OsFamily::get_own(),
+        client_id,
+        session_id,
+        if is_remote {
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            }
+        } else {
+            ClientOrigin::Local { is_same_user: true }
         },
     );
     connection
@@ -7908,10 +7923,16 @@ fn a_round_trip_request_on_an_attached_stream_is_answered_with_its_number() {
                 request_kind: IpcRequestKind::MeasureRoundTrip,
             })
             .expect("send the round trip request");
-        assert_eq!(
-            connection.recv::<SessionEvent>().expect("the client reads"),
-            SessionEvent::RoundTripAnswer { request_id }
-        );
+        let session_event: SessionEvent = connection.recv().expect("the client reads");
+        let SessionEvent::RoundTripAnswer {
+            request_id: answered_request_id,
+            session_uptime: Some(session_uptime),
+        } = session_event
+        else {
+            panic!("the session answers the round trip, not {session_event:?}");
+        };
+        assert_eq!(answered_request_id, request_id);
+        assert!(Some(session_uptime) <= MachineUptime::read());
     }
 
     drop(delivery_sender);
@@ -8306,6 +8327,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -8331,20 +8353,11 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
     );
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
     assert_eq!(attach_reply.request_id, Some(3));
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: ClientOrigin::Local { is_same_user: true },
-            session_os_family: OsFamily::get_own(),
-        },
+        client_id,
+        session_id,
+        ClientOrigin::Local { is_same_user: true },
     );
 
     drop(connection);
@@ -8374,6 +8387,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             viewer_consent: koshi_ipc::protocol::ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -8424,20 +8438,11 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
     );
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
     assert_eq!(attach_reply.request_id, Some(4));
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: ClientOrigin::Local { is_same_user: true },
-            session_os_family: OsFamily::get_own(),
-        },
+        client_id,
+        session_id,
+        ClientOrigin::Local { is_same_user: true },
     );
 
     drop(connection);
@@ -8468,6 +8473,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -8496,20 +8502,11 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
     );
     let attach_reply: IpcResponse = connection.recv().expect("attach reply");
     assert_eq!(attach_reply.request_id, Some(5));
-    assert_eq!(
+    assert_attached(
         attach_reply.answer_result,
-        IpcResult::Attached {
-            held_panes: Vec::new(),
-            client_id,
-            session_id,
-            notification_queue: build_fixed_epoch_notification_queue(
-                NotificationQueueOwner::Session(session_id),
-            ),
-            resume_token: Some(ConnectionToken::from_secret(MINTED_CONNECTION_TOKEN)),
-            pane_area: None,
-            client_origin: ClientOrigin::Local { is_same_user: true },
-            session_os_family: OsFamily::get_own(),
-        },
+        client_id,
+        session_id,
+        ClientOrigin::Local { is_same_user: true },
     );
 
     drop(connection);
@@ -8866,6 +8863,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -8889,6 +8887,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
                 pane_listening_ports: None,
+                waiting_viewer_requests: Vec::new(),
             }),
             SessionFrame::Painted(Box::new(build_first_received_painted_frame(
                 &render_snapshot,
@@ -10068,7 +10067,6 @@ fn a_pane_port_list_from_a_whole_machine_grant_is_prepared() {
 fn viewer_requests_route_to_the_runtime_and_send_no_command() {
     let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_command_envelopes) =
         start_reporting_test_server("viewer-control-refusal");
-    let mut connection = connect_greeted_connection(&runtime_directory, session_id);
     let target_url = "https://example.com".to_string();
 
     let cases = [
@@ -10100,6 +10098,7 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
         ),
     ];
     for (request_id, request_kind, expected_result) in cases {
+        let mut connection = connect_greeted_connection(&runtime_directory, session_id);
         assert_eq!(
             exchange_request(&mut connection, request_id, request_kind),
             IpcResponse {
@@ -10107,11 +10106,65 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
                 answer_result: expected_result,
             }
         );
+        assert!(
+            connection.recv::<IpcResponse>().is_err(),
+            "the answer ends the connection"
+        );
     }
     assert_eq!(
         received_command_envelopes.try_recv(),
         Err(mpsc::TryRecvError::Empty)
     );
-    drop(connection);
     stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+}
+
+#[test]
+fn a_caller_that_closes_its_connection_before_the_answer_is_reported_as_left() {
+    let runtime_directory = build_test_runtime_directory("viewer-caller-left");
+    let session_id = SessionId::new();
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    let ipc_server = IpcServer::start(
+        &runtime_directory,
+        session_id,
+        inbox_sender,
+        Arc::default(),
+        None,
+        None,
+        None,
+    )
+    .expect("start the server");
+    let mut connection = connect_greeted_connection(&runtime_directory, session_id);
+    connection
+        .send(&IpcRequest {
+            request_id: 2,
+            request_kind: IpcRequestKind::ClipboardRead {
+                pane_id: PaneId::new(),
+                clipboard_targets: String::new(),
+                is_read_stand_in: false,
+            },
+        })
+        .expect("send the read");
+    let caller = loop {
+        match inbox_receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(RuntimeEvent::IpcClipboardRead { caller, .. }) => break caller,
+            Ok(_) => {}
+            Err(receive_error) => panic!("the read reaches the dispatcher: {receive_error}"),
+        }
+    };
+
+    drop(connection);
+
+    let left_connection_number = loop {
+        match inbox_receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(RuntimeEvent::IpcViewerRequestCallerLeft { connection_number }) => {
+                break connection_number;
+            }
+            Ok(_) => {}
+            Err(receive_error) => panic!("the server reports the caller: {receive_error}"),
+        }
+    };
+    assert_eq!(left_connection_number, caller.connection_number);
+    drop(caller);
+    ipc_server.shutdown();
+    delete_test_directory(&runtime_directory);
 }

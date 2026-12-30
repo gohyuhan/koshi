@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use koshi_ipc::file_service::EntryTimes;
+use koshi_storage::disk_sync::{sync_file, SyncStrength};
 use serde::{Deserialize, Serialize};
 
 use super::write_log::{LogCommit, LogSnapshot, WriteLog, WriteLogError};
@@ -35,6 +37,11 @@ pub(crate) struct FinishedWrite {
 }
 
 impl FinishedWrite {
+    /// Whether the write changes a byte or the length of the file.
+    pub(crate) fn has_new_content(&self) -> bool {
+        !self.snapshot.ranges.is_empty() || self.file_length_bytes != self.base_file_length_bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn range_bytes(&self) -> io::Result<Vec<u8>> {
         self.snapshot.materialize_range_bytes(&self.data_file)
@@ -286,7 +293,7 @@ impl Spool {
         let mut log = WriteLog::create(data_file_path.clone())?;
         if let Err(append_error) = log.commit_append(append_edit, || {
             write_meta_file(&meta_file_path, &meta)?;
-            if let Err(sync_error) = sync_directory(&self.folder_path) {
+            if let Err(sync_error) = sync_directory(&self.folder_path, SyncStrength::Ordered) {
                 std::fs::remove_file(&meta_file_path)?;
                 return Err(sync_error);
             }
@@ -360,6 +367,32 @@ impl Spool {
             base_unix_mode,
             |log| log.append_truncate(new_length, base_file_length_bytes, &self.folder_path),
         )
+    }
+
+    /// Append and sync times while the caller holds the path guard.
+    pub(crate) fn set_times(
+        &self,
+        path_names: &[String],
+        base_version: &str,
+        base_file_length_bytes: u64,
+        base_unix_mode: Option<u32>,
+        entry_times: EntryTimes,
+    ) -> Result<(), WriteLogError> {
+        self.append(
+            path_names,
+            base_version,
+            base_file_length_bytes,
+            base_unix_mode,
+            |log| log.append_times(entry_times, &self.folder_path),
+        )
+    }
+
+    /// The modification time that the spool for `path_names` gives its file
+    /// ([`WriteLog::find_modified_time`]).
+    pub(crate) fn find_modified_time(&self, path_names: &[String]) -> Option<i64> {
+        let spool_file = self.find_file(path_names)?;
+        let modified_time = super::lock(&spool_file.log).find_modified_time();
+        modified_time
     }
 
     /// Describe the spool for `path_names`, when one exists.
@@ -446,10 +479,6 @@ impl Spool {
             .log
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let mut snapshot = log.snapshot();
-        let file_length_bytes = log.effective_file_length(meta.base_file_length_bytes);
-        snapshot.file_length_bytes = file_length_bytes;
-
         let data_file = match log.try_clone_data_file() {
             Ok(data_file) => data_file,
             Err(io_error) => return Some(Err(io_error)),
@@ -459,8 +488,8 @@ impl Spool {
             base_version: meta.base_version,
             base_file_length_bytes: meta.base_file_length_bytes,
             base_unix_mode: meta.base_unix_mode,
-            file_length_bytes,
-            snapshot,
+            file_length_bytes: log.effective_file_length(meta.base_file_length_bytes),
+            snapshot: log.snapshot(),
             data_file,
         }))
     }
@@ -617,7 +646,7 @@ impl Spool {
             files_by_path.insert(new_path_names, spool_file);
         }
         drop(files_by_path);
-        sync_directory(&self.folder_path)
+        sync_directory(&self.folder_path, SyncStrength::Durable)
     }
 
     /// Remove every spool entry under `path_names` from memory and disk.
@@ -651,7 +680,7 @@ impl Spool {
             files_by_path.remove(&existing_path_names);
         }
         drop(files_by_path);
-        sync_directory(&self.folder_path)
+        sync_directory(&self.folder_path, SyncStrength::Durable)
     }
 
     /// Remove the spool after the outbox has committed its copy.
@@ -663,7 +692,7 @@ impl Spool {
         std::fs::remove_file(&spool_file.meta_file_path)?;
         super::lock(&self.files_by_path).remove(path_names);
         std::fs::remove_file(&spool_file.data_file_path)?;
-        sync_directory(&self.folder_path)
+        sync_directory(&self.folder_path, SyncStrength::Ordered)
     }
 
     /// Give the edit of `path_names` the new version and mode of
@@ -711,7 +740,7 @@ impl Spool {
         change_meta(&mut updated_meta);
         write_meta_file(&spool_file.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
-        sync_directory(&self.folder_path)
+        sync_directory(&self.folder_path, SyncStrength::Durable)
     }
 }
 
@@ -758,6 +787,8 @@ fn read_meta_file(meta_file_path: &Path) -> io::Result<SpoolMeta> {
     })
 }
 
+/// Replace the meta file at `meta_file_path` with `meta`. The file is synced as
+/// [`SyncStrength::Ordered`] says. The caller syncs its folder after it.
 pub(super) fn write_meta_file(meta_file_path: &Path, meta: &impl Serialize) -> io::Result<()> {
     let meta_bytes = serde_json::to_vec(meta).map_err(|json_error| {
         io::Error::new(
@@ -776,7 +807,7 @@ pub(super) fn write_meta_file(meta_file_path: &Path, meta: &impl Serialize) -> i
     let mut meta_file = create_options.open(&new_meta_path)?;
     use std::io::Write;
     meta_file.write_all(&meta_bytes)?;
-    meta_file.sync_all()?;
+    sync_file(&meta_file, SyncStrength::Ordered)?;
     drop(meta_file);
     #[cfg(not(windows))]
     std::fs::rename(&new_meta_path, meta_file_path)?;
@@ -807,14 +838,16 @@ pub(super) fn write_meta_file(meta_file_path: &Path, meta: &impl Serialize) -> i
     Ok(())
 }
 
-pub(super) fn sync_directory(folder_path: &Path) -> io::Result<()> {
+/// Sync the names of the folder at `folder_path` on Unix. Does nothing on another
+/// system.
+pub(super) fn sync_directory(folder_path: &Path, sync_strength: SyncStrength) -> io::Result<()> {
     #[cfg(unix)]
     {
-        std::fs::File::open(folder_path)?.sync_all()
+        sync_file(&File::open(folder_path)?, sync_strength)
     }
     #[cfg(not(unix))]
     {
-        let _ = folder_path;
+        let _ = (folder_path, sync_strength);
         Ok(())
     }
 }

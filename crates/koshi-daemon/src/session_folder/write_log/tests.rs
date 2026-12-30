@@ -48,6 +48,52 @@ fn write_log_appends_writes_and_truncates_and_replays_after_reopen() {
 }
 
 #[test]
+fn write_log_times_replay_after_reopen_and_a_change_of_bytes_ends_the_modified_time() {
+    type LaterEdit = fn(&mut LogCommit<'_>, &Path) -> Result<(), WriteLogError>;
+    let old_times = EntryTimes {
+        accessed_time: Some(EntryTime::Now),
+        modified_time: Some(EntryTime::UnixNanoseconds(-1_500_000_000)),
+    };
+    let access_time_alone = EntryTimes {
+        modified_time: None,
+        ..old_times
+    };
+    let later_edits: [(LaterEdit, EntryTimes); 5] = [
+        (|_, _| Ok(()), old_times),
+        (
+            |log, folder_path| log.append_times(EntryTimes::default(), folder_path),
+            old_times,
+        ),
+        (
+            |log, folder_path| log.append_write(0, b"a", 10, folder_path),
+            access_time_alone,
+        ),
+        (
+            |log, folder_path| log.append_truncate(3, 10, folder_path),
+            access_time_alone,
+        ),
+        (
+            |log, folder_path| log.append_truncate(12, 10, folder_path),
+            access_time_alone,
+        ),
+    ];
+    for (edit_index, (later_edit, kept_times)) in later_edits.into_iter().enumerate() {
+        let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+        let data_file_path = temp_directory.path().join("spool.data");
+        {
+            let mut log = WriteLog::create(data_file_path.clone()).expect("the log creates");
+            commit_edit(&mut log, |log| {
+                log.append_times(old_times, temp_directory.path())
+            });
+            commit_edit(&mut log, |log| later_edit(log, temp_directory.path()));
+            assert_eq!(log.snapshot().entry_times, kept_times, "{edit_index}");
+        }
+        let log = WriteLog::open(data_file_path).expect("the log reopens");
+        assert_eq!(log.snapshot().entry_times, kept_times, "{edit_index}");
+    }
+}
+
+#[test]
 fn write_log_extension_after_shortening_reads_zero_and_replays() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let data_file_path = temp_directory.path().join("spool.data");
@@ -99,7 +145,7 @@ fn write_log_truncate_to_zero_then_extend_snapshots_and_reads_zero_range() {
             log.append_truncate(10, 10, temp_directory.path())
         });
         let snapshot = log.snapshot();
-        assert_eq!(snapshot.file_length_bytes, 10);
+        assert_eq!(log.effective_file_length(10), 10);
         assert_eq!(
             snapshot.ranges,
             vec![SnapshotRange {
@@ -115,7 +161,7 @@ fn write_log_truncate_to_zero_then_extend_snapshots_and_reads_zero_range() {
     }
     let log = WriteLog::open(data_file_path).expect("the log reopens");
     let snapshot = log.snapshot();
-    assert_eq!(snapshot.file_length_bytes, 10);
+    assert_eq!(log.effective_file_length(10), 10);
     assert_eq!(
         snapshot.ranges,
         vec![SnapshotRange {
@@ -522,4 +568,33 @@ fn open_refuses_damage_before_an_intact_last_commit() {
         std::fs::read(&data_file_path).expect("the log reads"),
         file_bytes
     );
+}
+
+#[test]
+fn a_snapshot_names_the_file_parts_that_hold_a_dirty_byte() {
+    let build_range = |start_offset_byte_count, byte_count| SnapshotRange {
+        start_offset_byte_count,
+        byte_count,
+        data_offset_in_log: None,
+    };
+    let snapshot = LogSnapshot {
+        ranges: vec![build_range(10, 5), build_range(20, 1)],
+        entry_times: EntryTimes::default(),
+    };
+
+    for (start, end, has_bytes) in [
+        (0, 10, false),
+        (0, 11, true),
+        (12, 13, true),
+        (14, 15, true),
+        (15, 20, false),
+        (15, 21, true),
+        (21, 90, false),
+    ] {
+        assert_eq!(
+            snapshot.has_bytes_between(start, end),
+            has_bytes,
+            "{start}..{end}"
+        );
+    }
 }

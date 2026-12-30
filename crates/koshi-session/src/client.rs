@@ -296,6 +296,21 @@ pub struct Client {
     /// The resume file does not carry it.
     #[serde(skip)]
     dropped_input_request_count: u64,
+    /// The `request_id` of the last input the session took from this client,
+    /// over every connection of its attachment, or `0` before the first.
+    last_taken_request_id: u64,
+    /// How many times the session refused this client's input on this
+    /// connection. Each connection starts it at `0`
+    /// ([`start_connection_input_counts`](Self::start_connection_input_counts)).
+    /// The resume file does not carry it.
+    #[serde(skip)]
+    input_refusal_count: u64,
+    /// Whether the session refuses each input of this client until the client
+    /// answers the last refusal ([`refuse_input`](Self::refuse_input),
+    /// [`accept_input_after_refusal`](Self::accept_input_after_refusal)). The
+    /// resume file does not carry it.
+    #[serde(skip)]
+    is_refusing_input: bool,
     /// Whether this client's viewer keeps its keys in one of its local input
     /// modes: the floating pane tray, the notification center, pane placement
     /// mode, the pane move chooser, or floating pane move mode. Its keys then
@@ -421,6 +436,9 @@ impl Client {
             checked_typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
+            is_refusing_input: false,
             is_viewer_local_input_mode_on: false,
             terminal_focus: TerminalFocus::Unreported,
             is_mouse_selection_enabled: false,
@@ -809,7 +827,9 @@ impl Client {
     /// [`get_input_pane_moved_by_others_count`](Self::get_input_pane_moved_by_others_count)
     /// to `input_pane_moved_by_others_count` and
     /// [`get_dropped_input_request_count`](Self::get_dropped_input_request_count)
-    /// to `dropped_input_request_count`. Marks no view change.
+    /// to `dropped_input_request_count`. Sets
+    /// [`get_input_refusal_count`](Self::get_input_refusal_count) to `0` and
+    /// takes input again. Marks no view change.
     ///
     /// Example: `start_connection_input_counts(Some(4), 5, 2)` records pane 4,
     /// a move count of `5`, and `2` dropped requests.
@@ -822,6 +842,8 @@ impl Client {
         self.checked_typed_pane_id = typed_pane_id;
         self.input_pane_moved_by_others_count = input_pane_moved_by_others_count;
         self.dropped_input_request_count = dropped_input_request_count;
+        self.input_refusal_count = 0;
+        self.is_refusing_input = false;
     }
 
     /// Record `typed_pane_id` as the pane that takes this client's input now.
@@ -898,6 +920,49 @@ impl Client {
     pub fn record_dropped_input_request(&mut self) {
         self.is_view_changed = true;
         self.dropped_input_request_count = self.dropped_input_request_count.saturating_add(1);
+    }
+
+    /// The `request_id` of the last input the session took from this client, or
+    /// `0` before the first.
+    #[must_use]
+    pub fn get_last_taken_request_id(&self) -> u64 {
+        self.last_taken_request_id
+    }
+
+    /// Record `request_id` as the last input the session took from this
+    /// client. Marks no view change.
+    pub fn set_last_taken_request_id(&mut self, request_id: u64) {
+        self.last_taken_request_id = request_id;
+    }
+
+    /// How many times the session refused this client's input on this
+    /// connection.
+    #[must_use]
+    pub fn get_input_refusal_count(&self) -> u64 {
+        self.input_refusal_count
+    }
+
+    /// Whether the session refuses each input of this client now.
+    #[must_use]
+    pub fn is_refusing_input(&self) -> bool {
+        self.is_refusing_input
+    }
+
+    /// Refuse each input of this client from now on, add one to
+    /// [`get_input_refusal_count`](Self::get_input_refusal_count), and mark this
+    /// client's view changed.
+    pub fn refuse_input(&mut self) {
+        self.is_view_changed = true;
+        self.is_refusing_input = true;
+        self.input_refusal_count = self.input_refusal_count.saturating_add(1);
+    }
+
+    /// Take the input of this client again when `input_refusal_count` is its
+    /// current refusal count. Any other count changes nothing.
+    pub fn accept_input_after_refusal(&mut self, input_refusal_count: u64) {
+        if self.input_refusal_count == input_refusal_count {
+            self.is_refusing_input = false;
+        }
     }
 
     /// Whether this client grabs the mouse for text selection.

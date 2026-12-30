@@ -44,14 +44,15 @@ use koshi_core::action::ActionReference;
 use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     ClearSelectionArgs, CloseFloatingPaneArgs, ClosePaneArgs, CloseTabArgs, Command,
-    CommandEnvelope, CommandSource, DetachArgs, DockFloatingPaneArgs, FocusPaneArgs, FocusTabArgs,
-    FocusTarget, LockModeArgs, MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs,
-    NewPanePlacement, NewTabArgs, PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs,
-    ScrollPaneArgs, SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs,
-    SetFloatingPanePinnedArgs, SetSelectionArgs, SwitchSessionArgs, TabTarget,
-    TiledPlacementTarget, ToggleFloatingPaneMinimizedArgs, ToggleFloatingPanePinnedArgs,
+    CommandEnvelope, CommandSource, DetachArgs, DockDestination, DockFloatingPaneArgs,
+    FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs, MoveFloatingPaneArgs, MovePaneArgs,
+    MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs, PanePlacementTarget, PlacePaneArgs,
+    QuitArgs, ResizePaneArgs, ScrollPaneArgs, SetAllFloatingPanesMinimizedArgs,
+    SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs, SetSelectionArgs, SwitchSessionArgs,
+    TabTarget, TiledPlacementTarget, ToggleFloatingPaneMinimizedArgs, ToggleFloatingPanePinnedArgs,
     ToggleLockModeArgs, VisualCommand, WriteToPaneArgs,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::event::{Event, InputModeChanged, PtyResized, RejectReason};
 use koshi_core::geometry::{Direction, PaneArea, Point, Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
@@ -67,9 +68,10 @@ use koshi_ipc::event::SessionEvent;
 use koshi_ipc::frame::{
     FrameFloatingPane, FrameFloatingPaneSlot, FramePeer, FrameSlot, PaintedFrame,
 };
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::placement::PanePlacementPreview;
 use koshi_ipc::protocol::{
-    ConnectionToken, FiredAction, IpcRequest, IpcRequestKind, WireMouseAction,
+    ClientRequest, ConnectionToken, FiredAction, IpcRequest, IpcRequestKind, WireMouseAction,
 };
 use koshi_ipc::transport::Connection;
 use koshi_layout::mode::LayoutMode;
@@ -561,7 +563,7 @@ fn a_client_viewing_another_tab_never_constrains_this_tabs_size() {
                 &mut caller_connection,
                 session_id,
                 Command::FocusTab(FocusTabArgs {
-                    focus_target: TabTarget::Id(first_tab_id),
+                    focus_target: TabTarget::Tab(TabReference::TabId(first_tab_id)),
                     client_id: Some(large_client_id),
                 }),
                 4,
@@ -582,7 +584,7 @@ fn a_client_viewing_another_tab_never_constrains_this_tabs_size() {
                 &mut caller_connection,
                 session_id,
                 Command::FocusTab(FocusTabArgs {
-                    focus_target: TabTarget::Id(second_tab_id),
+                    focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
                     client_id: Some(small_client_id),
                 }),
                 6,
@@ -894,8 +896,9 @@ fn send_mouse_press(
     let mut viewer_connection = viewer_connection.into();
     viewer_connection
         .ipc_connection
-        .send(&IpcRequest {
+        .send(&ClientRequest {
             request_id,
+            typed_at: MachineUptime::read(),
             request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Forward {
                 pane_id,
                 mouse_kind: MouseKind::Press(MouseButton::Left),
@@ -1449,8 +1452,9 @@ fn a_recent_input_pane_reaches_a_client_that_paints_late_and_stays_two_seconds_a
             let mut bob_connection = bob_connection;
             bob_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 6,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('a', 0),
                 })
                 .expect("send Bob's key");
@@ -1551,8 +1555,9 @@ fn two_clients_typing_into_one_pane_never_split_each_others_keys() {
                     for (request_id, request_number) in (3..).zip(0..TYPED_REQUEST_COUNT_PER_CLIENT)
                     {
                         typing_connection
-                            .send(&IpcRequest {
+                            .send(&ClientRequest {
                                 request_id,
+                                typed_at: MachineUptime::read(),
                                 request_kind: build_numbered_keyboard_request(
                                     named_key,
                                     request_number,
@@ -2211,8 +2216,9 @@ fn read_until_earlier_requests_handled(
     let mut viewer_connection = viewer_connection.into();
     viewer_connection
         .ipc_connection
-        .send(&IpcRequest {
+        .send(&ClientRequest {
             request_id,
+            typed_at: MachineUptime::read(),
             request_kind: IpcRequestKind::Mouse(Vec::new()),
         })
         .expect("send the empty mouse round");
@@ -2282,8 +2288,9 @@ fn a_key_typed_against_a_screen_from_before_another_caller_closed_its_pane_is_dr
 
             bob_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 3,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('k', split_move_count),
                 })
                 .expect("send the stale key");
@@ -2297,8 +2304,9 @@ fn a_key_typed_against_a_screen_from_before_another_caller_closed_its_pane_is_dr
                 });
             bob_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('l', close_move_count),
                 })
                 .expect("send the current key");
@@ -2358,8 +2366,9 @@ fn a_client_closing_its_own_pane_by_key_never_drops_its_next_key() {
 
             bob_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 3,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::SubmitCommand {
                         command_envelope: Box::new(CommandEnvelope::from_parts(
                             CommandId::new(),
@@ -2380,8 +2389,9 @@ fn a_client_closing_its_own_pane_by_key_never_drops_its_next_key() {
 
             bob_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('l', own_close_move_count),
                 })
                 .expect("send the key");
@@ -2445,8 +2455,9 @@ fn a_binding_fired_against_an_old_screen_is_refused_to_its_typist_alone() {
                 .expect("the action name is valid");
             bob_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 3,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::SubmitCommand {
                         command_envelope: Box::new(CommandEnvelope::from_parts(
                             new_tab_command_id,
@@ -2789,8 +2800,9 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
             assert_eq!(moved_count, 1);
             second_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('k', 0),
                 })
                 .expect("send the stale key");
@@ -2804,8 +2816,9 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
                 });
             second_viewer
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 5,
+                    typed_at: MachineUptime::read(),
                     request_kind: build_tagged_character_request('l', moved_count),
                 })
                 .expect("send the current key");
@@ -3126,7 +3139,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
             case_name: "view another tab",
             build_alice_commands: |layout| {
                 vec![Command::FocusTab(FocusTabArgs {
-                    focus_target: TabTarget::Id(layout.second_tab_id),
+                    focus_target: TabTarget::Tab(TabReference::TabId(layout.second_tab_id)),
                     client_id: Some(layout.alice_client_id),
                 })]
             },
@@ -3217,7 +3230,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                     alice_client_id,
                     NewPanePlacement::Stacked {
                         source_pane_id: Some(seeded_pane_id),
-                        tab_id: None,
+                        tab_reference: None,
                     },
                     3,
                 );
@@ -3238,7 +3251,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                     alice_client_id,
                     NewPanePlacement::Split {
                         source_pane_id: Some(first_floating_pane_id),
-                        tab_id: None,
+                        tab_reference: None,
                         direction: Direction::Right,
                     },
                     5,
@@ -3256,7 +3269,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                     &mut caller_connection,
                     session_id,
                     Command::FocusTab(FocusTabArgs {
-                        focus_target: TabTarget::Id(seeded_tab_id),
+                        focus_target: TabTarget::Tab(TabReference::TabId(seeded_tab_id)),
                         client_id: Some(alice_client_id),
                     }),
                     7,
@@ -3356,8 +3369,9 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                 {
                     alice_viewer
                         .ipc_connection
-                        .send(&IpcRequest {
+                        .send(&ClientRequest {
                             request_id,
+                            typed_at: MachineUptime::read(),
                             request_kind: IpcRequestKind::SubmitCommand {
                                 command_envelope: Box::new(CommandEnvelope::from_parts(
                                     CommandId::new(),
@@ -3503,7 +3517,7 @@ fn run_command_in_fresh_session(
                 &mut caller_connection,
                 session_id,
                 Command::FocusTab(FocusTabArgs {
-                    focus_target: TabTarget::Id(seeded_tab_id),
+                    focus_target: TabTarget::Tab(TabReference::TabId(seeded_tab_id)),
                     client_id: Some(viewer_client_id),
                 }),
                 5,
@@ -3599,7 +3613,7 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: Some(targets.seeded_pane_id),
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Down,
                 },
                 working_directory: None,
@@ -3635,14 +3649,14 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
         },
         |targets| {
             Command::CloseTab(CloseTabArgs {
-                tab_id: Some(targets.second_tab_id),
+                tab_reference: Some(TabReference::TabId(targets.second_tab_id)),
                 should_force_close: true,
                 should_kill_process_tree: false,
             })
         },
         |targets| {
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(targets.second_tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabId(targets.second_tab_id)),
                 client_id: None,
             })
         },
@@ -3668,7 +3682,7 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
         |_| Command::TogglePaneFullscreen,
         |targets| {
             Command::MoveTab(MoveTabArgs {
-                tab_id: Some(targets.second_tab_id),
+                tab_reference: Some(TabReference::TabId(targets.second_tab_id)),
                 target_tab_index: 0,
             })
         },
@@ -3690,7 +3704,7 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
         |targets| {
             Command::DockFloatingPane(DockFloatingPaneArgs {
                 pane_id: Some(targets.floating_pane_id),
-                placement_target: None,
+                dock_destination: DockDestination::Nearest,
             })
         },
         |targets| {

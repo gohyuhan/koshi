@@ -1,6 +1,6 @@
 //! Ending one session for `kill-session`, whatever koshi version it runs.
 //!
-//! [`end_session`](crate::session_end::end_session) sends the session
+//! [`end_session`] sends the session
 //! `KillSession`, which ends it.
 //! When the session's endpoint file names a process that
 //! `find_server_process_record` confirms, that process and
@@ -12,15 +12,16 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use koshi_core::command::{Command, CommandResult};
+use koshi_core::command::{Command, CommandResult, SessionEndReport};
 use koshi_core::ids::SessionId;
 use koshi_host::process_tree::{self, ProcessRecord};
 use koshi_ipc::endpoint::{find_endpoint_process_record, EndpointFile};
-use koshi_link::error::CliError;
-use koshi_link::ipc_client;
+
+use crate::error::CliError;
+use crate::ipc_client;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 /// How long the session has to answer `KillSession`.
 const KILL_SESSION_ANSWER_TIMEOUT_DURATION: Duration = Duration::from_secs(5);
@@ -32,27 +33,7 @@ const SESSION_EXIT_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 /// and how long the server's process has to be gone after that. On Windows,
 /// also how long the processes holding a session's panes, and the processes
 /// listed under them, have to end once the session quit.
-pub(crate) const PROCESS_STOP_GRACE_DURATION: Duration = Duration::from_secs(2);
-
-/// How one session ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionEnding {
-    /// The session quit. `stopped_process_count` processes started under it
-    /// still ran after that, and koshi ended them.
-    Quit { stopped_process_count: usize },
-    /// The session's process still ran after `KillSession`, and koshi ended
-    /// it.
-    Stopped {
-        /// What `KillSession` gave instead of ending the session, such as
-        /// `IPC unavailable: the session did not answer in time`.
-        kill_session_failure: String,
-        /// The id of the session's process koshi ended.
-        session_process_id: u32,
-        /// How many processes started under the session still ran, and koshi
-        /// ended.
-        stopped_process_count: usize,
-    },
-}
+pub const PROCESS_STOP_GRACE_DURATION: Duration = Duration::from_secs(2);
 
 /// End the session `session_id`, found in `runtime_directory` or, for a
 /// session another local user started, in `shared_sessions_base_directory`.
@@ -69,7 +50,7 @@ pub enum SessionEnding {
 ///    `KillSession`, and 5 s more to answer it.
 /// 3. If it answered and its process ends within 2 s, or its process is gone
 ///    after a failed `KillSession`, the processes under the session's process from
-///    step 1 that still run are ended: [`SessionEnding::Quit`]. On Windows,
+///    step 1 that still run are ended: [`SessionEndReport::Quit`]. On Windows,
 ///    the processes holding the panes and the processes listed under them in
 ///    step 1 then have 2 s to end. If one of them still runs after that, each
 ///    one that still runs is ended. For each process holding the panes that
@@ -77,10 +58,10 @@ pub enum SessionEnding {
 /// 4. Otherwise the processes under the session's process are listed again.
 ///    On Windows, the processes holding the session's panes and the processes
 ///    under them are added. All of them, then the session's process, are
-///    ended, with the processes from step 1: [`SessionEnding::Stopped`].
+///    ended, with the processes from step 1: [`SessionEndReport::Stopped`].
 ///
 /// A session whose process is not confirmed is sent `KillSession` alone, with the
-/// same 5 s to take it and 5 s more to answer it: [`SessionEnding::Quit`] with
+/// same 5 s to take it and 5 s more to answer it: [`SessionEndReport::Quit`] with
 /// `stopped_process_count` `0`.
 ///
 /// `stopped_process_count` counts the listed processes that still run when
@@ -88,7 +69,7 @@ pub enum SessionEnding {
 /// Windows, a listed process that ends with the process holding its pane,
 /// after koshi ended that process, is counted. Example: on Windows, a
 /// session whose pane runs `cmd.exe` and `ping` quits, and the process
-/// holding its panes ends with both within 2 s: [`SessionEnding::Quit`] with
+/// holding its panes ends with both within 2 s: [`SessionEndReport::Quit`] with
 /// `stopped_process_count` `0`.
 ///
 /// # Errors
@@ -108,7 +89,7 @@ pub fn end_session(
     shared_sessions_base_directory: Option<&Path>,
     session_id: SessionId,
     owner_user_id: Option<u32>,
-) -> Result<SessionEnding, CliError> {
+) -> Result<SessionEndReport, CliError> {
     let endpoint_file = ipc_client::load_session_endpoint(
         runtime_directory,
         shared_sessions_base_directory,
@@ -162,7 +143,7 @@ pub fn end_session(
             first_holder_member_records,
             session_id,
         )?);
-        return Ok(SessionEnding::Quit {
+        return Ok(SessionEndReport::Quit {
             stopped_process_count: stopped_records.len(),
         });
     };
@@ -182,7 +163,7 @@ pub fn end_session(
             ),
         });
     }
-    Ok(SessionEnding::Stopped {
+    Ok(SessionEndReport::Stopped {
         kill_session_failure,
         session_process_id: session_record.process_id,
         stopped_process_count: stopped_records
@@ -323,12 +304,13 @@ fn append_unlisted_records(
 ///
 /// 1. [`find_endpoint_process_record`] finds it: it runs, and it started in
 ///    the whole second of the file's modification time or earlier.
-/// 2. [`is_other_koshi_process_of_current_user`] accepts it.
+/// 2. It is another process than this one, it runs as this user, and it runs
+///    the `koshi` program.
 ///
 /// `None` otherwise. Example: a session that ended long ago left its file
 /// naming process `5000`, and a `zsh` started an hour after that file now has
 /// id `5000`: `None`.
-pub(crate) fn find_server_process_record(
+pub fn find_server_process_record(
     endpoint_file_path: &Path,
     process_id: u32,
 ) -> Option<ProcessRecord> {
@@ -413,10 +395,10 @@ fn end_unconfirmed_session(
     runtime_directory: &Path,
     endpoint_file: &EndpointFile,
     session_id: SessionId,
-) -> Result<SessionEnding, CliError> {
+) -> Result<SessionEndReport, CliError> {
     let Err(kill_session_error) = submit_kill_session(runtime_directory, endpoint_file, session_id)
     else {
-        return Ok(SessionEnding::Quit {
+        return Ok(SessionEndReport::Quit {
             stopped_process_count: 0,
         });
     };

@@ -6,7 +6,8 @@ use koshi_ipc::remote_invites::INVITE_LIFETIME_DURATION;
 use koshi_ipc::router::{InvitedTailscaleDevice, DEFAULT_REMOTE_LISTEN_PORT};
 
 use super::ConnectTarget;
-use crate::cli::{format_duration_argument, Expiry, SessionReference};
+use crate::cli::{format_duration_argument, Expiry};
+use koshi_core::command_target::SessionReference;
 
 /// The line above the code: what its holder can do on the machine named
 /// `host_name`, or on `this machine` for `None`.
@@ -28,6 +29,7 @@ pub fn render_invite_warning(host_name: Option<&str>) -> String {
 /// On the other machine, run `koshi join --invite` and paste this code.
 /// It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
 /// The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
+/// For a device of your own, add `--expires never`: its access then has no end.
 /// ```
 #[must_use]
 pub fn render_invite_steps(
@@ -54,6 +56,7 @@ pub fn render_invite_steps(
 /// This invite is for laptop, a device of bob@example.com. It can run anything you can on desk.
 /// On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with `koshi invite --cancel`.
 /// The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
+/// For a device of your own, add `--expires never`: its access then has no end.
 /// ```
 #[must_use]
 pub fn render_tailscale_invite(
@@ -89,7 +92,8 @@ pub fn render_tailscale_invite(
 }
 
 /// The lines on the access that an invite gives: which session it reaches, when
-/// `session_reference` names one, and how long the device keeps it.
+/// `session_reference` names one, how long the device keeps it, and how to give
+/// access with no end when it has one.
 fn render_access_lines(
     session_reference: Option<&SessionReference>,
     grant_expiry: Expiry,
@@ -101,15 +105,19 @@ fn render_access_lines(
         ),
         None => String::new(),
     };
-    let access_end = match grant_expiry {
-        Expiry::After(expiration_duration) => format!(
-            "for {}, or until `koshi invite --revoke` stops it",
-            format_duration_argument(expiration_duration)
+    let (access_end, no_end_line) = match grant_expiry {
+        Expiry::After(expiration_duration) => (
+            format!(
+                "for {}, or until `koshi invite --revoke` stops it",
+                format_duration_argument(expiration_duration)
+            ),
+            "For a device of your own, add `--expires never`: its access then has no end.\n",
         ),
-        Expiry::Never => "until `koshi invite --revoke` stops it".to_string(),
+        Expiry::Never => ("until `koshi invite --revoke` stops it".to_string(), ""),
     };
     format!(
-        "{session_line}The device then keeps access {access_end}. `koshi invite --list` names it.\n"
+        "{session_line}The device then keeps access {access_end}. `koshi invite --list` names \
+         it.\n{no_end_line}"
     )
 }
 

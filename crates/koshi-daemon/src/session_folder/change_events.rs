@@ -125,10 +125,10 @@ impl ChangeEvents {
         self.send_change(change);
     }
 
-    /// Note that a save of the viewer gave the file at `path_names` the version
-    /// `new_version`. With `is_edit_done`, no newer edit of the file waits, and
-    /// a held change of another version is sent. A file with no id changes
-    /// nothing.
+    /// Note that a save of the viewer, finished or undone, gave the file at
+    /// `path_names` the version `new_version`. With `is_edit_done`, no newer edit
+    /// of the file waits, and a held change of another version is sent. A file
+    /// with no id changes nothing.
     pub(crate) fn note_saved_edit(
         &mut self,
         path_names: &[String],

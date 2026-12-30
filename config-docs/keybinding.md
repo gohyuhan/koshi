@@ -104,11 +104,13 @@ keys under it: `PANE +7`. A key with no built-in name shows the count alone:
 A `mode` block holds the bindings for one built-in keymap — `"normal"`,
 `"locked"`, `"pane-placement"`, `"pane-move-choice"`, `"floating-pane-move"`,
 `"floating-pane-tray"`, `"notification-center"`, `"file-upload-question"`,
-`"file-upload-progress"`, or `"keybinding-hint-popup"`. Normal and locked are
-base modes. The other eight are local modes. Each one takes priority over the
-base mode while it is open, and `"keybinding-hint-popup"` takes priority over
-every other mode. The two file upload modes bind only the keys of their card
-([File upload card](#file-upload-card)).
+`"file-upload-progress"`, `"send-enter-question"`, or
+`"keybinding-hint-popup"`. Normal and locked are base modes. The other nine are
+local modes. Each one takes priority over the base mode while it is open, and
+`"keybinding-hint-popup"` takes priority over every other mode. The two file
+upload modes and `"send-enter-question"` bind only the keys of their card
+([File upload card](#file-upload-card),
+[Question before Enter](#question-before-enter)).
 
 A block for any other mode name, such as `mode "resize"`, binds nothing. The
 rest of the file still applies, and `koshi keys conflicts` warns that the mode
@@ -277,6 +279,14 @@ mode "file-upload-progress" {
     // The progress card takes these keys while it shows. Every other key
     // resolves in the base mode.
     bind "<Esc>" "core:stop-file-upload"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
+}
+
+mode "send-enter-question" {
+    // The question before Enter takes these keys while it shows. Every other
+    // key drops the Enter that waits, then resolves in the base mode.
+    bind "<C-y>" "core:send-enter"
+    bind "<Esc>" "core:cancel-enter"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
@@ -721,12 +731,15 @@ and the center consumes every key it does not bind. No key reaches a pane.
 - A card that asks a question holds its answers in its top border and has no
   `✕`. `y` (`core:accept-selected-question`) gives the first answer, such as
   `Allow`, `Open` or `Save`. `n` (`core:decline-selected-question`) gives the
-  last answer, such as `Deny` or `Decline`. Neither key gives `Discard` on a
-  question about an edit that waits for a server. A click on an answer gives
+  last answer, such as `Deny` or `Decline`. On a question about an edit that
+  waits for a server, neither key loses a file: only a click gives `Discard`,
+  `Overwrite desk` or `Send the deletion`. A click on an answer gives
   that answer. Only an answer removes the card: `x` does nothing on it. `y` and
   `n` do nothing on a card that asks nothing.
-- After an answer, the center selects the next card only when that card asks
-  nothing, and else no card. The same holds for a question that ends with no
+- After the answer to its last question, the center closes. The cards that ask
+  nothing stay in it.
+- After any other answer, the center selects the next card only when that card
+  asks nothing, and else no card. The same holds for a question that ends with no
   answer: the sender stops a download, or another terminal saves the answer.
   A question that arrives while the center is open is not selected. Example: a
   selected download offer stands above `Let desk act on this machine?`. The
@@ -741,9 +754,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   (`core:decline-selected-download`) and a click on `Decline` decline them.
   Enter and Delete on any other card do nothing.
 - A card that asks whether a server may act on this machine, `Let desk act
-  on this machine? It can open links and files, forward its ports, show
-  notifications, and ask for your clipboard and ssh agent. Change it later in
-  koshi.kdl.`, has the answers `Allow` and `Deny`. It shows at the first join
+  on this machine? It can open links and files, forward its ports, and ask for
+  your clipboard and ssh agent. Change it later in koshi.kdl.`, has the answers `Allow` and `Deny`. It shows at the first join
   to a saved server ([koshi.md](koshi.md#the-question-at-the-first-join)).
 - A click on a card's `↗` closes the center and takes this client to the
   card's pane: onto the pane's tab, with the pane focused. A card that shows
@@ -1029,6 +1041,37 @@ the paste went to.
 
 The card belongs to this client only. While it shows, the session hears only
 that this client keeps its keys in koshi.
+
+## Question before Enter
+
+When a pane misses keys or a paste that you typed, koshi says how many:
+`12 keys did not reach desk`. The line in the pane can then miss a part, so the
+next Enter does not go to the pane. It asks first:
+
+```text
+Some keys did not reach desk. This line can miss a part.  [Send Enter]  [Cancel]
+```
+
+- `<C-y>` (`core:send-enter`) and a click on `[Send Enter]` send it, then
+  the keys and pastes that you typed after it in the same read. koshi asks no
+  more.
+- Escape (`core:cancel-enter`) and a click on `[Cancel]` drop the Enter. The next
+  Enter asks again.
+- Every other key drops the Enter, closes the question, and goes to the pane or
+  runs its binding. A click outside the card drops the Enter too. `<A-/>` opens
+  the key list and leaves the question up.
+
+Enter itself does not answer the question. Ctrl+J and Ctrl+O, a paste that holds
+a line break, and a binding that writes a line break to a pane wait as an Enter
+does. The card for a paste reads `[Send paste]` in place of `[Send Enter]`. Ctrl+C and Ctrl+U start a new line, so koshi asks no more after one of
+them. If the link drops while the question shows, the Enter is dropped.
+
+Example: the link drops while you type `rm -r build/cache`, and it stays down for
+a minute. The session shows `rm -r build`. Your next Enter opens the question.
+Press Escape, finish the line, then press Enter and `<C-y>`.
+
+[Remote reconnect](koshi.md#remote-reconnect) says which keys reach the session
+after a link drops.
 
 ## Floating pane actions
 

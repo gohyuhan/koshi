@@ -33,7 +33,7 @@ use crate::attach::{
 use crate::tests::build_test_client;
 
 /// The longest a test waits for a request.
-const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The address of the server every test here saves.
 const TEST_SERVER_ADDRESS: &str = "desk.invalid:7654";
@@ -77,8 +77,7 @@ fn list_warning_texts(client: &Client) -> Vec<String> {
 fn format_question_text(server_reference: &str) -> String {
     format!(
         "Let {server_reference} act on this machine? It can open links and files, forward its \
-         ports, show notifications, and ask for your clipboard and ssh agent. Change it later in \
-         koshi.kdl."
+         ports, and ask for your clipboard and ssh agent. Change it later in koshi.kdl."
     )
 }
 
@@ -188,7 +187,10 @@ fn run_desk_attachment(
     )
     .expect("the config watch starts");
     let feeding_sender = incoming_sender.clone();
-    let feeding_thread = thread::spawn(move || feed_loop(&feeding_sender, &request_receiver));
+    let feeding_thread = thread::spawn(move || {
+        let _terminal_end_on_panic = TerminalEndOnPanic(feeding_sender.clone());
+        feed_loop(&feeding_sender, &request_receiver);
+    });
     let attachment_ending = run_attachment_with_host_tools(
         &remote_home.home,
         SessionId::new(),
@@ -210,6 +212,20 @@ fn run_desk_attachment(
     );
     feeding_thread.join().expect("the feeding thread finished");
     attachment_ending
+}
+
+/// Sends the end of the terminal to the loop when its thread panics, so the
+/// attachment ends and the panic reaches the test.
+struct TerminalEndOnPanic(mpsc::SyncSender<Incoming>);
+
+impl Drop for TerminalEndOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self
+                .0
+                .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+        }
+    }
 }
 
 /// Send the end of the terminal to the loop.

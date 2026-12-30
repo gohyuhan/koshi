@@ -293,7 +293,7 @@ impl fmt::Display for SubscriberId {
 /// A session named together with the user whose folder of the shared directory
 /// advertises it, as a person types it: `<user id>/<session id>`. Displays as
 /// `1001/session-<uuid>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedSessionId {
     /// The user id that owns the folder advertising the session, such as `1001`.
     pub owner_user_id: u32,

@@ -22,9 +22,9 @@ use koshi_pty::working_directory::get_local_hostname;
 
 use super::{
     build_missing_fingerprint_error, classify_dial_failure, format_saved_server_label,
-    format_unexpected_remote_answer, resolve_private_data_directory,
-    update_saved_server_store_in_directory, validate_remote_server_answer, DialError,
-    DIAL_TIMEOUT_DURATION, STORE_LOCK_TIMEOUT_DURATION,
+    format_unexpected_remote_answer, parse_remote_welcome, resolve_private_data_directory,
+    update_saved_server_store_in_directory, DialError, DIAL_TIMEOUT_DURATION,
+    STORE_LOCK_TIMEOUT_DURATION,
 };
 use crate::error::CliError;
 
@@ -338,13 +338,12 @@ fn send_invite_secret(
             })
         }
         unexpected_answer => {
-            let dial_error =
-                match validate_remote_server_answer(&reached_address, &unexpected_answer) {
-                    Err(dial_error) => dial_error,
-                    Ok(()) => DialError::Refused(CliError::Runtime {
-                        detail: format_unexpected_remote_answer(&reached_address, "Welcome"),
-                    }),
-                };
+            let dial_error = match parse_remote_welcome(&reached_address, &unexpected_answer) {
+                Err(dial_error) => dial_error,
+                Ok(_) => DialError::Refused(CliError::Runtime {
+                    detail: format_unexpected_remote_answer(&reached_address, "Welcome"),
+                }),
+            };
             return Err(build_unanswered_error(dial_error));
         }
     };

@@ -110,6 +110,53 @@ pub fn remove_refused_characters(raw_text: &str) -> String {
         .collect()
 }
 
+/// Whether `character` changes how a text reads and is not drawn itself: a
+/// character [`is_refused_character`] names, or a Unicode
+/// `Default_Ignorable_Code_Point` such as the zero-width space `U+200B` and
+/// the soft hyphen `U+00AD`.
+#[must_use]
+pub fn is_hidden_character(character: char) -> bool {
+    is_refused_character(character)
+        || matches!(character,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}'
+            | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// `raw_text` with each hidden character ([`is_hidden_character`]) written as
+/// `<U+XXXX>`, its code point in four or more hex digits. A result longer than
+/// [`MAX_REPORTED_TEXT_BYTE_COUNT`] is cut at the last whole character or
+/// `<U+XXXX>` that leaves room for the `…` that then ends it.
+///
+/// - `"\u{202E}gpj.exe"` → `"<U+202E>gpj.exe"`
+/// - `"report.pdf"` → `"report.pdf"`
+/// - 600 of `"a"` → 509 of them, then `…`
+#[must_use]
+pub fn format_visible_text(raw_text: &str) -> String {
+    let mut visible_text = String::new();
+    let mut cut_byte_count = 0;
+    for character in raw_text.chars() {
+        if is_hidden_character(character) {
+            visible_text.push_str(&format!("<U+{:04X}>", u32::from(character)));
+        } else {
+            visible_text.push(character);
+        }
+        if visible_text.len() > MAX_REPORTED_TEXT_BYTE_COUNT {
+            visible_text.truncate(cut_byte_count);
+            visible_text.push('…');
+            break;
+        }
+        if visible_text.len() + '…'.len_utf8() <= MAX_REPORTED_TEXT_BYTE_COUNT {
+            cut_byte_count = visible_text.len();
+        }
+    }
+    visible_text
+}
+
 /// The longest host name [`is_shareable_host_name`] accepts, in bytes: the
 /// longest text form of a DNS name.
 pub const MAX_HOST_NAME_BYTE_COUNT: usize = 253;

@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Instant, SystemTime};
 
 use crate::runtime::bus::tests::{
-    build_copy_event, build_test_copy, build_test_copy_events_of_two_runs,
+    build_copy_event, build_person_copy_event, build_test_copy, build_test_copy_events_of_two_runs,
 };
 use crate::runtime::bus::MAX_WAITING_HOST_WRITE_BYTE_COUNT;
 use crate::runtime::command::tests::create_session_with_attached_client;
@@ -18,6 +18,7 @@ use koshi_config::types::PaneClipboardWriteConfig;
 use koshi_core::client::ClientOrigin;
 use koshi_core::geometry::Size;
 use koshi_core::ids::SessionId;
+use koshi_ipc::protocol::ViewerConsent;
 use koshi_pty::backend::state::PtyBackend;
 use koshi_test_support::fake_pty::FakePtyBackend;
 
@@ -99,7 +100,7 @@ fn copying_queues_one_copy_of_the_pane_for_the_client() {
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"hello")])
+        Some(vec![build_person_copy_event(pane_id, b"hello")])
     );
     // The queue is drained by the take, so a second take finds nothing.
     assert_eq!(server.take_host_writes(client_id, &delivery_receiver), None);
@@ -118,7 +119,7 @@ fn a_second_copy_to_one_client_replaces_the_first_while_it_waits() {
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"two")])
+        Some(vec![build_person_copy_event(pane_id, b"two")])
     );
 }
 
@@ -155,7 +156,7 @@ fn copying_an_empty_selection_queues_an_empty_copy() {
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"")])
+        Some(vec![build_person_copy_event(pane_id, b"")])
     );
 }
 
@@ -175,11 +176,11 @@ fn each_client_takes_only_the_copy_made_for_it() {
 
     assert_eq!(
         server.take_host_writes(client_with_first_copy, &first_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"one")])
+        Some(vec![build_person_copy_event(pane_id, b"one")])
     );
     assert_eq!(
         server.take_host_writes(client_with_second_copy, &second_receiver),
-        Some(vec![build_copy_event(pane_id, "c", b"two")])
+        Some(vec![build_person_copy_event(pane_id, b"two")])
     );
 }
 
@@ -279,6 +280,21 @@ impl ClipboardRoutingFixture {
     fn record_remote_operator(&mut self) {
         self.server
             .record_pane_operator(self.remote_client_id, self.pane_id);
+    }
+
+    /// Store that the terminal of the client on another machine takes the
+    /// copies of programs in panes when `can_server_write_clipboard` is
+    /// `true`, and refuses them when it is `false`.
+    fn set_remote_clipboard_consent(&mut self, can_server_write_clipboard: bool) {
+        self.server.viewer_consent_by_client_id.insert(
+            self.remote_client_id,
+            ViewerConsent {
+                can_server_act_on_viewer: true,
+                should_auto_forward_ports: true,
+                can_server_write_clipboard,
+                should_show_system_notifications: true,
+            },
+        );
     }
 
     /// Detach the client on this machine from the server.
@@ -1082,5 +1098,108 @@ fn a_tool_copy_larger_than_the_copy_limit_is_refused_and_keeps_no_text() {
     assert_eq!(
         fixture.server.find_kept_clipboard_text(fixture.pane_id),
         None
+    );
+}
+
+#[test]
+fn a_pane_copy_reaches_no_client_while_the_operators_terminal_refuses_copies() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
+    fixture.set_remote_clipboard_consent(false);
+
+    fixture.server.copy_pane_clipboard_to_clients(
+        fixture.pane_id,
+        vec![ClipboardCopy {
+            clipboard_targets: String::from("c"),
+            copied_bytes: b"one".to_vec(),
+        }],
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.local_client_id, &fixture.local_receiver),
+        None
+    );
+    assert_eq!(
+        fixture.server.find_kept_clipboard_text(fixture.pane_id),
+        Some(String::from("one"))
+    );
+}
+
+#[test]
+fn a_pane_copy_reaches_the_operator_again_after_its_terminal_allows_copies() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
+    fixture.set_remote_clipboard_consent(false);
+    fixture.set_remote_clipboard_consent(true);
+
+    fixture.server.copy_pane_clipboard_to_clients(
+        fixture.pane_id,
+        vec![ClipboardCopy {
+            clipboard_targets: String::from("c"),
+            copied_bytes: b"one".to_vec(),
+        }],
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        Some(vec![build_copy_event(fixture.pane_id, "c", b"one")])
+    );
+}
+
+#[test]
+fn a_tool_copy_is_refused_by_name_while_the_operators_terminal_refuses_copies() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.record_remote_operator();
+    fixture.set_remote_clipboard_consent(false);
+    let client_label = fixture
+        .server
+        .get_session_for_pane(fixture.pane_id)
+        .expect("the pane's session")
+        .clients
+        .get_client_by_id(fixture.remote_client_id)
+        .expect("the client on another machine")
+        .get_label()
+        .to_owned();
+
+    assert_eq!(
+        fixture
+            .server
+            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        Err(ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label })
+    );
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        None
+    );
+}
+
+#[test]
+fn a_persons_own_copy_reaches_a_terminal_that_refuses_copies_of_programs() {
+    let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
+    fixture.set_remote_clipboard_consent(false);
+
+    fixture.server.copy_to_clipboard(
+        fixture.remote_client_id,
+        fixture.pane_id,
+        "hello".to_owned(),
+    );
+
+    assert_eq!(
+        fixture
+            .server
+            .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
+        Some(vec![build_person_copy_event(fixture.pane_id, b"hello")])
     );
 }

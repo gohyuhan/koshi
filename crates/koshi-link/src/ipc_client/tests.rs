@@ -729,6 +729,7 @@ fn a_malformed_hello_with_no_request_id_pipelines_the_koshi_0_6_0_hello_after_th
     let exchange_error = open_session_exchange(
         &session_endpoint,
         session_id,
+        None,
         IpcRequest {
             request_id: 2,
             request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::Restart)),

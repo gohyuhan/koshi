@@ -225,11 +225,7 @@ impl Server {
     ) -> Option<AttachAccepted> {
         let session = self.get_sole_session()?;
         let session_id = session.session_id;
-        let first_tab_id = session
-            .tabs
-            .values()
-            .min_by_key(|tab| tab.get_tab_index())?
-            .get_tab_id();
+        let starting_tab_id = session.find_starting_tab_id()?;
 
         let claimed_client_view = resume_client_id.and_then(|claimed_client_id| {
             let client = session.clients.get_client_by_id(claimed_client_id)?;
@@ -301,6 +297,13 @@ impl Server {
             ),
             None => Some(ArrivalNotice::Joined),
         };
+        let last_taken_request_id = match (claimed_client_view, &saved_view) {
+            (Some((claimed_client_id, _)), _) => self
+                .get_client_mut(claimed_client_id)
+                .map(|client| client.get_last_taken_request_id()),
+            (None, Some(saved_view)) => Some(saved_view.last_taken_request_id),
+            (None, None) => None,
+        };
         let held_presented_token =
             resume_token.filter(|_| claimed_client_view.is_some() || saved_view.is_some());
         let (client_id, active_tab_id) = match claimed_client_view {
@@ -310,13 +313,11 @@ impl Server {
                     .session_by_id
                     .get(&session_id)
                     .expect("session located above");
-                let is_held_tab = |tab_id: &TabId| session.tabs.contains_key(tab_id);
                 let active_tab_id = saved_view
                     .as_ref()
                     .map(|saved_view| saved_view.active_tab_id)
-                    .filter(is_held_tab)
-                    .or_else(|| session.starting_tab_id.filter(is_held_tab))
-                    .unwrap_or(first_tab_id);
+                    .filter(|tab_id| session.tabs.contains_key(tab_id))
+                    .unwrap_or(starting_tab_id);
                 // A client taken over while attached is replaced by a client
                 // with a fresh id. Every other view that comes back keeps the
                 // id of the client that left it.
@@ -342,6 +343,11 @@ impl Server {
             granted_identity,
             saved_view.as_ref(),
         ));
+        if let (Some(last_taken_request_id), Some(client)) =
+            (last_taken_request_id, self.get_client_mut(client_id))
+        {
+            client.set_last_taken_request_id(last_taken_request_id);
+        }
         if let Some(saved_view) = saved_view {
             self.move_returned_client_offers(saved_view.client_id, client_id);
             emitted_events.extend(self.restore_saved_view(
@@ -404,6 +410,7 @@ impl Server {
             ending_notice: Arc::clone(self.event_bus.get_ending_notice()),
             resume_token,
             pane_area,
+            last_taken_request_id,
         })
     }
 

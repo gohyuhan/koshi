@@ -72,7 +72,7 @@ use koshi_link::router_client::{
 };
 use koshi_link::server_build::{
     compare_program_files, find_advertised_server_program_file, find_server_program_file,
-    ProgramFileMatch,
+    resolve_refusing_server_build, ProgramFileMatch,
 };
 
 use install_source::{
@@ -80,7 +80,9 @@ use install_source::{
     HOMEBREW_TAPPED_FORMULA_NAME,
 };
 
-use crate::session_end::{end_session, find_server_process_record, PROCESS_STOP_GRACE_DURATION};
+use koshi_link::session_end::{
+    end_session, find_server_process_record, PROCESS_STOP_GRACE_DURATION,
+};
 
 /// This build's version, from the crate version bumped before each release.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -569,17 +571,16 @@ fn open_lock_file(lock_path: &Path) -> io::Result<fs::File> {
 /// already runs koshi <version>; every session keeps running`. Success is
 /// printed only after the router's next process image reports
 /// `expected_version`, as [`restart_advertised_router`] states. A router
-/// that refuses this build's protocol version, and a router that answers in
-/// the envelope of koshi 0.1.0 to 0.4.0, go to [`stop_incompatible_router`].
-/// Once that router's process ended, a router of the program this process runs
-/// starts at once, through [`start_router`], and [`report_started_router`]
-/// says what it reports. Any other refusal, a router that did not restart into
+/// that refuses this build's protocol version, a router that answers in the
+/// envelope of koshi 0.1.0 to 0.4.0, and with [`RestartScope::EveryServer`] a
+/// router that [`find_other_router_program`] names, go to [`replace_router`].
+/// Any other refusal, a router that did not restart into
 /// `expected_version`, or no answer within [`RESTART_CONFIRM_WAIT_DURATION`]
 /// prints a note on standard error.
 ///
 /// `true` when no router runs, when the router runs `expected_version`, when
-/// [`stop_incompatible_router`] gives
-/// [`IncompatibleRouterStop::AlreadyOnVersion`], and when the router started
+/// [`stop_router`] gives
+/// [`RouterStop::AlreadyOnVersion`], and when the router started
 /// after it reports `expected_version`.
 fn restart_router_into_version(
     runtime_directory: &Path,
@@ -599,6 +600,16 @@ fn restart_router_into_version(
             "the running router already runs koshi {expected_version}; every session keeps running"
         );
         return true;
+    }
+    if restart_scope == RestartScope::EveryServer {
+        if let Some(other_program_text) = find_other_router_program(runtime_directory) {
+            return replace_router(
+                runtime_directory,
+                expected_version,
+                &other_program_text,
+                &other_program_text,
+            );
+        }
     }
     match restart_advertised_router(
         runtime_directory,
@@ -634,15 +645,12 @@ fn restart_router_into_version(
             | CliError::PreviousReleaseServer {
                 detail: refusal_detail,
             },
-        ) => match stop_incompatible_router(runtime_directory, expected_version, &refusal_detail) {
-            IncompatibleRouterStop::Stopped { router_process_id } => report_started_router(
-                router_process_id,
-                expected_version,
-                start_router(runtime_directory),
-            ),
-            IncompatibleRouterStop::AlreadyOnVersion => true,
-            IncompatibleRouterStop::NotStopped => false,
-        },
+        ) => replace_router(
+            runtime_directory,
+            expected_version,
+            UNKNOWN_PROTOCOL_ROUTER_TEXT,
+            &format!("{UNKNOWN_PROTOCOL_ROUTER_TEXT} ({refusal_detail})"),
+        ),
         Err(router_restart_error) => {
             eprintln!(
                 "koshi: the running router could not be restarted: {router_restart_error}; it keeps serving the old \
@@ -653,9 +661,59 @@ fn restart_router_into_version(
     }
 }
 
-/// What [`stop_incompatible_router`] did with the router.
+/// How the messages name the build of a router that refuses this build's
+/// protocol version.
+const UNKNOWN_PROTOCOL_ROUTER_TEXT: &str = "a koshi version this one cannot talk to";
+
+/// The build of the router `runtime_directory` advertises, such as `koshi
+/// 0.7.0 from /opt/koshi/koshi`, when it runs from another program file than
+/// this koshi ([`find_other_program_file`](koshi_link::server_build::RefusingServerBuild::find_other_program_file)).
+fn find_other_router_program(runtime_directory: &Path) -> Option<String> {
+    let router_endpoint =
+        EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory)).ok()?;
+    let router_build = resolve_refusing_server_build(
+        &resolve_router_program_file_path(runtime_directory),
+        router_endpoint.process_id,
+    );
+    let router_program_file = router_build.find_other_program_file()?;
+    Some(format!(
+        "koshi {} from {}",
+        sanitize_reported_text(&router_program_file.build_version),
+        sanitize_reported_text(&router_program_file.program_path)
+    ))
+}
+
+/// End the router `runtime_directory` advertises with [`stop_router`], then
+/// start a router of the program this process runs with [`start_router`], and
+/// print what [`report_started_router`] says. `router_text` names the build of
+/// the ended router, and `router_detail` names it with the reason it is ended.
+///
+/// The caller holds the update lock. No session starts a router while it is
+/// held.
+///
+/// `true` when the router already runs `expected_version`, and when the
+/// started router reports it.
+fn replace_router(
+    runtime_directory: &Path,
+    expected_version: &str,
+    router_text: &str,
+    router_detail: &str,
+) -> bool {
+    match stop_router(runtime_directory, expected_version, router_detail) {
+        RouterStop::Stopped { router_process_id } => report_started_router(
+            router_process_id,
+            router_text,
+            expected_version,
+            start_router(runtime_directory),
+        ),
+        RouterStop::AlreadyOnVersion => true,
+        RouterStop::NotStopped => false,
+    }
+}
+
+/// What [`stop_router`] did with the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IncompatibleRouterStop {
+enum RouterStop {
     /// The router's process, `router_process_id`, ended.
     Stopped { router_process_id: u32 },
     /// The router runs the expected version, newer than this build, and keeps
@@ -665,41 +723,42 @@ enum IncompatibleRouterStop {
     NotStopped,
 }
 
-/// End the router `runtime_directory` advertises, which this build cannot
-/// talk to for the reason `refusal_detail` names, once
+/// End the router `runtime_directory` advertises, once
 /// [`find_server_process_record`] confirms its process. Only the router's own
-/// process ends: every session keeps running.
+/// process ends: every session keeps running. `router_detail` names the build
+/// of the router and the reason it is ended, such as `a koshi version this one
+/// cannot talk to (<refusal>)`.
 ///
 /// A router whose program file, as [`find_server_program_file`] reads it,
 /// names a version newer than this build keeps running:
 ///
 /// - `expected_version` prints `the running router already runs koshi
 ///   <version>; every session keeps running`, and gives
-///   [`IncompatibleRouterStop::AlreadyOnVersion`].
+///   [`RouterStop::AlreadyOnVersion`].
 /// - Any other newer version prints `koshi: the running router runs koshi
 ///   <version> from <path>, which is newer than this koshi <this version>; it
 ///   keeps running; every session keeps running`, and gives
-///   [`IncompatibleRouterStop::NotStopped`].
+///   [`RouterStop::NotStopped`].
 ///
-/// [`IncompatibleRouterStop::Stopped`] once the router's process has ended,
-/// with nothing printed. [`IncompatibleRouterStop::NotStopped`], with a note on
+/// [`RouterStop::Stopped`] once the router's process has ended,
+/// with nothing printed. [`RouterStop::NotStopped`], with a note on
 /// standard error, for an endpoint file that cannot be read, for a process the
 /// proof does not confirm, which is left running, and for a process that still
 /// runs [`PROCESS_STOP_GRACE_DURATION`] after koshi ended it.
-fn stop_incompatible_router(
+fn stop_router(
     runtime_directory: &Path,
     expected_version: &str,
-    refusal_detail: &str,
-) -> IncompatibleRouterStop {
+    router_detail: &str,
+) -> RouterStop {
     let router_endpoint_path = resolve_router_endpoint_path(runtime_directory);
     let router_endpoint_file = match EndpointFile::load_from_path(&router_endpoint_path) {
         Ok(router_endpoint_file) => router_endpoint_file,
         Err(endpoint_file_error) => {
             eprintln!(
-                "koshi: the running router runs a koshi version this one cannot talk to \
-                 ({refusal_detail}), and its endpoint file could not be read: {endpoint_file_error}"
+                "koshi: the running router runs {router_detail}, and its endpoint file could not \
+                 be read: {endpoint_file_error}"
             );
-            return IncompatibleRouterStop::NotStopped;
+            return RouterStop::NotStopped;
         }
     };
     let router_process_id = router_endpoint_file.process_id;
@@ -716,7 +775,7 @@ fn stop_incompatible_router(
                 "the running router already runs koshi {expected_version}; every session keeps \
                  running"
             );
-            return IncompatibleRouterStop::AlreadyOnVersion;
+            return RouterStop::AlreadyOnVersion;
         }
         Some(router_program_file) => {
             eprintln!(
@@ -725,56 +784,56 @@ fn stop_incompatible_router(
                 sanitize_reported_text(&router_program_file.build_version),
                 sanitize_reported_text(&router_program_file.program_path)
             );
-            return IncompatibleRouterStop::NotStopped;
+            return RouterStop::NotStopped;
         }
         None => {}
     }
     let Some(router_record) = find_server_process_record(&router_endpoint_path, router_process_id)
     else {
         eprintln!(
-            "koshi: the running router runs a koshi version this one cannot talk to \
-             ({refusal_detail}); koshi cannot confirm that process {router_process_id} is the \
-             router, and leaves it running. If it is, end it with: {}",
+            "koshi: the running router runs {router_detail}; koshi cannot confirm that process \
+             {router_process_id} is the router, and leaves it running. If it is, end it with: {}",
             format_router_kill_command(router_process_id)
         );
-        return IncompatibleRouterStop::NotStopped;
+        return RouterStop::NotStopped;
     };
     let router_records = std::slice::from_ref(&router_record);
     process_tree::stop_processes(router_records, PROCESS_STOP_GRACE_DURATION);
     if !process_tree::wait_for_processes_to_end(router_records, PROCESS_STOP_GRACE_DURATION) {
         eprintln!(
-            "koshi: the running router (process {router_process_id}) runs a koshi version this \
-             one cannot talk to ({refusal_detail}), and still runs after koshi ended it"
+            "koshi: the running router (process {router_process_id}) runs {router_detail}, and \
+             still runs after koshi ended it"
         );
-        return IncompatibleRouterStop::NotStopped;
+        return RouterStop::NotStopped;
     }
-    IncompatibleRouterStop::Stopped { router_process_id }
+    RouterStop::Stopped { router_process_id }
 }
 
 /// Say what starting a router gave, after koshi ended the router
-/// `router_process_id`, which ran a koshi version this one cannot talk to.
+/// `router_process_id`, which ran `router_text`, such as `a koshi version this
+/// one cannot talk to` or `koshi 0.7.0 from /opt/koshi/koshi`.
 /// `started_router_version` is what [`start_router`] gave. `true` when the
 /// started router reports `expected_version`.
 ///
 /// - `expected_version` prints `koshi ended the running router (process
-///   <id>), which ran a koshi version this one cannot talk to, and started a
-///   router on koshi <version>; every session keeps running`.
+///   <id>), which ran <router text>, and started a router on koshi <version>;
+///   every session keeps running`.
 /// - Another version prints `koshi: koshi ended the running router (process
-///   <id>), which ran a koshi version this one cannot talk to; the router
-///   started after it reports koshi <version>, not <expected version>; every
-///   session keeps running` on standard error.
+///   <id>), which ran <router text>; the router started after it reports koshi
+///   <version>, not <expected version>; every session keeps running` on
+///   standard error.
 /// - A failure prints `koshi: koshi ended the running router (process <id>),
-///   which ran a koshi version this one cannot talk to, and could not start a
-///   new one: <failure>; the next koshi command starts one; every session keeps
-///   running` on standard error.
+///   which ran <router text>, and could not start a new one: <failure>; the
+///   next koshi command starts one; every session keeps running` on standard
+///   error.
 fn report_started_router(
     router_process_id: u32,
+    router_text: &str,
     expected_version: &str,
     started_router_version: Result<String, CliError>,
 ) -> bool {
     let router_end_clause = format!(
-        "koshi ended the running router (process {router_process_id}), which ran a koshi version \
-         this one cannot talk to"
+        "koshi ended the running router (process {router_process_id}), which ran {router_text}"
     );
     match started_router_version {
         Ok(started_router_version) if started_router_version == expected_version => {

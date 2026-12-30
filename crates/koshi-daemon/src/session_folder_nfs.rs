@@ -181,6 +181,9 @@ impl Drop for MountedSessionFolder {
     }
 }
 
+/// What a machine that [`has_mount_tool`] answers `false` for lacks.
+pub const MISSING_MOUNT_TOOL_TEXT: &str = "it has no /sbin/mount_nfs";
+
 /// Whether the system mount tool is available.
 pub fn has_mount_tool() -> bool {
     std::path::Path::new("/sbin/mount_nfs").is_file()
@@ -270,12 +273,15 @@ pub fn mount_session_folder(
 }
 
 /// The options of `/sbin/mount_nfs` for the server at `socket_path`.
-/// `ticotsord` names a Unix stream socket.
+/// `ticotsord` names a Unix stream socket. With `noopaque_auth`, the system
+/// decides access from the mode and the owner that the server gives. With
+/// `noexec`, `nosuid` and `nodev`, the system runs no program of the folder and
+/// opens no device in it.
 fn format_mount_options(socket_path: &Path) -> String {
     let socket_path = socket_path.display();
     format!(
-        "vers=3,proto=ticotsord,port={socket_path},mountport={socket_path},noac,locallocks,soft,\
-         intr,noacl,timeo=100,retrans=1,deadtimeout=60"
+        "noexec,nosuid,nodev,vers=3,proto=ticotsord,port={socket_path},mountport={socket_path},noac,locallocks,soft,\
+         intr,noacl,noopaque_auth,timeo=100,retrans=1,deadtimeout=60"
     )
 }
 

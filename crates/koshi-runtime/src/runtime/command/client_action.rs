@@ -106,7 +106,7 @@ impl Server {
     /// 3. An in-session source's pane still exists
     ///    ([`Self::require_live_source_pane`]).
     /// 4. The client: the one the source names, else the acting client
-    ///    ([`Self::resolve_view_client`]).
+    ///    ([`Self::resolve_command_source`], [`Self::resolve_view_client`]).
     /// 5. A client whose record came across a restart and has not attached
     ///    again: [`RejectReason::InvalidState`] `client <id> is reconnecting`.
     /// 6. A client with no subscriber, or whose queue has no room for the
@@ -136,7 +136,9 @@ impl Server {
                 command_id, rejection,
             )));
         };
-        let client_id = match self.resolve_client_action_target(command_source) {
+        let client_id = match self
+            .resolve_client_action_target(&self.resolve_command_source(command_source.clone()))
+        {
             Ok(client_id) => client_id,
             Err(rejection) => {
                 reject_request(rejection);

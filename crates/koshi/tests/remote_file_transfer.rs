@@ -24,7 +24,8 @@ use koshi_ipc::remote_servers::{
 use koshi_ipc::remote_tokens::hash_connection_token;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
-    RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    RemoteClientFrame, RemoteServerFrame, RemoteSessionListing, MIN_REMOTE_PROTOCOL_VERSION,
+    REMOTE_PROTOCOL_VERSION,
 };
 use koshi_ipc::router::{RouterRequestKind, RouterResult, SessionSelector};
 use koshi_ipc::tls::{connect_first_tls_stream, ReachedTlsStream};
@@ -52,20 +53,20 @@ use common::{
 
 /// One router with remote access on and one running session.
 struct SharedSession {
-    /// The test home the router and the session run under.
-    server_home_directory: tempfile::TempDir,
+    /// The session's processes, ended when the test ends, before the router.
+    _session_processes: RunningSessions,
     /// The router serving the session and the remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
     router_connection: Connection,
-    /// The session's processes, ended when the test ends.
-    _session_processes: RunningSessions,
     /// Where the remote listener serves.
     listener_address: SocketAddr,
     /// The fingerprint of the certificate the listener presents.
     certificate_fingerprint: String,
     /// The id of the running session.
     session_id: koshi_core::ids::SessionId,
+    /// The test home the router and the session run under.
+    server_home_directory: tempfile::TempDir,
 }
 
 /// Start a router with remote access on under a new test home, and one
@@ -178,6 +179,39 @@ fn download_remote_copies_a_server_file_into_the_folder_to_names_and_prints_its_
             .expect("the received folder is read")
             .count(),
         1
+    );
+}
+
+/// No `user-dirs.dirs` stands under the home folder of the viewer. Windows is
+/// left out: its download folder does not follow the home folder of the test.
+#[cfg(unix)]
+#[test]
+fn download_remote_with_no_folder_named_saves_in_downloads_of_the_home_folder() {
+    let mut shared_session = start_shared_session();
+    let connection_token = grant_token(&mut shared_session.router_connection, TokenScope::HostWide);
+    let served_path = write_served_file(&shared_session, "report.txt", b"report bytes");
+    let viewer_home_directory = build_short_test_directory();
+
+    let download_output = run_remote_verb(
+        viewer_home_directory.path(),
+        &shared_session,
+        &connection_token,
+        &["download", &served_path],
+    );
+
+    let received_path = viewer_home_directory
+        .path()
+        .join("Downloads")
+        .join("report.txt");
+    assert_eq!(String::from_utf8_lossy(&download_output.stderr), "");
+    assert_eq!(
+        String::from_utf8_lossy(&download_output.stdout),
+        format!("{}\n", received_path.display())
+    );
+    assert_eq!(download_output.status.code(), Some(0));
+    assert_eq!(
+        fs::read(&received_path).expect("the copy is written"),
+        b"report bytes"
     );
 }
 
@@ -351,6 +385,7 @@ fn a_ticket_transfer_that_dials_past_a_dead_address_saves_the_one_it_reached() {
         &connection_token,
         "desk",
         &shared_session.certificate_fingerprint,
+        None,
         Duration::from_secs(10),
         Some(Duration::from_secs(10)),
         None,
@@ -475,10 +510,13 @@ fn download_remote_from_a_server_that_lists_no_session_is_refused_naming_the_ser
     let (server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         },
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: Vec::new(),
-        },
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }),
     ]);
     let viewer_home_directory = build_short_test_directory();
     write_saved_server_store(
@@ -507,12 +545,13 @@ fn download_remote_from_a_server_that_lists_no_session_is_refused_naming_the_ser
 
     assert_eq!(
         String::from_utf8_lossy(&download_output.stderr),
-        "koshi: desk runs no session that this token reaches; start one there\n"
+        "koshi: desk runs no session; run `koshi` on desk to start one, then `koshi join --remote desk` \
+         here to open it\n"
     );
     assert_eq!(String::from_utf8_lossy(&download_output.stdout), "");
     assert_eq!(
         download_output.status.code(),
-        Some(CliExitCode::RuntimeAction.get_exit_code())
+        Some(CliExitCode::SessionNotFound.get_exit_code())
     );
 }
 

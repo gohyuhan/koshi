@@ -6,7 +6,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
-use crate::remote_tokens::AdmittedGrant;
+use crate::remote_tokens::{AdmittedGrant, GrantPeriod};
 
 /// Write one previous-format JSON record to its private directory.
 fn write_previous_file(file_path: &Path, file_contents: serde_json::Value) {
@@ -90,7 +90,10 @@ fn listener_migration_preserves_certificate_access_mark_and_grant() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "ada".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: SystemTime::UNIX_EPOCH + Duration::from_secs(200),
+                expires_at: None,
+            },
         })
     );
 
@@ -132,6 +135,7 @@ fn saved_server_migration_preserves_secret_pin_and_timestamps() {
                 certificate_fingerprint: Some("cd".repeat(32)),
                 added_at,
                 last_used_at: Some(last_used_at),
+                access_end: None,
                 pending_join: None,
             }],
         }
@@ -177,6 +181,7 @@ fn a_format_2_store_becomes_format_3_with_one_address_per_server() {
                     certificate_fingerprint: Some("cd".repeat(32)),
                     added_at,
                     last_used_at: Some(last_used_at),
+                    access_end: None,
                     pending_join: None,
                 },
                 SavedServer {
@@ -189,6 +194,7 @@ fn a_format_2_store_becomes_format_3_with_one_address_per_server() {
                     certificate_fingerprint: None,
                     added_at,
                     last_used_at: None,
+                    access_end: None,
                     pending_join: None,
                 },
             ],
@@ -327,7 +333,10 @@ fn a_format_2_token_store_becomes_format_3_with_its_grants_and_no_invite() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "ada".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at,
+                expires_at: None,
+            },
         })
     );
 }

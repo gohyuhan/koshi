@@ -5,14 +5,19 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use koshi_core::client::{ClientOrigin, TerminalFocus};
 use koshi_core::command::{NewPaneArgs, NewPanePlacement};
+use koshi_core::discovery::{
+    ClientDiscovery, PaneDiscovery, PaneLifecycle, SessionDiscovery, SessionOverview, TabDiscovery,
+};
 use koshi_core::geometry::{Direction, Point, Rect, Size};
-use koshi_core::ids::{FloatingPaneId, PaneId, SessionId};
+use koshi_core::ids::{ClientId, FloatingPaneId, LayoutAreaId, PaneId, SessionId, TabId};
 use koshi_core::key::{
     BindingModifierFlags, KeyChord, KeyEventKind, KeyIdentity, KeyInput, KeyModifierFlags,
 };
+use koshi_core::lock::LockMode;
 use koshi_core::notification::{NotificationQueue, NotificationQueueOwner};
 use koshi_core::process::{ShellKind, SpawnSpec};
 use koshi_ipc::endpoint::{
@@ -23,7 +28,7 @@ use koshi_ipc::image_chunk::{build_image_chunk_frame_head, ImageChunkFrame};
 use koshi_ipc::painted_update::{decode_session_binary_frame, SessionBinaryFrame};
 use koshi_ipc::protocol::{
     ConnectionToken, IpcErrorCode, IpcErrorPayload, IpcRequest, IpcRequestKind, IpcResponse,
-    IpcResult, ProcessImageId, PROTOCOL_VERSION,
+    IpcResult, ProcessImageId, RemoteCaller, PROTOCOL_VERSION,
 };
 use koshi_ipc::router::{compute_router_socket_address, resolve_router_endpoint_path};
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, Listener};
@@ -122,7 +127,7 @@ pub fn build_new_pane_args() -> NewPaneArgs {
     NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         },
         working_directory: None,
@@ -515,7 +520,7 @@ pub fn spawn_session_listening_before_it_advertises(
         answer_session_requests(
             &session_listener,
             session_connection_token.clone(),
-            &mut answer_request,
+            &mut |_, request_kind| Some(answer_request(request_kind)),
         );
         std::thread::sleep(Duration::from_millis(200));
         write_session_endpoint_file(
@@ -527,7 +532,7 @@ pub fn spawn_session_listening_before_it_advertises(
         answer_session_requests(
             &session_listener,
             session_connection_token,
-            &mut answer_request,
+            &mut |_, request_kind| Some(answer_request(request_kind)),
         );
     })
 }
@@ -585,7 +590,7 @@ pub fn spawn_session_replacing_its_image(
         answer_session_requests(
             &session_listener,
             replaced_connection_token,
-            &mut answer_before_replacement,
+            &mut |_, request_kind| Some(answer_before_replacement(request_kind)),
         );
         write_session_endpoint_file(
             &advertising_runtime_directory,
@@ -596,9 +601,48 @@ pub fn spawn_session_replacing_its_image(
         while !answer_session_requests(
             &session_listener,
             ConnectionToken::from_secret(&connection_secret),
-            &mut answer_after_replacement,
+            &mut |_, request_kind| Some(answer_after_replacement(request_kind)),
         ) {}
     })
+}
+
+/// Serve the session `session_id` in `runtime_directory` on a thread of its own,
+/// one caller after another, until this process ends. Its endpoint file names
+/// this test process.
+///
+/// Each request that an accepted Hello opened the way for gets what
+/// `answer_request` gives for the `remote_caller` of that Hello and for the
+/// request's kind. A `Prepare` is answered `Prepared`, and its request reaches
+/// `answer_request` with the `Commit`. When `answer_request` gives `None`, the
+/// connection closes with no answer.
+///
+/// # Panics
+///
+/// Panics when the socket cannot be bound or the endpoint file cannot be
+/// written.
+pub fn spawn_stand_in_session(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    mut answer_request: impl FnMut(Option<&RemoteCaller>, &IpcRequestKind) -> Option<IpcResult>
+        + Send
+        + 'static,
+) {
+    let session_listener = Listener::bind(&compute_socket_address(runtime_directory, session_id))
+        .expect("bind the stand-in session");
+    let connection_secret = "stand-in-secret";
+    write_session_endpoint_file(
+        runtime_directory,
+        session_id,
+        connection_secret,
+        std::process::id(),
+    );
+    std::thread::spawn(move || loop {
+        answer_session_requests(
+            &session_listener,
+            ConnectionToken::from_secret(connection_secret),
+            &mut answer_request,
+        );
+    });
 }
 
 /// The refusal a session answers a request with once it has started to
@@ -635,11 +679,14 @@ pub fn build_accepted_hello_result() -> IpcResult {
 /// gets no answer. Every other request gets what `answer_request` gives for
 /// its kind.
 ///
+/// `answer_request` is given the `remote_caller` of the accepted Hello too. When
+/// it gives `None`, the connection closes with no answer.
+///
 /// Gives whether the caller's Hello was accepted.
 fn answer_session_requests(
     session_listener: &Listener,
     session_connection_token: ConnectionToken,
-    answer_request: &mut impl FnMut(&IpcRequestKind) -> IpcResult,
+    answer_request: &mut impl FnMut(Option<&RemoteCaller>, &IpcRequestKind) -> Option<IpcResult>,
 ) -> bool {
     let mut session_connection = session_listener.accept().expect("accept the caller");
     let mut session_handshake = Handshake::from_expected_token_and_peer(
@@ -673,13 +720,29 @@ fn answer_session_requests(
                     IpcResult::Prepared
                 }
                 IpcRequestKind::Commit => match prepared_request_kind.take() {
-                    Some(held_request_kind) => answer_request(&held_request_kind),
+                    Some(held_request_kind) => {
+                        let session_answer = answer_request(
+                            session_handshake.get_remote_caller(),
+                            &held_request_kind,
+                        );
+                        let Some(session_answer) = session_answer else {
+                            break;
+                        };
+                        session_answer
+                    }
                     None => IpcResult::Error(IpcErrorPayload {
                         code: IpcErrorCode::RequestFailed,
                         message: "no request waits for a Commit on this connection".to_string(),
                     }),
                 },
-                request_kind => answer_request(&request_kind),
+                request_kind => {
+                    let session_answer =
+                        answer_request(session_handshake.get_remote_caller(), &request_kind);
+                    let Some(session_answer) = session_answer else {
+                        break;
+                    };
+                    session_answer
+                }
             },
         };
         // A send to a caller that has hung up fails, and the failure is
@@ -913,6 +976,97 @@ pub fn hold_update_lock(runtime_directory: &Path) -> std::fs::File {
         .expect("open the update lock file");
     update_lock_file.lock().expect("take the update lock");
     update_lock_file
+}
+
+/// One session overview with the given name and one tab/pane/client per
+/// listed id, wired to each other in order.
+#[must_use]
+pub fn build_session_overview(
+    session_name: &str,
+    session_id: SessionId,
+    tab_records: &[(TabId, &str)],
+    pane_records: &[(PaneId, TabId)],
+    client_ids: &[ClientId],
+) -> SessionOverview {
+    SessionOverview {
+        session: SessionDiscovery {
+            session_id,
+            session_name: session_name.to_string(),
+            created_at: SystemTime::UNIX_EPOCH,
+            attached_client_ids: client_ids.to_vec(),
+            pane_count: pane_records.len(),
+        },
+        tabs: tab_records
+            .iter()
+            .enumerate()
+            .map(|(tab_index, (tab_id, tab_name))| TabDiscovery {
+                tab_id: *tab_id,
+                session_id,
+                tab_name: (*tab_name).to_string(),
+                tab_index,
+                active_pane_id: None,
+                pane_count: pane_records
+                    .iter()
+                    .filter(|(_, pane_tab_id)| pane_tab_id == tab_id)
+                    .count(),
+            })
+            .collect(),
+        panes: pane_records
+            .iter()
+            .map(|(pane_id, tab_id)| PaneDiscovery {
+                pane_id: *pane_id,
+                layout_area_id: LayoutAreaId::Tab(*tab_id),
+                session_id,
+                pane_title: None,
+                working_directory: None,
+                command_argv: None,
+                lifecycle: PaneLifecycle::Running,
+                focused_by_client_ids: Vec::new(),
+                attention: None,
+                program_status: None,
+            })
+            .collect(),
+        clients: client_ids
+            .iter()
+            .zip(0..)
+            .map(|(client_id, color_index)| ClientDiscovery {
+                client_id: *client_id,
+                label: format!("C-client-{color_index}"),
+                color_index,
+                session_id,
+                attached_at: SystemTime::UNIX_EPOCH,
+                viewport_size: Size {
+                    column_count: 80,
+                    row_count: 24,
+                },
+                active_tab_id: tab_records[0].0,
+                focused_pane_id: None,
+                lock_mode: LockMode::Normal,
+                origin: ClientOrigin::Local { is_same_user: true },
+                pane_area: None,
+                terminal_focus: TerminalFocus::Unreported,
+            })
+            .collect(),
+    }
+}
+
+/// The discovery row of pane `pane_id` alone in a new floating pane in
+/// session `session_id`: no title, no working directory, no command, focused
+/// by no client.
+#[must_use]
+pub fn build_floating_pane_discovery(pane_id: PaneId, session_id: SessionId) -> PaneDiscovery {
+    PaneDiscovery {
+        pane_id,
+        layout_area_id: LayoutAreaId::FloatingPane(FloatingPaneId::new()),
+        session_id,
+        pane_title: None,
+        working_directory: None,
+        command_argv: None,
+        lifecycle: PaneLifecycle::Running,
+        focused_by_client_ids: Vec::new(),
+        attention: None,
+        program_status: None,
+    }
 }
 
 #[cfg(test)]

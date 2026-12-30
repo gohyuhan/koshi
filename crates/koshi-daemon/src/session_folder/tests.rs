@@ -6,11 +6,13 @@ use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
 use std::time::SystemTime;
 
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, EntryChangeKind, FileServiceAnswer,
-    FileServiceAttributes, FileServiceCall, FileServiceStreamKind,
+    read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime,
+    FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceStreamKind,
+    NumberedAnswer,
 };
 use koshi_ipc::forward_stream::{
     CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
@@ -49,6 +51,7 @@ fn make_saved_server(certificate_fingerprint: Option<String>) -> SavedServer {
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -73,7 +76,31 @@ fn sorted_entry_names(folder_path: &Path) -> Vec<String> {
     entry_names
 }
 
-/// The folder that the fake desk answers for every entry: no watch covers it.
+/// Write one answer record with the answer number 0.
+fn write_answer_record(stream_socket: &mut StreamSocket, answer: FileServiceAnswer) {
+    let numbered_answer = NumberedAnswer {
+        answer_number: 0,
+        answer,
+    };
+    let _ = write_file_service_record(stream_socket, &numbered_answer);
+}
+
+/// Lose the answer of a change that took place.
+fn end_answer(lost_answer: LostAnswer, stream_socket: &mut StreamSocket, link_socket: &TcpStream) {
+    if lost_answer == LostAnswer::AnswerIsMalformed {
+        write_answer_record(
+            stream_socket,
+            FileServiceAnswer::Roots {
+                root_path_name_lists: Vec::new(),
+            },
+        );
+    } else {
+        let _ = link_socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// The folder that the fake desk answers for an entry whose folder has no
+/// attributes of its own: no watch covers it.
 fn build_unwatched_folder() -> FolderWatchState {
     FolderWatchState {
         folder_attributes: FileServiceAttributes {
@@ -104,11 +131,21 @@ fn make_file_attributes(
     }
 }
 
+/// A regular file as desk gave it before any connection stood.
+fn make_answered_file(file_version: &str, file_length_bytes: u64) -> AnsweredFile {
+    AnsweredFile {
+        attributes: make_file_attributes(file_version, file_length_bytes, ""),
+        connection_generation: 0,
+        started: 0,
+    }
+}
+
 /// How the fake desk loses the answer of one rename or delete.
 #[derive(Clone, Copy, PartialEq)]
 enum LostAnswer {
-    /// The change takes place. Its stream ends with no answer.
-    StreamEnds,
+    /// The change takes place. The connection stands, and the answer cannot be
+    /// read.
+    AnswerIsMalformed,
     /// The change takes place. The connection ends.
     LinkEnds,
     /// The connection ends, and the change does not take place.
@@ -134,6 +171,9 @@ struct FakeDeskChanges {
     /// Whether a rename takes place before it is held.
     is_rename_applied_first: AtomicBool,
     started_change_count: AtomicUsize,
+    /// Each attribute read, save, delete and rename, in order, such as
+    /// `delete notes.txt`.
+    calls: Mutex<Vec<String>>,
     /// How the next rename or delete loses its answer.
     lost_answer: Mutex<Option<LostAnswer>>,
     late_rename: Mutex<Option<LateRename>>,
@@ -143,9 +183,30 @@ struct FakeDeskChanges {
     /// and the file has another version after them. `None` while each range is
     /// whole.
     short_range_byte_count: Mutex<Option<u64>>,
+    /// Why each create of a file is refused. `None` while each one takes place.
+    create_refusal: Mutex<Option<FileServiceRefusal>>,
+    /// Why each attribute change is refused. `None` while each one takes place.
+    attributes_refusal: Mutex<Option<FileServiceRefusal>>,
+    /// The version that each attribute change gives. `None` while it is
+    /// `version-2`.
+    attributes_version: Mutex<Option<String>>,
+    /// The version that each attribute change names.
+    attributes_known_versions: Mutex<Vec<Option<String>>>,
+    /// The folder of each listing call, and whether the call asks for its
+    /// subfolders.
+    listed_folders: Mutex<Vec<(Vec<String>, bool)>>,
+    /// The paths of each small files call.
+    small_file_calls: Mutex<Vec<Vec<Vec<String>>>>,
+    /// The answer ends after this many files of a small files call. `None`
+    /// while each call gets its whole answer.
+    answered_small_file_count: Mutex<Option<usize>>,
 }
 
 impl FakeDeskChanges {
+    fn note_call(&self, call_name: &str, path_names: &[String]) {
+        lock(&self.calls).push(format!("{call_name} {}", path_names.join("/")));
+    }
+
     /// Count one change, and wait while the changes are held.
     fn hold_change(&self) {
         self.started_change_count.fetch_add(1, Ordering::SeqCst);
@@ -196,6 +257,100 @@ impl FakeDeskChanges {
     }
 }
 
+/// Why the fake desk refuses a change of the entry `path_names`, which must be at
+/// `named_version`. Nothing is refused on a desk that names no entry.
+fn find_version_refusal(
+    path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
+    path_names: &[String],
+    named_version: Option<&str>,
+) -> Option<FileServiceRefusal> {
+    let path_attributes = lock(path_attributes);
+    if path_attributes.is_empty() {
+        return None;
+    }
+    match path_attributes.get(path_names).cloned().flatten() {
+        None => Some(FileServiceRefusal::NotFound),
+        Some(attributes) => named_version
+            .is_some_and(|named_version| named_version != attributes.file_version)
+            .then_some(FileServiceRefusal::Changed),
+    }
+}
+
+/// Why the fake desk refuses a rename to `to_path_names` that replaces the entry
+/// at `replaced_version`.
+fn find_rename_refusal(
+    path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
+    from_path_names: &[String],
+    to_path_names: &[String],
+    replaced_version: Option<&str>,
+    source_identity_key: Option<&str>,
+) -> Option<FileServiceRefusal> {
+    if let Some(refusal) = find_version_refusal(path_attributes, from_path_names, None) {
+        return Some(refusal);
+    }
+    let path_attributes = lock(path_attributes);
+    let source_attributes = path_attributes.get(from_path_names)?.as_ref()?;
+    if source_identity_key.is_some_and(|key| key != source_attributes.entry_identity_key) {
+        return Some(FileServiceRefusal::Changed);
+    }
+    let replaced_attributes = path_attributes.get(to_path_names).cloned().flatten();
+    match (replaced_attributes, replaced_version) {
+        (None, None) => None,
+        (None, Some(_)) => Some(FileServiceRefusal::NotFound),
+        (Some(_), None) => Some(FileServiceRefusal::Exists),
+        (Some(attributes), Some(replaced_version)) => {
+            (attributes.file_version != replaced_version).then_some(FileServiceRefusal::Changed)
+        }
+    }
+}
+
+/// The path of each file that a small files call names.
+fn list_small_file_paths(folders: &[SmallFilesOfFolder]) -> Vec<Vec<String>> {
+    folders
+        .iter()
+        .flat_map(|folder| {
+            folder.file_names.iter().map(|file_name| {
+                let mut path_names = folder.folder_path_names.clone();
+                path_names.push(file_name.clone());
+                path_names
+            })
+        })
+        .collect()
+}
+
+/// Answer one file of a small files call: as many `b` bytes as its attributes say,
+/// at their version. A file with no attributes is not found.
+fn write_small_file_answer(
+    stream_socket: &mut StreamSocket,
+    file_attributes: Option<FileServiceAttributes>,
+) {
+    let Some(file_attributes) = file_attributes else {
+        write_answer_record(
+            stream_socket,
+            FileServiceAnswer::Refused {
+                refusal: FileServiceRefusal::NotFound,
+            },
+        );
+        return;
+    };
+    let byte_count = file_attributes.file_length_bytes;
+    write_answer_record(
+        stream_socket,
+        FileServiceAnswer::RangeHead {
+            file_version: file_attributes.file_version.clone(),
+            byte_count,
+        },
+    );
+    let _ = std::io::Write::write_all(stream_socket, &vec![b'b'; byte_count as usize]);
+    write_answer_record(
+        stream_socket,
+        FileServiceAnswer::RangeTrailer {
+            file_version: file_attributes.file_version,
+            file_byte_count: byte_count,
+        },
+    );
+}
+
 /// Lets the held changes of a fake desk go when it drops.
 struct HeldChanges<'a>(&'a FakeDeskChanges);
 
@@ -230,7 +385,7 @@ fn serve_fake_desk_connection(
     range_read_count: Arc<AtomicUsize>,
     range_version: Arc<Mutex<String>>,
     path_attributes: Arc<Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>>,
-    first_refusal_message: Arc<Mutex<Option<String>>>,
+    first_refusal: Arc<Mutex<Option<RemoteServerFrame>>>,
     file_changes: Arc<FakeDeskChanges>,
 ) {
     let link_socket = Arc::new(socket.try_clone().expect("the link socket clones"));
@@ -257,12 +412,8 @@ fn serve_fake_desk_connection(
     if !matches!(opening_frame, RemoteClientFrame::FileServiceHello { .. }) {
         return;
     }
-    if let Some(message) = lock(&first_refusal_message).take() {
-        let _ = frame_writer.send(&RemoteServerFrame::Refused {
-            message,
-            remote_protocol_version: None,
-            server_remote_protocol_versions: None,
-        });
+    if let Some(refusal_frame) = lock(&first_refusal).take() {
+        let _ = frame_writer.send(&refusal_frame);
         return;
     }
     if frame_writer
@@ -288,9 +439,9 @@ fn serve_fake_desk_connection(
                     };
                     match call {
                         FileServiceCall::ListRoots => {
-                            let _ = write_file_service_record(
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::Roots {
+                                FileServiceAnswer::Roots {
                                     root_path_name_lists: vec![Vec::new()],
                                 },
                             );
@@ -298,8 +449,23 @@ fn serve_fake_desk_connection(
                         FileServiceCall::Rename {
                             from_path_names,
                             to_path_names,
-                            ..
+                            replaced_version,
+                            source_identity_key,
                         } => {
+                            call_file_changes.note_call("rename", &from_path_names);
+                            if let Some(refusal) = find_rename_refusal(
+                                &call_path_attributes,
+                                &from_path_names,
+                                &to_path_names,
+                                replaced_version.as_deref(),
+                                source_identity_key.as_deref(),
+                            ) {
+                                write_answer_record(
+                                    &mut stream_socket,
+                                    FileServiceAnswer::Refused { refusal },
+                                );
+                                return;
+                            }
                             let is_applied_first = call_file_changes
                                 .is_rename_applied_first
                                 .load(Ordering::SeqCst);
@@ -330,15 +496,13 @@ fn serve_fake_desk_connection(
                                 _ => apply_rename(),
                             }
                             if let Some(lost_answer) = lost_answer {
-                                if lost_answer != LostAnswer::StreamEnds {
-                                    let _ = call_link_socket.shutdown(std::net::Shutdown::Both);
-                                }
+                                end_answer(lost_answer, &mut stream_socket, &call_link_socket);
                                 return;
                             }
                             let entry_name = to_path_names.last().cloned().unwrap_or_default();
-                            let _ = write_file_service_record(
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::Attributes {
+                                FileServiceAnswer::Attributes {
                                     entry_name,
                                     attributes: FileServiceAttributes {
                                         entry_kind: FileEntryKind::RegularFile,
@@ -353,11 +517,20 @@ fn serve_fake_desk_connection(
                             );
                         }
                         FileServiceCall::ReadAttributes { path_names } => {
+                            call_file_changes.note_call("read", &path_names);
                             call_file_changes.run_late_rename(&call_path_attributes, &path_names);
+                            let folder_path_names =
+                                &path_names[..path_names.len().saturating_sub(1)];
+                            let mut parent_folder = build_unwatched_folder();
                             let overridden_attributes = {
                                 let attributes = call_path_attributes
                                     .lock()
                                     .unwrap_or_else(|poison| poison.into_inner());
+                                if let Some(Some(folder_attributes)) =
+                                    attributes.get(folder_path_names)
+                                {
+                                    parent_folder.folder_attributes = folder_attributes.clone();
+                                }
                                 if attributes.is_empty() {
                                     None
                                 } else {
@@ -369,21 +542,19 @@ fn serve_fake_desk_connection(
                                     Some(attributes) => {
                                         let entry_name =
                                             path_names.last().cloned().unwrap_or_default();
-                                        let _ = write_file_service_record(
+                                        write_answer_record(
                                             &mut stream_socket,
-                                            &FileServiceAnswer::Attributes {
+                                            FileServiceAnswer::Attributes {
                                                 entry_name,
                                                 attributes,
-                                                parent_folder: Some(Box::new(
-                                                    build_unwatched_folder(),
-                                                )),
+                                                parent_folder: Some(Box::new(parent_folder)),
                                             },
                                         );
                                     }
                                     None => {
-                                        let _ = write_file_service_record(
+                                        write_answer_record(
                                             &mut stream_socket,
-                                            &FileServiceAnswer::Refused {
+                                            FileServiceAnswer::Refused {
                                                 refusal: FileServiceRefusal::NotFound,
                                             },
                                         );
@@ -400,9 +571,9 @@ fn serve_fake_desk_connection(
                                             0o644,
                                         ),
                                     };
-                                let _ = write_file_service_record(
+                                write_answer_record(
                                     &mut stream_socket,
-                                    &FileServiceAnswer::Attributes {
+                                    FileServiceAnswer::Attributes {
                                         entry_name,
                                         attributes: FileServiceAttributes {
                                             entry_kind,
@@ -412,7 +583,7 @@ fn serve_fake_desk_connection(
                                             modified_time_unix_ns: 1,
                                             entry_identity_key: String::new(),
                                         },
-                                        parent_folder: Some(Box::new(build_unwatched_folder())),
+                                        parent_folder: Some(Box::new(parent_folder)),
                                     },
                                 );
                             }
@@ -423,9 +594,9 @@ fn serve_fake_desk_connection(
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner())
                                 .clone();
-                            let _ = write_file_service_record(
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::RangeHead {
+                                FileServiceAnswer::RangeHead {
                                     file_version: version.clone(),
                                     byte_count,
                                 },
@@ -436,9 +607,9 @@ fn serve_fake_desk_connection(
                             let mut block_bytes = vec![b'b'; file_byte_count as usize];
                             block_bytes.resize(byte_count as usize, 0);
                             let _ = std::io::Write::write_all(&mut stream_socket, &block_bytes);
-                            let _ = write_file_service_record(
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::RangeTrailer {
+                                FileServiceAnswer::RangeTrailer {
                                     file_version: match short_range_byte_count {
                                         Some(_) => "shorter-version".to_string(),
                                         None => version,
@@ -447,18 +618,104 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
-                        FileServiceCall::CreateFile { path_names, .. } => {
-                            call_file_changes.hold_change();
-                            let _ = write_file_service_record(
+                        FileServiceCall::ListFolder {
+                            path_names,
+                            should_include_subfolders,
+                            ..
+                        } => {
+                            lock(&call_file_changes.listed_folders)
+                                .push((path_names, should_include_subfolders));
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::Attributes {
+                                FileServiceAnswer::Refused {
+                                    refusal: FileServiceRefusal::TooManyEntries,
+                                },
+                            );
+                        }
+                        FileServiceCall::ReadSmallFiles { folders } => {
+                            let file_paths = list_small_file_paths(&folders);
+                            lock(&call_file_changes.small_file_calls).push(file_paths.clone());
+                            let answered_file_count =
+                                *lock(&call_file_changes.answered_small_file_count);
+                            for file_path in file_paths
+                                .iter()
+                                .take(answered_file_count.unwrap_or(usize::MAX))
+                            {
+                                let file_attributes = lock(&call_path_attributes)
+                                    .get(file_path)
+                                    .cloned()
+                                    .flatten();
+                                write_small_file_answer(&mut stream_socket, file_attributes);
+                            }
+                        }
+                        FileServiceCall::CreateFolder { path_names, .. } => {
+                            call_file_changes.note_call("create folder", &path_names);
+                            write_answer_record(
+                                &mut stream_socket,
+                                FileServiceAnswer::FolderCreated {
+                                    folder: make_watched_folder(),
+                                },
+                            );
+                        }
+                        FileServiceCall::CreateFile { path_names, .. } => {
+                            call_file_changes.note_call("create", &path_names);
+                            call_file_changes.hold_change();
+                            let create_refusal = lock(&call_file_changes.create_refusal).clone();
+                            if let Some(refusal) = create_refusal {
+                                write_answer_record(
+                                    &mut stream_socket,
+                                    FileServiceAnswer::Refused { refusal },
+                                );
+                                return;
+                            }
+                            write_answer_record(
+                                &mut stream_socket,
+                                FileServiceAnswer::Attributes {
                                     entry_name: path_names.last().cloned().unwrap_or_default(),
-                                    attributes: make_file_attributes("version-2", 0, ""),
+                                    attributes: make_file_attributes("created-version", 0, ""),
                                     parent_folder: None,
                                 },
                             );
                         }
-                        FileServiceCall::Delete { path_names, .. } => {
+                        FileServiceCall::WriteSessionFile {
+                            path_names,
+                            base_version,
+                            file_length_bytes,
+                            ..
+                        } => {
+                            call_file_changes.note_call("save", &path_names);
+                            let answer = match find_version_refusal(
+                                &call_path_attributes,
+                                &path_names,
+                                Some(&base_version),
+                            ) {
+                                Some(refusal) => FileServiceAnswer::Refused { refusal },
+                                None => FileServiceAnswer::Saved {
+                                    attributes: make_file_attributes(
+                                        "version-2",
+                                        file_length_bytes,
+                                        "",
+                                    ),
+                                },
+                            };
+                            write_answer_record(&mut stream_socket, answer);
+                        }
+                        FileServiceCall::Delete {
+                            path_names,
+                            deleted_version,
+                        } => {
+                            call_file_changes.note_call("delete", &path_names);
+                            if let Some(refusal) = find_version_refusal(
+                                &call_path_attributes,
+                                &path_names,
+                                deleted_version.as_deref(),
+                            ) {
+                                write_answer_record(
+                                    &mut stream_socket,
+                                    FileServiceAnswer::Refused { refusal },
+                                );
+                                return;
+                            }
                             call_file_changes.hold_change();
                             if let Some(attributes) =
                                 lock(&call_path_attributes).get_mut(&path_names)
@@ -467,33 +724,45 @@ fn serve_fake_desk_connection(
                             }
                             lock(&call_file_changes.deleted_paths).push(path_names);
                             if let Some(lost_answer) = lock(&call_file_changes.lost_answer).take() {
-                                if lost_answer != LostAnswer::StreamEnds {
-                                    let _ = call_link_socket.shutdown(std::net::Shutdown::Both);
-                                }
+                                end_answer(lost_answer, &mut stream_socket, &call_link_socket);
                                 return;
                             }
-                            let _ = write_file_service_record(
-                                &mut stream_socket,
-                                &FileServiceAnswer::Deleted,
-                            );
+                            write_answer_record(&mut stream_socket, FileServiceAnswer::Deleted);
                         }
-                        FileServiceCall::SetUnixMode { unix_mode, .. } => {
+                        FileServiceCall::SetAttributes {
+                            unix_mode,
+                            known_version,
+                            ..
+                        } => {
                             call_file_changes.hold_change();
-                            let _ = write_file_service_record(
-                                &mut stream_socket,
-                                &FileServiceAnswer::UnixModeSet {
+                            lock(&call_file_changes.attributes_known_versions)
+                                .push(known_version.clone());
+                            let attributes_refusal =
+                                lock(&call_file_changes.attributes_refusal).clone();
+                            let answer = match attributes_refusal {
+                                Some(refusal) => FileServiceAnswer::Refused { refusal },
+                                None => FileServiceAnswer::AttributesSet {
                                     attributes: FileServiceAttributes {
-                                        unix_mode,
-                                        ..make_file_attributes("version-2", 4, "")
+                                        unix_mode: unix_mode.unwrap_or(0o644),
+                                        ..make_file_attributes(
+                                            lock(&call_file_changes.attributes_version)
+                                                .as_deref()
+                                                .unwrap_or("version-2"),
+                                            4,
+                                            "",
+                                        )
                                     },
-                                    replaced_version: Some("version-1".to_string()),
+                                    replaced_version: Some(
+                                        known_version.unwrap_or_else(|| "version-1".to_string()),
+                                    ),
                                 },
-                            );
+                            };
+                            write_answer_record(&mut stream_socket, answer);
                         }
                         _ => {
-                            let _ = write_file_service_record(
+                            write_answer_record(
                                 &mut stream_socket,
-                                &FileServiceAnswer::Refused {
+                                FileServiceAnswer::Refused {
                                     refusal: FileServiceRefusal::InvalidWrittenRanges,
                                 },
                             );
@@ -555,13 +824,13 @@ fn spawn_fake_desk_with_path_attributes(
 }
 
 /// A fake desk that refuses its first file service connection with
-/// `first_refusal_message`, and admits every later one. `None` admits every one.
+/// `first_refusal`, and admits every later one. `None` admits every one.
 fn spawn_fake_desk_with_first_refusal(
     range_version: &str,
     path_attributes: HashMap<Vec<String>, Option<FileServiceAttributes>>,
-    first_refusal_message: Option<&str>,
+    first_refusal: Option<RemoteServerFrame>,
 ) -> FakeDeskServer {
-    let first_refusal_message = Arc::new(Mutex::new(first_refusal_message.map(str::to_string)));
+    let first_refusal = Arc::new(Mutex::new(first_refusal));
     let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
         .expect("the fake desk certificate generates");
     let certificate_der_bytes = generated_certificate.cert.der().to_vec();
@@ -604,7 +873,7 @@ fn spawn_fake_desk_with_first_refusal(
                     let connection_range_read_count = Arc::clone(&thread_range_read_count);
                     let connection_range_version = Arc::clone(&range_version);
                     let connection_path_attributes = Arc::clone(&path_attributes);
-                    let connection_first_refusal_message = Arc::clone(&first_refusal_message);
+                    let connection_first_refusal = Arc::clone(&first_refusal);
                     let connection_file_changes = Arc::clone(&thread_file_changes);
                     std::thread::spawn(move || {
                         serve_fake_desk_connection(
@@ -613,7 +882,7 @@ fn spawn_fake_desk_with_first_refusal(
                             connection_range_read_count,
                             connection_range_version,
                             connection_path_attributes,
-                            connection_first_refusal_message,
+                            connection_first_refusal,
                             connection_file_changes,
                         );
                     });
@@ -644,6 +913,7 @@ fn make_fake_desk_saved_server(fake_desk: &FakeDeskServer) -> SavedServer {
         certificate_fingerprint: Some(fake_desk.certificate_fingerprint.clone()),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -663,7 +933,7 @@ fn store_kept_file_attributes(
     file_version: &str,
 ) {
     let mut kept = lock(&folder.shared.kept_entries);
-    kept.set_current_connection_generation(1);
+    kept.set_current_connection(1, Arc::default());
     let started = kept.read_stamp();
     kept.store_listing_answer(
         &[ListedFolder {
@@ -699,6 +969,7 @@ fn make_change_record(folder_path_names: &[&str], entry_name: &str) -> FileServi
         change_kind: EntryChangeKind::ContentChanged,
         attributes: Some(make_file_attributes("v2", 5, "")),
         folder_attributes: None,
+        last_answer_number: 0,
     }
 }
 
@@ -714,7 +985,7 @@ fn a_reported_change_reaches_the_apps_only_from_a_folder_that_the_viewer_asked_f
         .expect("the id assigns");
     {
         let mut kept_entries = lock(&folder.shared.kept_entries);
-        kept_entries.set_current_connection_generation(1);
+        kept_entries.set_current_connection(1, Arc::default());
         let started = kept_entries.read_stamp();
         // The viewer keeps the listing, and its system has no id for the folder.
         kept_entries.store_listing_answer(
@@ -1037,7 +1308,7 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
     let path_names = vec!["notes.txt".to_string()];
-    lock(&folder.shared.kept_entries).store_entry_attributes(
+    lock(&folder.shared.kept_entries).store_changed_attributes(
         &path_names,
         FileServiceAttributes {
             entry_kind: koshi_ipc::file_service::FileEntryKind::RegularFile,
@@ -1071,7 +1342,7 @@ fn torn_fetch_rejects_bytes_and_marks_attributes_unknown() {
         None
     );
     // A whole fetch under the same version caches its block.
-    lock(&folder.shared.kept_entries).store_entry_attributes(
+    lock(&folder.shared.kept_entries).store_changed_attributes(
         &path_names,
         FileServiceAttributes {
             entry_kind: koshi_ipc::file_service::FileEntryKind::RegularFile,
@@ -1154,38 +1425,27 @@ fn drive_machine_root_listing_holds_drive_names_with_their_attributes() {
 #[test]
 fn call_timeout_fails_the_call_alone_with_unreachable() {
     assert!(matches!(
-        classify_call_failure(FileServiceCallError::CallTimedOut, true),
+        classify_call_failure(FileServiceCallError::CallTimedOut),
         CallFailure::FailCall(SessionFolderError::Unreachable)
     ));
     assert!(matches!(
-        classify_call_failure(FileServiceCallError::CallTimedOut, false),
-        CallFailure::FailCall(SessionFolderError::Unreachable)
-    ));
-    assert!(matches!(
-        classify_call_failure(FileServiceCallError::StreamLimitReached, true),
+        classify_call_failure(FileServiceCallError::StreamLimitReached),
         CallFailure::FailCall(SessionFolderError::Unreachable)
     ));
 }
 
 #[test]
-fn connection_ended_on_dead_link_ends_the_connection_only() {
+fn an_ended_connection_ends_the_connection() {
     assert!(matches!(
-        classify_call_failure(FileServiceCallError::ConnectionEnded, false),
+        classify_call_failure(FileServiceCallError::ConnectionEnded),
         CallFailure::EndConnection
-    ));
-    assert!(matches!(
-        classify_call_failure(FileServiceCallError::ConnectionEnded, true),
-        CallFailure::FailCall(SessionFolderError::Unreachable)
     ));
 }
 
 #[test]
 fn refused_call_fails_with_the_exact_refusal() {
     assert!(matches!(
-        classify_call_failure(
-            FileServiceCallError::Refused(FileServiceRefusal::NotFound),
-            true
-        ),
+        classify_call_failure(FileServiceCallError::Refused(FileServiceRefusal::NotFound)),
         CallFailure::FailCall(SessionFolderError::Refused(FileServiceRefusal::NotFound))
     ));
 }
@@ -1238,6 +1498,28 @@ fn ensure_live_connection_rejects_an_expired_wait_without_changing_the_slot() {
         folder.shared.ensure_live_connection(expired),
         Err(SessionFolderError::Unreachable)
     ));
+}
+
+#[test]
+fn a_change_goes_into_the_outbox_when_its_dial_finds_no_desk() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder = SessionFolder::open(state_directory.path(), &server).expect("the folder opens");
+    let expired = Instant::now() - UNREACHABLE_READ_WAIT_DURATION;
+    let path_names = vec!["new.md".to_string()];
+
+    let mut queue_call_count = 0;
+    let change_route = folder.shared.route_change(&[&path_names], expired, || {
+        queue_call_count += 1;
+        Ok((queue_call_count == 2).then_some("queued"))
+    });
+    assert!(matches!(change_route, Ok(ChangeRoute::Outbox("queued"))));
+    assert_eq!(queue_call_count, 2);
+
+    let change_route = folder
+        .shared
+        .route_change::<()>(&[&path_names], expired, || Ok(None));
+    assert!(matches!(change_route, Err(SessionFolderError::Unreachable)));
 }
 
 #[test]
@@ -1325,38 +1607,83 @@ fn a_folder_that_dials_past_a_dead_address_saves_the_one_it_reached() {
     folder.close();
 }
 
+/// The error text of the first dial and of the second one in a new folder of a
+/// desk that refuses its first connection with `refusal_message` and
+/// `remote_protocol_version`. `None` for a dial that got a connection.
+fn dial_after_first_refusal(
+    refusal_message: &str,
+    remote_protocol_version: Option<u32>,
+) -> [Option<String>; 2] {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_first_refusal(
+        "version-1",
+        HashMap::new(),
+        Some(RemoteServerFrame::Refused {
+            message: refusal_message.to_string(),
+            remote_protocol_version,
+            server_remote_protocol_versions: None,
+        }),
+    );
+    let desk_address = fake_desk.address.clone();
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let dial_error_texts = [(); 2].map(|()| {
+        folder
+            .shared
+            .wait_for_connection(Instant::now(), true)
+            .err()
+            .map(|dial_error| dial_error.to_string().replace(&desk_address, "desk:7654"))
+    });
+    folder.close();
+    dial_error_texts
+}
+
 #[test]
 fn a_refusal_that_says_nothing_against_the_secret_does_not_latch() {
-    for (first_refusal_message, is_latched) in [
-        (CONNECTION_LIMIT_MESSAGE, false),
-        (CONNECTION_NOT_SERVED_MESSAGE, false),
-        (ROUTER_RESTARTING_MESSAGE, false),
-        (REMOTE_REFUSED, true),
+    for refusal_message in [
+        CONNECTION_LIMIT_MESSAGE,
+        CONNECTION_NOT_SERVED_MESSAGE,
+        ROUTER_RESTARTING_MESSAGE,
     ] {
-        let state_directory = tempfile::tempdir().expect("the temp folder makes");
-        let fake_desk = spawn_fake_desk_with_first_refusal(
-            "version-1",
-            HashMap::new(),
-            Some(first_refusal_message),
+        assert_eq!(
+            dial_after_first_refusal(refusal_message, None),
+            [None, None],
+            "{refusal_message}"
         );
-        let folder = SessionFolder::open(
-            state_directory.path(),
-            &make_fake_desk_saved_server(&fake_desk),
-        )
-        .expect("the folder opens");
-
-        let dial_result = folder.shared.ensure_live_connection(Instant::now());
-
-        match dial_result {
-            Ok(_) => assert!(!is_latched, "{first_refusal_message}"),
-            Err(SessionFolderError::GrantRefused { message }) => {
-                assert!(is_latched, "{first_refusal_message}");
-                assert_eq!(message, first_refusal_message);
-            }
-            Err(folder_error) => panic!("{first_refusal_message}: {folder_error}"),
-        }
-        folder.close();
     }
+}
+
+#[test]
+fn a_refused_secret_latches_and_names_the_step_that_gives_a_new_one() {
+    let access_refusal = Some(
+        "the server desk:7654 did not admit the connection: the token expired, was revoked, was \
+         never granted on that machine, or opens one session only. `koshi invite --list` on that \
+         machine shows when each grant expires or was revoked. for access to the whole machine, \
+         run `koshi invite` there, then `koshi join --invite` on this machine"
+            .to_string(),
+    );
+    assert_eq!(
+        dial_after_first_refusal(REMOTE_REFUSED, Some(REMOTE_PROTOCOL_VERSION)),
+        [access_refusal.clone(), access_refusal]
+    );
+}
+
+#[test]
+fn a_server_of_an_older_release_is_named_and_dialled_again() {
+    assert_eq!(
+        dial_after_first_refusal(REMOTE_REFUSED, None),
+        [
+            Some(format!(
+                "the koshi on desk:7654 cannot read this request: it runs an older release than \
+                 this koshi {}. update koshi on desk:7654",
+                env!("CARGO_PKG_VERSION")
+            )),
+            None
+        ]
+    );
 }
 
 #[test]
@@ -1624,8 +1951,8 @@ fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
         },
     ];
     let snapshot = LogSnapshot {
-        file_length_bytes: 10 + (1 << 40),
         ranges: logged_ranges,
+        entry_times: EntryTimes::default(),
     };
     let wire_ranges = build_send_wire_ranges(&snapshot, 5).expect("the ranges build");
     assert_eq!(
@@ -1637,12 +1964,12 @@ fn wire_ranges_clip_zero_ranges_to_old_length_and_omit_later_zeros() {
         }]
     );
     let huge_extension = LogSnapshot {
-        file_length_bytes: 1 << 40,
         ranges: vec![SnapshotRange {
             start_offset_byte_count: 0,
             byte_count: 1 << 40,
             data_offset_in_log: None,
         }],
+        entry_times: EntryTimes::default(),
     };
     assert!(build_send_wire_ranges(&huge_extension, 0)
         .expect("the ranges build")
@@ -1658,12 +1985,12 @@ fn comparing_range_writer_streams_match_and_detects_a_changed_byte() {
     std::fs::write(&data_file_path, &local_bytes).expect("the log data writes");
     let data_file = std::fs::File::open(&data_file_path).expect("the log data opens");
     let snapshot = LogSnapshot {
-        file_length_bytes: 100 + byte_count as u64,
         ranges: vec![SnapshotRange {
             start_offset_byte_count: 100,
             byte_count: byte_count as u64,
             data_offset_in_log: Some(0),
         }],
+        entry_times: EntryTimes::default(),
     };
     let mut matching_writer = ComparingRangeWriter {
         source: RangeSource::new(&data_file, &snapshot.ranges),
@@ -1734,7 +2061,7 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
         .unwrap();
     {
         let mut kept = lock(&folder.shared.kept_entries);
-        kept.set_current_connection_generation(1);
+        kept.set_current_connection(1, Arc::default());
         let started = kept.read_stamp();
         kept.store_listing_answer(
             &[ListedFolder {
@@ -1790,7 +2117,15 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     assert_eq!(&fetched_bytes, b"XYZaaaaaaa");
     folder.sync_file(entry_id).unwrap();
     folder.write_file_range(entry_id, 1, b"!").unwrap();
-    finish_outbox_save(&folder.shared, entry_number, &sent, "v2", true).unwrap();
+    finish_outbox_save(
+        &folder.shared,
+        entry_number,
+        &sent,
+        Some(&make_answered_file("v2", 10)),
+        true,
+        true,
+    )
+    .unwrap();
     assert_eq!(
         folder.shared.describe_local_edits(&path),
         Some(SpoolDescription {
@@ -1804,7 +2139,15 @@ fn sync_preserves_overwrites_and_newer_truncates_during_a_save() {
     let newest = folder.shared.outbox.snapshot(entry_number).unwrap();
     assert_eq!(newest.finished_write.file_length_bytes, 5);
     assert_eq!(newest.finished_write.range_bytes().unwrap(), b"Q!Z");
-    finish_outbox_save(&folder.shared, entry_number, &newest, "v3", true).unwrap();
+    finish_outbox_save(
+        &folder.shared,
+        entry_number,
+        &newest,
+        Some(&make_answered_file("v3", 5)),
+        true,
+        true,
+    )
+    .unwrap();
     assert_eq!(folder.shared.outbox.entry_meta_for_path(&path), None);
     folder.close();
 }
@@ -1926,6 +2269,10 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
         "the spool data could not be read: the write log is damaged before its last commit"
             .to_string();
     let outbox_meta = outbox::OutboxMeta {
+        entry_kind: OutboxEntryKind::Edit,
+        new_unix_mode: None,
+        moved_from: None,
+        replaced_entry_number: None,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
@@ -1951,6 +2298,7 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
     assert_eq!(
         folder.list_outbox_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: vec!["notes.txt".to_string()],
             revision: 0,
@@ -2008,6 +2356,10 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
         "the spool data could not be read: the write log is damaged before its last commit"
             .to_string();
     let outbox_meta = outbox::OutboxMeta {
+        entry_kind: OutboxEntryKind::Edit,
+        new_unix_mode: None,
+        moved_from: None,
+        replaced_entry_number: None,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
@@ -2025,6 +2377,7 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
     assert_eq!(
         folder.list_outbox_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 2,
             path_names: vec!["notes.txt".to_string()],
             revision: 0,
@@ -2079,6 +2432,7 @@ fn a_folder_with_a_damaged_spool_log_opens_lists_one_unreadable_entry_and_discar
     assert_eq!(
         entries,
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: vec!["notes.txt".to_string()],
             revision: 0,
@@ -2143,8 +2497,9 @@ fn adjacent_log_records_stream_as_one_four_mib_file_range() {
         &koshi_ipc::file_service::FileServiceCall::WriteSessionFile {
             path_names: vec!["file".into()],
             base_version: "v1".into(),
-            file_length_bytes: snapshot.file_length_bytes,
+            file_length_bytes: expected_bytes.len() as u64,
             written_ranges,
+            entry_times: EntryTimes::default(),
         },
     )
     .unwrap();
@@ -2539,7 +2894,8 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
     };
     write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
 
-    let resumed = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+    let unreachable_server = make_saved_server(Some(fake_desk.certificate_fingerprint.clone()));
+    let resumed = SessionFolder::open_resumed(state_directory.path(), &unreachable_server)
         .expect("the folder resumes");
     resumed.unmount().expect("the unmount finishes");
     assert!(pending_rename_path.exists());
@@ -2614,6 +2970,25 @@ fn a_single_name_is_a_root_only_on_a_machine_with_drive_roots() {
         assert_eq!(folder.shared.is_root_path(&drive_path), is_drive_a_root);
         assert!(!folder.shared.is_root_path(&folder_path));
     }
+    folder.close();
+}
+
+#[test]
+fn the_root_of_a_machine_with_drive_roots_takes_no_new_entry() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    *lock(&folder.shared.root_kind) = Some(RootKind::DriveRoots);
+
+    let root_attributes = folder
+        .read_entry_attributes(ROOT_ENTRY_ID)
+        .expect("the attributes read");
+
+    assert_eq!(root_attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(root_attributes.unix_mode, 0o555);
     folder.close();
 }
 
@@ -2770,6 +3145,190 @@ fn store_outbox_edit(
 }
 
 #[test]
+fn an_edit_that_holds_times_alone_is_sent_to_a_file_that_changed_on_desk() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["notes.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-5",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-5", 9, "")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_times = EntryTimes {
+        accessed_time: None,
+        modified_time: Some(EntryTime::UnixNanoseconds(7)),
+    };
+    folder
+        .shared
+        .spool
+        .set_times(&path_names, "version-1", 4, Some(0o644), entry_times)
+        .expect("the times land");
+    folder
+        .shared
+        .move_spooled_edit_to_outbox(&path_names)
+        .expect("the edit moves");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the times are sent");
+
+    let started_change_count = &fake_desk.file_changes.started_change_count;
+    assert_eq!(started_change_count.load(Ordering::SeqCst), 1);
+    assert_eq!(folder.list_outbox_entries(), Vec::new());
+    folder.close();
+}
+
+/// Give `notes.txt`, which has 4 bytes, the mode `0o644` and `version-1`, the
+/// mode `0o600` in the outbox.
+fn store_outbox_mode(folder: &SessionFolder, path_names: &[String]) {
+    folder
+        .shared
+        .outbox
+        .set_file_attributes(
+            path_names,
+            &make_file_attributes("version-1", 4, ""),
+            Some(0o600),
+            EntryTimes::default(),
+        )
+        .expect("the mode lands");
+}
+
+/// Whether `signal_receiver` holds the signal that desk saved an edit.
+fn has_edit_saved_signal(signal_receiver: &mpsc::Receiver<SessionFolderSignal>) -> bool {
+    signal_receiver.try_iter().any(|session_folder_signal| {
+        matches!(session_folder_signal, SessionFolderSignal::EditSaved { .. })
+    })
+}
+
+#[test]
+fn a_mode_change_that_desk_refuses_waits_and_is_not_reported_as_saved() {
+    let path_names = vec!["notes.txt".to_string()];
+    for (refusal, expected_state) in [
+        (
+            FileServiceRefusal::PermissionDenied,
+            OutboxEntryState::Refused {
+                refusal_reason: SaveRefusalReason::PermissionDenied,
+            },
+        ),
+        (FileServiceRefusal::Changed, OutboxEntryState::ChangedOnDesk),
+        (FileServiceRefusal::NotFound, OutboxEntryState::GoneFromDesk),
+    ] {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let (signal_sender, signal_receiver) = mpsc::channel();
+        folder.set_signal_listener(Arc::new(move |session_folder_signal| {
+            let _ = signal_sender.send(session_folder_signal);
+        }));
+        store_outbox_mode(&folder, &path_names);
+        let entry_number = folder.list_outbox_entries()[0].entry_number;
+        *lock(&fake_desk.file_changes.attributes_refusal) = Some(refusal);
+
+        send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+        assert_eq!(folder.list_outbox_entries()[0].outbox_state, expected_state);
+        let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+        assert_eq!(snapshot.meta.find_changed_mode(), Some(0o600));
+        assert_eq!(snapshot.meta.base_version, "version-1");
+        assert_eq!(
+            *lock(&fake_desk.file_changes.attributes_known_versions),
+            [Some("version-1".to_string())]
+        );
+        assert!(!has_edit_saved_signal(&signal_receiver));
+        folder.close();
+    }
+}
+
+#[test]
+fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["new.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 0, "new.txt")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    *lock(&fake_desk.file_changes.create_refusal) = Some(FileServiceRefusal::Exists);
+    *lock(&fake_desk.file_changes.attributes_refusal) = Some(FileServiceRefusal::PermissionDenied);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::Refused {
+            refusal_reason: SaveRefusalReason::PermissionDenied,
+        }
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        [Some("version-1".to_string())]
+    );
+    folder.close();
+}
+
+#[test]
+fn an_edit_whose_mode_desk_refuses_waits_on_the_saved_bytes_and_can_be_sent_again() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["notes.txt".to_string()];
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let (signal_sender, signal_receiver) = mpsc::channel();
+    folder.set_signal_listener(Arc::new(move |session_folder_signal| {
+        let _ = signal_sender.send(session_folder_signal);
+    }));
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::WaitingToSend,
+    );
+    store_outbox_mode(&folder, &path_names);
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    *lock(&fake_desk.file_changes.attributes_refusal) = Some(FileServiceRefusal::PermissionDenied);
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::Refused {
+            refusal_reason: SaveRefusalReason::PermissionDenied,
+        }
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.base_version, "version-2");
+    assert_eq!(snapshot.meta.base_unix_mode, Some(0o644));
+    assert_eq!(snapshot.meta.find_changed_mode(), Some(0o600));
+    assert!(!has_edit_saved_signal(&signal_receiver));
+
+    *lock(&fake_desk.file_changes.attributes_refusal) = None;
+    folder
+        .answer_waiting_edit(
+            entry_number,
+            &path_names,
+            snapshot.revision,
+            &WaitingEditAnswer::Send,
+            "laptop",
+        )
+        .expect("the answer is taken");
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(folder.list_outbox_entries(), Vec::new());
+    assert!(has_edit_saved_signal(&signal_receiver));
+    folder.close();
+}
+
+#[test]
 fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_again() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-1");
@@ -2818,6 +3377,7 @@ fn an_answer_reads_the_edit_it_claimed_and_refuses_a_file_that_an_app_wrote_agai
         b"bXbb\0\0Z"
     );
     let uncovered_write = folder
+        .shared
         .collect_uncovered_ranges(outbox_entry.entry_number, &snapshot)
         .expect("the other bytes are read");
     assert_eq!(
@@ -2885,11 +3445,14 @@ fn queue_read_ahead_call(folder: &SessionFolder, path_names: &[String], block_in
     };
     let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
     read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
-    lock(&folder.shared.in_flight_range_fetches).insert(fetch_key.clone());
-    read_ahead_calls.waiting_calls.push_back(ReadAheadCall {
-        fetch_keys: vec![fetch_key],
-        byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
-    });
+    lock(&folder.shared.in_flight_range_fetches)
+        .insert(fetch_key.clone(), RangeFetchKind::FileBlocks);
+    read_ahead_calls
+        .waiting_calls
+        .push_back(ReadAheadCall::FileBlocks {
+            fetch_keys: vec![fetch_key],
+            byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
+        });
 }
 
 #[test]
@@ -2919,7 +3482,7 @@ fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
     let waiting_blocks: Vec<(String, u64)> = lock(&folder.shared.read_ahead_calls)
         .waiting_calls
         .iter()
-        .flat_map(|waiting_call| &waiting_call.fetch_keys)
+        .flat_map(ReadAheadCall::list_fetch_keys)
         .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
         .collect();
     let expected_blocks: Vec<(String, u64)> = (1..64)
@@ -2928,13 +3491,95 @@ fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
         .collect();
     assert_eq!(waiting_blocks, expected_blocks);
     let mut claimed_blocks: Vec<(String, u64)> = lock(&folder.shared.in_flight_range_fetches)
-        .iter()
+        .keys()
         .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
         .collect();
     claimed_blocks.sort();
     let mut expected_claims = expected_blocks;
     expected_claims.sort();
     assert_eq!(claimed_blocks, expected_claims);
+    folder.close();
+}
+
+#[test]
+fn a_waiting_read_ahead_call_gets_a_thread_while_the_running_ones_fetch() {
+    // The running threads, how many of them fetch, and how many threads start
+    // for one new call.
+    let rows = [
+        (0, 0, 1),
+        (1, 0, 0),
+        (1, 1, 1),
+        (
+            MAX_READ_AHEAD_CALL_COUNT - 1,
+            MAX_READ_AHEAD_CALL_COUNT - 1,
+            1,
+        ),
+        (MAX_READ_AHEAD_CALL_COUNT, MAX_READ_AHEAD_CALL_COUNT, 0),
+    ];
+    for (running_thread_count, fetching_thread_count, started_thread_count) in rows {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let folder = SessionFolder::open(
+            state_directory.path(),
+            &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+        )
+        .expect("the folder opens");
+        {
+            let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
+            read_ahead_calls.running_thread_count = running_thread_count;
+            read_ahead_calls.fetching_thread_count = fetching_thread_count;
+        }
+
+        folder
+            .shared
+            .queue_read_ahead_calls(vec![ReadAheadCall::FileBlocks {
+                fetch_keys: vec![RangeFetchKey {
+                    path_names: vec!["a.bin".to_string()],
+                    file_version: "version-1".to_string(),
+                    block_index: 0,
+                }],
+                byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
+            }]);
+
+        assert_eq!(
+            lock(&folder.shared.read_ahead_calls).thread_handles.len(),
+            started_thread_count,
+            "{running_thread_count} running, {fetching_thread_count} fetching"
+        );
+        folder.close();
+    }
+}
+
+#[test]
+fn a_held_block_of_the_read_window_stays_in_the_cache_longer_than_other_blocks() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let read_path = vec!["read.bin".to_string()];
+    let other_path = vec!["other.txt".to_string()];
+    store_first_block(&folder, &read_path, "version-1", b"aaaa");
+    store_first_block(&folder, &other_path, "version-1", b"bbbb");
+    assert_eq!(
+        folder.shared.range_cache.find_first_block_to_leave(),
+        Some((read_path.clone(), 0))
+    );
+
+    let is_claimed = folder.shared.claim_block_ahead(
+        &RangeFetchKey {
+            path_names: read_path,
+            file_version: "version-1".to_string(),
+            block_index: 0,
+        },
+        RangeFetchKind::FileBlocks,
+    );
+
+    assert!(!is_claimed);
+    assert_eq!(
+        folder.shared.range_cache.find_first_block_to_leave(),
+        Some((other_path, 0))
+    );
     folder.close();
 }
 
@@ -2958,6 +3603,7 @@ fn a_read_runs_the_waiting_read_ahead_call_that_holds_its_block() {
     let mut read_bytes = vec![0; 4];
 
     let read_outcome = folder
+        .shared
         .read_version_blocks(
             &FileVersionRange {
                 path_names: &path_names,
@@ -2982,10 +3628,404 @@ fn a_read_runs_the_waiting_read_ahead_call_that_holds_its_block() {
     let waiting_block_indexes: Vec<u64> = lock(&folder.shared.read_ahead_calls)
         .waiting_calls
         .iter()
-        .map(|waiting_call| waiting_call.fetch_keys[0].block_index)
+        .map(|waiting_call| waiting_call.list_fetch_keys()[0].block_index)
         .collect();
     assert_eq!(waiting_block_indexes, [1]);
     folder.close();
+}
+
+/// The folder `repo` of a fake desk, with the files `file_names` of 4 bytes at
+/// `version-1` in each of the folders `folder_names`. The viewer keeps every
+/// listing, and the connection stands.
+struct SmallFileFixture {
+    folder: SessionFolder,
+    fake_desk: FakeDeskServer,
+    folder_entry_ids: Vec<u64>,
+    _state_directory: tempfile::TempDir,
+}
+
+impl SmallFileFixture {
+    /// `changed_file` names a file that desk has at `version-9`, though the
+    /// listing holds `version-1`.
+    fn new(folder_names: &[String], file_names: &[String], changed_file: Option<&str>) -> Self {
+        let mut path_attributes = HashMap::new();
+        for folder_name in folder_names {
+            for file_name in file_names {
+                let file_version = if changed_file == Some(file_name.as_str()) {
+                    "version-9"
+                } else {
+                    "version-1"
+                };
+                path_attributes.insert(
+                    vec![folder_name.clone(), file_name.clone()],
+                    Some(make_file_attributes(file_version, 4, file_name)),
+                );
+            }
+        }
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_path_attributes("version-1", path_attributes);
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        folder
+            .shared
+            .ensure_live_connection(Instant::now())
+            .expect("the fake desk answers");
+        let make_listing =
+            |folder_path_names: Vec<String>, entries: Vec<FileServiceEntry>| ListedFolder {
+                folder_path_names,
+                entries,
+                unrepresentable_entry_names: Vec::new(),
+                folder: make_watched_folder(),
+            };
+        let folder_entries = folder_names
+            .iter()
+            .map(|folder_name| FileServiceEntry {
+                entry_name: folder_name.clone(),
+                attributes: build_unwatched_folder().folder_attributes,
+            })
+            .collect();
+        let mut listed_folders = vec![make_listing(Vec::new(), folder_entries)];
+        for folder_name in folder_names {
+            let file_entries = file_names
+                .iter()
+                .map(|file_name| FileServiceEntry {
+                    entry_name: file_name.clone(),
+                    attributes: make_file_attributes("version-1", 4, file_name),
+                })
+                .collect();
+            listed_folders.push(make_listing(vec![folder_name.clone()], file_entries));
+        }
+        {
+            let mut kept_entries = lock(&folder.shared.kept_entries);
+            let started = kept_entries.read_stamp();
+            kept_entries.store_listing_answer(&listed_folders, 1, started);
+        }
+        let folder_entry_ids = folder_names
+            .iter()
+            .map(|folder_name| assign_root_entry_id(&folder, folder_name))
+            .collect();
+        SmallFileFixture {
+            folder,
+            fake_desk,
+            folder_entry_ids,
+            _state_directory: state_directory,
+        }
+    }
+
+    /// The bytes of one file, as an app reads them.
+    fn read_file(&self, folder_index: usize, file_name: &str) -> Vec<u8> {
+        let entry_id = self
+            .folder
+            .shared
+            .assign_entry_id(self.folder_entry_ids[folder_index], file_name)
+            .expect("the id assigns");
+        let mut read_bytes = Vec::new();
+        self.folder
+            .read_file_range(entry_id, 0, 4096, &mut read_bytes)
+            .expect("the read lands");
+        read_bytes
+    }
+
+    fn get_range_read_count(&self) -> usize {
+        self.fake_desk.range_read_count.load(Ordering::SeqCst)
+    }
+
+    /// The file names of each small files call.
+    fn list_small_file_calls(&self) -> Vec<Vec<String>> {
+        lock(&self.fake_desk.file_changes.small_file_calls)
+            .iter()
+            .map(|file_paths| file_paths.iter().map(|path| path[1].clone()).collect())
+            .collect()
+    }
+
+    /// Wait until no call fetches a block.
+    fn wait_for_calls_to_end(&self) {
+        let wait_start = Instant::now();
+        while !lock(&self.folder.shared.in_flight_range_fetches).is_empty() {
+            assert!(wait_start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn make_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn one_file_of_a_folder_causes_no_call_for_another_file() {
+    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a", "b", "c"]), None);
+    for _ in 0..2 {
+        assert_eq!(fixture.read_file(0, "a"), b"bbbb");
+    }
+    assert_eq!(fixture.get_range_read_count(), 1);
+    assert_eq!(fixture.list_small_file_calls(), Vec::<Vec<String>>::new());
+    fixture.folder.close();
+}
+
+#[test]
+fn the_second_file_brings_the_rest_of_the_folder_with_one_call() {
+    let fixture = SmallFileFixture::new(
+        &make_names(&["src"]),
+        &make_names(&["a", "b", "c", "d"]),
+        None,
+    );
+    for file_name in ["a", "b"] {
+        assert_eq!(fixture.read_file(0, file_name), b"bbbb");
+    }
+    fixture.wait_for_calls_to_end();
+    for file_name in ["c", "d"] {
+        assert_eq!(fixture.read_file(0, file_name), b"bbbb");
+    }
+    assert_eq!(fixture.get_range_read_count(), 2);
+    assert_eq!(fixture.list_small_file_calls(), [["c", "d"]]);
+    fixture.folder.close();
+}
+
+#[test]
+fn a_cut_small_files_call_keeps_the_files_that_arrived_whole() {
+    let fixture = SmallFileFixture::new(
+        &make_names(&["src"]),
+        &make_names(&["a", "b", "c", "d"]),
+        None,
+    );
+    *lock(&fixture.fake_desk.file_changes.answered_small_file_count) = Some(1);
+    fixture.read_file(0, "a");
+    fixture.read_file(0, "b");
+    fixture.wait_for_calls_to_end();
+
+    let has_block = |file_name: &str| {
+        fixture.folder.shared.range_cache.has_block(
+            &make_names(&["src", file_name]),
+            "version-1",
+            0,
+        )
+    };
+    assert_eq!(["b", "c", "d"].map(has_block), [true, true, false]);
+    assert_eq!(fixture.read_file(0, "d"), b"bbbb");
+    fixture.folder.close();
+}
+
+#[test]
+fn a_file_that_changed_since_its_listing_is_read_at_its_new_version() {
+    let fixture = SmallFileFixture::new(
+        &make_names(&["src"]),
+        &make_names(&["a", "b", "c", "d"]),
+        Some("c"),
+    );
+    fixture.read_file(0, "a");
+    fixture.read_file(0, "b");
+    fixture.wait_for_calls_to_end();
+
+    let has_block = |file_name: &str, file_version: &str| {
+        fixture.folder.shared.range_cache.has_block(
+            &make_names(&["src", file_name]),
+            file_version,
+            0,
+        )
+    };
+    assert!(!has_block("c", "version-1"));
+    assert!(!has_block("c", "version-9"));
+    assert!(has_block("d", "version-1"));
+    assert_eq!(
+        lock(&fixture.folder.shared.kept_entries)
+            .plan_read_entry_attributes(&make_names(&["src", "c"])),
+        KeptEntryPlan::AskDesk
+    );
+    fixture.folder.close();
+}
+
+#[test]
+fn eighteen_hundred_small_files_arrive_with_at_most_twenty_calls() {
+    let folder_names: Vec<String> = (0..100).map(|number| format!("d{number:03}")).collect();
+    let file_names: Vec<String> = (0..18).map(|number| format!("{number:02}.txt")).collect();
+    let fixture = SmallFileFixture::new(&folder_names, &file_names, None);
+    for folder_index in 0..folder_names.len() {
+        for file_name in &file_names {
+            assert_eq!(fixture.read_file(folder_index, file_name), b"bbbb");
+        }
+    }
+    let small_file_calls = fixture.list_small_file_calls();
+    let fetched_file_count =
+        fixture.get_range_read_count() + small_file_calls.iter().map(Vec::len).sum::<usize>();
+    assert_eq!(fetched_file_count, 1800);
+    let call_count = fixture.get_range_read_count() + small_file_calls.len();
+    assert!(call_count <= 20, "{call_count} calls");
+    fixture.folder.close();
+}
+
+#[test]
+fn the_third_folder_of_one_parent_lists_the_parent_with_its_subfolders_once() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .expect("the fake desk answers");
+    let look_up_in = |parent_entry_id: u64, folder_name: &str| {
+        let folder_entry_id = folder
+            .shared
+            .assign_entry_id(parent_entry_id, folder_name)
+            .expect("the id assigns");
+        folder
+            .lookup_entry(folder_entry_id, "notes.txt")
+            .expect("the file is found");
+    };
+    let list_subfolder_listings = || -> Vec<Vec<String>> {
+        lock(&fake_desk.file_changes.listed_folders)
+            .iter()
+            .filter(|(_, should_include_subfolders)| *should_include_subfolders)
+            .map(|(path_names, _)| path_names.clone())
+            .collect()
+    };
+
+    for folder_name in ["a", "b", "c", "d"] {
+        look_up_in(ROOT_ENTRY_ID, folder_name);
+    }
+    let repo_entry_id = assign_root_entry_id(&folder, "repo");
+    for folder_name in ["a", "b"] {
+        look_up_in(repo_entry_id, folder_name);
+    }
+    assert_eq!(list_subfolder_listings(), Vec::<Vec<String>>::new());
+    for folder_name in ["c", "d", "e", "f"] {
+        look_up_in(repo_entry_id, folder_name);
+    }
+    let wait_start = Instant::now();
+    while list_subfolder_listings().is_empty() {
+        assert!(wait_start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    folder.close();
+    assert_eq!(list_subfolder_listings(), [["repo"]]);
+}
+
+fn make_small_file(path: &[&str], byte_count: u64) -> SmallFile {
+    SmallFile {
+        path_names: make_names(path),
+        file_version: "version-1".to_string(),
+        byte_count,
+    }
+}
+
+#[test]
+fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let small_files = vec![
+        make_small_file(&["src", "a"], 4),
+        make_small_file(&["src", "b"], 4),
+    ];
+    let fetch_keys: Vec<RangeFetchKey> = small_files.iter().map(build_small_file_key).collect();
+    for fetch_key in &fetch_keys {
+        assert!(folder
+            .shared
+            .claim_block_ahead(fetch_key, RangeFetchKind::SmallFiles));
+    }
+    {
+        let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
+        read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
+        read_ahead_calls
+            .waiting_calls
+            .push_back(ReadAheadCall::SmallFiles {
+                small_files: small_files.clone(),
+            });
+    }
+
+    folder
+        .shared
+        .wait_for_claimed_block(&fetch_keys[0], Instant::now());
+    assert_eq!(
+        lock(&folder.shared.read_ahead_calls).waiting_calls,
+        [ReadAheadCall::SmallFiles {
+            small_files: vec![small_files[1].clone()],
+        }]
+    );
+    assert_eq!(
+        *lock(&folder.shared.in_flight_range_fetches),
+        HashMap::from([(fetch_keys[1].clone(), RangeFetchKind::SmallFiles)])
+    );
+
+    folder
+        .shared
+        .wait_for_claimed_block(&fetch_keys[1], Instant::now());
+    assert_eq!(
+        lock(&folder.shared.read_ahead_calls).waiting_calls,
+        VecDeque::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn a_read_asks_for_its_small_file_itself_after_one_second() {
+    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a"]), None);
+    let fetch_key = build_small_file_key(&make_small_file(&["src", "a"], 4));
+    assert!(fixture
+        .folder
+        .shared
+        .claim_block_ahead(&fetch_key, RangeFetchKind::SmallFiles));
+
+    let read_start = Instant::now();
+    assert_eq!(fixture.read_file(0, "a"), b"bbbb");
+    assert!(read_start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(fixture.get_range_read_count(), 1);
+    fixture.folder.close();
+}
+
+#[test]
+fn small_files_split_into_calls_by_cache_bytes_and_by_record_length() {
+    let list_call_lengths = |small_files: &[SmallFile]| -> Vec<usize> {
+        let calls = split_small_files_into_calls(small_files.to_vec());
+        let mut split_files = Vec::new();
+        let mut call_lengths = Vec::new();
+        for call in calls {
+            let ReadAheadCall::SmallFiles { small_files } = call else {
+                panic!("{call:?}");
+            };
+            let mut record_bytes = Vec::new();
+            write_file_service_record(
+                &mut record_bytes,
+                &FileServiceCall::ReadSmallFiles {
+                    folders: group_small_files_by_folder(&small_files),
+                },
+            )
+            .expect("the record encodes");
+            assert!(record_bytes.len() - 4 <= MAX_CALL_RECORD_BYTE_COUNT as usize);
+            call_lengths.push(small_files.len());
+            split_files.extend(small_files);
+        }
+        assert_eq!(split_files, small_files);
+        call_lengths
+    };
+    let make_files = |file_count: usize, name_filler: &str, byte_count: u64| -> Vec<SmallFile> {
+        (0..file_count)
+            .map(|file_number| {
+                make_small_file(
+                    &["src", &format!("{name_filler}{file_number:03}")],
+                    byte_count,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(list_call_lengths(&[]), Vec::<usize>::new());
+    assert_eq!(list_call_lengths(&make_files(513, "", 1)), [512, 1]);
+    assert_eq!(
+        list_call_lengths(&make_files(9, "", RANGE_CACHE_BLOCK_BYTE_COUNT)),
+        [8, 1]
+    );
+    // A name of 1 003 bytes takes 1 007 bytes of the record.
+    assert_eq!(
+        list_call_lengths(&make_files(40, &"n".repeat(1000), 1)),
+        [32, 8]
+    );
+    // Each `\u{1}` takes 6 bytes of the record.
+    assert_eq!(
+        list_call_lengths(&make_files(20, &"\u{1}".repeat(300), 1)),
+        [17, 3]
+    );
 }
 
 impl SessionFolder {
@@ -3023,6 +4063,55 @@ impl SessionFolder {
             .expect("the edit lands");
         let held_rename = folder.hold_test_rename("notes.txt", "renamed.txt");
         ((held_rename, fake_desk), folder, file_entry_id)
+    }
+
+    /// A folder that sends nothing, whose file `notes.txt` has 4 bytes and an edit
+    /// that desk refused with `refusal_reason`. Hands back the desk that serves
+    /// it, the folder and the entry id of the file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_with_refused_test_edit(
+        state_directory: &Path,
+        refusal_reason: SaveRefusalReason,
+    ) -> (impl Sized, Arc<SessionFolder>, u64) {
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        let file_entry_id = assign_root_entry_id(&folder, "notes.txt");
+        store_outbox_edit(
+            &folder,
+            &["notes.txt".to_string()],
+            0,
+            b"A",
+            &OutboxEntryState::Refused { refusal_reason },
+        );
+        (fake_desk, folder, file_entry_id)
+    }
+
+    /// A folder whose root shows `root_unix_mode`, and holds the file `notes.txt`
+    /// and the folder `open` of mode `0o755`. Desk watches no folder, and it
+    /// refuses no change. Hands back the desk that serves it, and the folder.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_with_test_root_mode(
+        state_directory: &Path,
+        root_unix_mode: u32,
+    ) -> (impl Sized, Arc<SessionFolder>) {
+        let build_folder_attributes = |unix_mode| FileServiceAttributes {
+            unix_mode,
+            ..build_unwatched_folder().folder_attributes
+        };
+        let path_attributes = HashMap::from([
+            (Vec::new(), Some(build_folder_attributes(root_unix_mode))),
+            (
+                vec!["open".to_string()],
+                Some(build_folder_attributes(0o755)),
+            ),
+            (
+                vec!["notes.txt".to_string()],
+                Some(make_file_attributes("version-1", 4, "")),
+            ),
+        ]);
+        let fake_desk = spawn_fake_desk_with_path_attributes("version-1", path_attributes);
+        let folder = Arc::new(open_folder_without_sender(state_directory, &fake_desk));
+        (fake_desk, folder)
     }
 
     /// The length that the unfinished edit of `notes.txt` gives the file. `None`
@@ -3172,15 +4261,25 @@ fn a_mode_change_keeps_the_cached_bytes_that_a_waiting_edit_needs() {
         b"X",
         &OutboxEntryState::ChangedOnDesk,
     );
+    folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .expect("desk answers");
 
     let shown_attributes = folder
-        .set_unix_mode(entry_id, 0o700, None)
+        .set_attributes(entry_id, Some(0o700), EntryTimes::default(), None)
         .expect("the mode is set");
+    let edit_modified_time = folder
+        .shared
+        .outbox
+        .find_modified_time(&path_names)
+        .expect("the edit has a time");
 
     assert_eq!(
         shown_attributes,
         FileServiceAttributes {
-            unix_mode: 0o600,
+            unix_mode: 0o700,
+            modified_time_unix_ns: edit_modified_time,
             ..make_file_attributes("version-2", 4, "")
         }
     );
@@ -3270,7 +4369,7 @@ fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
         );
     }
 
-    folder.shared.move_cached_edit_bases(
+    folder.shared.move_cached_file_versions(
         &PendingRename {
             entry_id: 2,
             new_parent_entry_id: ROOT_ENTRY_ID,
@@ -3282,7 +4381,6 @@ fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
             replaced_spool_file_numbers: Vec::new(),
             replaced_outbox_entry_numbers: Vec::new(),
         },
-        "folder-version-1",
         "folder-version-2",
     );
 
@@ -3298,11 +4396,12 @@ fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
 }
 
 #[test]
-fn a_save_moves_the_cached_bytes_only_for_a_newer_edit_of_the_version_it_replaced() {
+fn a_save_moves_the_cached_bytes_only_when_it_replaced_the_version_of_the_edit() {
     for (has_newer_edit, is_saved_over_base, old_block, new_block) in [
         (true, true, None, Some(b"bXbb".to_vec())),
         (true, false, Some(b"bbbb".to_vec()), None),
-        (false, true, Some(b"bbbb".to_vec()), None),
+        (false, true, None, Some(b"bXbb".to_vec())),
+        (false, false, Some(b"bbbb".to_vec()), None),
     ] {
         let state_directory = tempfile::tempdir().expect("the temp folder makes");
         let fake_desk = spawn_fake_desk("version-9");
@@ -3334,8 +4433,9 @@ fn a_save_moves_the_cached_bytes_only_for_a_newer_edit_of_the_version_it_replace
             &folder.shared,
             entry_number,
             &snapshot,
-            "version-2",
+            Some(&make_answered_file("version-2", 4)),
             is_saved_over_base,
+            true,
         )
         .expect("the save ends");
 
@@ -3593,46 +4693,6 @@ fn an_app_that_writes_during_an_answer_keeps_its_edit() {
 }
 
 #[test]
-fn each_of_several_moved_programs_gives_its_execute_bits_to_the_file_at_its_name() {
-    let state_directory = tempfile::tempdir().expect("the temp folder makes");
-    let folder = SessionFolder::open(
-        state_directory.path(),
-        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
-    )
-    .expect("the folder opens");
-    let build_path = |program_number: usize| vec![format!("program-{program_number}")];
-    folder.shared.note_moved_program(&build_path(0), 0o755);
-    folder.shared.note_moved_program(&build_path(1), 0o700);
-    assert_eq!(
-        [0, 1, 2].map(
-            |program_number| folder.find_moved_execute_bits(&build_path(program_number), 0o644)
-        ),
-        [0o111, 0o100, 0]
-    );
-
-    folder.shared.note_moved_program(&build_path(0), 0o700);
-    assert_eq!(folder.find_moved_execute_bits(&build_path(0), 0o644), 0o100);
-    assert_eq!(lock(&folder.shared.moved_programs).len(), 2);
-
-    for program_number in 2..=MAX_MOVED_PROGRAM_COUNT {
-        folder
-            .shared
-            .note_moved_program(&build_path(program_number), 0o755);
-    }
-    assert_eq!(
-        lock(&folder.shared.moved_programs).len(),
-        MAX_MOVED_PROGRAM_COUNT
-    );
-    assert_eq!(
-        [1, 0, MAX_MOVED_PROGRAM_COUNT].map(
-            |program_number| folder.find_moved_execute_bits(&build_path(program_number), 0o644)
-        ),
-        [0, 0o100, 0o111]
-    );
-    folder.close();
-}
-
-#[test]
 fn a_change_with_a_wait_limit_of_0_ends_at_once_while_a_send_runs() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-1");
@@ -3660,7 +4720,12 @@ fn a_change_with_a_wait_limit_of_0_ends_at_once_while_a_send_runs() {
         .claim_entry(entry_number, &OutboxEntryState::ChangedOnDesk)
         .expect("the claim stands");
 
-    let mode_result = folder.set_unix_mode(entry_id, 0o600, Some(Duration::ZERO));
+    let mode_result = folder.set_attributes(
+        entry_id,
+        Some(0o600),
+        EntryTimes::default(),
+        Some(Duration::ZERO),
+    );
 
     assert!(
         matches!(mode_result, Err(SessionFolderError::OutboxEntrySending)),
@@ -3743,7 +4808,11 @@ fn work_on_another_file_does_not_wait_for_a_change() {
                 .map(|_| ())
         },
         |folder, entry_id| folder.delete_entry(entry_id, None),
-        |folder, entry_id| folder.set_unix_mode(entry_id, 0o600, None).map(|_| ()),
+        |folder, entry_id| {
+            folder
+                .set_attributes(entry_id, Some(0o600), EntryTimes::default(), None)
+                .map(|_| ())
+        },
     ];
     for held_change in held_changes {
         let state_directory = tempfile::tempdir().expect("the temp folder makes");
@@ -3884,6 +4953,300 @@ fn a_name_in_a_running_rename_answers_after_it_and_keeps_its_id() {
         entry_id
     );
     folder.close();
+}
+
+/// The record of watch 1 that the root entry `entry_name` got the attributes
+/// `attributes`, or went, by a change of its name.
+fn make_name_record(
+    entry_name: &str,
+    change_kind: EntryChangeKind,
+    attributes: Option<FileServiceAttributes>,
+) -> FileServiceWatchRecord {
+    FileServiceWatchRecord::EntryChanged {
+        watch_number: 1,
+        folder_path_names: Vec::new(),
+        entry_name: entry_name.to_string(),
+        change_kind,
+        attributes,
+        folder_attributes: None,
+        last_answer_number: 0,
+    }
+}
+
+/// Take `watch_records` from desk, one after the other.
+fn take_watch_records(folder: &SessionFolder, watch_records: Vec<FileServiceWatchRecord>) {
+    for watch_record in watch_records {
+        take_watch_record(
+            &folder.shared,
+            lock(&folder.shared.connection_slot),
+            watch_record,
+        );
+    }
+}
+
+/// The names and the kinds of the changes that wait for the apps.
+fn take_reported_changes(folder: &SessionFolder) -> Vec<(String, SessionMachineChangeKind)> {
+    folder
+        .shared
+        .change_queue
+        .take_waiting_changes()
+        .into_iter()
+        .map(|change| (change.path_names.join("/"), change.change_kind))
+        .collect()
+}
+
+#[test]
+fn an_own_change_of_a_name_that_desk_reports_before_its_answer_is_no_change_for_the_apps() {
+    type OwnChange = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
+    let own_changes: [(OwnChange, Vec<FileServiceWatchRecord>); 3] = [
+        (
+            |folder, entry_id| {
+                folder
+                    .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+                    .map(|_| ())
+            },
+            vec![
+                make_name_record("notes.txt", EntryChangeKind::Renamed, None),
+                make_name_record(
+                    "renamed.txt",
+                    EntryChangeKind::Renamed,
+                    Some(make_file_attributes("version-2", 4, "")),
+                ),
+            ],
+        ),
+        (
+            |folder, entry_id| folder.delete_entry(entry_id, None),
+            vec![make_name_record(
+                "notes.txt",
+                EntryChangeKind::Removed,
+                None,
+            )],
+        ),
+        (
+            |folder, _| {
+                folder
+                    .create_file(ROOT_ENTRY_ID, "new.txt", 0o644)
+                    .map(|_| ())
+            },
+            vec![make_name_record(
+                "new.txt",
+                EntryChangeKind::Created,
+                Some(make_file_attributes("created-version", 0, "")),
+            )],
+        ),
+    ];
+    for (own_change, own_records) in own_changes {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+        let other_attributes = make_file_attributes("version-1", 4, "");
+
+        run_during_change(
+            &fake_desk,
+            || own_change(&folder, entry_id),
+            || {
+                take_watch_records(&folder, own_records);
+                take_watch_records(
+                    &folder,
+                    vec![make_name_record(
+                        "theirs.txt",
+                        EntryChangeKind::Created,
+                        Some(other_attributes),
+                    )],
+                );
+                assert_eq!(
+                    take_reported_changes(&folder),
+                    [(
+                        "theirs.txt".to_string(),
+                        SessionMachineChangeKind::Created {
+                            entry_kind: FileEntryKind::RegularFile,
+                        }
+                    )]
+                );
+            },
+        )
+        .expect("the change takes place");
+
+        assert_eq!(take_reported_changes(&folder), []);
+        folder.close();
+    }
+}
+
+#[test]
+fn a_waiting_name_change_that_desk_reports_before_its_answer_is_no_change_for_the_apps() {
+    type QueueChange = fn(&Outbox, &[String]) -> Result<(), OutboxError>;
+    let queued_changes: [(&str, QueueChange, FileServiceWatchRecord); 2] = [
+        (
+            "notes.txt",
+            |outbox, path_names| {
+                outbox.delete_file(path_names, &make_file_attributes("version-1", 4, ""), 1)
+            },
+            make_name_record("notes.txt", EntryChangeKind::Removed, None),
+        ),
+        (
+            "new.txt",
+            |outbox, path_names| outbox.create_file(path_names, 0o644, 1),
+            make_name_record(
+                "new.txt",
+                EntryChangeKind::Created,
+                Some(make_file_attributes("created-version", 0, "")),
+            ),
+        ),
+    ];
+    for (entry_name, queue_change, own_record) in queued_changes {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+        queue_change(&folder.shared.outbox, &[entry_name.to_string()]).expect("the change lands");
+        let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+        run_during_change(
+            &fake_desk,
+            || send_one_outbox_entry(&folder.shared, entry_number),
+            || take_watch_records(&folder, vec![own_record]),
+        )
+        .expect("the send ends");
+
+        assert_eq!(take_reported_changes(&folder), [], "{entry_name}");
+        folder.close();
+    }
+}
+
+#[test]
+fn a_change_of_another_person_during_an_own_change_of_the_name_reaches_the_apps_after_it() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    run_during_change(
+        &fake_desk,
+        || folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None),
+        || {
+            take_watch_records(
+                &folder,
+                vec![make_name_record(
+                    "renamed.txt",
+                    EntryChangeKind::ContentChanged,
+                    Some(make_file_attributes("version-3", 9, "")),
+                )],
+            );
+            assert_eq!(take_reported_changes(&folder), []);
+        },
+    )
+    .expect("the rename takes place");
+
+    assert_eq!(
+        take_reported_changes(&folder),
+        [(
+            "renamed.txt".to_string(),
+            SessionMachineChangeKind::ContentChanged
+        )]
+    );
+    assert_eq!(
+        folder
+            .lookup_entry(ROOT_ENTRY_ID, "renamed.txt")
+            .expect("the file is found")
+            .attributes,
+        make_file_attributes("version-3", 9, "")
+    );
+    folder.close();
+}
+
+/// The changes that reach the apps after `own_change` of `notes.txt` at `version-1`,
+/// which sets its mode, during which desk reported that the file got
+/// `reported_attributes`. The mode change gives the file `version-3`.
+fn list_changes_after_own_mode_change(
+    own_change: impl FnOnce(&SessionFolder) -> Result<(), SessionFolderError> + Send,
+    reported_attributes: FileServiceAttributes,
+) -> Vec<(String, SessionMachineChangeKind)> {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    *lock(&fake_desk.file_changes.attributes_version) = Some("version-3".to_string());
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    run_during_change(
+        &fake_desk,
+        || own_change(&folder),
+        || {
+            take_watch_records(
+                &folder,
+                vec![make_name_record(
+                    "notes.txt",
+                    EntryChangeKind::ContentChanged,
+                    Some(reported_attributes),
+                )],
+            );
+            assert_eq!(take_reported_changes(&folder), []);
+        },
+    )
+    .expect("the change takes place");
+    let reported_changes = take_reported_changes(&folder);
+    folder.close();
+    reported_changes
+}
+
+#[test]
+fn the_version_between_the_save_and_the_mode_change_of_one_edit_is_no_change_for_the_apps() {
+    let send_edit = |folder: &SessionFolder| {
+        let path_names = vec!["notes.txt".to_string()];
+        assign_root_entry_id(folder, "notes.txt");
+        store_outbox_edit(
+            folder,
+            &path_names,
+            1,
+            b"X",
+            &OutboxEntryState::WaitingToSend,
+        );
+        store_outbox_mode(folder, &path_names);
+        let entry_number = folder.list_outbox_entries()[0].entry_number;
+        send_one_outbox_entry(&folder.shared, entry_number)
+    };
+    for (reported_version, expected_changes) in [
+        ("version-2", vec![]),
+        ("version-3", vec![]),
+        (
+            "their-version",
+            vec![(
+                "notes.txt".to_string(),
+                SessionMachineChangeKind::ContentChanged,
+            )],
+        ),
+    ] {
+        assert_eq!(
+            list_changes_after_own_mode_change(
+                send_edit,
+                make_file_attributes(reported_version, 4, "")
+            ),
+            expected_changes,
+            "{reported_version}"
+        );
+    }
+}
+
+#[test]
+fn a_mode_change_that_desk_reports_before_its_answer_is_no_change_for_the_apps() {
+    let set_mode = |folder: &SessionFolder| {
+        let entry_id = assign_root_entry_id(folder, "notes.txt");
+        folder
+            .set_attributes(entry_id, Some(0o600), EntryTimes::default(), None)
+            .map(|_| ())
+    };
+    let own_attributes = FileServiceAttributes {
+        unix_mode: 0o600,
+        ..make_file_attributes("version-3", 4, "")
+    };
+    assert_eq!(
+        list_changes_after_own_mode_change(set_mode, own_attributes),
+        []
+    );
+    assert_eq!(
+        list_changes_after_own_mode_change(set_mode, make_file_attributes("their-version", 9, "")),
+        [(
+            "notes.txt".to_string(),
+            SessionMachineChangeKind::ContentChanged
+        )]
+    );
 }
 
 #[test]
@@ -4220,14 +5583,17 @@ fn a_delete_whose_connection_ends_after_it_took_place_succeeds() {
     folder.close();
 }
 
-/// Rename `notes.txt` to `renamed.txt` on a desk that runs the rename and does
-/// not answer it. Gives the id of the file.
+/// Rename `notes.txt` to `renamed.txt` on a desk that runs the rename and gives
+/// no answer that can be read. Gives the id of the file.
 fn rename_without_answer(folder: &SessionFolder, fake_desk: &FakeDeskServer) -> u64 {
     let entry_id = assign_root_entry_id(folder, "notes.txt");
-    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::StreamEnds);
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::AnswerIsMalformed);
     let rename_result = folder.rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None);
     assert!(
-        matches!(rename_result, Err(SessionFolderError::Unreachable)),
+        matches!(
+            rename_result,
+            Err(SessionFolderError::MalformedAnswer { .. })
+        ),
         "{rename_result:?}"
     );
     entry_id
@@ -4409,4 +5775,476 @@ fn a_new_file_has_the_mode_of_the_first_file_and_the_owner_can_edit_it() {
     ] {
         assert_eq!(compute_new_file_mode(base_unix_mode), new_unix_mode);
     }
+}
+
+/// The spooled length of `notes.txt`, and the state of its outbox entry.
+fn read_edit_places(folder: &SessionFolder) -> (Option<u64>, Option<OutboxEntryState>) {
+    let path_names = ["notes.txt".to_string()];
+    let spooled_length = folder
+        .shared
+        .spool
+        .describe(&path_names)
+        .map(|unfinished_edit| unfinished_edit.logical_length_bytes);
+    let outbox_state = folder
+        .shared
+        .outbox
+        .entry_meta_for_path(&path_names)
+        .map(|outbox_meta| outbox_meta.outbox_state);
+    (spooled_length, outbox_state)
+}
+
+#[test]
+fn a_file_that_was_only_cut_is_finished_after_its_quiet_time() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder.truncate_file(entry_id, 2).expect("the cut lands");
+    let earliest_finish_time = Instant::now() + QUIET_FINISH_DURATION;
+    folder
+        .finish_file_when_quiet(entry_id)
+        .expect("the quiet time starts");
+    let latest_finish_time = Instant::now() + QUIET_FINISH_DURATION;
+
+    let next_finish_time = folder
+        .shared
+        .finish_quiet_files(Instant::now())
+        .expect("the file still waits");
+    assert!((earliest_finish_time..=latest_finish_time).contains(&next_finish_time));
+    assert_eq!(read_edit_places(&folder), (Some(2), None));
+
+    assert_eq!(folder.shared.finish_quiet_files(next_finish_time), None);
+    assert_eq!(
+        read_edit_places(&folder),
+        (None, Some(OutboxEntryState::WaitingToSend))
+    );
+    folder.close();
+}
+
+#[test]
+fn a_write_or_a_sync_ends_the_quiet_time_of_a_file() {
+    type EndQuietTime = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
+    type EditPlaces = (Option<u64>, Option<OutboxEntryState>);
+    let rows: [(&str, EndQuietTime, EditPlaces); 3] = [
+        (
+            "write",
+            |folder, entry_id| folder.write_file_range(entry_id, 0, b"ABC"),
+            (Some(3), None),
+        ),
+        (
+            "sync",
+            |folder, entry_id| folder.sync_file(entry_id),
+            (None, Some(OutboxEntryState::WaitingToSend)),
+        ),
+        (
+            "synced write",
+            |folder, entry_id| folder.write_and_sync_file_range(entry_id, 0, b"ABC"),
+            (None, Some(OutboxEntryState::WaitingToSend)),
+        ),
+    ];
+    for (row_name, end_quiet_time, expected_places) in rows {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+        folder.truncate_file(entry_id, 2).expect("the cut lands");
+        folder
+            .finish_file_when_quiet(entry_id)
+            .expect("the quiet time starts");
+
+        end_quiet_time(&folder, entry_id).expect(row_name);
+
+        let after_quiet_time = Instant::now() + QUIET_FINISH_DURATION;
+        assert_eq!(
+            folder.shared.finish_quiet_files(after_quiet_time),
+            None,
+            "{row_name}"
+        );
+        assert_eq!(read_edit_places(&folder), expected_places, "{row_name}");
+        folder.close();
+    }
+}
+
+#[test]
+fn a_file_with_no_unfinished_edit_starts_no_quiet_time() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder
+        .finish_file_when_quiet(entry_id)
+        .expect("the call changes nothing");
+    assert!(lock(&folder.shared.quiet_finish_time_by_entry_id).is_empty());
+    assert!(matches!(
+        folder.finish_file_when_quiet(entry_id + 100),
+        Err(SessionFolderError::StaleEntryId)
+    ));
+    folder.close();
+}
+
+#[test]
+fn a_folder_that_closes_finishes_each_file_that_waits_for_its_quiet_time() {
+    type CloseFolder = fn(&SessionFolder);
+    let rows: [(&str, CloseFolder); 2] = [
+        ("close", |folder| folder.close()),
+        ("unmount", |folder| {
+            folder.unmount().expect("the folder unmounts");
+        }),
+    ];
+    for (row_name, close_folder) in rows {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk("version-1");
+        let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+        folder.truncate_file(entry_id, 2).expect("the cut lands");
+        folder
+            .finish_file_when_quiet(entry_id)
+            .expect("the quiet time starts");
+
+        close_folder(&folder);
+
+        assert_eq!(
+            read_edit_places(&folder),
+            (None, Some(OutboxEntryState::WaitingToSend)),
+            "{row_name}"
+        );
+    }
+}
+
+#[test]
+fn the_sender_wakes_at_the_end_of_a_quiet_time() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder.truncate_file(entry_id, 2).expect("the cut lands");
+    folder
+        .finish_file_when_quiet(entry_id)
+        .expect("the quiet time starts");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while read_edit_places(&folder).0.is_some() {
+        assert!(Instant::now() < deadline, "the edit was never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    folder.close();
+}
+
+#[test]
+fn a_refusal_is_reported_to_one_write_and_again_after_the_next_refusal() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let path_names = ["notes.txt".to_string()];
+    let refused_state = OutboxEntryState::Refused {
+        refusal_reason: SaveRefusalReason::NoWriteAccess,
+    };
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    store_outbox_edit(&folder, &path_names, 0, b"A", &refused_state);
+    let write_reports_refusal =
+        || match folder.write_file_range_and_report_refusal(entry_id, 0, b"B") {
+            Ok(()) => false,
+            Err(SessionFolderError::SaveRefused {
+                refusal_reason: SaveRefusalReason::NoWriteAccess,
+            }) => true,
+            Err(write_error) => panic!("the write failed: {write_error}"),
+        };
+    assert!(write_reports_refusal());
+    assert!(!write_reports_refusal());
+
+    folder.sync_file(entry_id).expect("the edit is finished");
+    let [outbox_entry] = folder
+        .shared
+        .outbox
+        .list_entries()
+        .try_into()
+        .expect("one edit");
+    let send_claim = folder
+        .shared
+        .outbox
+        .claim_entry(outbox_entry.entry_number, &OutboxEntryState::WaitingToSend)
+        .expect("the send starts");
+    set_outbox_entry_state_if_revision(
+        &folder.shared,
+        send_claim,
+        outbox_entry.revision,
+        refused_state,
+    )
+    .expect("desk refuses again");
+    assert!(write_reports_refusal());
+    assert!(!write_reports_refusal());
+    folder.close();
+}
+
+/// Open a folder that is connected to `fake_desk` and holds a watched listing of
+/// its root with `notes.txt` at `kept_version` alone.
+fn open_folder_with_known_file(
+    state_directory: &Path,
+    fake_desk: &FakeDeskServer,
+    kept_version: &str,
+) -> SessionFolder {
+    let folder = open_folder_without_sender(state_directory, fake_desk);
+    folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .expect("the folder connects");
+    store_kept_file_attributes(&folder, "notes.txt", 4, kept_version);
+    folder
+}
+
+#[test]
+fn a_change_of_a_known_file_asks_desk_for_nothing_else() {
+    type FileChange = fn(&SessionFolder, u64) -> Result<(), SessionFolderError>;
+    let file_changes: [(FileChange, &str); 3] = [
+        (
+            |folder, entry_id| {
+                folder
+                    .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+                    .map(|_| ())
+            },
+            "rename notes.txt",
+        ),
+        (
+            |folder, entry_id| folder.delete_entry(entry_id, None),
+            "delete notes.txt",
+        ),
+        (
+            |folder, _| {
+                store_outbox_edit(
+                    folder,
+                    &["notes.txt".to_string()],
+                    1,
+                    b"X",
+                    &OutboxEntryState::WaitingToSend,
+                );
+                let entry_number = folder.list_outbox_entries()[0].entry_number;
+                send_one_outbox_entry(&folder.shared, entry_number)
+            },
+            "save notes.txt",
+        ),
+    ];
+    for (file_change, call) in file_changes {
+        let state_directory = tempfile::tempdir().expect("the temp folder makes");
+        let fake_desk = spawn_fake_desk_with_path_attributes(
+            "version-1",
+            HashMap::from([(
+                vec!["notes.txt".to_string()],
+                Some(make_file_attributes("version-1", 4, "")),
+            )]),
+        );
+        let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+        let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+        file_change(&folder, entry_id).expect("the change takes place");
+
+        assert_eq!(*lock(&fake_desk.file_changes.calls), [call]);
+        assert_eq!(folder.list_outbox_entries(), []);
+        folder.close();
+    }
+}
+
+#[test]
+fn a_file_that_desk_saved_shows_the_attributes_of_the_save_with_no_other_call() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["notes.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 4, "")),
+        )]),
+    );
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::WaitingToSend,
+    );
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the save ends");
+
+    let found_entry = folder
+        .lookup_entry(ROOT_ENTRY_ID, "notes.txt")
+        .expect("the file is found");
+
+    assert_eq!(
+        found_entry.attributes,
+        make_file_attributes("version-2", 4, "")
+    );
+    assert_eq!(*lock(&fake_desk.file_changes.calls), ["save notes.txt"]);
+    folder.close();
+}
+
+#[test]
+fn a_change_of_a_file_that_desk_changed_first_names_the_version_on_desk() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-0");
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder
+        .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+        .expect("the rename takes place");
+    store_kept_file_attributes(&folder, "renamed.txt", 4, "version-0");
+    folder
+        .delete_entry(entry_id, None)
+        .expect("the delete takes place");
+
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        [
+            "rename notes.txt",
+            "read renamed.txt",
+            "read notes.txt",
+            "rename notes.txt",
+            "delete renamed.txt",
+            "read renamed.txt",
+            "delete renamed.txt",
+        ]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_save_of_a_file_that_desk_changed_first_is_read_at_the_next_send() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["notes.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-5",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-5", 9, "")),
+        )]),
+    );
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    store_outbox_edit(
+        &folder,
+        &path_names,
+        1,
+        b"X",
+        &OutboxEntryState::WaitingToSend,
+    );
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+    let mut outbox_states = Vec::new();
+    for _ in 0..2 {
+        send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+        outbox_states.push(folder.list_outbox_entries()[0].outbox_state.clone());
+    }
+
+    assert_eq!(
+        outbox_states,
+        [
+            OutboxEntryState::WaitingToSend,
+            OutboxEntryState::ChangedOnDesk
+        ]
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        ["save notes.txt", "read notes.txt"]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_delete_or_a_rename_of_a_file_that_desk_no_longer_has_is_refused() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["other.txt"]);
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+
+    for change_result in [
+        folder.delete_entry(entry_id, None),
+        folder
+            .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                change_result,
+                Err(SessionFolderError::Refused(FileServiceRefusal::NotFound))
+            ),
+            "{change_result:?}"
+        );
+    }
+    assert_eq!(
+        *lock(&fake_desk.file_changes.renamed_paths),
+        Vec::<(Vec<String>, Vec<String>)>::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn a_new_folder_shows_its_names_with_no_call() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let made_folder = folder
+        .create_folder(ROOT_ENTRY_ID, "made", 0o755)
+        .expect("the folder is made");
+    let missing_file = folder.lookup_entry(made_folder.entry_id, "notes.txt");
+    assert!(
+        matches!(
+            missing_file,
+            Err(SessionFolderError::Refused(FileServiceRefusal::NotFound))
+        ),
+        "{missing_file:?}"
+    );
+    folder
+        .create_file(made_folder.entry_id, "notes.txt", 0o644)
+        .expect("the file is made");
+
+    let folder_listing = folder
+        .list_folder(made_folder.entry_id)
+        .expect("the folder lists");
+
+    let listed_names: Vec<String> = folder_listing
+        .entries
+        .into_iter()
+        .map(|listed_entry| listed_entry.entry_name)
+        .collect();
+    assert_eq!(listed_names, ["notes.txt"]);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        ["create folder made", "create made/notes.txt"]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_file_that_was_saved_and_renamed_is_read_with_no_call() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-9");
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let entry_id = folder
+        .create_file(ROOT_ENTRY_ID, "notes.lock", 0o644)
+        .expect("the file is made")
+        .entry_id;
+    folder
+        .write_file_range(entry_id, 0, b"abcd")
+        .expect("the write lands");
+    folder.sync_file(entry_id).expect("the file syncs");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the save ends");
+    folder
+        .rename_entry(entry_id, ROOT_ENTRY_ID, "renamed.txt", None)
+        .expect("the rename takes place");
+
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the file reads");
+
+    assert_eq!(read_bytes, b"abcd");
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        ["create notes.lock", "save notes.lock", "rename notes.lock"]
+    );
+    assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 0);
+    folder.close();
 }

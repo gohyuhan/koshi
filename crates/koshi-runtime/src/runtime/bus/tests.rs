@@ -130,6 +130,8 @@ fn build_test_render_snapshot() -> Box<RenderSnapshot> {
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     })
@@ -248,6 +250,7 @@ fn a_subscriber_awaiting_its_attach_answer_takes_only_the_stream_end() {
         Vec::new(),
         Vec::new(),
         None,
+        Vec::new(),
     );
 
     assert_eq!(queued_frame_number, None);
@@ -309,6 +312,7 @@ fn a_released_subscriber_that_missed_a_port_set_takes_it_in_a_resync_snapshot() 
         Vec::new(),
         Vec::new(),
         Some(Vec::new()),
+        Vec::new(),
     );
     let Ok(Delivery::Snapshot {
         lag_report,
@@ -342,6 +346,7 @@ fn a_released_subscriber_that_missed_a_delivery_takes_a_resync_snapshot_first() 
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -359,6 +364,7 @@ fn a_released_subscriber_that_missed_a_delivery_takes_a_resync_snapshot_first() 
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
     assert!(bus.can_take_frame(subscriber_id));
@@ -512,6 +518,7 @@ fn a_resync_onto_a_still_full_queue_fails_and_leaves_the_subscriber_desynced() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -549,6 +556,7 @@ fn a_resync_queues_the_snapshot_behind_the_backlog_and_ahead_of_live_events() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -573,6 +581,7 @@ fn a_resync_queues_the_snapshot_behind_the_backlog_and_ahead_of_live_events() {
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
                 pane_listening_ports: None,
+                waiting_viewer_requests: Vec::new(),
             },
             build_second_test_placement_delivery(tab_id),
         ]
@@ -605,6 +614,7 @@ fn the_dropped_count_holds_the_trigger_plus_every_withheld_event() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -623,6 +633,7 @@ fn the_dropped_count_holds_the_trigger_plus_every_withheld_event() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -799,6 +810,7 @@ fn a_last_frame_that_does_not_fit_a_desynced_queue_is_counted() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -816,6 +828,7 @@ fn a_last_frame_that_does_not_fit_a_desynced_queue_is_counted() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -841,6 +854,7 @@ fn a_desynced_subscriber_whose_receiver_is_gone_is_removed_by_the_resync() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -865,6 +879,7 @@ fn a_resync_of_a_live_or_unknown_subscriber_does_nothing() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -876,6 +891,7 @@ fn a_resync_of_a_live_or_unknown_subscriber_does_nothing() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -911,6 +927,7 @@ fn a_second_desync_counts_from_one_again() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -932,6 +949,7 @@ fn a_second_desync_counts_from_one_again() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(2)
     );
@@ -950,6 +968,7 @@ fn a_second_desync_counts_from_one_again() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -973,6 +992,7 @@ fn a_resync_of_a_just_resynced_subscriber_does_nothing() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -986,6 +1006,7 @@ fn a_resync_of_a_just_resynced_subscriber_does_nothing() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -1031,6 +1052,7 @@ fn every_desynced_subscriber_is_listed_in_subscription_order() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1069,6 +1091,7 @@ fn a_desynced_subscriber_whose_receiver_is_gone_survives_every_publish() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -1271,6 +1294,7 @@ fn a_resync_snapshot_that_does_not_fit_marks_one_owed_frame_and_the_dropped_even
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -1432,6 +1456,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1451,6 +1476,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
     assert_eq!(
@@ -1463,6 +1489,7 @@ fn a_mouse_answer_that_does_not_fit_desyncs_the_subscriber_and_a_resync_follows(
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
@@ -1492,7 +1519,19 @@ pub(crate) fn build_test_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> H
         build_test_copy_pane_id(),
         clipboard_targets,
         copied_bytes.to_vec(),
+        true,
     )
+}
+
+/// The copy of `copied_bytes` that the person made in `pane_id` with koshi's
+/// own copy action, to the clipboard `c`.
+pub(crate) fn build_person_copy_event(pane_id: PaneId, copied_bytes: &[u8]) -> SessionEvent {
+    SessionEvent::ClipboardCopyRequested {
+        pane_id,
+        clipboard_targets: "c".to_owned(),
+        copied_bytes: copied_bytes.to_vec(),
+        is_program_copy: false,
+    }
 }
 
 /// The frame of a copy that fits one frame. `clipboard_targets` is in byte
@@ -1506,6 +1545,7 @@ pub(crate) fn build_copy_event(
         pane_id,
         clipboard_targets: clipboard_targets.to_string(),
         copied_bytes: copied_bytes.to_vec(),
+        is_program_copy: true,
     }
 }
 
@@ -1542,6 +1582,7 @@ fn a_clipboard_copy_keeps_its_pane_and_bytes_and_its_targets_in_byte_order() {
             pane_id: build_test_copy_pane_id(),
             clipboard_targets: "cp".to_string(),
             copied_bytes: b"hello".to_vec(),
+            is_program_copy: true,
         }
     );
 }
@@ -1872,6 +1913,7 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -1892,6 +1934,7 @@ fn waiting_host_writes_outlast_a_resync_that_fills_the_last_free_slot() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
     assert_eq!(
@@ -2094,6 +2137,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2109,6 +2153,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
         pane_listening_ports: None,
+        waiting_viewer_requests: Vec::new(),
     };
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<_>>(),
@@ -2124,6 +2169,7 @@ fn a_rejection_that_finds_the_queue_full_is_held_and_the_resync_carries_it() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
@@ -2155,6 +2201,7 @@ fn a_desynced_subscriber_merges_equal_rejections_in_a_row_and_misses_none_of_the
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2176,6 +2223,7 @@ fn a_desynced_subscriber_merges_equal_rejections_in_a_row_and_misses_none_of_the
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -2210,6 +2258,7 @@ fn a_desynced_subscriber_holding_the_most_runs_drops_the_oldest_for_a_new_one() 
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2279,6 +2328,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         None
     );
@@ -2296,6 +2346,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2314,6 +2365,7 @@ fn a_resync_that_finds_the_queue_full_keeps_the_held_rejections_for_the_next_res
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -2495,6 +2547,7 @@ fn a_resync_writes_the_held_panes_it_carries() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }),
         Some(SessionEvent::Resync {
             dropped_event_count: 1,
@@ -2504,6 +2557,7 @@ fn a_resync_writes_the_held_panes_it_carries() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
 }
@@ -2671,6 +2725,7 @@ fn an_event_with_no_wire_form_reaches_no_subscriber_and_adds_to_no_missed_count(
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
         Some(1)
     );
@@ -2688,6 +2743,7 @@ fn an_event_with_no_wire_form_reaches_no_subscriber_and_adds_to_no_missed_count(
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -2715,6 +2771,7 @@ fn a_snapshot_converts_to_a_resync_carrying_the_dropped_count() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }),
         Some(SessionEvent::Resync {
             dropped_event_count: 4,
@@ -2724,6 +2781,7 @@ fn a_snapshot_converts_to_a_resync_carrying_the_dropped_count() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })
     );
 }

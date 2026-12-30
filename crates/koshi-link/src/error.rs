@@ -36,6 +36,10 @@ pub enum CliError {
     /// The runtime IPC endpoint could not be reached.
     #[error("IPC unavailable: {detail}")]
     IpcUnavailable { detail: String },
+    /// Every address of the server that was dialled presented a certificate
+    /// that is not the one this machine expects. `detail` names each one.
+    #[error("IPC unavailable: {detail}")]
+    ServerCertificateMismatch { detail: String },
     /// The peer refused the Hello: none of the protocol versions it speaks is
     /// one this build speaks. `detail` is the peer's own sentence.
     #[error("IPC unavailable: {detail}")]
@@ -90,6 +94,21 @@ pub enum CliError {
     /// its endpoint, or nothing listens behind the advertised socket.
     #[error("session {session_name} is not running")]
     SessionNotFound { session_name: String },
+    /// No running session has the name or the id a command names, and other
+    /// sessions run.
+    ///
+    /// Example: `session ghost is not running; running sessions: amber-fox,
+    /// blue-owl`.
+    #[error(
+        "session {session_name} is not running; running sessions: {}",
+        format_running_session_names(.running_session_names)
+    )]
+    UnknownSession {
+        /// The name or the id the command names.
+        session_name: String,
+        /// The name of each session that runs, sorted, each one once.
+        running_session_names: Vec<String>,
+    },
     /// No running koshi advertises any session, so there is nothing for an
     /// external command to target.
     #[error("no koshi session is running")]
@@ -101,6 +120,34 @@ pub enum CliError {
         reason: RejectReason,
         /// The session's hint for resolving the rejection, when it sent one.
         help: Option<String>,
+    },
+    /// The server on another machine runs no session that a join or a transfer
+    /// can open: it runs none that this machine reaches, or none with the name
+    /// or the id the command gives. `detail` names the server and the next step.
+    #[error("{detail}")]
+    RemoteSessionNotRunning { detail: String },
+    /// The server that `--remote` names ran no request, or its request gave no
+    /// result. `detail` is `<server>: <message>`, with the message the same
+    /// command prints on that server.
+    #[error("{detail}")]
+    RemoteRequestFailed {
+        /// The code the command exits with, as the server gave it.
+        exit_code: CliExitCode,
+        /// What the server answered.
+        detail: String,
+    },
+    /// The connection to the server that `--remote` names ended, or ran out of
+    /// time, after the request left and before its answer came. The request may
+    /// have run.
+    #[error(
+        "IPC unavailable: {server_label} gave no answer ({detail}); the command may have run \
+         there, so check before you run it again"
+    )]
+    RemoteRequestUnanswered {
+        /// The saved name of the server, else its first address.
+        server_label: String,
+        /// Why no answer came.
+        detail: String,
     },
     /// A runtime or action error surfaced while executing.
     #[error("{detail}")]
@@ -126,15 +173,31 @@ fn format_rejection_message(reason: RejectReason, help: Option<&str>) -> String 
     }
 }
 
+/// The first 10 of `running_session_names`, joined with `, `, then
+/// ` and <count> more` for the rest.
+///
+/// `["amber-fox", "blue-owl"]` gives `amber-fox, blue-owl`, and 12 names give
+/// the first 10, then ` and 2 more`.
+pub(crate) fn format_running_session_names(running_session_names: &[String]) -> String {
+    const MAX_LISTED_NAME_COUNT: usize = 10;
+    let listed_name_count = running_session_names.len().min(MAX_LISTED_NAME_COUNT);
+    let listed_names = running_session_names[..listed_name_count].join(", ");
+    match running_session_names.len() - listed_name_count {
+        0 => listed_names,
+        unlisted_name_count => format!("{listed_names} and {unlisted_name_count} more"),
+    }
+}
+
 /// The single error-to-exit-code table: every [`CliError`] class maps to the
 /// [`CliExitCode`] the binary reports to the OS. A usage or config problem
 /// exits 2, a session that is not running exits 3, an unreachable IPC
-/// endpoint, a refused protocol version, a refused connection token, a server
+/// endpoint, a server with another certificate, a refused protocol version, a refused connection token, a server
 /// that koshi 0.1.0 to 0.4.0 started, a session that is restarting, a session
 /// or a router that did not answer in time, or a session that took a request
 /// and gave no answer exits 4, and a runtime error, a koshi or a server on
 /// another machine that is too old, a server that lets this machine in no more,
-/// a rejected command, or a failed update exits 1.
+/// a rejected command, or a failed update exits 1. A request that failed on
+/// another machine exits with the code that machine gave.
 impl From<&CliError> for CliExitCode {
     fn from(cli_error: &CliError) -> Self {
         match cli_error {
@@ -145,20 +208,26 @@ impl From<&CliError> for CliExitCode {
             | CliError::Config { .. }
             | CliError::InSessionEnv { .. } => CliExitCode::UsageOrConfig,
             CliError::IpcUnavailable { .. }
+            | CliError::ServerCertificateMismatch { .. }
             | CliError::ProtocolVersionRefused { .. }
             | CliError::ConnectionTokenRefused { .. }
             | CliError::PreviousReleaseServer { .. }
             | CliError::SessionRestarting { .. }
             | CliError::SessionAnswerTimedOut
             | CliError::RouterAnswerTimedOut
+            | CliError::RemoteRequestUnanswered { .. }
             | CliError::CommittedRequestUnanswered { .. } => CliExitCode::IpcUnavailable,
-            CliError::SessionNotFound { .. } | CliError::NoSessions => CliExitCode::SessionNotFound,
+            CliError::SessionNotFound { .. }
+            | CliError::UnknownSession { .. }
+            | CliError::RemoteSessionNotRunning { .. }
+            | CliError::NoSessions => CliExitCode::SessionNotFound,
             CliError::Runtime { .. }
             | CliError::OutdatedKoshi { .. }
             | CliError::OutdatedServer { .. }
             | CliError::AccessRefused { .. }
             | CliError::CommandRejected { .. }
             | CliError::Update { .. } => CliExitCode::RuntimeAction,
+            CliError::RemoteRequestFailed { exit_code, .. } => *exit_code,
             CliError::Interrupted { .. } => CliExitCode::Interrupted,
         }
     }

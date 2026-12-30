@@ -322,6 +322,68 @@ fn an_accept_loop_reads_one_snapshot_per_connection_and_ends_on_stop() {
     assert_eq!(snapshot_count.load(Ordering::SeqCst), 2);
 }
 
+/// Connects as the `nobody` account, which only root can take on. When this
+/// process is not root, or the machine has no `nobody` account, the test prints
+/// that it is skipped and returns.
+#[cfg(unix)]
+#[test]
+fn a_connection_of_another_account_closes_and_opens_no_stream() {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `geteuid` reads this process's own identity and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: connecting as another account needs root");
+        return;
+    }
+    // SAFETY: the name is a valid C string. `getpwnam` answers null or a record
+    // that stays valid until the next call from this thread.
+    let nobody_account = unsafe { libc::getpwnam(c"nobody".as_ptr()).as_ref() };
+    let Some(nobody_account) = nobody_account else {
+        eprintln!("skipped: this machine has no nobody account");
+        return;
+    };
+    let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let snapshot_engine = viewer_engine.clone();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: snapshot_engine.clone(),
+                forward_id: Some(1),
+            })
+        },
+        accept_source,
+        &signal,
+    );
+
+    // The shell connects, prints CONNECTED, and reads until the connection closes
+    // or 10 seconds pass.
+    let other_account_output = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg("exec 3<>/dev/tcp/127.0.0.1/$0 && echo CONNECTED && read -t 10 -r line <&3; echo $?")
+        .arg(listen_address.port().to_string())
+        .gid(nobody_account.pw_gid)
+        .uid(nobody_account.pw_uid)
+        .current_dir("/")
+        .output()
+        .expect("the shell runs as nobody");
+    assert_eq!(
+        String::from_utf8_lossy(&other_account_output.stdout),
+        "CONNECTED\n1\n"
+    );
+    assert_eq!(snapshot_count.load(Ordering::SeqCst), 0);
+
+    let _own_client = TcpStream::connect(listen_address).expect("connect as this account");
+    wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
 /// Accept one client on a loop whose `snapshot` never lets it open,
 /// stop the signal while the loop waits, and check that the loop ends
 /// and the client's connection closes.

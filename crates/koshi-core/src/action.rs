@@ -386,6 +386,10 @@ pub enum ClientActionKind {
     /// Upload the image the clipboard of the viewer's machine holds, then
     /// paste its path on the session machine.
     UploadClipboardImage,
+    /// Send the Enter or the paste that the send-Enter question holds.
+    SendEnter,
+    /// Drop the Enter or the paste that the send-Enter question holds.
+    CancelEnter,
 }
 
 impl ClientActionKind {
@@ -402,26 +406,64 @@ impl ClientActionKind {
         )
     }
 
-    /// Whether this action reads or writes files on the viewer's machine:
-    /// `UploadClipboardImage`, `UploadPastedFiles` and `SaveSelectedDownload`.
+    /// Why this action runs only from the viewer's own keys, or `None` for an
+    /// action that a request, such as `koshi actions run`, can run too. An action
+    /// that moves files and answers a question gives `MovesFiles`.
     #[must_use]
-    pub fn is_file_moving_action(self) -> bool {
-        matches!(
-            self,
-            Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload
-        )
+    pub fn find_own_input_reason(self) -> Option<OwnInputReason> {
+        match self {
+            Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload => {
+                Some(OwnInputReason::MovesFiles)
+            }
+            Self::PastePastedText
+            | Self::DeclineSelectedDownload
+            | Self::AcceptSelectedQuestion
+            | Self::DeclineSelectedQuestion
+            | Self::SendEnter
+            | Self::CancelEnter => Some(OwnInputReason::AnswersQuestion),
+            Self::BeginPanePlacement
+            | Self::SelectPaneTarget(_)
+            | Self::SelectPaneInsertion(_)
+            | Self::CyclePanePlacementSpan
+            | Self::SelectNextPlacementTab
+            | Self::SelectPreviousPlacementTab
+            | Self::ConfirmPanePlacement
+            | Self::CancelPanePlacement
+            | Self::BeginTiledPanePlacement
+            | Self::BeginFloatingPaneMove
+            | Self::ConfirmPaneMoveChoice
+            | Self::CancelPaneMoveChoice
+            | Self::MoveFloatingPane(_)
+            | Self::SelectNextFloatingPane
+            | Self::SelectPreviousFloatingPane
+            | Self::ConfirmFloatingPaneMove
+            | Self::CancelFloatingPaneMove
+            | Self::TogglePanePlacementStack
+            | Self::ToggleFloatingPaneTray
+            | Self::CloseFloatingPaneTray
+            | Self::SelectTrayTile(_)
+            | Self::ActivateSelectedTrayTile
+            | Self::ToggleNotificationCenter
+            | Self::CloseNotificationCenter
+            | Self::ClearNotifications
+            | Self::SelectNewerNotification
+            | Self::SelectOlderNotification
+            | Self::DismissSelectedNotification
+            | Self::ToggleKeybindingHintPopup
+            | Self::CloseKeybindingHintPopup
+            | Self::ScrollKeybindingHintPopup(_)
+            | Self::StopFileUpload => None,
+        }
     }
+}
 
-    /// Whether this action answers the question of any kind the selected
-    /// notification card asks: `AcceptSelectedQuestion` and
-    /// `DeclineSelectedQuestion`.
-    #[must_use]
-    pub fn is_question_answer_action(self) -> bool {
-        matches!(
-            self,
-            Self::AcceptSelectedQuestion | Self::DeclineSelectedQuestion
-        )
-    }
+/// Why a [`ClientActionKind`] runs only from the viewer's own keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnInputReason {
+    /// The action reads or writes files on the viewer's machine.
+    MovesFiles,
+    /// The action answers a question that koshi asks the person at the viewer.
+    AnswersQuestion,
 }
 
 /// How far one scroll of the keybinding hint popup moves the rows it shows.
@@ -1095,6 +1137,22 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::UploadClipboardImage),
         ),
         build_core_action_seed(
+            "send-enter",
+            "Send Enter",
+            "Send the Enter or the paste that the send-Enter question holds",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::SendEnter),
+        ),
+        build_core_action_seed(
+            "cancel-enter",
+            "Cancel Enter",
+            "Drop the Enter or the paste that the send-Enter question holds",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::CancelEnter),
+        ),
+        build_core_action_seed(
             "toggle-keybinding-hint-popup",
             "Toggle Keybinding Hint Popup",
             "Open the popup that lists every keybinding of this client, its current keys first, or close it when it is open",
@@ -1554,7 +1612,8 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             | "close-keybinding-hint-popup"
             | "upload-pasted-files"
             | "paste-pasted-text"
-            | "stop-file-upload" => HintTier::Essential,
+            | "stop-file-upload"
+            | "send-enter" => HintTier::Essential,
             _ if action_name.starts_with("confirm-") || action_name.starts_with("cancel-") => {
                 HintTier::Essential
             }

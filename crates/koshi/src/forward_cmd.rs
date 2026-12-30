@@ -1,9 +1,9 @@
 //! The `koshi forward` commands. In a pane, the attached terminal that
 //! last typed in the pane carries each forward and the command returns
 //! at once. In a shell, this process carries the forwards, prints each
-//! started line, and runs until Ctrl+C, dialling again after a dropped
-//! link. `list` and
-//! `close` ask the router: from a pane over the local control plane,
+//! started line, dials again after a dropped link, and runs until a signal
+//! ends it. Its records then leave the server. `list`
+//! and `close` ask the router: from a pane over the local control plane,
 //! from a shell over a short forward connection under the saved
 //! server's grant secret.
 
@@ -12,10 +12,10 @@ use std::sync::Arc;
 use koshi_core::forward::{
     ForwardConnectEnd, ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
 };
-use koshi_core::ids::{OwnedSessionId, PaneId};
+use koshi_core::ids::PaneId;
 use koshi_ipc::forward_stream::find_loopback_url_port;
-use koshi_ipc::protocol::{format_no_such_pane_message, IpcRequestKind, IpcResult};
-use koshi_ipc::remote_wire::ForwardCredential;
+use koshi_ipc::protocol::IpcResult;
+use koshi_ipc::remote_wire::{ForwardCredential, RemoteRequest, RemoteRequestAnswer};
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
 use koshi_ipc::wire::WireName;
 use koshi_link::error::CliError;
@@ -27,7 +27,9 @@ use koshi_link::ipc_client;
 use koshi_link::remote_client::{self, SavedServerHandle};
 use koshi_link::router_client::submit_router_request;
 
-use crate::cli::{parse_pane_id, ForwardCommand, SessionReference};
+use crate::cli::{parse_pane_id, ForwardCommand};
+use crate::command_end::CommandEndWatch;
+use koshi_core::command_target::SessionReference;
 
 #[cfg(test)]
 mod tests;
@@ -604,8 +606,7 @@ fn run_pane_forward_command(
                 },
             )? {
                 RouterResult::ForwardsClosed { closed_forward_ids } => {
-                    print_closed_forward_ids(&closed_forward_ids);
-                    Ok(())
+                    report_closed_forwards(close_forward_id, &closed_forward_ids)
                 }
                 RouterResult::Error(refusal) => Err(forward_refusal_error(refusal.message)),
                 unexpected_result => Err(unexpected_router_result(unexpected_result)),
@@ -646,15 +647,29 @@ fn print_forward_rows(forward_rows: &[ForwardRecordRow], server_label: &str) {
     }
 }
 
-/// Print one line per closed forward.
-fn print_closed_forward_ids(closed_forward_ids: &[u64]) {
-    if closed_forward_ids.is_empty() {
-        println!("no forwards closed");
-        return;
+/// Print one line per closed forward, or `no forwards closed`.
+///
+/// # Errors
+/// `no forward with id <id>` when `asked_forward_id` names a forward that did not
+/// close.
+fn report_closed_forwards(
+    asked_forward_id: Option<u64>,
+    closed_forward_ids: &[u64],
+) -> Result<(), CliError> {
+    match (asked_forward_id, closed_forward_ids) {
+        (Some(asked_forward_id), []) => {
+            return Err(forward_refusal_error(format!(
+                "no forward with id {asked_forward_id}"
+            )))
+        }
+        (None, []) => println!("no forwards closed"),
+        (_, closed_forward_ids) => {
+            for closed_forward_id in closed_forward_ids {
+                println!("closed forward {closed_forward_id}");
+            }
+        }
     }
-    for closed_forward_id in closed_forward_ids {
-        println!("closed forward {closed_forward_id}");
-    }
+    Ok(())
 }
 
 /// The error for an unexpected router answer.
@@ -758,7 +773,8 @@ fn resolve_saved_server_for_forward(
     Ok(remote_client::prepare_saved_server(&saved_server, None)?)
 }
 
-/// Hold the ssh agent share marker of `saved_server` open until Ctrl+C.
+/// Hold the ssh agent share marker of `saved_server` open until a signal ends the
+/// command ([`CommandEndWatch`]).
 fn run_viewer_ssh_agent(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
     server_label: &str,
@@ -787,9 +803,7 @@ fn run_viewer_ssh_agent(
             detail: format!("cannot hold the ssh agent share marker: {io_error}"),
         })?;
     println!("this machine's ssh agent is shared with {server_label} while this command runs");
-    let sigint_wait = Arc::new(SigintWait::new());
-    watch_for_sigint(&sigint_wait)?;
-    sigint_wait.wait();
+    CommandEndWatch::start()?.wait();
     drop(marker_file);
     Ok(())
 }
@@ -842,21 +856,13 @@ fn run_viewer_forward_command(
             let closed_forward_ids = forward_carrier
                 .close_forward(grant_credential, close_forward_id)
                 .map_err(|carrier_error| carrier_forward_cli_error(carrier_error, &server_label))?;
-            if let Some(close_forward_id) = close_forward_id {
-                if closed_forward_ids.is_empty() {
-                    return Err(forward_refusal_error(format!(
-                        "no forward with id {close_forward_id}"
-                    )));
-                }
-            }
-            print_closed_forward_ids(&closed_forward_ids);
-            Ok(())
+            report_closed_forwards(close_forward_id, &closed_forward_ids)
         }
         Some(ForwardCommand::SshAgent) => unreachable!(),
         Some(ForwardCommand::Open { target }) => run_viewer_forward_open(
             &mut forward_carrier,
             grant_credential,
-            &saved_server,
+            server_reference_text,
             &server_label,
             session_reference,
             target,
@@ -875,6 +881,7 @@ fn run_viewer_forward_command(
                     ForwardDirection::RouterListen,
                 )?);
             }
+            let mut command_end_watch = None;
             for forward_spec in &specs {
                 start_forward_in_viewer_shell(
                     &mut forward_carrier,
@@ -882,8 +889,14 @@ fn run_viewer_forward_command(
                     forward_spec,
                     &server_label,
                 )?;
+                if command_end_watch.is_none() {
+                    command_end_watch = Some(CommandEndWatch::start()?);
+                }
             }
-            run_viewer_carry_loop()
+            if let Some(command_end_watch) = command_end_watch {
+                command_end_watch.wait();
+            }
+            Ok(())
         }
     }
 }
@@ -891,6 +904,7 @@ fn run_viewer_forward_command(
 /// The CLI error for one carrier failure.
 fn carrier_forward_cli_error(carrier_error: CarrierForwardError, server_label: &str) -> CliError {
     match carrier_error {
+        CarrierForwardError::NotAdmitted(lasting_refusal) => lasting_refusal,
         CarrierForwardError::Refused(message) => forward_refusal_error(message),
         CarrierForwardError::LinkDropped => CliError::IpcUnavailable {
             detail: format!("the forward link to {server_label} dropped"),
@@ -945,7 +959,10 @@ fn carrier_start_cli_error(
                 &refusal,
                 forward_spec.direction,
                 spec_connect_port(&forward_spec.connect_end),
-                server_label,
+                match forward_spec.direction {
+                    ForwardDirection::ViewerListen => "this machine",
+                    ForwardDirection::RouterListen => server_label,
+                },
             ))
         }
         other_carrier_error => carrier_forward_cli_error(other_carrier_error, server_label),
@@ -956,7 +973,7 @@ fn carrier_start_cli_error(
 fn run_viewer_forward_open(
     forward_carrier: &mut AttachedForwardCarrier,
     credential: ForwardCredential,
-    saved_server: &koshi_ipc::remote_servers::SavedServer,
+    server_reference: &str,
     server_label: &str,
     session_reference: Option<&SessionReference>,
     target_text: &str,
@@ -969,15 +986,12 @@ fn run_viewer_forward_open(
                 &same_number_spec(port),
                 server_label,
             )?;
-            run_viewer_carry_loop()
+            CommandEndWatch::start()?.wait();
+            Ok(())
         }
         OpenTarget::Pane(pane_id) => {
-            let ports = list_pane_ports_in_viewer_shell(
-                saved_server,
-                pane_id,
-                server_label,
-                session_reference,
-            )?;
+            let ports =
+                list_pane_ports_in_viewer_shell(server_reference, pane_id, session_reference)?;
             match ports.as_slice() {
                 [] => Err(forward_refusal_error(format!(
                     "pane {pane_id} listens on no port"
@@ -989,7 +1003,8 @@ fn run_viewer_forward_open(
                         &same_number_spec(*only_port),
                         server_label,
                     )?;
-                    run_viewer_carry_loop()
+                    CommandEndWatch::start()?.wait();
+                    Ok(())
                 }
                 several_ports => Err(forward_refusal_error(format!(
                     "pane {pane_id} listens on {}; koshi forward open <port> forwards one",
@@ -1004,221 +1019,22 @@ fn run_viewer_forward_open(
     }
 }
 
-/// Ask the sessions of `saved_server` which ports `pane_id` listens
-/// on: one census connection lists them, then each candidate session
-/// is asked, and every session that holds the pane is collected. Zero
-/// matches and several matches both refuse; one match gives its ports.
+/// The TCP ports the processes under `pane_id` listen on, on the saved server
+/// `server_reference` names. The server finds the session that holds the pane,
+/// in the one request this sends; `session_reference` names that session.
 fn list_pane_ports_in_viewer_shell(
-    saved_server: &koshi_ipc::remote_servers::SavedServer,
+    server_reference: &str,
     pane_id: PaneId,
-    server_label: &str,
     session_reference: Option<&SessionReference>,
 ) -> Result<Vec<u16>, CliError> {
-    let (mut remote_link, _saved_server) = remote_client::connect_saved_server(
-        saved_server,
-        Some(remote_client::REPLY_TIMEOUT_DURATION),
-        None,
-        None,
-    )?;
-    let session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
-    drop(remote_link);
-    let candidate_rows: Vec<koshi_ipc::remote_wire::RemoteSessionRow> = match session_reference {
-        None => session_rows,
-        Some(
-            SessionReference::SessionId(named_session_id)
-            | SessionReference::OwnedSessionId(OwnedSessionId {
-                session_id: named_session_id,
-                ..
-            }),
-        ) => session_rows
-            .into_iter()
-            .filter(|session_row| session_row.session_id == *named_session_id)
-            .collect(),
-        Some(SessionReference::SessionName(session_name)) => session_rows
-            .into_iter()
-            .filter(|session_row| session_row.session_name == *session_name)
-            .collect(),
+    let list_ports_request = RemoteRequest::ListPaneListeningPorts {
+        session_reference: session_reference.cloned(),
+        pane_id,
     };
-    if candidate_rows.is_empty() {
-        if let Some(session_reference) = session_reference {
-            return Err(forward_refusal_error(format!(
-                "no session {session_reference} on {server_label}"
-            )));
-        }
-        return Err(forward_refusal_error(format!(
-            "no session on {server_label} holds pane {pane_id}"
-        )));
-    }
-    let mut matching_sessions: Vec<(koshi_core::ids::SessionId, Vec<u16>)> = Vec::new();
-    for session_row in &candidate_rows {
-        let answer_result = remote_client::submit_remote_forward_request(
-            saved_server,
-            session_row.session_id,
-            IpcRequestKind::ListPaneListeningPorts { pane_id },
-        )?;
-        match answer_result {
-            IpcResult::PaneListeningPorts { ports } => {
-                matching_sessions.push((session_row.session_id, ports));
-            }
-            IpcResult::ForwardRefused { message }
-                if message == format_no_such_pane_message(pane_id) =>
-            {
-                continue;
-            }
-            IpcResult::ForwardRefused { message } => {
-                return Err(forward_refusal_error(message));
-            }
-            unexpected_result => {
-                return Err(CliError::IpcUnavailable {
-                    detail: format!(
-                        "the session answered a pane port list with {}",
-                        unexpected_result.get_wire_name()
-                    ),
-                });
-            }
-        }
-    }
-    match matching_sessions.as_slice() {
-        [] => Err(forward_refusal_error(format!(
-            "no session on {server_label} holds pane {pane_id}"
-        ))),
-        [(_, ports)] => Ok(ports.clone()),
-        several_matches => Err(forward_refusal_error(format!(
-            "pane {pane_id} is in several sessions on {server_label}: {};              name one with --session <session id>",
-            several_matches
-                .iter()
-                .map(|(session_id, _)| session_id.to_string())
-                .collect::<Vec<String>>()
-                .join(", ")
-        ))),
-    }
-}
-
-/// Run in this shell until Ctrl+C: wait for the link to drop, dial
-/// again on the same credential, and re-register what the router
-/// forgot. Ctrl+C drops the carrier, whose goodbye ends its records.
-fn run_viewer_carry_loop() -> Result<(), CliError> {
-    let sigint_wait = Arc::new(SigintWait::new());
-    watch_for_sigint(&sigint_wait)?;
-    sigint_wait.wait();
-    Ok(())
-}
-
-/// The Ctrl+C flag and the condition that wakes its waiter. The flag
-/// lives under the wait's own mutex, so a signal that lands between
-/// the check and the wait cannot be lost: the signal side takes the
-/// same mutex, sets the flag, and signals.
-struct SigintWait {
-    /// Whether Ctrl+C arrived.
-    is_received: std::sync::Mutex<bool>,
-    /// Signalled when the flag rises.
-    changed: std::sync::Condvar,
-}
-
-impl SigintWait {
-    fn new() -> SigintWait {
-        SigintWait {
-            is_received: std::sync::Mutex::new(false),
-            changed: std::sync::Condvar::new(),
-        }
-    }
-
-    /// Record Ctrl+C and wake the waiter.
-    fn signal(&self) {
-        let mut is_received = self
-            .is_received
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        *is_received = true;
-        drop(is_received);
-        self.changed.notify_all();
-    }
-
-    /// Block until Ctrl+C is recorded.
-    fn wait(&self) {
-        let mut is_received = self
-            .is_received
-            .lock()
-            .unwrap_or_else(|poison_error| poison_error.into_inner());
-        while !*is_received {
-            is_received = self
-                .changed
-                .wait(is_received)
-                .unwrap_or_else(|poison_error| poison_error.into_inner());
-        }
-    }
-}
-
-/// Watch for Ctrl+C on Unix: a signal thread records it on
-/// `sigint_wait`. The thread this watch runs on never locks: the
-/// recording happens on the watcher thread, which signals the wait.
-///
-/// # Errors
-/// [`CliError::IpcUnavailable`] when the watch cannot be installed.
-#[cfg(unix)]
-fn watch_for_sigint(sigint_wait: &Arc<SigintWait>) -> Result<(), CliError> {
-    let mut sigint_signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])
-        .map_err(|signal_error| CliError::IpcUnavailable {
-            detail: format!("could not watch for Ctrl+C: {signal_error}"),
-        })?;
-    let sigint_wait_for_thread = Arc::clone(sigint_wait);
-    std::thread::Builder::new()
-        .name("koshi-forward-sigint".to_string())
-        .spawn(move || {
-            if sigint_signals.forever().next().is_some() {
-                sigint_wait_for_thread.signal();
-            }
-        })
-        .map_err(|spawn_error| CliError::IpcUnavailable {
-            detail: format!("could not watch for Ctrl+C: {spawn_error}"),
-        })?;
-    Ok(())
-}
-
-/// The Ctrl+C wait the Windows console handler records on.
-#[cfg(windows)]
-static WATCHED_SIGINT_WAIT: std::sync::OnceLock<Arc<SigintWait>> = std::sync::OnceLock::new();
-
-/// Record Ctrl+C on the watched wait. The console system runs this
-/// handler on a thread of its own, so it may lock and signal.
-///
-/// # Errors
-/// [`CliError::IpcUnavailable`] when the watch cannot be installed.
-#[cfg(windows)]
-fn watch_for_sigint(sigint_wait: &Arc<SigintWait>) -> Result<(), CliError> {
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    if WATCHED_SIGINT_WAIT.set(Arc::clone(sigint_wait)).is_err() {
-        return Err(CliError::IpcUnavailable {
-            detail: "a Ctrl+C watch is already installed".to_string(),
-        });
-    }
-    // SAFETY: `handle_sigint_control_event` has the signature
-    // `SetConsoleCtrlHandler` calls, and stays loaded for the whole process.
-    let is_added = unsafe { SetConsoleCtrlHandler(Some(handle_sigint_control_event), 1) };
-    if is_added == 0 {
-        return Err(CliError::IpcUnavailable {
-            detail: format!(
-                "could not watch for Ctrl+C: {}",
-                std::io::Error::last_os_error()
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Record a Ctrl+C or Ctrl+Break on the watched wait, on the console
-/// system's own thread.
-#[cfg(windows)]
-unsafe extern "system" fn handle_sigint_control_event(control_event: u32) -> i32 {
-    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
-    if control_event != CTRL_C_EVENT && control_event != CTRL_BREAK_EVENT {
-        return 0;
-    }
-    match WATCHED_SIGINT_WAIT.get() {
-        Some(sigint_wait) => {
-            sigint_wait.signal();
-            1
-        }
-        None => 0,
+    match remote_client::submit_remote_request(server_reference, list_ports_request)? {
+        RemoteRequestAnswer::PaneListeningPorts { ports } => Ok(ports),
+        unexpected_answer => Err(remote_client::build_unexpected_request_answer_error(
+            &unexpected_answer,
+        )),
     }
 }

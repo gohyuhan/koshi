@@ -97,6 +97,18 @@ pub const MAX_VERSION_TEXT_BYTE_COUNT: usize = 1024;
 /// 1 second.
 pub const LAST_LISTED_PARENT_WINDOW_DURATION: Duration = Duration::from_secs(1);
 
+/// The most bytes that one file of a `ReadSmallFiles` call gives: 256 KiB.
+pub const MAX_SMALL_FILE_BYTE_COUNT: u64 = 256 * 1024;
+
+/// The files that one `ReadSmallFiles` call reads in one folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmallFilesOfFolder {
+    /// The folder's path: names from a root.
+    pub folder_path_names: Vec<String>,
+    /// The names of the files.
+    pub file_names: Vec<String>,
+}
+
 /// One call a viewer makes on a file service connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileServiceCall {
@@ -117,6 +129,18 @@ pub enum FileServiceCall {
         /// answers [`FileServiceRefusal::TooManyEntries`]. `None` lists a
         /// folder of every size.
         maximum_entry_count: Option<u64>,
+        /// Whether the answer carries the subfolders too, when the folder's
+        /// parent was not listed inside
+        /// [`LAST_LISTED_PARENT_WINDOW_DURATION`].
+        should_include_subfolders: bool,
+    },
+    /// Read the first [`MAX_SMALL_FILE_BYTE_COUNT`] bytes of each named regular
+    /// file, in the order of the call. Each file gets the whole answer of one
+    /// `ReadRange` call, a refusal included. The stream ends after the answer of
+    /// the last file.
+    ReadSmallFiles {
+        /// The files, by folder.
+        folders: Vec<SmallFilesOfFolder>,
     },
     /// Read one byte range of one regular file.
     ReadRange {
@@ -150,6 +174,10 @@ pub enum FileServiceCall {
         /// The byte ranges the viewer sends. Each range follows
         /// the record in order.
         written_ranges: Vec<WrittenRange>,
+        /// The times the file gets after its bytes. A time that the serving
+        /// account may not set stays as the write left it, and the bytes are
+        /// saved.
+        entry_times: EntryTimes,
     },
     /// Create one empty regular file.
     CreateFile {
@@ -165,19 +193,27 @@ pub enum FileServiceCall {
         /// The permission bits the caller asks for.
         unix_mode: u32,
     },
-    /// Set the permission bits of one regular file or one folder.
+    /// Set the permission bits, the times, or both of one entry. A link is
+    /// changed itself, never its target.
     ///
-    /// The viewer sees no execute bit of a file. A file keeps each execute
-    /// bit whose read bit `unix_mode` holds, and `0o644` on a file with the
-    /// mode `0o755` changes nothing. A set-user-id, set-group-id or sticky
-    /// bit stays when `unix_mode` holds it, and a call that adds one is
-    /// refused. A Windows serving machine makes a file read-only when
-    /// `unix_mode` holds no write bit, and changes nothing else.
-    SetUnixMode {
+    /// A mode applies to a regular file or a folder. A set-user-id,
+    /// set-group-id or sticky bit stays when `unix_mode` holds it, and a call
+    /// that adds one is refused. A Windows serving machine makes a file
+    /// read-only when `unix_mode` holds no write bit, and changes nothing else.
+    ///
+    /// The mode is set before the times. A call that fails at the times keeps
+    /// the mode.
+    SetAttributes {
         /// The entry's path: names from a root.
         path_names: Vec<String>,
-        /// The permission bits the caller asks for.
-        unix_mode: u32,
+        /// A version that the viewer read of the entry to change. Another entry
+        /// at the path answers `Changed`. A later version of the same entry is
+        /// changed. `None` changes the entry that stands there.
+        known_version: Option<String>,
+        /// The permission bits the caller asks for. `None` leaves the mode.
+        unix_mode: Option<u32>,
+        /// The times the caller asks for.
+        entry_times: EntryTimes,
     },
     /// Create one symbolic link.
     CreateLink {
@@ -186,12 +222,15 @@ pub enum FileServiceCall {
         /// What the link points at.
         link_target: CreatedLinkTarget,
     },
-    /// Delete one entry that still stands at `deleted_version`.
+    /// Delete one entry: a file or a link that still stands at
+    /// `deleted_version`, or an empty folder.
     Delete {
         /// The entry's path: names from a root.
         path_names: Vec<String>,
-        /// The version the viewer read before the delete.
-        deleted_version: String,
+        /// The version the viewer read before the delete. `None` deletes an
+        /// empty folder at any version, and refuses every other entry with
+        /// `NotFolder`.
+        deleted_version: Option<String>,
     },
     /// Rename one entry. `replaced_version` is `None` for no replace.
     ///
@@ -201,9 +240,6 @@ pub enum FileServiceCall {
     /// renamed after a look finds no entry at the destination name: an
     /// empty folder that another program makes there in between is
     /// replaced.
-    ///
-    /// A regular file that replaces a regular file gets the execute bits of
-    /// the file it replaces, each one whose read bit it has.
     Rename {
         /// The entry's path: names from a root.
         from_path_names: Vec<String>,
@@ -212,7 +248,43 @@ pub enum FileServiceCall {
         /// The version of the entry at the destination, when the
         /// rename replaces it. `None` refuses a standing destination.
         replaced_version: Option<String>,
+        /// The identity key of the entry to rename. Another entry at the path
+        /// answers `Changed`. `None` renames the entry that stands there.
+        source_identity_key: Option<String>,
     },
+}
+
+/// One time that a call gives an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryTime {
+    /// The time of the serving machine when it runs the call.
+    Now,
+    /// Nanoseconds since the Unix epoch, negative before it. The file system
+    /// rounds it to a time it can hold.
+    UnixNanoseconds(i64),
+}
+
+/// The times that a call sets. `None` leaves that time as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryTimes {
+    /// The access time.
+    pub accessed_time: Option<EntryTime>,
+    /// The modification time.
+    pub modified_time: Option<EntryTime>,
+}
+
+impl EntryTimes {
+    /// Whether the call sets no time.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.accessed_time.is_none() && self.modified_time.is_none()
+    }
+
+    /// Take each time that `later_times` sets.
+    pub fn apply_later_times(&mut self, later_times: EntryTimes) {
+        self.accessed_time = later_times.accessed_time.or(self.accessed_time);
+        self.modified_time = later_times.modified_time.or(self.modified_time);
+    }
 }
 
 /// One byte range of a `WriteSessionFile` call.
@@ -240,12 +312,24 @@ pub enum CreatedLinkTarget {
     },
 }
 
+/// One answer record of a call stream, with its place among the answer records
+/// of its connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumberedAnswer {
+    /// How many answer records the connection made, this one included. The
+    /// serving side takes the number after the work that the answer tells of.
+    pub answer_number: u64,
+    /// The answer.
+    pub answer: FileServiceAnswer,
+}
+
 /// One answer piece of a call, as a record payload. Most calls answer
 /// with one record. A folder listing answers with a sequence:
 /// `FolderEntries` records, one `FolderListed` per folder, and a final
 /// `ListingEnd`. A byte range answer is a head record, the raw bytes,
 /// and a trailer record. A refused call is one `Refused` record in
-/// place of the head or the single answer.
+/// place of the head or the single answer. A byte range answer whose file
+/// does not read to its end has a `Refused` record in place of the trailer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileServiceAnswer {
     /// Answers `ListRoots`.
@@ -255,8 +339,7 @@ pub enum FileServiceAnswer {
         root_path_name_lists: Vec<Vec<String>>,
     },
     /// Answers `ReadAttributes`. It also answers CreateFile,
-    /// CreateFolder, CreateLink and Rename with the entry after
-    /// the change.
+    /// CreateLink and Rename with the entry after the change.
     Attributes {
         /// The entry's name as the serving machine stores it.
         entry_name: String,
@@ -302,7 +385,8 @@ pub enum FileServiceAnswer {
         #[serde(deserialize_with = "deserialize_version_text")]
         file_version: String,
         /// How many raw bytes follow this record. A read cut short by a
-        /// shrinking file pads the rest of this count with zero bytes.
+        /// shrinking file or by a read error pads the rest of this count with
+        /// zero bytes.
         byte_count: u64,
     },
     /// Closes a byte range answer, after the raw bytes.
@@ -323,20 +407,34 @@ pub enum FileServiceAnswer {
         /// space.
         contained_link_target_names: Option<Vec<String>>,
     },
-    /// Answers `SetUnixMode`.
-    UnixModeSet {
+    /// Answers `CreateFolder`.
+    FolderCreated {
+        /// The new folder. It has a change watch only when no name stood in it
+        /// after the watch began.
+        folder: FolderWatchState,
+    },
+    /// Answers `SetAttributes`.
+    AttributesSet {
         /// The entry's attributes after the call.
         attributes: FileServiceAttributes,
-        /// The entry's version before the call. `None` when the length or
-        /// the modified time changed during the call.
+        /// The entry's version before the call. `None` when another program
+        /// changed the length or the modified time during the call.
         #[serde(default, deserialize_with = "deserialize_optional_version_text")]
         replaced_version: Option<String>,
     },
     /// Answers `WriteSessionFile`.
     Saved {
-        /// The file's version after the write.
-        #[serde(deserialize_with = "deserialize_version_text")]
-        new_version: String,
+        /// The file's attributes after the write.
+        attributes: FileServiceAttributes,
+    },
+    /// Answers `WriteSessionFile` when the write failed after it changed the
+    /// file's version. The file holds the bytes and the mode it had before
+    /// the call.
+    SaveUndone {
+        /// Why the write failed.
+        refusal: FileServiceRefusal,
+        /// The file's attributes after the call.
+        restored_attributes: FileServiceAttributes,
     },
     /// Answers `Delete`.
     Deleted,
@@ -453,6 +551,10 @@ pub enum FileServiceWatchRecord {
         /// The watched folder's own attributes, read before the entry's.
         /// `None` when the folder cannot be read at that moment.
         folder_attributes: Option<FileServiceAttributes>,
+        /// The `answer_number` of the connection's last answer record before
+        /// the router read the entry. An answer with a higher number can be
+        /// newer than `attributes`.
+        last_answer_number: u64,
     },
     /// The attributes of a watched folder itself changed.
     FolderChanged {
@@ -463,6 +565,10 @@ pub enum FileServiceWatchRecord {
         /// The folder's own attributes. `None` when the folder cannot be
         /// read at the moment the router reads it.
         folder_attributes: Option<FileServiceAttributes>,
+        /// The `answer_number` of the connection's last answer record before
+        /// the router read the folder. An answer with a higher number can be
+        /// newer than `folder_attributes`.
+        last_answer_number: u64,
     },
     /// The watch on one folder ended.
     WatchEnded {
@@ -501,11 +607,13 @@ impl FileServiceWatchRecord {
                 folder_path_names,
                 entry_name,
                 folder_attributes,
+                last_answer_number,
                 ..
             } if validate_one_path_name(&entry_name, false).is_err() => Some(Self::FolderChanged {
                 watch_number,
                 folder_path_names,
                 folder_attributes,
+                last_answer_number,
             }),
             valid_record => Some(valid_record),
         }
@@ -610,12 +718,16 @@ pub struct FileServiceAttributes {
     /// equality only.
     #[serde(deserialize_with = "deserialize_version_text")]
     pub entry_identity_key: String,
-    /// The entry's permission bits. A socket, a FIFO and a device carry
-    /// no read or write bit.
+    /// The entry's permission bits. The owner bits say what the serving
+    /// account may do with the entry: a file of another account that it can
+    /// read but not write carries `0o444` for a mode of `0o644`. A Windows
+    /// machine answers that access in the group and other bits too. A socket,
+    /// a FIFO and a device carry no read or write bit.
     pub unix_mode: u32,
-    /// The entry's modified time as nanoseconds since the Unix epoch.
-    /// A time before the epoch reads as zero.
-    pub modified_time_unix_ns: u64,
+    /// The entry's modified time as nanoseconds since the Unix epoch, negative
+    /// before it. A time that `i64` cannot hold reads as the nearest one it
+    /// can: the years 1677 to 2262.
+    pub modified_time_unix_ns: i64,
 }
 
 /// One entry of a folder listing: its stored name and its attributes.
@@ -648,14 +760,6 @@ fn deserialize_optional_version_text<'de, TextDeserializer: Deserializer<'de>>(
 
     let version_text = Option::<VersionText>::deserialize(text_deserializer)?;
     Ok(version_text.map(|VersionText(version_text)| version_text))
-}
-
-/// The execute bits of `file_mode` whose read bit `read_mode` holds:
-/// `0o755` with `0o644` gives `0o111`, and with `0o600` gives `0o100`.
-#[must_use]
-pub fn select_readable_execute_bits(file_mode: u32, read_mode: u32) -> u32 {
-    let readable_execute_bits = (read_mode & 0o444) >> 2;
-    file_mode & readable_execute_bits
 }
 
 /// Write one file service record to `writer`: a 4-byte big-endian
@@ -813,7 +917,10 @@ fn validate_remaining_path_names(
 }
 
 /// Whether one name breaks the name rules of its machine kind.
-fn validate_one_path_name(
+///
+/// # Errors
+/// [`FileServiceRefusal::InvalidName`] when it does.
+pub fn validate_one_path_name(
     path_name: &str,
     has_drive_roots: bool,
 ) -> Result<(), FileServiceRefusal> {

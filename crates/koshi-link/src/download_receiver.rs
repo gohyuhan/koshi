@@ -436,7 +436,8 @@ impl DownloadReceiving {
     /// [`TransferFailure::NoDownloadFolder`],
     /// [`TransferFailure::MalformedFrame`] for entries that break a rule or
     /// differ from the entries of the partial files, and
-    /// [`TransferFailure::DownloadFolderMissing`].
+    /// [`TransferFailure::DownloadFolderMissing`]
+    /// ([`is_present_download_directory`]).
     fn check_listing(
         &mut self,
         frame_writer: &mut FrameWriter,
@@ -478,7 +479,7 @@ impl DownloadReceiving {
                 ))
             }
         };
-        if !download_directory.is_dir() {
+        if !is_present_download_directory(&download_directory) {
             return Err(fail_transfer(
                 frame_writer,
                 TransferFailure::DownloadFolderMissing {
@@ -1505,6 +1506,17 @@ fn replace_entry(
         );
     }
     Ok(())
+}
+
+/// Whether `download_directory` is a folder. The download folder of the OS
+/// ([`koshi_paths::resolve_download_directory`]) is made when it is missing.
+fn is_present_download_directory(download_directory: &Path) -> bool {
+    if download_directory.is_dir() {
+        return true;
+    }
+    let is_download_directory_of_os =
+        koshi_paths::resolve_download_directory().as_deref() == Some(download_directory);
+    is_download_directory_of_os && std::fs::create_dir_all(download_directory).is_ok()
 }
 
 /// Write `transfer_failure` to the session as `TransferFailed` and return it

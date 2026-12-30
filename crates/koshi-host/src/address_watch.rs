@@ -1,10 +1,12 @@
-//! Following one address of this machine: a notice each time the system
-//! reports a change of it, and whether a socket can bind it now.
+//! Following the addresses of this machine: a notice each time the system
+//! reports a change of one address or of any, and whether a socket can bind an
+//! address now.
 //!
 //! [`AddressWatch`] waits for the reports of the system and sends an
-//! [`AddressNotice`] when they can be about the address. The reports come from
-//! a `NETLINK_ROUTE` socket on Linux, from a kernel event socket on macOS, with
-//! a `PF_ROUTE` socket beside it for an IPv6 address, and from
+//! [`AddressNotice`] when they can be about the followed addresses. The reports
+//! come from
+//! a `NETLINK_ROUTE` socket on Linux, from a kernel event socket for each address
+//! family on macOS, with a `PF_ROUTE` socket beside it for IPv6, and from
 //! `NotifyUnicastIpAddressChange` on Windows. [`is_address_usable`] binds a
 //! socket to the address and closes it.
 
@@ -19,14 +21,24 @@ use windows_watch::PlatformWatch;
 #[cfg(test)]
 mod tests;
 
-/// What an [`AddressWatch`] tells of the address it follows.
+/// Which addresses of this machine an [`AddressWatch`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowedAddresses {
+    /// Every IPv4 and IPv6 address.
+    Every,
+    /// This address. An IPv4-mapped IPv6 address names its IPv4 address:
+    /// `::ffff:192.0.2.20` follows `192.0.2.20`.
+    One(IpAddr),
+}
+
+/// What an [`AddressWatch`] tells of the addresses it follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressNotice {
-    /// The system added, changed or removed the followed address, or dropped
+    /// The system added, changed or removed a followed address, or dropped
     /// reports. On macOS every other event of its address family gives this
     /// notice too, such as the removal of another address. One notice can stand
     /// for several reports, and does not tell whether the machine has the
-    /// address now: [`is_address_usable`] does.
+    /// address now: [`is_address_usable`] does, as it is after the change.
     AddressesChanged,
     /// The watch ended with `watch_error`. No notice comes after this one.
     WatchEnded {
@@ -35,7 +47,7 @@ pub enum AddressNotice {
     },
 }
 
-/// Follows one address of this machine until it drops.
+/// Follows addresses of this machine until it drops.
 ///
 /// Dropping it waits for a running `send_notice` call to return. No notice
 /// comes after the drop.
@@ -44,9 +56,8 @@ pub struct AddressWatch {
 }
 
 impl AddressWatch {
-    /// Follow `ip_address`, and call `send_notice` with each notice, from a
-    /// thread other than the caller's. An IPv4-mapped IPv6 address follows its
-    /// IPv4 address: `::ffff:192.0.2.20` follows `192.0.2.20`.
+    /// Follow `followed_addresses`, and call `send_notice` with each notice, from
+    /// a thread other than the caller's.
     ///
     /// `send_notice` must not drop this watch, and must not wait for the
     /// thread that drops it.
@@ -56,11 +67,15 @@ impl AddressWatch {
     /// be made. [`io::ErrorKind::Unsupported`] on a system other than Linux,
     /// macOS and Windows.
     pub fn start(
-        ip_address: IpAddr,
+        followed_addresses: FollowedAddresses,
         send_notice: impl Fn(AddressNotice) + Send + Sync + 'static,
     ) -> io::Result<AddressWatch> {
+        let followed_addresses = match followed_addresses {
+            FollowedAddresses::One(ip_address) => FollowedAddresses::One(ip_address.to_canonical()),
+            FollowedAddresses::Every => FollowedAddresses::Every,
+        };
         Ok(AddressWatch {
-            _platform_watch: PlatformWatch::start(ip_address.to_canonical(), send_notice)?,
+            _platform_watch: PlatformWatch::start(followed_addresses, send_notice)?,
         })
     }
 }
@@ -95,7 +110,6 @@ fn read_byte_array<const BYTE_COUNT: usize>(
 #[cfg(unix)]
 mod unix_watch {
     use std::io;
-    use std::net::IpAddr;
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
@@ -104,18 +118,21 @@ mod unix_watch {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use nix::sys::socket::{recv, MsgFlags};
 
-    use super::{platform, AddressNotice};
+    use super::{platform, AddressNotice, FollowedAddresses};
 
     /// The byte count of the buffer that holds one message. A longer message
     /// is cut to it.
     const MESSAGE_BUFFER_BYTE_COUNT: usize = 8 * 1024;
 
+    /// Whether one message can be about a change of a followed address.
+    pub(super) type AddressChangeCheck = Box<dyn Fn(&[u8]) -> bool + Send>;
+
     /// A socket that gives one message for each change the system reports.
     pub(super) struct NoticeSocket {
         /// The socket.
         pub(super) socket: OwnedFd,
-        /// Whether one message can be about a change of the followed address.
-        pub(super) is_address_change: fn(&[u8], IpAddr) -> bool,
+        /// The check that each message of the socket runs through.
+        pub(super) is_address_change: AddressChangeCheck,
     }
 
     /// The running watch thread. Dropping it ends and joins the thread.
@@ -126,15 +143,14 @@ mod unix_watch {
     }
 
     impl PlatformWatch {
-        /// Open the notice sockets of `followed_ip_address` and start the
-        /// thread that reads them.
+        /// Open the notice sockets of `followed_addresses` and start the thread
+        /// that reads them.
         pub(super) fn start(
-            followed_ip_address: IpAddr,
+            followed_addresses: FollowedAddresses,
             send_notice: impl Fn(AddressNotice) + Send + 'static,
         ) -> io::Result<PlatformWatch> {
             PlatformWatch::from_notice_sockets(
-                platform::open_notice_sockets(followed_ip_address)?,
-                followed_ip_address,
+                platform::open_notice_sockets(followed_addresses)?,
                 send_notice,
             )
         }
@@ -142,19 +158,15 @@ mod unix_watch {
         /// Start the thread that reads `notice_sockets`.
         pub(super) fn from_notice_sockets(
             notice_sockets: Vec<NoticeSocket>,
-            followed_ip_address: IpAddr,
             send_notice: impl Fn(AddressNotice) + Send + 'static,
         ) -> io::Result<PlatformWatch> {
             let (stop_stream, thread_stop_stream) = UnixStream::pair()?;
             let watch_thread = std::thread::Builder::new()
                 .name("koshi-address-watch".to_string())
                 .spawn(move || {
-                    if let Err(watch_error) = run_watch_loop(
-                        &notice_sockets,
-                        &thread_stop_stream,
-                        followed_ip_address,
-                        &send_notice,
-                    ) {
+                    if let Err(watch_error) =
+                        run_watch_loop(&notice_sockets, &thread_stop_stream, &send_notice)
+                    {
                         send_notice(AddressNotice::WatchEnded {
                             watch_error: watch_error.to_string(),
                         });
@@ -179,14 +191,14 @@ mod unix_watch {
     /// Wait for messages on `notice_sockets`, until the other end of
     /// `thread_stop_stream` closes. Send one [`AddressNotice::AddressesChanged`]
     /// for the waiting messages of a socket when [`read_waiting_messages`] finds
-    /// a change in them.
+    /// a change in them. On Linux, the notice goes out once the change is
+    /// complete.
     ///
     /// # Errors
     /// The error of the wait, or of a socket that gives no more messages.
     fn run_watch_loop(
         notice_sockets: &[NoticeSocket],
         thread_stop_stream: &UnixStream,
-        followed_ip_address: IpAddr,
         send_notice: &impl Fn(AddressNotice),
     ) -> io::Result<()> {
         let mut poll_fds = vec![PollFd::new(thread_stop_stream.as_fd(), PollFlags::POLLIN)];
@@ -211,11 +223,11 @@ mod unix_watch {
                             MsgFlags::MSG_DONTWAIT,
                         )
                     },
-                    |message_bytes| {
-                        (notice_socket.is_address_change)(message_bytes, followed_ip_address)
-                    },
+                    |message_bytes| (notice_socket.is_address_change)(message_bytes),
                 )?;
                 if has_address_change {
+                    #[cfg(target_os = "linux")]
+                    platform::wait_for_address_change_end();
                     send_notice(AddressNotice::AddressesChanged);
                 }
             }
@@ -264,8 +276,8 @@ mod platform {
         bind, socket, AddressFamily, NetlinkAddr, SockFlag, SockProtocol, SockType,
     };
 
-    use super::read_byte_array;
     use super::unix_watch::NoticeSocket;
+    use super::{read_byte_array, FollowedAddresses};
 
     /// The byte count of `struct nlmsghdr`: the message length (4 bytes), the
     /// type (2), the flags (2), the sequence number (4) and the port id (4).
@@ -293,10 +305,11 @@ mod platform {
     const ATTRIBUTE_ALIGNMENT_BYTE_COUNT: usize = 4;
 
     /// The `NETLINK_ROUTE` socket that reports the changes of
-    /// `followed_ip_address`. It gives the local routes for an IPv4 address, and
-    /// the addresses for an IPv6 address.
+    /// `followed_addresses`. It gives the local routes for one IPv4 address, the
+    /// IPv6 addresses for one IPv6 address, and the addresses of both families
+    /// for every address.
     pub(super) fn open_notice_sockets(
-        followed_ip_address: IpAddr,
+        followed_addresses: FollowedAddresses,
     ) -> io::Result<Vec<NoticeSocket>> {
         let netlink_socket = socket(
             AddressFamily::Netlink,
@@ -304,12 +317,13 @@ mod platform {
             SockFlag::SOCK_CLOEXEC,
             SockProtocol::NetlinkRoute,
         )?;
-        let notice_group = match followed_ip_address {
-            IpAddr::V4(_) => {
+        let notice_group = match followed_addresses {
+            FollowedAddresses::Every => libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR,
+            FollowedAddresses::One(IpAddr::V4(_)) => {
                 attach_local_route_filter(&netlink_socket)?;
                 libc::RTMGRP_IPV4_ROUTE
             }
-            IpAddr::V6(_) => libc::RTMGRP_IPV6_IFADDR,
+            FollowedAddresses::One(IpAddr::V6(_)) => libc::RTMGRP_IPV6_IFADDR,
         };
         bind(
             netlink_socket.as_raw_fd(),
@@ -317,8 +331,42 @@ mod platform {
         )?;
         Ok(vec![NoticeSocket {
             socket: netlink_socket,
-            is_address_change: is_netlink_address_change,
+            is_address_change: match followed_addresses {
+                FollowedAddresses::Every => Box::new(|_| true),
+                FollowedAddresses::One(ip_address) => Box::new(move |message_bytes| {
+                    is_netlink_address_change(message_bytes, ip_address)
+                }),
+            },
         }])
+    }
+
+    /// Wait until the change that the kernel reported last is complete. A bind
+    /// after this call sees the change. The kernel sends an IPv4 address message before it changes
+    /// the local route, and both under its network configuration lock.
+    /// `SIOCGIFADDR` takes the same lock. Its answer is not read.
+    pub(super) fn wait_for_address_change_end() {
+        let Ok(query_socket) = socket(
+            AddressFamily::Inet,
+            SockType::Datagram,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        ) else {
+            return;
+        };
+        // SAFETY: all zero bytes are a valid `ifreq`.
+        let mut address_query: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (name_character, name_byte) in address_query.ifr_name.iter_mut().zip(b"lo") {
+            *name_character = *name_byte as libc::c_char;
+        }
+        // SAFETY: `address_query` is an `ifreq` with a name that ends in a zero
+        // byte, live and writable for the call.
+        unsafe {
+            libc::ioctl(
+                query_socket.as_raw_fd(),
+                libc::SIOCGIFADDR as _,
+                &raw mut address_query,
+            );
+        }
     }
 
     /// Make the kernel drop each message for `route_socket` whose route type is
@@ -451,11 +499,10 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io;
-    use std::net::IpAddr;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use super::read_byte_array;
     use super::unix_watch::NoticeSocket;
+    use super::{read_byte_array, FollowedAddresses};
 
     /// `KEV_VENDOR_APPLE`: the events of the macOS kernel itself.
     const APPLE_EVENT_VENDOR: u32 = 1;
@@ -495,35 +542,48 @@ mod platform {
         KernelEventFilter
     );
 
-    /// The sockets that report the changes of the addresses of the family of
-    /// `followed_ip_address`: a kernel event socket, and a `PF_ROUTE` socket for
-    /// IPv6.
+    /// The sockets that report the changes of the addresses of each family that
+    /// `followed_addresses` holds: a kernel event socket for each, and a
+    /// `PF_ROUTE` socket for IPv6.
     pub(super) fn open_notice_sockets(
-        followed_ip_address: IpAddr,
+        followed_addresses: FollowedAddresses,
     ) -> io::Result<Vec<NoticeSocket>> {
+        let (has_ipv4, has_ipv6) = match followed_addresses {
+            FollowedAddresses::Every => (true, true),
+            FollowedAddresses::One(ip_address) => (ip_address.is_ipv4(), ip_address.is_ipv6()),
+        };
+        let mut notice_sockets = Vec::new();
+        if has_ipv4 {
+            notice_sockets.push(NoticeSocket {
+                socket: open_kernel_event_socket(IPV4_EVENT_SUBCLASS)?,
+                is_address_change: Box::new(is_ipv4_event_address_change),
+            });
+        }
+        if has_ipv6 {
+            notice_sockets.push(NoticeSocket {
+                socket: open_kernel_event_socket(IPV6_EVENT_SUBCLASS)?,
+                is_address_change: Box::new(|_| true),
+            });
+            notice_sockets.push(NoticeSocket {
+                socket: open_raw_socket(libc::PF_ROUTE, libc::AF_INET6)?,
+                is_address_change: Box::new(is_route_message_address_change),
+            });
+        }
+        Ok(notice_sockets)
+    }
+
+    /// A kernel event socket that gives the network events of `event_subclass`.
+    fn open_kernel_event_socket(event_subclass: u32) -> io::Result<OwnedFd> {
         let event_socket = open_raw_socket(libc::PF_SYSTEM, libc::SYSPROTO_EVENT)?;
         let event_filter = KernelEventFilter {
             vendor_code: APPLE_EVENT_VENDOR,
             event_class: NETWORK_EVENT_CLASS,
-            event_subclass: match followed_ip_address {
-                IpAddr::V4(_) => IPV4_EVENT_SUBCLASS,
-                IpAddr::V6(_) => IPV6_EVENT_SUBCLASS,
-            },
+            event_subclass,
         };
         // SAFETY: `event_filter` has the layout of `struct kev_request` and lives
         // for the call.
         unsafe { set_kernel_event_filter(event_socket.as_raw_fd(), &event_filter) }?;
-        let mut notice_sockets = vec![NoticeSocket {
-            socket: event_socket,
-            is_address_change: is_kernel_event_address_change,
-        }];
-        if followed_ip_address.is_ipv6() {
-            notice_sockets.push(NoticeSocket {
-                socket: open_raw_socket(libc::PF_ROUTE, libc::AF_INET6)?,
-                is_address_change: is_route_message_address_change,
-            });
-        }
-        Ok(notice_sockets)
+        Ok(event_socket)
     }
 
     /// A raw socket of `protocol_family` and `protocol` that closes when this
@@ -547,23 +607,16 @@ mod platform {
         Ok(raw_socket)
     }
 
-    /// Whether one kernel event of the family of `followed_ip_address` can be
-    /// about a change of an address: every event but the IPv4 event that a port
-    /// is in use.
-    pub(super) fn is_kernel_event_address_change(
-        event_bytes: &[u8],
-        followed_ip_address: IpAddr,
-    ) -> bool {
+    /// Whether one IPv4 kernel event can be about a change of an address: every
+    /// event but the one that a port is in use.
+    pub(super) fn is_ipv4_event_address_change(event_bytes: &[u8]) -> bool {
         let event_code =
             read_byte_array(event_bytes, EVENT_CODE_BYTE_OFFSET).map(u32::from_ne_bytes);
-        !(followed_ip_address.is_ipv4() && event_code == Some(IPV4_PORT_IN_USE_EVENT_CODE))
+        event_code != Some(IPV4_PORT_IN_USE_EVENT_CODE)
     }
 
     /// Whether one `PF_ROUTE` message is an `RTM_NEWADDR`.
-    pub(super) fn is_route_message_address_change(
-        message_bytes: &[u8],
-        _followed_ip_address: IpAddr,
-    ) -> bool {
+    pub(super) fn is_route_message_address_change(message_bytes: &[u8]) -> bool {
         let message_type = message_bytes.get(ROUTE_MESSAGE_TYPE_BYTE_OFFSET);
         message_type
             .is_some_and(|message_type| libc::c_int::from(*message_type) == libc::RTM_NEWADDR)
@@ -573,12 +626,12 @@ mod platform {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 mod platform {
     use std::io;
-    use std::net::IpAddr;
 
     use super::unix_watch::NoticeSocket;
+    use super::FollowedAddresses;
 
     pub(super) fn open_notice_sockets(
-        _followed_ip_address: IpAddr,
+        _followed_addresses: FollowedAddresses,
     ) -> io::Result<Vec<NoticeSocket>> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -597,14 +650,14 @@ mod windows_watch {
         CancelMibChangeNotify2, NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE,
         MIB_UNICASTIPADDRESS_ROW,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 
-    use super::AddressNotice;
+    use super::{AddressNotice, FollowedAddresses};
     use crate::host_addresses::decode_socket_address;
 
     /// What [`receive_address_change`] reads on each call.
     struct WatchContext {
-        followed_ip_address: IpAddr,
+        followed_addresses: FollowedAddresses,
         send_notice: Box<dyn Fn(AddressNotice) + Send + Sync>,
     }
 
@@ -618,20 +671,23 @@ mod windows_watch {
     // SAFETY: any thread but the one that runs the callback can cancel the
     // registration that the handle names, and the callback never holds the watch.
     unsafe impl Send for PlatformWatch {}
+    // SAFETY: a shared watch gives no access to the handle.
+    unsafe impl Sync for PlatformWatch {}
 
     impl PlatformWatch {
-        /// Register for the changes of the addresses of the family of
-        /// `followed_ip_address`.
+        /// Register for the changes of the addresses of each family that
+        /// `followed_addresses` holds.
         pub(super) fn start(
-            followed_ip_address: IpAddr,
+            followed_addresses: FollowedAddresses,
             send_notice: impl Fn(AddressNotice) + Send + Sync + 'static,
         ) -> io::Result<PlatformWatch> {
-            let address_family = match followed_ip_address {
-                IpAddr::V4(_) => AF_INET,
-                IpAddr::V6(_) => AF_INET6,
+            let address_family = match followed_addresses {
+                FollowedAddresses::Every => AF_UNSPEC,
+                FollowedAddresses::One(IpAddr::V4(_)) => AF_INET,
+                FollowedAddresses::One(IpAddr::V6(_)) => AF_INET6,
             };
             let watch_context = Arc::new(WatchContext {
-                followed_ip_address,
+                followed_addresses,
                 send_notice: Box::new(send_notice),
             });
             let mut notification_handle: HANDLE = std::ptr::null_mut();
@@ -670,7 +726,7 @@ mod windows_watch {
     }
 
     /// The callback of the registration: send
-    /// [`AddressNotice::AddressesChanged`] when the followed address was added,
+    /// [`AddressNotice::AddressesChanged`] when a followed address was added,
     /// changed or removed.
     ///
     /// # Safety
@@ -687,7 +743,11 @@ mod windows_watch {
         let Some(address_row) = (unsafe { address_row.as_ref() }) else {
             return;
         };
-        if is_row_of_address(address_row, watch_context.followed_ip_address) {
+        let is_followed = match watch_context.followed_addresses {
+            FollowedAddresses::Every => true,
+            FollowedAddresses::One(ip_address) => is_row_of_address(address_row, ip_address),
+        };
+        if is_followed {
             (watch_context.send_notice)(AddressNotice::AddressesChanged);
         }
     }

@@ -74,11 +74,11 @@ fn start_copying_session(
     write_fake_pbcopy(home_directory);
     let runtime_directory = resolve_runtime_directory_under_home(home_directory);
     let session_id = SessionId::new();
-    let session_process =
-        start_session_server_under_home(home_directory, &runtime_directory, session_id);
     let router = RouterStartedByClient {
         runtime_directory: runtime_directory.clone(),
     };
+    let session_process =
+        start_session_server_under_home(home_directory, &runtime_directory, session_id);
     let (mut control_connection, _) = wait_for_session_connection(&runtime_directory, session_id);
     let program_directory = home_directory.join("bin");
     let mut client_variables = vec![("PATH", program_directory.as_os_str())];

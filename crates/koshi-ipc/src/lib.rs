@@ -50,6 +50,8 @@ pub mod invite_code;
 pub mod layout;
 /// The JSON form of a path of this machine in a control-plane message.
 pub mod local_path;
+/// The time since this machine started, the time that it sleeps included.
+pub mod machine_uptime;
 /// The binary frames that carry each attached client's screen changes.
 pub mod painted_update;
 /// Bounded read-only placement previews for attached clients.

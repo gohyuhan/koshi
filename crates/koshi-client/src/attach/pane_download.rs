@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::byte_count::format_byte_count;
@@ -39,7 +39,7 @@ use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::event::HeldDownloadOffer;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequestKind};
 use koshi_ipc::router::SessionSelector;
-use koshi_ipc::transfer::{TransferFailure, TransferId};
+use koshi_ipc::transfer::{TransferFailure, TransferId, TransferStop};
 use koshi_link::download_receiver::{
     receive_offered_download, DownloadReceiveError, DownloadReceiving,
 };
@@ -77,6 +77,8 @@ struct OfferedDownload {
     total_byte_count: u64,
     /// Where the offer stands.
     download_step: DownloadStep,
+    /// The connection that the running attempt holds.
+    transfer_stop: Arc<TransferStop>,
 }
 
 /// Where one offer stands.
@@ -151,6 +153,14 @@ impl PaneDownload {
         }
     }
 
+    /// End the connection of each running attempt. The attempt ends as a lost
+    /// connection.
+    pub(super) fn end_attempt_connections(&self) {
+        for offered_download in self.offered_download_by_id.values() {
+            offered_download.transfer_stop.end_attempt_connection();
+        }
+    }
+
     /// How long until the earliest moment a lost transfer connection fails
     /// its download, or `None` with no such moment.
     pub(super) fn compute_next_wakeup(&self, current_time: Instant) -> Option<Duration> {
@@ -215,7 +225,7 @@ impl Uplink {
             .file_transfer
             .should_ask_before_download;
         let question_text = format_download_question_text(
-            &self.session_name,
+            self.get_session_place(),
             &download_subject,
             offer_summary.total_byte_count,
             download_directory.as_deref(),
@@ -226,6 +236,7 @@ impl Uplink {
                 download_subject,
                 total_byte_count: offer_summary.total_byte_count,
                 download_step: DownloadStep::Asking,
+                transfer_stop: Arc::default(),
             },
         );
         if !should_ask_before_download {
@@ -274,7 +285,8 @@ impl Uplink {
             NotificationSeverity::Info,
             &format!(
                 "{} stopped sending {}",
-                self.session_name, offered_download.download_subject
+                self.get_session_place(),
+                offered_download.download_subject
             ),
             NonZeroU32::MIN,
             SystemTime::now(),
@@ -587,6 +599,7 @@ impl Uplink {
             return;
         }
         offered_download.download_step = DownloadStep::Receiving;
+        let transfer_stop = Arc::clone(&offered_download.transfer_stop);
         let (Some(remote_session), Some(transfer_ticket)) = (
             self.pane_download.remote_session.clone(),
             self.transfer_ticket.clone(),
@@ -618,7 +631,9 @@ impl Uplink {
                     download_id,
                     &mut download_receiving,
                     remote_link_timeout_ms,
+                    &transfer_stop,
                 );
+                transfer_stop.clear_attempt_connection();
                 let _ = incoming_sender.send(Incoming::DownloadAttemptEnded(Box::new(
                     EndedDownloadAttempt {
                         download_id,
@@ -705,7 +720,7 @@ impl Uplink {
 /// - the same with no folder → `desk sends report.pdf (1.5 kB), and no
 ///   download folder is known: set download-folder in koshi.kdl`
 fn format_download_question_text(
-    session_name: &str,
+    session_place: &str,
     download_subject: &str,
     total_byte_count: u64,
     download_directory: Option<&Path>,
@@ -713,11 +728,11 @@ fn format_download_question_text(
     let byte_count_text = format_byte_count(total_byte_count);
     match download_directory {
         Some(download_directory) => format!(
-            "{session_name} sends {download_subject} ({byte_count_text}) to {}",
+            "{session_place} sends {download_subject} ({byte_count_text}) to {}",
             sanitize_reported_text(&download_directory.display().to_string())
         ),
         None => format!(
-            "{session_name} sends {download_subject} ({byte_count_text}), and no download folder \
+            "{session_place} sends {download_subject} ({byte_count_text}), and no download folder \
              is known: set download-folder in koshi.kdl"
         ),
     }
@@ -739,7 +754,8 @@ fn format_download_subject(first_entry_name: &str, top_level_entry_count: u32) -
 /// ([`receive_offered_download`]). The connection's reads and writes end
 /// after `remote_link_timeout_ms` of silence, and each side writes a
 /// keepalive frame after a third of it while it waits for the other side or
-/// its work finishes steps.
+/// its work finishes steps. `transfer_stop` keeps the handle on the
+/// connection's socket.
 ///
 /// # Errors
 /// [`DownloadAttemptError::ConnectionLost`] for a connection that could not
@@ -751,13 +767,14 @@ fn run_download_attempt(
     download_id: TransferId,
     download_receiving: &mut DownloadReceiving,
     remote_link_timeout_ms: u32,
+    transfer_stop: &TransferStop,
 ) -> Result<Vec<String>, DownloadAttemptError> {
     let (mut frame_reader, frame_writer) = open_ticket_transfer_connection(
         &remote_session.saved_server_handle,
         &SessionSelector::SessionId(remote_session.session_id),
         transfer_ticket,
         Duration::from_millis(u64::from(remote_link_timeout_ms)),
-        None,
+        Some(transfer_stop),
         |_| {},
     )
     .map_err(classify_download_dial_error)?;

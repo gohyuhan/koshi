@@ -14,27 +14,31 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use koshi_host::address_watch::AddressWatch;
 use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
     read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
-    FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, FolderWatchState, WrittenRange, MAX_CALL_RECORD_BYTE_COUNT,
-    MAX_ENTRY_NAME_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT,
-    MAX_SUBFOLDER_ENTRY_COUNT,
+    EntryTimes, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
+    FileServiceRefusal, FolderWatchState, NumberedAnswer, SmallFilesOfFolder, WrittenRange,
+    MAX_CALL_RECORD_BYTE_COUNT, MAX_ENTRY_NAME_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
+    MAX_RUNNING_CALL_COUNT, MAX_SMALL_FILE_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
-    open_remote_connection, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    is_retryable_refusal, open_remote_connection, OpenedRemoteConnection, RemoteClientFrame,
+    RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 
-use crate::remote_client::DIAL_TIMEOUT_DURATION;
+use crate::error::CliError;
+use crate::link_address_watch::start_link_address_watch;
+use crate::remote_client::{find_lasting_refusal, DIAL_TIMEOUT_DURATION};
 
 #[cfg(test)]
 mod tests;
@@ -49,8 +53,11 @@ const MAX_UNREPRESENTABLE_NAME_BYTE_COUNT: usize = 3 * MAX_ENTRY_NAME_BYTE_COUNT
 /// How a file service dial ended without a connection.
 #[derive(Debug)]
 pub enum FileServiceDialError {
-    /// The server refused the connection. `message` is the refusal
-    /// sentence the server sent.
+    /// The server admits no such connection with this secret, or runs
+    /// another release. The error names the cause and the step.
+    NotAdmitted(CliError),
+    /// The server refused the connection for another cause. `message` is
+    /// the refusal sentence the server sent.
     Refused {
         /// The refusal sentence the server sent.
         message: String,
@@ -65,9 +72,28 @@ pub enum FileServiceDialError {
     ConnectionClosed,
 }
 
+impl FileServiceDialError {
+    /// Whether the same dial gets the same refusal: the server does not admit
+    /// the secret, runs another release, or sent a refusal that is not
+    /// [`is_retryable_refusal`].
+    #[must_use]
+    pub fn is_lasting_refusal(&self) -> bool {
+        match self {
+            FileServiceDialError::NotAdmitted(_) => true,
+            FileServiceDialError::Refused { message } => !is_retryable_refusal(message),
+            FileServiceDialError::Transport(_)
+            | FileServiceDialError::UnexpectedFrame
+            | FileServiceDialError::ConnectionClosed => false,
+        }
+    }
+}
+
 impl fmt::Display for FileServiceDialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            FileServiceDialError::NotAdmitted(lasting_refusal) => {
+                write!(formatter, "{lasting_refusal}")
+            }
             FileServiceDialError::Refused { message } => write!(formatter, "{message}"),
             FileServiceDialError::Transport(transport_error) => {
                 write!(formatter, "{transport_error}")
@@ -146,6 +172,14 @@ impl std::error::Error for FileServiceCallError {}
 pub enum FileServiceStreamWriteError {
     /// The call itself ended without its answer.
     Call(FileServiceCallError),
+    /// The write failed after it changed the file's version. The file holds
+    /// the bytes and the mode it had before the call.
+    Undone {
+        /// Why the write failed.
+        refusal: FileServiceRefusal,
+        /// The file's attributes after the call.
+        restored_attributes: Box<FileServiceAttributes>,
+    },
     /// The caller's byte source could not supply the next chunk.
     BodyRead(io::Error),
 }
@@ -154,6 +188,9 @@ impl fmt::Display for FileServiceStreamWriteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FileServiceStreamWriteError::Call(call_error) => write!(formatter, "{call_error}"),
+            FileServiceStreamWriteError::Undone { refusal, .. } => {
+                write!(formatter, "the write was undone: {refusal:?}")
+            }
             FileServiceStreamWriteError::BodyRead(body_error) => {
                 write!(formatter, "the write body could not be read: {body_error}")
             }
@@ -165,6 +202,7 @@ impl std::error::Error for FileServiceStreamWriteError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             FileServiceStreamWriteError::Call(call_error) => Some(call_error),
+            FileServiceStreamWriteError::Undone { .. } => None,
             FileServiceStreamWriteError::BodyRead(body_error) => Some(body_error),
         }
     }
@@ -179,13 +217,13 @@ pub struct EntryAttributesAnswer {
     pub attributes: FileServiceAttributes,
 }
 
-/// What desk answered to a mode change.
+/// What desk answered to a change of an entry's mode or times.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnixModeAnswer {
+pub struct AttributesSetAnswer {
     /// The entry's attributes after the change.
     pub attributes: FileServiceAttributes,
-    /// The entry's version before the change. `None` when the length or the
-    /// modified time changed during the call.
+    /// The entry's version before the change. `None` when another program
+    /// changed the length or the modified time during the call.
     pub replaced_version: Option<String>,
 }
 
@@ -380,6 +418,10 @@ pub struct FileServiceConnection {
     /// The address the dial opened on.
     reached_address: String,
     running_call_slots: Arc<RunningCallSlots>,
+    /// The highest answer number that this connection read.
+    last_answer_number: Arc<AtomicU64>,
+    /// The watch of the address that the link leaves from.
+    _link_address_watch: Option<AddressWatch>,
 }
 
 impl fmt::Debug for FileServiceConnection {
@@ -399,8 +441,10 @@ impl fmt::Debug for FileServiceConnection {
 /// of a whole-machine grant.
 ///
 /// # Errors
-/// [`FileServiceDialError::Refused`] when the server refuses the
-/// secret, [`FileServiceDialError::Transport`] when the dial fails,
+/// [`FileServiceDialError::NotAdmitted`] when the server does not admit
+/// the secret, or cannot read this release's request,
+/// [`FileServiceDialError::Refused`] for every other refusal,
+/// [`FileServiceDialError::Transport`] when the dial fails,
 /// [`FileServiceDialError::UnexpectedFrame`] when the answer is no
 /// file service frame, and [`FileServiceDialError::ConnectionClosed`]
 /// when the stream engine cannot start.
@@ -437,6 +481,7 @@ pub fn dial_file_service_connection_until(
         frame_writer,
         opening_answer,
         reached_address,
+        local_address,
     } = open_remote_connection(
         server_addresses,
         expected_certificate_fingerprint,
@@ -459,21 +504,36 @@ pub fn dial_file_service_connection_until(
                 engine.close_all();
                 return Err(FileServiceDialError::ConnectionClosed);
             };
-            let Some(_) = engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
+            let Some(link_generation) =
+                engine.attach_link(claimed_link_generation, frame_reader, frame_writer)
             else {
                 engine.close_all();
                 return Err(FileServiceDialError::ConnectionClosed);
             };
             Ok(FileServiceConnection {
+                _link_address_watch: start_link_address_watch(
+                    local_address,
+                    &engine,
+                    link_generation,
+                ),
                 engine,
                 reached_address,
                 running_call_slots: Arc::new(RunningCallSlots::new()),
+                last_answer_number: Arc::default(),
             })
         }
-        RemoteServerFrame::Refused { message, .. } => {
-            Err(FileServiceDialError::Refused { message })
-        }
-        _ => Err(FileServiceDialError::UnexpectedFrame),
+        refused_answer => Err(
+            match (
+                find_lasting_refusal(&reached_address, &refused_answer),
+                refused_answer,
+            ) {
+                (Some(lasting_refusal), _) => FileServiceDialError::NotAdmitted(lasting_refusal),
+                (None, RemoteServerFrame::Refused { message, .. }) => {
+                    FileServiceDialError::Refused { message }
+                }
+                (None, _) => FileServiceDialError::UnexpectedFrame,
+            },
+        ),
     }
 }
 
@@ -588,13 +648,16 @@ impl FileServiceConnection {
             path_names,
             has_drive_roots,
             None,
+            false,
             Instant::now() + CALL_TIMEOUT_DURATION,
         )
     }
 
     /// Run [`Self::list_folder`] within the caller's deadline. A folder with
     /// more than `maximum_entry_count` entries is refused with
-    /// `TooManyEntries`; `None` lists a folder of every size.
+    /// `TooManyEntries`; `None` lists a folder of every size. With
+    /// `should_include_subfolders`, the answer carries the subfolders too,
+    /// whether or not the folder's parent was listed just before.
     ///
     /// # Errors
     /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
@@ -603,6 +666,7 @@ impl FileServiceConnection {
         path_names: &[String],
         has_drive_roots: bool,
         maximum_entry_count: Option<u64>,
+        should_include_subfolders: bool,
         deadline: Instant,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
         let canonical_path_names = canonical_requested_path(path_names, has_drive_roots)?;
@@ -610,10 +674,39 @@ impl FileServiceConnection {
             &FileServiceCall::ListFolder {
                 path_names: canonical_path_names.clone(),
                 maximum_entry_count,
+                should_include_subfolders,
             },
             deadline,
         )?;
-        read_listing(call_stream, &canonical_path_names)
+        read_listing(call_stream, &self.last_answer_number, &canonical_path_names)
+    }
+
+    /// Read the first [`MAX_SMALL_FILE_BYTE_COUNT`] bytes of each file of
+    /// `folders` with one call. `note_file` gets each file as its answer
+    /// arrives, in the order of the call: the path, and the range answer with the
+    /// bytes, or the refusal. Each read of the call has a separate idle timeout.
+    ///
+    /// # Errors
+    /// [`FileServiceCallError`] for every way the call ends before the answer of
+    /// the last file. `note_file` got each file before that.
+    pub fn read_small_files(
+        &self,
+        folders: &[SmallFilesOfFolder],
+        mut note_file: impl FnMut(&[String], Result<(FileRangeAnswer, &[u8]), FileServiceRefusal>),
+    ) -> Result<(), FileServiceCallError> {
+        let mut call_stream = self.open_call_stream(
+            &FileServiceCall::ReadSmallFiles {
+                folders: folders.to_vec(),
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )?;
+        call_stream.deadline = None;
+        read_small_file_answers(
+            &mut call_stream,
+            &self.last_answer_number,
+            folders,
+            &mut note_file,
+        )
     }
 
     /// Read one byte range of the file at `path_names`, writing the
@@ -664,7 +757,12 @@ impl FileServiceConnection {
             deadline.unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION),
         )?;
         call_stream.deadline = deadline;
-        read_range_answer(&mut call_stream, byte_count, output_writer)
+        read_range_answer(
+            &mut call_stream,
+            &self.last_answer_number,
+            byte_count,
+            output_writer,
+        )
     }
 
     /// Read the contained target names of the link at `path_names`.
@@ -705,7 +803,7 @@ impl FileServiceConnection {
 
     /// Write the file at `path_names` in place: the call record,
     /// then the raw bytes of `written_ranges` in range order, then
-    /// the end of the write direction. Returns the file version
+    /// the end of the write direction. Returns the file's attributes
     /// after the write.
     ///
     /// # Errors
@@ -718,13 +816,14 @@ impl FileServiceConnection {
         file_length_bytes: u64,
         written_ranges: &[WrittenRange],
         range_bytes: &[u8],
-    ) -> Result<String, FileServiceCallError> {
+    ) -> Result<FileServiceAttributes, FileServiceCallError> {
         let mut range_bytes_offset = 0usize;
         self.write_session_file_streamed(
             path_names,
             base_version,
             file_length_bytes,
             written_ranges,
+            EntryTimes::default(),
             |chunk_bytes| {
                 let remaining_byte_count = range_bytes.len().saturating_sub(range_bytes_offset);
                 let fill_byte_count = chunk_bytes.len().min(remaining_byte_count);
@@ -737,6 +836,9 @@ impl FileServiceConnection {
         )
         .map_err(|stream_error| match stream_error {
             FileServiceStreamWriteError::Call(call_error) => call_error,
+            FileServiceStreamWriteError::Undone { refusal, .. } => {
+                FileServiceCallError::Refused(refusal)
+            }
             FileServiceStreamWriteError::BodyRead(body_error) => {
                 if body_error.kind() == io::ErrorKind::UnexpectedEof {
                     FileServiceCallError::MalformedAnswer {
@@ -750,12 +852,14 @@ impl FileServiceConnection {
     }
 
     /// Write the file at `path_names` in place, filling the range
-    /// bytes in chunks through `fill_source`. Returns the file
-    /// version after the write.
+    /// bytes in chunks through `fill_source`, and give it `entry_times`.
+    /// Returns the file's attributes after the write.
     ///
     /// # Errors
     /// [`FileServiceStreamWriteError::Call`] for every way the call
-    /// ends without its answer, and
+    /// ends without its answer,
+    /// [`FileServiceStreamWriteError::Undone`] when the file has a new
+    /// version and its old bytes, and
     /// [`FileServiceStreamWriteError::BodyRead`] when the source
     /// cannot supply the expected bytes.
     pub fn write_session_file_streamed<FillSource>(
@@ -764,8 +868,9 @@ impl FileServiceConnection {
         base_version: &str,
         file_length_bytes: u64,
         written_ranges: &[WrittenRange],
+        entry_times: EntryTimes,
         mut fill_source: FillSource,
-    ) -> Result<String, FileServiceStreamWriteError>
+    ) -> Result<FileServiceAttributes, FileServiceStreamWriteError>
     where
         FillSource: FnMut(&mut [u8]) -> io::Result<usize>,
     {
@@ -786,6 +891,7 @@ impl FileServiceConnection {
                     base_version: base_version.to_string(),
                     file_length_bytes,
                     written_ranges: written_ranges.to_vec(),
+                    entry_times,
                 },
                 Instant::now() + CALL_TIMEOUT_DURATION,
             )
@@ -812,15 +918,20 @@ impl FileServiceConnection {
             sent_byte_count += filled_byte_count as u64;
         }
         let _ = call_stream.socket.shutdown_write();
-        let answer: FileServiceAnswer =
-            read_file_service_record(&mut call_stream).map_err(|read_error| {
-                FileServiceStreamWriteError::Call(call_read_error(&read_error))
-            })?;
+        let answer = read_answer(&mut call_stream, &self.last_answer_number)
+            .map_err(FileServiceStreamWriteError::Call)?;
         match answer {
-            FileServiceAnswer::Saved { new_version } => Ok(new_version),
+            FileServiceAnswer::Saved { attributes } => Ok(attributes),
             FileServiceAnswer::Refused { refusal } => Err(FileServiceStreamWriteError::Call(
                 FileServiceCallError::Refused(refusal),
             )),
+            FileServiceAnswer::SaveUndone {
+                refusal,
+                restored_attributes,
+            } => Err(FileServiceStreamWriteError::Undone {
+                refusal,
+                restored_attributes: Box::new(restored_attributes),
+            }),
             unexpected_answer => Err(FileServiceStreamWriteError::Call(unexpected_answer_error(
                 &unexpected_answer,
             ))),
@@ -844,8 +955,8 @@ impl FileServiceConnection {
         })
     }
 
-    /// Create one folder at `path_names`. Returns the new entry's
-    /// attributes.
+    /// Create one folder at `path_names`. Returns the new folder, by the
+    /// rules of [`FileServiceAnswer::FolderCreated`].
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -854,35 +965,47 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         unix_mode: u32,
-    ) -> Result<FileServiceAttributes, FileServiceCallError> {
-        self.run_attributes_call(&FileServiceCall::CreateFolder {
-            path_names: path_names.to_vec(),
-            unix_mode,
-        })
-    }
-
-    /// Set the permission bits of the entry at `path_names`, by the rules of
-    /// [`FileServiceCall::SetUnixMode`].
-    ///
-    /// # Errors
-    /// [`FileServiceCallError`] for every way the call ends without
-    /// its answer.
-    pub fn set_unix_mode(
-        &self,
-        path_names: &[String],
-        unix_mode: u32,
-    ) -> Result<UnixModeAnswer, FileServiceCallError> {
+    ) -> Result<FolderWatchState, FileServiceCallError> {
         match self.run_simple_call(
-            &FileServiceCall::SetUnixMode {
+            &FileServiceCall::CreateFolder {
                 path_names: path_names.to_vec(),
                 unix_mode,
             },
             Instant::now() + CALL_TIMEOUT_DURATION,
         )? {
-            FileServiceAnswer::UnixModeSet {
+            FileServiceAnswer::FolderCreated { folder } => Ok(folder),
+            unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
+        }
+    }
+
+    /// Set the permission bits, the times, or both of the entry at
+    /// `path_names`, by the rules of [`FileServiceCall::SetAttributes`]. With
+    /// `known_version`, another entry than the one of that version answers
+    /// [`FileServiceRefusal::Changed`].
+    ///
+    /// # Errors
+    /// [`FileServiceCallError`] for every way the call ends without
+    /// its answer.
+    pub fn set_attributes(
+        &self,
+        path_names: &[String],
+        known_version: Option<&str>,
+        unix_mode: Option<u32>,
+        entry_times: EntryTimes,
+    ) -> Result<AttributesSetAnswer, FileServiceCallError> {
+        match self.run_simple_call(
+            &FileServiceCall::SetAttributes {
+                path_names: path_names.to_vec(),
+                known_version: known_version.map(|version| version.to_string()),
+                unix_mode,
+                entry_times,
+            },
+            Instant::now() + CALL_TIMEOUT_DURATION,
+        )? {
+            FileServiceAnswer::AttributesSet {
                 attributes,
                 replaced_version,
-            } => Ok(UnixModeAnswer {
+            } => Ok(AttributesSetAnswer {
                 attributes,
                 replaced_version,
             }),
@@ -908,7 +1031,7 @@ impl FileServiceConnection {
     }
 
     /// Delete the entry at `path_names`, which must still stand at
-    /// `deleted_version`.
+    /// `deleted_version`. `None` deletes an empty folder at any version.
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -916,12 +1039,12 @@ impl FileServiceConnection {
     pub fn delete_entry(
         &self,
         path_names: &[String],
-        deleted_version: &str,
+        deleted_version: Option<&str>,
     ) -> Result<(), FileServiceCallError> {
         match self.run_simple_call(
             &FileServiceCall::Delete {
                 path_names: path_names.to_vec(),
-                deleted_version: deleted_version.to_string(),
+                deleted_version: deleted_version.map(|version| version.to_string()),
             },
             Instant::now() + CALL_TIMEOUT_DURATION,
         )? {
@@ -931,7 +1054,9 @@ impl FileServiceConnection {
     }
 
     /// Rename the entry at `from_path_names` to `to_path_names`.
-    /// `replaced_version` is `None` to refuse a standing destination.
+    /// `replaced_version` is `None` to refuse a standing destination. With
+    /// `source_identity_key`, another entry at `from_path_names` answers
+    /// `Changed`.
     /// Returns the destination entry's attributes.
     ///
     /// # Errors
@@ -942,11 +1067,13 @@ impl FileServiceConnection {
         from_path_names: &[String],
         to_path_names: &[String],
         replaced_version: Option<&str>,
+        source_identity_key: Option<&str>,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
         self.run_attributes_call(&FileServiceCall::Rename {
             from_path_names: from_path_names.to_vec(),
             to_path_names: to_path_names.to_vec(),
             replaced_version: replaced_version.map(|version| version.to_string()),
+            source_identity_key: source_identity_key.map(|identity_key| identity_key.to_string()),
         })
     }
 
@@ -973,6 +1100,13 @@ impl FileServiceConnection {
             }
         }
         Ok(client_end_socket)
+    }
+
+    /// The highest answer number that this connection read. It rises before the
+    /// call of the answer returns. 0 before the first answer.
+    #[must_use]
+    pub fn share_last_answer_number(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.last_answer_number)
     }
 
     /// The stream engine of this connection.
@@ -1003,8 +1137,7 @@ impl FileServiceConnection {
         deadline: Instant,
     ) -> Result<FileServiceAnswer, FileServiceCallError> {
         let mut call_stream = self.open_call_stream(call, deadline)?;
-        let answer: FileServiceAnswer = read_file_service_record(&mut call_stream)
-            .map_err(|read_error| call_read_error(&read_error))?;
+        let answer = read_answer(&mut call_stream, &self.last_answer_number)?;
         match answer {
             FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
             other_answer => Ok(other_answer),
@@ -1084,13 +1217,26 @@ fn malformed_answer(detail: &str) -> FileServiceCallError {
     }
 }
 
+/// Read one answer record, and raise `last_answer_number` to its number.
+fn read_answer(
+    reader: &mut impl Read,
+    last_answer_number: &AtomicU64,
+) -> Result<FileServiceAnswer, FileServiceCallError> {
+    let NumberedAnswer {
+        answer_number,
+        answer,
+    } = read_file_service_record(reader).map_err(|read_error| call_read_error(&read_error))?;
+    last_answer_number.fetch_max(answer_number, Ordering::SeqCst);
+    Ok(answer)
+}
+
 fn read_range_answer(
     call_stream: &mut impl Read,
+    last_answer_number: &AtomicU64,
     byte_count: u64,
     output_writer: &mut dyn Write,
 ) -> Result<FileRangeAnswer, FileServiceCallError> {
-    let head_answer: FileServiceAnswer =
-        read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
+    let head_answer = read_answer(call_stream, last_answer_number)?;
     let (head_file_version, announced_byte_count) = match head_answer {
         FileServiceAnswer::RangeHead {
             file_version,
@@ -1121,8 +1267,7 @@ fn read_range_answer(
             .map_err(|_| FileServiceCallError::ConnectionEnded)?;
         remaining_byte_count -= read_byte_count as u64;
     }
-    let trailer_answer: FileServiceAnswer =
-        read_file_service_record(call_stream).map_err(|read_error| call_read_error(&read_error))?;
+    let trailer_answer = read_answer(call_stream, last_answer_number)?;
     match trailer_answer {
         FileServiceAnswer::RangeTrailer {
             file_byte_count, ..
@@ -1137,8 +1282,42 @@ fn read_range_answer(
             trailer_file_version: file_version,
             byte_count_read: file_byte_count,
         }),
+        FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
         unexpected_answer => Err(unexpected_answer_error(&unexpected_answer)),
     }
+}
+
+/// Read the range answer of each file of `folders`, and hand it to `note_file`.
+///
+/// # Errors
+/// [`FileServiceCallError`] for every way the call ends before the answer of the
+/// last file.
+fn read_small_file_answers(
+    call_stream: &mut impl Read,
+    last_answer_number: &AtomicU64,
+    folders: &[SmallFilesOfFolder],
+    note_file: &mut impl FnMut(&[String], Result<(FileRangeAnswer, &[u8]), FileServiceRefusal>),
+) -> Result<(), FileServiceCallError> {
+    let mut file_bytes = Vec::new();
+    for folder in folders {
+        let mut path_names = folder.folder_path_names.clone();
+        for file_name in &folder.file_names {
+            path_names.push(file_name.clone());
+            file_bytes.clear();
+            match read_range_answer(
+                call_stream,
+                last_answer_number,
+                MAX_SMALL_FILE_BYTE_COUNT,
+                &mut file_bytes,
+            ) {
+                Ok(range_answer) => note_file(&path_names, Ok((range_answer, &file_bytes))),
+                Err(FileServiceCallError::Refused(refusal)) => note_file(&path_names, Err(refusal)),
+                Err(call_error) => return Err(call_error),
+            }
+            path_names.pop();
+        }
+    }
+    Ok(())
 }
 
 fn canonical_requested_path(
@@ -1198,6 +1377,7 @@ fn build_entry_state_answer(
 
 fn read_listing(
     mut reader: impl Read,
+    last_answer_number: &AtomicU64,
     requested_path: &[String],
 ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
     let mut listed_folders = Vec::new();
@@ -1208,8 +1388,7 @@ fn read_listing(
     let mut pending_names = Vec::new();
     let mut remaining_subfolder_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
     loop {
-        let answer: FileServiceAnswer = read_file_service_record(&mut reader)
-            .map_err(|read_error| call_read_error(&read_error))?;
+        let answer = read_answer(&mut reader, last_answer_number)?;
         match answer {
             FileServiceAnswer::FolderEntries {
                 folder_path_names,
@@ -1302,8 +1481,10 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
         FileServiceAnswer::RangeHead { .. } => "RangeHead",
         FileServiceAnswer::RangeTrailer { .. } => "RangeTrailer",
         FileServiceAnswer::LinkTarget { .. } => "LinkTarget",
-        FileServiceAnswer::UnixModeSet { .. } => "UnixModeSet",
+        FileServiceAnswer::AttributesSet { .. } => "AttributesSet",
         FileServiceAnswer::Saved { .. } => "Saved",
+        FileServiceAnswer::FolderCreated { .. } => "FolderCreated",
+        FileServiceAnswer::SaveUndone { .. } => "SaveUndone",
         FileServiceAnswer::Deleted => "Deleted",
         FileServiceAnswer::Refused { .. } => "Refused",
     };

@@ -114,6 +114,15 @@ pub enum NotificationSubject {
         /// The number the session gave the request.
         clipboard_read_request_id: u64,
     },
+    /// A forward that a pane asked this viewer to carry, and that the viewer
+    /// has not answered. Only a viewer's own queue holds it.
+    ForwardStartRequest {
+        /// The number the session gave the request.
+        forward_start_request_id: u64,
+        /// Whether the question offers `Always`: the forward connects to a TCP
+        /// port of the viewer's side.
+        can_remember_target: bool,
+    },
     /// The question whether the server of this viewer's attachment may act on
     /// the viewer's machine, not answered yet. Only a viewer's own queue holds
     /// it.
@@ -136,6 +145,8 @@ pub enum NotificationSubject {
 pub enum WaitingEditQuestion {
     /// Whether to send the edit.
     SendEdit,
+    /// Whether to delete the server's file, which is deleted on this machine.
+    SendDeletion,
     /// Which file wins: the server's file changed since the edit started.
     ReplaceChangedFile {
         /// The name of the server that the answers show.
@@ -209,8 +220,8 @@ pub struct NotificationEntry {
     /// What the entry reports on: `Client` for a join or leave notice,
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
     /// download this viewer has not answered, `OpenRequest`,
-    /// `ViewerSocketRequest`, `ClipboardReadRequest`, `RemoteActionRequest`,
-    /// `ClickedFile` or `WaitingEdit` for another question this viewer has not
+    /// `ViewerSocketRequest`, `ClipboardReadRequest`, `ForwardStartRequest`,
+    /// `RemoteActionRequest`, `ClickedFile` or `WaitingEdit` for another question this viewer has not
     /// answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
@@ -229,6 +240,7 @@ impl NotificationEntry {
                 | NotificationSubject::OpenRequest { .. }
                 | NotificationSubject::ViewerSocketRequest { .. }
                 | NotificationSubject::ClipboardReadRequest { .. }
+                | NotificationSubject::ForwardStartRequest { .. }
                 | NotificationSubject::RemoteActionRequest
                 | NotificationSubject::ClickedFile
                 | NotificationSubject::WaitingEdit { .. },

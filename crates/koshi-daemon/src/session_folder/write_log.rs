@@ -7,7 +7,11 @@
 //! inline. `T` holds a little-endian new file length (`u64`). `S` holds
 //! a little-endian new file length, a cleared range start (`u64`), and
 //! a cleared range length (`u64`). `Z` holds a cleared range start and
-//! length (`u64`). `C` holds a little-endian commit start offset
+//! length (`u64`). `M` holds an access time and a modification time that an
+//! app set, each as one kind byte (0 for no time, 1 for the time of the save, 2
+//! for a stored time) and a little-endian nanosecond count since the Unix epoch
+//! (`i64`). Each later `W`, `T`, `S` or `Z` record ends the modification time
+//! of an earlier `M` record. `C` holds a little-endian commit start offset
 //! (`u64`) and a little-endian CRC-32 (`u32`) of the log bytes from the
 //! commit start offset up to the first byte of this `C` record. Each
 //! commit ends with one `C` record.
@@ -41,17 +45,21 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use koshi_ipc::file_service::WrittenRange;
+use koshi_ipc::file_service::{EntryTime, EntryTimes, WrittenRange};
+use koshi_storage::disk_sync::{sync_file, SyncStrength};
 
 const WRITE_RECORD_KIND: u8 = b'W';
 const TRUNCATE_RECORD_KIND: u8 = b'T';
 const SHRINK_RECORD_KIND: u8 = b'S';
 const ZERO_RECORD_KIND: u8 = b'Z';
+const TIMES_RECORD_KIND: u8 = b'M';
 const COMMIT_RECORD_KIND: u8 = b'C';
 const WRITE_RECORD_HEADER_BYTE_COUNT: u64 = 1 + 8 + 4;
 const TRUNCATE_RECORD_BYTE_COUNT: u64 = 1 + 8;
 const SHRINK_RECORD_BYTE_COUNT: u64 = 1 + 8 + 8 + 8;
 const ZERO_RECORD_BYTE_COUNT: u64 = 1 + 8 + 8;
+const ENTRY_TIME_BYTE_COUNT: usize = 1 + 8;
+const TIMES_RECORD_BYTE_COUNT: u64 = 1 + 2 * ENTRY_TIME_BYTE_COUNT as u64;
 const COMMIT_RECORD_BYTE_COUNT: u64 = 1 + 8 + 4;
 const COPY_CHUNK_BYTE_COUNT: usize = 64 * 1024;
 
@@ -70,10 +78,11 @@ pub(crate) struct SnapshotRange {
 /// The dirty ranges of one write log, without their bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogSnapshot {
-    /// The resulting file length after every record in the log.
-    pub(crate) file_length_bytes: u64,
     /// The dirty ranges, in offset order without overlaps.
     pub(crate) ranges: Vec<SnapshotRange>,
+    /// The times that apps set. The modification time is `None` when a write
+    /// followed it.
+    pub(crate) entry_times: EntryTimes,
 }
 
 /// Combine adjacent file offsets. The source records keep their own log offsets.
@@ -125,6 +134,21 @@ impl LogSnapshot {
         merge_file_ranges(&self.ranges)
     }
 
+    /// Whether a dirty byte stands in
+    /// `[start_offset_byte_count, end_offset_byte_count)` of the file.
+    pub(crate) fn has_bytes_between(
+        &self,
+        start_offset_byte_count: u64,
+        end_offset_byte_count: u64,
+    ) -> bool {
+        let first_range_index = self.ranges.partition_point(|range| {
+            range.start_offset_byte_count + range.byte_count <= start_offset_byte_count
+        });
+        self.ranges
+            .get(first_range_index)
+            .is_some_and(|range| range.start_offset_byte_count < end_offset_byte_count)
+    }
+
     /// Copy the dirty bytes that intersect `output_slice`, whose first byte
     /// stands at `start_offset_byte_count`, from `data_file` into it.
     pub(crate) fn overlay_into(
@@ -143,7 +167,7 @@ impl LogSnapshot {
         )
     }
 
-    /// Copy every dirty range into `target` in bounded chunks.
+    /// Copy every dirty range into `target` in bounded chunks, then the times.
     pub(crate) fn copy_into_write_log(
         &self,
         source_data_file: &File,
@@ -172,7 +196,7 @@ impl LogSnapshot {
                 }
             }
         }
-        Ok(())
+        target.append_times(self.entry_times, target_folder_path)
     }
 
     #[cfg(test)]
@@ -303,6 +327,8 @@ enum StagedRecord {
         extent: SnapshotRange,
         new_file_length_bytes: u64,
     },
+    /// An `M` record sets times.
+    Times { entry_times: EntryTimes },
 }
 
 /// The replay state of one write log.
@@ -311,6 +337,7 @@ struct ReplayState {
     extents: Vec<SnapshotRange>,
     file_length_bytes: u64,
     has_truncate: bool,
+    entry_times: EntryTimes,
 }
 
 impl ReplayState {
@@ -319,11 +346,16 @@ impl ReplayState {
             extents: Vec::new(),
             file_length_bytes: 0,
             has_truncate: false,
+            entry_times: EntryTimes::default(),
         }
     }
 
     fn apply_record(&mut self, record: StagedRecord) {
+        if !matches!(record, StagedRecord::Times { .. }) {
+            self.entry_times.modified_time = None;
+        }
         match record {
+            StagedRecord::Times { entry_times } => self.entry_times.apply_later_times(entry_times),
             StagedRecord::Write {
                 extent,
                 new_file_length_bytes,
@@ -385,9 +417,7 @@ enum ReplayEnd {
 
 /// The result of replaying one write log up to `file_byte_count`.
 struct ReplayResult {
-    extents: Vec<SnapshotRange>,
-    file_length_bytes: u64,
-    has_truncate: bool,
+    replay_state: ReplayState,
     end: ReplayEnd,
 }
 
@@ -400,6 +430,7 @@ pub(crate) struct WriteLog {
     file_length_bytes: u64,
     has_truncate: bool,
     extents: Vec<SnapshotRange>,
+    entry_times: EntryTimes,
     commit_hasher: crc32fast::Hasher,
 }
 
@@ -421,6 +452,7 @@ impl WriteLog {
             file_length_bytes: 0,
             has_truncate: false,
             extents: Vec::new(),
+            entry_times: EntryTimes::default(),
             commit_hasher: crc32fast::Hasher::new(),
         })
     }
@@ -473,9 +505,10 @@ impl WriteLog {
             data_file,
             data_file_path,
             log_end_offset,
-            file_length_bytes: replay.file_length_bytes,
-            has_truncate: replay.has_truncate,
-            extents: replay.extents,
+            file_length_bytes: replay.replay_state.file_length_bytes,
+            has_truncate: replay.replay_state.has_truncate,
+            extents: replay.replay_state.extents,
+            entry_times: replay.replay_state.entry_times,
             commit_hasher: crc32fast::Hasher::new(),
         })
     }
@@ -494,7 +527,8 @@ impl WriteLog {
     }
 
     /// Commit one complete edit. The edit writes its records, then this
-    /// method appends one `C` record, syncs the file, and runs
+    /// method appends one `C` record, syncs the file as
+    /// [`SyncStrength::Ordered`] says, and runs
     /// `publish`. An edit that writes no record runs `publish` alone.
     /// Any failed append, sync, or publish cuts the file to
     /// `previous_end` and rebuilds the state from the committed bytes.
@@ -527,7 +561,7 @@ impl WriteLog {
             self.rollback_to(previous_end)?;
             return Err(commit_error);
         }
-        if let Err(sync_error) = self.data_file.sync_all() {
+        if let Err(sync_error) = sync_file(&self.data_file, SyncStrength::Ordered) {
             let sync_error = WriteLogError::from(sync_error);
             self.rollback_to(previous_end)?;
             return Err(sync_error);
@@ -551,9 +585,10 @@ impl WriteLog {
                 "the write log rollback range is not fully committed",
             ));
         }
-        self.extents = replay.extents;
-        self.file_length_bytes = replay.file_length_bytes;
-        self.has_truncate = replay.has_truncate;
+        self.extents = replay.replay_state.extents;
+        self.file_length_bytes = replay.replay_state.file_length_bytes;
+        self.has_truncate = replay.replay_state.has_truncate;
+        self.entry_times = replay.replay_state.entry_times;
         self.log_end_offset = previous_end;
         self.commit_hasher = crc32fast::Hasher::new();
         self.data_file.sync_all()?;
@@ -605,9 +640,38 @@ impl WriteLog {
             ranges.push(extent.clone());
         }
         LogSnapshot {
-            file_length_bytes: self.file_length_bytes,
             ranges,
+            entry_times: self.entry_times,
         }
+    }
+
+    /// The times that apps set. The modification time is `None` when a write
+    /// followed it.
+    pub(crate) fn get_entry_times(&self) -> EntryTimes {
+        self.entry_times
+    }
+
+    /// Whether the log holds no record.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.log_end_offset == 0
+    }
+
+    /// The modification time that the edits of the log give the file, in
+    /// nanoseconds since the Unix epoch: the time that an app set, or else the
+    /// time of the last record. `None` when the log changes neither the bytes
+    /// nor that time, or when the log file cannot be read.
+    pub(crate) fn find_modified_time(&self) -> Option<i64> {
+        if let Some(EntryTime::UnixNanoseconds(unix_nanoseconds)) = self.entry_times.modified_time {
+            return Some(unix_nanoseconds);
+        }
+        let has_changed_time = self.has_truncate
+            || !self.extents.is_empty()
+            || self.entry_times.modified_time.is_some();
+        if !has_changed_time {
+            return None;
+        }
+        let modified_time = self.data_file.metadata().ok()?.modified().ok()?;
+        Some(compute_unix_nanoseconds(modified_time))
     }
 
     /// A second handle to the log file for readers that hold a
@@ -766,6 +830,7 @@ impl LogCommit<'_> {
             streamed_byte_count += record_byte_count;
         }
         self.log.file_length_bytes = self.log.file_length_bytes.max(written_end);
+        self.log.entry_times.modified_time = None;
         Ok(())
     }
 
@@ -800,6 +865,32 @@ impl LogCommit<'_> {
             },
         );
         self.log.file_length_bytes = self.log.file_length_bytes.max(end_offset_byte_count);
+        self.log.entry_times.modified_time = None;
+        Ok(())
+    }
+
+    /// Append the times that `entry_times` holds. Empty times append nothing.
+    pub(crate) fn append_times(
+        &mut self,
+        entry_times: EntryTimes,
+        log_folder_path: &Path,
+    ) -> Result<(), WriteLogError> {
+        if entry_times.is_empty() {
+            return Ok(());
+        }
+        check_free_space(log_folder_path, TIMES_RECORD_BYTE_COUNT)?;
+        let mut record = vec![TIMES_RECORD_KIND];
+        for entry_time in [entry_times.accessed_time, entry_times.modified_time] {
+            let (kind_byte, unix_nanoseconds) = match entry_time {
+                None => (0, 0),
+                Some(EntryTime::Now) => (1, 0),
+                Some(EntryTime::UnixNanoseconds(unix_nanoseconds)) => (2, unix_nanoseconds),
+            };
+            record.push(kind_byte);
+            record.extend_from_slice(&unix_nanoseconds.to_le_bytes());
+        }
+        self.log.write_record_bytes(&record)?;
+        self.log.entry_times.apply_later_times(entry_times);
         Ok(())
     }
 
@@ -840,6 +931,7 @@ impl LogCommit<'_> {
             &mut self.log.file_length_bytes,
             new_length_bytes,
         );
+        self.log.entry_times.modified_time = None;
         Ok(())
     }
 }
@@ -848,11 +940,8 @@ impl LogCommit<'_> {
 /// the commits the walk accepts.
 fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<ReplayResult> {
     if file_byte_count == 0 {
-        let empty_state = ReplayState::new();
         return Ok(ReplayResult {
-            extents: empty_state.extents,
-            file_length_bytes: empty_state.file_length_bytes,
-            has_truncate: empty_state.has_truncate,
+            replay_state: ReplayState::new(),
             end: ReplayEnd::Committed,
         });
     }
@@ -977,6 +1066,34 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                 });
                 cursor = record_end;
             }
+            TIMES_RECORD_KIND => {
+                let Some(record_end) = cursor.checked_add(TIMES_RECORD_BYTE_COUNT) else {
+                    has_stopped_early = true;
+                    break;
+                };
+                if file_byte_count < record_end {
+                    has_stopped_early = true;
+                    break;
+                }
+                let mut payload = [0u8; 2 * ENTRY_TIME_BYTE_COUNT];
+                file_read_exact_at(data_file, cursor + 1, &mut payload)?;
+                let (accessed_time_bytes, modified_time_bytes) =
+                    payload.split_at(ENTRY_TIME_BYTE_COUNT);
+                let (Some(accessed_time), Some(modified_time)) = (
+                    parse_entry_time(accessed_time_bytes),
+                    parse_entry_time(modified_time_bytes),
+                ) else {
+                    has_stopped_early = true;
+                    break;
+                };
+                pending_records.push(StagedRecord::Times {
+                    entry_times: EntryTimes {
+                        accessed_time,
+                        modified_time,
+                    },
+                });
+                cursor = record_end;
+            }
             COMMIT_RECORD_KIND => {
                 let Some(record_end) = cursor.checked_add(COMMIT_RECORD_BYTE_COUNT) else {
                     has_stopped_early = true;
@@ -1012,9 +1129,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
                         ReplayEnd::DamagedBeforeLastCommit
                     };
                     return Ok(ReplayResult {
-                        extents: applied_state.extents,
-                        file_length_bytes: applied_state.file_length_bytes,
-                        has_truncate: applied_state.has_truncate,
+                        replay_state: applied_state,
                         end,
                     });
                 }
@@ -1049,9 +1164,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
             applied_state.apply_record(record);
         }
         return Ok(ReplayResult {
-            extents: applied_state.extents,
-            file_length_bytes: applied_state.file_length_bytes,
-            has_truncate: applied_state.has_truncate,
+            replay_state: applied_state,
             end: ReplayEnd::Committed,
         });
     }
@@ -1085,9 +1198,7 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
     };
     if has_intact_tail_commit {
         return Ok(ReplayResult {
-            extents: applied_state.extents,
-            file_length_bytes: applied_state.file_length_bytes,
-            has_truncate: applied_state.has_truncate,
+            replay_state: applied_state,
             end: ReplayEnd::DamagedBeforeLastCommit,
         });
     }
@@ -1097,13 +1208,35 @@ fn replay_write_log(data_file: &File, file_byte_count: u64) -> io::Result<Replay
         }
     }
     Ok(ReplayResult {
-        extents: applied_state.extents,
-        file_length_bytes: applied_state.file_length_bytes,
-        has_truncate: applied_state.has_truncate,
+        replay_state: applied_state,
         end: ReplayEnd::UnfinishedTail {
             cut_to_byte_count: committed_end_byte_count,
         },
     })
+}
+
+/// The time that `entry_time_bytes` of an `M` record holds, or `None` for an
+/// unknown kind byte.
+fn parse_entry_time(entry_time_bytes: &[u8]) -> Option<Option<EntryTime>> {
+    let (kind_byte, count_bytes) = entry_time_bytes.split_first()?;
+    match kind_byte {
+        0 => Some(None),
+        1 => Some(Some(EntryTime::Now)),
+        2 => Some(Some(EntryTime::UnixNanoseconds(i64::from_le_bytes(
+            count_bytes.try_into().ok()?,
+        )))),
+        _ => None,
+    }
+}
+
+/// `system_time` as nanoseconds since the Unix epoch, negative before it. A
+/// time outside `i64` gives the nearest count in it.
+pub(crate) fn compute_unix_nanoseconds(system_time: std::time::SystemTime) -> i64 {
+    match system_time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
+        Err(before_epoch) => i64::try_from(before_epoch.duration().as_nanos())
+            .map_or(i64::MIN, |nanoseconds| -nanoseconds),
+    }
 }
 
 /// Compute the CRC-32 of `data_file` bytes in

@@ -142,6 +142,66 @@ fn an_own_post_of_several_repeats_merges_them_all_and_shows_one_toast() {
 }
 
 #[test]
+fn a_replacing_post_takes_the_place_the_toast_and_the_selection_of_the_replaced_entry() {
+    let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
+    notification_history.post_core_entry(
+        NotificationSeverity::Info,
+        "older",
+        NonZeroU32::MIN,
+        compute_time_after_unix_epoch(1),
+        false,
+    );
+    let post_replacing = |notification_history: &mut NotificationHistory,
+                          replaced_notification_id: Option<NotificationId>,
+                          text: &str,
+                          should_show_toasts: bool| {
+        notification_history.post_replacing_core_entry(
+            replaced_notification_id,
+            NotificationSeverity::Info,
+            text,
+            compute_time_after_unix_epoch(2),
+            should_show_toasts,
+        )
+    };
+    let unread_entry_count = notification_history.get_unread_entry_count();
+    let first_id = post_replacing(&mut notification_history, None, "first", true);
+    let second_id = post_replacing(&mut notification_history, Some(first_id), "second", false);
+    assert_eq!(
+        list_merged_texts(&notification_history),
+        vec!["older".to_string(), "second".to_string()]
+    );
+    assert_eq!(
+        notification_history.get_unread_entry_count(),
+        unread_entry_count + 1
+    );
+    let newest_entry = get_newest_entry(&notification_history);
+    assert_eq!(newest_entry.notification_id, second_id);
+    assert_eq!(
+        find_shown_toast_content(&notification_history),
+        Some((NotificationToastContent::Entry(&newest_entry), 1000)),
+        "the toast of the first entry shows the second one"
+    );
+
+    notification_history.open_notification_center(true);
+    notification_history.select_entry(second_id);
+    let third_id = post_replacing(&mut notification_history, Some(second_id), "third", false);
+    assert_eq!(
+        find_selected_text(&notification_history),
+        Some("third".to_string())
+    );
+
+    notification_history.clear_merged_entries();
+    let fourth_id = post_replacing(&mut notification_history, Some(third_id), "fourth", false);
+    let repeated_id = post_replacing(&mut notification_history, Some(fourth_id), "fourth", false);
+    assert_eq!(repeated_id, fourth_id);
+    assert_eq!(
+        list_merged_texts_with_repeat_counts(&notification_history),
+        vec![("fourth".to_string(), 2)],
+        "a cleared entry replaces nothing, and an equal text merges"
+    );
+}
+
+#[test]
 fn dropped_entries_add_to_the_dropped_count_and_none_changes_nothing() {
     let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
     let revision_before = notification_history.get_revision();

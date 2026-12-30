@@ -55,7 +55,6 @@ use koshi_layout::solver::StackHeader;
 use koshi_terminal::style::{Color as CellColor, HyperlinkId, Style as CellStyle, UnderlineStyle};
 
 use self::hyperlink::{format_hyperlink_symbol_prefix, split_linked_cell_symbol};
-use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardLayout};
 use crate::floating_pane_tray::{find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout};
 use crate::hit_test::{compute_tabline_area, compute_tiled_pane_top_border};
 use crate::images::{
@@ -69,11 +68,12 @@ use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout, NotificationToastLayout, NotificationView,
 };
+use crate::prompt_card::{find_prompt_card_layout, PromptCardLayout};
 use crate::region::{LinkTag, StatuslineInputs};
 use crate::snapshot::{
-    CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot, PaneHyperlink,
-    PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting, RenderSnapshot,
-    SessionSnapshot, ViewerChrome,
+    CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot, LinkedTag,
+    PaneHyperlink, PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting,
+    RenderSnapshot, SessionSnapshot, ViewerChrome,
 };
 use crate::statusline_hints::draw_statusline;
 use crate::theme::{ClientColor, Theme};
@@ -88,7 +88,6 @@ const FULLSCREEN_TAG_TEXT: &str = " [fullscreen] ";
 
 mod client_chip;
 mod client_chip_tooltip;
-mod file_upload_card;
 mod floating;
 mod floating_pane_tray;
 pub mod hyperlink;
@@ -97,11 +96,11 @@ mod notification;
 mod pane_chip;
 mod peer_cursor_marker;
 mod placement;
+mod prompt_card;
 mod tooltip;
 
 use client_chip::draw_client_chip_group;
 pub use client_chip_tooltip::{ClientChipHover, ClientChipHoverTarget};
-use file_upload_card::draw_file_upload_card;
 use floating::{clear_overlay_area, draw_floating_pane};
 pub(crate) use floating::{list_placed_floating_panes, PlacedFloatingPane};
 use floating_pane_tray::draw_floating_pane_tray;
@@ -113,6 +112,7 @@ pub use peer_cursor_marker::FramePeerCursorMarkers;
 pub(crate) use peer_cursor_marker::PeerCursorMarker;
 use peer_cursor_marker::{draw_peer_cursor_markers, list_frame_peer_cursor_markers};
 use placement::draw_pane_placement_presentation;
+use prompt_card::draw_prompt_card;
 use tooltip::{draw_tooltip, solve_tooltip};
 pub use tooltip::{find_tooltip_hover, ChromeButton, ChromeButtonHover, Tooltip, TooltipHover};
 
@@ -194,9 +194,9 @@ pub struct FrameGeometry<'a> {
     /// The viewer's toast ([`find_drawn_notification_toast_layout`]). `None`
     /// while no toast shows or the frame draws none of its cells.
     pub(crate) notification_toast_layout: Option<NotificationToastLayout>,
-    /// The viewer's file upload card ([`find_file_upload_card_layout`]).
+    /// The viewer's prompt card ([`find_prompt_card_layout`]).
     /// `None` while no card shows or the pane area has no room for it.
-    pub(crate) file_upload_card_layout: Option<FileUploadCardLayout>,
+    pub(crate) prompt_card_layout: Option<PromptCardLayout>,
     /// The viewer's open keybinding hint popup
     /// ([`find_keybinding_hint_popup_layout`]). `None` while the popup is
     /// closed or the viewport has no room for it.
@@ -320,7 +320,7 @@ impl<'a> FrameGeometry<'a> {
     /// order: the cells the notification center covers
     /// ([`NotificationCenterLayout::drawn_rect`]), the open tray's box, the
     /// cells the toast covers ([`NotificationToastLayout::drawn_rect`]), the
-    /// file upload card's box, the keybinding hint popup's box, and the
+    /// prompt card's box, the keybinding hint popup's box, and the
     /// tooltip's box. Each one is listed
     /// only while it is drawn.
     pub(crate) fn list_overlay_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
@@ -335,7 +335,7 @@ impl<'a> FrameGeometry<'a> {
         .into_iter()
         .flatten()
         .chain(
-            self.file_upload_card_layout
+            self.prompt_card_layout
                 .as_ref()
                 .map(|card_layout| card_layout.card_rect),
         )
@@ -455,9 +455,9 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         notification_toast_layout: find_drawn_notification_toast_layout(
             painted_frame_layout.clone(),
         ),
-        file_upload_card_layout: viewer_chrome.file_upload_card.and_then(|file_upload_card| {
-            find_file_upload_card_layout(
-                file_upload_card,
+        prompt_card_layout: viewer_chrome.prompt_card.and_then(|prompt_card| {
+            find_prompt_card_layout(
+                prompt_card,
                 compute_pane_area(committed_regions, viewport_area),
             )
         }),
@@ -659,10 +659,10 @@ fn find_placement_hover_tint(
 ///     `frame_geometry`'s `notification_toast_layout`, while
 ///     `notification_view.shown_toast` is `Some` and the toast has a drawn
 ///     cell.
-/// 11. Draws the viewer's file upload card over every cell drawn before it,
-///     at `frame_geometry`'s `file_upload_card_layout`, while
-///     `viewer_chrome.file_upload_card` is `Some`, the card fits, and
-///     `file_upload_card_text` is `Some`. It shows `file_upload_card_text`.
+/// 11. Draws the viewer's prompt card over every cell drawn before it,
+///     at `frame_geometry`'s `prompt_card_layout`, while
+///     `viewer_chrome.prompt_card` is `Some`, the card fits, and
+///     `prompt_card_text` is `Some`. It shows `prompt_card_text`.
 /// 12. Draws the tabline in the first committed region, over that margin, with
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
@@ -728,7 +728,7 @@ pub fn render_frame(
     placement_target: Option<&TiledPlacementTarget>,
     notification_view: NotificationView<'_>,
     keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
-    file_upload_card_text: Option<&str>,
+    prompt_card_text: Option<&str>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -924,15 +924,15 @@ pub fn render_frame(
         );
     }
 
-    // The file upload card draws over the toast and every pane.
-    if let (Some(file_upload_card), Some(card_layout), Some(card_text)) = (
-        viewer_chrome.file_upload_card,
-        &frame_geometry.file_upload_card_layout,
-        file_upload_card_text,
+    // The prompt card draws over the toast and every pane.
+    if let (Some(prompt_card), Some(card_layout), Some(card_text)) = (
+        viewer_chrome.prompt_card,
+        &frame_geometry.prompt_card_layout,
+        prompt_card_text,
     ) {
-        draw_file_upload_card(
+        draw_prompt_card(
             card_layout,
-            file_upload_card,
+            prompt_card,
             card_text,
             theme,
             drawn_rows,
@@ -944,9 +944,8 @@ pub fn render_frame(
     if let Some(tabline_rect) = find_region_area(committed_regions, 0, viewport_area)
         .filter(|tabline_rect| drawn_rows.is_area_drawn(*tabline_rect))
     {
-        let tabline_inputs = render_snapshot
-            .build_frame_layout(viewer_chrome.clone())
-            .get_tabline_inputs();
+        let frame_layout = render_snapshot.build_frame_layout(viewer_chrome.clone());
+        let tabline_inputs = frame_layout.get_tabline_inputs();
         draw_tabline(
             tabline_inputs,
             frame_geometry
@@ -2286,7 +2285,8 @@ pub(super) fn compute_stack_header_indicator_start_column(
 /// `LinkTag::Reconnecting(Reconnecting { attempt: 4, retry_in_seconds: Some(8) })`,
 /// `RECONNECTING (attempt 4, dialing)` from a
 /// `LinkTag::Reconnecting(Reconnecting { attempt: 4, retry_in_seconds: None })`,
-/// and `RECONNECTED` from `LinkTag::Reconnected`, the `lock_mode` layer
+/// `RECONNECTED` from `LinkedTag::Reconnected`, and `no answer for 5s` from
+/// `LinkedTag::NoAnswer { waited_seconds: 5 }`, the `lock_mode` layer
 /// contributes at most one tag (nothing when `Normal`), and mouse-selection mode adds
 /// `SELECT`. So that same client, locked and grabbing the mouse, reads
 /// `RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT`, and a plain one
@@ -2306,7 +2306,10 @@ fn build_mode_tags(
             attempt,
             retry_in_seconds: None,
         }) => format!("RECONNECTING (attempt {attempt}, dialing)"),
-        LinkTag::Reconnected => "RECONNECTED".to_string(),
+        LinkTag::Linked(LinkedTag::Reconnected) => "RECONNECTED".to_string(),
+        LinkTag::Linked(LinkedTag::NoAnswer { waited_seconds }) => {
+            format!("no answer for {waited_seconds}s")
+        }
     });
     let mut mode_tag_labels: Vec<&str> = Vec::new();
     if let Some(mode_tag) = link_tag_label.as_deref() {
@@ -2338,6 +2341,7 @@ fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
         LockMode::NotificationCenter => Some("NOTIFICATIONS"),
         LockMode::FileUploadQuestion => Some("UPLOAD?"),
         LockMode::FileUploadProgress => Some("UPLOADING"),
+        LockMode::SendEnterQuestion => Some("ENTER?"),
         LockMode::KeybindingHintPopup => Some("KEYBINDINGS"),
     }
 }

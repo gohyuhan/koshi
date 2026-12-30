@@ -1489,6 +1489,7 @@ dependencies = [
 name = "koshi-storage"
 version = "0.7.0"
 dependencies = [
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1519,6 +1520,7 @@ name = "koshi-test-support"
 version = "0.7.0"
 dependencies = [
  "koshi-core",
+ "koshi-host",
  "koshi-ipc",
  "koshi-pty",
  "libc",

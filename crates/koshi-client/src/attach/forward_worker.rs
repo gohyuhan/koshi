@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use koshi_core::forward::{
     ForwardDirection, ForwardListenEnd, ForwardRegisterRefusal, PaneListeningPort,
 };
+use koshi_core::notification::NotificationSeverity;
 use koshi_ipc::forward_stream::ForwardConnectEnd;
 use koshi_ipc::protocol::{ConnectionToken, ForwardStartOutcome};
 use koshi_ipc::remote_wire::ForwardCredential;
@@ -36,7 +37,7 @@ mod tests;
 
 /// The failure sentence of a start or a close that has no ticket to
 /// present.
-const NO_TICKET_TEXT: &str = "this terminal holds no ticket to carry a forward";
+pub(super) const NO_TICKET_TEXT: &str = "the terminal holds no ticket to carry a forward";
 
 /// One job the attach loop queues on the forward worker.
 #[derive(Debug)]
@@ -50,6 +51,10 @@ pub(super) enum ForwardWorkerJob {
     /// Clear the desired pane listening ports, then stop every automatic
     /// forward.
     StopAutomaticForwards,
+    /// End every forward of this terminal, each one started for the session: the
+    /// forwards of panes, of opened loopback URLs and of detected ports. Clear
+    /// the desired pane listening ports. Send one notice when a forward ended.
+    EndForwardsWithoutPermission,
     /// Start one forward a pane asked this terminal to carry.
     StartPaneForward {
         /// The number the session's answer carries.
@@ -96,6 +101,9 @@ pub(super) enum ForwardWorkerJob {
     /// Note that the attach link dropped: no link retry runs until a
     /// `RestoreLink` job.
     NoteAttachLinkLost,
+    /// End the forward link at once: the attach link beside it gave no answer
+    /// after a change of the network.
+    DropForwardLink,
     /// Reconcile the automatic forwards after the carrier's drop watcher
     /// brought the forward link back. The carrier's link-restored reporter
     /// queues this job.
@@ -295,13 +303,21 @@ impl ForwardWorker {
                     self.automatic_forward_book.set_desired_ports(Vec::new());
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::ConsentChanged);
                 }
+                ForwardWorkerJob::EndForwardsWithoutPermission => {
+                    self.end_forwards_without_permission();
+                }
                 ForwardWorkerJob::StartPaneForward {
                     forward_start_request_id,
                     direction,
                     listen_end,
                     connect_end,
                 } => {
-                    let outcome = self.start_pane_forward(direction, &listen_end, &connect_end);
+                    let outcome = self.start_pane_forward(
+                        direction,
+                        &listen_end,
+                        &connect_end,
+                        "that machine",
+                    );
                     self.send_report(ForwardWorkerReport::PaneForwardStartAnswer {
                         forward_start_request_id,
                         outcome,
@@ -351,6 +367,7 @@ impl ForwardWorker {
                     self.carrier.note_attach_link_lost();
                     self.link_retry = None;
                 }
+                ForwardWorkerJob::DropForwardLink => self.carrier.drop_link(),
                 ForwardWorkerJob::NoteForwardLinkRestored => {
                     self.reconcile_automatic_forwards(AutomaticForwardTrigger::LinkRestored);
                 }
@@ -364,14 +381,37 @@ impl ForwardWorker {
         }
     }
 
+    /// Clear the desired pane listening ports, end every forward on this
+    /// machine, then end their records on the router. A record that does not
+    /// close waits for the next reconcile. Sends one notice when a forward
+    /// ended.
+    fn end_forwards_without_permission(&mut self) {
+        self.automatic_forward_book.set_desired_ports(Vec::new());
+        let ended_forward_ids = self.carrier.end_every_forward();
+        if !ended_forward_ids.is_empty() {
+            self.send_report(ForwardWorkerReport::Notice(ForwardNotice {
+                severity: NotificationSeverity::Info,
+                text: format!(
+                    "the forwards of {} ended: allow-remote-actions is off",
+                    self.automatic_forward_book.get_server_label()
+                ),
+            }));
+        }
+        self.pending_close_forward_ids
+            .extend(ended_forward_ids.into_iter().flatten());
+        self.reconcile_automatic_forwards(AutomaticForwardTrigger::ConsentChanged);
+    }
+
     /// Start one pane forward and return the answer for the session. A
-    /// refusal answers with its sentence for this server, and every other
-    /// failure with the carrier error's sentence.
+    /// refusal answers with its sentence, which calls this machine
+    /// `viewer_machine_label`, and every other failure with the carrier
+    /// error's sentence.
     fn start_pane_forward(
         &self,
         direction: ForwardDirection,
         listen_end: &ForwardListenEnd,
         connect_end: &ForwardConnectEnd,
+        viewer_machine_label: &str,
     ) -> ForwardStartOutcome {
         let Some(credential) = self.read_transfer_ticket_credential() else {
             return ForwardStartOutcome::Refused {
@@ -394,12 +434,18 @@ impl ForwardWorker {
                     ForwardConnectEnd::Tcp { port, .. } => *port,
                     _ => 0,
                 };
+                let listen_machine_label = match direction {
+                    ForwardDirection::ViewerListen => viewer_machine_label,
+                    ForwardDirection::RouterListen => {
+                        self.automatic_forward_book.get_server_label()
+                    }
+                };
                 ForwardStartOutcome::Refused {
                     message: format_forward_register_refusal(
                         &refusal,
                         direction,
                         connect_port,
-                        self.automatic_forward_book.get_server_label(),
+                        listen_machine_label,
                     ),
                 }
             }
@@ -425,12 +471,9 @@ impl ForwardWorker {
         if !access_ticket.is_valid() {
             return OpenForwardsStart::AccessDenied;
         }
-        let held_listen_ends = self.carrier.list_viewer_listen_ends();
+        let forwarded_port_reader = self.carrier.build_forwarded_port_reader();
         for port in ports.iter().copied() {
-            let is_port_held = held_listen_ends.iter().any(|held_listen_end| {
-                matches!(held_listen_end, ForwardListenEnd::Tcp { port: held_port, .. } if *held_port == port)
-            });
-            if is_port_held {
+            if forwarded_port_reader.is_port_forwarded(port) {
                 continue;
             }
             if !access_ticket.is_valid() {
@@ -446,6 +489,7 @@ impl ForwardWorker {
                     host: "localhost".to_string(),
                     port,
                 },
+                "this machine",
             );
             if let ForwardStartOutcome::Refused { message } = outcome {
                 return OpenForwardsStart::Settled {

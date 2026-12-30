@@ -36,6 +36,7 @@ const EDIT_OPENING_LINE: &str =
 fn spawn_admitting_remote_server() -> (String, String) {
     spawn_stand_in_remote_server(vec![RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
     }])
 }
 

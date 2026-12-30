@@ -158,6 +158,8 @@ pub(crate) fn build_wire_frame_with_content_ids(
             typed_pane_id: client_snapshot.typed_pane_id,
             input_pane_moved_by_others_count: client_snapshot.input_pane_moved_by_others_count,
             dropped_input_request_count: client_snapshot.dropped_input_request_count,
+            last_taken_request_id: client_snapshot.last_taken_request_id,
+            input_refusal_count: client_snapshot.input_refusal_count,
         },
     }
 }

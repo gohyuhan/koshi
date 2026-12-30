@@ -553,6 +553,7 @@ fn an_attach_paces_its_client_at_the_frame_rate_the_attach_names() {
         viewer_consent: koshi_ipc::protocol::ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     });
@@ -2424,6 +2425,7 @@ fn attach_client_naming_painted_input_view(
         viewer_consent: koshi_ipc::protocol::ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         response_sender: attach_response_sender,

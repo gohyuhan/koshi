@@ -436,6 +436,8 @@ fn build_client_snapshot(client: &Client) -> ClientSnapshot {
         typed_pane_id: client.get_checked_typed_pane_id(),
         input_pane_moved_by_others_count: client.get_input_pane_moved_by_others_count(),
         dropped_input_request_count: client.get_dropped_input_request_count(),
+        last_taken_request_id: client.get_last_taken_request_id(),
+        input_refusal_count: client.get_input_refusal_count(),
     }
 }
 

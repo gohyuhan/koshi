@@ -13,7 +13,7 @@
 //! back that fails reporting the death a broken connection already reports, and
 //! a first dial that a session refuses for the token it advertised before,
 //! which joins once the session advertises its own. It also covers the stretch
-//! with no link: the redial countdown and its window, what a restart holds and
+//! with no link: the redial countdown and its pauses, what a restart holds and
 //! sends after the join, what a redial drops, that the quit keybinding leaves
 //! at once with a link and without one, that a lock key switches the mode the
 //! next key resolves in before the session answers, with a link and during a
@@ -316,6 +316,8 @@ fn build_test_painted_frame_with_lock_mode(lock_mode: LockMode) -> PaintedFrame 
             typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
     }
 }
@@ -701,6 +703,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             pane_id: PaneId::new(),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"b".to_vec(),
+            is_program_copy: true,
         },
         SessionEvent::CommandRejected {
             command_id: CommandId::new(),
@@ -727,6 +730,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         },
     ];
     for session_event in session_events {
@@ -846,6 +850,7 @@ pub(super) fn build_test_saved_server(
         certificate_fingerprint: None,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -1244,6 +1249,8 @@ fn build_attached_result(
         pane_area,
         client_origin: ClientOrigin::Local { is_same_user: true },
         session_os_family: OsFamily::Windows,
+        last_taken_request_id: None,
+        session_uptime: None,
     }
 }
 
@@ -1426,6 +1433,8 @@ fn an_attach_answer_is_taken_whether_or_not_it_echoes_a_pane_area() {
         held_panes: vec![build_attached_held_pane()],
         client_origin: ClientOrigin::Local { is_same_user: true },
         session_os_family: OsFamily::Windows,
+        last_taken_request_id: None,
+        session_uptime: None,
     };
     assert_eq!(echoed_attached_session, expected_attach_answer);
     assert_eq!(silent_attached_session, expected_attach_answer);
@@ -1636,7 +1645,10 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
             frame_reader,
             frame_writer,
             server_address: "host:7654".to_string(),
+            local_address: TEST_LOCAL_ADDRESS,
+            access_term: None,
         },
+        "desk",
         ConnectionToken::generate(),
         &SessionSelector::SessionId(session_id),
         None,
@@ -1649,9 +1661,11 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
+        &AtomicBool::new(false),
     );
 
     let Err(DialError::Unreachable(CliError::CommittedRequestUnanswered { detail })) = join_result
@@ -1668,6 +1682,60 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
     assert!(
         written_text.contains("\"Commit\"") && !written_text.contains("AttachAnswerReceived"),
         "the Commit went out and the answer receipt did not: {written_text}"
+    );
+}
+
+#[test]
+fn a_remote_join_that_a_newer_dial_overtook_commits_nothing() {
+    let session_id = SessionId::new();
+    let link_reader_half =
+        build_recorded_link_half(encode_remote_join_answers(ClientId::new(), session_id));
+    let link_writer_half = build_recorded_link_half(Vec::new());
+    let written_bytes = Arc::clone(&link_writer_half.written_bytes);
+    let (frame_reader, frame_writer) =
+        build_frame_halves(Box::new(link_reader_half), Box::new(link_writer_half));
+
+    let join_result = join_remote_session(
+        remote_client::RemoteLink {
+            frame_reader,
+            frame_writer,
+            server_address: "host:7654".to_string(),
+            local_address: TEST_LOCAL_ADDRESS,
+            access_term: None,
+        },
+        "desk",
+        ConnectionToken::generate(),
+        &SessionSelector::SessionId(session_id),
+        None,
+        None,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        None,
+        None,
+        None,
+        false,
+        ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
+            should_show_system_notifications: false,
+        },
+        MIN_LINK_TIMEOUT_MS,
+        &AtomicBool::new(true),
+    );
+
+    let Err(DialError::Unreachable(CliError::Runtime { detail })) = join_result else {
+        panic!("expected a join that ended before its Commit");
+    };
+    assert_eq!(detail, "a newer dial took the place of this one");
+    let written_text = String::from_utf8_lossy(
+        &written_bytes
+            .lock()
+            .expect("the record outlives every panic"),
+    )
+    .into_owned();
+    assert!(
+        written_text.contains("\"Prepare\"") && !written_text.contains("\"Commit\""),
+        "the Prepare went out and the Commit did not: {written_text}"
     );
 }
 
@@ -1694,6 +1762,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
             None,
@@ -1781,7 +1850,10 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
             frame_reader,
             frame_writer,
             server_address: "host:7654".to_string(),
+            local_address: TEST_LOCAL_ADDRESS,
+            access_term: None,
         },
+        "desk",
         connection_token.clone(),
         &SessionSelector::SessionId(session_id),
         None,
@@ -1794,9 +1866,11 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         MIN_LINK_TIMEOUT_MS,
+        &AtomicBool::new(false),
     )
     .expect("the session joins");
     let join_ended_at = Instant::now();
@@ -1851,22 +1925,21 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
         server_reference: "desk".to_string(),
         can_server_act_on_viewer: Some(true),
         should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
         session_folder_idle_minutes: 10,
         share_sockets: Vec::new(),
+        allowed_forward_targets: Vec::new(),
     };
     let address_block = RemoteServerConfig {
         server_reference: "laptop.local:7654".to_string(),
         can_server_act_on_viewer: Some(true),
         should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
         session_folder_idle_minutes: 10,
         share_sockets: Vec::new(),
+        allowed_forward_targets: Vec::new(),
     };
     let remote_servers = vec![desk_block.clone(), address_block.clone()];
-    let server_addresses = ServerAddresses::try_from(vec![
-        "192.0.2.20:7654".to_string(),
-        "laptop.local:7654".to_string(),
-    ])
-    .expect("two addresses are taken");
 
     for (server_name, expected_block) in [
         (Some("desk"), Some(&desk_block)),
@@ -1875,8 +1948,10 @@ fn a_remote_server_block_matches_its_saved_server_by_name_or_unnamed_address() {
         (Some("  "), Some(&address_block)),
         (Some("lab"), None),
     ] {
+        let saved_server =
+            build_test_saved_server(server_name, &["192.0.2.20:7654", "laptop.local:7654"]);
         assert_eq!(
-            find_remote_server_config(&remote_servers, server_name, &server_addresses),
+            find_remote_server_config(&remote_servers, &saved_server),
             expected_block,
             "the server named {server_name:?}"
         );
@@ -1909,6 +1984,7 @@ fn only_an_allowing_block_lets_the_server_act_and_forward_its_ports() {
         Some(RemoteServerConfig {
             can_server_act_on_viewer,
             should_auto_forward_ports,
+            can_server_write_clipboard: true,
             ..RemoteServerConfig::default_for_reference("desk")
         })
     };
@@ -1930,6 +2006,7 @@ fn only_an_allowing_block_lets_the_server_act_and_forward_its_ports() {
                 ViewerConsent {
                     can_server_act_on_viewer: expected_can_act,
                     should_auto_forward_ports: expected_should_forward,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications,
                 },
                 "{remote_server_config:?}"
@@ -1939,16 +2016,53 @@ fn only_an_allowing_block_lets_the_server_act_and_forward_its_ports() {
 }
 
 #[test]
+fn a_server_writes_this_clipboard_until_its_block_says_no_or_the_store_gives_no_server() {
+    let saved_server = build_test_saved_server(Some("desk"), &["192.0.2.20:7654"]);
+    let remote_home = Home::Remote {
+        saved_server_handle: build_test_server_handle("192.0.2.20:7654"),
+    };
+    let build_config = |can_server_write_clipboard| ClientConfig {
+        remote_servers: vec![RemoteServerConfig {
+            can_server_write_clipboard,
+            ..RemoteServerConfig::default_for_reference("desk")
+        }],
+        ..ClientConfig::default()
+    };
+    for (saved_server, client_config, expected_can_write) in [
+        (Some(&saved_server), ClientConfig::default(), true),
+        (Some(&saved_server), build_config(true), true),
+        (Some(&saved_server), build_config(false), false),
+        (None, build_config(true), false),
+    ] {
+        assert_eq!(
+            build_home_viewer_consent(&remote_home, saved_server, &client_config),
+            ViewerConsent {
+                can_server_act_on_viewer: false,
+                should_auto_forward_ports: false,
+                can_server_write_clipboard: expected_can_write,
+                should_show_system_notifications: client_config
+                    .notifications
+                    .should_show_system_notifications,
+            },
+            "{saved_server:?} with {:?}",
+            client_config.remote_servers
+        );
+    }
+}
+
+#[test]
 fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
     for viewer_consent in [
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     ] {
@@ -1965,7 +2079,10 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
                     frame_reader: client_frame_reader,
                     frame_writer: client_frame_writer,
                     server_address: "host:7654".to_string(),
+                    local_address: TEST_LOCAL_ADDRESS,
+                    access_term: None,
                 },
+                "desk",
                 ConnectionToken::generate(),
                 &SessionSelector::SessionId(session_id),
                 None,
@@ -1977,6 +2094,7 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
                 false,
                 viewer_consent,
                 MIN_LINK_TIMEOUT_MS,
+                &AtomicBool::new(false),
             );
             let _ = join_result_sender.send(join_result.map(|joined_session| {
                 (
@@ -2076,7 +2194,10 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
                 frame_reader: client_frame_reader,
                 frame_writer: client_frame_writer,
                 server_address: "host:7654".to_string(),
+                local_address: TEST_LOCAL_ADDRESS,
+                access_term: None,
             },
+            "desk",
             ConnectionToken::generate(),
             &SessionSelector::SessionId(session_id),
             None,
@@ -2089,9 +2210,11 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
+            &AtomicBool::new(false),
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (
@@ -2255,7 +2378,10 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
                 frame_reader: client_frame_reader,
                 frame_writer: client_frame_writer,
                 server_address: "host:7654".to_string(),
+                local_address: TEST_LOCAL_ADDRESS,
+                access_term: None,
             },
+            "desk",
             ConnectionToken::generate(),
             &SessionSelector::SessionId(session_id),
             None,
@@ -2268,9 +2394,11 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
             MIN_LINK_TIMEOUT_MS,
+            &AtomicBool::new(false),
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (
@@ -2308,6 +2436,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false
             },
         )
@@ -2426,7 +2555,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             max_frames_per_second: DEFAULT_MAX_FRAMES_PER_SECOND,
             placement_preview_target: None,
             painted_input_view: None,
-            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, should_show_system_notifications: false },
+            is_viewer_local_input_mode_on: false,            viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, can_server_write_clipboard: true, should_show_system_notifications: false },
 
         }),
         "the restart path claims the client record with its token and reports this terminal's capability"
@@ -2462,6 +2591,7 @@ fn attach_asks_for_the_frame_rate_its_settings_name() {
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         );
@@ -2493,6 +2623,7 @@ fn attach_advertises_the_selected_native_protocol() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -2515,6 +2646,7 @@ fn attach_advertises_the_selected_native_protocol() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -3199,6 +3331,61 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
 }
 
 #[test]
+fn a_first_join_whose_connection_ends_after_its_commit_reports_the_lost_connection() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let listener = Listener::bind(&compute_socket_address(
+        runtime_directory.path(),
+        session_id,
+    ))
+    .expect("bind the stand-in session");
+    write_session_endpoint_file(
+        runtime_directory.path(),
+        session_id,
+        NEW_CONNECTION_TOKEN,
+        std::process::id(),
+    );
+    let session_thread = thread::spawn(move || {
+        let mut connection = listener.accept().expect("the client connects");
+        for ipc_result in [build_accepted_hello_result(), IpcResult::Prepared] {
+            let request: IpcRequest = connection.recv().expect("the client asks");
+            connection
+                .send(&IpcResponse {
+                    request_id: Some(request.request_id),
+                    answer_result: ipc_result,
+                })
+                .expect("the client reads the answer");
+        }
+        let commit_request: IpcRequest = connection.recv().expect("the client commits");
+        assert_eq!(commit_request.request_kind, IpcRequestKind::Commit);
+    });
+
+    let dial_error = dial_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        &SessionSelector::SessionId(session_id),
+        None,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        None,
+        None,
+        30_000,
+        &[],
+        false,
+    )
+    .map(|joined_session| joined_session.attach_answer.client_id)
+    .expect_err("the session closes the connection with no answer");
+
+    session_thread.join().expect("the stand-in session exits");
+    assert_eq!(
+        dial_error.to_string(),
+        "IPC unavailable: ipc peer disconnected"
+    );
+    assert_eq!(CliExitCode::from(&dial_error), CliExitCode::IpcUnavailable);
+}
+
+#[test]
 fn a_restarted_session_that_refuses_this_protocol_version_is_a_restart_into_an_incompatible_build_carrying_the_claim(
 ) {
     let runtime_directory = build_test_runtime_directory();
@@ -3380,6 +3567,7 @@ fn a_restart_into_an_incompatible_build_returns_only_after_the_router_restarts()
         &[],
         false,
         30_000,
+        &AtomicBool::new(false),
     );
     let reconnect_returned_at = Instant::now();
 
@@ -3424,6 +3612,7 @@ fn a_restart_into_an_incompatible_build_with_no_router_running_returns_at_once()
         &[],
         false,
         30_000,
+        &AtomicBool::new(false),
     );
 
     assert_eq!(
@@ -4247,10 +4436,12 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
+        access_end_watch: AccessEndWatch::default(),
         is_linked: true,
         link_serial: 0,
         transfer_ticket: None,
@@ -4258,6 +4449,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
         forward_job_sender: None,
+        forwarded_port_reader: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
@@ -4266,7 +4458,39 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        untaken_inputs: VecDeque::new(),
+        offline_hold: None,
+        held_input_typed_at: None,
+        lost_input: LostInput::default(),
+        answered_input_refusal_count: 0,
+        session_clock: SessionClock::default(),
+        session_answered_at: None,
+        line_check: LineCheck::default(),
+        link_check: None,
+        server_label: None,
     }
+}
+
+/// A [`build_test_uplink`] whose link ended: it holds each input for the next
+/// link.
+pub(super) fn build_test_uplink_without_link(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.is_linked = false;
+    uplink.start_offline_hold();
+    uplink
+}
+
+/// Hold `held_inputs` on `uplink` with no link, then send them on a new link to
+/// a session that took no input.
+fn send_after_rejoin(client: &mut Client, uplink: &mut Uplink, held_inputs: Vec<HeldInput>) {
+    uplink.is_linked = false;
+    uplink.start_offline_hold();
+    for held_input in held_inputs {
+        uplink.hold_offline_input(client, held_input);
+    }
+    uplink.send_untaken_inputs(client, Some(0), MachineUptime::read());
+    uplink.is_linked = true;
+    uplink.send_offline_hold(client);
 }
 
 /// A paste upload with no destination: no paste is classified, and every
@@ -4290,10 +4514,12 @@ fn build_test_control_socket() -> TestControlSocket {
             sent_viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
             sent_is_terminal_focused: None,
             session_name: SessionId::new().to_string(),
+            access_end_watch: AccessEndWatch::default(),
             is_linked: true,
             link_serial: 0,
             transfer_ticket: None,
@@ -4301,6 +4527,7 @@ fn build_test_control_socket() -> TestControlSocket {
             paste_upload: build_test_paste_upload(),
             pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
             forward_job_sender: None,
+            forwarded_port_reader: None,
             transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
             incoming_sender: build_incoming_channel().0,
             is_automatic_forwarding_on: false,
@@ -4309,14 +4536,24 @@ fn build_test_control_socket() -> TestControlSocket {
             session_os_family: OsFamily::Posix,
             waiting_link_click: None,
             session_folder_follow: None,
+            untaken_inputs: VecDeque::new(),
+            offline_hold: None,
+            held_input_typed_at: None,
+            lost_input: LostInput::default(),
+            answered_input_refusal_count: 0,
+            session_clock: SessionClock::default(),
+            session_answered_at: None,
+            line_check: LineCheck::default(),
+            link_check: None,
+            server_label: None,
         },
     }
 }
 
 /// The old link last named a placement target and said `true`. The new
 /// connection's Attach named no target and `false`: reports of no target and
-/// of `false` send nothing, and a report of `true` sends one request, the
-/// first number of the new connection.
+/// of `false` send nothing, and a report of `true` sends one request, under the
+/// number after the old link's two.
 #[test]
 fn a_new_connection_starts_from_what_its_attach_named() {
     let (old_request_sender, _old_request_receiver) = mpsc::channel();
@@ -4335,6 +4572,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -4345,7 +4583,7 @@ fn a_new_connection_starts_from_what_its_attach_named() {
     assert_eq!(
         request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
         vec![IpcRequest {
-            request_id: FIRST_POST_ATTACH_REQUEST_ID,
+            request_id: FIRST_POST_ATTACH_REQUEST_ID + 2,
             request_kind: IpcRequestKind::SetViewerLocalInputMode {
                 is_viewer_local_input_mode_on: true,
             },
@@ -4374,6 +4612,7 @@ fn a_new_connection_measures_its_own_round_trip() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -4396,21 +4635,25 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     ] {
@@ -4426,6 +4669,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: true,
                         should_auto_forward_ports: false,
+                        can_server_write_clipboard: true,
                         should_show_system_notifications: true,
                     },
                 },
@@ -4436,6 +4680,7 @@ fn the_viewer_consent_goes_up_only_when_it_changes() {
                     viewer_consent: ViewerConsent {
                         can_server_act_on_viewer: false,
                         should_auto_forward_ports: false,
+                        can_server_write_clipboard: true,
                         should_show_system_notifications: true,
                     },
                 },
@@ -4456,6 +4701,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -4463,6 +4709,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: true,
         should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -4473,6 +4720,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
     uplink.send_viewer_consent(ViewerConsent {
         can_server_act_on_viewer: false,
         should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
         should_show_system_notifications: true,
     });
     assert_eq!(
@@ -4483,6 +4731,7 @@ fn a_consent_seeded_from_the_attach_sends_only_a_later_change() {
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: true,
                 },
             },
@@ -4543,6 +4792,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -4551,7 +4801,7 @@ fn a_new_connection_reports_the_terminal_focus_again() {
     assert_eq!(
         request_receiver.try_iter().collect::<Vec<IpcRequest>>(),
         vec![IpcRequest {
-            request_id: FIRST_POST_ATTACH_REQUEST_ID,
+            request_id: FIRST_POST_ATTACH_REQUEST_ID + 1,
             request_kind: IpcRequestKind::TerminalFocus {
                 is_terminal_focused: true,
             },
@@ -5431,7 +5681,7 @@ fn a_click_then_a_key_in_one_pass_reach_the_session_in_that_order() {
             request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Command(Box::new(
                 Command::FocusPane(FocusPaneArgs {
                     focus_target: FocusTarget::Pane(back_floating_slot_pane_id),
-                    client_id: Some(client_id),
+                    client_id: None,
                 })
             ))]),
         }
@@ -5449,7 +5699,7 @@ fn a_click_then_a_key_in_one_pass_reach_the_session_in_that_order() {
         tab_command_envelope.command,
         Command::FocusPane(FocusPaneArgs {
             focus_target: FocusTarget::Pane(front_floating_slot_pane_id),
-            client_id: Some(client_id),
+            client_id: None,
         })
     );
     assert_eq!(
@@ -5550,7 +5800,7 @@ fn held_mouse_actions_leave_before_the_requests_of_a_placement_handle_press() {
         focus_command_envelope.command,
         Command::FocusPane(FocusPaneArgs {
             focus_target: FocusTarget::Pane(pane_id),
-            client_id: Some(client_id),
+            client_id: None,
         })
     );
 }
@@ -7592,7 +7842,7 @@ fn a_key_read_before_a_paint_and_taken_after_it_keeps_the_move_count_it_was_read
 }
 
 #[test]
-fn a_paste_too_big_for_one_frame_is_the_only_thing_lost() {
+fn a_paste_too_big_for_one_frame_sends_nothing_and_warns() {
     let mut client = build_test_client();
     let client_id = client.get_client_id();
     let mut control_socket = build_test_control_socket();
@@ -7620,15 +7870,25 @@ fn a_paste_too_big_for_one_frame_is_the_only_thing_lost() {
     let request = read_result_receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("the uplink still writes after the refused paste")
-        .expect("read the request behind the paste");
+        .expect("read the request after the paste");
 
     assert_eq!(
         request,
         IpcRequest {
-            request_id: FIRST_POST_ATTACH_REQUEST_ID + 1,
+            request_id: FIRST_POST_ATTACH_REQUEST_ID,
             request_kind: IpcRequestKind::Discovery,
-        },
-        "the paste alone is dropped, not the connection"
+        }
+    );
+    let posted_texts: Vec<String> = client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|notification_entry| notification_entry.text.clone())
+        .collect();
+    assert_eq!(
+        posted_texts,
+        vec![String::from(
+            "The paste is larger than 16 MiB. Nothing was pasted."
+        )]
     );
 }
 
@@ -8020,6 +8280,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
             typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -9067,7 +9329,7 @@ fn mouse_pickup_previews_and_focuses_the_dragged_pane() {
         focus_envelope.command,
         Command::FocusPane(FocusPaneArgs {
             focus_target: FocusTarget::Pane(dragged_pane_id),
-            client_id: Some(client_id),
+            client_id: None,
         })
     );
     let sentinel_request_id = uplink.send_request(IpcRequestKind::Discovery);
@@ -11182,6 +11444,7 @@ fn build_clipboard_copy_incoming(clipboard_targets: &str, copied_bytes: &[u8]) -
         pane_id: PaneId::new(),
         clipboard_targets: clipboard_targets.to_string(),
         copied_bytes: copied_bytes.to_vec(),
+        is_program_copy: true,
     })
 }
 
@@ -11378,6 +11641,7 @@ fn a_new_connection_drops_the_copy_parts_of_the_connection_before_it() {
             pane_id: PaneId::new(),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"hello".to_vec(),
+            is_program_copy: true,
         },
         SessionEvent::Detached,
     ] {
@@ -11683,6 +11947,8 @@ pub(super) struct TestViewerWithoutLink {
     cell_size_query: terminal::CellSizeQuery,
     incoming_sender: mpsc::SyncSender<Incoming>,
     incoming_receiver: mpsc::Receiver<Incoming>,
+    /// Dials the server again, or `None` for a viewer that does not.
+    attempt_redial: Option<AttemptRejoin>,
 }
 
 impl TestViewerWithoutLink {
@@ -11702,6 +11968,7 @@ impl TestViewerWithoutLink {
             cell_size_query: terminal::CellSizeQuery::from_current_measurement(None, false, false),
             incoming_sender,
             incoming_receiver,
+            attempt_redial: None,
         }
     }
 
@@ -11725,12 +11992,13 @@ impl TestViewerWithoutLink {
 
     /// Run [`run_without_link`] for `link_recovery`, reading `leftover_events`
     /// first, with `attempt_rejoin` as every attempt and an uplink whose queue
-    /// nobody reads.
+    /// nobody reads. Returns the joined session and the input held for it: none
+    /// once the hold overflowed.
     fn run_without_link(
         &mut self,
         link_recovery: LinkRecovery,
         leftover_events: Vec<Incoming>,
-        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        attempt_rejoin: AttemptRejoin,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         let (request_sender, _request_receiver) = mpsc::channel();
         let mut uplink = build_test_uplink(request_sender);
@@ -11742,7 +12010,7 @@ impl TestViewerWithoutLink {
         &mut self,
         link_recovery: LinkRecovery,
         leftover_events: Vec<Incoming>,
-        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        attempt_rejoin: AttemptRejoin,
         uplink: &mut Uplink,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
         let mut clipboard_read_requests = clipboard_read_request::ClipboardReadRequests::new(
@@ -11769,16 +12037,21 @@ impl TestViewerWithoutLink {
         &mut self,
         link_recovery: LinkRecovery,
         leftover_events: Vec<Incoming>,
-        attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+        attempt_rejoin: AttemptRejoin,
         uplink: &mut Uplink,
         terminal_writer: &mut Vec<u8>,
         clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
         clipboard_copies: &mut clipboard_copy::ClipboardCopies,
     ) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
-        run_without_link(
+        uplink.is_linked = false;
+        uplink.start_offline_hold();
+        let joined_session = run_without_link(
+            &build_local_home(),
             link_recovery,
             leftover_events,
             &attempt_rejoin,
+            self.attempt_redial.as_ref(),
+            None,
             &mut self.client,
             &mut self.screen,
             Some(&self.mouse_frame),
@@ -11789,7 +12062,12 @@ impl TestViewerWithoutLink {
             clipboard_copies,
             &self.incoming_sender,
             &self.incoming_receiver,
-        )
+        )?;
+        let held_inputs = uplink
+            .offline_hold
+            .take()
+            .map_or_else(Vec::new, |offline_hold| offline_hold.held_inputs);
+        Ok((joined_session, held_inputs))
     }
 }
 
@@ -11832,13 +12110,10 @@ pub(super) fn build_expected_lock_command(is_locked: bool) -> Command {
 
 /// An attempt that adds one to the returned count each time it runs and
 /// answers unreachable.
-pub(super) fn build_counted_attempt() -> (
-    Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
-    Arc<AtomicUsize>,
-) {
+pub(super) fn build_counted_attempt() -> (AttemptRejoin, Arc<AtomicUsize>) {
     let attempt_count = Arc::new(AtomicUsize::new(0));
     let counted_attempt_count = Arc::clone(&attempt_count);
-    let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> = Arc::new(move || {
+    let attempt_rejoin: AttemptRejoin = Arc::new(move |_: &AtomicBool| {
         counted_attempt_count.fetch_add(1, Ordering::SeqCst);
         RejoinAnswer::Unreachable(CliError::IpcUnavailable {
             detail: String::from("connection refused"),
@@ -11854,15 +12129,11 @@ const BLOCKED_ATTEMPT_WAIT_DURATION: Duration = Duration::from_secs(10);
 /// An attempt that reports its start on the returned receiver, then waits
 /// until the returned sender is dropped or [`BLOCKED_ATTEMPT_WAIT_DURATION`]
 /// passes, and answers unreachable.
-fn build_blocked_attempt() -> (
-    Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
-    mpsc::Receiver<()>,
-    mpsc::Sender<()>,
-) {
+fn build_blocked_attempt() -> (AttemptRejoin, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (attempt_start_sender, attempt_start_receiver) = mpsc::channel::<()>();
     let (attempt_release_sender, attempt_release_receiver) = mpsc::channel::<()>();
     let attempt_release_receiver = Mutex::new(attempt_release_receiver);
-    let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> = Arc::new(move || {
+    let attempt_rejoin: AttemptRejoin = Arc::new(move |_: &AtomicBool| {
         let _ = attempt_start_sender.send(());
         let _ = attempt_release_receiver
             .lock()
@@ -11892,6 +12163,7 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
         attach_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         attach_answer: SessionAttachAnswer {
@@ -11904,16 +12176,29 @@ fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
             notification_queue: build_fixed_epoch_notification_queue(
                 NotificationQueueOwner::Session(session_id),
             ),
+            last_taken_request_id: None,
+            session_uptime: None,
         },
+        attach_answered_at: MachineUptime::read(),
+        local_address: None,
+        server_access: None,
     };
     (joined_session, session_connection)
+}
+
+/// The end of an attempt that no newer one took the place of.
+fn build_attempt_end(rejoin_answer: RejoinAnswer) -> Incoming {
+    Incoming::RejoinAttemptEnded {
+        rejoin_answer,
+        is_superseded: Arc::new(AtomicBool::new(false)),
+    }
 }
 
 /// An attempt answer that joined `client_id` to a session on a fresh local
 /// connection, and the session end of that connection.
 pub(super) fn build_joined_answer(client_id: ClientId) -> (Incoming, Connection) {
     let (joined_session, session_connection) = build_joined_session(client_id);
-    let joined_answer = Incoming::RejoinAnswer(RejoinAnswer::Joined(Box::new(
+    let joined_answer = build_attempt_end(RejoinAnswer::Joined(Box::new(
         JoinedSessionGuard::from_joined_session(joined_session),
     )));
     (joined_answer, session_connection)
@@ -12005,6 +12290,17 @@ fn build_due_redial_schedule() -> RedialSchedule {
     RedialSchedule::from_link_drop_at(compute_instant_before_now(FIRST_REDIAL_WAIT_DURATION))
 }
 
+/// The address a test link leaves from.
+const TEST_LOCAL_ADDRESS: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40000);
+
+/// The schedule of a link whose first dial runs.
+fn build_running_redial_schedule() -> RedialSchedule {
+    let mut redial_schedule = build_due_redial_schedule();
+    assert!(redial_schedule.start_due_dial(Instant::now()));
+    redial_schedule
+}
+
 #[test]
 fn the_redial_countdown_reads_whole_seconds_rounded_up_from_the_next_dial() {
     let link_dropped_at = Instant::now();
@@ -12051,7 +12347,7 @@ fn the_redial_countdown_reads_whole_seconds_rounded_up_from_the_next_dial() {
     );
 
     let first_dial_failed_at = link_dropped_at + Duration::from_millis(1500);
-    assert!(redial_schedule.schedule_next_dial(first_dial_failed_at));
+    redial_schedule.schedule_next_dial(first_dial_failed_at);
     assert_eq!(
         redial_schedule.build_reconnecting(first_dial_failed_at),
         Reconnecting {
@@ -12078,31 +12374,102 @@ fn the_redial_countdown_reads_whole_seconds_rounded_up_from_the_next_dial() {
 }
 
 #[test]
-fn redials_go_out_on_the_widening_schedule_and_stop_inside_the_window() {
+fn redials_go_out_on_the_widening_schedule_without_an_end() {
     let link_dropped_at = Instant::now();
     let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
     let mut dial_offset_seconds = Vec::new();
 
-    loop {
+    for _ in 0..9 {
         let next_dial_at = redial_schedule
             .next_dial_at
             .expect("a waiting schedule names its next dial");
         assert!(redial_schedule.start_due_dial(next_dial_at));
         dial_offset_seconds.push((next_dial_at - link_dropped_at).as_secs());
-        if !redial_schedule.schedule_next_dial(next_dial_at) {
-            break;
-        }
+        redial_schedule.schedule_next_dial(next_dial_at);
     }
 
     assert_eq!(
         dial_offset_seconds,
-        vec![1, 3, 7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119]
+        vec![1, 3, 7, 15, 31, 63, 123, 183, 243]
     );
-    assert_eq!(redial_schedule.attempt, 17);
+    assert_eq!(redial_schedule.attempt, 10);
+}
+
+#[test]
+fn an_unattended_schedule_waits_at_most_its_maximum() {
+    let link_dropped_at = Instant::now();
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at)
+        .with_maximum_retry_wait(MAX_UNATTENDED_REDIAL_WAIT_DURATION);
+    let mut wait_seconds = Vec::new();
+
+    for _ in 0..5 {
+        let dial_at = redial_schedule.next_dial_at.expect("the dial is scheduled");
+        assert!(redial_schedule.start_due_dial(dial_at));
+        redial_schedule.schedule_next_dial(dial_at);
+        let next_dial_at = redial_schedule.next_dial_at.expect("the dial is scheduled");
+        wait_seconds.push((next_dial_at - dial_at).as_secs());
+    }
+
+    assert_eq!(wait_seconds, vec![2, 4, 8, 8, 8]);
+}
+
+#[test]
+fn a_changed_network_dials_at_once_and_starts_the_pauses_again() {
+    let link_dropped_at = Instant::now();
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
+    assert!(redial_schedule.start_due_dial(link_dropped_at + Duration::from_secs(1)));
+    redial_schedule.retry_wait = Duration::from_secs(32);
+    redial_schedule.schedule_next_dial(link_dropped_at + Duration::from_secs(2));
+    let network_changed_at = link_dropped_at + Duration::from_secs(10);
+
+    redial_schedule.dial_at_once(network_changed_at);
+
+    assert_eq!(redial_schedule.next_dial_at, Some(network_changed_at));
+    assert_eq!(redial_schedule.attempt, 2);
+    assert!(redial_schedule.start_due_dial(network_changed_at));
+    redial_schedule.schedule_next_dial(network_changed_at);
     assert_eq!(
-        redial_schedule.next_dial_at, None,
-        "a pause past the window is not taken"
+        redial_schedule.next_dial_at,
+        Some(network_changed_at + Duration::from_secs(2))
     );
+}
+
+#[test]
+fn an_address_that_flaps_starts_one_dial_each_second() {
+    let link_dropped_at = Instant::now();
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
+    redial_schedule.dial_at_once(link_dropped_at);
+    assert!(redial_schedule.start_due_dial(link_dropped_at));
+
+    // Ten changes in one second, while the first dial runs.
+    let mut started_dial_count = 0;
+    for change_index in 0..10 {
+        let changed_at = link_dropped_at + Duration::from_millis(100 * change_index);
+        redial_schedule.dial_at_once(changed_at);
+        started_dial_count += u32::from(redial_schedule.start_due_dial(changed_at));
+    }
+
+    assert_eq!(started_dial_count, 0);
+    assert_eq!(redial_schedule.attempt, 2);
+    assert_eq!(
+        redial_schedule.next_dial_at,
+        Some(link_dropped_at + Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn a_key_press_dials_at_once_and_starts_no_dial_while_one_runs() {
+    let link_dropped_at = Instant::now();
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
+    let first_key_at = link_dropped_at + Duration::from_millis(200);
+
+    redial_schedule.dial_for_key_press(first_key_at);
+    assert_eq!(redial_schedule.next_dial_at, Some(first_key_at));
+    assert!(redial_schedule.start_due_dial(first_key_at));
+
+    redial_schedule.dial_for_key_press(first_key_at + Duration::from_millis(50));
+    assert_eq!(redial_schedule.next_dial_at, None);
+    assert_eq!(redial_schedule.attempt, 1);
 }
 
 #[test]
@@ -12164,11 +12531,9 @@ fn a_restart_hold_takes_inputs_up_to_its_count_and_paste_caps() {
 #[test]
 fn an_overflowing_restart_hold_drops_everything_typed_during_that_restart() {
     let mut client = build_test_client();
-    let mut link_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
+    let mut uplink = build_test_uplink_without_link(mpsc::channel().0);
     for _ in 0..=MAX_HELD_INPUT_COUNT {
-        link_recovery.hold_input(
+        uplink.hold_offline_input(
             &mut client,
             HeldInput::Keyboard {
                 key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
@@ -12178,7 +12543,7 @@ fn an_overflowing_restart_hold_drops_everything_typed_during_that_restart() {
             },
         );
     }
-    link_recovery.hold_input(
+    uplink.hold_offline_input(
         &mut client,
         HeldInput::Paste {
             pasted_text: String::from("after"),
@@ -12186,10 +12551,12 @@ fn an_overflowing_restart_hold_drops_everything_typed_during_that_restart() {
         },
     );
 
-    let LinkRecovery::RestartRejoin { input_hold } = link_recovery else {
-        panic!("holding never changes the recovery");
-    };
-    assert_eq!(input_hold.map(|input_hold| input_hold.held_inputs), None);
+    assert_eq!(
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
+        None
+    );
 }
 
 #[test]
@@ -12203,21 +12570,18 @@ fn a_restart_during_pane_placement_holds_nothing() {
         placement_target: None,
         pending_placement_command_id: None,
     });
-    let mut restart_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
-    restart_recovery.hold_input(
+    let mut uplink = build_test_uplink_without_link(mpsc::channel().0);
+    uplink.hold_offline_input(
         &mut client,
         HeldInput::Paste {
             pasted_text: String::from("typed"),
             painted_input_pane_moved_by_others_count: 0,
         },
     );
-    let LinkRecovery::RestartRejoin { input_hold } = restart_recovery else {
-        panic!("holding never changes the recovery");
-    };
     assert_eq!(
-        input_hold.map(|input_hold| input_hold.held_inputs),
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
         Some(Vec::new())
     );
 }
@@ -12244,11 +12608,9 @@ fn a_restart_during_a_local_mode_holds_nothing() {
     for enter_local_mode in list_local_mode_entries() {
         let mut client = build_test_client();
         enter_local_mode(&mut client);
-        let mut restart_recovery = LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        };
+        let mut uplink = build_test_uplink_without_link(mpsc::channel().0);
 
-        restart_recovery.hold_input(
+        uplink.hold_offline_input(
             &mut client,
             HeldInput::Paste {
                 pasted_text: String::from("typed"),
@@ -12256,11 +12618,10 @@ fn a_restart_during_a_local_mode_holds_nothing() {
             },
         );
 
-        let LinkRecovery::RestartRejoin { input_hold } = restart_recovery else {
-            panic!("holding never changes the recovery");
-        };
         assert_eq!(
-            input_hold.map(|input_hold| input_hold.held_inputs),
+            uplink
+                .offline_hold
+                .map(|offline_hold| offline_hold.held_inputs),
             Some(Vec::new())
         );
     }
@@ -12634,7 +12995,7 @@ fn keys_resizes_and_stale_frames_while_redialing_send_nothing_and_a_hangup_ends_
         received_painted_frame: Box::new(build_received_painted_frame(build_test_painted_frame())),
     });
     viewer.queue_incoming_event(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
-    let (attempt_rejoin, attempt_count) = build_counted_attempt();
+    let (attempt_rejoin, attempt_start_receiver, _attempt_release_sender) = build_blocked_attempt();
 
     let stretch_result = viewer.run_without_link(
         LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
@@ -12651,9 +13012,18 @@ fn keys_resizes_and_stale_frames_while_redialing_send_nothing_and_a_hangup_ends_
     );
     assert_eq!(
         find_drawn_reconnecting_tag(&viewer.screen).as_deref(),
-        Some("RECONNECTING (attempt 1, retry in 1s)")
+        Some("RECONNECTING (attempt 1, dialing)"),
+        "the first key dials at once"
     );
-    assert_eq!(attempt_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        attempt_start_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(())
+    );
+    assert_eq!(
+        attempt_start_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "both keys start one dial"
+    );
     assert_eq!(
         viewer.incoming_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty),
@@ -12662,7 +13032,7 @@ fn keys_resizes_and_stale_frames_while_redialing_send_nothing_and_a_hangup_ends_
 }
 
 #[test]
-fn a_redial_that_joins_hands_back_the_session_and_holds_nothing_typed() {
+fn a_redial_that_joins_hands_back_the_session_and_holds_the_typed_input() {
     let mut viewer = TestViewerWithoutLink::new();
     let client_id = viewer.client.get_client_id();
     viewer.queue_incoming_event(viewer.build_key_press_event(build_plain_chord('a')));
@@ -12687,7 +13057,19 @@ fn a_redial_that_joins_hands_back_the_session_and_holds_nothing_typed() {
         panic!("the queued join ends the stretch");
     };
     assert_eq!(joined_session.attach_answer.client_id, client_id);
-    assert_eq!(held_inputs, Vec::new());
+    assert_eq!(
+        held_inputs,
+        vec![
+            HeldInput::Keyboard {
+                key_inputs: build_key_inputs_for_text("a"),
+                painted_input_pane_moved_by_others_count: 0,
+            },
+            HeldInput::Paste {
+                pasted_text: String::from("pasted"),
+                painted_input_pane_moved_by_others_count: 0,
+            },
+        ]
+    );
     assert_eq!(viewer.client.link_status, LinkStatus::Linked);
     assert_eq!(
         find_drawn_reconnecting_tag(&viewer.screen),
@@ -12710,16 +13092,111 @@ fn a_redial_that_joins_hands_back_the_session_and_holds_nothing_typed() {
 }
 
 #[test]
+fn many_keys_while_a_redial_waits_start_one_dial_at_once() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let client_id = viewer.client.get_client_id();
+    let mut waiting_schedule = RedialSchedule::from_link_drop_at(Instant::now());
+    waiting_schedule.next_dial_at = Some(Instant::now() + Duration::from_secs(60));
+    let typed_keys = (0..20)
+        .map(|_| viewer.build_key_press_event(build_plain_chord('a')))
+        .collect();
+    let attempt_count = Arc::new(AtomicUsize::new(0));
+    let counted_attempts = Arc::clone(&attempt_count);
+    let attempt_rejoin: AttemptRejoin = Arc::new(move |_: &AtomicBool| {
+        counted_attempts.fetch_add(1, Ordering::SeqCst);
+        // The dial runs while the other keys are read.
+        thread::sleep(Duration::from_millis(1200));
+        let (joined_session, session_connection) = build_joined_session(client_id);
+        std::mem::forget(session_connection);
+        RejoinAnswer::Joined(Box::new(JoinedSessionGuard::from_joined_session(
+            joined_session,
+        )))
+    });
+    let started_at = Instant::now();
+
+    let stretch_result = viewer.run_without_link(
+        LinkRecovery::Redial(waiting_schedule),
+        typed_keys,
+        attempt_rejoin,
+    );
+
+    let Ok((_joined_session, held_inputs)) = stretch_result else {
+        panic!("the dial joins");
+    };
+    assert_eq!(held_inputs.len(), 20);
+    assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
+    assert!(started_at.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_changed_network_overtakes_a_dial_that_hangs() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let client_id = viewer.client.get_client_id();
+    let change_sender = viewer.incoming_sender.clone();
+    let attempt_count = Arc::new(AtomicUsize::new(0));
+    let counted_attempts = Arc::clone(&attempt_count);
+    let attempt_rejoin: AttemptRejoin = Arc::new(move |is_superseded: &AtomicBool| {
+        if counted_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            // The first dial hangs in the network that is gone. The answer it
+            // gives once a newer dial took its place ends nothing.
+            change_sender
+                .send(Incoming::NetworkChanged)
+                .expect("the loop's channel takes it");
+            while !is_superseded.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return RejoinAnswer::Ended(AttachmentEnding::TerminalGone);
+        }
+        thread::sleep(Duration::from_millis(200));
+        let (joined_session, session_connection) = build_joined_session(client_id);
+        std::mem::forget(session_connection);
+        RejoinAnswer::Joined(Box::new(JoinedSessionGuard::from_joined_session(
+            joined_session,
+        )))
+    });
+
+    let stretch_result = viewer.run_without_link(
+        LinkRecovery::Redial(build_due_redial_schedule()),
+        Vec::new(),
+        attempt_rejoin,
+    );
+
+    let Ok((joined_session, _held_inputs)) = stretch_result else {
+        panic!("the second dial joins");
+    };
+    assert_eq!(joined_session.attach_answer.client_id, client_id);
+    assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_restarted_session_out_of_reach_is_dialled_again_and_does_not_end_the_terminal() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let client_id = viewer.client.get_client_id();
+    viewer.attempt_redial = Some(Arc::new(move |_: &AtomicBool| {
+        let (joined_session, session_connection) = build_joined_session(client_id);
+        std::mem::forget(session_connection);
+        RejoinAnswer::Joined(Box::new(JoinedSessionGuard::from_joined_session(
+            joined_session,
+        )))
+    }));
+    let attempt_rejoin: AttemptRejoin =
+        Arc::new(|_: &AtomicBool| RejoinAnswer::Ended(AttachmentEnding::Restarting));
+
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
+
+    let Ok((joined_session, _held_inputs)) = stretch_result else {
+        panic!("the redial joins");
+    };
+    assert_eq!(joined_session.attach_answer.client_id, client_id);
+}
+
+#[test]
 fn an_unreachable_redial_schedules_the_next_dial_with_a_wider_pause() {
     let mut viewer = TestViewerWithoutLink::new();
-    let running_dial_schedule = RedialSchedule {
-        started_at: Instant::now(),
-        attempt: 1,
-        retry_wait: FIRST_REDIAL_WAIT_DURATION,
-        next_dial_at: None,
-    };
+    let running_dial_schedule = build_running_redial_schedule();
     let leftover_events = vec![
-        Incoming::RejoinAnswer(RejoinAnswer::Unreachable(CliError::IpcUnavailable {
+        build_attempt_end(RejoinAnswer::Unreachable(CliError::IpcUnavailable {
             detail: String::from("connection refused"),
         })),
         viewer.build_key_press_event(build_quit_chord()),
@@ -12744,41 +13221,51 @@ fn an_unreachable_redial_schedules_the_next_dial_with_a_wider_pause() {
 }
 
 #[test]
-fn an_unreachable_redial_whose_next_pause_passes_the_window_ends_with_its_cause() {
+fn a_redial_that_reaches_another_machine_says_so_once_and_dials_again() {
     let mut viewer = TestViewerWithoutLink::new();
-    let last_dial_schedule = RedialSchedule {
-        started_at: compute_instant_before_now(Duration::from_secs(119)),
-        attempt: 17,
-        retry_wait: MAX_REDIAL_WAIT_DURATION,
-        next_dial_at: None,
+    let build_other_certificate_end = || {
+        build_attempt_end(build_redial_answer(
+            Err(DialError::Refused(CliError::ServerCertificateMismatch {
+                detail: String::from("192.0.2.7:7654 presented another certificate"),
+            })),
+            ClientId::new(),
+            None,
+        ))
     };
-    let leftover_events = vec![Incoming::RejoinAnswer(RejoinAnswer::Unreachable(
-        CliError::IpcUnavailable {
-            detail: String::from("connection refused"),
-        },
-    ))];
+    let mut running_dial_schedule = build_running_redial_schedule();
+    running_dial_schedule.maximum_retry_wait = Duration::ZERO;
+    viewer.queue_incoming_event(viewer.build_key_press_event(build_quit_chord()));
     let (attempt_rejoin, _attempt_count) = build_counted_attempt();
 
     let stretch_result = viewer.run_without_link(
-        LinkRecovery::Redial(last_dial_schedule),
-        leftover_events,
+        LinkRecovery::Redial(running_dial_schedule),
+        vec![build_other_certificate_end(), build_other_certificate_end()],
         attempt_rejoin,
     );
 
     assert_eq!(
         stretch_result.err(),
-        Some(AttachmentEnding::LinkLost(Box::new(
-            CliError::IpcUnavailable {
-                detail: String::from("connection refused"),
-            }
-        )))
+        Some(AttachmentEnding::LeftWhileReconnecting)
+    );
+    let notices: Vec<(&str, u32)> = viewer
+        .client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|notice| (notice.text.as_str(), notice.repeat_count))
+        .collect();
+    assert_eq!(
+        notices,
+        [(
+            "192.0.2.7:7654 presented another certificate. koshi dials again until you quit",
+            1
+        )]
     );
 }
 
 #[test]
 fn a_refused_redial_ends_the_stretch_at_once_with_that_refusal() {
     let mut viewer = TestViewerWithoutLink::new();
-    let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> = Arc::new(|| {
+    let attempt_rejoin: AttemptRejoin = Arc::new(|_: &AtomicBool| {
         build_redial_answer(
             Err(DialError::Refused(CliError::Runtime {
                 detail: String::from("the server host:7654 did not admit the connection"),
@@ -12820,13 +13307,8 @@ fn keys_and_pastes_during_a_restart_are_held_in_order_for_the_restarted_session(
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -12871,7 +13353,7 @@ fn held_inputs_go_up_in_the_order_they_were_typed_each_with_the_tag_of_its_read(
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
-    send_held_inputs(
+    send_after_rejoin(
         &mut client,
         &mut uplink,
         vec![
@@ -12946,13 +13428,8 @@ fn an_overflowing_restart_hold_still_leaves_on_the_quit_keybinding() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        leftover_events,
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, leftover_events, attempt_rejoin);
 
     assert_eq!(
         stretch_result.err(),
@@ -12972,13 +13449,8 @@ fn a_restart_whose_hold_overflowed_joins_with_nothing_held() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        leftover_events,
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, leftover_events, attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -13234,13 +13706,8 @@ fn lock_keys_during_a_restart_switch_the_mode_the_next_key_resolves_in() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -13292,7 +13759,7 @@ fn lock_keys_during_a_restart_switch_the_mode_the_next_key_resolves_in() {
 }
 
 #[test]
-fn a_lock_key_during_a_redial_is_dropped_and_switches_nothing() {
+fn a_lock_key_during_a_redial_is_held_and_switches_the_mode() {
     let mut viewer = TestViewerWithoutLink::new();
     let client_id = viewer.client.get_client_id();
     viewer.queue_incoming_event(viewer.build_key_press_event(build_lock_chord()));
@@ -13309,66 +13776,63 @@ fn a_lock_key_during_a_redial_is_dropped_and_switches_nothing() {
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
     };
-    assert_eq!(held_inputs, Vec::new());
-    assert_eq!(viewer.client.get_lock_mode(), LockMode::Normal);
-    assert_eq!(viewer.client.get_pending_lock_command_id(), None);
+    let [HeldInput::LockCommand {
+        lock_command_id,
+        lock_mode: LockMode::Locked,
+        lock_state_before_command: (LockMode::Normal, None),
+        ..
+    }] = held_inputs.as_slice()
+    else {
+        panic!("the lock key is held as its lock command, not {held_inputs:?}");
+    };
+    assert_eq!(viewer.client.get_lock_mode(), LockMode::Locked);
+    assert_eq!(
+        viewer.client.get_pending_lock_command_id(),
+        Some(*lock_command_id)
+    );
 }
 
 #[test]
 fn keybinding_hint_popup_bindings_with_no_link_run_on_the_viewer_and_are_held_as_nothing() {
     let mut client = build_test_client();
     let (request_sender, request_receiver) = mpsc::channel();
-    let mut uplink = build_test_uplink(request_sender);
-    let mut link_recoveries = [
-        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-    ];
+    let mut uplink = build_test_uplink_without_link(request_sender);
 
-    for link_recovery in &mut link_recoveries {
-        for action_name in [
-            "toggle-keybinding-hint-popup",
-            "scroll-keybinding-hint-popup-down",
-        ] {
-            assert_eq!(
-                hold_fired_binding(
-                    link_recovery,
-                    &mut client,
-                    &mut uplink,
-                    build_core_fired_action(action_name)
-                ),
-                ControlFlow::Continue(())
-            );
-        }
-        assert_eq!(
-            client
-                .find_shown_keybinding_hint_popup()
-                .map(
-                    |shown_keybinding_hint_popup| shown_keybinding_hint_popup.first_shown_row_index
-                ),
-            Some(1),
-            "the toggle opens the popup and the step scrolls it"
-        );
+    for action_name in [
+        "toggle-keybinding-hint-popup",
+        "scroll-keybinding-hint-popup-down",
+    ] {
         assert_eq!(
             hold_fired_binding(
-                link_recovery,
                 &mut client,
                 &mut uplink,
-                build_core_fired_action("close-keybinding-hint-popup"),
+                build_core_fired_action(action_name)
             ),
             ControlFlow::Continue(())
         );
-        assert_eq!(client.get_keybinding_hint_popup_content(), None);
     }
-
-    let [_, LinkRecovery::RestartRejoin {
-        input_hold: Some(input_hold),
-    }] = &link_recoveries
-    else {
-        panic!("holding never changes the recovery or ends the hold");
-    };
-    assert_eq!(input_hold.held_inputs, Vec::new());
+    assert_eq!(
+        client
+            .find_shown_keybinding_hint_popup()
+            .map(|shown_keybinding_hint_popup| shown_keybinding_hint_popup.first_shown_row_index),
+        Some(1),
+        "the toggle opens the popup and the step scrolls it"
+    );
+    assert_eq!(
+        hold_fired_binding(
+            &mut client,
+            &mut uplink,
+            build_core_fired_action("close-keybinding-hint-popup"),
+        ),
+        ControlFlow::Continue(())
+    );
+    assert_eq!(client.get_keybinding_hint_popup_content(), None);
+    assert_eq!(
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
+        Some(Vec::new())
+    );
     assert_eq!(
         request_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty)
@@ -13396,13 +13860,8 @@ fn a_restart_drops_a_text_only_key_that_closes_the_keybinding_hint_popup() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -13421,27 +13880,18 @@ fn a_restart_drops_a_text_only_key_that_closes_the_keybinding_hint_popup() {
 fn a_binding_the_action_table_refuses_is_held_as_nothing() {
     let mut client = build_test_client();
     let (request_sender, _request_receiver) = mpsc::channel();
-    let mut uplink = build_test_uplink(request_sender);
-    let mut link_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
+    let mut uplink = build_test_uplink_without_link(request_sender);
     let unregistered_binding = build_core_fired_action("no-such-action");
 
     assert_eq!(
-        hold_fired_binding(
-            &mut link_recovery,
-            &mut client,
-            &mut uplink,
-            unregistered_binding
-        ),
+        hold_fired_binding(&mut client, &mut uplink, unregistered_binding),
         ControlFlow::Continue(())
     );
 
-    let LinkRecovery::RestartRejoin { input_hold } = link_recovery else {
-        panic!("holding never changes the recovery");
-    };
     assert_eq!(
-        input_hold.map(|input_hold| input_hold.held_inputs),
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
         Some(Vec::new())
     );
 }
@@ -13464,19 +13914,14 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
         SystemTime::UNIX_EPOCH,
     );
     let (request_sender, request_receiver) = mpsc::channel();
-    let mut uplink = build_test_uplink(request_sender);
-    let mut link_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
+    let mut uplink = build_test_uplink_without_link(request_sender);
 
     let stale_lock_flow = hold_fired_binding(
-        &mut link_recovery,
         &mut client,
         &mut uplink,
         build_core_fired_action("toggle-lock"),
     );
     let stale_center_flow = hold_fired_binding(
-        &mut link_recovery,
         &mut client,
         &mut uplink,
         build_core_fired_action("toggle-notification-center"),
@@ -13488,13 +13933,13 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
     );
     assert_eq!(client.get_lock_mode(), LockMode::Normal);
     assert_eq!(client.get_pending_lock_command_id(), None);
-    let LinkRecovery::RestartRejoin {
-        input_hold: Some(input_hold),
-    } = &link_recovery
-    else {
-        panic!("holding never changes the recovery or ends the hold");
-    };
-    assert_eq!(input_hold.held_inputs, Vec::new());
+    assert_eq!(
+        uplink
+            .offline_hold
+            .as_ref()
+            .map(|offline_hold| offline_hold.held_inputs.as_slice()),
+        Some([].as_slice())
+    );
     let posted_texts: Vec<String> = client
         .get_notification_history()
         .list_merged_entries()
@@ -13512,27 +13957,18 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
         painted_input_pane_moved_by_others_count: 1,
         ..build_core_fired_action("toggle-lock")
     };
-    let current_lock_flow = hold_fired_binding(
-        &mut link_recovery,
-        &mut client,
-        &mut uplink,
-        current_lock_binding.clone(),
-    );
+    let current_lock_flow =
+        hold_fired_binding(&mut client, &mut uplink, current_lock_binding.clone());
 
     assert_eq!(current_lock_flow, ControlFlow::Continue(()));
     assert_eq!(client.get_lock_mode(), LockMode::Locked);
-    let LinkRecovery::RestartRejoin {
-        input_hold: Some(input_hold),
-    } = link_recovery
-    else {
-        panic!("holding never changes the recovery or ends the hold");
-    };
+    let offline_hold = uplink.offline_hold.expect("the hold is not full");
     let [HeldInput::LockCommand {
         lock_command_id,
         lock_mode: LockMode::Locked,
         fired_action,
         lock_state_before_command: (LockMode::Normal, None),
-    }] = input_hold.held_inputs.as_slice()
+    }] = offline_hold.held_inputs.as_slice()
     else {
         panic!("the current lock binding is held as its lock command");
     };
@@ -13591,9 +14027,7 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
     let mut client = build_test_client();
     let lock_command_id_sent_before_the_restart = CommandId::new();
     client.apply_lock_command(lock_command_id_sent_before_the_restart, LockMode::Locked);
-    let mut link_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
+    let mut uplink = build_test_uplink_without_link(mpsc::channel().0);
     let held_unlock_input = build_held_binding(
         &mut client,
         DispatchPlan::Command(Box::new(build_expected_lock_command(false))),
@@ -13618,7 +14052,7 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
             ),
         }
     );
-    link_recovery.hold_input(&mut client, held_unlock_input);
+    uplink.hold_offline_input(&mut client, held_unlock_input);
     assert_eq!(client.get_lock_mode(), LockMode::Normal);
     assert_eq!(
         client.get_pending_lock_command_id(),
@@ -13636,7 +14070,7 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
     else {
         panic!("a lock binding is held as a lock command, not {held_lock_input:?}");
     };
-    link_recovery.hold_input(&mut client, held_lock_input);
+    uplink.hold_offline_input(&mut client, held_lock_input);
     assert_eq!(client.get_lock_mode(), LockMode::Locked);
     assert_eq!(
         client.get_pending_lock_command_id(),
@@ -13644,7 +14078,7 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
     );
 
     for _ in 0..MAX_HELD_INPUT_COUNT - 1 {
-        link_recovery.hold_input(
+        uplink.hold_offline_input(
             &mut client,
             HeldInput::Keyboard {
                 key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
@@ -13655,10 +14089,12 @@ fn an_overflowing_hold_puts_back_the_lock_mode_from_before_its_first_lock_comman
         );
     }
 
-    let LinkRecovery::RestartRejoin { input_hold } = link_recovery else {
-        panic!("holding never changes the recovery");
-    };
-    assert_eq!(input_hold.map(|input_hold| input_hold.held_inputs), None);
+    assert_eq!(
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
+        None
+    );
     assert_eq!(client.get_lock_mode(), LockMode::Locked);
     assert_eq!(
         client.get_pending_lock_command_id(),
@@ -13671,9 +14107,7 @@ fn a_restart_rejoin_closes_the_open_center_and_holds_the_keys_typed_after_it() {
     let mut client = build_test_client();
     client.notification_history.open_notification_center(true);
     client.set_link_status(LinkStatus::AwaitingRestartedSession);
-    let mut link_recovery = LinkRecovery::RestartRejoin {
-        input_hold: Some(InputHold::default()),
-    };
+    let mut uplink = build_test_uplink_without_link(mpsc::channel().0);
     let typed_key_input = HeldInput::Keyboard {
         key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
             'a',
@@ -13681,13 +14115,12 @@ fn a_restart_rejoin_closes_the_open_center_and_holds_the_keys_typed_after_it() {
         painted_input_pane_moved_by_others_count: 0,
     };
 
-    link_recovery.hold_input(&mut client, typed_key_input.clone());
+    uplink.hold_offline_input(&mut client, typed_key_input.clone());
 
-    let LinkRecovery::RestartRejoin { input_hold } = link_recovery else {
-        panic!("holding never changes the recovery");
-    };
     assert_eq!(
-        input_hold.map(|input_hold| input_hold.held_inputs),
+        uplink
+            .offline_hold
+            .map(|offline_hold| offline_hold.held_inputs),
         Some(vec![typed_key_input])
     );
     assert!(!client
@@ -13710,7 +14143,7 @@ fn held_lock_commands_go_up_under_their_own_ids_and_leave_the_mode_and_open_sequ
     let first_lock_command_id = CommandId::new();
     let second_lock_command_id = CommandId::new();
 
-    send_held_inputs(
+    send_after_rejoin(
         &mut client,
         &mut uplink,
         vec![
@@ -13786,7 +14219,7 @@ fn a_new_connection_with_no_held_lock_command_waits_for_no_lock_command() {
     let mut uplink = build_test_uplink(request_sender);
     client.apply_lock_command(CommandId::new(), LockMode::Locked);
 
-    send_held_inputs(&mut client, &mut uplink, Vec::new());
+    send_after_rejoin(&mut client, &mut uplink, Vec::new());
 
     assert_eq!(request_receiver.try_iter().count(), 0);
     assert_eq!(client.get_lock_mode(), LockMode::Locked);
@@ -13803,13 +14236,8 @@ fn a_join_read_before_a_quit_hands_the_quit_to_the_new_link() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((joined_session, held_inputs)) = stretch_result else {
         panic!("the join was read first");
@@ -13839,13 +14267,8 @@ fn a_quit_read_before_a_join_leaves_and_closes_the_joined_connection() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
     assert_eq!(
         stretch_result.err(),
         Some(AttachmentEnding::LeftWhileReconnecting)
@@ -13859,7 +14282,7 @@ fn a_quit_read_before_a_join_leaves_and_closes_the_joined_connection() {
 fn a_join_whose_attempt_finds_the_channel_gone_leaves_and_closes_the_joined_connection() {
     let (joined_session, mut session_connection) = build_joined_session(ClientId::new());
     let unanswered_joined_session = Mutex::new(Some(joined_session));
-    let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> = Arc::new(move || {
+    let attempt_rejoin: AttemptRejoin = Arc::new(move |_: &AtomicBool| {
         let joined_session = unanswered_joined_session
             .lock()
             .expect("the join outlives every panic")
@@ -13880,16 +14303,10 @@ fn a_join_whose_attempt_finds_the_channel_gone_leaves_and_closes_the_joined_conn
 #[test]
 fn a_rejoin_attempt_that_panics_ends_the_stretch_as_a_lost_link() {
     let mut viewer = TestViewerWithoutLink::new();
-    let attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync> =
-        Arc::new(|| panic!("the attempt broke"));
+    let attempt_rejoin: AttemptRejoin = Arc::new(|_: &AtomicBool| panic!("the attempt broke"));
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     assert_eq!(
         stretch_result.err(),
@@ -13947,6 +14364,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
             request_sender: mpsc::channel().0,
             direct_request_sender: Some(request_sender),
             writer_end_receiver,
+            last_written_request_id: Arc::new(AtomicU64::new(0)),
         }),
         registry: ActionRegistry::new(),
         next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
@@ -13955,10 +14373,12 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         sent_viewer_consent: ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         sent_is_terminal_focused: None,
         session_name: SessionId::new().to_string(),
+        access_end_watch: AccessEndWatch::default(),
         is_linked: true,
         link_serial: 0,
         transfer_ticket: None,
@@ -13966,6 +14386,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         paste_upload: build_test_paste_upload(),
         pane_download: PaneDownload::from_remote_session(None, build_incoming_channel().0),
         forward_job_sender: None,
+        forwarded_port_reader: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: build_incoming_channel().0,
         is_automatic_forwarding_on: false,
@@ -13974,6 +14395,16 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        untaken_inputs: VecDeque::new(),
+        offline_hold: None,
+        held_input_typed_at: None,
+        lost_input: LostInput::default(),
+        answered_input_refusal_count: 0,
+        session_clock: SessionClock::default(),
+        session_answered_at: None,
+        line_check: LineCheck::default(),
+        link_check: None,
+        server_label: None,
     };
     let quit_started_at = Instant::now();
 
@@ -14596,64 +15027,6 @@ fn a_new_connection_reports_a_measured_cell_size() {
         panic!("expected a Resize, got {:?}", request.request_kind);
     };
     assert_eq!(cell_size, Some(measured_cell_size));
-}
-
-#[test]
-fn the_redial_wait_doubles_to_eight_seconds_and_holds_there() {
-    let initial_redial_wait = FIRST_REDIAL_WAIT_DURATION;
-    let doubled_redial_wait = compute_next_redial_wait(initial_redial_wait);
-    let quadrupled_redial_wait = compute_next_redial_wait(doubled_redial_wait);
-    let capped_redial_wait = compute_next_redial_wait(quadrupled_redial_wait);
-    let repeated_capped_redial_wait = compute_next_redial_wait(capped_redial_wait);
-
-    assert_eq!(initial_redial_wait, Duration::from_secs(1));
-    assert_eq!(doubled_redial_wait, Duration::from_secs(2));
-    assert_eq!(quadrupled_redial_wait, Duration::from_secs(4));
-    assert_eq!(capped_redial_wait, Duration::from_secs(8));
-    assert_eq!(repeated_capped_redial_wait, Duration::from_secs(8));
-}
-
-#[test]
-fn a_pause_ending_on_or_past_the_window_is_not_taken() {
-    // The first pause always fits: the ladder dials at least once.
-    assert!(can_redial_pause_fit(
-        Duration::ZERO,
-        FIRST_REDIAL_WAIT_DURATION
-    ));
-
-    // 111 + 8 lands at 119 and fits; 112 + 8 lands exactly on 120 and does not.
-    assert!(can_redial_pause_fit(
-        Duration::from_secs(111),
-        Duration::from_secs(8)
-    ));
-    assert!(!can_redial_pause_fit(
-        Duration::from_secs(112),
-        Duration::from_secs(8)
-    ));
-
-    // A pause that would end long past the window is refused too.
-    assert!(!can_redial_pause_fit(
-        REDIAL_WINDOW_DURATION,
-        FIRST_REDIAL_WAIT_DURATION
-    ));
-}
-
-#[test]
-fn every_pause_the_ladder_hands_out_stays_inside_the_window() {
-    // Walking the real ladder from the first pause, the loop stops before any
-    // pause crosses 120 seconds, and it stops after taking at least one.
-    let mut elapsed_duration = Duration::ZERO;
-    let mut redial_wait = FIRST_REDIAL_WAIT_DURATION;
-    let mut pause_count = 0;
-    while can_redial_pause_fit(elapsed_duration, redial_wait) {
-        elapsed_duration += redial_wait;
-        redial_wait = compute_next_redial_wait(redial_wait);
-        pause_count += 1;
-    }
-
-    assert_eq!(pause_count, 17);
-    assert_eq!(elapsed_duration, Duration::from_secs(119));
-    assert!(elapsed_duration < REDIAL_WINDOW_DURATION);
 }
 
 #[test]
@@ -16022,6 +16395,7 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
             ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         );
@@ -16074,6 +16448,20 @@ fn start_test_attachment(
     mpsc::Receiver<IpcRequest>,
     mpsc::Receiver<AttachmentEnding>,
 ) {
+    start_test_attachment_on_link(home, remote_link_timeout_ms, first_incoming_events, None)
+}
+
+/// [`start_test_attachment`] on a link that `link_check` checks.
+fn start_test_attachment_on_link(
+    home: Home,
+    remote_link_timeout_ms: u32,
+    first_incoming_events: Vec<Incoming>,
+    link_check: Option<LinkCheck>,
+) -> (
+    mpsc::SyncSender<Incoming>,
+    mpsc::Receiver<IpcRequest>,
+    mpsc::Receiver<AttachmentEnding>,
+) {
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     for incoming_event in first_incoming_events {
         incoming_sender
@@ -16089,6 +16477,7 @@ fn start_test_attachment(
         let mut screen = build_test_screen();
         let mut uplink = build_test_uplink(request_sender);
         uplink.remote_link_timeout_ms = remote_link_timeout_ms;
+        uplink.link_check = link_check;
         uplink.local_echo = LocalEcho::new(
             matches!(home, Home::Remote { .. }),
             client.get_client_config().local_echo,
@@ -16171,6 +16560,110 @@ fn a_local_echo_change_applies_before_the_next_key_of_the_same_pass() {
         .map(|key_input| key_input.input_sequence)
         .collect();
     assert_eq!(input_sequences, vec![NonZeroU64::new(1), None]);
+}
+
+/// The check of a link that leaves from `local_ip_address` and reads nothing.
+fn build_silent_link_check(local_ip_address: std::net::IpAddr) -> LinkCheck {
+    let (_session_connection, reader, _writer) = build_test_event_stream();
+    LinkCheck::start(reader, SocketAddr::new(local_ip_address, 40000)).1
+}
+
+/// Run a remote attachment whose first event is a change of the network, on a
+/// link that leaves from `local_ip_address` and gives no answer. The dial after
+/// it finds no saved server, which ends the attachment. Returns how long that
+/// took and every request the link got.
+fn run_silent_link_after_network_change(
+    local_ip_address: std::net::IpAddr,
+) -> (Duration, Vec<IpcRequestKind>) {
+    let started_at = Instant::now();
+    let (_incoming_sender, request_receiver, attachment_ending_receiver) =
+        start_test_attachment_on_link(
+            build_remote_home(),
+            60_000,
+            vec![Incoming::NetworkChanged],
+            Some(build_silent_link_check(local_ip_address)),
+        );
+    let attachment_ending = attachment_ending_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the attachment ended");
+    let ended_after = started_at.elapsed();
+    assert!(
+        matches!(attachment_ending, AttachmentEnding::LinkLost(_)),
+        "{attachment_ending:?}"
+    );
+    let sent_request_kinds = request_receiver
+        .try_iter()
+        .map(|sent_request| sent_request.request_kind)
+        .collect();
+    (ended_after, sent_request_kinds)
+}
+
+#[test]
+fn a_silent_link_after_a_network_change_is_left_after_2_seconds_and_dialled_at_once() {
+    let (ended_after, sent_request_kinds) =
+        run_silent_link_after_network_change(TEST_LOCAL_ADDRESS.ip());
+
+    assert_eq!(
+        sent_request_kinds,
+        vec![
+            IpcRequestKind::MeasureRoundTrip,
+            IpcRequestKind::Ping,
+            IpcRequestKind::Leaving { is_returning: true },
+        ]
+    );
+    assert!(
+        ended_after >= Duration::from_secs(2) && ended_after < Duration::from_secs(3),
+        "{ended_after:?}"
+    );
+}
+
+#[test]
+fn a_link_from_an_address_this_machine_lost_is_left_and_dialled_at_once() {
+    // TEST-NET-1 of RFC 5737, which no machine holds.
+    let absent_address = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+    let (ended_after, sent_request_kinds) = run_silent_link_after_network_change(absent_address);
+
+    assert_eq!(
+        sent_request_kinds,
+        vec![IpcRequestKind::Leaving { is_returning: true }]
+    );
+    assert!(ended_after < Duration::from_secs(1), "{ended_after:?}");
+}
+
+#[test]
+fn a_link_that_answers_after_a_network_change_is_kept() {
+    let (incoming_sender, request_receiver, attachment_ending_receiver) =
+        start_test_attachment_on_link(
+            build_remote_home(),
+            60_000,
+            vec![Incoming::NetworkChanged],
+            Some(build_silent_link_check(TEST_LOCAL_ADDRESS.ip())),
+        );
+    let check_request = request_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the check goes out");
+    assert_eq!(check_request.request_kind, IpcRequestKind::MeasureRoundTrip);
+    incoming_sender
+        .send(Incoming::Frame {
+            connection_index: INITIAL_CONNECTION_INDEX,
+            session_event_result: Ok(SessionEvent::RoundTripAnswer {
+                request_id: check_request.request_id,
+                session_uptime: None,
+            }),
+        })
+        .expect("the loop's channel takes it");
+
+    assert_eq!(
+        attachment_ending_receiver.recv_timeout(Duration::from_millis(2500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the link stands past the time a silent one has"
+    );
+    let _ = incoming_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+    assert_eq!(
+        attachment_ending_receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(AttachmentEnding::TerminalGone)
+    );
 }
 
 #[test]
@@ -16283,6 +16776,7 @@ fn a_slow_round_trip_answer_numbers_the_keys_that_follow_it() {
             connection_index: 0,
             session_event_result: Ok(SessionEvent::RoundTripAnswer {
                 request_id: round_trip_request.request_id,
+                session_uptime: None,
             }),
         })
         .expect("the loop's channel takes it");
@@ -17255,13 +17749,8 @@ fn while_reconnecting_a_paste_read_after_the_deadline_is_held_after_the_binding_
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -18304,13 +18793,8 @@ fn a_restart_holds_the_pane_keys_of_one_read_as_one_input() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        Vec::new(),
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, Vec::new(), attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -19039,6 +19523,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
                 pane_listening_ports: None,
+                waiting_viewer_requests: Vec::new(),
             }),
             build_session_event_incoming(SessionEvent::NotificationPosted {
                 revision: 1,
@@ -19103,6 +19588,7 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
                 dropped_command_rejection_count: 2,
                 download_offers: Vec::new(),
                 pane_listening_ports: None,
+                waiting_viewer_requests: Vec::new(),
             }),
         ],
     );
@@ -19160,6 +19646,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })],
     );
 
@@ -20056,6 +20543,7 @@ fn a_resync_keeps_the_lock_command_the_viewer_waits_for() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         })],
     );
 
@@ -20489,13 +20977,8 @@ fn a_key_press_while_reconnecting_closes_the_chip_tooltip_and_stays_held() {
     let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
         build_blocked_attempt();
 
-    let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
-        vec![key_event],
-        attempt_rejoin,
-    );
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, vec![key_event], attempt_rejoin);
 
     let Ok((_joined_session, held_inputs)) = stretch_result else {
         panic!("the queued join ends the stretch");
@@ -20534,9 +21017,7 @@ fn a_mouse_event_while_reconnecting_closes_the_chip_tooltip() {
         build_blocked_attempt();
 
     let stretch_result = viewer.run_without_link(
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(InputHold::default()),
-        },
+        LinkRecovery::RestartRejoin,
         vec![build_input_incoming(mouse_event, Instant::now())],
         attempt_rejoin,
     );
@@ -20757,6 +21238,7 @@ fn a_resync_takes_down_the_toast_of_a_pane_that_waits_no_more_and_shows_one_that
                 dropped_command_rejection_count: 0,
                 download_offers: Vec::new(),
                 pane_listening_ports: None,
+                waiting_viewer_requests: Vec::new(),
             }),
         ],
     );
@@ -20837,6 +21319,7 @@ fn build_remote_action_consent(should_auto_forward_ports: bool) -> ViewerConsent
     ViewerConsent {
         can_server_act_on_viewer: true,
         should_auto_forward_ports,
+        can_server_write_clipboard: true,
         should_show_system_notifications: false,
     }
 }
@@ -20927,6 +21410,68 @@ fn a_consent_with_automatic_forwards_off_queues_no_stop_while_forwarding_is_off(
         forward_job_receiver.try_recv().map(|_| ()),
         Err(mpsc::TryRecvError::Empty)
     );
+}
+
+#[test]
+fn a_consent_that_refuses_remote_actions_ends_every_forward_even_when_the_session_heard_it() {
+    let refusing_consent = ViewerConsent {
+        can_server_act_on_viewer: false,
+        should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
+        should_show_system_notifications: false,
+    };
+    for sent_viewer_consent in [build_remote_action_consent(true), refusing_consent] {
+        let (request_sender, _request_receiver) = mpsc::channel();
+        let mut uplink = build_test_uplink(request_sender);
+        uplink.sent_viewer_consent = sent_viewer_consent;
+        uplink.is_automatic_forwarding_on = true;
+        let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+        uplink.forward_job_sender = Some(forward_job_sender);
+
+        uplink.send_viewer_consent(refusing_consent);
+
+        let Ok(forward_worker::ForwardWorkerJob::EndForwardsWithoutPermission) =
+            forward_job_receiver.try_recv()
+        else {
+            panic!("the consent queues one EndForwardsWithoutPermission job");
+        };
+        assert_eq!(
+            forward_job_receiver.try_recv().map(|_| ()),
+            Err(mpsc::TryRecvError::Empty)
+        );
+        assert!(!uplink.is_automatic_forwarding_on);
+    }
+}
+
+#[test]
+fn a_config_read_with_no_link_ends_the_forwards_it_does_not_allow() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let (attempt_rejoin, _attempt_count) = build_counted_attempt();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+    let leftover_events = vec![
+        build_local_echo_config_change(LocalEchoMode::Auto),
+        viewer.build_key_press_event(build_quit_chord()),
+    ];
+
+    let stretch_result = viewer.run_without_link_on_uplink(
+        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
+        leftover_events,
+        attempt_rejoin,
+        &mut uplink,
+    );
+
+    assert_eq!(
+        stretch_result.err(),
+        Some(AttachmentEnding::LeftWhileReconnecting)
+    );
+    let Ok(forward_worker::ForwardWorkerJob::EndForwardsWithoutPermission) =
+        forward_job_receiver.try_recv()
+    else {
+        panic!("a config that allows nothing ends every forward");
+    };
 }
 
 #[test]
@@ -21062,6 +21607,39 @@ fn ending_every_forward_with_no_worker_answers_at_once() {
     let mut uplink = build_test_uplink(request_sender);
 
     assert!(uplink.end_all_forwards(Instant::now()));
+}
+
+#[test]
+fn a_silent_link_tells_the_forward_worker_to_drop_its_link() {
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (forward_job_sender, forward_job_receiver) = mpsc::channel();
+    uplink.forward_job_sender = Some(forward_job_sender);
+
+    uplink.end_silent_connections();
+
+    let Ok(forward_worker::ForwardWorkerJob::DropForwardLink) = forward_job_receiver.try_recv()
+    else {
+        panic!("a silent link queues one DropForwardLink job");
+    };
+    assert_eq!(
+        forward_job_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
+    );
+}
+
+/// A connected loopback socket and its peer, whose reads wait 10 seconds at
+/// most.
+pub(super) fn build_attempt_socket() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the listener");
+    let attempt_socket =
+        std::net::TcpStream::connect(listener.local_addr().expect("the listener address"))
+            .expect("connect the pair");
+    let (peer_socket, _) = listener.accept().expect("accept the pair");
+    peer_socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout is set");
+    (attempt_socket, peer_socket)
 }
 
 #[test]

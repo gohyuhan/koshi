@@ -36,9 +36,9 @@ use koshi_ipc::router::{
 };
 use koshi_ipc::wire::WireName;
 
-use crate::cli::SessionReference;
 use crate::output::{ConnectTarget, RemoteListenNote, RemoteReady};
 use crate::{output, prompt, targeting};
+use koshi_core::command_target::SessionReference;
 use koshi_link::config::APP_CONFIG_FILE_NAME;
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
@@ -394,7 +394,7 @@ fn resolve_remote_access_ready(
             config_file_path: _,
         } => Ok(RemoteReady::Blocked {
             is_remote_access_enabled,
-            open_refusal,
+            open_refusal: open_refusal.into_string(),
             connect_target: remote_port.map(build_connect_target),
         }),
         unexpected_router_result => Err(build_router_refusal(&unexpected_router_result)),
