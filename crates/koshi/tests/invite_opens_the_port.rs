@@ -229,6 +229,8 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
         Some(find_unassigned_loopback_address()),
     );
     let _router = start_router_process(router_home_directory.path(), &runtime_directory);
+    // Without an answering router, the command starts one that reads its own file.
+    drop(connect_to_router(&runtime_directory));
     let run_invite = || {
         build_koshi_command_under_home(command_home_directory.path())
             .env("KOSHI_RUNTIME_DIR", &runtime_directory)
