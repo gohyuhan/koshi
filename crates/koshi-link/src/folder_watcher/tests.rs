@@ -363,6 +363,36 @@ fn opened_entries_take_room_until_they_are_dropped() {
 }
 
 #[test]
+fn files_that_a_watch_took_count_once_and_end_no_other_watch() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [first_path, second_path] = make_folders(&directory, [2, 2]);
+    // The two folders take each of the 6 places.
+    let (folder_watcher, event_receiver) = start_test_watcher(6);
+    watch_folder(&folder_watcher, &first_path, &FollowedNames::Every)
+        .expect("the first folder is watched");
+    let mut second_entries = folder_watcher
+        .open_entries(&second_path, &FollowedNames::Every, usize::MAX, || false)
+        .expect("the second folder fits");
+    assert_eq!(count_taken(&folder_watcher), 6);
+    folder_watcher
+        .watch(&second_path, &FollowedNames::Every, &mut second_entries)
+        .expect("the second folder is watched");
+    assert_eq!(count_taken(&folder_watcher), 6);
+
+    std::fs::rename(first_path.join("0"), first_path.join("renamed")).expect("the file is renamed");
+    assert_eq!(
+        drain_events(&event_receiver),
+        [
+            (RENAMED, first_path.join("0")),
+            (RENAMED, first_path.join("renamed"))
+        ]
+    );
+    assert!(folder_watcher.is_following(&first_path, &FollowedNames::Every));
+    drop(second_entries);
+    assert_eq!(count_taken(&folder_watcher), 6);
+}
+
+#[test]
 fn a_call_with_no_room_ends_watches_only_until_its_entries_fit() {
     let directory = TempDir::new().expect("the directory is made");
     let [first_path, second_path, new_path] = make_folders(&directory, [1, 1, 2]);

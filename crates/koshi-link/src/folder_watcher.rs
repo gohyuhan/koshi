@@ -7,8 +7,8 @@
 //!
 //! One kernel queue holds one open file for each watched folder and one for
 //! each entry that the watcher follows. The files that [`FolderWatcher::open_entries`]
-//! opens take room of the watcher's limit before they open, until their
-//! [`OpenedEntries`] is dropped. A write into a folder makes the watch
+//! opens take room of the watcher's limit before they open. [`FolderWatcher::watch`]
+//! turns that room into the room of the watch. A write into a folder makes the watch
 //! thread read the followed names of that folder again and compare them with the
 //! names that stood there before.
 //!
@@ -180,7 +180,8 @@ struct OpenedEntry {
     event_file: Option<EventFile>,
 }
 
-/// Entries of one folder, open before the watch of the folder is placed. A drop
+/// Entries of one folder, open before the watch of the folder is placed. They hold
+/// room of the watcher's limit until [`FolderWatcher::watch`] takes them. A drop
 /// closes the entries that no watch took, then gives their room back.
 #[derive(Default)]
 pub struct OpenedEntries {
@@ -188,22 +189,12 @@ pub struct OpenedEntries {
     reserved_room: Option<ReservedRoom>,
 }
 
-impl OpenedEntries {
-    /// How much of the watcher's limit these entries hold.
-    fn count_reserved(&self) -> usize {
-        self.reserved_room
-            .as_ref()
-            .map_or(0, |reserved_room| reserved_room.file_count)
-    }
-}
-
-/// Room of a watcher's limit for `file_count` files that one call opens. A drop
-/// gives it back and wakes the calls that wait for it.
+/// The reservation `reservation_number` of a watcher's limit. A drop ends it when it
+/// stands, and wakes the calls that wait for its end.
 struct ReservedRoom {
     watched_folders: Arc<Mutex<WatchedFolders>>,
     reservation_ended: Arc<Condvar>,
     reservation_number: usize,
-    file_count: usize,
 }
 
 impl Drop for ReservedRoom {
@@ -459,7 +450,6 @@ impl FolderWatcher {
                     watched_folders: Arc::clone(&self.watched_folders),
                     reservation_ended: Arc::clone(&self.reservation_ended),
                     reservation_number,
-                    file_count,
                 });
             }
             if watched_folders.has_reservation(folder_path) {
@@ -480,7 +470,8 @@ impl FolderWatcher {
     /// Watch the folder at `folder_path` and follow `followed_names` in it, next to the
     /// names that a standing watch of the folder follows. Each change after the
     /// return is reported. Takes the entries it needs from `opened_entries`, and
-    /// opens the others itself.
+    /// opens the others itself. A new or a larger watch closes the entries that it
+    /// does not need and ends their reservation, so each open file counts once.
     ///
     /// # Errors
     /// The folder has no new watch after an error. A standing watch stays, or it
@@ -715,6 +706,28 @@ impl WatchedFolders {
         reservation_number
     }
 
+    /// How much of the limit the reservation of `opened_entries` takes. `0` when none
+    /// stands.
+    fn count_reserved(&self, opened_entries: &OpenedEntries) -> usize {
+        opened_entries
+            .reserved_room
+            .as_ref()
+            .and_then(|reserved_room| {
+                self.reservation_by_number
+                    .get(&reserved_room.reservation_number)
+            })
+            .map_or(0, |reservation| reservation.file_count)
+    }
+
+    /// Close the entries left in `opened_entries` and end their reservation.
+    fn end_reservation(&mut self, opened_entries: &mut OpenedEntries) {
+        opened_entries.entry_by_name.clear();
+        if let Some(reserved_room) = &opened_entries.reserved_room {
+            self.reservation_by_number
+                .remove(&reserved_room.reservation_number);
+        }
+    }
+
     /// Check that the folder at `folder_path` can take `followed_count` of the limit.
     /// The room that `opened_entries` holds is free for it.
     fn check_room(
@@ -730,7 +743,7 @@ impl WatchedFolders {
             .folder_by_path
             .get(folder_path)
             .map_or(0, WatchedFolder::count_followed);
-        let other_count = self.count_taken() - standing_count - opened_entries.count_reserved();
+        let other_count = self.count_taken() - standing_count - self.count_reserved(opened_entries);
         if other_count + followed_count > self.maximum_followed_count {
             return Err(FolderWatchError::NoRoom);
         }
@@ -790,6 +803,8 @@ impl WatchedFolders {
             if is_standing {
                 events.push(build_event(RENAMED, folder_path));
             }
+        } else {
+            self.end_reservation(opened_entries);
         }
         refresh_result.map(|_has_changed| ())
     }
