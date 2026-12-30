@@ -596,8 +596,8 @@ fn handle_nfs_call(
                 })
                 .and_then(|()| set_attributes(None, entry_times))
                 .and_then(|()| folder.finish_file_when_quiet(entry_id));
-            if let Err(error) = set_result {
-                writer.write_u32(session_folder_error_status(&error));
+            if let Err(folder_error) = set_result {
+                writer.write_u32(session_folder_error_status(&folder_error));
                 writer.write_wcc(Some(&before_attributes), None);
                 return Some(writer.into_bytes());
             }
@@ -666,8 +666,8 @@ fn handle_nfs_call(
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     return Some(writer.into_bytes());
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                     return Some(writer.into_bytes());
                 }
@@ -709,8 +709,8 @@ fn handle_nfs_call(
                     writer.write_bool(eof);
                     writer.write_opaque(&output_bytes);
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(entry_id, Some(&attributes));
                 }
             }
@@ -746,8 +746,8 @@ fn handle_nfs_call(
                     writer.write_u32(stable_how);
                     writer.write_u64(shared.write_verifier);
                 }
-                Err(error) => {
-                    let status = session_folder_error_status(&error);
+                Err(folder_error) => {
+                    let status = session_folder_error_status(&folder_error);
                     writer.write_u32(status);
                     writer.write_wcc(before_attributes.as_ref(), None);
                 }
@@ -930,8 +930,8 @@ fn handle_nfs_call(
                         parent_entry_id,
                         before_attributes.as_ref(),
                     ),
-                    Err(error) => {
-                        writer.write_u32(session_folder_error_status(&error));
+                    Err(folder_error) => {
+                        writer.write_u32(session_folder_error_status(&folder_error));
                         writer.write_wcc(before_attributes.as_ref(), None);
                     }
                 },
@@ -990,8 +990,8 @@ fn handle_nfs_call(
                                     .map(|attributes| (new_parent_entry_id, attributes)),
                             );
                         }
-                        Err(error) => {
-                            writer.write_u32(session_folder_error_status(&error));
+                        Err(folder_error) => {
+                            writer.write_u32(session_folder_error_status(&folder_error));
                             writer.write_wcc(old_before.as_ref(), None);
                             writer.write_wcc(new_before.as_ref(), None);
                         }
@@ -1034,8 +1034,8 @@ fn handle_nfs_call(
             };
             let listing = match folder.list_folder(folder_entry_id) {
                 Ok(listing) => listing,
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
                     return Some(writer.into_bytes());
                 }
@@ -1047,8 +1047,8 @@ fn handle_nfs_call(
                 .collect();
             let entry_ids = match folder.assign_listed_entry_ids(folder_entry_id, &entry_names) {
                 Ok(entry_ids) => entry_ids,
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
                     return Some(writer.into_bytes());
                 }
@@ -1172,8 +1172,8 @@ fn handle_nfs_call(
                     write_changed_attributes(&mut writer, folder, entry_id, None);
                     writer.write_u64(shared.write_verifier);
                 }
-                Err(error) => {
-                    writer.write_u32(session_folder_error_status(&error));
+                Err(folder_error) => {
+                    writer.write_u32(session_folder_error_status(&folder_error));
                     writer.write_wcc(None, None);
                 }
             }
@@ -1215,8 +1215,12 @@ fn write_create_reply(
 ) {
     let found = match create_result {
         Ok(found) => found,
-        Err(error) => {
-            write_create_failure(writer, session_folder_error_status(&error), parent_before);
+        Err(folder_error) => {
+            write_create_failure(
+                writer,
+                session_folder_error_status(&folder_error),
+                parent_before,
+            );
             return;
         }
     };
@@ -1244,7 +1248,7 @@ fn write_create_failure(
 fn read_attributes(folder: &SessionFolder, entry_id: u64) -> Result<FileServiceAttributes, u32> {
     folder
         .read_entry_attributes(entry_id)
-        .map_err(|error| session_folder_error_status(&error))
+        .map_err(|folder_error| session_folder_error_status(&folder_error))
 }
 
 /// The attributes of `entry_id` that a reply can leave out. This read waits for
@@ -1319,11 +1323,11 @@ fn lookup_child(
     }
     folder
         .lookup_entry(parent_entry_id, entry_name)
-        .map_err(|error| session_folder_error_status(&error))
+        .map_err(|folder_error| session_folder_error_status(&folder_error))
 }
 
-fn session_folder_error_status(error: &SessionFolderError) -> u32 {
-    match error {
+fn session_folder_error_status(folder_error: &SessionFolderError) -> u32 {
+    match folder_error {
         SessionFolderError::Refused(refusal) => refusal_status(refusal),
         SessionFolderError::StaleEntryId => NFS3ERR_STALE,
         SessionFolderError::NoCertificateFingerprint

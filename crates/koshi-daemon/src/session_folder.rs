@@ -602,11 +602,11 @@ fn split_small_files_into_calls(small_files: Vec<SmallFile>) -> Vec<ReadAheadCal
         } else {
             file_name_byte_count + folder_byte_count
         };
-        let fits_last_call = !calls.is_empty()
+        let should_extend_last_call = !calls.is_empty()
             && cache_byte_count + small_file.get_cache_byte_count()
                 <= MAX_SMALL_FILE_CALL_BYTE_COUNT
             && record_byte_count + added_record_byte_count <= MAX_CALL_RECORD_BYTE_COUNT as usize;
-        if fits_last_call {
+        if should_extend_last_call {
             cache_byte_count += small_file.get_cache_byte_count();
             record_byte_count += added_record_byte_count;
         } else {

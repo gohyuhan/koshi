@@ -89,14 +89,14 @@ pub enum FollowedNames {
 }
 
 impl FollowedNames {
-    fn contains(&self, entry_name: &OsStr) -> bool {
+    fn has_name(&self, entry_name: &OsStr) -> bool {
         match self {
             FollowedNames::Every => true,
             FollowedNames::Named(entry_names) => entry_names.contains(entry_name),
         }
     }
 
-    fn contains_all(&self, other_names: &FollowedNames) -> bool {
+    fn has_all_names(&self, other_names: &FollowedNames) -> bool {
         match (self, other_names) {
             (FollowedNames::Every, _) => true,
             (FollowedNames::Named(_), FollowedNames::Every) => false,
@@ -661,7 +661,7 @@ impl WatchedFolders {
         self.folder_by_path
             .get(folder_path)
             .is_some_and(|watched_folder| {
-                watched_folder.followed_names.contains_all(followed_names)
+                watched_folder.followed_names.has_all_names(followed_names)
             })
     }
 
@@ -759,7 +759,7 @@ impl WatchedFolders {
             .get(folder_path)
             .map(|watched_folder| watched_folder.followed_names.clone());
         let next_names = match &standing_names {
-            Some(standing_names) if standing_names.contains_all(followed_names) => return Ok(()),
+            Some(standing_names) if standing_names.has_all_names(followed_names) => return Ok(()),
             Some(standing_names) => standing_names.join(followed_names),
             None => followed_names.clone(),
         };
@@ -926,7 +926,7 @@ impl WatchedFolders {
             .entry_by_name
             .iter()
             .filter(|(entry_name, _)| {
-                read_names.contains(entry_name) && !listed_entries.contains_key(*entry_name)
+                read_names.has_name(entry_name) && !listed_entries.contains_key(*entry_name)
             })
             .map(|(entry_name, followed_entry)| (entry_name.clone(), followed_entry.inode_number))
             .collect();
@@ -961,7 +961,7 @@ impl WatchedFolders {
             if is_replaced {
                 self.remove_entry(&folder_path, &entry_name);
                 replaced_entries.push((entry_name.clone(), inode_number));
-            } else if previous_names.contains(&entry_name) {
+            } else if previous_names.has_name(&entry_name) {
                 new_entries.push((entry_name.clone(), inode_number));
             }
             queue_events.extend(self.add_entry(&folder_path, entry_name, opened_entry));
