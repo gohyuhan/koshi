@@ -13,7 +13,9 @@
 //!
 //! On macOS, [`koshi_link::folder_watcher`] holds the system watches. A listing
 //! follows every entry of its folder, and a `ReadAttributes` follows the one entry
-//! it names. A folder that the watcher cannot take gets no watch number.
+//! it names. The entries open before the registry lock is taken, and take their room
+//! of the watcher's limit before they open. A folder that the watcher cannot take
+//! gets no watch number.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -54,15 +56,17 @@ pub(crate) const MAX_RAW_EVENT_COUNT: usize = 4096;
 #[cfg(windows)]
 pub(crate) const WINDOWS_WATCH_LIMIT: usize = 1024;
 
-/// How many folders one install batch of a listing opens and watches.
-pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize = 64;
+/// How many folders one install batch of a listing opens and watches: 1 on macOS,
+/// and 64 elsewhere. A macOS batch opens every entry of its folders.
+pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize =
+    if cfg!(target_os = "macos") { 1 } else { 64 };
 
 /// The soft open-file limit that a macOS router asks for: 32768.
 #[cfg(target_os = "macos")]
 const ROUTER_OPEN_FILE_LIMIT: u64 = 32_768;
 
-/// The most folders and entries that one macOS router watches: 16384. Each one
-/// takes one open file.
+/// The most folders and entries that one macOS router watches, or opens to watch:
+/// 16384. Each one takes one open file.
 #[cfg(target_os = "macos")]
 const MAX_FOLLOWED_COUNT: usize = 16_384;
 
@@ -846,13 +850,17 @@ impl FileServiceWatchRegistry {
     }
 
     /// Open the entries that the watches of `folders` follow. `entry_names` names
-    /// them, or is `None` for every entry. The caller holds no registry lock.
+    /// them, or is `None` for every entry. A folder with more than
+    /// `maximum_entry_count` of them opens none. While the system watcher has no room,
+    /// end the folder watch listed longest ago before the listing. The caller holds no
+    /// registry lock.
     #[cfg(target_os = "macos")]
     fn open_followed_entries(
         &self,
         folders: &[(Vec<String>, &File)],
         is_trusted_by_index: &[bool],
         entry_names: Option<&[String]>,
+        maximum_entry_count: usize,
         listing_start_sequence: u64,
     ) -> FollowedEntries {
         let followed_names = match entry_names {
@@ -870,11 +878,13 @@ impl FileServiceWatchRegistry {
             .map(|((folder_path_names, _folder_file), is_trusted)| {
                 let folder_watcher = folder_watcher.filter(|_| *is_trusted)?;
                 let watch_path = build_watch_path(folder_path_names);
-                if folder_watcher.is_following(&watch_path, &followed_names) {
-                    return Some(OpenedEntries::default());
-                }
                 folder_watcher
-                    .open_entries(&watch_path, &followed_names)
+                    .open_entries(&watch_path, &followed_names, maximum_entry_count, || {
+                        self.evict_oldest_folder_watch_locked(
+                            &mut self.lock_registry(),
+                            listing_start_sequence,
+                        )
+                    })
                     .inspect_err(|open_error| {
                         tracing::debug!(%open_error, "a folder gets no change watch");
                     })
@@ -973,7 +983,9 @@ impl FileServiceWatchRegistry {
     /// full limit, the folder watch listed longest ago before this
     /// listing ends, and every connection that held it gets
     /// `WatchEnded`. On macOS the entries that the watches follow have a limit
-    /// too.
+    /// too, and a folder with more than `maximum_entry_count` entries gets `None`.
+    ///
+    /// `folders` holds at most [`MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT`] folders.
     ///
     /// The registry state and the system watcher stand under one lock.
     /// The connection check, every reservation, the system watch
@@ -983,8 +995,10 @@ impl FileServiceWatchRegistry {
         server: &FileServiceCallServer,
         folders: &[(Vec<String>, &File)],
         entry_names: Option<&[String]>,
+        maximum_entry_count: usize,
         listing_start_sequence: u64,
     ) -> Vec<Option<u64>> {
+        debug_assert!(folders.len() <= MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT);
         let mut watch_numbers: Vec<Option<u64>> = vec![None; folders.len()];
         let connection_watches = {
             let watch_slot = server
@@ -998,6 +1012,9 @@ impl FileServiceWatchRegistry {
         };
         let connection_number = connection_watches.connection_number;
         let change_queue = Arc::clone(&connection_watches.change_queue);
+        if change_queue.is_ended() {
+            return watch_numbers;
+        }
         let is_trusted_by_index: Vec<bool> = folders
             .iter()
             .map(|(folder_path_names, folder_file)| {
@@ -1009,10 +1026,11 @@ impl FileServiceWatchRegistry {
             folders,
             &is_trusted_by_index,
             entry_names,
+            maximum_entry_count,
             listing_start_sequence,
         );
         #[cfg(not(target_os = "macos"))]
-        let _ = entry_names;
+        let _ = (entry_names, maximum_entry_count);
         let mut locked_registry = self.lock_registry();
         let mut reservations: Vec<WatchReservation> = Vec::new();
         for (result_index, (folder_path_names, _folder_file)) in folders.iter().enumerate() {

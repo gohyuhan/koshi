@@ -2246,6 +2246,7 @@ fn watch_created_folder(
             server,
             &[(folder_path_names.clone(), &folder_file)],
             None,
+            usize::MAX,
             watch_registry.take_listing_start_sequence(),
         )
         .first()
@@ -2289,6 +2290,7 @@ fn answer_read_attributes_call(
             server,
             &[(folder_path_names, &folder_file)],
             Some(entry_names),
+            usize::MAX,
             watch_registry.take_listing_start_sequence(),
         )
         .first()
@@ -2822,6 +2824,7 @@ fn serve_list_folder_call(
             server,
             &[(folder_path_names.clone(), &folder_file)],
             None,
+            usize::MAX,
             listing_start_sequence,
         )
         .first()
@@ -2875,7 +2878,13 @@ fn serve_list_folder_call(
                 .iter()
                 .map(|(stored_names, subfolder_file)| (stored_names.clone(), subfolder_file))
                 .collect();
-            watch_registry.add_folder_watches(server, &batch_folders, None, listing_start_sequence)
+            watch_registry.add_folder_watches(
+                server,
+                &batch_folders,
+                None,
+                remaining_entry_count,
+                listing_start_sequence,
+            )
         };
         for ((stored_names, subfolder_file), subfolder_watch_number) in
             opened_folders.into_iter().zip(batch_watch_numbers)

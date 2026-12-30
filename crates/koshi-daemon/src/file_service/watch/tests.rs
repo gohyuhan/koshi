@@ -10,6 +10,8 @@ use super::super::write::create_write_context;
 use super::super::{create_call_server, serve_one_call, FileServiceCallServer};
 use super::*;
 use crate::file_service::tests::{connected_pair, path_names_of, read_answer_record};
+#[cfg(target_os = "macos")]
+use koshi_ipc::file_service::MAX_SUBFOLDER_ENTRY_COUNT;
 use koshi_ipc::file_service::{
     read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime, EntryTimes,
     FileEntryKind, FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
@@ -538,7 +540,7 @@ fn a_new_folder_is_watched_only_while_no_name_stands_in_it() {
 }
 
 #[test]
-fn a_listing_of_a_folder_with_300_subfolders_installs_its_watches_in_batches_of_64() {
+fn a_listing_of_a_folder_with_300_subfolders_installs_its_watches_in_full_batches() {
     let root_directory = TempDir::new().expect("the root makes");
     let project_path = root_directory.path().join("project");
     std::fs::create_dir(&project_path).expect("the project makes");
@@ -566,8 +568,9 @@ fn a_listing_of_a_folder_with_300_subfolders_installs_its_watches_in_batches_of_
             .count(),
         301
     );
-    // One batch for the requested folder, then 300 subfolders in batches of 64.
-    assert_eq!(batches_after, batches_before + 1 + 300_usize.div_ceil(64));
+    // One batch for the requested folder, then the batches of the 300 subfolders.
+    let subfolder_batch_count = if cfg!(target_os = "macos") { 300 } else { 5 };
+    assert_eq!(batches_after, batches_before + 1 + subfolder_batch_count);
     let _ = watch_client.shutdown_write();
     drop(watch_client);
     watch_thread.join().expect("the watch thread ends");
@@ -1489,6 +1492,80 @@ fn an_attribute_answer_follows_its_entry_alone_and_a_listing_follows_every_entry
     assert!(!folder_watcher.is_following(&watch_path, &follow_name("asked.txt")));
 }
 
+/// A server whose system watcher follows at most `maximum_followed_count` folders
+/// and entries.
+#[cfg(target_os = "macos")]
+fn create_small_watcher_server(maximum_followed_count: usize) -> Arc<FileServiceCallServer> {
+    let server = create_watch_test_server(128);
+    let event_sender = server.watch_registry.raw_event_sender.clone();
+    let small_watcher = FolderWatcher::start(maximum_followed_count, move |event| {
+        let _ = event_sender.send(Ok(event));
+    })
+    .expect("the watcher starts");
+    assert!(server
+        .watch_registry
+        .folder_watcher
+        .set(Some(small_watcher))
+        .is_ok());
+    server
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_subfolder_that_does_not_fit_the_answer_ends_no_watch() {
+    let directory = TempDir::new().expect("the directory makes");
+    let project_path = directory.path().join("project");
+    let subfolder_path = project_path.join("sub");
+    std::fs::create_dir_all(&subfolder_path).expect("the folders make");
+    // The project leaves room for 1 more entry in the answer.
+    for file_number in 0..MAX_SUBFOLDER_ENTRY_COUNT - 2 {
+        std::fs::File::create(project_path.join(file_number.to_string())).expect("the file makes");
+    }
+    for file_number in 0..5 {
+        std::fs::File::create(subfolder_path.join(file_number.to_string()))
+            .expect("the file makes");
+    }
+    // The watch of the directory takes 2 of the 7 places, and the subfolder needs 6.
+    let server = create_small_watcher_server(7);
+    let (watch_client, watch_thread) = start_watch_stream(&server);
+    let directory_names = path_names_of(directory.path(), &[]);
+    let directory_number =
+        list_folder_watch_number(&server, &directory_names).expect("the directory number");
+
+    let listed_numbers = list_folder_watch_numbers(&server, &path_names_of(&project_path, &[]));
+    assert_eq!(listed_numbers, [None], "the answer holds the project alone");
+    assert_eq!(
+        list_folder_watch_number(&server, &directory_names),
+        Some(directory_number)
+    );
+    end_watch_stream(watch_client, watch_thread);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_listing_of_an_ended_connection_ends_no_watch() {
+    let directories = [(); 2].map(|()| TempDir::new().expect("the directory makes"));
+    let [watched_directory, listed_directory] = &directories;
+    std::fs::write(listed_directory.path().join("file"), b"x").expect("the file writes");
+    let server = create_small_watcher_server(2);
+    let connection_watches = register_watch_connection(&server);
+    let watched_names = path_names_of(watched_directory.path(), &[]);
+    list_folder_watch_number(&server, &watched_names).expect("the watch number");
+
+    connection_watches.change_queue.mark_ended();
+    assert_eq!(
+        list_folder_watch_number(&server, &path_names_of(listed_directory.path(), &[])),
+        None
+    );
+    let locked_registry = server.watch_registry.lock_registry();
+    let watched_folders: Vec<&Vec<String>> = locked_registry
+        .registry_state
+        .folder_watch_by_folder_names
+        .keys()
+        .collect();
+    assert_eq!(watched_folders, [&watched_names]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_full_system_watcher_ends_the_watch_of_the_folder_listed_longest_ago() {
@@ -1505,17 +1582,7 @@ fn a_full_system_watcher_ends_the_watch_of_the_folder_listed_longest_ago() {
                 .expect("the file writes");
         }
     }
-    let server = create_watch_test_server(128);
-    let event_sender = server.watch_registry.raw_event_sender.clone();
-    let small_watcher = FolderWatcher::start(5, move |event| {
-        let _ = event_sender.send(Ok(event));
-    })
-    .expect("the watcher starts");
-    assert!(server
-        .watch_registry
-        .folder_watcher
-        .set(Some(small_watcher))
-        .is_ok());
+    let server = create_small_watcher_server(5);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
     let list_directory = |directory: &TempDir| {
         list_folder_watch_number(&server, &path_names_of(directory.path(), &[]))

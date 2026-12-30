@@ -36,7 +36,8 @@ fn watch_folder(
     folder_path: &Path,
     followed_names: &FollowedNames,
 ) -> Result<(), FolderWatchError> {
-    let mut opened_entries = folder_watcher.open_entries(folder_path, followed_names)?;
+    let mut opened_entries =
+        folder_watcher.open_entries(folder_path, followed_names, usize::MAX, || false)?;
     folder_watcher.watch(folder_path, followed_names, &mut opened_entries)
 }
 
@@ -308,6 +309,156 @@ fn a_full_watcher_takes_no_folder_and_a_folder_that_outgrows_it_loses_its_watch(
     assert_eq!(watched_folders.target_by_follow_number.len(), 0);
 }
 
+/// The path of each new folder of `directory`, with the files `0`, `1` and so on, up
+/// to its count of `file_counts`.
+fn make_folders<const FOLDER_COUNT: usize>(
+    directory: &TempDir,
+    file_counts: [usize; FOLDER_COUNT],
+) -> [PathBuf; FOLDER_COUNT] {
+    let mut folder_number = 0;
+    file_counts.map(|file_count| {
+        let folder_path = directory.path().join(format!("folder{folder_number}"));
+        folder_number += 1;
+        std::fs::create_dir(&folder_path).expect("the folder is made");
+        for file_number in 0..file_count {
+            File::create(folder_path.join(file_number.to_string())).expect("the file is made");
+        }
+        folder_path
+    })
+}
+
+fn count_taken(folder_watcher: &FolderWatcher) -> usize {
+    lock(&folder_watcher.watched_folders).count_taken()
+}
+
+#[test]
+fn opened_entries_take_room_until_they_are_dropped() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [first_path, second_path, third_path] = make_folders(&directory, [2, 2, 2]);
+    let (folder_watcher, _event_receiver) = start_test_watcher(6);
+    let open_every = |folder_path: &Path| {
+        folder_watcher.open_entries(folder_path, &FollowedNames::Every, usize::MAX, || false)
+    };
+
+    let first_entries = open_every(&first_path).expect("the first folder fits");
+    let mut second_entries = open_every(&second_path).expect("the second folder fits");
+    assert_eq!(count_taken(&folder_watcher), 6);
+    assert!(matches!(
+        open_every(&third_path),
+        Err(FolderWatchError::NoRoom)
+    ));
+
+    folder_watcher
+        .watch(&second_path, &FollowedNames::Every, &mut second_entries)
+        .expect("the second folder is watched in the room that it holds");
+    drop(second_entries);
+    assert_eq!(count_taken(&folder_watcher), 6);
+    drop(first_entries);
+    assert_eq!(count_taken(&folder_watcher), 3);
+    let third_entries = open_every(&third_path).expect("the third folder fits");
+    assert_eq!(count_taken(&folder_watcher), 6);
+    drop(third_entries);
+    folder_watcher.unwatch(&second_path);
+    assert_eq!(count_taken(&folder_watcher), 0);
+}
+
+#[test]
+fn a_call_with_no_room_ends_watches_only_until_its_entries_fit() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [first_path, second_path, new_path] = make_folders(&directory, [1, 1, 2]);
+    let (folder_watcher, _event_receiver) = start_test_watcher(5);
+    for folder_path in [&first_path, &second_path] {
+        watch_folder(&folder_watcher, folder_path, &FollowedNames::Every)
+            .expect("the folder is watched");
+    }
+
+    let mut standing_paths = vec![second_path.clone(), first_path];
+    let opened_entries = folder_watcher
+        .open_entries(&new_path, &FollowedNames::Every, usize::MAX, || {
+            let ended_path = standing_paths.pop().expect("a watch stands");
+            folder_watcher.unwatch(&ended_path);
+            true
+        })
+        .expect("the entries open");
+    assert_eq!(opened_entries.entry_by_name.len(), 2);
+    assert_eq!(standing_paths, [second_path]);
+    assert_eq!(count_taken(&folder_watcher), 5);
+}
+
+#[test]
+fn a_folder_with_too_many_entries_opens_none_and_ends_no_watch() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [folder_path] = make_folders(&directory, [3]);
+    for (maximum_followed_count, maximum_entry_count) in [(64, 2), (3, usize::MAX)] {
+        let (folder_watcher, _event_receiver) = start_test_watcher(maximum_followed_count);
+        let open_result = folder_watcher.open_entries(
+            &folder_path,
+            &FollowedNames::Every,
+            maximum_entry_count,
+            || panic!("a watch ends"),
+        );
+        assert!(matches!(open_result, Err(FolderWatchError::TooManyEntries)));
+        assert_eq!(count_taken(&folder_watcher), 0);
+    }
+}
+
+#[test]
+fn entries_that_a_watch_follows_are_not_opened_again() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [folder_path] = make_folders(&directory, [3]);
+    // The folder takes 4 places when each of its files is followed.
+    let (folder_watcher, _event_receiver) = start_test_watcher(4);
+    watch_folder(&folder_watcher, &folder_path, &name_entries(&["0"]))
+        .expect("the folder is watched");
+
+    let mut opened_entries = folder_watcher
+        .open_entries(&folder_path, &FollowedNames::Every, usize::MAX, || {
+            panic!("a watch ends")
+        })
+        .expect("the other entries open");
+    let opened_names: BTreeSet<OsString> = opened_entries.entry_by_name.keys().cloned().collect();
+    assert_eq!(
+        FollowedNames::Named(opened_names),
+        name_entries(&["1", "2"])
+    );
+    folder_watcher
+        .watch(&folder_path, &FollowedNames::Every, &mut opened_entries)
+        .expect("the folder is watched");
+    drop(opened_entries);
+    assert_eq!(count_taken(&folder_watcher), 4);
+    assert!(folder_watcher.is_following(&folder_path, &FollowedNames::Every));
+}
+
+#[test]
+fn a_call_with_no_room_waits_for_the_call_that_opens_the_same_folder() {
+    let directory = TempDir::new().expect("the directory is made");
+    let [folder_path] = make_folders(&directory, [3]);
+    let (folder_watcher, _event_receiver) = start_test_watcher(4);
+    let mut first_entries = folder_watcher
+        .open_entries(&folder_path, &FollowedNames::Every, usize::MAX, || false)
+        .expect("the entries open");
+
+    std::thread::scope(|scope| {
+        let second_call = scope.spawn(|| {
+            folder_watcher.open_entries(&folder_path, &FollowedNames::Every, usize::MAX, || {
+                panic!("a watch ends")
+            })
+        });
+        std::thread::sleep(SILENCE_WAIT);
+        assert!(!second_call.is_finished());
+        folder_watcher
+            .watch(&folder_path, &FollowedNames::Every, &mut first_entries)
+            .expect("the folder is watched");
+        drop(first_entries);
+        let second_entries = second_call
+            .join()
+            .expect("the second call ends")
+            .expect("the folder is watched already");
+        assert_eq!(second_entries.entry_by_name.len(), 0);
+    });
+    assert_eq!(count_taken(&folder_watcher), 4);
+}
+
 #[test]
 fn a_watch_ends_with_its_folder_and_with_an_unwatch() {
     let directory = TempDir::new().expect("the directory is made");
@@ -401,7 +552,9 @@ fn watch_cost_of_the_root_and_of_a_large_folder() {
     }
     let open_start = Instant::now();
     let mut opened_entries = folder_watcher
-        .open_entries(directory.path(), &FollowedNames::Every)
+        .open_entries(directory.path(), &FollowedNames::Every, usize::MAX, || {
+            false
+        })
         .expect("the entries open");
     let open_duration = open_start.elapsed();
     let watch_start = Instant::now();
