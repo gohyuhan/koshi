@@ -1724,18 +1724,16 @@ fn a_record_waits_while_an_own_change_holds_its_name_and_at_most_1024_wait() {
     let make_record =
         |entry_name| make_entry_record(12, &["folder"], entry_name, EntryChangeKind::Removed, None);
     let notes_paths = [path_names(&["folder", "notes.txt"])];
+    let other_paths = [path_names(&["folder", "other.txt"])];
     let mut kept_entries = watched_store();
     kept_entries.begin_own_name_change(&notes_paths);
     kept_entries.begin_own_name_change(&notes_paths);
 
     assert_eq!(
         kept_entries.hold_watch_record(make_record("other.txt")),
-        Some(make_record("other.txt"))
+        [make_record("other.txt")]
     );
-    assert_eq!(
-        kept_entries.hold_watch_record(make_record("notes.txt")),
-        None
-    );
+    assert_eq!(kept_entries.hold_watch_record(make_record("notes.txt")), []);
     assert_eq!(kept_entries.end_own_name_change(&notes_paths), []);
     assert_eq!(
         kept_entries.end_own_name_change(&notes_paths),
@@ -1743,22 +1741,218 @@ fn a_record_waits_while_an_own_change_holds_its_name_and_at_most_1024_wait() {
     );
     assert_eq!(
         kept_entries.hold_watch_record(make_record("notes.txt")),
-        Some(make_record("notes.txt"))
+        [make_record("notes.txt")]
     );
 
     kept_entries.begin_own_name_change(&notes_paths);
-    for _ in 0..MAX_HELD_RECORD_COUNT {
-        assert_eq!(
-            kept_entries.hold_watch_record(make_record("notes.txt")),
-            None
-        );
+    kept_entries.begin_own_name_change(&other_paths);
+    assert_eq!(kept_entries.hold_watch_record(make_record("other.txt")), []);
+    for _ in 1..MAX_HELD_RECORD_COUNT {
+        assert_eq!(kept_entries.hold_watch_record(make_record("notes.txt")), []);
     }
+    // The held records about the same name come first. The one about the other name
+    // still waits.
     assert_eq!(
         kept_entries.hold_watch_record(make_record("notes.txt")),
-        Some(make_record("notes.txt"))
+        vec![make_record("notes.txt"); MAX_HELD_RECORD_COUNT]
     );
+    assert_eq!(
+        kept_entries.end_own_name_change(&other_paths),
+        [make_record("other.txt")]
+    );
+    assert_eq!(kept_entries.hold_watch_record(make_record("notes.txt")), []);
     kept_entries.set_current_connection(2, Arc::default());
     assert_eq!(kept_entries.end_own_name_change(&notes_paths), []);
+}
+
+#[test]
+fn a_held_record_puts_no_older_attributes_of_a_folder_back() {
+    let folder_path = path_names(&["folder"]);
+    let make_record = |entry_name: &str, folder_version: &str| {
+        let mut record = make_entry_record(
+            12,
+            &["folder"],
+            entry_name,
+            EntryChangeKind::Created,
+            Some(make_attributes("v1")),
+        );
+        if let FileServiceWatchRecord::EntryChanged {
+            folder_attributes, ..
+        } = &mut record
+        {
+            *folder_attributes = Some(make_folder_attributes(folder_version));
+        }
+        record
+    };
+    let make_parent_record = || {
+        make_entry_record(
+            11,
+            &[],
+            "folder",
+            EntryChangeKind::AttributesChanged,
+            Some(make_folder_attributes("older")),
+        )
+    };
+    let make_folder_record = || FileServiceWatchRecord::FolderChanged {
+        watch_number: 12,
+        folder_path_names: path_names(&["folder"]),
+        folder_attributes: Some(make_folder_attributes("newer")),
+        last_answer_number: 0,
+    };
+    // The name of the own change, the record that waits for its end, and the one
+    // that arrives after it.
+    let rows = [
+        (
+            path_names(&["folder", "own.txt"]),
+            make_record("own.txt", "older"),
+            make_record("theirs.txt", "newer"),
+        ),
+        (
+            path_names(&["folder", "own.txt"]),
+            make_record("own.txt", "older"),
+            make_folder_record(),
+        ),
+        (
+            folder_path.clone(),
+            make_parent_record(),
+            make_record("theirs.txt", "newer"),
+        ),
+        (
+            folder_path.clone(),
+            make_parent_record(),
+            make_folder_record(),
+        ),
+    ];
+    for (own_path, held_record, later_record) in rows {
+        let row_name = format!("{own_path:?} {later_record:?}");
+        let mut kept_entries = watched_store();
+        let mut folder_entry = make_entry("folder", "f1");
+        folder_entry.attributes = make_folder_attributes("f1");
+        let started = kept_entries.read_stamp();
+        kept_entries.store_listing_answer(
+            &[make_listing(&[], vec![folder_entry], Some(11))],
+            1,
+            started,
+        );
+        let own_paths = [own_path];
+        kept_entries.begin_own_name_change(&own_paths);
+        assert_eq!(
+            kept_entries.hold_watch_record(held_record),
+            [],
+            "{row_name}"
+        );
+        for due_record in kept_entries.hold_watch_record(later_record) {
+            kept_entries.apply_watch_record(&due_record);
+        }
+        for ended_record in kept_entries.end_own_name_change(&own_paths) {
+            kept_entries.apply_watch_record(&ended_record);
+        }
+
+        let newer_attributes = KeptEntryPlan::Answered(make_folder_attributes("newer"));
+        assert_eq!(
+            kept_entries.plan_read_root_attributes(&folder_path),
+            newer_attributes,
+            "{row_name}"
+        );
+        assert_eq!(
+            kept_entries.plan_read_entry_attributes(&folder_path),
+            newer_attributes,
+            "{row_name}"
+        );
+    }
+}
+
+#[test]
+fn the_answer_to_an_own_change_of_a_folder_replaces_no_newer_attributes_of_it() {
+    let folder_path = path_names(&["folder"]);
+    let own_paths = [folder_path.clone()];
+    let make_theirs_record = |folder_version: &str| {
+        let mut record = make_entry_record(
+            12,
+            &["folder"],
+            "theirs.txt",
+            EntryChangeKind::Created,
+            Some(make_attributes("v1")),
+        );
+        if let FileServiceWatchRecord::EntryChanged {
+            folder_attributes, ..
+        } = &mut record
+        {
+            *folder_attributes = Some(make_folder_attributes(folder_version));
+        }
+        record
+    };
+    // The folder attributes of the record that crosses the answer, and what the
+    // folder shows after it.
+    let rows = [
+        (
+            None,
+            KeptEntryPlan::Answered(make_folder_attributes("answer")),
+        ),
+        (
+            Some("answer"),
+            KeptEntryPlan::Answered(make_folder_attributes("answer")),
+        ),
+        (Some("newer"), KeptEntryPlan::AskDesk),
+    ];
+    for (record_version, expected_plan) in rows {
+        let mut kept_entries = watched_store();
+        let mut folder_entry = make_entry("folder", "f1");
+        folder_entry.attributes = make_folder_attributes("f1");
+        let started = kept_entries.read_stamp();
+        kept_entries.store_listing_answer(
+            &[
+                make_listing(&[], vec![folder_entry], Some(11)),
+                make_listing(&["folder"], Vec::new(), Some(12)),
+            ],
+            1,
+            started,
+        );
+
+        kept_entries.begin_own_name_change(&own_paths);
+        let started = kept_entries.read_stamp();
+        for due_record in record_version
+            .map(make_theirs_record)
+            .into_iter()
+            .flat_map(|record| kept_entries.hold_watch_record(record))
+            .collect::<Vec<_>>()
+        {
+            kept_entries.apply_watch_record(&due_record);
+        }
+        kept_entries.settle_own_change(
+            &folder_path,
+            Some(&make_folder_attributes("answer")),
+            1,
+            started,
+        );
+        assert_eq!(kept_entries.end_own_name_change(&own_paths), []);
+
+        assert_eq!(
+            kept_entries.plan_read_entry_attributes(&folder_path),
+            expected_plan,
+            "{record_version:?}"
+        );
+    }
+}
+
+#[test]
+fn a_held_record_of_a_removed_folder_stays_a_removal() {
+    let folder_paths = [path_names(&["folder"])];
+    let removed_record = make_entry_record(11, &[], "folder", EntryChangeKind::Removed, None);
+    let mut kept_entries = watched_store();
+    kept_entries.begin_own_name_change(&folder_paths);
+    assert_eq!(kept_entries.hold_watch_record(removed_record.clone()), []);
+    kept_entries.hold_watch_record(make_entry_record(
+        12,
+        &["folder"],
+        "late.txt",
+        EntryChangeKind::Removed,
+        None,
+    ));
+    assert_eq!(
+        kept_entries.end_own_name_change(&folder_paths),
+        [removed_record]
+    );
 }
 
 #[test]

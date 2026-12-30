@@ -2080,12 +2080,11 @@ fn take_watch_record(
         return;
     };
     let mut kept_entries = lock(&shared.kept_entries);
-    let reported_change = kept_entries
-        .hold_watch_record(watch_record)
-        .and_then(|watch_record| apply_watch_record(&mut kept_entries, &watch_record));
+    let due_records = kept_entries.hold_watch_record(watch_record);
+    let reported_changes = apply_watch_records(&mut kept_entries, &due_records);
     drop(kept_entries);
     drop(connection_slot);
-    if let Some(reported_change) = reported_change {
+    for reported_change in reported_changes {
         send_reported_change(shared, reported_change);
     }
 }
@@ -2097,6 +2096,18 @@ struct ReportedChange {
     file_version: Option<String>,
     /// Whether the viewer keeps the listing of the folder of the entry.
     is_folder_kept: bool,
+}
+
+/// Apply `watch_records` to `kept_entries`, in order. Gives the changes that they
+/// report.
+fn apply_watch_records(
+    kept_entries: &mut KeptEntries,
+    watch_records: &[FileServiceWatchRecord],
+) -> Vec<ReportedChange> {
+    watch_records
+        .iter()
+        .filter_map(|watch_record| apply_watch_record(kept_entries, watch_record))
+        .collect()
 }
 
 /// Apply `watch_record` to `kept_entries`. Gives the change that it reports.
@@ -2165,10 +2176,7 @@ impl Drop for OwnNameChange {
     fn drop(&mut self) {
         let mut kept_entries = lock(&self.shared.kept_entries);
         let ended_records = kept_entries.end_own_name_change(&self.paths);
-        let reported_changes: Vec<ReportedChange> = ended_records
-            .iter()
-            .filter_map(|ended_record| apply_watch_record(&mut kept_entries, ended_record))
-            .collect();
+        let reported_changes = apply_watch_records(&mut kept_entries, &ended_records);
         drop(kept_entries);
         for reported_change in reported_changes {
             send_reported_change(&self.shared, reported_change);

@@ -12,7 +12,8 @@
 //! desk can have made before that change ended does not replace it. When the
 //! two differ, desk is asked at the next use of the entry. While the viewer's own
 //! rename, create or delete of a name runs, each record about that name is held.
-//! It is applied once the change ended.
+//! It is applied once the change ended, with the newest folder attributes that
+//! arrived until then.
 //!
 //! While no connection stands, an entry answers from its last known state: what
 //! its listing held last. Once a connection stands again, desk is asked at the
@@ -47,7 +48,8 @@ pub(crate) const MAX_KEPT_ENTRY_COUNT: usize = 200_000;
 /// The maximum paths that track changes during calls.
 const MAX_CHANGED_PATH_COUNT: usize = 4096;
 
-/// The most watch records held. A record beyond that is applied at once.
+/// The most watch records held. A record beyond that is applied at once, after the
+/// held ones about the same name.
 const MAX_HELD_RECORD_COUNT: usize = 1024;
 
 /// The most link targets kept.
@@ -315,6 +317,25 @@ fn is_same_entry(first: &FileServiceAttributes, second: &FileServiceAttributes) 
     !first.entry_identity_key.is_empty() && first.entry_identity_key == second.entry_identity_key
 }
 
+/// The folder and the name of the entry that `record` is about. `None` for a record
+/// about no entry.
+fn find_record_entry(record: &FileServiceWatchRecord) -> Option<(&[String], &str)> {
+    match record {
+        FileServiceWatchRecord::EntryChanged {
+            folder_path_names,
+            entry_name,
+            ..
+        } => Some((folder_path_names, entry_name)),
+        _ => None,
+    }
+}
+
+/// Whether `path` is the path of the entry `entry_name` in `folder_path_names`.
+fn is_path_of(path: &[String], folder_path_names: &[String], entry_name: &str) -> bool {
+    path.split_last()
+        .is_some_and(|(name, parent)| name == entry_name && parent == folder_path_names)
+}
+
 /// The target of one version of a link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeptLinkTarget {
@@ -541,37 +562,78 @@ impl KeptEntries {
         ended_records
     }
 
-    /// Hold `record` when it is about a name that a running change of the viewer
-    /// holds. Gives back any other record, and one beyond
-    /// [`MAX_HELD_RECORD_COUNT`].
+    /// Take `record`, which arrived now. Gives the records for the caller to apply
+    /// under the same lock, oldest first. A record about a name that a running
+    /// change of the viewer holds is held, and gives none. One beyond
+    /// [`MAX_HELD_RECORD_COUNT`] gives the held records about its name, then itself.
     pub(crate) fn hold_watch_record(
         &mut self,
         record: FileServiceWatchRecord,
-    ) -> Option<FileServiceWatchRecord> {
-        if self.held_records.len() >= MAX_HELD_RECORD_COUNT || !self.is_own_name_changing(&record) {
-            return Some(record);
+    ) -> Vec<FileServiceWatchRecord> {
+        self.refresh_held_folder_attributes(&record);
+        if !self.is_own_name_changing(&record) {
+            return vec![record];
         }
-        self.held_records.push(record);
-        None
+        if self.held_records.len() < MAX_HELD_RECORD_COUNT {
+            self.held_records.push(record);
+            return Vec::new();
+        }
+        let record_entry = find_record_entry(&record);
+        let (mut due_records, held_records): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held_records)
+                .into_iter()
+                .partition(|held_record| find_record_entry(held_record) == record_entry);
+        self.held_records = held_records;
+        due_records.push(record);
+        due_records
+    }
+
+    /// Give each held record the folder attributes of `record`, which arrived after
+    /// it, when it carries attributes of the same folder: as the folder of its
+    /// entry, or as its entry.
+    fn refresh_held_folder_attributes(&mut self, record: &FileServiceWatchRecord) {
+        let (FileServiceWatchRecord::EntryChanged {
+            folder_path_names: changed_folder_path,
+            folder_attributes: new_attributes,
+            ..
+        }
+        | FileServiceWatchRecord::FolderChanged {
+            folder_path_names: changed_folder_path,
+            folder_attributes: new_attributes,
+            ..
+        }) = record
+        else {
+            return;
+        };
+        for held_record in &mut self.held_records {
+            let FileServiceWatchRecord::EntryChanged {
+                folder_path_names,
+                entry_name,
+                attributes,
+                folder_attributes,
+                ..
+            } = held_record
+            else {
+                continue;
+            };
+            if folder_path_names == changed_folder_path {
+                folder_attributes.clone_from(new_attributes);
+            }
+            let is_changed_folder = is_path_of(changed_folder_path, folder_path_names, entry_name);
+            if is_changed_folder && attributes.is_some() && new_attributes.is_some() {
+                attributes.clone_from(new_attributes);
+            }
+        }
     }
 
     /// Whether `record` is about a name that a running change of the viewer holds.
     fn is_own_name_changing(&self, record: &FileServiceWatchRecord) -> bool {
-        let FileServiceWatchRecord::EntryChanged {
-            folder_path_names,
-            entry_name,
-            ..
-        } = record
-        else {
+        let Some((folder_path_names, entry_name)) = find_record_entry(record) else {
             return false;
         };
-        self.own_changing_paths.iter().any(|own_changing_path| {
-            own_changing_path
-                .split_last()
-                .is_some_and(|(changing_name, parent)| {
-                    changing_name == entry_name && parent == folder_path_names.as_slice()
-                })
-        })
+        self.own_changing_paths
+            .iter()
+            .any(|own_changing_path| is_path_of(own_changing_path, folder_path_names, entry_name))
     }
 
     /// Note that the viewer's own change of the entry at `path` ended. A watch
@@ -1793,13 +1855,25 @@ impl KeptEntries {
     /// itself: in its own listing, and in the listing of the folder above it.
     /// Attributes that desk can have read before the viewer's own last change of
     /// the folder ended are not kept: when they differ, desk is asked at the
-    /// next use of the folder.
+    /// next use of the folder. While such a change runs, the attributes count as a
+    /// change that crosses its answer.
     fn store_folder_attributes(
         &mut self,
         path: &[String],
         folder_attributes: Option<&FileServiceAttributes>,
         last_answer_number: u64,
     ) {
+        if self
+            .own_changing_paths
+            .iter()
+            .any(|own_changing_path| own_changing_path == path)
+        {
+            self.record_path_change(
+                path,
+                folder_attributes.cloned().map(KeptEntryState::Present),
+                folder_attributes.is_some(),
+            );
+        }
         let is_before_own_change = self.is_record_before_own_change(path, last_answer_number);
         if is_before_own_change {
             if let Some(listing) = self.get_listing_mut(path) {
