@@ -16,7 +16,6 @@
 //! bare UUID) is that id, anything else is a name.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,19 +25,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use koshi_core::action::ActionReference;
 use koshi_core::client::sanitize_client_label;
 use koshi_core::command::{
-    CloseFloatingPaneArgs, ClosePaneArgs, CloseTabArgs, Command, DetachArgs, DockFloatingPaneArgs,
-    FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs, MoveFloatingPaneArgs, MovePaneArgs,
-    MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs, PanePlacementAnchor,
+    CloseFloatingPaneArgs, ClosePaneArgs, CloseTabArgs, Command, DetachArgs, DockDestination,
+    DockFloatingPaneArgs, FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs,
+    MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs,
     PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs, ScrollPaneArgs,
     SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs,
     SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs, WriteToPaneArgs,
 };
+use koshi_core::command_target::{SessionReference, SessionRequest, SessionTarget, TabReference};
 use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
 use koshi_core::geometry::{
     AxisPercent, Direction, FloatingPaneDimension, FloatingPaneSize, Point,
 };
-use koshi_core::ids::{parse_owned_session_id, parse_prefixed_uuid, OwnedSessionId};
-use koshi_core::ids::{ClientId, PaneId, SessionId, TabId};
+use koshi_core::ids::{
+    parse_owned_session_id, parse_prefixed_uuid, ClientId, OwnedSessionId, PaneId, SessionId, TabId,
+};
 use koshi_core::lock::LockMode;
 use koshi_core::process::{ShellKind, SpawnSpec};
 use koshi_core::registry::ActionRegistry;
@@ -119,42 +120,6 @@ impl From<DirectionArgument> for Direction {
             DirectionArgument::Up => Direction::Up,
         }
     }
-}
-
-/// A session named on the command line: a `session-<uuid>` id (or bare
-/// UUID), `<user id>/<session id>`, or a display name to look up against the
-/// running sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionReference {
-    /// An exact session id.
-    SessionId(SessionId),
-    /// An exact session id in the folder of another user of this machine, such
-    /// as `1001/session-<uuid>`.
-    OwnedSessionId(OwnedSessionId),
-    /// A display name; it must match exactly one running session.
-    SessionName(String),
-}
-
-impl fmt::Display for SessionReference {
-    /// Writes the reference as the user named it: the session id, the user id
-    /// and the session id joined by `/`, or the display name.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SessionReference::SessionId(session_id) => session_id.fmt(formatter),
-            SessionReference::OwnedSessionId(owned_session_id) => owned_session_id.fmt(formatter),
-            SessionReference::SessionName(session_name) => formatter.write_str(session_name),
-        }
-    }
-}
-
-/// A tab named on the command line: a `tab-<uuid>` id (or bare UUID), or a
-/// display name to look up against the target session's tabs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TabReference {
-    /// An exact tab id.
-    TabId(TabId),
-    /// A display name; it must match exactly one tab.
-    TabName(String),
 }
 
 /// Parse a session argument: `<user id>/<session id>` for a value with a `/`,
@@ -314,25 +279,6 @@ fn parse_tab_reference(tab_reference_argument: &str) -> Result<TabReference, Str
     })
 }
 
-/// The `--session`/`--tab` flags of one invocation, resolved to concrete ids
-/// (a name looked up against the running sessions), and the pane a pane verb
-/// given no `--pane` acts on. The routing layer builds this before
-/// [`CliCommand::build_action_command`]; a verb without those flags takes
-/// `default()`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ResolvedTargets {
-    /// The resolved `--session` value.
-    pub session_id: Option<SessionId>,
-    /// The resolved `--tab` value, or the destination tab the routing layer
-    /// reads for a bare `dock-pane`.
-    pub tab_id: Option<TabId>,
-    /// The pane a pane verb given no `--pane` acts on: the pane this CLI runs
-    /// in, when the routing layer sends the command to that pane's own session
-    /// as an external command because it names `--client`. `None` on every
-    /// other route.
-    pub pane_id: Option<PaneId>,
-}
-
 /// The output format of a discovery query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -473,9 +419,9 @@ pub enum CliCommand {
         #[arg(long = "invite")]
         should_use_invite: bool,
     },
-    /// The command that a terminal of koshi 0.6 or 0.7 runs to come back after
-    /// its session restarted into this build: `attach session-<uuid>`. Every
-    /// other use is refused and names `koshi join`.
+    /// The command that a terminal of koshi 0.6 or 0.7 runs, or prints, to come
+    /// back to its session after an update: `attach session-<uuid>`, also with
+    /// `--remote <SERVER>`. Every other use is refused and names `koshi join`.
     #[command(hide = true)]
     Attach {
         /// The words after `attach`.
@@ -651,7 +597,7 @@ pub enum CliCommand {
         /// Destination tab, by id or name; defaults to the tab the `--client`
         /// client views, else the tab of the tiled pane this command runs in,
         /// else the tab the issuing client or the session's only attached
-        /// client views, else the session's only tab.
+        /// client views.
         #[arg(
             long = "tab",
             value_parser = parse_tab_reference,
@@ -1211,6 +1157,13 @@ pub enum CliCommand {
         #[arg(long = "original-soft-nofile", value_name = "LIMIT")]
         original_soft_open_file_limit: Option<u64>,
     },
+    /// Start the router when none runs, and end once it answers.
+    #[command(hide = true)]
+    StartRouter {
+        /// Runtime directory the router serves.
+        #[arg(long = "runtime-dir", value_name = "DIRECTORY")]
+        runtime_directory: PathBuf,
+    },
     /// Run one session's server process.
     #[command(hide = true)]
     ServeSession {
@@ -1577,16 +1530,6 @@ pub enum ActionsCommand {
     },
 }
 
-/// What an action verb sends its session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionRequest {
-    /// A command the session runs.
-    Command(Box<Command>),
-    /// A viewer-local action, such as `core:toggle-notification-center`, that
-    /// the session asks one of its clients to run.
-    ClientAction(ActionReference),
-}
-
 /// The flag that names a session, as a refusal's help names it.
 const SESSION_CHOICE_FLAG: &str = "--session <name-or-id>";
 
@@ -1660,6 +1603,7 @@ impl CliCommand {
             | CliCommand::ListClients { .. }
             | CliCommand::Keys { .. }
             | CliCommand::ServeRouter { .. }
+            | CliCommand::StartRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
@@ -1670,12 +1614,10 @@ impl CliCommand {
     /// The typed action this subcommand requests: its `core:` action
     /// reference paired with the fully-built core [`Command`].
     ///
-    /// `resolved_targets` carries this invocation's `--session`/`--tab` flags already
-    /// resolved to ids (a name looked up against the running sessions); the
-    /// routing layer builds it, and a verb without those flags passes
-    /// `ResolvedTargets::default()`. A resolved target wins; without one, a
-    /// flag given directly as an id is used as-is. A `--pane` flag wins over
-    /// [`ResolvedTargets::pane_id`]: `resize-pane`, `scroll-pane`,
+    /// `issuing_pane_id` is the pane this CLI runs in, when the routing layer
+    /// sends the command to that pane's own session as an external command
+    /// because it names `--client`, and `None` on every other route. A
+    /// `--pane` flag wins over it: `resize-pane`, `scroll-pane`,
     /// `move-pane --direction`, `place-pane`, `undock-pane`, `dock-pane`,
     /// `pin-pane`, `unpin-pane`, `minimize-pane` and `restore-pane` given no
     /// `--pane` act on that pane. `minimize-pane --all` and
@@ -1693,22 +1635,18 @@ impl CliCommand {
     /// `actions list`, `actions explain`, `keys`, `config`, and the `debug`
     /// dumps), `update`,
     /// `restart-servers`, `version`, `server-version`, `invite`, `remote`, and the
-    /// hidden `serve-router`, `serve-session`, `serve-pty-supervisor` and
-    /// `resume-support`.
+    /// hidden `serve-router`, `start-router`, `serve-session`,
+    /// `serve-pty-supervisor` and `resume-support`.
     #[must_use]
     pub fn build_action_command(
         &self,
-        resolved_targets: &ResolvedTargets,
+        issuing_pane_id: Option<PaneId>,
         new_pane_direction: Direction,
     ) -> Option<(ActionReference, Command)> {
         let (action_name, command) = match self {
             CliCommand::NewPane { new_pane_flags } => (
                 "new-pane",
-                Command::NewPane(new_pane_flags.build_new_pane_args(
-                    resolved_targets.tab_id,
-                    new_pane_direction,
-                    None,
-                )),
+                Command::NewPane(new_pane_flags.build_new_pane_args(new_pane_direction, None)),
             ),
             CliCommand::ClosePane {
                 pane_id,
@@ -1742,7 +1680,7 @@ impl CliCommand {
             } => (
                 "resize-pane",
                 Command::ResizePane(ResizePaneArgs {
-                    pane_id: pane_id.or(resolved_targets.pane_id),
+                    pane_id: pane_id.or(issuing_pane_id),
                     direction: Direction::from(*direction),
                     resize_amount_cells: *resize_amount_cells,
                 }),
@@ -1760,7 +1698,7 @@ impl CliCommand {
                     (Some(direction), _, _, _) => (
                         "move-pane",
                         Command::MovePane(MovePaneArgs {
-                            pane_id: pane_id.or(resolved_targets.pane_id),
+                            pane_id: pane_id.or(issuing_pane_id),
                             direction: Direction::from(*direction),
                         }),
                     ),
@@ -1786,14 +1724,20 @@ impl CliCommand {
             } => (
                 "place-pane",
                 Command::PlacePane(PlacePaneArgs {
-                    source_pane_id: pane_id.or(resolved_targets.pane_id),
-                    placement_target: PanePlacementTarget::Tiled(build_tiled_placement_target(
-                        *stack_onto_pane_id,
-                        resolved_targets
-                            .tab_id
-                            .or(resolve_tab_reference_id(tab_reference)),
-                        direction.map(Direction::from),
-                    )),
+                    source_pane_id: pane_id.or(issuing_pane_id),
+                    placement_target: match stack_onto_pane_id {
+                        Some(target_pane_id) => {
+                            PanePlacementTarget::Tiled(TiledPlacementTarget::Stack {
+                                target_pane_id: *target_pane_id,
+                            })
+                        }
+                        None => PanePlacementTarget::TabSide {
+                            tab_reference: tab_reference.clone(),
+                            direction: direction
+                                .map(Direction::from)
+                                .expect("clap requires --direction without --stack-onto"),
+                        },
+                    },
                 }),
             ),
             CliCommand::UndockPane {
@@ -1808,7 +1752,7 @@ impl CliCommand {
                 (
                     "undock-pane",
                     Command::PlacePane(PlacePaneArgs {
-                        source_pane_id: pane_id.or(resolved_targets.pane_id),
+                        source_pane_id: pane_id.or(issuing_pane_id),
                         placement_target: PanePlacementTarget::Floating { top_left_cell },
                     }),
                 )
@@ -1821,23 +1765,32 @@ impl CliCommand {
                 should_dock_floating_pane,
                 client_id: _,
             } => {
-                let tiled_placement_target = build_tiled_placement_target(
-                    *stack_onto_pane_id,
-                    resolved_targets
-                        .tab_id
-                        .or(resolve_tab_reference_id(tab_reference)),
-                    Some(direction.map(Direction::from).unwrap_or(Direction::Right)),
-                );
-                let source_pane_id = pane_id.or(resolved_targets.pane_id);
+                let direction = direction.map_or(Direction::Right, Direction::from);
+                let source_pane_id = pane_id.or(issuing_pane_id);
+                let stack_target = stack_onto_pane_id
+                    .map(|target_pane_id| TiledPlacementTarget::Stack { target_pane_id });
+                let tab_reference = tab_reference.clone();
                 let command = if *should_dock_floating_pane {
                     Command::DockFloatingPane(DockFloatingPaneArgs {
                         pane_id: source_pane_id,
-                        placement_target: Some(tiled_placement_target),
+                        dock_destination: stack_target.map_or(
+                            DockDestination::TabSide {
+                                tab_reference,
+                                direction,
+                            },
+                            DockDestination::Tiled,
+                        ),
                     })
                 } else {
                     Command::PlacePane(PlacePaneArgs {
                         source_pane_id,
-                        placement_target: PanePlacementTarget::Tiled(tiled_placement_target),
+                        placement_target: stack_target.map_or(
+                            PanePlacementTarget::TabSide {
+                                tab_reference,
+                                direction,
+                            },
+                            PanePlacementTarget::Tiled,
+                        ),
                     })
                 };
                 ("dock-pane", command)
@@ -1848,7 +1801,7 @@ impl CliCommand {
             } => (
                 "pin-pane",
                 Command::SetFloatingPanePinned(SetFloatingPanePinnedArgs {
-                    pane_id: pane_id.or(resolved_targets.pane_id),
+                    pane_id: pane_id.or(issuing_pane_id),
                     is_pinned: true,
                 }),
             ),
@@ -1858,7 +1811,7 @@ impl CliCommand {
             } => (
                 "unpin-pane",
                 Command::SetFloatingPanePinned(SetFloatingPanePinnedArgs {
-                    pane_id: pane_id.or(resolved_targets.pane_id),
+                    pane_id: pane_id.or(issuing_pane_id),
                     is_pinned: false,
                 }),
             ),
@@ -1867,7 +1820,7 @@ impl CliCommand {
                 should_minimize_all_floating_panes,
                 client_id: _,
             } => build_floating_pane_minimize_action(
-                pane_id.or(resolved_targets.pane_id),
+                pane_id.or(issuing_pane_id),
                 *should_minimize_all_floating_panes,
                 true,
             ),
@@ -1876,7 +1829,7 @@ impl CliCommand {
                 should_restore_all_floating_panes,
                 client_id: _,
             } => build_floating_pane_minimize_action(
-                pane_id.or(resolved_targets.pane_id),
+                pane_id.or(issuing_pane_id),
                 *should_restore_all_floating_panes,
                 false,
             ),
@@ -1887,7 +1840,7 @@ impl CliCommand {
             } => (
                 "scroll-pane",
                 Command::ScrollPane(ScrollPaneArgs {
-                    pane_id: pane_id.or(resolved_targets.pane_id),
+                    pane_id: pane_id.or(issuing_pane_id),
                     scroll_line_count: *scroll_line_count,
                 }),
             ),
@@ -1930,9 +1883,7 @@ impl CliCommand {
             } => (
                 "close-tab",
                 Command::CloseTab(CloseTabArgs {
-                    tab_id: resolved_targets
-                        .tab_id
-                        .or(resolve_tab_reference_id(tab_reference)),
+                    tab_reference: tab_reference.clone(),
                     should_force_close: *should_force_close,
                     should_kill_process_tree: false,
                 }),
@@ -1957,9 +1908,7 @@ impl CliCommand {
             } => (
                 "move-tab",
                 Command::MoveTab(MoveTabArgs {
-                    tab_id: resolved_targets
-                        .tab_id
-                        .or(resolve_tab_reference_id(tab_reference)),
+                    tab_reference: tab_reference.clone(),
                     target_tab_index: *tab_index,
                 }),
             ),
@@ -1968,19 +1917,11 @@ impl CliCommand {
                 tab_reference,
                 client_id,
             } => {
-                // The parser enforces exactly one of the two flags, and the
-                // routing layer resolves a `--tab` name to its id.
-                let focus_target = match (
-                    tab_index,
-                    resolved_targets
-                        .tab_id
-                        .or(resolve_tab_reference_id(tab_reference)),
-                ) {
+                // The parser enforces exactly one of the two flags.
+                let focus_target = match (tab_index, tab_reference) {
                     (Some(tab_index), None) => TabTarget::Index(*tab_index),
-                    (None, Some(tab_id)) => TabTarget::Id(tab_id),
-                    _ => unreachable!(
-                        "clap enforces exactly one of --index/--tab, and routing resolves a tab name"
-                    ),
+                    (None, Some(tab_reference)) => TabTarget::Tab(tab_reference.clone()),
+                    _ => unreachable!("clap enforces exactly one of --index and --tab"),
                 };
                 (
                     "focus-tab",
@@ -2049,7 +1990,6 @@ impl CliCommand {
             } => (
                 "run",
                 Command::NewPane(new_pane_flags.build_new_pane_args(
-                    resolved_targets.tab_id,
                     new_pane_direction,
                     Some(build_spawn_spec_from_arguments(command_arguments)),
                 )),
@@ -2080,6 +2020,7 @@ impl CliCommand {
             | CliCommand::ListClients { .. }
             | CliCommand::Keys { .. }
             | CliCommand::ServeRouter { .. }
+            | CliCommand::StartRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
@@ -2092,7 +2033,7 @@ impl CliCommand {
 
     /// What this action verb sends its session: `actions_run_request`, which
     /// [`build_actions_run_request`] built for `actions run`, else the
-    /// command [`Self::build_action_command`] builds for `resolved_targets`
+    /// command [`Self::build_action_command`] builds for `issuing_pane_id`
     /// and `new_pane_direction`.
     ///
     /// # Panics
@@ -2101,7 +2042,7 @@ impl CliCommand {
     #[must_use]
     pub fn build_session_request(
         &self,
-        resolved_targets: &ResolvedTargets,
+        issuing_pane_id: Option<PaneId>,
         new_pane_direction: Direction,
         actions_run_request: Option<SessionRequest>,
     ) -> SessionRequest {
@@ -2109,9 +2050,25 @@ impl CliCommand {
             return actions_run_request;
         }
         let (_, action_command) = self
-            .build_action_command(resolved_targets, new_pane_direction)
+            .build_action_command(issuing_pane_id, new_pane_direction)
             .expect("only an action verb is sent to a session");
         SessionRequest::Command(Box::new(action_command))
+    }
+
+    /// Every flag of this invocation that chooses the session it goes to.
+    #[must_use]
+    pub fn build_session_target(&self) -> SessionTarget {
+        SessionTarget {
+            session_reference: self.get_target_session_reference().cloned(),
+            pane_id: self.get_target_pane_id(),
+            tab_reference: self.get_target_tab_reference().cloned(),
+            client_id: self.get_target_client_id(),
+            session_choice_flags: self
+                .list_session_choice_flags()
+                .iter()
+                .map(|session_choice_flag| session_choice_flag.to_string())
+                .collect(),
+        }
     }
 
     /// The `--session` flag of this invocation, for the verbs that take one.
@@ -2133,9 +2090,8 @@ impl CliCommand {
         }
     }
 
-    /// The `--tab` flag of this invocation, for the verbs that take one. The
-    /// routing layer resolves it to a concrete tab id within the target
-    /// session.
+    /// The `--tab` flag of this invocation, for the verbs that take one. It
+    /// picks the session that holds the tab, and that session resolves a name.
     #[must_use]
     pub fn get_target_tab_reference(&self) -> Option<&TabReference> {
         match self {
@@ -2320,6 +2276,7 @@ impl CliCommand {
             | CliCommand::ListClients { .. }
             | CliCommand::Keys { .. }
             | CliCommand::ServeRouter { .. }
+            | CliCommand::StartRouter { .. }
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
@@ -2332,8 +2289,8 @@ impl CliCommand {
     /// command named none. A verb that takes `--client` gives that flag
     /// alone. `koshi move-tab` and `koshi close-tab` give `--tab`, and
     /// `koshi close-pane` and `koshi input` give `--pane`. `koshi new-pane`
-    /// and `koshi run` give `--pane`, `--tab` and `--client`, and `koshi
-    /// new-pane --floating` and `koshi run --floating` give `--client`.
+    /// and `koshi run` give `--pane`, `--tab` and `--client`, and give
+    /// `--client` alone with `--floating`, `--pane` or `--tab`.
     /// Every other verb gives no flag.
     ///
     /// Example: `koshi new-tab --session work` gives
@@ -2344,7 +2301,9 @@ impl CliCommand {
             CliCommand::MoveTab { .. } | CliCommand::CloseTab { .. } => &[TAB_CHOICE_FLAG],
             CliCommand::ClosePane { .. } | CliCommand::Input { .. } => &[PANE_CHOICE_FLAG],
             CliCommand::NewPane { new_pane_flags } | CliCommand::Run { new_pane_flags, .. }
-                if !new_pane_flags.should_float =>
+                if !new_pane_flags.should_float
+                    && new_pane_flags.pane_id.is_none()
+                    && new_pane_flags.tab_reference.is_none() =>
             {
                 &[PANE_CHOICE_FLAG, TAB_CHOICE_FLAG, CLIENT_CHOICE_FLAG]
             }
@@ -2359,11 +2318,14 @@ impl CliCommand {
     }
 
     /// The help a rejected command prints, naming the flags that pick its
-    /// target when several clients are attached and the command named none.
+    /// target when several clients or none are attached and the command named
+    /// none.
     ///
     /// `koshi move-tab --index 2` with two clients gives `several clients are
     /// attached; pass --tab <name-or-id>`, and `koshi lock` gives `several
-    /// clients are attached; pass --client <client-id>`.
+    /// clients are attached; pass --client <client-id>`. With no client, the
+    /// first gives `pass --tab <name-or-id>`, and the second gives `the command
+    /// acts on an attached terminal; attach one first`.
     #[must_use]
     pub fn format_command_rejection_help(
         command: &CliCommand,
@@ -2380,22 +2342,19 @@ impl CliCommand {
                 choice_flags.join(" or ")
             ));
         }
+        if reason == RejectReason::NoClientAttached && help.is_none() {
+            let target_flags: Vec<&str> = choice_flags
+                .iter()
+                .copied()
+                .filter(|choice_flag| *choice_flag != CLIENT_CHOICE_FLAG)
+                .collect();
+            return Some(if target_flags.is_empty() {
+                "the command acts on an attached terminal; attach one first".to_string()
+            } else {
+                format!("pass {}", target_flags.join(" or "))
+            });
+        }
         help
-    }
-
-    /// Whether this invocation docks a pane into a tab it names neither by
-    /// `--tab` nor by `--stack-onto`: a bare `dock-pane`. The routing layer then
-    /// reads the destination tab from the target session's overview.
-    #[must_use]
-    pub fn is_bare_dock_pane(&self) -> bool {
-        matches!(
-            self,
-            CliCommand::DockPane {
-                tab_reference: None,
-                stack_onto_pane_id: None,
-                ..
-            }
-        )
     }
 
     /// Whether this is a discovery query: a `list-*` verb or an `inspect`
@@ -2410,6 +2369,58 @@ impl CliCommand {
                 | CliCommand::ListClients { .. }
                 | CliCommand::Inspect { .. }
         )
+    }
+
+    /// Whether this command runs with `--remote`: an action verb, a discovery
+    /// query, `join`, `attach`, `detach`, `kill-session`, `server-version`,
+    /// `download`, `upload` and `forward`.
+    #[must_use]
+    pub fn can_run_on_server(&self) -> bool {
+        self.is_action_verb()
+            || self.is_discovery_query()
+            || matches!(
+                self,
+                CliCommand::Join { .. }
+                    | CliCommand::Attach { .. }
+                    | CliCommand::Detach { .. }
+                    | CliCommand::KillSession { .. }
+                    | CliCommand::ServerVersion { .. }
+                    | CliCommand::Download { .. }
+                    | CliCommand::Upload { .. }
+                    | CliCommand::Forward { .. }
+            )
+    }
+
+    /// The `<user id>/<session id>` this command names its session with, or
+    /// `None`.
+    ///
+    /// # Errors
+    /// The parse failure of a `join` or `detach` argument with any other `/`.
+    pub fn find_owned_session_argument(&self) -> Result<Option<OwnedSessionId>, String> {
+        let session_reference = match self {
+            CliCommand::Join {
+                session_argument: Some(session_text),
+                ..
+            }
+            | CliCommand::Detach {
+                detach_target: Some(session_text),
+                ..
+            } => return parse_owned_session_id(session_text),
+            CliCommand::KillSession { session_reference }
+            | CliCommand::ServerVersion {
+                session_reference, ..
+            }
+            | CliCommand::Forward {
+                session_reference, ..
+            } => session_reference.as_ref(),
+            _ => self
+                .get_target_session_reference()
+                .or_else(|| self.get_discovery_session_reference()),
+        };
+        match session_reference {
+            Some(SessionReference::OwnedSessionId(owned_session_id)) => Ok(Some(*owned_session_id)),
+            _ => Ok(None),
+        }
     }
 
     /// The one session a discovery query is scoped to, by id or name: a
@@ -2435,28 +2446,6 @@ impl CliCommand {
             } => Some(session_reference),
             _ => None,
         }
-    }
-}
-
-/// The tiled destination of `place-pane` and `dock-pane`: the stack holding
-/// `stack_onto_pane_id` when it is set, else the `direction` side of the whole
-/// tab `destination_tab_id`.
-///
-/// Panics when `stack_onto_pane_id` is `None` and `destination_tab_id` or
-/// `direction` is `None`; the parser and the routing layer give both.
-fn build_tiled_placement_target(
-    stack_onto_pane_id: Option<PaneId>,
-    destination_tab_id: Option<TabId>,
-    direction: Option<Direction>,
-) -> TiledPlacementTarget {
-    match stack_onto_pane_id {
-        Some(target_pane_id) => TiledPlacementTarget::Stack { target_pane_id },
-        None => TiledPlacementTarget::Split {
-            destination_tab_id: destination_tab_id
-                .expect("clap or target routing gives --tab without --stack-onto"),
-            anchor: PanePlacementAnchor::Tab,
-            direction: direction.expect("clap or dock-pane's default gives --direction"),
-        },
     }
 }
 
@@ -2614,15 +2603,6 @@ pub fn format_argument_verb_invocation(action_reference: &ActionReference) -> St
     format!("koshi {cli_verb_text}")
 }
 
-/// The id inside a `--tab` flag given directly as one; a name (or no flag)
-/// yields `None` and needs the routing layer's lookup.
-fn resolve_tab_reference_id(tab_reference: &Option<TabReference>) -> Option<TabId> {
-    match tab_reference {
-        Some(TabReference::TabId(tab_id)) => Some(*tab_id),
-        _ => None,
-    }
-}
-
 impl NewPaneFlags {
     /// The `NewPane` arguments these flags ask for, running `spawn_spec`, or
     /// the shell when it is `None`.
@@ -2631,16 +2611,15 @@ impl NewPaneFlags {
     /// `--cols` by `--rows` when given, pinned with `--pinned`. Else it joins
     /// the stack of `--pane` with `--stacked`, else `--pane` splits toward
     /// `--direction`, or toward `new_pane_direction` when `--direction` is
-    /// absent. The tab is `resolved_tab_id`, else the id a `--tab` flag gives
-    /// directly. The working directory stays empty.
+    /// absent. The tab is the one `--tab` names. The working directory stays
+    /// empty.
     fn build_new_pane_args(
         &self,
-        resolved_tab_id: Option<TabId>,
         new_pane_direction: Direction,
         spawn_spec: Option<SpawnSpec>,
     ) -> NewPaneArgs {
         let source_pane_id = self.pane_id;
-        let tab_id = resolved_tab_id.or(resolve_tab_reference_id(&self.tab_reference));
+        let tab_reference = self.tab_reference.clone();
         let placement = if self.should_float {
             let size = self
                 .floating_pane_width
@@ -2658,12 +2637,12 @@ impl NewPaneFlags {
         } else if self.should_stack {
             NewPanePlacement::Stacked {
                 source_pane_id,
-                tab_id,
+                tab_reference,
             }
         } else {
             NewPanePlacement::Split {
                 source_pane_id,
-                tab_id,
+                tab_reference,
                 direction: self
                     .direction
                     .map(Direction::from)

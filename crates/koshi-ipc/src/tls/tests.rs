@@ -33,8 +33,8 @@ use crate::protocol::ConnectionToken;
 use crate::remote_invites::CollectRefusal;
 use crate::remote_wire::{
     open_remote_connection, request_invite_collect, InviteCollectAnswer, InviteCollectError,
-    OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionListing,
+    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
 use crate::transport::{
     build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
@@ -893,14 +893,17 @@ fn frames_cross_a_loopback_stream_both_ways_once_the_expected_certificate_is_sho
         frame_writer
             .send(&RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             })
             .expect("answer the opening frame");
         let requested_frame: RemoteClientFrame =
             frame_reader.recv().expect("the client's next frame");
         frame_writer
-            .send(&RemoteServerFrame::Sessions {
+            .send(&RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![served_session_row],
-            })
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }))
             .expect("answer the list");
         (opening_frame, requested_frame)
     });
@@ -929,7 +932,8 @@ fn frames_cross_a_loopback_stream_both_ways_once_the_expected_certificate_is_sho
             .recv::<RemoteServerFrame>()
             .expect("read the answer"),
         RemoteServerFrame::Welcome {
-            remote_protocol_version: REMOTE_PROTOCOL_VERSION
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         }
     );
     frame_writer
@@ -939,9 +943,11 @@ fn frames_cross_a_loopback_stream_both_ways_once_the_expected_certificate_is_sho
         frame_reader
             .recv::<RemoteServerFrame>()
             .expect("read the sessions"),
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: vec![session_row],
-        }
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0
+        })
     );
 
     let (opening_frame, requested_frame) =
@@ -1240,6 +1246,7 @@ fn serve_opening_exchange(
         frame_writer
             .send(&RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             })
             .expect("answer the opening frame");
         Some(opening_frame)
@@ -1280,7 +1287,8 @@ fn a_server_whose_first_or_second_address_refuses_is_reached_at_the_other() {
         assert_eq!(
             opened_connection.opening_answer,
             RemoteServerFrame::Welcome {
-                remote_protocol_version: REMOTE_PROTOCOL_VERSION
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             }
         );
         assert_eq!(
@@ -1745,13 +1753,16 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
         frame_writer
             .send(&RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             })
             .expect("answer the opening frame");
         std::thread::sleep(PAUSE_AFTER_OPENING_RESPONSE_DURATION);
         frame_writer
-            .send(&RemoteServerFrame::Sessions {
+            .send(&RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![served_session_row],
-            })
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }))
             .expect("send the frame after the pause");
         opening_frame
     });
@@ -1776,16 +1787,19 @@ fn a_caller_that_asked_to_wait_reads_however_long_the_server_takes() {
     assert_eq!(
         opening_answer,
         RemoteServerFrame::Welcome {
-            remote_protocol_version: REMOTE_PROTOCOL_VERSION
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         }
     );
     assert_eq!(
         frame_reader
             .recv::<RemoteServerFrame>()
             .expect("read the frame the server sent after the pause"),
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: vec![session_row],
-        }
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0
+        })
     );
 
     let opening_frame = server_thread.join().expect("the server thread finished");
@@ -1820,6 +1834,7 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
         frame_writer
             .send(&RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             })
             .expect("answer the opening frame");
         // Admitted, and then nothing. Held open so the client is reading a
@@ -1846,7 +1861,8 @@ fn a_caller_that_asked_for_a_bounded_wait_stops_reading_at_it() {
     assert_eq!(
         opening_answer,
         RemoteServerFrame::Welcome {
-            remote_protocol_version: REMOTE_PROTOCOL_VERSION
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         }
     );
 
@@ -1901,13 +1917,16 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
         frame_writer
             .send(&RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             })
             .expect("answer the opening frame");
         std::thread::sleep(PAUSE_AFTER_OPENING_RESPONSE_DURATION);
         frame_writer
-            .send(&RemoteServerFrame::Sessions {
+            .send(&RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![served_session_row],
-            })
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }))
             .expect("send the frame after the pause");
     });
 
@@ -1930,7 +1949,8 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
     assert_eq!(
         opening_answer,
         RemoteServerFrame::Welcome {
-            remote_protocol_version: REMOTE_PROTOCOL_VERSION
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         }
     );
 
@@ -1951,9 +1971,11 @@ fn a_framed_half_keeps_the_deadline_it_was_dialled_with_and_can_be_told_to_drop_
         frame_reader
             .recv::<RemoteServerFrame>()
             .expect("with no deadline the frame after the pause arrives"),
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: vec![session_row],
-        }
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0
+        })
     );
 
     let _ = server_thread.join();

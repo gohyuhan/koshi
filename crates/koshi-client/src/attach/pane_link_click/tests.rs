@@ -661,6 +661,7 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -1013,6 +1014,7 @@ fn a_click_on_no_file_reaches_the_program_after_the_answer() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         },
     ] {
         let (warning_texts, _) = run_attachment_with_pane(

@@ -30,7 +30,7 @@ use std::thread;
 use std::time::Duration;
 
 use notify::event::{MetadataKind, ModifyKind};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
 
 #[cfg(test)]
 mod tests;
@@ -308,8 +308,9 @@ fn resolve_real_path(config_file_path: &Path) -> Option<PathBuf> {
 
 /// A new watcher that notes its events in `watch_signal`, with one watch on
 /// the [`find_watch_target`] of each of `watched_file_paths`, and one text per
-/// watch that could not be placed. The watcher is `None` when it could not
-/// be made.
+/// watch that could not be placed. On macOS the watches share one event stream,
+/// which starts once for all of them. The watcher is `None` when it could not be
+/// made.
 fn place_watches(
     watched_file_paths: &[PathBuf],
     watch_signal: &Arc<WatchSignal>,
@@ -334,13 +335,25 @@ fn place_watches(
         .flat_map(|watched_file_path| list_watch_targets(watched_file_path))
         .collect();
     let mut watch_failure_texts = Vec::new();
-    for watch_target in &watch_targets {
-        if let Err(watch_error) = watcher.watch(watch_target, RecursiveMode::NonRecursive) {
-            watch_failure_texts.push(format!(
-                "could not watch {} for changes: {watch_error}",
-                watch_target.display()
-            ));
+    let mut waiting_watch_operations: Vec<PathOp> = watch_targets
+        .into_iter()
+        .map(PathOp::watch_non_recursive)
+        .collect();
+    // An update ends at the first watch that fails. The next update places the
+    // ones after it.
+    while let Err(update_error) = watcher.update_paths(waiting_watch_operations) {
+        let failed_target_text = match &update_error.origin {
+            Some(failed_operation) => failed_operation.as_path().display().to_string(),
+            None => "the config files".to_string(),
+        };
+        watch_failure_texts.push(format!(
+            "could not watch {failed_target_text} for changes: {}",
+            update_error.source
+        ));
+        if update_error.remaining.is_empty() {
+            break;
         }
+        waiting_watch_operations = update_error.remaining;
     }
     (Some(watcher), watch_failure_texts)
 }

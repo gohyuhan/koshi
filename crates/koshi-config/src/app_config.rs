@@ -458,6 +458,21 @@ fn parse_viewer_socket_variables(config_node: &KdlNode) -> Result<Vec<String>, S
     Ok(variable_names)
 }
 
+/// Reads `allow-forward-targets "<host>:<port>" …`, each target once, in order.
+/// A text that is no such target ([`crate::types::is_forward_target`]) is
+/// refused.
+fn parse_forward_targets(config_node: &KdlNode) -> Result<Vec<String>, String> {
+    let forward_targets = parse_string_arguments(config_node)?;
+    for forward_target in &forward_targets {
+        if !crate::types::is_forward_target(forward_target) {
+            return Err(format!(
+                "`{forward_target}` is not a `<host>:<port>` in lowercase"
+            ));
+        }
+    }
+    Ok(forward_targets)
+}
+
 /// Reads string arguments, each once, in order. Every argument is a non-empty
 /// string.
 fn parse_string_arguments(config_node: &KdlNode) -> Result<Vec<String>, String> {
@@ -1117,18 +1132,20 @@ fn parse_file_transfer_config(
 }
 
 /// Reads one `remote-server "<server>" { … }` block and appends it to
-/// `remote_server_configs`: `allow-remote-actions` and
-/// `auto-forward-ports`, both booleans, and `session-folder-idle-minutes`,
+/// `remote_server_configs`: `allow-remote-actions`, `auto-forward-ports` and
+/// `allow-clipboard-writes`, each a boolean, `session-folder-idle-minutes`,
 /// an integer from [`LOWEST_SESSION_FOLDER_IDLE_MINUTES`] to
-/// [`HIGHEST_SESSION_FOLDER_IDLE_MINUTES`]. A block with no string argument,
-/// an empty argument, or a server an earlier block already names records a
-/// warning and appends nothing.
+/// [`HIGHEST_SESSION_FOLDER_IDLE_MINUTES`], and the lists `share-sockets` and
+/// `allow-forward-targets`. A block with no string argument, an empty
+/// argument, or a server an earlier block already names records a warning and
+/// appends nothing.
 ///
 /// `remote-server "desk" { allow-remote-actions #true }` appends
 /// `RemoteServerConfig { server_reference: "desk", can_server_act_on_viewer:
-/// Some(true), should_auto_forward_ports: false, session_folder_idle_minutes:
-/// 10, share_sockets: [] }`. A block with no valid `allow-remote-actions` gives
-/// `can_server_act_on_viewer: None`.
+/// Some(true), should_auto_forward_ports: false, can_server_write_clipboard:
+/// true, session_folder_idle_minutes: 10, share_sockets: [],
+/// allowed_forward_targets: [] }`. A block with no valid
+/// `allow-remote-actions` gives `can_server_act_on_viewer: None`.
 /// `remote-server { allow-remote-actions #true }` records
 /// ``ignored `remote-server`: expected a string``.
 fn parse_remote_server_config(
@@ -1181,8 +1198,10 @@ fn parse_remote_server_config(
     }
     let mut can_server_act_on_viewer: Option<bool> = None;
     let mut should_auto_forward_ports: Option<bool> = None;
+    let mut can_server_write_clipboard: Option<bool> = None;
     let mut session_folder_idle_minutes: Option<u32> = None;
     let mut share_sockets: Option<Vec<String>> = None;
+    let mut allowed_forward_targets: Option<Vec<String>> = None;
     if let Some(section_children) = config_node.children() {
         for field_node in section_children.nodes() {
             let field_name = field_node.name().value();
@@ -1196,6 +1215,13 @@ fn parse_remote_server_config(
                 ),
                 "auto-forward-ports" => set_parsed_field(
                     &mut should_auto_forward_ports,
+                    parse_boolean_kdl_value(field_node),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
+                "allow-clipboard-writes" => set_parsed_field(
+                    &mut can_server_write_clipboard,
                     parse_boolean_kdl_value(field_node),
                     "remote-server",
                     field_node,
@@ -1218,6 +1244,13 @@ fn parse_remote_server_config(
                     field_node,
                     parse_problems,
                 ),
+                "allow-forward-targets" => set_parsed_field(
+                    &mut allowed_forward_targets,
+                    parse_forward_targets(field_node),
+                    "remote-server",
+                    field_node,
+                    parse_problems,
+                ),
                 unknown_field_name => parse_problems.record_warning(
                     field_node.span(),
                     format!(
@@ -1225,6 +1258,8 @@ fn parse_remote_server_config(
                         format_unknown_key(
                             &format!("remote-server.{unknown_field_name}"),
                             &[
+                                "remote-server.allow-clipboard-writes",
+                                "remote-server.allow-forward-targets",
                                 "remote-server.allow-remote-actions",
                                 "remote-server.auto-forward-ports",
                                 "remote-server.session-folder-idle-minutes",
@@ -1242,9 +1277,11 @@ fn parse_remote_server_config(
             server_reference,
             can_server_act_on_viewer,
             should_auto_forward_ports: should_auto_forward_ports.unwrap_or(false),
+            can_server_write_clipboard: can_server_write_clipboard.unwrap_or(true),
             session_folder_idle_minutes: session_folder_idle_minutes
                 .unwrap_or(DEFAULT_SESSION_FOLDER_IDLE_MINUTES),
             share_sockets: share_sockets.unwrap_or_default(),
+            allowed_forward_targets: allowed_forward_targets.unwrap_or_default(),
         });
 }
 

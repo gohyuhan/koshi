@@ -50,6 +50,12 @@ pub mod output_workloads;
 #[cfg(unix)]
 pub mod signal_disposition;
 
+/// A process that stands in for a running session.
+///
+/// [`stand_in_session::start_stand_in_session`] starts a copy of the test
+/// binary under the file name of koshi, with two children of its own.
+pub mod stand_in_session;
+
 /// Framed link halves over one end of a TCP stream.
 ///
 /// [`tcp_link::build_tcp_link_halves`] wraps clones of one stream end, so a

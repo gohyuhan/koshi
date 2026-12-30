@@ -182,7 +182,7 @@ pub(super) fn compute_popup_key_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// A key cap of the file upload card: the theme's ramp-block text color on
+/// A key cap of the prompt card: the theme's ramp-block text color on
 /// the ramp's start color, in bold.
 pub(super) fn compute_key_cap_style(theme: &Theme) -> Style {
     Style::default()

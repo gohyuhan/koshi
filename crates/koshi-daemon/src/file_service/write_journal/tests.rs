@@ -114,6 +114,7 @@ fn an_in_place_record_restores_the_old_bytes_and_the_old_length_when_growing() {
                     backed_up_ranges: vec![range_at(0, 4)],
                 },
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -148,6 +149,7 @@ fn an_in_place_record_restores_the_old_bytes_when_shrinking() {
                     backed_up_ranges: vec![range_at(4, 6)],
                 },
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -177,7 +179,9 @@ fn replay_leaves_a_shortened_file_untouched_until_the_entire_tail_is_available()
             backed_up_ranges: vec![range_at(1, 2), range_at(4, 6)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"aXYd");
     std::fs::write(&staging_path, b"XYbcefghij").unwrap();
@@ -204,7 +208,9 @@ fn replay_defers_a_staging_length_overflow_before_comparing_target_bytes() {
             backed_up_ranges: vec![range_at(0, 10)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().deferred_record_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdefghij");
     assert_eq!(std::fs::read(&staging_path).unwrap(), b"WXYZ");
@@ -228,7 +234,9 @@ fn replay_checks_packed_ranges_across_the_old_end_and_a_gap() {
             backed_up_ranges: vec![range_at(1, 1), range_at(4, 2)],
         },
     );
-    journal.record_write_step(&write_id, &step).unwrap();
+    journal
+        .record_write_step(&write_id, &step, SyncStrength::Durable)
+        .unwrap();
     assert_eq!(journal.replay_write_journal().restored_write_count, 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), b"abcdef");
 }
@@ -250,7 +258,9 @@ fn replay_rejects_overflowing_ranges_and_mismatched_backups_before_touching_the_
                 ..same_length_shape_writing_first_four_bytes()
             },
         );
-        journal.record_write_step(&write_id, &step).unwrap();
+        journal
+            .record_write_step(&write_id, &step, SyncStrength::Durable)
+            .unwrap();
     }
     assert_eq!(
         journal.replay_write_journal(),
@@ -289,6 +299,7 @@ fn replay_discards_a_record_whose_file_was_replaced() {
                 backed_up_ranges: vec![range_at(0, 4)],
                 mode_change: None,
             },
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -357,7 +368,7 @@ fn a_record_reads_back_equal_and_writes_mode_0600_on_unix() {
         }),
     };
     journal
-        .record_write_step(write_id, &step)
+        .record_write_step(write_id, &step, SyncStrength::Durable)
         .expect("the record writes");
     let record_bytes = std::fs::read(resolve_record_path(journal.journal_folder(), write_id))
         .expect("the record reads");
@@ -395,6 +406,7 @@ fn a_record_with_a_missing_target_folder_is_deferred_then_restored_when_the_fold
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let away_folder = directory.path().join("sub-away");
@@ -481,6 +493,7 @@ fn a_journal_held_by_a_running_router_is_not_replayed_and_an_abandoned_one_is() 
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let held_counts = second_journal.replay_write_journal();
@@ -538,6 +551,7 @@ fn a_renaming_by_link_record_with_both_names_on_the_source_removes_the_source_na
                 &path_names_of(&from_path, &[]),
                 &path_names_of(&to_path, &[]),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -568,6 +582,7 @@ fn a_renaming_by_link_record_with_another_file_at_the_destination_changes_nothin
                 &path_names_of(&from_path, &[]),
                 &path_names_of(&to_path, &[]),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -603,6 +618,7 @@ fn replay_drops_a_record_whose_file_never_changed() {
                 &current_version,
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -634,6 +650,7 @@ fn record_first_four_bytes_write(
                 "stale-base-version",
                 same_length_shape_writing_first_four_bytes(),
             ),
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     write_id
@@ -720,6 +737,7 @@ fn replay_keeps_a_target_on_another_volume_when_the_record_has_no_birth_time() {
                 backed_up_ranges: in_place_shape.backed_up_ranges,
                 mode_change: None,
             },
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let counts = journal.replay_write_journal();
@@ -1052,7 +1070,7 @@ fn replay_of_a_mode_change_restores_the_mode_and_only_the_bytes_that_were_writte
             }
         };
         journal
-            .record_write_step(&write_id, &write_step)
+            .record_write_step(&write_id, &write_step, SyncStrength::Durable)
             .expect("the record writes");
         assert_eq!(
             journal.replay_write_journal(),
@@ -1117,7 +1135,7 @@ fn replay_of_an_append_with_a_lost_staging_file_restores_the_mode_and_no_byte() 
             },
         );
         journal
-            .record_write_step(&write_id, &write_step)
+            .record_write_step(&write_id, &write_step, SyncStrength::Durable)
             .expect("the record writes");
         assert_eq!(
             journal.replay_write_journal().restored_write_count,
@@ -1164,4 +1182,22 @@ fn replay_restores_the_old_bytes_of_a_file_that_became_read_only() {
     #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
     std::fs::set_permissions(&file_path, permissions).expect("the permissions set");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_syncs_in_order_only_beside_the_journal_on_one_disk() {
+    let state_directory = TempDir::new().expect("the state makes");
+    let journal = open_test_journal(state_directory.path());
+    let open_folder = |folder_path: &Path| File::open(folder_path).expect("the folder opens");
+
+    assert_eq!(
+        journal.find_commit_sync_strength(&open_folder(state_directory.path())),
+        SyncStrength::Ordered
+    );
+    // The device folder is a file system of its own.
+    assert_eq!(
+        journal.find_commit_sync_strength(&open_folder(Path::new("/dev"))),
+        SyncStrength::Durable
+    );
 }

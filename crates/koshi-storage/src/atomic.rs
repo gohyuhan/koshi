@@ -2,9 +2,12 @@
 //! new file, never a torn middle.
 //!
 //! [`write_atomic`] uses [`tempfile`] to create a uniquely named staging file
-//! beside the target, calls `sync_all` on that staging file, replaces the target with
-//! the platform's atomic replacement operation, and calls `sync_all` on the
-//! target directory on Unix. The staging file starts private with mode `0600` on Unix.
+//! beside the target, syncs that staging file, replaces the target with
+//! the platform's atomic replacement operation, and syncs the
+//! target directory on Unix. The staging file syncs as
+//! [`SyncStrength::Ordered`] says. The directory syncs last, as
+//! [`SyncStrength::Durable`] says, or as the caller of
+//! [`write_atomic_with_sync`] asks. The staging file starts private with mode `0600` on Unix.
 //! Exclusive creation does not follow a symlink or truncate an existing name.
 //!
 //! Windows does not sync the directory. It retries replacement errors
@@ -29,6 +32,7 @@ use std::path::Path;
 
 use tempfile::NamedTempFile;
 
+use crate::disk_sync::{sync_file, SyncStrength};
 use crate::error::StorageError;
 
 #[cfg(test)]
@@ -46,7 +50,21 @@ pub const STAGED_WRITE_BUFFER_BYTE_COUNT: usize = 64 * 1024;
 ///
 /// The errors of [`write_atomic_streamed`].
 pub fn write_atomic(destination_path: &Path, file_bytes: &[u8]) -> Result<(), StorageError> {
-    write_atomic_streamed(destination_path, |file_writer| {
+    write_atomic_with_sync(destination_path, file_bytes, SyncStrength::Durable)
+}
+
+/// [`write_atomic`], whose new file is on permanent storage as
+/// `sync_strength` says when the call returns.
+///
+/// # Errors
+///
+/// The errors of [`write_atomic_streamed`].
+pub fn write_atomic_with_sync(
+    destination_path: &Path,
+    file_bytes: &[u8],
+    sync_strength: SyncStrength,
+) -> Result<(), StorageError> {
+    replace_file(destination_path, sync_strength, |file_writer| {
         file_writer.write_all(file_bytes)
     })
 }
@@ -90,6 +108,15 @@ pub fn write_atomic(destination_path: &Path, file_bytes: &[u8]) -> Result<(), St
 /// containing exactly `a=2`; a crash before replacement leaves exactly `a=1`.
 pub fn write_atomic_streamed(
     destination_path: &Path,
+    write_file_contents: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), StorageError> {
+    replace_file(destination_path, SyncStrength::Durable, write_file_contents)
+}
+
+/// [`write_atomic_streamed`], with a last sync of `sync_strength`.
+fn replace_file(
+    destination_path: &Path,
+    sync_strength: SyncStrength,
     write_file_contents: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
 ) -> Result<(), StorageError> {
     // Resolves a relative path against the current directory once. Staging-file
@@ -156,15 +183,14 @@ pub fn write_atomic_streamed(
                 ))
             })?;
     }
-    staged_file.as_file().sync_all().map_err(|io_error| {
+    sync_file(staged_file.as_file(), SyncStrength::Ordered).map_err(|io_error| {
         build_storage_io_error(format!(
             "fsync temp for {}: {io_error}",
             destination_path.display()
         ))
     })?;
     replace_destination_with_staged_file(staged_file, destination_path)?;
-    fsync_parent_directory(parent_directory_path, destination_path)?;
-    Ok(())
+    fsync_parent_directory(parent_directory_path, destination_path, sync_strength)
 }
 
 /// Replaces `destination_path` with the staged file in one attempt. Unix `rename` replaces
@@ -273,6 +299,7 @@ fn get_target_permissions(
 fn fsync_parent_directory(
     parent_directory_path: &Path,
     destination_path: &Path,
+    sync_strength: SyncStrength,
 ) -> Result<(), StorageError> {
     let directory_handle = fs::File::open(parent_directory_path).map_err(|io_error| {
         build_storage_io_error(format!(
@@ -280,7 +307,7 @@ fn fsync_parent_directory(
             destination_path.display()
         ))
     })?;
-    directory_handle.sync_all().map_err(|io_error| {
+    sync_file(&directory_handle, sync_strength).map_err(|io_error| {
         build_storage_io_error(format!(
             "fsync dir for {}: {io_error}",
             destination_path.display()
@@ -293,6 +320,7 @@ fn fsync_parent_directory(
 fn fsync_parent_directory(
     _parent_directory_path: &Path,
     _destination_path: &Path,
+    _sync_strength: SyncStrength,
 ) -> Result<(), StorageError> {
     Ok(())
 }

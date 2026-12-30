@@ -1133,7 +1133,10 @@ fn a_live_secret_is_admitted_with_the_scope_and_identity_it_was_granted_on() {
         Some(AdmittedGrant {
             token_scope: TokenScope::Session(session_id),
             granted_identity: "ada".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: build_system_time_at_seconds(100),
+                expires_at: None,
+            },
         })
     );
     assert_eq!(token_store.token_records[0].last_used_at, None);
@@ -1177,7 +1180,10 @@ fn a_revoked_secret_and_an_expired_one_are_admitted_by_nothing() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "ada".to_string(),
-            grant_expires_at: Some(build_system_time_at_seconds(150)),
+            grant_period: GrantPeriod {
+                issued_at: build_system_time_at_seconds(100),
+                expires_at: Some(build_system_time_at_seconds(150)),
+            },
         })
     );
 }
@@ -1293,7 +1299,10 @@ fn the_last_live_record_holding_a_secret_is_the_one_that_answers() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "bea".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: build_system_time_at_seconds(200),
+                expires_at: None,
+            },
         })
     );
 }
@@ -1329,7 +1338,10 @@ fn a_later_revoked_record_leaves_an_earlier_live_one_answering() {
         Some(AdmittedGrant {
             token_scope: TokenScope::Session(session_id),
             granted_identity: "ada".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: build_system_time_at_seconds(100),
+                expires_at: None,
+            },
         })
     );
 }
@@ -1680,5 +1692,47 @@ fn a_fresh_grant_is_recorded_with_the_times_it_was_given_and_no_other() {
             last_used_at: None,
             revoked_at: None,
         }
+    );
+}
+
+/// A grant made 100 seconds after the Unix epoch that ends at `expires_at`.
+fn build_grant_period(expires_at: Option<SystemTime>) -> GrantPeriod {
+    GrantPeriod {
+        issued_at: build_system_time_at_seconds(100),
+        expires_at,
+    }
+}
+
+#[test]
+fn a_grant_with_an_end_gives_the_time_left_and_its_whole_lifetime() {
+    let grant_period = build_grant_period(Some(build_system_time_at_seconds(130)));
+
+    assert_eq!(
+        grant_period.compute_access_term(build_system_time_at_seconds(120)),
+        Some(AccessTerm {
+            time_left_ms: 10_000,
+            lifetime_ms: 30_000,
+        })
+    );
+}
+
+#[test]
+fn a_grant_past_its_end_has_no_time_left() {
+    let grant_period = build_grant_period(Some(build_system_time_at_seconds(130)));
+
+    assert_eq!(
+        grant_period.compute_access_term(build_system_time_at_seconds(131)),
+        Some(AccessTerm {
+            time_left_ms: 0,
+            lifetime_ms: 30_000,
+        })
+    );
+}
+
+#[test]
+fn a_grant_with_no_end_has_no_access_term() {
+    assert_eq!(
+        build_grant_period(None).compute_access_term(build_system_time_at_seconds(120)),
+        None
     );
 }

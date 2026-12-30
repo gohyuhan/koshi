@@ -56,6 +56,13 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             4,
         ),
         (
+            CliError::ServerCertificateMismatch {
+                detail: "work presented another certificate".into(),
+            },
+            "IPC unavailable: work presented another certificate",
+            4,
+        ),
+        (
             CliError::ProtocolVersionRefused {
                 detail: "the client speaks protocol version 4 to 4, this session speaks 5 to 5"
                     .into(),
@@ -105,7 +112,31 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             "session session-x is not running",
             3,
         ),
+        (
+            CliError::UnknownSession {
+                session_name: "ghost".into(),
+                running_session_names: vec!["amber-fox".into(), "blue-owl".into()],
+            },
+            "session ghost is not running; running sessions: amber-fox, blue-owl",
+            3,
+        ),
+        (
+            CliError::UnknownSession {
+                session_name: "ghost".into(),
+                running_session_names: (1..=12).map(|number| format!("s{number}")).collect(),
+            },
+            "session ghost is not running; running sessions: s1, s2, s3, s4, s5, s6, s7, s8, \
+             s9, s10 and 2 more",
+            3,
+        ),
         (CliError::NoSessions, "no koshi session is running", 3),
+        (
+            CliError::RemoteSessionNotRunning {
+                detail: "desk runs no session ghost; running sessions: amber-fox".into(),
+            },
+            "desk runs no session ghost; running sessions: amber-fox",
+            3,
+        ),
         (
             CliError::CommandRejected {
                 reason: RejectReason::Unauthorized,
@@ -209,7 +240,7 @@ fn every_rejection_reason_renders_its_own_sentence() {
         (RejectReason::TargetGone, "target no longer exists"),
         (
             RejectReason::TargetAmbiguous,
-            "target matched more than one; specify an explicit id",
+            "target matched more than one",
         ),
         (RejectReason::TargetNotFound, "no target matched"),
         (

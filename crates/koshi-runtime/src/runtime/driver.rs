@@ -18,6 +18,7 @@ use koshi_core::command::{
 use koshi_core::event::RejectReason;
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::process::KillPolicy;
+use koshi_ipc::machine_uptime::MachineUptime;
 
 use crate::runtime::event::RuntimeEvent;
 use crate::runtime::presence_notice::PresenceChange;
@@ -213,6 +214,30 @@ impl Server {
             RuntimeEvent::KeyInput { client_id, .. } => {
                 tracing::debug!(%client_id, "dropping a key no attached viewer resolved");
             }
+            RuntimeEvent::ClientInput {
+                client_id,
+                request_id,
+                typed_at,
+                input_event,
+            } => {
+                if self.take_client_input(
+                    client_id,
+                    request_id,
+                    typed_at,
+                    MachineUptime::read(),
+                    Instant::now(),
+                ) {
+                    return self.handle_runtime_event(*input_event);
+                }
+            }
+            RuntimeEvent::ClientAcceptedInputRefusal {
+                client_id,
+                input_refusal_count,
+            } => {
+                if let Some(client) = self.get_client_mut(client_id) {
+                    client.accept_input_after_refusal(input_refusal_count);
+                }
+            }
             // An attached client's viewer already read these events: its
             // keymap bound nothing to them, or no chord could name them. The
             // pane write reads each whole event: the receiving pane's keyboard
@@ -271,14 +296,14 @@ impl Server {
                 direction,
                 listen_end,
                 connect_end,
-                response_sender,
+                caller,
             } => {
                 self.start_forward_on_receiving_client(
                     pane_id,
                     direction,
                     listen_end,
                     connect_end,
-                    response_sender,
+                    caller,
                 );
             }
             RuntimeEvent::ForwardStartAnswer {
@@ -292,14 +317,14 @@ impl Server {
                 receiving_client_id,
                 targets,
                 options,
-                response_sender,
+                caller,
             } => self.open_on_viewer_on_receiving_client(
                 caller_origin,
                 pane_id,
                 receiving_client_id,
                 targets,
                 options,
-                response_sender,
+                caller,
             ),
             RuntimeEvent::OpenOnViewerAnswer {
                 client_id,
@@ -312,25 +337,17 @@ impl Server {
                 receiving_client_id,
                 clipboard_targets,
                 is_read_stand_in,
-                response_sender,
-            } => {
-                if is_read_stand_in {
-                    self.read_clipboard_on_receiving_client_for_stand_in(
-                        caller_origin,
-                        pane_id,
-                        receiving_client_id,
-                        clipboard_targets,
-                        response_sender,
-                    );
-                } else {
-                    self.read_clipboard_on_receiving_client(
-                        caller_origin,
-                        pane_id,
-                        receiving_client_id,
-                        clipboard_targets,
-                        response_sender,
-                    );
-                }
+                caller,
+            } => self.read_clipboard_on_receiving_client(
+                caller_origin,
+                pane_id,
+                receiving_client_id,
+                clipboard_targets,
+                is_read_stand_in,
+                caller,
+            ),
+            RuntimeEvent::IpcViewerRequestCallerLeft { connection_number } => {
+                self.withdraw_viewer_requests_of_connection(connection_number);
             }
             RuntimeEvent::ClipboardReadAnswer {
                 client_id,
@@ -473,6 +490,11 @@ impl Server {
                     self.apply_app_config_reading(*app_config_reading, &new_config_warnings);
                 self.publish_events(&reload_events);
             }
+            RuntimeEvent::PostSessionNotification {
+                session_id,
+                severity,
+                text,
+            } => self.post_session_notification(session_id, severity, &text, None, None),
             RuntimeEvent::Resize {
                 client_id,
                 viewport_size,
@@ -755,8 +777,11 @@ impl Server {
                 bytes,
                 acknowledgement_sender,
             } => {
-                self.handle_viewer_socket_program_bytes(viewer_socket_request_id, bytes);
-                let _ = acknowledgement_sender.try_send(());
+                self.handle_viewer_socket_program_bytes(
+                    viewer_socket_request_id,
+                    bytes,
+                    acknowledgement_sender,
+                );
             }
             RuntimeEvent::ViewerSocketProgramEnded {
                 viewer_socket_request_id,
@@ -853,12 +878,19 @@ impl Server {
             })
             .min()
             .map(|settlement_deadline| settlement_deadline.saturating_duration_since(current_time));
+        let input_report_wakeup = self
+            .subscriptions
+            .iter()
+            .filter_map(|frame_subscription| frame_subscription.input_report_due_at)
+            .min()
+            .map(|input_report_due_at| input_report_due_at.saturating_duration_since(current_time));
         [
             frame_wakeup,
             synchronized_output_wakeup,
             animation_wakeup,
             peer_input_mark_wakeup,
             input_sequence_wakeup,
+            input_report_wakeup,
         ]
         .into_iter()
         .flatten()

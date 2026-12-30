@@ -16,8 +16,8 @@ pub mod app;
 
 /// The attached client: join a running session over its control socket and
 /// read its event stream. A switch re-attaches the same terminal to the named
-/// session; a broken link to a session on a server dials that server again for
-/// up to 120 seconds while `remote-reconnect` is on; a detach, the session
+/// session; a broken link to a session on a server dials that server again
+/// until the user quits while `remote-reconnect` is on; a detach, the session
 /// ending, and a broken link to a session on this machine end the client.
 pub mod attach;
 
@@ -29,11 +29,11 @@ mod keybinding_hint_popup;
 
 pub mod mouse;
 
-mod file_upload_card;
 mod notification_center;
 mod notification_history;
 mod notification_toast;
 mod paste_classifier;
+mod prompt_card;
 mod viewer_opener;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,
@@ -71,24 +71,24 @@ use koshi_ipc::protocol::PaintedInputView;
 use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
-use koshi_renderer::file_upload_card::FileUploadCardButton;
 use koshi_renderer::notification::WaitingEditChoice;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
+use koshi_renderer::prompt_card::PromptCardButton;
 use koshi_renderer::region::solve_core_regions;
 use koshi_renderer::snapshot::{
-    ClientSnapshot, FloatingPaneTray, LinkStatus, PlacementHandleHover, PlacementPreview,
-    PlacementSnapshot, RenderSnapshot, SessionSnapshot,
+    ClientSnapshot, FloatingPaneTray, LinkStatus, LinkedTag, PlacementHandleHover,
+    PlacementPreview, PlacementSnapshot, RenderSnapshot, SessionSnapshot,
 };
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{ChromeButton, TooltipHover};
 
-use crate::file_upload_card::FileUploadCardState;
 use crate::input::InputReadClock;
 use crate::keybinding_hint_popup::KeybindingHintPopupState;
 use crate::mouse::{LastPress, LeftButtonGesture, MouseCapture, SentFloatingPaneMove, TablinePeek};
 use crate::notification_history::{
     NotificationCenterState, NotificationHistory, NotificationTakeError,
 };
+use crate::prompt_card::PromptCardState;
 
 #[cfg(test)]
 mod tests;
@@ -309,9 +309,9 @@ struct PointerHover {
     /// Where the pointer rests on a pane's placement handle or on the tiled
     /// top border that shows it, or `None` off both.
     placement_handle_hover: Option<PlacementHandleHover>,
-    /// The file upload card button the pointer is over, or `None` off every
+    /// The prompt card button the pointer is over, or `None` off every
     /// card button. The renderer draws it in the hover style.
-    hovered_file_upload_card_button: Option<FileUploadCardButton>,
+    hovered_prompt_card_button: Option<PromptCardButton>,
 }
 
 /// What a viewer-local action, or a mouse event that pane placement owns, asks
@@ -353,6 +353,12 @@ pub(crate) enum PlacementInputAction {
         /// The file upload action a key, a card button or `koshi actions run`
         /// asked for.
         file_upload_action: FileUploadAction,
+    },
+    /// Answer the question before an Enter after lost input: send the input
+    /// that waits, or drop it.
+    AnswerSendEnterQuestion {
+        /// Whether the input that waits goes to the pane.
+        should_send: bool,
     },
     /// Consume the event without a request or command.
     Consumed,
@@ -413,6 +419,19 @@ pub(crate) enum ViewerSocketAnswer {
     AlwaysShareSocket,
     /// Refuse the request.
     DenyShareSocket,
+}
+
+/// How this viewer answers the question about a forward that a pane asks it to
+/// carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardStartAnswer {
+    /// Carry this forward.
+    AllowOnce,
+    /// Carry this forward, and every later one to the same target of this
+    /// server.
+    AlwaysAllowTarget,
+    /// Refuse the forward.
+    Deny,
 }
 
 /// One attached terminal's view side: its id, its own terminal size, its event
@@ -523,6 +542,9 @@ pub struct Client {
     /// made on, and [`Client::note_active_tab`] throws it away as soon as the
     /// viewer sees a frame on another tab.
     tabline_peek: Option<TablinePeek>,
+    /// The server that runs the session, as the tabline names it: `desk`.
+    /// `None` for a session on this machine.
+    server_label: Option<Arc<str>>,
     /// The line the pane's view showed on its top row when the last edge-scroll
     /// step was asked for, awaiting the session's report of where the view
     /// landed. Set only for a scroll the selection drag's timer asked for.
@@ -553,6 +575,9 @@ pub struct Client {
     /// does not draw it. A redial that joins the session again sets it to
     /// [`RECONNECTED_TAG_DURATION`] after the join.
     reconnected_tag_hidden_at: Option<Instant>,
+    /// How many whole seconds the session gives no answer, as the tabline draws
+    /// it in `no answer for 5s`, or `None` while it draws no such tag.
+    no_answer_seconds: Option<u32>,
     /// This viewer's pane placement mode and the placement preview it holds.
     placement_state: PlacementState,
     /// The active tab in the newest painted frame.
@@ -576,10 +601,10 @@ pub struct Client {
     /// or `None` while it is closed. It stays open over every other mode, and
     /// while the viewer is not [`LinkStatus::Linked`].
     keybinding_hint_popup: Option<KeybindingHintPopupState>,
-    /// The file upload card this viewer shows at the bottom of its pane area,
+    /// The prompt card this viewer shows at the bottom of its pane area,
     /// or `None` while it shows none. The attachment sets it while a paste
     /// upload asks or runs. It stays while the link to the session drops.
-    file_upload_card: Option<FileUploadCardState>,
+    prompt_card: Option<PromptCardState>,
     /// This viewer's own notification queue, and every entry it took from its
     /// session's queue, merged in one bounded history.
     notification_history: NotificationHistory,
@@ -594,6 +619,9 @@ pub struct Client {
     /// last took them, oldest first: the request number and the answer.
     queued_viewer_socket_answers: Vec<(u64, ViewerSocketAnswer)>,
     queued_clipboard_read_answers: Vec<(u64, ClipboardReadAnswer)>,
+    /// The answers to forward questions queued since the attach loop last took
+    /// them, oldest first: the request number and the answer.
+    queued_forward_start_answers: Vec<(u64, ForwardStartAnswer)>,
     /// The answers to waiting edits of the session folder queued since the
     /// attach loop last took them, oldest first: the entry number of the edit
     /// and the choice.
@@ -658,6 +686,7 @@ impl Client {
             left_button_gesture: None,
             sent_floating_pane_move: None,
             tabline_peek: None,
+            server_label: None,
             selection_scroll_origin_row_index: None,
             pointer_position: None,
             pointer_hover: PointerHover::default(),
@@ -665,6 +694,7 @@ impl Client {
             pressed_chrome_button: None,
             link_status: LinkStatus::Linked,
             reconnected_tag_hidden_at: None,
+            no_answer_seconds: None,
             placement_state: PlacementState::default(),
             active_tab_id: None,
             focused_pane_id: None,
@@ -673,12 +703,13 @@ impl Client {
             pane_move_mode: None,
             floating_pane_tray: None,
             keybinding_hint_popup: None,
-            file_upload_card: None,
+            prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
             queued_viewer_open_answers: Vec::new(),
             queued_viewer_socket_answers: Vec::new(),
             queued_clipboard_read_answers: Vec::new(),
+            queued_forward_start_answers: Vec::new(),
             queued_waiting_edit_answers: Vec::new(),
             answered_can_server_act_on_viewer: None,
             answered_should_open_clicked_file: None,
@@ -866,6 +897,13 @@ impl Client {
         self.notification_history.set_client_id(client_id);
     }
 
+    /// Name `server_label` on the tabline as the server that runs the session.
+    pub(crate) fn set_server_label(&mut self, server_label: &str) {
+        if self.server_label.as_deref() != Some(server_label) {
+            self.server_label = Some(Arc::from(server_label));
+        }
+    }
+
     /// Record whether this viewer holds a link to its session. The tabline
     /// draws `RECONNECTING (attempt 4, retry in 8s)` for
     /// `LinkStatus::Redialing(Reconnecting { attempt: 4, retry_in_seconds: Some(8) })`.
@@ -880,6 +918,7 @@ impl Client {
     /// key sequence, and no pane receives its chords.
     pub(crate) fn set_link_status(&mut self, link_status: LinkStatus) {
         self.reconnected_tag_hidden_at = None;
+        self.no_answer_seconds = None;
         let previous_active_input_mode = self.get_active_input_mode();
         self.link_status = link_status;
         if link_status != LinkStatus::Linked {
@@ -917,6 +956,21 @@ impl Client {
     ) -> Option<Duration> {
         self.reconnected_tag_hidden_at
             .map(|hidden_at| hidden_at.saturating_duration_since(current_time))
+    }
+
+    /// Draw `no answer for 5s` on the tabline for `Some(5)`, in place of
+    /// `RECONNECTED`. `None` takes the tag away.
+    pub(crate) fn set_no_answer_seconds(&mut self, no_answer_seconds: Option<u32>) {
+        self.no_answer_seconds = no_answer_seconds;
+    }
+
+    /// The link tag the tabline draws while this viewer holds its link.
+    fn find_linked_tag(&self) -> Option<LinkedTag> {
+        if let Some(waited_seconds) = self.no_answer_seconds {
+            return Some(LinkedTag::NoAnswer { waited_seconds });
+        }
+        self.reconnected_tag_hidden_at
+            .map(|_| LinkedTag::Reconnected)
     }
 
     /// Close the floating pane tray and the notification center
@@ -1925,24 +1979,49 @@ impl Client {
         server_reference: &str,
         variable_name: &str,
     ) {
-        if let Some(remote_server) = self
-            .client_config
-            .remote_servers
-            .iter_mut()
-            .find(|remote_server| remote_server.server_reference == server_reference)
-        {
-            if !remote_server
-                .share_sockets
-                .iter()
-                .any(|shared| shared == variable_name)
-            {
-                remote_server.share_sockets.push(variable_name.to_string());
-            }
-            return;
+        let share_sockets = &mut self
+            .find_or_add_remote_server_config(server_reference)
+            .share_sockets;
+        if !share_sockets.iter().any(|shared| shared == variable_name) {
+            share_sockets.push(variable_name.to_string());
         }
-        let mut remote_server = RemoteServerConfig::default_for_reference(server_reference);
-        remote_server.share_sockets.push(variable_name.to_string());
-        self.client_config.remote_servers.push(remote_server);
+    }
+
+    /// Record that a forward from a pane of the remote server named
+    /// `server_reference` may connect to `forward_target` with no question: add
+    /// it to that server's `allowed_forward_targets` when missing, and add a
+    /// server block with default actions when absent.
+    pub(crate) fn record_allowed_forward_target(
+        &mut self,
+        server_reference: &str,
+        forward_target: &str,
+    ) {
+        let allowed_forward_targets = &mut self
+            .find_or_add_remote_server_config(server_reference)
+            .allowed_forward_targets;
+        if !allowed_forward_targets
+            .iter()
+            .any(|allowed| allowed == forward_target)
+        {
+            allowed_forward_targets.push(forward_target.to_string());
+        }
+    }
+
+    /// The running settings of the remote server named `server_reference`,
+    /// added with default values when no block names it.
+    fn find_or_add_remote_server_config(
+        &mut self,
+        server_reference: &str,
+    ) -> &mut RemoteServerConfig {
+        let remote_servers = &mut self.client_config.remote_servers;
+        let server_index = remote_servers
+            .iter()
+            .position(|remote_server| remote_server.server_reference == server_reference)
+            .unwrap_or_else(|| {
+                remote_servers.push(RemoteServerConfig::default_for_reference(server_reference));
+                remote_servers.len() - 1
+            });
+        &mut remote_servers[server_index]
     }
 
     /// The chrome colors every koshi-owned surface in this client's frames is

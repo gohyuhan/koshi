@@ -12,7 +12,7 @@ use std::time::Duration;
 use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
 use koshi_ipc::remote_invites::{InviteRecord, InviteRedemption};
-use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant, TokenScope};
+use koshi_ipc::remote_tokens::{resolve_token_store_path, AdmittedGrant, GrantPeriod, TokenScope};
 use koshi_test_support::fixtures::{build_accepted_hello_result, build_test_runtime_directory};
 use tempfile::TempDir;
 
@@ -193,7 +193,10 @@ impl InviteRouter {
                 remote_connection_id,
                 granted_identity: "laptop".to_string(),
                 has_whole_machine_grant: true,
-                grant_expires_at: None,
+                grant_period: GrantPeriod {
+                    issued_at: SystemTime::UNIX_EPOCH,
+                    expires_at: None,
+                },
                 connection_role: RemoteConnectionRole::Admitted,
             });
     }
@@ -562,6 +565,7 @@ fn a_used_invite_admits_the_secret_of_its_device_and_a_repeat_writes_nothing() {
         Ok(())
     );
     let store_bytes_after_first_use = invite_router.read_store_bytes();
+    let issued_at = invite_router.load_token_store().token_records[0].issued_at;
     assert_eq!(
         invite_router.redeem_invite_at(&redeem_request, SystemTime::now, started_at),
         Ok(())
@@ -589,7 +593,10 @@ fn a_used_invite_admits_the_secret_of_its_device_and_a_repeat_writes_nothing() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "laptop".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at,
+                expires_at: None,
+            },
         })
     );
 }

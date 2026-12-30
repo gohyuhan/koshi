@@ -8,12 +8,17 @@
 //!
 //! - the terminal started the forward: `ForwardStarted` with the
 //!   record id, the bound listen end, and the terminal's label;
-//! - the terminal refused it, or no terminal may receive it:
-//!   `ForwardRefused` with the reason as a sentence;
+//! - the terminal refused it: `ForwardRefused` with the terminal's label
+//!   and its reason, such as `laptop did not start the forward:
+//!   localhost:3000 is in use on that machine`;
+//! - no terminal may receive it: `ForwardRefused` with the reason as a
+//!   sentence;
 //! - the terminal's link dropped or the terminal left the session, the
 //!   session started to end, or the session restarted before the
 //!   terminal answered: a refusal that names the cause and says the
 //!   forward stands if the terminal read the request.
+//! - the caller closed its connection before the terminal answered: no
+//!   answer, and the terminal takes its question away;
 //! - the request arrived after the session told its clients it
 //!   restarts: the [`IpcErrorCode::Restarting`] refusal, and the
 //!   forward did not start.
@@ -24,9 +29,9 @@
 use super::*;
 
 use std::collections::btree_map;
-use std::sync::mpsc::Sender;
 
 use koshi_core::client::ClientOrigin;
+use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::forward_stream::{ForwardConnectEnd, ForwardDirection, ForwardListenEnd};
 use koshi_ipc::protocol::{
     format_no_such_pane_message, ForwardStartOutcome, IpcErrorCode, IpcErrorPayload, IpcResult,
@@ -34,7 +39,7 @@ use koshi_ipc::protocol::{
 };
 
 use crate::ipc_server::SESSION_RESTARTING_MESSAGE;
-use crate::runtime::event::SessionEnding;
+use crate::runtime::event::{SessionEnding, ViewerRequestCaller};
 
 /// The forward starts that wait for their terminal's answer, keyed by
 /// the number each start carried.
@@ -54,15 +59,15 @@ struct WaitingForwardStart {
     /// The label of the receiving terminal, as the started answer
     /// names it.
     receiving_client_label: String,
-    /// Where the caller's answer goes.
-    response_sender: Sender<IpcResult>,
+    /// The pane command that waits for the answer.
+    caller: ViewerRequestCaller,
 }
 
 impl WaitingForwardStart {
     /// Send the caller `answer`.
     fn send_answer(self, answer: IpcResult) {
         // A caller that stopped waiting dropped its receiver.
-        let _ = self.response_sender.send(answer);
+        let _ = self.caller.response_sender.send(answer);
     }
 }
 
@@ -82,26 +87,29 @@ impl Server {
     /// Ask the receiving terminal of `pane_id` to start one forward.
     /// The receiving terminal is the last typist of the pane
     /// (`last_typist_client_id_by_pane_id`); a pane no attached
-    /// terminal typed in refuses. The answer for the caller goes into
-    /// `response_sender`.
+    /// terminal typed in refuses. The answer goes to `caller`.
     pub(crate) fn start_forward_on_receiving_client(
         &mut self,
         pane_id: PaneId,
         direction: ForwardDirection,
         listen_end: ForwardListenEnd,
         connect_end: ForwardConnectEnd,
-        response_sender: Sender<IpcResult>,
+        caller: ViewerRequestCaller,
     ) {
         let refuse = |message: String| {
-            let _ = response_sender.send(IpcResult::ForwardRefused { message });
+            let _ = caller
+                .response_sender
+                .send(IpcResult::ForwardRefused { message });
         };
         if self.event_bus.get_ending_notice().get_session_ending()
             == Some(SessionEnding::Restarting)
         {
-            let _ = response_sender.send(IpcResult::Error(IpcErrorPayload {
-                code: IpcErrorCode::Restarting,
-                message: SESSION_RESTARTING_MESSAGE.to_owned(),
-            }));
+            let _ = caller
+                .response_sender
+                .send(IpcResult::Error(IpcErrorPayload {
+                    code: IpcErrorCode::Restarting,
+                    message: SESSION_RESTARTING_MESSAGE.to_owned(),
+                }));
             return;
         }
         if self.event_bus.get_ending_notice().get_session_ending() == Some(SessionEnding::Quit) {
@@ -153,6 +161,7 @@ impl Server {
         if !self.event_bus.try_send_forward_start_request(
             subscriber_id,
             forward_start_request_id,
+            pane_id,
             direction,
             listen_end,
             connect_end,
@@ -169,7 +178,7 @@ impl Server {
                 WaitingForwardStart {
                     client_id: receiving_client_id,
                     receiving_client_label: self.format_client_label(receiving_client_id),
-                    response_sender,
+                    caller,
                 },
             );
     }
@@ -205,6 +214,7 @@ impl Server {
             .unwrap_or(ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             });
         match client_origin {
@@ -265,7 +275,12 @@ impl Server {
                 bound_listen_end,
                 receiving_client_label: waiting_forward_start.receiving_client_label.clone(),
             },
-            ForwardStartOutcome::Refused { message } => IpcResult::ForwardRefused { message },
+            ForwardStartOutcome::Refused { message } => IpcResult::ForwardRefused {
+                message: format!(
+                    "{} did not start the forward: {message}",
+                    waiting_forward_start.receiving_client_label
+                ),
+            },
         };
         waiting_forward_start.send_answer(answer);
     }
@@ -293,6 +308,46 @@ impl Server {
                 ),
             });
         }
+    }
+
+    /// Remove the start that the connection filed under `connection_number`
+    /// made, and give the client it was sent to with its request. `None` when
+    /// no start of that connection waits.
+    pub(crate) fn remove_forward_start_of_connection(
+        &mut self,
+        connection_number: u64,
+    ) -> Option<(ClientId, ViewerRequest)> {
+        self.waiting_forward_starts
+            .waiting_forward_start_by_request_id
+            .extract_if(.., |_, waiting_forward_start| {
+                waiting_forward_start.caller.connection_number == connection_number
+            })
+            .map(|(forward_start_request_id, waiting_forward_start)| {
+                (
+                    waiting_forward_start.client_id,
+                    ViewerRequest::ForwardStart {
+                        forward_start_request_id,
+                    },
+                )
+            })
+            .next()
+    }
+
+    /// Every start that waits for the answer of `client_id`, in number order.
+    pub(crate) fn list_client_waiting_forward_starts(
+        &self,
+        client_id: ClientId,
+    ) -> Vec<ViewerRequest> {
+        self.waiting_forward_starts
+            .waiting_forward_start_by_request_id
+            .iter()
+            .filter(|(_, waiting_forward_start)| waiting_forward_start.client_id == client_id)
+            .map(
+                |(forward_start_request_id, _)| ViewerRequest::ForwardStart {
+                    forward_start_request_id: *forward_start_request_id,
+                },
+            )
+            .collect()
     }
 
     /// Answer every waiting start, for a session that ends with

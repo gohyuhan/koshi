@@ -36,9 +36,10 @@ use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::{ipc_client, router_client};
 
-use crate::cli::{Expiry, OutputFormat, SessionReference};
+use crate::cli::{Expiry, OutputFormat};
 use crate::output::{self, ConnectTarget, RemoteReady};
 use crate::{prompt, remote_access};
+use koshi_core::command_target::SessionReference;
 
 #[cfg(test)]
 mod tests;

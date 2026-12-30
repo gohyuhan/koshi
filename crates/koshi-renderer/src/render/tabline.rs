@@ -24,7 +24,8 @@ mod tests;
 /// `tabline_area` is the row to paint into `screen_buffer`.
 ///
 /// The whole row is filled with the theme's bar background (black by default).
-/// The session name with the `[v…]` version badge sits on the left and the mode
+/// The session name with the `[v…]` version badge sits on the left, after the
+/// name of its server when it runs on another machine, and the mode
 /// tag on the right, painted as colored text over that fill. The tray button
 /// ` ⧉ ` sits left of the mode tag in the mode tag's style, in reverse video
 /// while the lock mode is `FloatingPaneTray`. The notification button ` ● ` or
@@ -117,6 +118,7 @@ pub(super) fn draw_tabline(
     // Left block: the session name and version badge, measured with the same
     // `session_block_room` the solve used.
     let session_line = build_session_line(
+        tabline_inputs.server_label,
         tabline_inputs.session_name,
         theme,
         tabline_layout
@@ -283,7 +285,11 @@ pub(crate) fn solve_tabline_layout(
         None => leftmost_button_column,
     };
     let session_block_room = tab_strip_end_column.saturating_sub(tabline_area.x);
-    let session_block = build_session_block(tabline_inputs.session_name, session_block_room);
+    let session_block = build_session_block(
+        tabline_inputs.server_label,
+        tabline_inputs.session_name,
+        session_block_room,
+    );
     let session_block_width = session_block.cell_count.min(session_block_room);
     let tab_strip_start_column = tabline_area
         .x
@@ -541,9 +547,15 @@ pub(crate) fn format_version_badge_text() -> String {
     format!("[v{KOSHI_VERSION}] ")
 }
 
-/// The tabline's left-anchored block text: the session name with a space each
-/// side, then the `[v…] ` badge from [`format_version_badge_text`]. Session `my-session`
-/// gives ` my-session ` followed by that badge.
+/// The most cells a server's name takes on the tabline. A longer one ends in
+/// `…`.
+const MAX_SERVER_LABEL_CELL_COUNT: u16 = 24;
+
+/// The tabline's left-anchored block text: where the session runs
+/// ([`format_session_place`]) with a space each side, then the `[v…] ` badge from
+/// [`format_version_badge_text`]. Session `my-session` gives ` my-session `
+/// followed by that badge, and ` desk / my-session ` followed by it on the server
+/// `desk`.
 ///
 /// `session_block_room` is the cells the block has before the tab strip's end
 /// column: the notification button, else the tray button, else the
@@ -552,54 +564,110 @@ pub(crate) fn format_version_badge_text() -> String {
 /// ending in the 6-cell ` BASE ` tag shows ` s ` alone, never a badge cut off
 /// part-way. The returned width is not clipped to `session_block_room`; a name
 /// wider than `session_block_room` carries its own full width out.
-fn build_session_block(session_name: &str, session_block_room: u16) -> SessionBlock {
-    let session_name_text = format!(" {} ", session_name);
+fn build_session_block(
+    server_label: Option<&str>,
+    session_name: &str,
+    session_block_room: u16,
+) -> SessionBlock {
+    let session_place_text = format!(
+        " {} ",
+        format_session_place(server_label, session_name, session_block_room)
+    );
     let version_badge_text = format_version_badge_text();
-    let session_name_width = get_text_width(&session_name_text);
+    let session_place_width = get_text_width(&session_place_text);
     let version_badge_width = get_text_width(&version_badge_text);
-    let combined_width = session_name_width.saturating_add(version_badge_width);
+    let combined_width = session_place_width.saturating_add(version_badge_width);
     if combined_width <= session_block_room {
         SessionBlock {
             cell_count: combined_width,
-            session_name_text,
+            session_place_text,
             version_badge_text: Some(version_badge_text),
         }
     } else {
         SessionBlock {
-            cell_count: session_name_width,
-            session_name_text,
+            cell_count: session_place_width,
+            session_place_text,
             version_badge_text: None,
         }
     }
 }
 
+/// Where the session runs: `session_name` on the viewer's machine, and
+/// `<server> / <session>` on the server `server_label`. The server alone stands
+/// when both, with a space each side, take more than half of
+/// `session_block_room`. The server's name is cut to
+/// [`MAX_SERVER_LABEL_CELL_COUNT`].
+///
+/// Example: `desk` and `quiet-lake` give `desk / quiet-lake` in 68 cells, and
+/// `desk` in 28 cells.
+fn format_session_place(
+    server_label: Option<&str>,
+    session_name: &str,
+    session_block_room: u16,
+) -> String {
+    let Some(server_label) = server_label else {
+        return session_name.to_string();
+    };
+    let server_text = shorten_to_cell_count(server_label, MAX_SERVER_LABEL_CELL_COUNT);
+    let server_and_session_text = format!("{server_text} / {session_name}");
+    if get_text_width(&server_and_session_text).saturating_add(2) <= session_block_room / 2 {
+        server_and_session_text
+    } else {
+        server_text
+    }
+}
+
+/// `text` when it takes at most `max_cell_count` cells, else the graphemes that
+/// fit in one cell less, then `…`. `abcdef` in 4 cells gives `abc…`.
+fn shorten_to_cell_count(text: &str, max_cell_count: u16) -> String {
+    if get_text_width(text) <= max_cell_count {
+        return text.to_string();
+    }
+    let mut shortened_text = String::new();
+    let mut cell_count: u16 = 1;
+    for styled_grapheme in Span::raw(text).styled_graphemes(Style::default()) {
+        cell_count = cell_count.saturating_add(get_text_width(styled_grapheme.symbol));
+        if cell_count > max_cell_count {
+            break;
+        }
+        shortened_text.push_str(styled_grapheme.symbol);
+    }
+    shortened_text.push('…');
+    shortened_text
+}
+
 /// The left block's text and the cells it occupies, measured once by
 /// [`build_session_block`].
 struct SessionBlock {
-    /// The session name with a space each side. Always drawn.
-    session_name_text: String,
+    /// Where the session runs, with a space each side. Always drawn.
+    session_place_text: String,
     /// The version badge, present only when it fit whole beside the name.
     version_badge_text: Option<String>,
-    /// Cells `session_name_text` and `version_badge_text` occupy together, or
-    /// `session_name_text` alone when there is no badge.
+    /// Cells `session_place_text` and `version_badge_text` occupy together, or
+    /// `session_place_text` alone when there is no badge.
     cell_count: u16,
 }
 
 /// The left-anchored block, colored for drawing. `session_block_room` is the
 /// cells before the tab strip's end column, as in
-/// [`build_session_block`], and decides whether the badge is there.
-fn build_session_line(session_name: &str, theme: &Theme, session_block_room: u16) -> Line<'static> {
-    let session_block = build_session_block(session_name, session_block_room);
-    let session_name_span = Span::styled(
-        session_block.session_name_text,
+/// [`build_session_block`], and decides which parts are there.
+fn build_session_line(
+    server_label: Option<&str>,
+    session_name: &str,
+    theme: &Theme,
+    session_block_room: u16,
+) -> Line<'static> {
+    let session_block = build_session_block(server_label, session_name, session_block_room);
+    let session_place_span = Span::styled(
+        session_block.session_place_text,
         compute_session_style(theme),
     );
     match session_block.version_badge_text {
         Some(version_badge_text) => Line::from(vec![
-            session_name_span,
+            session_place_span,
             Span::styled(version_badge_text, compute_version_badge_style(theme)),
         ]),
-        None => Line::from(session_name_span),
+        None => Line::from(session_place_span),
     }
 }
 

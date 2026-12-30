@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use fs4::{FileExt, TryLockError};
 use koshi_ipc::file_service::{validate_written_ranges, FileServiceRefusal, WrittenRange};
 use koshi_ipc::session_folder::compute_fnv1a_64_hex;
+use koshi_storage::disk_sync::SyncStrength;
 use serde::{Deserialize, Serialize};
 
 use super::write::{
@@ -291,13 +292,36 @@ impl WriteJournal {
         self.journal_folder.join(format!("{write_id}.staging"))
     }
 
-    /// Record one write step of one commit.
+    /// Record one write step of one commit. The record is on the disk as
+    /// `sync_strength` says when the call returns.
     pub(crate) fn record_write_step(
         &self,
         write_id: &str,
         write_step: &JournaledWriteStep,
+        sync_strength: SyncStrength,
     ) -> io::Result<()> {
-        write_record_file(&self.journal_folder, write_id, write_step)
+        write_record_file(&self.journal_folder, write_id, write_step, sync_strength)
+    }
+
+    /// The sync that keeps the steps of a commit to a file of `target_folder` in
+    /// order with the files of this journal: [`SyncStrength::Ordered`] when both stand on
+    /// one disk, and [`SyncStrength::Durable`] when they do not, or when the
+    /// system does not say.
+    pub(crate) fn find_commit_sync_strength(&self, target_folder: &File) -> SyncStrength {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let read_device = |metadata: io::Result<std::fs::Metadata>| {
+                metadata.ok().map(|metadata| metadata.dev())
+            };
+            let journal_device = read_device(self.journal_lock_file.metadata());
+            if journal_device.is_some() && journal_device == read_device(target_folder.metadata()) {
+                return SyncStrength::Ordered;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = target_folder;
+        SyncStrength::Durable
     }
 
     /// Delete one write record and sync the journal folder on Unix.
@@ -494,11 +518,12 @@ fn resolve_record_path(journal_folder: &Path, write_id: &str) -> PathBuf {
 }
 
 /// Write the record file of one write id in place of the one that stands, and
-/// sync it.
+/// sync it as `sync_strength` says.
 fn write_record_file(
     journal_folder: &Path,
     write_id: &str,
     write_step: &JournaledWriteStep,
+    sync_strength: SyncStrength,
 ) -> io::Result<()> {
     let record = WriteJournalRecord {
         journal_format: WRITE_JOURNAL_FORMAT_VERSION,
@@ -506,9 +531,10 @@ fn write_record_file(
     };
     let record_bytes = serde_json::to_vec(&record)
         .map_err(|encode_error| io::Error::new(io::ErrorKind::InvalidData, encode_error))?;
-    koshi_storage::atomic::write_atomic(
+    koshi_storage::atomic::write_atomic_with_sync(
         &resolve_record_path(journal_folder, write_id),
         &record_bytes,
+        sync_strength,
     )
     .map_err(|storage_error| io::Error::other(storage_error.to_string()))
 }
@@ -772,7 +798,12 @@ impl InPlaceRecord<'_> {
         {
             *recorded_mode_change = Some(mode_change);
         }
-        write_record_file(self.journal_folder, self.write_id, &write_step)
+        write_record_file(
+            self.journal_folder,
+            self.write_id,
+            &write_step,
+            SyncStrength::Durable,
+        )
     }
 
     /// Open the target for reading and writing. If only its mode refuses that

@@ -35,13 +35,14 @@ use koshi_core::{
     action::ActionReference,
     command::{
         ClearSelectionArgs, CloseFloatingPaneArgs, ClosePaneArgs, CloseTabArgs, Command,
-        CommandEnvelope, CommandResult, CommandSource, CopyArgs, DetachArgs, DockFloatingPaneArgs,
-        FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs, MoveFloatingPaneArgs, MovePaneArgs,
-        MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs, PanePlacementAnchor,
-        PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs, ScrollPaneArgs, Selection,
-        SelectionKind, SetSelectionArgs, SwitchSessionArgs, TabTarget, TiledPlacementTarget,
-        ToggleLockModeArgs, VisualCommand, WriteToPaneArgs,
+        CommandEnvelope, CommandResult, CommandSource, CopyArgs, DetachArgs, DockDestination,
+        DockFloatingPaneArgs, FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs,
+        MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs,
+        PanePlacementAnchor, PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs,
+        ScrollPaneArgs, Selection, SelectionKind, SetSelectionArgs, SwitchSessionArgs, TabTarget,
+        TiledPlacementTarget, ToggleLockModeArgs, VisualCommand, WriteToPaneArgs,
     },
+    command_target::TabReference,
     constant::GRACEFUL_TIMEOUT_DURATION,
     event::{
         Event, FloatingPaneLayoutChanged, FloatingPaneMoved, FloatingPanePinChanged,
@@ -288,9 +289,7 @@ struct NewFloatingPaneTarget {
     designated_client_id: Option<ClientId>,
     /// The size the pane asks for.
     desired_size: FloatingPaneSize,
-    /// The pane's outer size: `desired_size` solved against the shared
-    /// floating viewport, else the floating minimum when the session has no
-    /// shared floating viewport.
+    /// The pane's outer size ([`Session::compute_new_floating_pane_size`]).
     solved_size: Size,
     /// The size the pane's PTY spawns at.
     pty_size: PtySize,
@@ -434,12 +433,16 @@ enum ClientViewPaneTarget {
     Floating(FloatingPaneViewTarget),
 }
 
-/// A resolved [`Command::NewTab`] target: the session the tab joins and the
-/// client that switches onto it. The `Ok` half of
-/// [`Server::resolve_new_tab_target`].
+/// A resolved [`Command::NewTab`] target: the session the tab joins, the
+/// client that switches onto it, the pane area its root pane fills, and the
+/// pane whose working directory it opens in when the command names none. The
+/// `Ok` half of [`Server::resolve_new_tab_target`].
 struct NewTabTarget {
     session_id: SessionId,
-    client_id: ClientId,
+    /// `None` when no client is attached and the command names none.
+    client_id: Option<ClientId>,
+    pane_area: Size,
+    working_directory_pane_id: Option<PaneId>,
 }
 
 /// A resolved [`Command::FocusTab`] target: the session, the client whose
@@ -507,7 +510,9 @@ impl Server {
     /// Every mutation enters here; nothing mutates session, layout, or pane
     /// state outside a handler reached through this method. The command is
     /// validated first (target resolution, command source policy). A command
-    /// that fails validation changes nothing. The state a handler changes
+    /// that fails validation changes nothing. A command from a pane acts for the
+    /// client that [`Self::resolve_command_source`] names. The state a handler
+    /// changes
     /// marks the views that show it at the next
     /// [`mark_changed_views`](Self::mark_changed_views).
     pub(crate) fn dispatch(&mut self, envelope: CommandEnvelope) -> CommandResult {
@@ -531,6 +536,11 @@ impl Server {
         input_sequence: Option<NonZeroU64>,
     ) -> (CommandResult, Option<u16>) {
         let command_id = envelope.command_id;
+        let envelope = CommandEnvelope::from_parts(
+            command_id,
+            self.resolve_command_source(envelope.command_source),
+            envelope.command,
+        );
         if let Err(rejection) = self.validate_command(&envelope) {
             return (Self::reject_command(command_id, rejection), None);
         }
@@ -1028,34 +1038,6 @@ impl Server {
             emitted_events.extend(self.handle_client_detach(client_id));
         }
         Ok(self.commit_events(command_id, emitted_events))
-    }
-
-    /// The session's only attached client, or a rejection saying why — none
-    /// are attached, or several are so the caller must name one. `none_tail`
-    /// completes "no attached client …"; `ambiguous_noun` completes "… name a
-    /// target client for …".
-    ///
-    /// On a session with two clients,
-    /// `resolve_sole_attached_client(s, "to view the new pane's tab", "the new pane")`
-    /// returns
-    /// `Err(TargetAmbiguous, "multiple clients; name a target client for the new pane")`.
-    fn resolve_sole_attached_client<'a>(
-        session: &'a Session,
-        none_tail: &str,
-        ambiguous_noun: &str,
-    ) -> Result<&'a Client, Rejection> {
-        let mut attached_clients = session.clients.list_attached_clients();
-        match (attached_clients.next(), attached_clients.next()) {
-            (None, _) => Err(Rejection::from_reason_and_help(
-                RejectReason::InvalidState,
-                &format!("no attached client {none_tail}"),
-            )),
-            (Some(only_client), None) => Ok(only_client),
-            (Some(_), Some(_)) => Err(Rejection::from_reason_and_help(
-                RejectReason::TargetAmbiguous,
-                &format!("multiple clients; name a target client for {ambiguous_noun}"),
-            )),
-        }
     }
 
     /// The size each of `tab_id`'s panes must be given, once every client

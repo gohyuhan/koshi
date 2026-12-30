@@ -3,7 +3,7 @@
 //! a Tailscale device collects, how long a record stays, and the stored shape.
 
 use super::*;
-use crate::remote_tokens::AdmittedGrant;
+use crate::remote_tokens::{AdmittedGrant, GrantPeriod};
 
 /// When every invite in these tests is made, in seconds after the Unix epoch.
 const CREATED_AT_SECONDS: u64 = 1_000;
@@ -109,7 +109,10 @@ fn a_waiting_invite_gives_the_device_a_grant_for_its_own_secret() {
         Some(AdmittedGrant {
             token_scope: TokenScope::HostWide,
             granted_identity: "laptop".to_string(),
-            grant_expires_at: Some(redeemed_at + Duration::from_secs(3_600)),
+            grant_period: GrantPeriod {
+                issued_at: redeemed_at,
+                expires_at: Some(redeemed_at + Duration::from_secs(3_600)),
+            },
         })
     );
     assert_eq!(token_store.token_records[0].issued_at, redeemed_at);
@@ -166,7 +169,10 @@ fn a_session_invite_gives_a_grant_for_that_session_only() {
         Some(AdmittedGrant {
             token_scope: session_scope,
             granted_identity: "bob".to_string(),
-            grant_expires_at: None,
+            grant_period: GrantPeriod {
+                issued_at: created_at,
+                expires_at: None,
+            },
         })
     );
 }

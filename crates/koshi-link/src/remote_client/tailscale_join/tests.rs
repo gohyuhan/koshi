@@ -89,6 +89,7 @@ fn build_saved_server(server_name: &str, server_addresses: &[&str]) -> SavedServ
         certificate_fingerprint: Some(DESK_FINGERPRINT.to_string()),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -561,7 +562,8 @@ fn a_koshi_that_does_not_know_the_request_is_named_as_older() {
     );
     assert_eq!(
         read_answer_of_desk(RemoteServerFrame::Welcome {
-            remote_protocol_version: 4
+            remote_protocol_version: 4,
+            access_term: None,
         })
         .expect_err("no code came")
         .to_string(),

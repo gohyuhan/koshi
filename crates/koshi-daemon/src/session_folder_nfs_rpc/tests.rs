@@ -28,6 +28,7 @@ fn make_shared(state_directory: &Path, write_verifier: u64) -> SharedServer {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     let folder = SessionFolder::open(state_directory, &saved_server).expect("open folder");
@@ -263,52 +264,60 @@ fn build_commit_arguments(file_entry_id: u64) -> XdrWriter {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_refused_save_fails_the_commit_and_the_first_stable_write_after_it() {
+fn a_refused_save_fails_only_the_first_write_after_it() {
     const REFUSED_STATE: OutboxEntryState = OutboxEntryState::Refused {
         refusal_reason: SaveRefusalReason::NoWriteAccess,
     };
     const UNSTABLE: u32 = 0;
     const FILE_SYNC: u32 = 2;
-    let state_directory = make_temp_directory();
-    let (_fake_desk, folder, file_entry_id) = SessionFolder::open_with_refused_test_edit(
-        &state_directory,
-        SaveRefusalReason::NoWriteAccess,
-    );
-    let shared = SharedServer::new(Arc::clone(&folder), 42);
-    let write = |stable_how| {
-        read_call_status(
-            &shared,
-            WRITE_PROCEDURE,
-            build_write_arguments(file_entry_id, stable_how),
-        )
-    };
-    let commit = || {
-        read_call_status(
-            &shared,
-            COMMIT_PROCEDURE,
-            build_commit_arguments(file_entry_id),
-        )
-    };
-    let read_edits = || {
-        let outbox_states: Vec<OutboxEntryState> = folder
-            .list_outbox_entries()
-            .into_iter()
-            .map(|outbox_entry| outbox_entry.outbox_state)
-            .collect();
-        (folder.read_unfinished_test_edit_length(), outbox_states)
-    };
+    // How the first write is made, and the edits after it.
+    let cases = [
+        (UNSTABLE, (Some(4), vec![REFUSED_STATE])),
+        (FILE_SYNC, (None, vec![OutboxEntryState::WaitingToSend])),
+    ];
+    for (stable_how, edits_after_refusal) in cases {
+        let state_directory = make_temp_directory();
+        let (_fake_desk, folder, file_entry_id) = SessionFolder::open_with_refused_test_edit(
+            &state_directory,
+            SaveRefusalReason::NoWriteAccess,
+        );
+        let shared = SharedServer::new(Arc::clone(&folder), 42);
+        let write = || {
+            read_call_status(
+                &shared,
+                WRITE_PROCEDURE,
+                build_write_arguments(file_entry_id, stable_how),
+            )
+        };
+        let commit = || {
+            read_call_status(
+                &shared,
+                COMMIT_PROCEDURE,
+                build_commit_arguments(file_entry_id),
+            )
+        };
+        let read_edits = || {
+            let outbox_states: Vec<OutboxEntryState> = folder
+                .list_outbox_entries()
+                .into_iter()
+                .map(|outbox_entry| outbox_entry.outbox_state)
+                .collect();
+            (folder.read_unfinished_test_edit_length(), outbox_states)
+        };
 
-    assert_eq!(write(UNSTABLE), NFS3_OK);
-    assert_eq!(commit(), NFS3ERR_ACCES);
-    assert_eq!(read_edits(), (Some(4), vec![REFUSED_STATE]));
+        assert_eq!(write(), NFS3ERR_ACCES, "{stable_how}");
+        assert_eq!(read_edits(), edits_after_refusal, "{stable_how}");
 
-    assert_eq!(write(FILE_SYNC), NFS3ERR_ACCES);
-    assert_eq!(read_edits(), (None, vec![OutboxEntryState::WaitingToSend]));
-
-    assert_eq!(write(FILE_SYNC), NFS3_OK);
-    assert_eq!(commit(), NFS3_OK);
-    folder.close();
-    fs::remove_dir_all(state_directory).expect("remove temp directory");
+        assert_eq!(write(), NFS3_OK, "{stable_how}");
+        assert_eq!(commit(), NFS3_OK, "{stable_how}");
+        assert_eq!(
+            read_edits(),
+            (None, vec![OutboxEntryState::WaitingToSend]),
+            "{stable_how}"
+        );
+        folder.close();
+        fs::remove_dir_all(state_directory).expect("remove temp directory");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -561,7 +570,113 @@ fn the_abandoned_marks_stay_bounded_and_the_oldest_goes_first() {
 
 #[test]
 fn nfs_time_pair_splits_seconds_and_nanoseconds() {
-    assert_eq!(nfs_time_pair(1_500_000_002), (1, 500_000_002));
+    for (modified_time_unix_ns, time_pair) in [
+        (1_500_000_002, (1, 500_000_002)),
+        (0, (0, 0)),
+        (-1, (0, 0)),
+        (i64::MIN, (0, 0)),
+        (4_294_967_295_000_000_007, (u32::MAX, 7)),
+        (4_294_967_296_000_000_000, (u32::MAX, 0)),
+    ] {
+        assert_eq!(nfs_time_pair(modified_time_unix_ns), time_pair);
+    }
+}
+
+#[test]
+fn the_seconds_of_a_time_change_name_the_nearest_time_with_these_bits() {
+    let year_2026 = 1_780_000_000;
+    let year_2050 = 2_524_608_000;
+    for (low_seconds, now_unix_seconds, requested_seconds) in [
+        (1_600_000_000, year_2026, 1_600_000_000),
+        (0, year_2026, 0),
+        (u32::MAX, year_2026, -1),
+        (0x8000_0000, year_2026, 0x8000_0000),
+        (1_780_000_000, year_2026, year_2026),
+        (4_000_000_000, year_2050, 4_000_000_000),
+        (100, year_2050, 4_294_967_396),
+    ] {
+        assert_eq!(
+            resolve_requested_seconds(low_seconds, now_unix_seconds),
+            requested_seconds,
+            "{low_seconds} in {now_unix_seconds}"
+        );
+    }
+}
+
+/// The arguments of a `SETATTR` call for `entry_id` with no guard. Each of
+/// `owner_ids` is the owner and the group, and `modified_time` is the pair of
+/// seconds and nanoseconds.
+fn build_setattr_arguments(
+    entry_id: u64,
+    owner_ids: [Option<u32>; 2],
+    modified_time: Option<(u32, u32)>,
+) -> XdrWriter {
+    let mut arguments = XdrWriter::new();
+    arguments.write_fh(entry_id);
+    arguments.write_bool(false);
+    for owner_id in owner_ids {
+        arguments.write_bool(owner_id.is_some());
+        if let Some(owner_id) = owner_id {
+            arguments.write_u32(owner_id);
+        }
+    }
+    arguments.write_bool(false);
+    arguments.write_u32(0);
+    match modified_time {
+        Some((seconds, nanoseconds)) => {
+            arguments.write_u32(2);
+            arguments.write_u32(seconds);
+            arguments.write_u32(nanoseconds);
+        }
+        None => arguments.write_u32(0),
+    }
+    arguments.write_bool(false);
+    arguments
+}
+
+#[test]
+fn a_setattr_call_sets_the_time_and_takes_no_owner_but_the_shown_one() {
+    let directory = make_temp_directory();
+    let shared = make_shared(&directory, 42);
+    let entry_id = shared
+        .folder
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
+        .expect("the file is made")
+        .entry_id;
+    let own_user_id = current_user_id();
+    let own_group_id = current_user_group_id();
+    let first_time = Some((1_600_000_000, 500));
+    let second_time = Some((1_700_000_000, 600));
+    for (owner_ids, modified_time, status, modified_time_unix_ns) in [
+        ([None, None], first_time, NFS3_OK, 1_600_000_000_000_000_500),
+        (
+            [Some(own_user_id), Some(own_group_id)],
+            second_time,
+            NFS3_OK,
+            1_700_000_000_000_000_600,
+        ),
+        (
+            [Some(own_user_id + 1), None],
+            first_time,
+            NFS3ERR_PERM,
+            1_700_000_000_000_000_600,
+        ),
+        (
+            [None, Some(own_group_id + 1)],
+            first_time,
+            NFS3ERR_PERM,
+            1_700_000_000_000_000_600,
+        ),
+    ] {
+        let arguments = build_setattr_arguments(entry_id, owner_ids, modified_time);
+        assert_eq!(read_call_status(&shared, 2, arguments), status);
+        let attributes = shared
+            .folder
+            .read_entry_attributes(entry_id)
+            .expect("the attributes read");
+        assert_eq!(attributes.modified_time_unix_ns, modified_time_unix_ns);
+    }
+    fs::remove_dir_all(directory).expect("remove temp directory");
 }
 
 #[test]
@@ -576,8 +691,8 @@ fn sattr3_accepts_server_time_and_keeps_dont_change() {
     let encoded_sattr = writer.into_bytes();
     let mut reader = XdrReader::new(&encoded_sattr);
     let sattr = reader.read_sattr3().expect("sattr3");
-    assert!(matches!(sattr.atime, TimeSetting::ServerTime));
-    assert!(matches!(sattr.mtime, TimeSetting::DontChange));
+    assert_eq!(sattr.atime, Some(EntryTime::Now));
+    assert_eq!(sattr.mtime, None);
 }
 
 #[test]

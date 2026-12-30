@@ -9,6 +9,10 @@
 //! it, install the folder's watch before they read the folder, so every change
 //! after the read reaches the watch stream. A change record can arrive before
 //! the `FolderListed` or `Attributes` answer that names its watch number.
+//!
+//! On macOS, the registry also follows single files, as
+//! `super::followed_files` states: the folder watch reports the bytes that a
+//! program writes only when the program closes the file.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -16,15 +20,21 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use koshi_ipc::file_service::{
     write_file_service_record, EntryChangeKind, FileServiceAttributes, FileServiceWatchRecord,
 };
 use koshi_ipc::forward_stream::StreamSocket;
+#[cfg(target_os = "macos")]
+use notify::event::DataChange;
 use notify::event::{Flag, MetadataKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, WatchPathConfig, Watcher};
 
+#[cfg(target_os = "macos")]
+use super::followed_files::{FollowReason, FollowedFiles};
 use super::{resolve_entry_path, stat_entry, FileServiceCallServer};
 
 #[cfg(test)]
@@ -69,6 +79,9 @@ struct WatchRegistryState {
 struct LockedWatchRegistry {
     registry_state: WatchRegistryState,
     system_watcher: Option<notify::RecommendedWatcher>,
+    /// How many updates of the system watcher removed watches.
+    #[cfg(test)]
+    unwatch_update_count: usize,
 }
 
 /// The router-wide registry of file service change watches. The
@@ -80,6 +93,10 @@ pub(crate) struct FileServiceWatchRegistry {
     locked_registry: Mutex<LockedWatchRegistry>,
     raw_event_sender: SyncSender<notify::Result<Event>>,
     has_raw_event_queue_overflowed: Arc<AtomicBool>,
+    /// The files that the registry follows one by one. Empty before the first
+    /// one, and `None` when following cannot start.
+    #[cfg(target_os = "macos")]
+    followed_files: OnceLock<Option<FollowedFiles>>,
     /// How many `update_paths` batches the registry ran.
     #[cfg(test)]
     pub(crate) update_paths_call_count: std::sync::atomic::AtomicUsize,
@@ -234,21 +251,35 @@ fn enqueue_raw_event(
     }
 }
 
-/// Drain raw notify events until the sender side drops. An overflow
-/// flag marks every connection lost.
+/// The most raw events that the drain thread handles under one registry lock.
+const MAX_DRAINED_EVENT_COUNT: usize = 256;
+
+/// Drain raw notify events until the sender side drops. The events that
+/// already wait are handled together, up to [`MAX_DRAINED_EVENT_COUNT`]. An
+/// overflow flag marks every connection lost.
 fn run_raw_event_drain(
     registry: Weak<FileServiceWatchRegistry>,
     raw_event_receiver: std::sync::mpsc::Receiver<notify::Result<Event>>,
     has_raw_event_queue_overflowed: Arc<AtomicBool>,
 ) {
-    while let Ok(event_result) = raw_event_receiver.recv() {
+    while let Ok(first_event_result) = raw_event_receiver.recv() {
         let Some(registry) = registry.upgrade() else {
             break;
         };
+        let mut event_results = vec![first_event_result];
+        event_results.extend(
+            raw_event_receiver
+                .try_iter()
+                .take(MAX_DRAINED_EVENT_COUNT - 1),
+        );
         if registry.handle_raw_event_queue_overflow(&has_raw_event_queue_overflowed) {
             continue;
         }
-        registry.handle_raw_event(event_result);
+        #[cfg(target_os = "macos")]
+        for event in event_results.iter().flatten() {
+            registry.follow_changed_files(event);
+        }
+        registry.handle_raw_events(event_results);
     }
 }
 
@@ -298,9 +329,13 @@ pub(crate) fn create_watch_registry_with_limit(
                     change_queue_by_connection_number: HashMap::new(),
                 },
                 system_watcher: None,
+                #[cfg(test)]
+                unwatch_update_count: 0,
             }),
             raw_event_sender,
             has_raw_event_queue_overflowed,
+            #[cfg(target_os = "macos")]
+            followed_files: OnceLock::new(),
             #[cfg(test)]
             update_paths_call_count: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -684,8 +719,94 @@ impl FileServiceWatchRegistry {
         let removed_folder_watches = locked_registry
             .registry_state
             .remove_connection_watches(connection_number);
-        for removed_folder_watch in &removed_folder_watches {
-            unwatch_folder_path(&mut locked_registry, &removed_folder_watch.watch_path);
+        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
+        #[cfg(target_os = "macos")]
+        {
+            let has_folder_watch = !locked_registry
+                .registry_state
+                .folder_watch_by_folder_names
+                .is_empty();
+            drop(locked_registry);
+            if let (false, Some(Some(followed_files))) =
+                (has_folder_watch, self.followed_files.get())
+            {
+                followed_files.clear();
+            }
+        }
+    }
+
+    /// The followed files, started at the first call. `None` when following
+    /// cannot start.
+    #[cfg(target_os = "macos")]
+    fn start_followed_files(&self) -> Option<&FollowedFiles> {
+        self.followed_files
+            .get_or_init(|| {
+                let event_sender = self.raw_event_sender.clone();
+                let has_queue_overflowed = Arc::clone(&self.has_raw_event_queue_overflowed);
+                let start_result = FollowedFiles::start(self.watch_limit, move |file_path| {
+                    let change_event =
+                        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                            .add_path(file_path);
+                    enqueue_raw_event(&event_sender, &has_queue_overflowed, Ok(change_event));
+                });
+                if let Err(start_error) = &start_result {
+                    tracing::warn!(%start_error, "files that programs hold open are not followed");
+                }
+                start_result.ok()
+            })
+            .as_ref()
+    }
+
+    /// Follow the file at `path_names`, whose bytes a viewer reads. A file in a
+    /// folder with no watch is not followed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn follow_read_file(&self, path_names: &[String]) {
+        let Some((entry_name, folder_path_names)) = path_names.split_last() else {
+            return;
+        };
+        let is_folder_watched = self
+            .lock_registry()
+            .registry_state
+            .folder_watch_by_folder_names
+            .contains_key(folder_path_names);
+        if !is_folder_watched {
+            return;
+        }
+        if let Some(followed_files) = self.start_followed_files() {
+            let file_path = build_watch_path(folder_path_names).join(entry_name);
+            followed_files.follow(&file_path, FollowReason::Read);
+        }
+    }
+
+    /// Follow each file of a watched folder that `event` says got a name or new
+    /// bytes. Call this before the change is queued: the attributes that its
+    /// record carries are then newer than the start of the following.
+    #[cfg(target_os = "macos")]
+    fn follow_changed_files(&self, event: &Event) {
+        let is_new_name_or_content = matches!(
+            map_notify_event_kind(&event.kind),
+            Some(
+                EntryChangeKind::Created
+                    | EntryChangeKind::Renamed
+                    | EntryChangeKind::ContentChanged
+            )
+        );
+        if !is_new_name_or_content {
+            return;
+        }
+        for event_path in &event.paths {
+            let is_folder_watched = event_path.parent().is_some_and(|folder_path| {
+                self.lock_registry()
+                    .registry_state
+                    .folder_names_by_watch_path
+                    .contains_key(folder_path)
+            });
+            if !is_folder_watched {
+                continue;
+            }
+            if let Some(followed_files) = self.start_followed_files() {
+                followed_files.follow(event_path, FollowReason::Changed);
+            }
         }
     }
 
@@ -702,9 +823,7 @@ impl FileServiceWatchRegistry {
             .lock_queue()
             .queued_changes
             .clear();
-        for removed_folder_watch in &removed_folder_watches {
-            unwatch_folder_path(&mut locked_registry, &removed_folder_watch.watch_path);
-        }
+        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
     /// Queue `WatchEnded` to every connection that watched one of the
@@ -847,7 +966,6 @@ impl FileServiceWatchRegistry {
                     .registry_state
                     .remove_folder_watch(&victim_folder_names)
                 {
-                    unwatch_folder_path(&mut locked_registry, &evicted_folder_watch.watch_path);
                     evicted_folder_watches.push(evicted_folder_watch);
                 }
             }
@@ -880,6 +998,7 @@ impl FileServiceWatchRegistry {
                 watch_path,
             });
         }
+        unwatch_removed_folders(&mut locked_registry, &evicted_folder_watches);
         Self::queue_watch_ended_locked(&locked_registry.registry_state, &evicted_folder_watches);
         if !reservations.is_empty() {
             self.install_reservations_locked(
@@ -966,6 +1085,7 @@ impl FileServiceWatchRegistry {
                     .filter(|canonical_path| canonical_path != &reservation.watch_path)
             })
             .collect();
+        let mut dropped_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         for (reservation_position, reservation) in reservations.iter().enumerate() {
             let folder_path_names = &reservation.folder_path_names;
             let has_connections = locked_registry
@@ -976,12 +1096,11 @@ impl FileServiceWatchRegistry {
                     !folder_watch.watch_number_by_connection_number.is_empty()
                 });
             if is_failed_by_position[reservation_position] || !has_connections {
-                if let Some(_dropped_folder_watch) = locked_registry
-                    .registry_state
-                    .remove_folder_watch(folder_path_names)
-                {
-                    unwatch_folder_path(locked_registry, &reservation.watch_path);
-                }
+                dropped_folder_watches.extend(
+                    locked_registry
+                        .registry_state
+                        .remove_folder_watch(folder_path_names),
+                );
                 watch_numbers[reservation.result_index] = None;
                 continue;
             }
@@ -1004,6 +1123,7 @@ impl FileServiceWatchRegistry {
                     .insert(canonical_watch_path, folder_path_names.clone());
             }
         }
+        unwatch_removed_folders(locked_registry, &dropped_folder_watches);
     }
 
     /// Remove this connection's watch number on one folder, and queue
@@ -1067,7 +1187,7 @@ impl FileServiceWatchRegistry {
             .registry_state
             .remove_folder_watch(folder_path_names)
         {
-            unwatch_folder_path(&mut locked_registry, &removed_folder_watch.watch_path);
+            unwatch_removed_folders(&mut locked_registry, &[removed_folder_watch]);
         }
     }
 
@@ -1075,21 +1195,16 @@ impl FileServiceWatchRegistry {
     /// flag stood. A standing flag marks every connection lost.
     fn handle_raw_event_queue_overflow(&self, has_raw_event_queue_overflowed: &AtomicBool) -> bool {
         if has_raw_event_queue_overflowed.swap(false, Ordering::SeqCst) {
-            self.mark_every_connection_lost();
+            Self::mark_every_connection_lost_locked(&self.lock_registry().registry_state);
             true
         } else {
             false
         }
     }
 
-    /// Mark every connection's queue lost.
-    fn mark_every_connection_lost(&self) {
-        let locked_registry = self.lock_registry();
-        for change_queue in locked_registry
-            .registry_state
-            .change_queue_by_connection_number
-            .values()
-        {
+    /// Mark every connection's queue lost. The caller holds the registry lock.
+    fn mark_every_connection_lost_locked(registry_state: &WatchRegistryState) {
+        for change_queue in registry_state.change_queue_by_connection_number.values() {
             change_queue.mark_lost();
         }
     }
@@ -1122,21 +1237,39 @@ impl FileServiceWatchRegistry {
         }
     }
 
-    /// Handle one drained raw event under the registry lock. An error
+    /// Handle drained raw events under one registry lock, in order. Then drop the
+    /// system watch of each folder whose watch ended.
+    fn handle_raw_events(&self, event_results: Vec<notify::Result<Event>>) {
+        let mut locked_registry = self.lock_registry();
+        let mut removed_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
+        for event_result in event_results {
+            removed_folder_watches.extend(Self::handle_raw_event_locked(
+                &mut locked_registry.registry_state,
+                event_result,
+            ));
+        }
+        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
+    }
+
+    /// Handle one drained raw event. An error
     /// or a rescan event marks every queue lost. An event on path P
     /// is an `EntryChanged` on the watch of parent(P), when one
     /// stands. A content or attribute event on a watched folder itself is a
     /// `FolderChanged` on its own watch. A remove or a rename of a watched
-    /// folder itself then ends its folder watch.
-    fn handle_raw_event(&self, event_result: notify::Result<Event>) {
+    /// folder itself then ends its folder watch. Returns the folder watches that
+    /// ended. The caller holds the registry lock.
+    fn handle_raw_event_locked(
+        registry_state: &mut WatchRegistryState,
+        event_result: notify::Result<Event>,
+    ) -> Vec<RemovedFolderWatch> {
+        let mut removed_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         let event = match event_result {
             Ok(event) if event.flag() != Some(Flag::Rescan) => event,
             _ => {
-                self.mark_every_connection_lost();
-                return;
+                Self::mark_every_connection_lost_locked(registry_state);
+                return removed_folder_watches;
             }
         };
-        let mut locked_registry = self.lock_registry();
         for event_path in &event.paths {
             if let Some(change_kind) = map_notify_event_kind(&event.kind) {
                 if let (Some(parent_path), Some(entry_name)) = (
@@ -1146,7 +1279,7 @@ impl FileServiceWatchRegistry {
                         .and_then(|entry_name| entry_name.to_str()),
                 ) {
                     Self::queue_folder_change_locked(
-                        &locked_registry.registry_state,
+                        registry_state,
                         parent_path,
                         |watch_number, folder_path_names| QueuedChange::Entry {
                             watch_number,
@@ -1161,7 +1294,7 @@ impl FileServiceWatchRegistry {
                     EntryChangeKind::ContentChanged | EntryChangeKind::AttributesChanged
                 ) {
                     Self::queue_folder_change_locked(
-                        &locked_registry.registry_state,
+                        registry_state,
                         event_path,
                         |watch_number, folder_path_names| QueuedChange::Folder {
                             watch_number,
@@ -1175,35 +1308,46 @@ impl FileServiceWatchRegistry {
                 EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
             );
             if should_end_folder_watch {
-                if let Some(folder_path_names) = locked_registry
-                    .registry_state
+                if let Some(folder_path_names) = registry_state
                     .folder_names_by_watch_path
                     .get(event_path)
                     .cloned()
                 {
-                    if let Some(removed_folder_watch) = locked_registry
-                        .registry_state
-                        .remove_folder_watch(&folder_path_names)
-                    {
-                        let removed_folder_watches = [removed_folder_watch];
-                        Self::queue_watch_ended_locked(
-                            &locked_registry.registry_state,
-                            &removed_folder_watches,
-                        );
-                        let [removed_folder_watch] = removed_folder_watches;
-                        unwatch_folder_path(&mut locked_registry, &removed_folder_watch.watch_path);
-                    }
+                    removed_folder_watches
+                        .extend(registry_state.remove_folder_watch(&folder_path_names));
                 }
             }
         }
+        Self::queue_watch_ended_locked(registry_state, &removed_folder_watches);
+        removed_folder_watches
     }
 }
 
-/// Drop the system watch of one path. The caller holds the registry
-/// lock.
-fn unwatch_folder_path(locked_registry: &mut LockedWatchRegistry, watch_path: &Path) {
-    if let Some(system_watcher) = locked_registry.system_watcher.as_mut() {
-        let _ = system_watcher.unwatch(watch_path);
+/// Drop the system watch of each folder of `removed_folder_watches` with one
+/// update of the system watcher, and one more update after each path that has no
+/// system watch. The caller holds the registry lock.
+fn unwatch_removed_folders(
+    locked_registry: &mut LockedWatchRegistry,
+    removed_folder_watches: &[RemovedFolderWatch],
+) {
+    let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
+        return;
+    };
+    let mut watcher_operations: Vec<notify::PathOp> = removed_folder_watches
+        .iter()
+        .map(|removed_folder_watch| {
+            notify::PathOp::Unwatch(removed_folder_watch.watch_path.clone())
+        })
+        .collect();
+    while !watcher_operations.is_empty() {
+        #[cfg(test)]
+        {
+            locked_registry.unwatch_update_count += 1;
+        }
+        watcher_operations = match system_watcher.update_paths(watcher_operations) {
+            Ok(()) => Vec::new(),
+            Err(update_error) => update_error.remaining,
+        };
     }
 }
 
@@ -1331,13 +1475,13 @@ pub(crate) fn serve_watch_stream_with_connection(
     };
     let halves_closer = Arc::new(halves_closer);
     let registry = Arc::clone(&server.watch_registry);
-    let writer_registry = Arc::clone(&registry);
+    let writer_server = Arc::clone(server);
     let writer_connection = Arc::clone(&connection_watches);
     let writer_closer = Arc::clone(&halves_closer);
     let writer_join = std::thread::Builder::new()
         .name("koshi-file-service-watch".to_string())
         .spawn(move || {
-            run_watch_writer(&writer_registry, &writer_connection, &mut writer_socket);
+            run_watch_writer(&writer_server, &writer_connection, &mut writer_socket);
             writer_closer.close();
         })
         .ok();
@@ -1370,7 +1514,7 @@ pub(crate) fn serve_watch_stream_with_connection(
 /// write fails. A lost queue drops every watch number of the connection
 /// and writes `WatchesLost`.
 fn run_watch_writer(
-    registry: &FileServiceWatchRegistry,
+    server: &FileServiceCallServer,
     connection_watches: &ConnectionWatches,
     writer_socket: &mut StreamSocket,
 ) {
@@ -1397,7 +1541,9 @@ fn run_watch_writer(
         };
         let watch_record = match queued_change {
             None => {
-                registry.drop_lost_connection_watches(connection_watches);
+                server
+                    .watch_registry
+                    .drop_lost_connection_watches(connection_watches);
                 FileServiceWatchRecord::WatchesLost
             }
             Some(QueuedChange::Entry {
@@ -1407,6 +1553,7 @@ fn run_watch_writer(
                 change_kind,
             }) => FileServiceWatchRecord::EntryChanged {
                 watch_number,
+                last_answer_number: server.last_answer_number.load(Ordering::SeqCst),
                 folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
                 attributes: read_entry_attributes_for_watch(&folder_path_names, &entry_name),
                 folder_path_names,
@@ -1418,6 +1565,7 @@ fn run_watch_writer(
                 folder_path_names,
             }) => FileServiceWatchRecord::FolderChanged {
                 watch_number,
+                last_answer_number: server.last_answer_number.load(Ordering::SeqCst),
                 folder_attributes: read_folder_attributes_for_watch(&folder_path_names),
                 folder_path_names,
             },

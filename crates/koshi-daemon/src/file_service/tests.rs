@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use super::*;
 use koshi_ipc::file_service::{
     read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceCall,
-    FileServiceRefusal,
+    FileServiceRefusal, NumberedAnswer,
 };
 
 /// One call server for tests, with no write journal and no watches.
@@ -75,10 +75,16 @@ fn start_call(
     (client_end, server_thread)
 }
 
+/// Read one answer record, without its number.
+pub(super) fn read_answer_record(client_end: &mut impl Read) -> io::Result<FileServiceAnswer> {
+    read_file_service_record::<NumberedAnswer>(client_end)
+        .map(|numbered_answer| numbered_answer.answer)
+}
+
 /// Make one call and read its one answer record.
 fn exchange_call(server: &Arc<FileServiceCallServer>, call: &FileServiceCall) -> FileServiceAnswer {
     let (mut client_end, server_thread) = start_call(server, call);
-    let answer = read_file_service_record(&mut client_end).expect("the answer record reads");
+    let answer = read_answer_record(&mut client_end).expect("the answer record reads");
     server_thread.join().expect("the call thread ends");
     answer
 }
@@ -97,17 +103,27 @@ pub(super) fn exchange_listing(
     server: &Arc<FileServiceCallServer>,
     path_names: &[String],
 ) -> Result<Vec<ListedFolder>, FileServiceRefusal> {
+    exchange_listing_call(server, path_names, false)
+}
+
+/// Make one listing call with `should_include_subfolders`, and read its whole
+/// record sequence.
+fn exchange_listing_call(
+    server: &Arc<FileServiceCallServer>,
+    path_names: &[String],
+    should_include_subfolders: bool,
+) -> Result<Vec<ListedFolder>, FileServiceRefusal> {
     let (mut client_end, server_thread) = start_call(
         server,
         &FileServiceCall::ListFolder {
             path_names: path_names.to_vec(),
             maximum_entry_count: None,
+            should_include_subfolders,
         },
     );
     let mut listed_folders: Vec<ListedFolder> = Vec::new();
     let outcome = loop {
-        let answer: FileServiceAnswer =
-            read_file_service_record(&mut client_end).expect("the listing record reads");
+        let answer = read_answer_record(&mut client_end).expect("the listing record reads");
         match answer {
             FileServiceAnswer::FolderEntries {
                 folder_path_names,
@@ -180,8 +196,7 @@ fn exchange_range(
             byte_count,
         },
     );
-    let head_answer: FileServiceAnswer =
-        read_file_service_record(&mut client_end).expect("the head record reads");
+    let head_answer = read_answer_record(&mut client_end).expect("the head record reads");
     let mut range_bytes: Vec<u8> = Vec::new();
     let trailer_answer = match &head_answer {
         FileServiceAnswer::RangeHead {
@@ -192,7 +207,7 @@ fn exchange_range(
             client_end
                 .read_exact(&mut range_bytes)
                 .expect("the range bytes read");
-            Some(read_file_service_record(&mut client_end).expect("the trailer record reads"))
+            Some(read_answer_record(&mut client_end).expect("the trailer record reads"))
         }
         _ => None,
     };
@@ -774,6 +789,90 @@ fn read_range_reports_a_changed_trailer_version_when_the_file_changes_mid_read()
     assert_ne!(version_after, attributes_before.file_version);
     assert_eq!(file_byte_count, 8192);
     assert_eq!(mutating_writer.sink_bytes.len(), 8192);
+}
+
+#[test]
+fn copy_range_pads_zero_bytes_after_a_read_error() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let file_path = test_directory.path().join("data.bin");
+    write_file(&file_path, b"never read");
+    let mut write_only_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_path)
+        .expect("the file opens");
+    let mut sink_bytes = Vec::new();
+    let copy_result = copy_range_to_writer(&mut write_only_file, 0, 10, &mut sink_bytes);
+    assert!(
+        matches!(copy_result, Err(RangeCopyError::File(_))),
+        "{copy_result:?}"
+    );
+    assert_eq!(sink_bytes, [0; 10]);
+}
+
+/// Read one range answer from `client_end`: the bytes and the trailer, or the
+/// refusal.
+fn read_range_answer(
+    client_end: &mut impl Read,
+) -> Result<(Vec<u8>, FileServiceAnswer), FileServiceRefusal> {
+    match read_answer_record(client_end).expect("the head record reads") {
+        FileServiceAnswer::RangeHead { byte_count, .. } => {
+            let mut range_bytes = vec![0; byte_count as usize];
+            client_end
+                .read_exact(&mut range_bytes)
+                .expect("the bytes read");
+            let trailer_answer = read_answer_record(client_end).expect("the trailer record reads");
+            Ok((range_bytes, trailer_answer))
+        }
+        FileServiceAnswer::Refused { refusal } => Err(refusal),
+        other_answer => panic!("the head record is {other_answer:?}"),
+    }
+}
+
+#[test]
+fn read_small_files_answers_each_file_in_order_and_goes_on_after_a_refusal() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let first_folder = test_directory.path().join("first");
+    let second_folder = test_directory.path().join("second");
+    std::fs::create_dir(&first_folder).expect("the first folder makes");
+    std::fs::create_dir(&second_folder).expect("the second folder makes");
+    let long_content = patterned_bytes(MAX_SMALL_FILE_BYTE_COUNT as usize + 1);
+    write_file(&first_folder.join("a.txt"), b"first a");
+    write_file(&first_folder.join("empty.txt"), b"");
+    write_file(&first_folder.join("long.bin"), &long_content);
+    write_file(&second_folder.join("a.txt"), b"second a");
+    let server = create_test_call_server();
+    let name_list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    let (mut client_end, server_thread) = start_call(
+        &server,
+        &FileServiceCall::ReadSmallFiles {
+            folders: vec![
+                SmallFilesOfFolder {
+                    folder_path_names: path_names_of(&first_folder, &[]),
+                    file_names: name_list(&["a.txt", "gone.txt", "empty.txt", "long.bin", ".."]),
+                },
+                SmallFilesOfFolder {
+                    folder_path_names: path_names_of(&second_folder, &[]),
+                    file_names: name_list(&["a.txt"]),
+                },
+            ],
+        },
+    );
+    let answers: Vec<Result<Vec<u8>, FileServiceRefusal>> = (0..6)
+        .map(|_| read_range_answer(&mut client_end).map(|(range_bytes, _)| range_bytes))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Ok(b"first a".to_vec()),
+            Err(FileServiceRefusal::NotFound),
+            Ok(Vec::new()),
+            Ok(long_content[..MAX_SMALL_FILE_BYTE_COUNT as usize].to_vec()),
+            Err(FileServiceRefusal::InvalidName),
+            Ok(b"second a".to_vec()),
+        ]
+    );
+    assert_eq!(client_end.read(&mut [0; 1]).expect("the stream ends"), 0);
+    server_thread.join().expect("the call thread ends");
 }
 
 #[test]
@@ -1547,6 +1646,21 @@ fn list_folder_without_a_recent_parent_listing_carries_only_its_entries() {
 }
 
 #[test]
+fn list_folder_that_asks_for_subfolders_carries_them_without_a_parent_listing() {
+    let (_test_directory, _work_path, project_path) = make_subtree_fixture();
+    let server = create_test_call_server();
+    let listed_folders = exchange_listing_call(&server, &path_names_of(&project_path, &[]), true)
+        .expect("the listing answers");
+    let entry_counts: Vec<usize> = listed_folders
+        .iter()
+        .map(|listed_folder| listed_folder.entries.len())
+        .collect();
+    let mut expected_entry_counts = vec![100; 41];
+    expected_entry_counts[0] = 40;
+    assert_eq!(entry_counts, expected_entry_counts);
+}
+
+#[test]
 fn list_folder_subtree_includes_only_whole_subfolders_within_the_cap() {
     let test_directory = TempDir::new().expect("the test directory makes");
     let work_path = test_directory.path().join("work");
@@ -2024,6 +2138,7 @@ fn a_prefetched_folder_with_1025_files_answers_every_name_once() {
 fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
     let (mut client_end, mut server_end) = connected_pair();
     let writer = std::thread::spawn(move || {
+        let server = create_test_call_server();
         let folder_names = vec!["folder".to_string()];
         let entries = (0..1025).map(|name_index| {
             if name_index == 1 {
@@ -2046,6 +2161,7 @@ fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
         let mut remaining_entry_count = 1026;
         let mut pending_folders = VecDeque::new();
         stream_folder_entries(
+            &server,
             &mut server_end,
             &folder_names,
             entries,
@@ -2059,9 +2175,7 @@ fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
             [vec!["folder".to_string(), "child".to_string()]]
         );
     });
-    let mut read_record = || {
-        read_file_service_record::<FileServiceAnswer>(&mut client_end).expect("the record reads")
-    };
+    let mut read_record = || read_answer_record(&mut client_end).expect("the record reads");
     let FileServiceAnswer::FolderEntries {
         folder_path_names,
         entries,
@@ -2091,7 +2205,7 @@ fn mixed_names_share_one_record_limit_and_one_subtree_budget() {
             unrepresentable_entry_names: vec!["name1024".to_string()],
         }
     );
-    assert!(read_file_service_record::<FileServiceAnswer>(&mut client_end).is_err());
+    assert!(read_answer_record(&mut client_end).is_err());
     writer.join().expect("the writer exits");
 }
 
@@ -2143,6 +2257,7 @@ fn an_iterator_error_ends_the_listing_with_no_listing_end() {
     let thread_poll_count = Arc::clone(&poll_count);
     let (done_sender, done_receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        let server = create_test_call_server();
         let entry_iterator = ErrAfterOneEntry {
             poll_count: thread_poll_count,
             step: 0,
@@ -2150,6 +2265,7 @@ fn an_iterator_error_ends_the_listing_with_no_listing_end() {
         let folder_path_names = vec!["folder".to_string()];
         let mut remaining_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
         let stream_result = stream_folder_entries(
+            &server,
             &mut server_end,
             &folder_path_names,
             entry_iterator,
@@ -2172,7 +2288,7 @@ fn an_iterator_error_ends_the_listing_with_no_listing_end() {
         2,
         "the iterator stops at its first error"
     );
-    let first_record = read_file_service_record::<FileServiceAnswer>(&mut client_end);
+    let first_record = read_answer_record(&mut client_end);
     assert_eq!(
         first_record.expect_err("no record stands written").kind(),
         io::ErrorKind::UnexpectedEof,
@@ -2619,4 +2735,33 @@ fn a_listing_version_equals_the_handle_version() {
     let handle_version =
         file_version_of_opened_file(&opened_file).expect("the handle version reads");
     assert_eq!(listing_stat.file_version, handle_version);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_that_a_path_cannot_hold_leaves_the_rest_of_the_listing() {
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_path = directory.path().join("units");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    std::fs::write(folder_path.join("kept.txt"), b"hi").expect("the file writes");
+    std::fs::write(folder_path.join("dev\\x2dport"), b"hi").expect("the file writes");
+    std::fs::create_dir(folder_path.join("dev\\x2dfolder")).expect("the folder makes");
+    let server = create_test_call_server();
+    let parent_names = path_names_of(directory.path(), &[]);
+    let folder_names = path_names_of(directory.path(), &["units"]);
+    server.record_listings(&[parent_names]);
+
+    let listed_folders = exchange_listing(&server, &folder_names).expect("the folder lists");
+
+    assert_eq!(listed_folders.len(), 1);
+    assert_eq!(listed_folders[0].folder_path_names, folder_names);
+    let entry_names: Vec<&str> = listed_folders[0]
+        .entries
+        .iter()
+        .map(|folder_entry| folder_entry.entry_name.as_str())
+        .collect();
+    assert_eq!(entry_names, ["kept.txt"]);
+    let mut hidden_names = listed_folders[0].unrepresentable_entry_names.clone();
+    hidden_names.sort();
+    assert_eq!(hidden_names, ["dev\\x2dfolder", "dev\\x2dport"]);
 }

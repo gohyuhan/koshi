@@ -2459,8 +2459,10 @@ fn a_remote_server_section_records_its_server_and_key() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2476,8 +2478,10 @@ fn a_false_allow_remote_actions_records_a_refusal() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: Some(false),
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2495,15 +2499,19 @@ fn two_remote_server_sections_record_in_file_order_and_an_empty_block_holds_no_a
                 server_reference: "desk".to_string(),
                 can_server_act_on_viewer: Some(true),
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 session_folder_idle_minutes: 10,
                 share_sockets: Vec::new(),
+                allowed_forward_targets: Vec::new(),
             },
             RemoteServerConfig {
                 server_reference: "laptop".to_string(),
                 can_server_act_on_viewer: None,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 session_folder_idle_minutes: 10,
                 share_sockets: Vec::new(),
+                allowed_forward_targets: Vec::new(),
             },
         ])
     );
@@ -2520,8 +2528,10 @@ fn an_unknown_remote_server_key_warns_with_a_suggestion_and_the_block_holds_no_a
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2544,8 +2554,10 @@ fn a_non_boolean_allow_remote_actions_warns_and_the_block_holds_no_answer() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2568,8 +2580,10 @@ fn an_auto_forward_ports_true_records_on() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: true,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2585,8 +2599,10 @@ fn a_non_boolean_auto_forward_ports_warns_and_the_block_records_off() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2609,8 +2625,10 @@ fn an_absent_auto_forward_ports_records_off() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2626,8 +2644,10 @@ fn a_session_folder_idle_minutes_in_range_records_its_value() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 30,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
@@ -2643,8 +2663,10 @@ fn a_session_folder_idle_minutes_out_of_range_warns_and_records_the_default() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2698,8 +2720,10 @@ fn a_second_remote_server_naming_the_same_server_warns_and_is_ignored() {
             server_reference: "desk".to_string(),
             can_server_act_on_viewer: Some(true),
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: 10,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }])
     );
     assert_eq!(
@@ -2926,6 +2950,82 @@ fn a_remote_server_share_sockets_keeps_each_name_once() {
         vec!["SSH_AUTH_SOCK".to_string(), "MY_AGENT".to_string()]
     );
     assert_eq!(parse_warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_remote_server_forward_target_is_a_lowercase_host_and_a_port() {
+    for (key_text, expected_targets, expected_warnings) in [
+        (
+            "allow-forward-targets \"localhost:3000\" \"[::1]:80\" \"localhost:3000\"",
+            vec!["localhost:3000".to_string(), "[::1]:80".to_string()],
+            Vec::new(),
+        ),
+        ("allow-forward-targets", Vec::new(), Vec::new()),
+        (
+            "allow-forward-targets \"localhost:3000\" \"Desk:80\"",
+            Vec::new(),
+            vec![
+                "line 3, column 5: ignored `remote-server.allow-forward-targets`: `Desk:80` \
+                 is not a `<host>:<port>` in lowercase"
+                    .to_string(),
+            ],
+        ),
+    ] {
+        let (app_config_layer, parse_warnings) =
+            parse_with_warnings(&format!("remote-server \"desk\" {{\n    {key_text}\n}}"));
+        let remote_server_config = app_config_layer
+            .remote_servers
+            .and_then(|remote_server_configs| remote_server_configs.into_iter().next())
+            .expect("one remote-server block");
+        assert_eq!(
+            remote_server_config.allowed_forward_targets, expected_targets,
+            "{key_text}"
+        );
+        assert_eq!(parse_warnings, expected_warnings, "{key_text}");
+    }
+}
+
+#[test]
+fn a_forward_target_has_one_spelling() {
+    for (host, port, expected_target) in [
+        ("localhost", 3000, Some("localhost:3000")),
+        ("Desk.lan", 80, Some("desk.lan:80")),
+        ("::1", 3000, Some("[::1]:3000")),
+        ("localhost", 0, None),
+        ("", 80, None),
+        ("two words", 80, None),
+        ("d\u{e9}sk", 80, None),
+        ("[::1]", 80, None),
+    ] {
+        assert_eq!(
+            crate::types::format_forward_target(host, port).as_deref(),
+            expected_target,
+            "{host} {port}"
+        );
+    }
+    for forward_target in ["localhost:3000", "[::1]:3000", "10.0.0.5:65535"] {
+        assert!(
+            crate::types::is_forward_target(forward_target),
+            "{forward_target}"
+        );
+    }
+    for refused_text in [
+        "localhost",
+        "::1:3000",
+        "[localhost]:3000",
+        "Desk:80",
+        "localhost:0",
+        "localhost:080",
+        "localhost:+80",
+        "localhost:65536",
+        ":80",
+        "",
+    ] {
+        assert!(
+            !crate::types::is_forward_target(refused_text),
+            "{refused_text}"
+        );
+    }
 }
 
 #[test]

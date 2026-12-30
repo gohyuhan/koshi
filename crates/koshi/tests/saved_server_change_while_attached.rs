@@ -53,12 +53,12 @@ const NO_RECONNECT_CONFIG_TEXT: &str = "remote-reconnect #false\n";
 struct AttachedViewer {
     /// The runtime directory under `home_directory`.
     runtime_directory: std::path::PathBuf,
+    /// The session's processes, ended when the test ends, before the router.
+    _session_processes: RunningSessions,
     /// The router serving the session and the remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants and revokes.
     router_connection: Connection,
-    /// The session's processes, ended when the test ends.
-    _session_processes: RunningSessions,
     /// Where the remote listener serves.
     listener_address: SocketAddr,
     /// The session the client joined.

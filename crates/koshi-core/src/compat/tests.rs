@@ -198,6 +198,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("program file format", 1, 1, Some(1)),
             ("router resume file format", 1, 1, None),
             ("forward port lock file format", 1, 1, None),
+            ("router end log format", 1, 1, None),
             ("file service write journal format", 1, 1, None),
             ("session folder state format", 1, 1, None),
         ]

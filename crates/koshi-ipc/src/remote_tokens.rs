@@ -39,6 +39,7 @@ use crate::remote_invites::InviteRecord;
 use crate::remote_state::{
     build_unreadable_remote_file_error, find_format_mismatch, write_remote_file,
 };
+use crate::remote_wire::AccessTerm;
 
 /// The format number this build writes into every store, and the only one it
 /// reads back.
@@ -168,9 +169,36 @@ pub struct AdmittedGrant {
     /// Who the grant was handed to, in the words the operator typed
     /// ([`TokenRecord::identity`]).
     pub granted_identity: String,
+    /// From when to when the grant works.
+    pub grant_period: GrantPeriod,
+}
+
+/// From when to when a grant works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantPeriod {
+    /// When the grant was made ([`TokenRecord::issued_at`]).
+    pub issued_at: SystemTime,
     /// When the grant stops working on its own ([`TokenRecord::expires_at`]),
     /// or `None` when it never does.
-    pub grant_expires_at: Option<SystemTime>,
+    pub expires_at: Option<SystemTime>,
+}
+
+impl GrantPeriod {
+    /// How long the grant still works at `current_time`, or `None` for a grant
+    /// with no end. A `current_time` or an `issued_at` past the end counts 0
+    /// milliseconds.
+    #[must_use]
+    pub fn compute_access_term(&self, current_time: SystemTime) -> Option<AccessTerm> {
+        let expires_at = self.expires_at?;
+        let count_milliseconds_since = |start_time: SystemTime| {
+            let duration = expires_at.duration_since(start_time).unwrap_or_default();
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        };
+        Some(AccessTerm {
+            time_left_ms: count_milliseconds_since(current_time),
+            lifetime_ms: count_milliseconds_since(self.issued_at),
+        })
+    }
 }
 
 /// One grant as a caller may see it: every field of a [`TokenRecord`] except
@@ -362,7 +390,10 @@ impl TokenStore {
         matching_token_record.map(|token_record| AdmittedGrant {
             token_scope: token_record.scope.clone(),
             granted_identity: token_record.identity.clone(),
-            grant_expires_at: token_record.expires_at,
+            grant_period: GrantPeriod {
+                issued_at: token_record.issued_at,
+                expires_at: token_record.expires_at,
+            },
         })
     }
 

@@ -1,5 +1,7 @@
 //! Tests for the outbox.
 
+use koshi_ipc::file_service::EntryTimes;
+
 use super::*;
 use crate::session_folder::spool::{Spool, SpoolMeta};
 use crate::session_folder::write_log::{LogSnapshot, SnapshotRange};
@@ -19,12 +21,12 @@ fn finished_write_at(folder_path: &Path, path_names: Vec<String>) -> FinishedWri
         base_unix_mode: Some(0o644),
         file_length_bytes: 12,
         snapshot: LogSnapshot {
-            file_length_bytes: 12,
             ranges: vec![SnapshotRange {
                 start_offset_byte_count: 10,
                 byte_count: 2,
                 data_offset_in_log: Some(0),
             }],
+            entry_times: EntryTimes::default(),
         },
         data_file,
     }
@@ -116,7 +118,7 @@ fn outbox_finish_save_removes_entry_and_merges_new_write_into_same_entry() {
         .expect("the entry lands");
     let snapshot = outbox.snapshot(entry_number).expect("the snapshot reads");
     assert!(outbox
-        .finish_save(entry_number, snapshot.revision, 12, "version-2")
+        .finish_save(entry_number, snapshot.revision, 12, None, "version-2")
         .expect("the save finishes"));
     assert!(outbox.is_empty());
 
@@ -147,7 +149,6 @@ fn outbox_failed_copy_keeps_the_index_and_previous_revision_after_reopen() {
         .unwrap();
     let mut broken = finished_write(folder.path());
     broken.file_length_bytes = 11;
-    broken.snapshot.file_length_bytes = 11;
     broken.snapshot.ranges[0].byte_count = 1;
     broken.snapshot.ranges[0].data_offset_in_log = Some(2);
     assert!(matches!(
@@ -203,6 +204,10 @@ fn open_deletes_an_unreadable_meta_with_no_data() {
     let meta_file_path = outbox_folder.join("1.meta");
     let reason_text = "the spool data could not be read: a passing I/O error".to_string();
     let outbox_meta = OutboxMeta {
+        entry_kind: OutboxEntryKind::Edit,
+        new_unix_mode: None,
+        moved_from: None,
+        replaced_entry_number: None,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
@@ -249,6 +254,7 @@ fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
     assert_eq!(
         outbox.list_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: Vec::new(),
             revision: 0,
@@ -264,6 +270,10 @@ fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
     assert_eq!(
         read_outbox_meta_file(&outbox_meta_path).expect("the outbox meta reads"),
         OutboxMeta {
+            entry_kind: OutboxEntryKind::Edit,
+            new_unix_mode: None,
+            moved_from: None,
+            replaced_entry_number: None,
             path_names: Vec::new(),
             base_version: String::new(),
             base_file_length_bytes: 0,
@@ -337,6 +347,7 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
     assert_eq!(
         outbox.list_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: path_names.clone(),
             revision: 0,
@@ -356,6 +367,10 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
     assert_eq!(
         read_outbox_meta_file(&outbox_meta_path).expect("the outbox meta reads"),
         OutboxMeta {
+            entry_kind: OutboxEntryKind::Edit,
+            new_unix_mode: None,
+            moved_from: None,
+            replaced_entry_number: None,
             path_names: path_names.clone(),
             base_version: "version-1".to_string(),
             base_file_length_bytes: 10,
@@ -371,6 +386,7 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
     assert_eq!(
         outbox.list_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: path_names.clone(),
             revision: 0,
@@ -426,6 +442,7 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
     assert_eq!(
         outbox.list_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: path_names.clone(),
             revision: 0,
@@ -441,6 +458,7 @@ fn open_keeps_an_adopted_unreadable_entry_unreadable_when_its_log_opens() {
     assert_eq!(
         outbox.list_entries(),
         vec![OutboxEntrySummary {
+            entry_kind: OutboxEntryKind::Edit,
             entry_number: 1,
             path_names: path_names.clone(),
             revision: 0,
@@ -1195,4 +1213,311 @@ fn each_change_of_a_base_and_each_removal_raises_the_base_change_count() {
     assert_eq!(count_after_replacement, count_after_save + 1);
     assert_eq!(count_after_rename, count_after_replacement + 1);
     assert_eq!(outbox.read_base_change_count(), count_after_rename + 1);
+}
+
+fn name_file(file_name: &str) -> Vec<String> {
+    vec!["home".to_string(), file_name.to_string()]
+}
+
+fn make_file_attributes(file_version: &str) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 10,
+        file_version: file_version.to_string(),
+        entry_identity_key: String::new(),
+        unix_mode: 0o600,
+        modified_time_unix_ns: 42,
+    }
+}
+
+/// The first 10 bytes, which the edit of [`finished_write_at`] does not cover.
+fn uncovered_write_at(folder_path: &Path, path_names: Vec<String>) -> FinishedWrite {
+    let mut uncovered_write = finished_write_at(folder_path, path_names);
+    uncovered_write.snapshot.ranges = vec![SnapshotRange {
+        start_offset_byte_count: 0,
+        byte_count: 10,
+        data_offset_in_log: None,
+    }];
+    uncovered_write
+}
+
+/// Rename the file `draft.md` of `draft_length_bytes` over the file `notes.md`, of
+/// which desk has version `notes-1` with 40 bytes.
+fn rename_draft_over_notes(outbox: &Outbox, source_folder: &Path, draft_length_bytes: u64) {
+    let mut uncovered_write = uncovered_write_at(source_folder, name_file("draft.md"));
+    uncovered_write.file_length_bytes = draft_length_bytes;
+    outbox
+        .rename_file(
+            &name_file("draft.md"),
+            &name_file("notes.md"),
+            &make_file_attributes("version-1"),
+            Some(&ReplacedFile {
+                file_version: "notes-1",
+                file_length_bytes: 40,
+                unix_mode: Some(0o640),
+                uncovered_write: &uncovered_write,
+            }),
+            7,
+        )
+        .expect("the rename is stored");
+}
+
+fn list_kinds(outbox: &Outbox) -> Vec<(Vec<String>, bool)> {
+    let mut kinds: Vec<_> = outbox
+        .list_entries()
+        .into_iter()
+        .map(|outbox_entry| {
+            (
+                outbox_entry.path_names,
+                matches!(outbox_entry.entry_kind, OutboxEntryKind::Deletion { .. }),
+            )
+        })
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn a_rename_over_a_longer_file_gives_that_file_exactly_the_renamed_bytes() {
+    for (is_edited, renamed_bytes) in [
+        (true, &b"\0\0\0\0\0\0\0\0\0\0hi"[..]),
+        (false, &b"\0\0\0\0\0\0\0\0\0\0"[..]),
+    ] {
+        let source_folder = tempfile::tempdir().expect("the source folder makes");
+        let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+        let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+        if is_edited {
+            outbox
+                .merge_finished_write(
+                    finished_write_at(source_folder.path(), name_file("draft.md")),
+                    OutboxEntryState::WaitingToSend,
+                )
+                .expect("the entry lands");
+        } else {
+            outbox
+                .set_file_attributes(
+                    &name_file("draft.md"),
+                    &make_file_attributes("version-1"),
+                    Some(0o644),
+                    EntryTimes::default(),
+                )
+                .expect("the entry lands");
+        }
+
+        rename_draft_over_notes(&outbox, source_folder.path(), renamed_bytes.len() as u64);
+
+        let (entry_number, outbox_meta) = outbox
+            .find_entry_meta(&name_file("notes.md"))
+            .expect("the renamed file waits");
+        assert_eq!(outbox_meta.base_version, "notes-1");
+        assert_eq!(outbox_meta.new_unix_mode, Some(0o644));
+        let snapshot = outbox.snapshot(entry_number).expect("the entry reads");
+        assert_eq!(
+            snapshot.finished_write.file_length_bytes,
+            renamed_bytes.len() as u64
+        );
+        assert_eq!(
+            snapshot
+                .finished_write
+                .range_bytes()
+                .expect("the bytes read"),
+            renamed_bytes
+        );
+    }
+}
+
+/// The bytes of the files `<entry_number>.meta` and `<entry_number>.data`.
+fn read_entry_files(folder_path: &Path, entry_number: u64) -> [(PathBuf, Vec<u8>); 2] {
+    ["meta", "data"].map(|file_extension| {
+        let file_path = folder_path.join(format!("{entry_number}.{file_extension}"));
+        let file_bytes = std::fs::read(&file_path).expect("the entry file reads");
+        (file_path, file_bytes)
+    })
+}
+
+fn write_entry_files(entry_files: [(PathBuf, Vec<u8>); 2]) {
+    for (file_path, file_bytes) in entry_files {
+        std::fs::write(file_path, file_bytes).expect("the entry file writes");
+    }
+}
+
+/// An outbox with an edit of `draft.md` and an edit of `notes.md`, and their
+/// entry numbers.
+fn open_with_two_edits(outbox_folder: &Path, source_folder: &Path) -> (Outbox, [u64; 2]) {
+    let outbox = Outbox::open(outbox_folder).expect("the outbox opens");
+    let entry_numbers = ["draft.md", "notes.md"].map(|file_name| {
+        let (entry_number, _) = outbox
+            .merge_finished_write(
+                finished_write_at(source_folder, name_file(file_name)),
+                OutboxEntryState::WaitingToSend,
+            )
+            .expect("the entry lands");
+        entry_number
+    });
+    (outbox, entry_numbers)
+}
+
+#[test]
+fn an_open_after_a_rename_that_stopped_halfway_finds_the_old_names_or_the_new_ones() {
+    let source_folder = tempfile::tempdir().expect("the source folder makes");
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let (outbox, [draft_number, notes_number]) =
+        open_with_two_edits(outbox_folder.path(), source_folder.path());
+    let kinds_before_rename = [
+        (name_file("draft.md"), false),
+        (name_file("notes.md"), false),
+    ];
+    let kinds_after_rename = [
+        (name_file("draft.md"), true),
+        (name_file("notes.md"), false),
+    ];
+    assert_eq!(list_kinds(&outbox), kinds_before_rename);
+    let old_draft_files = read_entry_files(outbox_folder.path(), draft_number);
+    let old_notes_files = read_entry_files(outbox_folder.path(), notes_number);
+    rename_draft_over_notes(&outbox, source_folder.path(), 12);
+    assert_eq!(list_kinds(&outbox), kinds_after_rename);
+    drop(outbox);
+
+    write_entry_files(old_notes_files.clone());
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens again");
+    assert_eq!(list_kinds(&outbox), kinds_after_rename);
+    let (entry_number, renamed_meta) = outbox
+        .find_entry_meta(&name_file("notes.md"))
+        .expect("the renamed file waits");
+    assert_eq!(entry_number, draft_number);
+    assert_eq!(renamed_meta.replaced_entry_number, None);
+    drop(outbox);
+
+    write_entry_files(old_notes_files);
+    write_entry_files(old_draft_files);
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens again");
+    assert_eq!(list_kinds(&outbox), kinds_before_rename);
+    drop(outbox);
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens again");
+    assert_eq!(list_kinds(&outbox), kinds_before_rename);
+}
+
+#[test]
+fn a_rename_that_cannot_be_stored_changes_no_name() {
+    let source_folder = tempfile::tempdir().expect("the source folder makes");
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let (outbox, [draft_number, _]) =
+        open_with_two_edits(outbox_folder.path(), source_folder.path());
+    let kinds_before_rename = list_kinds(&outbox);
+    let files_before_rename = list_folder_names(outbox_folder.path());
+    let mut uncovered_write = uncovered_write_at(source_folder.path(), name_file("draft.md"));
+    uncovered_write.snapshot.ranges = vec![SnapshotRange {
+        start_offset_byte_count: 0,
+        byte_count: 10,
+        data_offset_in_log: Some(0),
+    }];
+
+    let rename_result = outbox.rename_file(
+        &name_file("draft.md"),
+        &name_file("notes.md"),
+        &make_file_attributes("version-1"),
+        Some(&ReplacedFile {
+            file_version: "notes-1",
+            file_length_bytes: 40,
+            unix_mode: Some(0o640),
+            uncovered_write: &uncovered_write,
+        }),
+        7,
+    );
+
+    assert!(
+        matches!(
+            &rename_result,
+            Err(OutboxError::Io(copy_error)) if copy_error.kind() == io::ErrorKind::UnexpectedEof
+        ),
+        "{rename_result:?}"
+    );
+    assert_eq!(list_kinds(&outbox), kinds_before_rename);
+    assert_eq!(list_folder_names(outbox_folder.path()), files_before_rename);
+    let snapshot = outbox.snapshot(draft_number).expect("the edit reads");
+    assert_eq!(
+        snapshot
+            .finished_write
+            .range_bytes()
+            .expect("the bytes read"),
+        b"hi"
+    );
+}
+
+/// The names in `folder_path`, sorted.
+fn list_folder_names(folder_path: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(folder_path)
+        .expect("the folder lists")
+        .map(|folder_entry| folder_entry.expect("the entry lists").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_deletion_of_a_moved_file_waits_to_be_sent_only_while_the_moved_file_does() {
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    outbox
+        .set_file_attributes(
+            &name_file("draft.md"),
+            &make_file_attributes("version-1"),
+            None,
+            EntryTimes::default(),
+        )
+        .expect("the entry lands");
+    outbox
+        .rename_file(
+            &name_file("draft.md"),
+            &["other".to_string(), "moved.md".to_string()],
+            &make_file_attributes("version-1"),
+            None,
+            7,
+        )
+        .expect("the rename is stored");
+    assert!(outbox.has_entry_to_send_under(&["home".to_string()]));
+    assert!(outbox.has_entry_to_send_under(&["other".to_string()]));
+
+    let (moved_number, _) = outbox
+        .find_entry_meta(&["other".to_string(), "moved.md".to_string()])
+        .expect("the moved file waits");
+    let moved_revision = outbox.snapshot(moved_number).expect("it reads").revision;
+    let outbox_claim = outbox
+        .claim_entry(moved_number, &OutboxEntryState::WaitingToSend)
+        .expect("the entry claims");
+    outbox
+        .set_claimed_entry_state_if_revision(
+            outbox_claim,
+            moved_revision,
+            OutboxEntryState::ChangedOnDesk,
+        )
+        .expect("the state changes");
+
+    assert!(!outbox.has_entry_to_send_under(&["home".to_string()]));
+    assert!(!outbox.has_entry_to_send_under(&["other".to_string()]));
+}
+
+#[test]
+fn a_mode_change_of_a_file_with_no_edit_keeps_its_length() {
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    outbox
+        .set_file_attributes(
+            &name_file("notes.md"),
+            &make_file_attributes("version-1"),
+            Some(0o755),
+            EntryTimes::default(),
+        )
+        .expect("the entry lands");
+
+    let (entry_number, outbox_meta) = outbox
+        .find_entry_meta(&name_file("notes.md"))
+        .expect("the entry stands");
+    assert_eq!(outbox_meta.find_changed_mode(), Some(0o755));
+    let finished_write = outbox
+        .snapshot(entry_number)
+        .expect("the entry reads")
+        .finished_write;
+    assert_eq!(finished_write.file_length_bytes, 10);
+    assert!(!finished_write.has_new_content());
 }

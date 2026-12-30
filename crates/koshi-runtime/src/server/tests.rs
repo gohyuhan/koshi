@@ -16,6 +16,7 @@
 //! leaves behind, taken back by the token the next attach presents.
 
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
@@ -912,6 +913,7 @@ fn resyncing_hands_a_paused_subscriber_a_frame_of_the_client_it_views() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
     assert_eq!(
@@ -982,6 +984,7 @@ fn resyncing_a_starving_sole_viewer_keeps_its_subscription() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -1058,6 +1061,7 @@ fn a_resync_blocked_by_a_full_queue_retries_with_a_newer_frame() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }
@@ -1098,6 +1102,7 @@ fn one_unresyncable_subscriber_does_not_block_the_others_frame() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
     assert!(!server.event_bus.has_subscriber(orphan_subscriber_id));
@@ -1365,6 +1370,7 @@ fn a_frame_blocked_by_a_full_queue_leaves_the_subscription_in_place() {
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
         pane_listening_ports: None,
+        waiting_viewer_requests: Vec::new(),
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1540,6 +1546,7 @@ fn a_freed_slot_for_a_paused_subscriber_takes_the_resync_snapshot_and_no_frame()
         dropped_command_rejection_count: 0,
         download_offers: Vec::new(),
         pane_listening_ports: None,
+        waiting_viewer_requests: Vec::new(),
     });
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1692,6 +1699,7 @@ fn build_booted_saved_view(
         floating_pane_view_by_floating_pane_id: HashMap::new(),
         shown_floating_pane_ids: Vec::new(),
         unannounced_arrival: None,
+        last_taken_request_id: 0,
     }
 }
 
@@ -2225,7 +2233,7 @@ fn split_booted_pane(server: &mut Server, client_id: ClientId, root_pane_id: Pan
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -4952,13 +4960,12 @@ fn a_session_post_reaches_every_attached_client_once_and_stays_in_the_session_qu
     let (second_delivery_receiver, _) = server.subscribe(second_client_id, 60, None);
     server.handle_attach_answer_received(second_client_id);
 
-    server.post_session_notification(
+    let control_flow = server.handle_runtime_event(RuntimeEvent::PostSessionNotification {
         session_id,
-        NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
-        None,
-        None,
-    );
+        severity: NotificationSeverity::Error,
+        text: "pane …a1b2 killed by signal 9".to_string(),
+    });
+    assert_eq!(control_flow, ControlFlow::Continue(()));
 
     let notification_queue = &server.list_sessions()[&session_id].notification_queue;
     let queued_entries: Vec<NotificationEntry> =
@@ -5091,6 +5098,7 @@ fn a_paused_subscriber_that_missed_a_post_gets_the_whole_queue_in_its_resync() {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         }]
     );
 }

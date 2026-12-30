@@ -24,8 +24,9 @@ use koshi_ipc::protocol::{ConnectionToken, MIN_PROTOCOL_VERSION, PROTOCOL_VERSIO
 use koshi_ipc::remote_invites::{CollectRefusal, InviteRefusal};
 use koshi_ipc::remote_tokens::hash_connection_token;
 use koshi_ipc::remote_wire::{
-    open_remote_connection, RemoteClientFrame, RemoteServerFrame, MAX_UNADMITTED_ATTEMPT_COUNT,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    open_remote_connection, AccessTerm, RemoteClientFrame, RemoteServerFrame,
+    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    REMOTE_REFUSED,
 };
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
 use koshi_test_support::tcp_port::find_unassigned_port;
@@ -287,10 +288,26 @@ const INVITE_REDEEMED: RemoteServerFrame = RemoteServerFrame::InviteRedeemed {
     remote_protocol_version: REMOTE_PROTOCOL_VERSION,
 };
 
-/// The answer to a connection whose secret is admitted.
-const WELCOME: RemoteServerFrame = RemoteServerFrame::Welcome {
-    remote_protocol_version: REMOTE_PROTOCOL_VERSION,
-};
+/// Assert that `server_answer` admits a secret that works for 24 hours and was
+/// made less than one minute ago.
+fn assert_admitted_for_a_day(server_answer: &RemoteServerFrame) {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let RemoteServerFrame::Welcome {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term:
+            Some(AccessTerm {
+                time_left_ms,
+                lifetime_ms: DAY_MS,
+            }),
+    } = server_answer
+    else {
+        panic!("the secret was answered with {server_answer:?}");
+    };
+    assert!(
+        (DAY_MS - 60_000..=DAY_MS).contains(time_left_ms),
+        "the secret works for {time_left_ms} milliseconds"
+    );
+}
 
 /// The answer to a collect that got no invite.
 fn build_collect_refused(collect_refusal: CollectRefusal) -> RemoteServerFrame {
@@ -346,10 +363,7 @@ fn a_code_lets_one_device_in_until_a_revoke_also_across_a_restart() {
         INVITE_REDEEMED,
         "the same device can ask again"
     );
-    assert_eq!(
-        scene.connect_with_secret(&invite_code, &laptop_secret),
-        WELCOME
-    );
+    assert_admitted_for_a_day(&scene.connect_with_secret(&invite_code, &laptop_secret));
 
     let list_output = scene.run_koshi(&["invite", "--list"]);
     assert!(
@@ -542,7 +556,10 @@ fn a_tailscale_device_collects_its_invite_and_gets_in_also_across_a_restart() {
     );
     assert_eq!(
         scene.connect_with_secret(&second_code, &laptop_secret),
-        WELCOME
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        }
     );
     assert_eq!(
         scene.collect_invite(None),

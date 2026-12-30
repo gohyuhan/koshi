@@ -51,8 +51,9 @@ use common::{
     start_session_server_under_home,
 };
 use common::{
-    build_koshi_command_under_home, build_short_test_directory,
-    resolve_runtime_directory_under_home, write_test_config, SESSION_SERVER_NAME,
+    build_koshi_command_under_home, build_short_test_directory, connect_to_router,
+    resolve_runtime_directory_under_home, start_router_process, write_test_config,
+    SESSION_SERVER_NAME,
 };
 use koshi_test_support::fixtures::start_program_process;
 
@@ -207,14 +208,18 @@ fn build_koshi_command_as_user(
     process_command
 }
 
-/// The answer `koshi server-version --format json` gives when the only server
-/// this user reaches is one session another user started: no router of this
-/// user's own, and that session naming the build it runs.
+/// The answer `koshi server-version --format json` gives when this user reaches
+/// one session of this build, `session_id`. `router_state_fields` is the text of
+/// the router row from its `state` key on.
 #[cfg(unix)]
-fn render_single_server_version_answer(session_id: SessionId, build_version: &str) -> String {
+fn render_single_session_version_answer(
+    session_id: SessionId,
+    router_state_fields: &str,
+) -> String {
+    let build_version = env!("CARGO_PKG_VERSION");
     format!(
         "[\n  {{\n    \"server_kind\": \"router\",\n    \"session_id\": null,\n    \
-         \"state\": \"not running\"\n  }},\n  {{\n    \"server_kind\": \"session\",\n    \
+         {router_state_fields}\n  }},\n  {{\n    \"server_kind\": \"session\",\n    \
          \"session_id\": \"{session_id}\",\n    \"state\": \"running\",\n    \"version\": \"{build_version}\"\n  }}\n]\n"
     )
 }
@@ -297,7 +302,7 @@ fn another_local_user_lists_and_kills_a_session_while_the_switch_is_on() {
     );
     assert_eq!(
         String::from_utf8_lossy(&version_output.stdout),
-        render_single_server_version_answer(session_id, env!("CARGO_PKG_VERSION"))
+        render_single_session_version_answer(session_id, "\"state\": \"not running\"")
     );
 
     let kill_output = run_koshi_command(
@@ -449,6 +454,8 @@ fn this_users_own_session_is_listed_once_while_the_switch_is_on() {
     );
     let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
     std::fs::create_dir_all(&runtime_directory).expect("a runtime directory under the test home");
+    let _router = start_router_process(home_directory.path(), &runtime_directory);
+    connect_to_router(&runtime_directory);
     let session_id = SessionId::new();
     let mut session_process =
         start_session_server_under_home(home_directory.path(), &runtime_directory, session_id);
@@ -496,7 +503,14 @@ fn this_users_own_session_is_listed_once_while_the_switch_is_on() {
     );
     assert_eq!(
         String::from_utf8_lossy(&version_output.stdout),
-        render_single_server_version_answer(session_id, env!("CARGO_PKG_VERSION"))
+        render_single_session_version_answer(
+            session_id,
+            concat!(
+                "\"state\": \"running\",\n    \"version\": \"",
+                env!("CARGO_PKG_VERSION"),
+                "\""
+            )
+        )
     );
 }
 
@@ -682,6 +696,8 @@ fn this_users_own_session_is_listed_once_with_the_switch_on() {
     let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
     std::fs::create_dir_all(&runtime_directory).expect("a runtime directory under the test home");
     let program_data = build_short_test_directory();
+    let _router = start_router_process(test_home_directory.path(), &runtime_directory);
+    connect_to_router(&runtime_directory);
     let session_id = SessionId::new();
     let mut session_process = start_session_server_with_the_switch_forced(
         test_home_directory.path(),

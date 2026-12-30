@@ -60,6 +60,7 @@ fn build_fixture() -> RelayFixture {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -360,6 +361,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -370,6 +372,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -382,6 +385,7 @@ fn a_withdrawal_reaches_every_terminal_whose_origin_can_receive_and_no_other() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -424,6 +428,7 @@ fn a_withdrawal_reaches_the_terminal_that_got_the_notification_after_another_typ
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -527,6 +532,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -538,6 +544,7 @@ fn a_refused_notification_still_starts_the_one_second_window() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -572,6 +579,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -595,6 +603,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -615,6 +624,7 @@ fn a_remote_terminal_without_action_consent_gets_nothing_until_it_allows_and_aft
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: true,
             },
         });
@@ -641,6 +651,7 @@ fn a_local_terminal_with_system_notifications_off_gets_nothing() {
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -666,6 +677,7 @@ fn a_remote_terminal_with_actions_allowed_and_system_notifications_off_gets_noth
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -695,6 +707,7 @@ fn the_last_typist_is_the_only_terminal_that_gets_the_notification() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -741,6 +754,7 @@ fn a_one_session_token_last_typist_gets_nothing_to_anyone() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -770,6 +784,7 @@ fn with_no_last_typist_the_only_capable_terminal_gets_it_and_two_capable_get_not
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );

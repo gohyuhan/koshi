@@ -351,6 +351,7 @@ fn assert_next_clipboard_copy(
             pane_id: session.list_pane_ids()[0],
             clipboard_targets: "c".to_string(),
             copied_bytes: copied_bytes.to_vec(),
+            is_program_copy: true,
         }
     );
 }

@@ -84,6 +84,33 @@ impl RefusingServerBuild {
         }
     }
 
+    /// The program file of a server that restarts into another program file
+    /// than this koshi's: a server that is not newer than this koshi, whose
+    /// program file is another file or no longer exists. `None` for every
+    /// other server.
+    #[must_use]
+    pub fn find_other_program_file(&self) -> Option<&ServerProgramFile> {
+        let (RefusingServerBuild::Older {
+            server_program_file,
+            program_file_match,
+        }
+        | RefusingServerBuild::Unordered {
+            server_program_file,
+            program_file_match,
+        }) = self
+        else {
+            return None;
+        };
+        let is_other_program_file = match program_file_match {
+            ProgramFileMatch::Same => false,
+            ProgramFileMatch::Other => true,
+            ProgramFileMatch::Undetermined => {
+                !Path::new(&server_program_file.program_path).exists()
+            }
+        };
+        is_other_program_file.then_some(server_program_file)
+    }
+
     /// The clause that follows the server's refusal: which koshi the server
     /// runs, and what to do. `end_instruction` is the clause that ends the
     /// server, such as `end it with: koshi kill-session session-<uuid>`, and

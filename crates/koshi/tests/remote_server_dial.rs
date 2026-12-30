@@ -14,23 +14,30 @@ use std::process::Stdio;
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, spawn_scripted_remote_server, spawn_stand_in_remote_server,
-    write_saved_server_store,
+    list_saved_server_records, run_koshi_under_home, spawn_scripted_remote_server,
+    spawn_stand_in_remote_server, write_saved_server_store, KoshiRunOutput,
 };
-use koshi_core::command::CliExitCode;
-use koshi_core::ids::SessionId;
+use koshi_core::command::{CliExitCode, CommandResult};
+use koshi_core::ids::{CommandId, SessionId};
 use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_wire::{
-    RemoteServerFrame, RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteRequestAnswer, RemoteRequestFailure, RemoteServerFrame, RemoteSessionListing,
+    RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
+use koshi_ipc::router::ROUTER_RESTARTING_MESSAGE;
 
 /// The answers of a server that admits the secret and lists `session_rows`.
 fn build_listing_answer_frames(session_rows: Vec<RemoteSessionRow>) -> Vec<RemoteServerFrame> {
     vec![
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         },
-        RemoteServerFrame::Sessions { session_rows },
+        RemoteServerFrame::Sessions(RemoteSessionListing {
+            session_rows,
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }),
     ]
 }
 
@@ -74,10 +81,19 @@ fn a_server_that_is_not_saved_is_refused_by_every_command_but_join_with_the_way_
 
 #[test]
 fn an_action_verb_reaches_a_saved_server_by_its_address() {
-    // The stand-in server lists no session: `new-pane` finds no session to
-    // open a pane in.
-    let (server_address, certificate_fingerprint) =
-        spawn_stand_in_remote_server(build_listing_answer_frames(Vec::new()));
+    let (server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        },
+        RemoteServerFrame::RequestAnswer {
+            gap_notes: Vec::new(),
+            request_result: Err(RemoteRequestFailure {
+                exit_code: CliExitCode::SessionNotFound,
+                message: "no koshi session is running".to_string(),
+            }),
+        },
+    ]);
     let home_directory = build_short_test_directory();
     write_saved_server_store(
         home_directory.path(),
@@ -95,12 +111,49 @@ fn an_action_verb_reaches_a_saved_server_by_its_address() {
 
     assert_eq!(
         String::from_utf8_lossy(&verb_output.stderr),
-        "koshi: no koshi session is running\n"
+        "koshi: work: no koshi session is running\n"
     );
     assert_eq!(String::from_utf8_lossy(&verb_output.stdout), "");
     assert_eq!(
         verb_output.status.code(),
         Some(CliExitCode::SessionNotFound.get_exit_code())
+    );
+}
+
+#[test]
+fn a_forward_command_to_an_older_server_names_the_update_on_that_server() {
+    let (server_address, certificate_fingerprint) =
+        spawn_stand_in_remote_server(vec![RemoteServerFrame::Refused {
+            message: REMOTE_REFUSED.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        }]);
+    let home_directory = build_short_test_directory();
+    write_saved_server_store(
+        home_directory.path(),
+        vec![build_saved_server(
+            "desk",
+            server_address.clone(),
+            Some(certificate_fingerprint),
+        )],
+    );
+
+    let forward_output = build_koshi_command_under_home(home_directory.path())
+        .args(["forward", "list", "--remote", "desk"])
+        .output()
+        .expect("the koshi binary runs");
+
+    assert_eq!(
+        String::from_utf8_lossy(&forward_output.stderr),
+        format!(
+            "koshi: the koshi on {server_address} cannot read this request: it runs an older \
+             release than this koshi {}. update koshi on {server_address}\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(
+        forward_output.status.code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
     );
 }
 
@@ -322,6 +375,7 @@ fn a_session_picked_from_a_bare_join_is_dialled_with_the_secret_its_server_holds
             vec![
                 RemoteServerFrame::Welcome {
                     remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                    access_term: None,
                 },
                 RemoteServerFrame::Refused {
                     message: "that session is not granted".to_string(),
@@ -359,10 +413,7 @@ fn a_session_picked_from_a_bare_join_is_dialled_with_the_secret_its_server_holds
 
     assert_eq!(
         String::from_utf8_lossy(&join_output.stderr),
-        format!(
-            "koshi: the token saved for the server {server_address} does not reach session \
-             {session_id}\n"
-        )
+        format!("koshi: work did not open session {session_id}: that session is not granted\n")
     );
     assert_eq!(
         String::from_utf8_lossy(&join_output.stdout),
@@ -371,5 +422,124 @@ fn a_session_picked_from_a_bare_join_is_dialled_with_the_secret_its_server_holds
     assert_eq!(
         join_output.status.code(),
         Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
+}
+
+/// The refusal of a server that restarts, after it admitted the secret.
+fn build_restarting_frames() -> Vec<RemoteServerFrame> {
+    vec![
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        },
+        RemoteServerFrame::Refused {
+            message: ROUTER_RESTARTING_MESSAGE.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        },
+    ]
+}
+
+/// The answer to a command that was applied with no event.
+fn build_applied_command_frames() -> Vec<RemoteServerFrame> {
+    vec![
+        RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        },
+        RemoteServerFrame::RequestAnswer {
+            gap_notes: vec!["session s did not answer: timed out".to_string()],
+            request_result: Ok(Box::new(RemoteRequestAnswer::CommandResult(
+                CommandResult::Ok {
+                    command_id: CommandId::new(),
+                    emitted_events: Vec::new(),
+                },
+            ))),
+        },
+    ]
+}
+
+/// Run `koshi <arguments> --remote work` against a server that answers its
+/// connections with `answer_frames_by_connection`, in order.
+fn run_command_against_script(
+    arguments: &[&str],
+    answer_frames_by_connection: Vec<Vec<RemoteServerFrame>>,
+) -> KoshiRunOutput {
+    let (server_address, certificate_fingerprint) =
+        spawn_scripted_remote_server(answer_frames_by_connection.into_iter());
+    let home_directory = build_short_test_directory();
+    write_saved_server_store(
+        home_directory.path(),
+        vec![build_saved_server(
+            "work",
+            server_address,
+            Some(certificate_fingerprint),
+        )],
+    );
+    run_koshi_under_home(
+        home_directory.path(),
+        &[arguments, &["--remote", "work"]].concat(),
+    )
+}
+
+#[test]
+fn a_command_refused_by_a_restarting_server_is_sent_again() {
+    assert_eq!(
+        run_command_against_script(
+            &["new-tab"],
+            vec![build_restarting_frames(), build_applied_command_frames()],
+        ),
+        KoshiRunOutput {
+            standard_output: String::new(),
+            standard_error: "koshi: work: session s did not answer: timed out\n".to_string(),
+            exit_code: Some(0),
+        }
+    );
+}
+
+/// The second connection ends after the request went out and before any answer.
+/// The third one would run the command a second time.
+#[test]
+fn a_command_whose_answer_was_lost_is_not_sent_again_and_says_that_it_may_have_run() {
+    let build_script = || {
+        vec![
+            build_restarting_frames(),
+            Vec::new(),
+            build_applied_command_frames(),
+        ]
+    };
+
+    let command_output = run_command_against_script(&["new-tab"], build_script());
+    assert_eq!(command_output.standard_output, "");
+    assert!(
+        command_output
+            .standard_error
+            .starts_with("koshi: IPC unavailable: work gave no answer ("),
+        "{}",
+        command_output.standard_error
+    );
+    assert!(
+        command_output
+            .standard_error
+            .ends_with("); the command may have run there, so check before you run it again\n"),
+        "{}",
+        command_output.standard_error
+    );
+    assert_eq!(
+        command_output.exit_code,
+        Some(CliExitCode::IpcUnavailable.get_exit_code())
+    );
+
+    let listing_output = run_command_against_script(&["list-panes"], build_script());
+    assert!(
+        listing_output
+            .standard_error
+            .starts_with("koshi: IPC unavailable: work gave no answer: "),
+        "{}",
+        listing_output.standard_error
+    );
+    assert_eq!(
+        listing_output.exit_code,
+        Some(CliExitCode::IpcUnavailable.get_exit_code())
     );
 }

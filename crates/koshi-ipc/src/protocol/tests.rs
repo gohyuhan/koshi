@@ -21,6 +21,7 @@ use koshi_core::command::{
     PanePlacementAnchor, PanePlacementTarget, PlacePaneArgs, ScrollPaneArgs, TiledPlacementTarget,
     ToggleLockModeArgs,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::discovery::{
     ClientDiscovery, PaneAttentionDiscovery, PaneDiscovery, PaneLifecycle,
     PaneProgramStatusDiscovery, SessionDiscovery, TabDiscovery,
@@ -70,7 +71,9 @@ fn build_populated_test_command_envelope() -> CommandEnvelope {
     build_command_envelope_with_fixed_in_session_source(Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Stacked {
             source_pane_id: Some(PaneId::from_uuid(build_fixed_test_uuid())),
-            tab_id: Some(TabId::from_uuid(build_fixed_test_uuid())),
+            tab_reference: Some(TabReference::TabId(TabId::from_uuid(
+                build_fixed_test_uuid(),
+            ))),
         },
         working_directory: Some(PathBuf::from("/home/user")),
         spawn_spec: Some(SpawnSpec {
@@ -314,6 +317,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -359,6 +363,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: true,
                 should_auto_forward_ports: true,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: true,
             },
         },
@@ -371,6 +376,9 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         IpcRequestKind::Leaving { is_returning: true },
         IpcRequestKind::Ping,
         IpcRequestKind::MeasureRoundTrip,
+        IpcRequestKind::AcceptInputAfterRefusal {
+            input_refusal_count: 1,
+        },
         IpcRequestKind::AttachAnswerReceived,
         IpcRequestKind::PaintedUpdate { update_sequence: 7 },
         IpcRequestKind::ClipboardCopyPart {
@@ -621,6 +629,8 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
             session_os_family: OsFamily::Posix,
+            last_taken_request_id: None,
+            session_uptime: None,
         },
         IpcResult::CommandResult(CommandResult::Ok {
             command_id: CommandId::from_uuid(build_fixed_test_uuid()),
@@ -960,7 +970,9 @@ fn the_submit_command_wire_shape_belongs_to_this_protocol_version() {
                                 "placement": {
                                     "Stacked": {
                                         "source_pane_id": "00000000-0000-0000-0000-000000000001",
-                                        "tab_id": "00000000-0000-0000-0000-000000000001"
+                                        "tab_reference": {
+                                            "TabId": "00000000-0000-0000-0000-000000000001"
+                                        }
                                     }
                                 },
                                 "working_directory": "/home/user",
@@ -1037,11 +1049,11 @@ fn the_new_pane_placement_wire_shapes_belong_to_this_protocol_version() {
     assert_eq!(
         serde_json::to_value(NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         })
         .expect("placement encodes"),
-        json!({ "Split": { "source_pane_id": null, "tab_id": null, "direction": "Right" } })
+        json!({ "Split": { "source_pane_id": null, "tab_reference": null, "direction": "Right" } })
     );
     assert_eq!(
         serde_json::to_value(NewPanePlacement::Floating {
@@ -1202,6 +1214,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1225,7 +1238,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                         "dropped_input_request_count": 2
                     },
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1247,6 +1260,8 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                 has_whole_machine_grant: true,
             },
             session_os_family: OsFamily::Posix,
+            last_taken_request_id: Some(12),
+            session_uptime: Some(MachineUptime::from_millis(5000)),
         },
     };
 
@@ -1266,7 +1281,9 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                     "resume_token": null,
                     "pane_area": null,
                     "client_origin": { "Remote": { "has_whole_machine_grant": true } },
-                    "session_os_family": "Posix"
+                    "session_os_family": "Posix",
+                    "last_taken_request_id": 12,
+                    "session_uptime": 5000
                 }
             }
         })
@@ -1286,6 +1303,8 @@ fn an_attached_response_without_the_client_origin_or_the_session_system_is_refus
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
             session_os_family: OsFamily::Windows,
+            last_taken_request_id: None,
+            session_uptime: None,
         },
     })
     .expect("response encodes");
@@ -1337,6 +1356,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1357,7 +1377,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1374,7 +1394,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 "pane_area": null,
                 "painted_input_view": null,
                 "is_viewer_local_input_mode_on": false,
-                "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
+                "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
             }
         }
     }))
@@ -1405,6 +1425,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false
                 },
             },
@@ -1693,6 +1714,7 @@ fn attach_request_round_trips() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1725,6 +1747,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1750,7 +1773,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
     );
     assert_eq!(
         serde_json::from_str::<IpcRequest>(
-            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false}}}}"#,
+            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
         )
         .expect("an attach naming only its viewport decodes"),
         IpcRequest {
@@ -1766,7 +1789,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
                 max_frames_per_second: 60,
                 placement_preview_target: None,
                 painted_input_view: None,
-                is_viewer_local_input_mode_on: false,                viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, should_show_system_notifications: false },
+                is_viewer_local_input_mode_on: false,                viewer_consent: ViewerConsent { can_server_act_on_viewer: false, should_auto_forward_ports: false, can_server_write_clipboard: true, should_show_system_notifications: false },
 
             },
         }
@@ -1812,6 +1835,7 @@ fn an_attach_request_naming_a_client_to_come_back_as_round_trips() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1842,6 +1866,7 @@ fn an_attach_request_carrying_a_resume_token_keeps_the_secret_whole() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1866,7 +1891,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
     // An attach written with `resume_client_id` and without `resume_token` decodes with
     // `resume_token: None`.
     let decoded_wire_message: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
     )
     .expect("an attach without the resume token field decodes");
 
@@ -1892,6 +1917,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false
                 },
             },
@@ -1950,6 +1976,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -1969,7 +1996,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
         })
@@ -1999,6 +2026,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -2018,7 +2046,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "placement_preview_target": null,
                     "painted_input_view": null,
                     "is_viewer_local_input_mode_on": false,
-                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false}
+                    "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
         })
@@ -2072,6 +2100,8 @@ fn attached_response_round_trips() {
                 has_whole_machine_grant: false,
             },
             session_os_family: OsFamily::Posix,
+            last_taken_request_id: None,
+            session_uptime: None,
         },
     };
 
@@ -2091,6 +2121,8 @@ fn an_attached_response_carrying_a_resume_token_keeps_the_secret_whole() {
             pane_area: None,
             client_origin: ClientOrigin::Local { is_same_user: true },
             session_os_family: OsFamily::Posix,
+            last_taken_request_id: None,
+            session_uptime: None,
         },
     };
 
@@ -2136,6 +2168,8 @@ fn an_attached_response_written_without_the_resume_token_decodes_as_no_token() {
                 pane_area: None,
                 client_origin: ClientOrigin::Local { is_same_user: true },
                 session_os_family: OsFamily::Windows,
+                last_taken_request_id: None,
+                session_uptime: None,
             },
         }
     );
@@ -2180,7 +2214,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
     // An `origin` inside the `Attach` payload is ignored. The decoded request
     // holds the viewport size and nothing of it.
     let attach_request_with_origin: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
@@ -2206,6 +2240,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
                 viewer_consent: ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false
                 },
             },
@@ -2218,12 +2253,12 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
     // A field inside the `Attach` payload that this build does not have is
     // ignored. The decoded request holds the viewport size and nothing of it.
     let attach_request_with_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false},"tier":"admin"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"tier":"admin"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
     let attach_request_without_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false,"should_show_system_notifications":false}}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
     )
     .expect("the same attach without the extra field decodes");
 
@@ -2247,6 +2282,7 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -2669,6 +2705,7 @@ fn attach_carries_a_link_timeout_only_when_it_has_one() {
             viewer_consent: ViewerConsent {
                 can_server_act_on_viewer: false,
                 should_auto_forward_ports: false,
+                can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
         },
@@ -3169,16 +3206,19 @@ fn a_viewer_consent_request_uses_the_declared_wire_field_names_and_round_trips()
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     ] {
@@ -3211,11 +3251,13 @@ fn an_attach_request_carries_a_viewer_consent_and_refuses_its_absence() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
         ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     ] {
@@ -3352,6 +3394,7 @@ fn a_request_naming_a_kind_this_build_does_not_have_reads_as_unknown() {
         decoded_wire_message,
         IncomingRequest {
             request_id: 9,
+            typed_at: None,
             request_kind: MaybeKnown::Unknown {
                 variant_name: "Floating".to_string(),
             },
@@ -3369,6 +3412,7 @@ fn a_request_naming_a_kind_this_build_has_reads_as_known() {
         decoded_wire_message,
         IncomingRequest {
             request_id: 9,
+            typed_at: None,
             request_kind: MaybeKnown::Known(IpcRequestKind::Layout { tab_id: None }),
         }
     );
@@ -4324,6 +4368,7 @@ fn malformed_and_unknown_new_requests_and_events_are_refused_or_unknown() {
         unknown_request,
         IncomingRequest {
             request_id: 1,
+            typed_at: None,
             request_kind: MaybeKnown::Unknown {
                 variant_name: "OpenOnViewerLater".to_string(),
             },

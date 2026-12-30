@@ -26,6 +26,11 @@
 //!   koshi build asks its session to hand back.
 //!   [`server_build`] reads which koshi a server runs from the program file
 //!   it wrote, and names what to do when that server refuses this build.
+//!   [`router_ends`] counts the ends of the router, and holds the lock under
+//!   which one process starts a router in its place.
+//!   [`targeting`] picks the session a command goes to over the census
+//!   [`discovery`] gives, [`session_end`] ends one session with every process
+//!   under it, and [`server_versions`] asks each koshi server for its build.
 //!   [`progress_line`] draws one line on stderr that names what a command
 //!   waits for.
 //!
@@ -48,12 +53,17 @@ pub mod file_service_client;
 pub mod forward_client;
 pub mod in_session;
 pub mod ipc_client;
+mod link_address_watch;
 #[cfg(unix)]
 pub mod process;
 pub mod progress_line;
 pub mod rejoin_claim;
 pub mod remote_client;
 pub mod router_client;
+pub mod router_ends;
 pub mod server_build;
+pub mod server_versions;
+pub mod session_end;
 pub mod talk;
+pub mod targeting;
 pub mod upload_sender;

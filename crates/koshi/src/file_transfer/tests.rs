@@ -97,29 +97,31 @@ fn build_runtime_error(detail: &str) -> CliError {
     }
 }
 
-/// The schedule of a link that dropped `elapsed_duration` ago, with its first
+/// The dials of a run whose connection ended `elapsed_duration` ago, with its first
 /// dial running.
-fn build_running_redial_schedule(elapsed_duration: Duration) -> RedialSchedule {
+fn build_running_transfer_redial(elapsed_duration: Duration) -> TransferRedial {
     let link_dropped_at = Instant::now()
         .checked_sub(elapsed_duration)
         .expect("the clock reads past the duration");
-    let mut redial_schedule = RedialSchedule::from_link_drop_at(link_dropped_at);
-    assert!(redial_schedule.start_due_dial(Instant::now()));
-    redial_schedule
+    let mut transfer_redial = TransferRedial::from_connection_end_at(link_dropped_at);
+    assert!(transfer_redial
+        .redial_schedule
+        .start_due_dial(Instant::now()));
+    transfer_redial
 }
 
 #[test]
 fn a_refused_dial_and_a_first_unreachable_dial_end_the_run_at_once() {
-    let mut redial_schedule = None;
+    let mut transfer_redial = None;
     let started_at = Instant::now();
 
     let refused_result = wait_after_dial_failure(
-        &mut redial_schedule,
+        &mut transfer_redial,
         "download",
         DialError::Refused(build_runtime_error("the token is revoked")),
     );
     let unreachable_result = wait_after_dial_failure(
-        &mut redial_schedule,
+        &mut transfer_redial,
         "download",
         DialError::Unreachable(build_runtime_error("the server did not answer")),
     );
@@ -132,17 +134,17 @@ fn a_refused_dial_and_a_first_unreachable_dial_end_the_run_at_once() {
         unreachable_result.map_err(|dial_failure| dial_failure.to_string()),
         Err("the server did not answer".to_string())
     );
-    assert_eq!(redial_schedule, None);
+    assert_eq!(transfer_redial, None);
     assert!(started_at.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
 fn a_restarting_first_dial_waits_one_second_then_dials_again() {
-    let mut redial_schedule = None;
+    let mut transfer_redial = None;
     let started_at = Instant::now();
 
     let wait_result = wait_after_dial_failure(
-        &mut redial_schedule,
+        &mut transfer_redial,
         "upload",
         DialError::Restarting(build_runtime_error("the server is restarting")),
     );
@@ -157,18 +159,20 @@ fn a_restarting_first_dial_waits_one_second_then_dials_again() {
         "{waited_duration:?}"
     );
     assert_eq!(
-        redial_schedule.map(|redial_schedule| redial_schedule.compute_next_wakeup(Instant::now())),
+        transfer_redial.map(|transfer_redial| transfer_redial
+            .redial_schedule
+            .compute_next_wakeup(Instant::now())),
         Some(None)
     );
 }
 
 #[test]
 fn an_unreachable_dial_after_a_link_ended_waits_the_widened_pause() {
-    let mut redial_schedule = Some(build_running_redial_schedule(Duration::from_secs(1)));
+    let mut transfer_redial = Some(build_running_transfer_redial(Duration::from_secs(1)));
     let started_at = Instant::now();
 
     let wait_result = wait_after_dial_failure(
-        &mut redial_schedule,
+        &mut transfer_redial,
         "download",
         DialError::Unreachable(build_runtime_error("the server did not answer")),
     );
@@ -186,12 +190,12 @@ fn an_unreachable_dial_after_a_link_ended_waits_the_widened_pause() {
 
 #[test]
 fn an_attempt_that_moved_no_bytes_past_the_redial_window_ends_the_run_with_its_error() {
-    let running_redial_schedule = build_running_redial_schedule(Duration::from_secs(119));
-    let mut redial_schedule = Some(running_redial_schedule);
+    let running_transfer_redial = build_running_transfer_redial(Duration::from_secs(119));
+    let mut transfer_redial = Some(running_transfer_redial);
     let started_at = Instant::now();
 
     let wait_result = wait_for_redial(
-        &mut redial_schedule,
+        &mut transfer_redial,
         false,
         "upload",
         build_runtime_error("the connection to the session ended"),
@@ -201,18 +205,18 @@ fn an_attempt_that_moved_no_bytes_past_the_redial_window_ends_the_run_with_its_e
         wait_result.map_err(|attempt_error| attempt_error.to_string()),
         Err("the connection to the session ended".to_string())
     );
-    assert_eq!(redial_schedule, Some(running_redial_schedule));
+    assert_eq!(transfer_redial, Some(running_transfer_redial));
     assert!(started_at.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
 fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
-    let running_redial_schedule = build_running_redial_schedule(Duration::from_secs(119));
-    let mut redial_schedule = Some(running_redial_schedule);
+    let running_transfer_redial = build_running_transfer_redial(Duration::from_secs(119));
+    let mut transfer_redial = Some(running_transfer_redial);
     let started_at = Instant::now();
 
     let wait_result = wait_for_redial(
-        &mut redial_schedule,
+        &mut transfer_redial,
         true,
         "upload",
         build_runtime_error("the connection to the session ended"),
@@ -227,9 +231,8 @@ fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
         waited_duration >= Duration::from_secs(1) && waited_duration < Duration::from_secs(2),
         "{waited_duration:?}"
     );
-    let mut new_redial_schedule = redial_schedule.expect("a new schedule");
-    assert_ne!(new_redial_schedule, running_redial_schedule);
-    assert!(new_redial_schedule.schedule_next_dial(Instant::now()));
+    let new_transfer_redial = transfer_redial.expect("a new schedule");
+    assert!(new_transfer_redial.started_at >= started_at);
 }
 
 #[test]

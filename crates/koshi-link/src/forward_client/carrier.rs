@@ -20,6 +20,7 @@
 //! attempt that engaged the return. No call holds the listeners lock
 //! across a round trip to the router.
 
+use crate::error::CliError;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -55,6 +56,9 @@ pub const MAX_LINK_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Why the carrier could not start or restore one forward.
 #[derive(Debug)]
 pub enum CarrierForwardError {
+    /// The server admits no such connection with this secret, or runs another
+    /// release. The error names the cause and the step.
+    NotAdmitted(CliError),
     /// The dial was refused, with the server's refusal sentence.
     Refused(String),
     /// The dial itself failed.
@@ -86,8 +90,11 @@ impl CarrierForwardError {
             | CarrierForwardError::Dial(ForwardDialError::Refused { message }) => {
                 is_retryable_refusal(message)
             }
-            CarrierForwardError::Dial(
-                ForwardDialError::UnexpectedFrame | ForwardDialError::LinkNotDropped,
+            CarrierForwardError::NotAdmitted(_)
+            | CarrierForwardError::Dial(
+                ForwardDialError::NotAdmitted(_)
+                | ForwardDialError::UnexpectedFrame
+                | ForwardDialError::LinkNotDropped,
             )
             | CarrierForwardError::Start(
                 StartForwardError::BindRefused(_)
@@ -103,6 +110,9 @@ impl CarrierForwardError {
 impl std::fmt::Display for CarrierForwardError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CarrierForwardError::NotAdmitted(lasting_refusal) => {
+                write!(formatter, "{lasting_refusal}")
+            }
             CarrierForwardError::Refused(message) => write!(formatter, "{message}"),
             CarrierForwardError::Dial(dial_error) => write!(formatter, "{dial_error}"),
             CarrierForwardError::Start(start_error) => write!(formatter, "{start_error}"),
@@ -114,6 +124,7 @@ impl std::fmt::Display for CarrierForwardError {
 impl std::error::Error for CarrierForwardError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            CarrierForwardError::NotAdmitted(lasting_refusal) => Some(lasting_refusal),
             CarrierForwardError::Refused(_) => None,
             CarrierForwardError::Dial(dial_error) => Some(dial_error),
             CarrierForwardError::Start(start_error) => Some(start_error),
@@ -125,6 +136,9 @@ impl std::error::Error for CarrierForwardError {
 impl From<ForwardDialError> for CarrierForwardError {
     fn from(dial_error: ForwardDialError) -> CarrierForwardError {
         match dial_error {
+            ForwardDialError::NotAdmitted(lasting_refusal) => {
+                CarrierForwardError::NotAdmitted(lasting_refusal)
+            }
             ForwardDialError::Refused { message } => CarrierForwardError::Refused(message),
             other_dial_error => CarrierForwardError::Dial(other_dial_error),
         }
@@ -549,9 +563,6 @@ impl CarrierInner {
                 self.connect_fresh(credential)?;
                 Ok(RestoreOutcome::Restored)
             }
-            Err(ForwardDialError::Refused { message }) => {
-                Err(CarrierForwardError::Refused(message))
-            }
             Err(ForwardDialError::LinkNotDropped) => Ok(RestoreOutcome::AlreadyLive),
             Err(ForwardDialError::ConnectionClosed) => {
                 self.clear_connection();
@@ -559,7 +570,7 @@ impl CarrierInner {
                     ForwardDialError::ConnectionClosed,
                 ))
             }
-            Err(dial_error) => Err(CarrierForwardError::Dial(dial_error)),
+            Err(dial_error) => Err(CarrierForwardError::from(dial_error)),
         }
     }
 
@@ -673,6 +684,29 @@ fn map_control_error(control_error: ForwardControlError) -> CarrierForwardError 
         ForwardControlError::Closed => {
             CarrierForwardError::Dial(ForwardDialError::ConnectionClosed)
         }
+    }
+}
+
+/// Tells which loopback ports of this machine a carrier forwards, from any
+/// thread. It keeps no forward alive: once the carrier is gone, no port is
+/// forwarded.
+#[derive(Debug, Clone)]
+pub struct ForwardedPortReader {
+    /// The forwards of the carrier.
+    listeners: Weak<Mutex<ActiveForwardListeners>>,
+}
+
+impl ForwardedPortReader {
+    /// Whether `localhost:<port>` on this machine reaches a viewer-side forward
+    /// of the carrier.
+    #[must_use]
+    pub fn is_port_forwarded(&self, port: u16) -> bool {
+        self.listeners.upgrade().is_some_and(|listeners| {
+            listeners
+                .lock()
+                .unwrap_or_else(|poison_error| poison_error.into_inner())
+                .is_localhost_port_held(port)
+        })
     }
 }
 
@@ -834,6 +868,14 @@ impl AttachedForwardCarrier {
         Ok(registered)
     }
 
+    /// A reader of the loopback ports this carrier forwards.
+    #[must_use]
+    pub fn build_forwarded_port_reader(&self) -> ForwardedPortReader {
+        ForwardedPortReader {
+            listeners: Arc::downgrade(&self.inner.listeners),
+        }
+    }
+
     /// The bound listen ends of every viewer-side forward this carrier
     /// holds, registered or not.
     #[must_use]
@@ -853,11 +895,33 @@ impl AttachedForwardCarrier {
             .stop_viewer_listeners(listen_end)
     }
 
+    /// End every forward this carrier holds, in both directions, with no round
+    /// trip to the router. The sockets of the forwards and of their open
+    /// connections are closed when this returns, and the carrier can start new
+    /// forwards. Returns one item per forward: its record id on the current
+    /// connection, or `None` for a forward not registered on it.
+    /// [`close_forward`](Self::close_forward) ends the records on the router.
+    pub fn end_every_forward(&self) -> Vec<Option<u64>> {
+        let _operation_guard = self.inner.lock_operation();
+        self.inner.lock_listeners().end_every_forward()
+    }
+
     /// Note that the attach whose ticket this carrier presents lost its link.
     /// The watcher presents that ticket no second time until
     /// [`note_link_restored`](Self::note_link_restored).
     pub fn note_attach_link_lost(&self) {
         self.inner.slot.set_attach_link_up(false);
+    }
+
+    /// End the forward link at once, with no wait for its socket. The forwards
+    /// and their open connections stay for the next restore. Changes nothing
+    /// with no link.
+    pub fn drop_link(&self) {
+        if let Some(connection) = self.inner.holder.current_connection() {
+            connection
+                .get_engine()
+                .drop_link(connection.get_link_generation());
+        }
     }
 
     /// Restore the carrier after its attach link returned, presenting

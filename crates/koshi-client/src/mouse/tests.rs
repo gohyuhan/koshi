@@ -182,6 +182,8 @@ pub(crate) fn build_mouse_frame(
             typed_pane_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         committed_regions: CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0),
         viewer_chrome: ViewerChrome::default(),
@@ -2931,7 +2933,7 @@ fn a_press_on_an_unfocused_pane_only_focuses_it() {
         vec![MouseAction::Command(Box::new(Command::FocusPane(
             FocusPaneArgs {
                 focus_target: FocusTarget::Pane(other_pane_id),
-                client_id: Some(client.get_client_id()),
+                client_id: None,
             }
         )))],
         "the first click focuses and nothing else"
@@ -4048,7 +4050,7 @@ fn a_left_press_after_a_lost_release_ends_the_stale_selection_without_copying_it
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(&client, other_pane_id)]
+        vec![build_focus_pane_mouse_action(other_pane_id)]
     );
     assert_eq!(client.left_button_gesture, None);
     assert_eq!(
@@ -4102,7 +4104,7 @@ fn a_left_press_after_a_lost_release_ends_the_stale_border_drag() {
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(&client, resized_pane_id)]
+        vec![build_focus_pane_mouse_action(resized_pane_id)]
     );
     assert_eq!(
         client.handle_mouse(
@@ -5399,10 +5401,10 @@ pub(crate) fn find_drawn_floating_pane_top_left_cell(
 }
 
 /// The `FocusPane` a press sends for `pane_id`.
-fn build_focus_pane_mouse_action(client: &Client, pane_id: PaneId) -> MouseAction {
+fn build_focus_pane_mouse_action(pane_id: PaneId) -> MouseAction {
     MouseAction::Command(Box::new(Command::FocusPane(FocusPaneArgs {
         focus_target: FocusTarget::Pane(pane_id),
-        client_id: Some(client.get_client_id()),
+        client_id: None,
     })))
 }
 
@@ -5480,10 +5482,7 @@ fn a_press_on_an_unfocused_floating_panes_content_only_focuses_it() {
 
     assert_eq!(
         mouse_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
 }
 
@@ -5744,10 +5743,7 @@ fn dragging_a_floating_panes_handle_draws_it_locally_and_sends_one_move_on_relea
     );
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )],
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)],
         "the press focuses and raises the pane"
     );
     let drag_actions = client.handle_mouse(
@@ -6068,10 +6064,7 @@ fn a_press_hits_a_moved_floating_pane_where_the_painted_frame_still_draws_it() {
             &mouse_frame,
             advance_time_by_seconds(current_time, 3),
         ),
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
 
     // A paint draws the pane at (40, 4): screen (16, 10) shows the tiled pane.
@@ -6794,7 +6787,7 @@ fn a_left_press_after_a_lost_release_drops_the_stale_handle_drag_and_sends_no_mo
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(&client, tiled_pane_id)]
+        vec![build_focus_pane_mouse_action(tiled_pane_id)]
     );
     assert_eq!(find_floating_pane_move_draft(&client, &mouse_frame), None);
     assert_eq!(
@@ -6840,10 +6833,7 @@ fn a_pinned_floating_panes_handle_focuses_it_and_moves_nothing() {
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
     assert_eq!(drag_actions, Vec::new());
     assert_eq!(draft_while_dragging, None);
@@ -6958,10 +6948,7 @@ fn a_handle_press_while_a_sent_move_waits_only_focuses_and_keeps_the_sent_move_d
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
     assert_eq!(drag_actions, Vec::new());
     assert_eq!(draft_after_drag, moved_draft);
@@ -7060,10 +7047,7 @@ fn a_pinned_floating_pane_resizes_only_from_its_right_and_bottom_borders() {
         );
         assert_eq!(
             press_actions,
-            vec![build_focus_pane_mouse_action(
-                &client,
-                floating_slot_pane_id
-            )],
+            vec![build_focus_pane_mouse_action(floating_slot_pane_id)],
             "a border press focuses the pane the frame focuses too"
         );
         drag_actions
@@ -7157,10 +7141,7 @@ fn a_floating_panes_border_press_focuses_it_and_drags_any_side_when_unpinned() {
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
     assert_eq!(
         drag_actions,
@@ -7198,10 +7179,7 @@ fn a_floating_panes_corner_drag_resizes_both_of_its_borders() {
     );
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
     assert_eq!(
         client.left_button_gesture,
@@ -7578,10 +7556,7 @@ fn a_floating_panes_titlebar_focuses_it_also_when_the_painted_frame_focuses_it()
             &unfocused_mouse_frame,
             current_time
         ),
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
     assert_eq!(
         client.handle_mouse(
@@ -7589,10 +7564,7 @@ fn a_floating_panes_titlebar_focuses_it_also_when_the_painted_frame_focuses_it()
             &focused_mouse_frame,
             advance_time_by_seconds(current_time, 1)
         ),
-        vec![build_focus_pane_mouse_action(
-            &client,
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_mouse_action(floating_slot_pane_id)]
     );
 }
 
@@ -8054,10 +8026,7 @@ fn the_move_chooser_shows_both_handles_and_a_press_on_either_starts_a_drag() {
             &painted_mouse_frame,
             Instant::now(),
         ),
-        vec![build_focus_pane_action(
-            client.get_client_id(),
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_action(floating_slot_pane_id)]
     );
     assert_eq!(
         client.left_button_gesture,
@@ -8166,10 +8135,7 @@ fn a_pinned_floating_pane_shows_no_grab_handle_hover_and_a_press_on_its_handle_o
             &painted_mouse_frame,
             Instant::now(),
         ),
-        vec![build_focus_pane_action(
-            client.get_client_id(),
-            floating_slot_pane_id
-        )]
+        vec![build_focus_pane_action(floating_slot_pane_id)]
     );
     assert_eq!(client.left_button_gesture, None);
 }
@@ -8552,10 +8518,7 @@ fn floating_pane_move_mode_drags_any_unpinned_floating_pane_by_its_content() {
                 &mouse_frame,
                 current_time,
             ),
-            vec![build_focus_pane_mouse_action(
-                &client,
-                small_floating_slot_pane_id
-            )]
+            vec![build_focus_pane_mouse_action(small_floating_slot_pane_id)]
         );
         assert_eq!(
             client.pane_move_mode,
@@ -8689,7 +8652,7 @@ fn an_inner_border_of_a_pinned_floating_pane_drags_from_the_pane_that_does_not_t
 
     assert_eq!(
         press_actions,
-        vec![build_focus_pane_mouse_action(&client, htop_pane_id)]
+        vec![build_focus_pane_mouse_action(htop_pane_id)]
     );
     assert_eq!(
         drag_actions,
@@ -8724,7 +8687,7 @@ fn floating_pane_move_mode_drags_a_floating_pane_by_a_pane_that_does_not_take_th
             &mouse_frame,
             current_time,
         ),
-        vec![build_focus_pane_mouse_action(&client, htop_pane_id)]
+        vec![build_focus_pane_mouse_action(htop_pane_id)]
     );
     assert_eq!(
         client.handle_mouse(
@@ -8900,7 +8863,7 @@ fn a_press_in_floating_pane_move_mode_focuses_its_pane_also_when_the_painted_fra
                 &mouse_frame,
                 current_time,
             ),
-            vec![build_focus_pane_mouse_action(&client, expected_pane_id)]
+            vec![build_focus_pane_mouse_action(expected_pane_id)]
         );
         assert_eq!(
             client.handle_mouse(
@@ -9270,10 +9233,7 @@ fn a_split_under_the_resting_pointer_hovers_the_new_pane_that_a_press_focuses() 
             &split_frame,
             Instant::now()
         ),
-        vec![build_focus_pane_action(
-            client.get_client_id(),
-            second_pane_id
-        )]
+        vec![build_focus_pane_action(second_pane_id)]
     );
 }
 

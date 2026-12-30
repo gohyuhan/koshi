@@ -2,7 +2,9 @@
 //! a stop or a local close takes, and that their sockets are closed when
 //! the call returns.
 
-use koshi_test_support::tcp_port::find_unassigned_loopback_address;
+use std::net::SocketAddr;
+
+use koshi_test_support::tcp_port::{bind_released_address, find_unassigned_loopback_address};
 
 use super::*;
 
@@ -49,6 +51,11 @@ fn read_tcp_port(listen_end: &ForwardListenEnd) -> u16 {
     }
 }
 
+/// `127.0.0.1` with the port of a TCP listen end.
+fn read_loopback_address(listen_end: &ForwardListenEnd) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, read_tcp_port(listen_end)))
+}
+
 #[test]
 fn a_stopped_viewer_listener_frees_its_port_before_the_stop_returns() {
     let mut listeners = build_test_listeners();
@@ -56,14 +63,7 @@ fn a_stopped_viewer_listener_frees_its_port_before_the_stop_returns() {
 
     assert_eq!(listeners.stop_viewer_listeners(&bound_listen_end), vec![7]);
 
-    let rebound_listener =
-        std::net::TcpListener::bind(("127.0.0.1", read_tcp_port(&bound_listen_end)));
-    assert_eq!(
-        rebound_listener
-            .map(|_| ())
-            .map_err(|bind_error| bind_error.kind()),
-        Ok(())
-    );
+    bind_released_address(read_loopback_address(&bound_listen_end));
     assert_eq!(
         listeners.list_viewer_listen_ends(),
         Vec::<ForwardListenEnd>::new()
@@ -116,14 +116,7 @@ fn a_local_close_returns_the_spec_of_each_listener_it_stopped() {
         listeners.close_forward_local(7),
         vec![(ForwardDirection::ViewerListen, bound_listen_end.clone())]
     );
-    let rebound_listener =
-        std::net::TcpListener::bind(("127.0.0.1", read_tcp_port(&bound_listen_end)));
-    assert_eq!(
-        rebound_listener
-            .map(|_| ())
-            .map_err(|bind_error| bind_error.kind()),
-        Ok(())
-    );
+    bind_released_address(read_loopback_address(&bound_listen_end));
 }
 
 #[test]
@@ -135,13 +128,53 @@ fn closing_every_listener_frees_each_port_before_it_returns() {
     listeners.close_all_listeners();
 
     for listen_end in [first_listen_end, second_listen_end] {
-        let rebound_listener =
-            std::net::TcpListener::bind(("127.0.0.1", read_tcp_port(&listen_end)));
+        bind_released_address(read_loopback_address(&listen_end));
+    }
+}
+
+#[test]
+fn a_held_port_counts_only_on_an_address_that_localhost_reaches() {
+    for (bind_address, is_held) in [
+        (None, true),
+        (Some("*"), true),
+        (Some("localhost"), true),
+        (Some("127.0.0.1"), true),
+        (Some("::1"), true),
+        (Some("0.0.0.0"), true),
+        (Some("::"), true),
+        (Some("127.0.0.2"), false),
+        (Some("192.168.1.10"), false),
+        (Some("desk"), false),
+    ] {
+        let mut listeners = build_test_listeners();
+        for (forward_id, direction, port) in [
+            (7, ForwardDirection::ViewerListen, 5173),
+            (8, ForwardDirection::RouterListen, 8000),
+        ] {
+            listeners.insert_started_forward(
+                &RegisteredForward {
+                    forward_id,
+                    bound_listen_end: ForwardListenEnd::Tcp {
+                        bind_address: bind_address.map(str::to_string),
+                        port,
+                    },
+                },
+                direction,
+                ForwardConnectEnd::Tcp {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                },
+                None,
+                None,
+            );
+        }
+
         assert_eq!(
-            rebound_listener
-                .map(|_| ())
-                .map_err(|bind_error| bind_error.kind()),
-            Ok(())
+            listeners.is_localhost_port_held(5173),
+            is_held,
+            "{bind_address:?}"
         );
+        assert!(!listeners.is_localhost_port_held(8000), "{bind_address:?}");
+        assert!(!listeners.is_localhost_port_held(5174), "{bind_address:?}");
     }
 }

@@ -16,6 +16,7 @@ fn open_test_folder(data_directory: &Path) -> Arc<SessionFolder> {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: std::time::SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     Arc::new(SessionFolder::open(data_directory, &saved_server).expect("the folder opens"))
@@ -291,7 +292,7 @@ fn a_record_that_comes_late_is_read_past_the_read_timeout_of_the_socket() {
 fn the_mount_options_name_the_socket_and_let_the_system_decide_access() {
     assert_eq!(
         format_mount_options(Path::new("/run/koshi/desk.sock")),
-        "vers=3,proto=ticotsord,port=/run/koshi/desk.sock,mountport=/run/koshi/desk.sock,noac,\
+        "noexec,nosuid,nodev,vers=3,proto=ticotsord,port=/run/koshi/desk.sock,mountport=/run/koshi/desk.sock,noac,\
          locallocks,soft,intr,noacl,noopaque_auth,timeo=100,retrans=1,deadtimeout=60"
     );
 }

@@ -5,10 +5,13 @@
 //! names, what a client's key presses and resizes reach, what a client's
 //! mouse rounds do to its panes and what the one answer each round is given
 //! carries, what a detach leaves behind for the clients that stay and for the
-//! panes, what a dropped connection leaves behind, and what a frame this build
-//! cannot read costs the client that sent it.
+//! panes, what a dropped connection leaves behind, what a frame this build
+//! cannot read costs the client that sent it, and which of the inputs that a
+//! client sends again after a cut reach its pane.
 
 mod common;
+
+use std::time::{Duration, Instant};
 
 use common::{
     attach_test_client, count_attached_clients, create_right_split_pane, get_last_painted_frame,
@@ -26,6 +29,7 @@ use koshi_core::command::{
     FocusTarget, LockModeArgs, MoveFloatingPaneArgs, NewTabArgs, PanePlacementAnchor,
     PanePlacementTarget, TabTarget, TiledPlacementTarget,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::event::{Event, QuitCause, RejectReason};
 use koshi_core::geometry::{Direction, Point, Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
@@ -36,11 +40,12 @@ use koshi_core::notification::NotificationQueueOwner;
 use koshi_core::process::{ExitStatus, PtySize};
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::frame::PaintedFrame;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::placement::{
     PanePlacementPreview, PanePlacementPreviewTarget, PanePlacementSnapshot, PanePlacementSource,
 };
 use koshi_ipc::protocol::{
-    FiredAction, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, WireMouseAction,
+    ClientRequest, FiredAction, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, WireMouseAction,
 };
 use koshi_ipc::transport::Connection;
 use koshi_layout::mode::LayoutMode;
@@ -182,8 +187,9 @@ fn the_frame_that_shows_a_viewers_lock_names_the_lock_command_it_sent() {
                     attach_test_client(&mut viewer_connection, 2, TEST_VIEWPORT_SIZE).client_id;
                 let lock_command_id = CommandId::new();
                 viewer_connection
-                    .send(&IpcRequest {
+                    .send(&ClientRequest {
                         request_id: 3,
+                        typed_at: MachineUptime::read(),
                         request_kind: IpcRequestKind::SubmitCommand {
                             command_envelope: Box::new(CommandEnvelope::from_parts(
                                 lock_command_id,
@@ -258,7 +264,7 @@ fn nothing_in_the_request_can_raise_the_clients_authority() {
                                 "max_frames_per_second": 60,
                                 "painted_input_view": null,
                                 "is_viewer_local_input_mode_on": false,
-                                "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "should_show_system_notifications": false},
+                                "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false},
                                 "tier": "admin"
                             }
                         }
@@ -421,7 +427,7 @@ fn close_last_tab(
     request_id: u64,
 ) {
     let command = Command::CloseTab(CloseTabArgs {
-        tab_id: Some(tab_id),
+        tab_reference: Some(TabReference::TabId(tab_id)),
         should_force_close: true,
         should_kill_process_tree: false,
     });
@@ -665,8 +671,9 @@ fn a_frame_this_build_cannot_read_costs_one_request_not_the_stream() {
             // here decodes as a `SessionEvent`: nothing was written back for
             // the frame above.
             viewer_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 21,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::SubmitCommand {
                         command_envelope: Box::new(build_new_tab_envelope(session_id)),
                         fired_action: None,
@@ -1096,8 +1103,9 @@ fn an_attached_client_types_into_its_pane_and_resizes_the_tab_it_views() {
             // the resized frame is composed.
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Keyboard {
                         key_inputs: vec![build_key_input_for_chord(TYPED_KEY_CHORD)],
                         painted_input_pane_moved_by_others_count: 0,
@@ -1470,8 +1478,9 @@ fn a_refused_floating_pane_move_from_a_key_binding_is_rejected_to_its_viewer() {
             let (_, tiled_pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
             let move_command_id = CommandId::new();
             viewer_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 3,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::SubmitCommand {
                         command_envelope: Box::new(CommandEnvelope::from_parts(
                             move_command_id,
@@ -1824,8 +1833,9 @@ fn an_attached_client_forwards_a_mouse_press_into_its_pane() {
                 wait_for_mouse_tracking(&fake_pty_backend, pane_id, viewer_connection);
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![build_left_mouse_press_forward(
                         pane_id,
                     )]),
@@ -1863,8 +1873,9 @@ fn the_answer_to_a_round_that_reports_nothing_still_reaches_the_viewer() {
                 wait_for_mouse_tracking(&fake_pty_backend, pane_id, viewer_connection);
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![build_left_mouse_press_forward(
                         pane_id,
                     )]),
@@ -1902,8 +1913,9 @@ fn a_scroll_round_answers_with_the_pane_and_the_line_its_view_landed_on() {
             );
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Scroll {
                         pane_id,
                         is_scrolling_up: true,
@@ -1954,8 +1966,9 @@ fn a_border_move_round_answers_with_the_cells_it_applied() {
             create_right_split_pane(&mut caller_connection, session_id, pane_id, client_id, 3);
 
             viewer_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Resize {
                         pane_id,
                         border_side: Direction::Right,
@@ -2020,8 +2033,9 @@ fn one_round_runs_every_action_it_holds_and_is_answered_once() {
 
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![
                         WireMouseAction::Command(Box::new(Command::FocusPane(FocusPaneArgs {
                             focus_target: FocusTarget::Pane(pane_id),
@@ -2044,8 +2058,9 @@ fn one_round_runs_every_action_it_holds_and_is_answered_once() {
             // still be in flight.
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 5,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(Vec::new()),
                 })
                 .expect("send empty mouse round");
@@ -2122,8 +2137,9 @@ fn two_rounds_sent_back_to_back_are_answered_in_the_order_they_were_sent() {
             {
                 viewer_connection
                     .ipc_connection
-                    .send(&IpcRequest {
+                    .send(&ClientRequest {
                         request_id,
+                        typed_at: MachineUptime::read(),
                         request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Scroll {
                             pane_id,
                             is_scrolling_up: true,
@@ -2208,8 +2224,9 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
             );
             viewer_connection
                 .ipc_connection
-                .send(&IpcRequest {
+                .send(&ClientRequest {
                     request_id: 4,
+                    typed_at: MachineUptime::read(),
                     request_kind: IpcRequestKind::Mouse(vec![WireMouseAction::Scroll {
                         pane_id: root_pane_id,
                         is_scrolling_up: true,
@@ -2232,7 +2249,7 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
                 session_id,
                 Some(detached_client_id),
                 Command::FocusTab(FocusTabArgs {
-                    focus_target: TabTarget::Id(added_tab_id),
+                    focus_target: TabTarget::Tab(TabReference::TabId(added_tab_id)),
                     client_id: Some(detached_client_id),
                 }),
                 7,
@@ -2299,5 +2316,134 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
     assert_eq!(
         resumed_client.get_scroll_offset(root_pane_id),
         SCROLL_LINE_COUNT
+    );
+}
+
+/// Send request `request_id` with one plain press of `key_character`, typed at
+/// `typed_at`.
+fn send_typed_character(
+    viewer_connection: &mut Connection,
+    request_id: u64,
+    typed_at: Option<MachineUptime>,
+    key_character: char,
+) {
+    viewer_connection
+        .send(&ClientRequest {
+            request_id,
+            typed_at,
+            request_kind: IpcRequestKind::Keyboard {
+                key_inputs: vec![build_key_input_for_chord(KeyChord::from_parts(
+                    BindingModifierFlags::NONE,
+                    Key::Char(key_character),
+                ))],
+                painted_input_pane_moved_by_others_count: 0,
+            },
+        })
+        .expect("send the key press");
+}
+
+/// Wait up to 10 seconds until the writes to `pane_id` are `expected_text`, one
+/// byte each.
+fn wait_for_pane_text(fake_pty_backend: &FakePtyBackend, pane_id: PaneId, expected_text: &str) {
+    let expected_writes: Vec<Vec<u8>> = expected_text.bytes().map(|byte| vec![byte]).collect();
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pane_writes = fake_pty_backend
+            .list_pane_write_bytes(pane_id)
+            .expect("the pane was spawned");
+        if pane_writes == expected_writes {
+            return;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "the pane has {pane_writes:?}, not {expected_writes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn keys_sent_again_after_a_cut_reach_the_pane_once_and_a_refusal_drops_all_until_its_answer() {
+    let (_server, _fake_pty_backend, ()) = serve_test_session(
+        "input-once",
+        |runtime_directory, session_id, fake_pty_backend| {
+            let mut viewer_connection = open_session_connection(&runtime_directory, session_id);
+            let first_attach = attach_test_client(&mut viewer_connection, 2, TEST_VIEWPORT_SIZE);
+            assert_eq!(first_attach.last_taken_request_id, None);
+            let (_, pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
+            let mut caller_connection = open_session_connection(&runtime_directory, session_id);
+            submit_test_command(
+                &mut caller_connection,
+                session_id,
+                Command::FocusPane(FocusPaneArgs {
+                    focus_target: FocusTarget::Pane(pane_id),
+                    client_id: Some(first_attach.client_id),
+                }),
+                3,
+            );
+            send_typed_character(&mut viewer_connection, 4, MachineUptime::read(), 'a');
+            send_typed_character(&mut viewer_connection, 5, MachineUptime::read(), 'b');
+            wait_for_pane_text(&fake_pty_backend, pane_id, "ab");
+
+            // The link breaks before a frame names request 5.
+            drop(viewer_connection);
+            wait_for_client_count(&mut caller_connection, 0, 4);
+            let mut viewer_connection = open_session_connection(&runtime_directory, session_id);
+            let second_attach = send_test_attach(
+                &mut viewer_connection,
+                6,
+                TEST_VIEWPORT_SIZE,
+                None,
+                None,
+                first_attach.resume_token,
+            );
+            send_attach_answer_received(&mut viewer_connection, 7);
+            assert_eq!(second_attach.client_id, first_attach.client_id);
+            assert_eq!(second_attach.last_taken_request_id, Some(5));
+            send_typed_character(&mut viewer_connection, 5, MachineUptime::read(), 'b');
+            send_typed_character(&mut viewer_connection, 8, MachineUptime::read(), 'c');
+            wait_for_pane_text(&fake_pty_backend, pane_id, "abc");
+
+            // An input with no time is refused, and the one behind it is dropped.
+            send_typed_character(&mut viewer_connection, 9, None, 'x');
+            send_typed_character(&mut viewer_connection, 10, MachineUptime::read(), 'y');
+            let (mut viewer_connection, session_frames) = read_session_frames_until_painted_frame(
+                viewer_connection,
+                |received_painted_frame| {
+                    received_painted_frame
+                        .painted_frame
+                        .client_snapshot
+                        .input_refusal_count
+                        == 1
+                },
+            );
+            assert_eq!(
+                get_last_painted_frame(&session_frames)
+                    .painted_frame
+                    .client_snapshot
+                    .last_taken_request_id,
+                8
+            );
+            viewer_connection
+                .ipc_connection
+                .send(&IpcRequest {
+                    request_id: 11,
+                    request_kind: IpcRequestKind::AcceptInputAfterRefusal {
+                        input_refusal_count: 1,
+                    },
+                })
+                .expect("send the answer to the refusal");
+            send_typed_character(
+                &mut viewer_connection.ipc_connection,
+                12,
+                MachineUptime::read(),
+                'd',
+            );
+            wait_for_pane_text(&fake_pty_backend, pane_id, "abcd");
+            (
+                vec![caller_connection, viewer_connection.ipc_connection],
+                (),
+            )
+        },
     );
 }

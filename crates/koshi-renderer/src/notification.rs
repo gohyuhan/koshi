@@ -160,7 +160,8 @@ pub enum QuestionAnswer {
     AlwaysOpen,
     /// ` Deny`: refuse the open request.
     DenyOpen,
-    /// ` Allow once`: allow one viewer socket stream.
+    /// ` Allow once`: allow one viewer socket stream, one clipboard read or one
+    /// forward.
     AllowOnce,
     /// ` Always for <server>`: allow every viewer socket stream for this
     /// variable from the server.
@@ -169,6 +170,11 @@ pub enum QuestionAnswer {
     DenyShareSocket,
     /// ` Deny`: refuse the clipboard read request.
     DenyClipboardRead,
+    /// ` Always`: carry the forward, and every later forward that a pane of the
+    /// server asks for to the same target.
+    AlwaysAllowForwardTarget,
+    /// ` Deny`: refuse to carry the forward.
+    DenyForwardStart,
     /// ` Allow`: let the server of the attachment act on this machine.
     AllowRemoteActions,
     /// ` Deny`: keep the server of the attachment from acting on this
@@ -199,6 +205,9 @@ pub enum WaitingEditChoice {
     /// ` Keep it on this machine` or ` Keep`: save the edit in the download
     /// folder of this machine.
     KeepOnViewer,
+    /// ` Keep the file` or ` Keep`: send no deletion. The server's file stays, and
+    /// the folder shows it again.
+    KeepFile,
     /// ` Keep`: change nothing.
     Leave,
 }
@@ -214,7 +223,9 @@ impl WaitingEditChoice {
             WaitingEditChoice::Overwrite => " Mine",
             WaitingEditChoice::SaveCopy => " Both",
             WaitingEditChoice::CreateAgain => " Create",
-            WaitingEditChoice::KeepOnViewer | WaitingEditChoice::Leave => " Keep",
+            WaitingEditChoice::KeepOnViewer
+            | WaitingEditChoice::KeepFile
+            | WaitingEditChoice::Leave => " Keep",
         }
     }
 }
@@ -235,6 +246,8 @@ impl QuestionAnswer {
             QuestionAnswer::AlwaysShareSocket => " Always",
             QuestionAnswer::DenyShareSocket => " Deny",
             QuestionAnswer::DenyClipboardRead => " Deny",
+            QuestionAnswer::AlwaysAllowForwardTarget => " Always",
+            QuestionAnswer::DenyForwardStart => " Deny",
             QuestionAnswer::AllowRemoteActions => " Allow",
             QuestionAnswer::DenyRemoteActions => " Deny",
             QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
@@ -261,6 +274,11 @@ pub enum QuestionKind {
     },
     /// A clipboard read request.
     ClipboardRead,
+    /// A forward that a pane asks this viewer to carry.
+    ForwardStart,
+    /// A forward that a pane asks this viewer to carry to a TCP port, which
+    /// this viewer can allow from then on.
+    ForwardStartOrRememberTarget,
     /// Whether the server of the attachment may act on this machine.
     RemoteActions,
     /// What becomes of an edit that waits in the session folder.
@@ -314,11 +332,15 @@ impl QuestionKind {
     }
 
     /// The compact text of `question_answer`'s control for this question:
-    /// ` Yes` for the `AllowOnce` of a viewer socket request, and
-    /// [`QuestionAnswer::get_control_text`] for every other answer.
+    /// ` Yes` for the `AllowOnce` of a viewer socket request and of a forward
+    /// that offers `Always`, and [`QuestionAnswer::get_control_text`] for every
+    /// other answer.
     fn get_compact_answer_text(&self, question_answer: QuestionAnswer) -> &'static str {
         match (self, question_answer) {
-            (QuestionKind::ViewerSocket { .. }, QuestionAnswer::AllowOnce) => " Yes",
+            (
+                QuestionKind::ViewerSocket { .. } | QuestionKind::ForwardStartOrRememberTarget,
+                QuestionAnswer::AllowOnce,
+            ) => " Yes",
             _ => question_answer.get_control_text(),
         }
     }
@@ -328,10 +350,13 @@ impl QuestionKind {
     /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`. A viewer socket
     /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
     /// A clipboard read request offers `AllowOnce` and `DenyClipboardRead`.
+    /// A forward offers `AllowOnce` and `DenyForwardStart`, with
+    /// `AlwaysAllowForwardTarget` between them for
+    /// `ForwardStartOrRememberTarget`.
     /// `RemoteActions` offers `AllowRemoteActions` and `DenyRemoteActions`.
     /// `WaitingEdit` offers the choices that
-    /// `list_waiting_edit_answers` gives. The first answer accepts what the
-    /// question asks, and never deletes an edit.
+    /// `list_waiting_edit_answers` gives. The first answer never loses a file
+    /// or an edit.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
@@ -353,6 +378,14 @@ impl QuestionKind {
             QuestionKind::ClipboardRead => {
                 &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyClipboardRead]
             }
+            QuestionKind::ForwardStart => {
+                &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyForwardStart]
+            }
+            QuestionKind::ForwardStartOrRememberTarget => &[
+                QuestionAnswer::AllowOnce,
+                QuestionAnswer::AlwaysAllowForwardTarget,
+                QuestionAnswer::DenyForwardStart,
+            ],
             QuestionKind::RemoteActions => &[
                 QuestionAnswer::AllowRemoteActions,
                 QuestionAnswer::DenyRemoteActions,
@@ -364,17 +397,30 @@ impl QuestionKind {
     }
 
     /// The answer that refuses what the question asks: the last answer that
-    /// does not delete an edit. The question about an unreadable edit gives
-    /// `Leave`, which is also its first answer.
+    /// loses no file and no edit. It is the first answer too for the questions
+    /// about a changed file, a waiting deletion and an unreadable edit, whose
+    /// other answers each lose one.
     #[must_use]
     pub fn get_declining_answer(&self) -> Option<QuestionAnswer> {
         self.list_answers()
             .iter()
             .rev()
-            .find(|question_answer| {
-                **question_answer != QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard)
-            })
+            .find(|question_answer| !self.is_losing_answer(**question_answer))
             .copied()
+    }
+
+    /// Whether `question_answer` to this question deletes an edit, writes over
+    /// the server's changed file, or deletes the server's file.
+    fn is_losing_answer(&self, question_answer: QuestionAnswer) -> bool {
+        match question_answer {
+            QuestionAnswer::WaitingEdit(
+                WaitingEditChoice::Discard | WaitingEditChoice::Overwrite,
+            ) => true,
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Send) => {
+                *self == QuestionKind::WaitingEdit(WaitingEditQuestion::SendDeletion)
+            }
+            _ => false,
+        }
     }
 
     /// Each answer of `question_kind` with the column its control text
@@ -1132,6 +1178,7 @@ impl NotificationCenterEntry {
             | NotificationSubject::OpenRequest { .. }
             | NotificationSubject::ViewerSocketRequest { .. }
             | NotificationSubject::ClipboardReadRequest { .. }
+            | NotificationSubject::ForwardStartRequest { .. }
             | NotificationSubject::RemoteActionRequest
             | NotificationSubject::ClickedFile
             | NotificationSubject::WaitingEdit { .. } => {
@@ -2015,6 +2062,8 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 /// download offer, `OpenOrTrustScheme` for an open request that can trust its
 /// URL scheme, `Open` for every other open request and for a clicked file, `ViewerSocket` for a
 /// viewer socket request, `ClipboardRead` for a clipboard read request,
+/// `ForwardStartOrRememberTarget` for a forward whose target can be remembered,
+/// `ForwardStart` for every other forward,
 /// `RemoteActions` for the question whether the server may act on this
 /// machine, `WaitingEdit` for a waiting edit of the session folder, and `None`
 /// for an entry that asks nothing.
@@ -2037,6 +2086,14 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
             server_reference: server_reference.clone(),
         }),
         NotificationSubject::ClipboardReadRequest { .. } => Some(QuestionKind::ClipboardRead),
+        NotificationSubject::ForwardStartRequest {
+            can_remember_target: true,
+            ..
+        } => Some(QuestionKind::ForwardStartOrRememberTarget),
+        NotificationSubject::ForwardStartRequest {
+            can_remember_target: false,
+            ..
+        } => Some(QuestionKind::ForwardStart),
         NotificationSubject::RemoteActionRequest => Some(QuestionKind::RemoteActions),
         NotificationSubject::WaitingEdit {
             waiting_edit_question,
@@ -2056,10 +2113,14 @@ fn list_waiting_edit_answers(
             QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
             QuestionAnswer::WaitingEdit(WaitingEditChoice::Show),
         ],
+        WaitingEditQuestion::SendDeletion => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::KeepFile),
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::Send),
+        ],
         WaitingEditQuestion::ReplaceChangedFile { .. } => &[
+            QuestionAnswer::WaitingEdit(WaitingEditChoice::SaveCopy),
             QuestionAnswer::WaitingEdit(WaitingEditChoice::Overwrite),
             QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
-            QuestionAnswer::WaitingEdit(WaitingEditChoice::SaveCopy),
         ],
         WaitingEditQuestion::RestoreDeletedFile => &[
             QuestionAnswer::WaitingEdit(WaitingEditChoice::CreateAgain),
@@ -2100,9 +2161,13 @@ fn format_full_waiting_edit_choice_text(
             | WaitingEditQuestion::RestoreDeletedFile,
             WaitingEditChoice::Discard,
         ) => Cow::Borrowed(" Discard mine"),
+        (WaitingEditQuestion::SendDeletion, WaitingEditChoice::Send) => {
+            Cow::Borrowed(" Send the deletion")
+        }
         (_, WaitingEditChoice::Discard) => Cow::Borrowed(" Discard"),
         (_, WaitingEditChoice::CreateAgain) => Cow::Borrowed(" Create it again"),
         (_, WaitingEditChoice::KeepOnViewer) => Cow::Borrowed(" Keep it on this machine"),
+        (_, WaitingEditChoice::KeepFile) => Cow::Borrowed(" Keep the file"),
         (_, waiting_edit_choice) => Cow::Borrowed(waiting_edit_choice.get_compact_control_text()),
     }
 }

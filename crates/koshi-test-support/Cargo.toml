@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 koshi-core.workspace = true
+koshi-host.workspace = true
 koshi-ipc.workspace = true
 koshi-pty.workspace = true
 serde_json.workspace = true

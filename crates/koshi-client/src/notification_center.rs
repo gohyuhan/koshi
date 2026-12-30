@@ -39,7 +39,10 @@ use crate::mouse::{
 };
 use crate::notification_history::{format_waiting_questions_text, NotificationTakeError};
 use crate::notification_toast::ToastTiming;
-use crate::{Client, ClipboardReadAnswer, DownloadAnswer, ViewerOpenAnswer, ViewerSocketAnswer};
+use crate::{
+    Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, ViewerOpenAnswer,
+    ViewerSocketAnswer,
+};
 
 impl Client {
     /// Post `text` from koshi at `severity` `post_count` times in a row to
@@ -62,6 +65,29 @@ impl Client {
             created_at,
             should_show_toasts,
         );
+    }
+
+    /// Post `text` from koshi at `Info` to this viewer's own queue, arriving at
+    /// `created_at`, in the place of the entry `replaced_notification_id`
+    /// ([`NotificationHistory::post_replacing_core_entry`](crate::notification_history::NotificationHistory::post_replacing_core_entry)).
+    /// Returns the id of the posted entry. With `should_raise_toast`, it queues
+    /// a toast preview while toasts are on and the center is closed.
+    pub(crate) fn post_replacing_core_notification(
+        &mut self,
+        replaced_notification_id: Option<NotificationId>,
+        text: &str,
+        should_raise_toast: bool,
+        created_at: SystemTime,
+    ) -> NotificationId {
+        let should_show_toasts =
+            should_raise_toast && self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_replacing_core_entry(
+            replaced_notification_id,
+            NotificationSeverity::Info,
+            text,
+            created_at,
+            should_show_toasts,
+        )
     }
 
     /// Post `text` from koshi at `Info` to this viewer's own queue as the
@@ -266,9 +292,9 @@ impl Client {
     /// card selected next into view as `mouse_frame`, the frame this viewer
     /// last painted, lays out the center. Does nothing while the center is
     /// not open, selects no card, or selects a card about anything but a
-    /// download offer.
+    /// download offer. The center closes after the answer to its last question.
     ///
-    /// Example: the selected card asks `work sends report.pdf (2 MB) to
+    /// Example: the selected card asks `desk sends report.pdf (2 MB) to
     /// /home/user/Downloads`. `<CR>` queues `Save` for that offer, and the
     /// card goes.
     pub(crate) fn answer_selected_download(
@@ -286,8 +312,9 @@ impl Client {
 
     /// Give the first answer of the question the selected card of the open
     /// center asks ([`QuestionKind::list_answers`]) with `is_accepting`, and
-    /// [`QuestionKind::get_declining_answer`] otherwise. Neither deletes a
-    /// waiting edit. Then remove the card's entry, and bring the
+    /// [`QuestionKind::get_declining_answer`] otherwise. Neither loses a file
+    /// or a waiting edit. The center closes after the answer to its last
+    /// question. Then remove the card's entry, and bring the
     /// card selected next into view as `mouse_frame`, the frame this viewer
     /// last painted, lays out the center. Does nothing while the center is
     /// not open, selects no card, or selects a card that asks nothing.
@@ -492,13 +519,58 @@ impl Client {
         std::mem::take(&mut self.queued_clipboard_read_answers)
     }
 
+    /// Post `question_text`, the question about the forward start request
+    /// `forward_start_request_id`, arriving at `created_at`, with `Always` when
+    /// `can_remember_target`.
+    ///
+    /// Returns `false`, and posts that koshi could not ask
+    /// ([`post_unasked_question`](Self::post_unasked_question)), while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
+    pub(crate) fn post_forward_start_request_notification(
+        &mut self,
+        question_text: &str,
+        forward_start_request_id: u64,
+        can_remember_target: bool,
+        created_at: SystemTime,
+    ) -> bool {
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        let is_question_posted = self.notification_history.post_forward_start_request_entry(
+            question_text,
+            forward_start_request_id,
+            can_remember_target,
+            created_at,
+            should_show_toasts,
+        );
+        if !is_question_posted {
+            self.post_unasked_question(question_text, created_at);
+        }
+        is_question_posted
+    }
+
+    /// Remove the entry that asks about the forward start request
+    /// `forward_start_request_id`.
+    pub(crate) fn remove_forward_start_request_notification(
+        &mut self,
+        forward_start_request_id: u64,
+    ) {
+        self.notification_history
+            .remove_forward_start_request_entry(forward_start_request_id);
+    }
+
+    /// Take the forward answers queued since the last take, oldest first.
+    pub(crate) fn take_forward_start_answers(&mut self) -> Vec<(u64, ForwardStartAnswer)> {
+        std::mem::take(&mut self.queued_forward_start_answers)
+    }
+
     /// Post the question whether the server `server_reference` may act on
     /// this machine, arriving at `created_at`. The entry queues a toast
     /// preview while toasts are on and the center is closed.
     ///
     /// Example: `desk` posts `Let desk act on this machine? It can open links and
-    /// files, forward its ports, show notifications, and ask for your clipboard
-    /// and ssh agent. Change it later in koshi.kdl.`
+    /// files, forward its ports, and ask for your clipboard and ssh agent.
+    /// Change it later in koshi.kdl.`
     ///
     /// Returns `false`, and posts nothing, while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
@@ -511,8 +583,7 @@ impl Client {
     ) -> bool {
         let text = format!(
             "Let {server_reference} act on this machine? It can open links and files, forward its \
-             ports, show notifications, and ask for your clipboard and ssh agent. Change it later \
-             in koshi.kdl."
+             ports, and ask for your clipboard and ssh agent. Change it later in koshi.kdl."
         );
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         self.notification_history.post_remote_action_request_entry(
@@ -614,9 +685,10 @@ impl Client {
     /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer or say
     /// whether the clicked file opens, and
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
-    /// answer. `AllowOnce` queues a clipboard read answer for a clipboard read
-    /// entry, and a viewer socket answer otherwise. `DenyClipboardRead` queues
-    /// a clipboard read answer. `AllowRemoteActions` and `DenyRemoteActions`
+    /// answer. `AllowOnce` queues an answer of the entry's own kind: a clipboard
+    /// read, a viewer socket or a forward. `DenyClipboardRead` queues a
+    /// clipboard read answer. `AlwaysAllowForwardTarget` and
+    /// `DenyForwardStart` queue a forward answer. `AllowRemoteActions` and `DenyRemoteActions`
     /// answer whether the server may act on this machine. `WaitingEdit` queues
     /// an answer to a waiting edit. An answer that the entry's question does not
     /// offer does nothing.
@@ -638,18 +710,22 @@ impl Client {
             QuestionAnswer::AlwaysOpen => ViewerOpenAnswer::AlwaysOpen,
             QuestionAnswer::DenyOpen => ViewerOpenAnswer::Deny,
             QuestionAnswer::AllowOnce => {
-                if self
-                    .notification_history
-                    .find_entry_clipboard_read_request_id(notification_id)
-                    .is_some()
-                {
-                    self.answer_clipboard_read_entry(
-                        notification_id,
-                        ClipboardReadAnswer::AllowOnce,
-                    );
-                } else {
-                    self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
-                }
+                // Each of the three does nothing for an entry about anything
+                // else.
+                self.answer_clipboard_read_entry(notification_id, ClipboardReadAnswer::AllowOnce);
+                self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
+                self.answer_forward_start_entry(notification_id, ForwardStartAnswer::AllowOnce);
+                return;
+            }
+            QuestionAnswer::AlwaysAllowForwardTarget => {
+                self.answer_forward_start_entry(
+                    notification_id,
+                    ForwardStartAnswer::AlwaysAllowTarget,
+                );
+                return;
+            }
+            QuestionAnswer::DenyForwardStart => {
+                self.answer_forward_start_entry(notification_id, ForwardStartAnswer::Deny);
                 return;
             }
             QuestionAnswer::AlwaysShareSocket => {
@@ -689,8 +765,7 @@ impl Client {
         {
             self.answered_should_open_clicked_file =
                 Some(viewer_open_answer != ViewerOpenAnswer::Deny);
-            self.notification_history
-                .dismiss_merged_entry(notification_id);
+            self.remove_answered_question(notification_id);
             return;
         }
         let Some(open_on_viewer_request_id) = self
@@ -701,8 +776,18 @@ impl Client {
         };
         self.queued_viewer_open_answers
             .push((open_on_viewer_request_id, viewer_open_answer));
+        self.remove_answered_question(notification_id);
+    }
+
+    /// Remove the entry `notification_id`, whose question was answered. An open
+    /// center closes when no other entry asks a question
+    /// ([`close_notification_center`](Self::close_notification_center)).
+    fn remove_answered_question(&mut self, notification_id: NotificationId) {
         self.notification_history
             .dismiss_merged_entry(notification_id);
+        if !self.notification_history.has_question_entry() {
+            self.close_notification_center();
+        }
     }
 
     /// Record `can_server_act_on_viewer` as the answer to the question whether
@@ -722,8 +807,7 @@ impl Client {
             return;
         }
         self.answered_can_server_act_on_viewer = Some(can_server_act_on_viewer);
-        self.notification_history
-            .dismiss_merged_entry(notification_id);
+        self.remove_answered_question(notification_id);
     }
 
     /// Queue `waiting_edit_choice` for the waiting edit the entry
@@ -742,8 +826,7 @@ impl Client {
         };
         self.queued_waiting_edit_answers
             .push((entry_number, waiting_edit_choice));
-        self.notification_history
-            .dismiss_merged_entry(notification_id);
+        self.remove_answered_question(notification_id);
     }
 
     fn answer_clipboard_read_entry(
@@ -759,8 +842,26 @@ impl Client {
         };
         self.queued_clipboard_read_answers
             .push((clipboard_read_request_id, clipboard_read_answer));
-        self.notification_history
-            .dismiss_merged_entry(notification_id);
+        self.remove_answered_question(notification_id);
+    }
+
+    /// Queue `forward_start_answer` for the forward the entry
+    /// `notification_id` asks about, and remove the entry. Does nothing for an
+    /// entry about anything else.
+    fn answer_forward_start_entry(
+        &mut self,
+        notification_id: NotificationId,
+        forward_start_answer: ForwardStartAnswer,
+    ) {
+        let Some(forward_start_request_id) = self
+            .notification_history
+            .find_entry_forward_start_request_id(notification_id)
+        else {
+            return;
+        };
+        self.queued_forward_start_answers
+            .push((forward_start_request_id, forward_start_answer));
+        self.remove_answered_question(notification_id);
     }
 
     fn answer_viewer_socket_entry(
@@ -776,8 +877,7 @@ impl Client {
         };
         self.queued_viewer_socket_answers
             .push((viewer_socket_request_id, viewer_socket_answer));
-        self.notification_history
-            .dismiss_merged_entry(notification_id);
+        self.remove_answered_question(notification_id);
     }
 
     /// Queue `download_answer` for the download offer the entry
@@ -797,8 +897,7 @@ impl Client {
         };
         self.queued_download_answers
             .push((download_id, download_answer));
-        self.notification_history
-            .dismiss_merged_entry(notification_id);
+        self.remove_answered_question(notification_id);
     }
 
     /// The id of the card the open center selects, or `None` while the
@@ -1066,7 +1165,7 @@ impl Client {
         if self.floating_pane_tray.is_some() {
             self.close_floating_pane_tray();
         }
-        Some(vec![build_focus_pane_action(self.client_id, focus_pane_id)])
+        Some(vec![build_focus_pane_action(focus_pane_id)])
     }
 
     /// Answer `mouse_input` against `mouse_frame`, the frame this viewer last
@@ -1217,7 +1316,7 @@ impl Client {
                     return Vec::new();
                 };
                 self.close_notification_center();
-                return vec![build_focus_pane_action(self.client_id, focus_pane_id)];
+                return vec![build_focus_pane_action(focus_pane_id)];
             }
             None => {
                 self.notification_history

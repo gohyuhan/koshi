@@ -74,7 +74,10 @@
 //! on the server ends the stream once a socket write to the client takes no
 //! byte, or a socket read from the client gets no byte, for the frame's
 //! `link_timeout_ms`. A socket read before the client's first byte after the
-//! frame waits for the larger of that and 20 seconds.
+//! frame waits for the larger of that and 20 seconds. An `Attach` or an
+//! `OpenTransfer` that names no session the secret reaches gets one
+//! [`SessionNotReached`](crate::remote_wire::RemoteServerFrame::SessionNotReached)
+//! with the sessions the secret does reach, and the connection closes.
 //!
 //! One grant holds at most
 //! [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`](crate::remote_wire::MAX_LIVE_TRANSFER_CONNECTION_COUNT)
@@ -84,11 +87,16 @@
 //! [`TransferWaiting`](crate::remote_wire::RemoteServerFrame::TransferWaiting)
 //! before its `Welcome` or its `Bridged`, and waits until one of them ends.
 //!
+//! A command typed with `--remote` sends its Hello and one
+//! [`Request`](crate::remote_wire::RemoteClientFrame::Request) back to back. The
+//! server picks the session, runs the request and answers with one
+//! [`RequestAnswer`](crate::remote_wire::RemoteServerFrame::RequestAnswer).
+//!
 //! Every [`Refused`](crate::remote_wire::RemoteServerFrame::Refused) carries the
 //! same sentence,
 //! [`REMOTE_REFUSED`](crate::remote_wire::REMOTE_REFUSED), but five: a remote
-//! protocol range that does not overlap; an attach that arrives while the
-//! router is about to restart into a new build, which carries
+//! protocol range that does not overlap; an attach or a request that arrives
+//! while the router is about to restart into a new build, which carries
 //! [`ROUTER_RESTARTING_MESSAGE`](crate::router::ROUTER_RESTARTING_MESSAGE);
 //! an attach to a session the secret reaches that does not answer, which
 //! carries
@@ -99,19 +107,22 @@
 //! and a connection that the server could not check or serve, which carries
 //! [`CONNECTION_NOT_SERVED_MESSAGE`](crate::remote_wire::CONNECTION_NOT_SERVED_MESSAGE).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use koshi_core::ids::SessionId;
+use koshi_core::command::{CliExitCode, CommandResult, SessionEndReport};
+use koshi_core::command_target::{DetachTarget, SessionReference, SessionRequest, SessionTarget};
+use koshi_core::discovery::{ServerVersionReport, SessionOverview};
+use koshi_core::ids::{ClientId, PaneId, SessionId};
 
 use crate::error::IpcError;
 use crate::invite_code::InviteCode;
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::{CollectRefusal, InviteRefusal};
 use crate::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
-use crate::tls::{self, ReachedTlsStream};
+use crate::tls::{self, ReachedTlsStream, TlsReader};
 use crate::transfer::TransferStop;
 use crate::transport::{build_frame_halves, read_message, write_message, FrameReader, FrameWriter};
 
@@ -374,6 +385,12 @@ pub enum RemoteClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_timeout_ms: Option<u32>,
     },
+    /// Run one request of a command typed on the caller's machine. The server
+    /// picks the session it names, among the sessions the secret reaches, and
+    /// answers with one [`RequestAnswer`](RemoteServerFrame::RequestAnswer).
+    /// A caller may send it right after its Hello, before the `Welcome`
+    /// arrives.
+    Request(Box<RemoteRequest>),
     /// Attach to one session.
     Attach {
         /// Which session to attach to.
@@ -389,6 +406,131 @@ pub enum RemoteClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_timeout_ms: Option<u32>,
     },
+}
+
+/// What one command typed with `--remote` asks the server to do.
+///
+/// A secret of one session reaches that session alone: every other session of
+/// the machine is answered as one that does not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteRequest {
+    /// Run an action verb in the session `session_target` picks.
+    RunInSession {
+        /// The flags that choose the session.
+        session_target: SessionTarget,
+        /// The client that rides on the command's source, for a command that
+        /// carries no client of its own.
+        source_client_id: Option<ClientId>,
+        /// What the session runs.
+        session_request: SessionRequest,
+    },
+    /// List the TCP ports that the processes under a pane listen on.
+    ListPaneListeningPorts {
+        /// The session that holds the pane, or `None` to find it by the pane.
+        session_reference: Option<SessionReference>,
+        /// The pane.
+        pane_id: PaneId,
+    },
+    /// Describe the sessions a `--session` flag names, or every session for
+    /// `None`.
+    DescribeSessions {
+        /// The session to describe.
+        session_reference: Option<SessionReference>,
+    },
+    /// Detach clients of a session.
+    Detach {
+        /// The clients to detach.
+        detach_target: DetachTarget,
+    },
+    /// End a session with every process under it.
+    KillSession {
+        /// The session to end, or `None` for the only running session.
+        session_reference: Option<SessionReference>,
+    },
+    /// List the koshi build each koshi server of the machine runs.
+    ListServerVersions {
+        /// The session to ask, or `None` for the router and every session.
+        session_reference: Option<SessionReference>,
+    },
+}
+
+/// What the server answers to one [`RemoteRequest`] that ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteRequestAnswer {
+    /// The result of a `RunInSession` or a `Detach`: applied, or rejected by
+    /// the session.
+    CommandResult(CommandResult),
+    /// The ports of a `ListPaneListeningPorts`.
+    PaneListeningPorts {
+        /// The ports, as the session reports them.
+        ports: Vec<u16>,
+    },
+    /// The sessions of a `DescribeSessions`.
+    Sessions {
+        /// The sessions that answered, sorted by name and then by id.
+        session_overviews: Vec<SessionOverview>,
+        /// How many running sessions did not answer.
+        unasked_session_count: usize,
+        /// How many paths the listing of sessions could not read.
+        unread_path_count: usize,
+    },
+    /// How a `KillSession` ended the session.
+    SessionEnded(SessionEndReport),
+    /// The builds of a `ListServerVersions`.
+    ServerVersions(ServerVersionReport),
+}
+
+impl RemoteRequest {
+    /// Whether this request changes nothing on the server: it lists or describes.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            RemoteRequest::ListPaneListeningPorts { .. }
+            | RemoteRequest::DescribeSessions { .. }
+            | RemoteRequest::ListServerVersions { .. } => true,
+            RemoteRequest::RunInSession { .. }
+            | RemoteRequest::Detach { .. }
+            | RemoteRequest::KillSession { .. } => false,
+        }
+    }
+}
+
+impl RemoteRequestAnswer {
+    /// The name of this answer's variant, such as `CommandResult`.
+    #[must_use]
+    pub fn get_wire_name(&self) -> &'static str {
+        match self {
+            RemoteRequestAnswer::CommandResult(_) => "CommandResult",
+            RemoteRequestAnswer::PaneListeningPorts { .. } => "PaneListeningPorts",
+            RemoteRequestAnswer::Sessions { .. } => "Sessions",
+            RemoteRequestAnswer::SessionEnded(_) => "SessionEnded",
+            RemoteRequestAnswer::ServerVersions(_) => "ServerVersions",
+        }
+    }
+}
+
+/// The sessions that the secret of one connection reaches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSessionListing {
+    /// The sessions, in name then session id order.
+    pub session_rows: Vec<RemoteSessionRow>,
+    /// Whether the secret reaches every session of the user who gave it.
+    /// `false` for a secret of one session.
+    pub has_whole_machine_grant: bool,
+    /// How many sessions the secret reaches run and have not said their name,
+    /// so `session_rows` leaves them out. On a `SessionNotReached` that
+    /// answers a session id, only the session with that id counts.
+    pub unanswered_session_count: usize,
+}
+
+/// Why one [`RemoteRequest`] did not run, or gave no result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRequestFailure {
+    /// The code the command exits with.
+    pub exit_code: CliExitCode,
+    /// The failure, as the same command typed on the server prints it after
+    /// `koshi: `.
+    pub message: String,
 }
 
 /// What admits a forward connection.
@@ -455,6 +597,11 @@ pub enum RemoteServerFrame {
         /// The remote protocol version both ends settled on: the highest they
         /// both speak.
         remote_protocol_version: u32,
+        /// How long the grant that admitted this connection still works, or
+        /// `None` for a grant with no end. A revoke can end the grant before
+        /// it.
+        #[serde(deserialize_with = "Option::deserialize")]
+        access_term: Option<AccessTerm>,
     },
     /// The stream is not open, or the frame is not served.
     Refused {
@@ -481,12 +628,14 @@ pub enum RemoteServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_remote_protocol_versions: Option<(u32, u32)>,
     },
-    /// Answers [`RemoteClientFrame::List`]: one row per session this secret
-    /// reaches.
-    Sessions {
-        /// The sessions, in name then session id order.
-        session_rows: Vec<RemoteSessionRow>,
-    },
+    /// Answers [`RemoteClientFrame::List`]: the sessions this secret reaches.
+    Sessions(RemoteSessionListing),
+    /// Answers an admitted [`RemoteClientFrame::Attach`] or
+    /// [`RemoteClientFrame::OpenTransfer`] whose selector names no session
+    /// this secret reaches: the sessions it does reach. A session that runs
+    /// outside the grant gets the same answer as one that does not run. The
+    /// connection closes after it.
+    SessionNotReached(RemoteSessionListing),
     /// Sent once after an admitted [`RemoteClientFrame::Attach`] or
     /// [`RemoteClientFrame::OpenTransfer`] reached its session, right before
     /// the session's own frames.
@@ -548,6 +697,14 @@ pub enum RemoteServerFrame {
         /// Why.
         collect_refusal: CollectRefusal,
     },
+    /// Answers one [`RemoteClientFrame::Request`].
+    RequestAnswer {
+        /// One line for each session that did not answer and each part of a
+        /// listing that was not asked, in the order found.
+        gap_notes: Vec<String>,
+        /// The answer, or why there is none.
+        request_result: Result<Box<RemoteRequestAnswer>, RemoteRequestFailure>,
+    },
     /// Sent once to a transfer connection that arrived while its grant already
     /// held [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] transfer connections,
     /// before the `Welcome` that answers a `TransferHello` or the `Bridged`
@@ -558,6 +715,28 @@ pub enum RemoteServerFrame {
         /// How many transfer connections the grant holds: `4`.
         live_transfer_connection_count: u32,
     },
+}
+
+impl RemoteServerFrame {
+    /// The name of this frame's variant, such as `Welcome`.
+    #[must_use]
+    pub fn get_wire_name(&self) -> &'static str {
+        match self {
+            RemoteServerFrame::Welcome { .. } => "Welcome",
+            RemoteServerFrame::Refused { .. } => "Refused",
+            RemoteServerFrame::Sessions(_) => "Sessions",
+            RemoteServerFrame::SessionNotReached(_) => "SessionNotReached",
+            RemoteServerFrame::Bridged { .. } => "Bridged",
+            RemoteServerFrame::ForwardAdmitted { .. } => "ForwardAdmitted",
+            RemoteServerFrame::FileServiceAdmitted { .. } => "FileServiceAdmitted",
+            RemoteServerFrame::InviteRedeemed { .. } => "InviteRedeemed",
+            RemoteServerFrame::InviteRefused { .. } => "InviteRefused",
+            RemoteServerFrame::InviteCollected { .. } => "InviteCollected",
+            RemoteServerFrame::CollectRefused { .. } => "CollectRefused",
+            RemoteServerFrame::RequestAnswer { .. } => "RequestAnswer",
+            RemoteServerFrame::TransferWaiting { .. } => "TransferWaiting",
+        }
+    }
 }
 
 /// An open connection to a server, with the one frame the server answered the
@@ -572,6 +751,27 @@ pub struct OpenedRemoteConnection {
     pub opening_answer: RemoteServerFrame,
     /// The address the connection reached, one of the addresses dialled.
     pub reached_address: String,
+    /// The address of this machine that the connection leaves from.
+    pub local_address: SocketAddr,
+}
+
+/// The address of this machine that the connection of `tls_reader` to
+/// `reached_address` leaves from.
+///
+/// # Errors
+/// [`IpcError::Transport`] naming `reached_address` when the system gives no
+/// address.
+fn read_local_address(
+    tls_reader: &TlsReader,
+    reached_address: &str,
+) -> Result<SocketAddr, IpcError> {
+    tls_reader
+        .get_local_address()
+        .map_err(|socket_error| IpcError::Transport {
+            error_detail: format!(
+                "the socket to {reached_address} did not give its address: {socket_error}"
+            ),
+        })
 }
 
 /// Open a TLS stream to the first of `server_addresses` that presents the
@@ -614,8 +814,8 @@ pub struct OpenedRemoteConnection {
 /// fails for another reason, and
 /// [`IpcError::CertificateMismatch`] when the presented certificate does not
 /// have `expected_certificate_fingerprint`. [`IpcError::Transport`] naming what failed
-/// for the lookup, the stream split, the handle on the socket, and a Hello or
-/// answer that ran out of time. [`IpcError::Disconnected`] when the server hung up,
+/// for the lookup, the stream split, the handle on the socket, the local
+/// address, and a Hello or answer that ran out of time. [`IpcError::Disconnected`] when the server hung up,
 /// [`IpcError::FrameTooLarge`] when its answer's length prefix is past
 /// [`MAX_FRAME_BYTE_COUNT`](crate::transport::MAX_FRAME_BYTE_COUNT), and
 /// [`IpcError::MalformedFrame`] when its answer does not decode.
@@ -623,6 +823,37 @@ pub fn open_remote_connection(
     server_addresses: &[String],
     expected_certificate_fingerprint: &str,
     hello_frame: &RemoteClientFrame,
+    connection_timeout: Duration,
+    reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
+    report_tls_handshake_done: impl FnOnce(),
+) -> Result<OpenedRemoteConnection, IpcError> {
+    open_remote_connection_with_request(
+        server_addresses,
+        expected_certificate_fingerprint,
+        hello_frame,
+        None,
+        connection_timeout,
+        reply_timeout,
+        transfer_stop,
+        report_tls_handshake_done,
+    )
+}
+
+/// Open a connection as [`open_remote_connection`] does, and write
+/// `request_frame`, when given, right after `hello_frame`. The server reads it
+/// once it admitted the Hello, and its answer comes after `opening_answer`.
+///
+/// # Errors
+/// What [`open_remote_connection`] gives, and with a `request_frame`,
+/// [`IpcError::RequestUnanswered`] for a failure from the write of that frame
+/// to the read of `opening_answer`: the request may have run.
+#[allow(clippy::too_many_arguments)]
+pub fn open_remote_connection_with_request(
+    server_addresses: &[String],
+    expected_certificate_fingerprint: &str,
+    hello_frame: &RemoteClientFrame,
+    request_frame: Option<&RemoteClientFrame>,
     connection_timeout: Duration,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
@@ -649,9 +880,17 @@ pub fn open_remote_connection(
                 })?;
         transfer_stop.register_attempt_socket(attempt_socket);
     }
+    let local_address = read_local_address(&tls_reader, &reached_address)?;
     report_tls_handshake_done();
     write_message(&mut tls_writer, hello_frame)?;
-    let opening_answer = read_message::<RemoteServerFrame>(&mut tls_reader, false)?;
+    let opening_answer = match request_frame {
+        None => read_message::<RemoteServerFrame>(&mut tls_reader, false)?,
+        Some(request_frame) => write_message(&mut tls_writer, request_frame)
+            .and_then(|_| read_message::<RemoteServerFrame>(&mut tls_reader, false))
+            .map_err(|request_failure| IpcError::RequestUnanswered {
+                request_failure: Box::new(request_failure),
+            })?,
+    };
     let reply_deadline = reply_timeout.map(|reply_timeout| Instant::now() + reply_timeout);
     tls_reader.set_deadline(reply_deadline);
     tls_writer.set_deadline(reply_deadline);
@@ -662,6 +901,7 @@ pub fn open_remote_connection(
         frame_writer,
         opening_answer,
         reached_address,
+        local_address,
     })
 }
 
@@ -728,14 +968,7 @@ pub fn request_invite_collect(
         expected_certificate_fingerprint,
         connection_timeout,
     )?;
-    let local_address = tls_reader
-        .try_clone_socket()
-        .and_then(|socket| socket.local_addr())
-        .map_err(|socket_error| IpcError::Transport {
-            error_detail: format!(
-                "the socket to {reached_address} did not give its address: {socket_error}"
-            ),
-        })?;
+    let local_address = read_local_address(&tls_reader, &reached_address)?;
     if !local_ip_addresses.contains(&local_address.ip().to_canonical()) {
         return Err(InviteCollectError::NotOverTailscale { reached_address });
     }
@@ -753,6 +986,22 @@ pub fn request_invite_collect(
         reached_address,
         certificate_fingerprint,
     })
+}
+
+/// How long a grant with an end still works, as the machine that made the
+/// grant counts it.
+///
+/// Both numbers are lengths, so the clocks of the two machines do not matter.
+///
+/// Example: a grant of 24 hours, 23 hours after it was made, has
+/// `time_left_ms` 3 600 000 and `lifetime_ms` 86 400 000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessTerm {
+    /// The milliseconds until the grant ends, counted from the moment the
+    /// server admitted the connection.
+    pub time_left_ms: u64,
+    /// The milliseconds from the moment the grant was made to its end.
+    pub lifetime_ms: u64,
 }
 
 /// One session as a remote client may see it.

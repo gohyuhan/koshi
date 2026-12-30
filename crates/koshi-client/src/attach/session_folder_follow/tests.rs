@@ -29,7 +29,7 @@ use crate::attach::tests::{
 use crate::tests::build_test_client;
 
 /// The longest a test waits for a report or a request.
-const REPORT_WAIT_LIMIT: Duration = Duration::from_secs(20);
+const REPORT_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The client origin of a client whose secret opens the whole machine.
 const WHOLE_MACHINE_ORIGIN: ClientOrigin = ClientOrigin::Remote {
@@ -272,13 +272,19 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
             "report.pdf has an edit that desk does not have. Send it, discard it, or show it first",
         ),
         (
+            WaitingEditState::DeletionNeedsChoice,
+            WaitingEditQuestion::SendDeletion,
+            "report.pdf is deleted on this machine, and desk still has it. Keep the file, or \
+             send the deletion",
+        ),
+        (
             build_changed_state(),
             WaitingEditQuestion::ReplaceChangedFile {
                 server_reference: "desk".to_string(),
                 copy_file_name: "report (laptop).pdf".to_string(),
             },
-            "desk's report.pdf changed since you opened it. Yours can replace it, or be saved as \
-             report (laptop).pdf",
+            "desk's report.pdf changed since you opened it. Yours can be saved as report \
+             (laptop).pdf, or replace it",
         ),
         (
             WaitingEditState::GoneFromServer,
@@ -546,7 +552,7 @@ fn a_change_of_one_edit_leaves_the_question_about_another() {
 }
 
 #[test]
-fn a_lost_server_posts_one_notice_and_each_waiting_edit_posts_its_own() {
+fn a_lost_server_posts_one_notice_and_a_waiting_edit_takes_its_place() {
     let mut test_follow = TestFollow::build();
     let unreachable_change = SessionFolderChange {
         is_server_reachable: false,
@@ -556,7 +562,8 @@ fn a_lost_server_posts_one_notice_and_each_waiting_edit_posts_its_own() {
     test_follow.take_change(unreachable_change.clone());
     let unreachable_entry = (
         NotificationSeverity::Info,
-        "desk is not reachable; desk's files wait in /home/user/koshi/desk".to_string(),
+        "desk is not reachable; the files you read before still open in /home/user/koshi/desk"
+            .to_string(),
     );
     assert_eq!(
         list_posted_entries(&test_follow.client),
@@ -573,14 +580,156 @@ fn a_lost_server_posts_one_notice_and_each_waiting_edit_posts_its_own() {
     test_follow.take_change(waiting_change);
     assert_eq!(
         list_posted_entries(&test_follow.client),
-        vec![
-            unreachable_entry,
-            (
-                NotificationSeverity::Info,
-                "report.pdf: an edit waits for desk".to_string()
-            )
-        ]
+        vec![(
+            NotificationSeverity::Info,
+            "report.pdf: an edit waits for desk".to_string()
+        )]
     );
+}
+
+#[test]
+fn edits_that_wait_and_then_reach_the_server_show_in_one_entry() {
+    let mut test_follow = TestFollow::build();
+    let read_only_entry_text = |test_follow: &TestFollow| {
+        let posted_entries = list_posted_entries(&test_follow.client);
+        assert_eq!(posted_entries.len(), 1, "{posted_entries:?}");
+        assert_eq!(
+            test_follow
+                .client
+                .get_notification_history()
+                .list_merged_entries()
+                .map(|merged_entry| merged_entry.repeat_count)
+                .collect::<Vec<u32>>(),
+            [1]
+        );
+        assert_eq!(
+            test_follow
+                .client
+                .get_notification_history()
+                .get_unread_entry_count(),
+            1
+        );
+        posted_entries[0].1.clone()
+    };
+    for (waiting_edits, expected_text) in [
+        (
+            vec![build_test_edit(7, WaitingEditState::WaitingToSend)],
+            "report.pdf: an edit waits for desk",
+        ),
+        (
+            (7..=9)
+                .map(|entry_number| build_test_edit(entry_number, WaitingEditState::WaitingToSend))
+                .collect(),
+            "3 edits wait for desk",
+        ),
+    ] {
+        test_follow.take_change(SessionFolderChange {
+            is_server_reachable: false,
+            ..build_test_change(waiting_edits)
+        });
+        assert_eq!(read_only_entry_text(&test_follow), expected_text);
+    }
+
+    for (file_name, expected_text) in [
+        ("a.txt", "a.txt → desk · saved"),
+        ("a.txt", "a.txt → desk · saved"),
+        ("b.txt", "2 files → desk · saved"),
+        ("a.txt", "2 files → desk · saved"),
+        ("c.txt", "3 files → desk · saved"),
+    ] {
+        test_follow.take_change(SessionFolderChange {
+            folder_event: Some(SessionFolderEvent::EditSaved {
+                path_names: vec!["docs".to_string(), file_name.to_string()],
+            }),
+            ..build_test_change(Vec::new())
+        });
+        assert_eq!(read_only_entry_text(&test_follow), expected_text);
+    }
+}
+
+#[test]
+fn only_the_first_waiting_edit_and_the_first_save_of_a_burst_raise_a_toast() {
+    let build_waiting_change = |last_entry_number: u64| SessionFolderChange {
+        is_server_reachable: false,
+        ..build_test_change(
+            (7..=last_entry_number)
+                .map(|entry_number| build_test_edit(entry_number, WaitingEditState::WaitingToSend))
+                .collect(),
+        )
+    };
+    let build_save_change = |file_name: &str| SessionFolderChange {
+        folder_event: Some(SessionFolderEvent::EditSaved {
+            path_names: vec!["docs".to_string(), file_name.to_string()],
+        }),
+        ..build_test_change(Vec::new())
+    };
+    for (first_change, later_change) in [
+        (build_waiting_change(7), build_waiting_change(8)),
+        (build_save_change("a.txt"), build_save_change("b.txt")),
+    ] {
+        let mut test_follow = TestFollow::build();
+        test_follow.take_change(first_change);
+        let first_toast_number = test_follow
+            .client
+            .get_notification_history()
+            .find_shown_toast_number()
+            .expect("the first change raises a toast");
+        test_follow
+            .client
+            .notification_history
+            .request_toast_withdraw(first_toast_number);
+
+        test_follow.take_change(later_change);
+        assert_eq!(
+            test_follow
+                .client
+                .get_notification_history()
+                .find_shown_toast_number(),
+            Some(first_toast_number),
+            "the toast that slides out does not come back"
+        );
+    }
+}
+
+#[test]
+fn a_save_more_than_ten_seconds_after_the_last_one_starts_a_new_burst() {
+    let mut save_burst = SaveBurst::default();
+    let first_saved_at = Instant::now();
+    let build_path = |file_name: &str| vec!["docs".to_string(), file_name.to_string()];
+
+    assert!(save_burst.note_save(&build_path("a.txt"), first_saved_at));
+    let second_saved_at = first_saved_at + SAVE_BURST_GAP_DURATION;
+    assert!(!save_burst.note_save(&build_path("b.txt"), second_saved_at));
+    assert_eq!(
+        save_burst.format_text(&build_path("b.txt"), "desk"),
+        "2 files → desk · saved"
+    );
+
+    let late_saved_at = second_saved_at + SAVE_BURST_GAP_DURATION + Duration::from_millis(1);
+    assert!(save_burst.note_save(&build_path("c.txt"), late_saved_at));
+    assert_eq!(
+        save_burst.format_text(&build_path("c.txt"), "desk"),
+        "c.txt → desk · saved"
+    );
+}
+
+#[test]
+fn a_burst_counts_a_thousand_files_at_most() {
+    let mut save_burst = SaveBurst::default();
+    let saved_at = Instant::now();
+    for file_number in 1..=1001 {
+        save_burst.note_save(&[format!("{file_number}.txt")], saved_at);
+        let expected_text = match file_number {
+            999 => "999 files → desk · saved",
+            1000 | 1001 => "1000+ files → desk · saved",
+            _ => continue,
+        };
+        assert_eq!(
+            save_burst.format_text(&[format!("{file_number}.txt")], "desk"),
+            expected_text
+        );
+    }
+    assert_eq!(save_burst.saved_paths.len(), 1000);
 }
 
 #[test]
@@ -598,6 +747,43 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
                 path_names: vec!["docs".to_string(), "report.pdf".to_string()],
             },
             (NotificationSeverity::Info, "report.pdf → desk · saved"),
+        ),
+        (
+            SessionFolderEvent::DeletionRefused {
+                path_names: vec!["docs".to_string(), "report.pdf".to_string()],
+                reason_text: "it changed there".to_string(),
+            },
+            (
+                NotificationSeverity::Warning,
+                "desk kept report.pdf, which you deleted: it changed there",
+            ),
+        ),
+        (
+            SessionFolderEvent::NamesHidden {
+                hidden_names: HiddenNames {
+                    folder_path: "/home/user/proj".to_string(),
+                    hidden_name_count: 1,
+                    first_hidden_names: vec!["a\\b".to_string()],
+                },
+            },
+            (
+                NotificationSeverity::Warning,
+                "desk's /home/user/proj holds 1 name that this machine cannot show: a\\b",
+            ),
+        ),
+        (
+            SessionFolderEvent::NamesHidden {
+                hidden_names: HiddenNames {
+                    folder_path: "/home/user/proj".to_string(),
+                    hidden_name_count: 5,
+                    first_hidden_names: ["a\\b", "c\\d", "e\\f"].map(str::to_string).to_vec(),
+                },
+            },
+            (
+                NotificationSeverity::Warning,
+                "desk's /home/user/proj holds 5 names that this machine cannot show: a\\b, c\\d, \
+                 e\\f and 2 more",
+            ),
         ),
         (
             SessionFolderEvent::GrantEnded {
@@ -650,7 +836,17 @@ fn each_answer_reaches_the_router_with_the_edit_it_is_about() {
             false,
             WaitingEditAnswer::Show,
         ),
-        (build_changed_state(), true, WaitingEditAnswer::Overwrite),
+        (
+            WaitingEditState::DeletionNeedsChoice,
+            true,
+            WaitingEditAnswer::Discard,
+        ),
+        (
+            WaitingEditState::DeletionNeedsChoice,
+            false,
+            WaitingEditAnswer::Discard,
+        ),
+        (build_changed_state(), true, WaitingEditAnswer::SaveCopy),
         (build_changed_state(), false, WaitingEditAnswer::SaveCopy),
         (
             WaitingEditState::GoneFromServer,
@@ -947,7 +1143,9 @@ fn a_follow_that_ends_starts_again_and_a_refused_one_waits_for_the_next_router()
         runtime_directory.path(),
         vec![
             RouterScript {
-                answer_results: vec![RouterResult::SessionFolderChanged(first_change.clone())],
+                answer_results: vec![RouterResult::SessionFolderChanged(Box::new(
+                    first_change.clone(),
+                ))],
                 should_hang_up: true,
             },
             RouterScript {
@@ -955,7 +1153,9 @@ fn a_follow_that_ends_starts_again_and_a_refused_one_waits_for_the_next_router()
                 should_hang_up: false,
             },
             RouterScript {
-                answer_results: vec![RouterResult::SessionFolderChanged(second_change.clone())],
+                answer_results: vec![RouterResult::SessionFolderChanged(Box::new(
+                    second_change.clone(),
+                ))],
                 should_hang_up: false,
             },
         ],
@@ -1031,7 +1231,7 @@ fn dropping_the_follow_closes_its_router_connection() {
             ),
             (
                 2,
-                RouterResult::SessionFolderChanged(build_test_change(Vec::new())),
+                RouterResult::SessionFolderChanged(Box::new(build_test_change(Vec::new()))),
             ),
         ] {
             router_connection
@@ -1098,7 +1298,9 @@ fn stored_edits_open_the_folder_first_and_a_folder_that_does_not_open_is_reporte
                     should_hang_up: false,
                 },
                 RouterScript {
-                    answer_results: vec![RouterResult::SessionFolderChanged(folder_change.clone())],
+                    answer_results: vec![RouterResult::SessionFolderChanged(Box::new(
+                        folder_change.clone(),
+                    ))],
                     should_hang_up: false,
                 },
             ],

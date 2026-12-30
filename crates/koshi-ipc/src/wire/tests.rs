@@ -775,6 +775,7 @@ fn sample_events() -> Vec<SessionEvent> {
             dropped_command_rejection_count: 0,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -791,6 +792,7 @@ fn sample_events() -> Vec<SessionEvent> {
             pane_id: PaneId::new(),
             clipboard_targets: String::new(),
             copied_bytes: Vec::new(),
+            is_program_copy: true,
         },
         SessionEvent::ClipboardCopyPart {
             copied_bytes: Vec::new(),
@@ -806,7 +808,10 @@ fn sample_events() -> Vec<SessionEvent> {
             help: None,
         },
         SessionEvent::Pong,
-        SessionEvent::RoundTripAnswer { request_id: 9 },
+        SessionEvent::RoundTripAnswer {
+            request_id: 9,
+            session_uptime: None,
+        },
         SessionEvent::PaneLinkFound {
             request_id: 10,
             pane_link: crate::protocol::PaneLink::Uri {
@@ -833,6 +838,7 @@ fn sample_events() -> Vec<SessionEvent> {
         },
         SessionEvent::ForwardStartRequested {
             forward_start_request_id: 7,
+            pane_id: target_pane_id,
             direction: crate::forward_stream::ForwardDirection::ViewerListen,
             listen_end: crate::forward_stream::ForwardListenEnd::Tcp {
                 bind_address: None,
@@ -859,6 +865,11 @@ fn sample_events() -> Vec<SessionEvent> {
         SessionEvent::ClipboardReadRequested {
             clipboard_read_request_id: 7,
             pane_id: target_pane_id,
+        },
+        SessionEvent::ViewerRequestWithdrawn {
+            viewer_request: crate::event::ViewerRequest::ClipboardRead {
+                clipboard_read_request_id: 7,
+            },
         },
         SessionEvent::PaneListeningPortsChanged {
             pane_listening_ports: vec![crate::forward_stream::PaneListeningPort {
@@ -984,7 +995,7 @@ fn sample_router_results() -> Vec<RouterResult> {
             config_file_path: None,
         },
         RouterResult::RemotePortRefused {
-            open_refusal: String::new(),
+            open_refusal: "".into(),
             is_remote_access_enabled: false,
             remote_port: None,
             config_file_path: None,
@@ -999,12 +1010,12 @@ fn sample_router_results() -> Vec<RouterResult> {
             mount_path: std::path::PathBuf::new(),
         },
         RouterResult::SessionFolderClosed,
-        RouterResult::SessionFolderChanged(crate::session_folder::SessionFolderChange {
+        RouterResult::SessionFolderChanged(Box::new(crate::session_folder::SessionFolderChange {
             mount_path: None,
             waiting_edits_change: crate::session_folder::WaitingEditsChange::Unchanged,
             is_server_reachable: true,
             folder_event: None,
-        }),
+        })),
         RouterResult::WaitingEditsPart(Vec::new()),
         RouterResult::WaitingEditAnswered(crate::session_folder::WaitingEditOutcome::Applied),
         RouterResult::Error(crate::protocol::IpcErrorPayload {

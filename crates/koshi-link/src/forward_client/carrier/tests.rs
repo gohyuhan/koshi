@@ -76,6 +76,12 @@ fn only_a_failure_that_the_same_dial_can_pass_is_retryable() {
             false,
         ),
         (
+            CarrierForwardError::NotAdmitted(CliError::OutdatedServer {
+                detail: "update koshi on desk:7654".to_string(),
+            }),
+            false,
+        ),
+        (
             CarrierForwardError::Dial(ForwardDialError::UnexpectedFrame),
             false,
         ),

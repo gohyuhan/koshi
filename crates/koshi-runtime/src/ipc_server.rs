@@ -90,6 +90,7 @@ use koshi_ipc::frame::{
 };
 use koshi_ipc::handshake::{Handshake, Peer};
 use koshi_ipc::image_chunk::build_image_chunk_frame_head;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::plane::{self, RequestDisposition};
 use koshi_ipc::protocol::{
     ConnectionToken, GraphicsCapabilities, IncomingRequest, IpcErrorCode, IpcErrorPayload,
@@ -116,7 +117,9 @@ use crate::executable_watch::ExecutableWatch;
 use crate::runtime::bus::{build_wire_event, WriterHandoff};
 use crate::runtime::command::download_offer::{RemoteAttachment, RemoteGrant};
 use crate::runtime::delivery_queue::{DeliveryReceiver, PacedReceive, PaintedUpdateReport};
-use crate::runtime::event::{EndingNotice, RunningCount, RuntimeEvent, SessionEnding};
+use crate::runtime::event::{
+    EndingNotice, RunningCount, RuntimeEvent, SessionEnding, ViewerRequestCaller,
+};
 use crate::runtime::frame::{
     build_wire_frame, build_wire_frame_with_content_ids, build_wire_image_chunk_sources,
     build_wire_image_transfer,
@@ -1421,26 +1424,20 @@ fn serve_connection(
                 listen_end,
                 connect_end,
             } => {
-                let dispatch_response = request_dispatcher_response(
-                    &served_connection.intake,
-                    inbox_sender,
-                    &mut connection,
+                serve_viewer_request(
+                    connection,
                     request_id,
-                    |response_sender| RuntimeEvent::IpcForwardStart {
+                    served_connection,
+                    inbox_sender,
+                    |caller| RuntimeEvent::IpcForwardStart {
                         pane_id,
                         direction,
                         listen_end,
                         connect_end,
-                        response_sender,
+                        caller,
                     },
                 );
-                let Some(answer_result) = dispatch_response else {
-                    return;
-                };
-                IpcResponse {
-                    request_id,
-                    answer_result,
-                }
+                return;
             }
             IpcRequestKind::ListPaneListeningPorts { pane_id } => {
                 let dispatch_response = request_dispatcher_response(
@@ -1583,6 +1580,8 @@ fn serve_connection(
                         pane_area: accepted_client.pane_area,
                         client_origin: handshake.get_client_origin(),
                         session_os_family: OsFamily::get_own(),
+                        last_taken_request_id: accepted_client.last_taken_request_id,
+                        session_uptime: MachineUptime::read(),
                     },
                 };
                 if connection.send(&attached_response).is_err() {
@@ -1643,6 +1642,7 @@ fn serve_connection(
             | IpcRequestKind::ConfirmPanePlacement { .. }
             | IpcRequestKind::Ping
             | IpcRequestKind::MeasureRoundTrip
+            | IpcRequestKind::AcceptInputAfterRefusal { .. }
             | IpcRequestKind::AttachAnswerReceived
             | IpcRequestKind::PaintedUpdate { .. }
             | IpcRequestKind::ClientActionAnswer { .. }
@@ -1669,7 +1669,7 @@ fn serve_connection(
                     inbox_sender,
                 );
                 match download_opening {
-                    DownloadOpening::Answered(refused_answer) => refused_answer,
+                    DownloadOpening::Answered(refused_answer) => *refused_answer,
                     DownloadOpening::ConnectionEnds => return,
                     DownloadOpening::Opened(bound_offer) => {
                         drop(unanswered_request);
@@ -2018,54 +2018,42 @@ fn serve_connection(
                 targets,
                 options,
             } => {
-                let dispatch_response = request_dispatcher_response(
-                    &served_connection.intake,
-                    inbox_sender,
-                    &mut connection,
+                serve_viewer_request(
+                    connection,
                     request_id,
-                    |response_sender| RuntimeEvent::IpcOpenOnViewer {
+                    served_connection,
+                    inbox_sender,
+                    |caller| RuntimeEvent::IpcOpenOnViewer {
                         caller_origin: handshake.get_client_origin(),
                         pane_id,
                         receiving_client_id,
                         targets,
                         options,
-                        response_sender,
+                        caller,
                     },
                 );
-                let Some(answer_result) = dispatch_response else {
-                    return;
-                };
-                IpcResponse {
-                    request_id,
-                    answer_result,
-                }
+                return;
             }
             IpcRequestKind::ClipboardRead {
                 pane_id,
                 clipboard_targets,
                 is_read_stand_in,
             } => {
-                let dispatch_response = request_dispatcher_response(
-                    &served_connection.intake,
-                    inbox_sender,
-                    &mut connection,
+                serve_viewer_request(
+                    connection,
                     request_id,
-                    |response_sender| RuntimeEvent::IpcClipboardRead {
+                    served_connection,
+                    inbox_sender,
+                    |caller| RuntimeEvent::IpcClipboardRead {
                         caller_origin: handshake.get_client_origin(),
                         pane_id,
                         receiving_client_id: None,
                         clipboard_targets,
                         is_read_stand_in,
-                        response_sender,
+                        caller,
                     },
                 );
-                let Some(answer_result) = dispatch_response else {
-                    return;
-                };
-                IpcResponse {
-                    request_id,
-                    answer_result,
-                }
+                return;
             }
             IpcRequestKind::ClipboardCopy {
                 pane_id,
@@ -2393,7 +2381,10 @@ fn stream_events(
                 }
                 PacedReceive::RoundTripRequested(request_id) => {
                     if frame_writer
-                        .send(&SessionEvent::RoundTripAnswer { request_id })
+                        .send(&SessionEvent::RoundTripAnswer {
+                            request_id,
+                            session_uptime: MachineUptime::read(),
+                        })
                         .is_err()
                     {
                         break true;
@@ -2638,7 +2629,8 @@ fn stream_events(
             tracing::debug!(%client_id, "a request before the attach answer arrived");
             break;
         }
-        let runtime_event = match request_kind {
+        let is_typed_input = request_kind.is_typed_input();
+        let request_event = match request_kind {
             IpcRequestKind::CellSize { cell_size } => RuntimeEvent::CellSize {
                 client_id,
                 cell_size,
@@ -2814,6 +2806,12 @@ fn stream_events(
                 viewer_socket_request_id,
                 is_accepted,
             },
+            IpcRequestKind::AcceptInputAfterRefusal {
+                input_refusal_count,
+            } => RuntimeEvent::ClientAcceptedInputRefusal {
+                client_id,
+                input_refusal_count,
+            },
             IpcRequestKind::AttachAnswerReceived => {
                 has_attach_answer_arrived = true;
                 RuntimeEvent::ClientAttachAnswerReceived { client_id }
@@ -2854,6 +2852,16 @@ fn stream_events(
             | IpcRequestKind::Prepare(_)
             | IpcRequestKind::Commit
             | IpcRequestKind::EndRemoteGrants { .. } => break,
+        };
+        let runtime_event = if is_typed_input {
+            RuntimeEvent::ClientInput {
+                client_id,
+                request_id: incoming_request.request_id,
+                typed_at: incoming_request.typed_at,
+                input_event: Box::new(request_event),
+            }
+        } else {
+            request_event
         };
         if served_connection
             .intake
@@ -3816,17 +3824,72 @@ fn request_dispatcher_response<DispatcherResponse>(
     match request_dispatcher_answer(connection_intake, inbox_sender, build_runtime_event) {
         Ok(dispatcher_response) => Some(dispatcher_response),
         Err(DispatchFailure::Refused) => {
-            let restarting_refusal = IpcResponse {
-                request_id,
-                answer_result: IpcResult::Error(IpcErrorPayload {
-                    code: IpcErrorCode::Restarting,
-                    message: SESSION_RESTARTING_MESSAGE.to_owned(),
-                }),
-            };
-            let _ = answer_writer.write_answer(&restarting_refusal);
+            let _ = answer_writer.write_answer(&build_restarting_refusal(request_id));
             None
         }
         Err(DispatchFailure::DispatcherGone) => None,
+    }
+}
+
+/// Serve one request of a pane command that a client answers, read as
+/// `request_id` on `connection`, and end the connection.
+///
+/// The event `build_runtime_event` builds around the caller goes to the
+/// dispatcher. A thread then reads `connection`, on which the caller writes
+/// nothing: the first frame, end of stream, or fault it reads hands over
+/// [`RuntimeEvent::IpcViewerRequestCallerLeft`]. This thread writes the answer
+/// of the dispatcher. While the intake refuses requests, it writes the refusal
+/// of `request_id` with [`IpcErrorCode::Restarting`].
+fn serve_viewer_request(
+    connection: Connection,
+    request_id: Option<u64>,
+    served_connection: &ServedConnection,
+    inbox_sender: &Sender<RuntimeEvent>,
+    build_runtime_event: impl FnOnce(ViewerRequestCaller) -> RuntimeEvent,
+) {
+    let connection_intake = &served_connection.intake;
+    let connection_number = served_connection.connection_number;
+    let (mut frame_reader, mut frame_writer) = connection.split();
+    let (response_sender, response_receiver) = mpsc::channel();
+    let runtime_event = build_runtime_event(ViewerRequestCaller {
+        connection_number,
+        response_sender,
+    });
+    match connection_intake.hand_over_event(inbox_sender, runtime_event) {
+        Ok(()) => {}
+        Err(DispatchFailure::Refused) => {
+            let _ = frame_writer.send(&build_restarting_refusal(request_id));
+            return;
+        }
+        Err(DispatchFailure::DispatcherGone) => return,
+    }
+    let watching_intake = Arc::clone(connection_intake);
+    let watching_inbox_sender = inbox_sender.clone();
+    std::thread::spawn(move || {
+        let _ = frame_reader.recv::<serde::de::IgnoredAny>();
+        let _ = watching_intake.hand_over_event(
+            &watching_inbox_sender,
+            RuntimeEvent::IpcViewerRequestCallerLeft { connection_number },
+        );
+    });
+    if let Ok(answer_result) = response_receiver.recv() {
+        let _ = frame_writer.send(&IpcResponse {
+            request_id,
+            answer_result,
+        });
+    }
+    connection_intake.close_read_direction(connection_number);
+}
+
+/// The answer that refuses the request `request_id` while the session
+/// restarts: [`IpcErrorCode::Restarting`] and [`SESSION_RESTARTING_MESSAGE`].
+fn build_restarting_refusal(request_id: Option<u64>) -> IpcResponse {
+    IpcResponse {
+        request_id,
+        answer_result: IpcResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::Restarting,
+            message: SESSION_RESTARTING_MESSAGE.to_owned(),
+        }),
     }
 }
 

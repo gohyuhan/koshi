@@ -930,21 +930,21 @@ fn a_click_outside_the_open_tray_closes_it_and_acts_as_with_no_tray() {
         None
     );
     assert_eq!(tray_client.floating_pane_tray, None);
-    let build_expected_mouse_actions = |client: &Client| {
+    let build_expected_mouse_actions = || {
         vec![MouseAction::Command(Box::new(Command::FocusPane(
             FocusPaneArgs {
                 focus_target: FocusTarget::Pane(floating_slot_pane_ids[0]),
-                client_id: Some(client.client_id),
+                client_id: None,
             },
         )))]
     };
     assert_eq!(
         plain_client.handle_mouse(titlebar_press, &mouse_frame, press_time),
-        build_expected_mouse_actions(&plain_client)
+        build_expected_mouse_actions()
     );
     assert_eq!(
         tray_client.handle_mouse(titlebar_press, &mouse_frame, press_time),
-        build_expected_mouse_actions(&tray_client)
+        build_expected_mouse_actions()
     );
 }
 

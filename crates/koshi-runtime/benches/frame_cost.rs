@@ -228,7 +228,7 @@ fn create_split_pane(
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(source_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction,
             },
             working_directory: None,

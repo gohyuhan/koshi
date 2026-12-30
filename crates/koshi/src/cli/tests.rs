@@ -43,7 +43,7 @@ fn build_cli_action_for_direction(
     new_pane_direction: Direction,
 ) -> (ActionReference, Command) {
     parse_cli_command(argument_values)
-        .build_action_command(&ResolvedTargets::default(), new_pane_direction)
+        .build_action_command(None, new_pane_direction)
         .expect("argument values must map to an action")
 }
 
@@ -650,8 +650,7 @@ fn the_debug_dumps_are_queries_and_map_to_no_action() {
         vec!["koshi", "debug", "events"],
     ] {
         assert_eq!(
-            parse_cli_command(&argument_values)
-                .build_action_command(&ResolvedTargets::default(), Direction::Right),
+            parse_cli_command(&argument_values).build_action_command(None, Direction::Right),
             None,
             "{argument_values:?} must stay a read-only query",
         );
@@ -793,8 +792,7 @@ fn keys_queries_map_to_no_action() {
         vec!["koshi", "keys", "validate", "f.kdl"],
     ] {
         assert_eq!(
-            parse_cli_command(&argument_values)
-                .build_action_command(&ResolvedTargets::default(), Direction::Right),
+            parse_cli_command(&argument_values).build_action_command(None, Direction::Right),
             None
         );
     }
@@ -1089,6 +1087,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "serve-router",
         "serve-session",
         "server-version",
+        "start-router",
         "toggle-lock",
         "toggle-pane-fullscreen",
         "undock-pane",
@@ -1102,6 +1101,20 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
     .to_vec();
     expected_subcommand_names.sort();
     assert_eq!(subcommand_names, expected_subcommand_names);
+}
+
+#[test]
+fn start_router_takes_the_runtime_directory_and_needs_it() {
+    assert_eq!(
+        parse_cli_arguments(&["koshi", "start-router", "--runtime-dir", "X"]).command,
+        Some(CliCommand::StartRouter {
+            runtime_directory: PathBuf::from("X"),
+        })
+    );
+    assert_eq!(
+        parse_cli_error(&["koshi", "start-router"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
 }
 
 #[test]
@@ -1354,6 +1367,7 @@ fn the_grammar_takes_the_verbs_the_spawners_name() {
 
     for spawned_verb in [
         koshi_link::router_client::ROUTER_SUBCOMMAND,
+        koshi_link::router_client::START_ROUTER_SUBCOMMAND,
         koshi_daemon::pty_supervisor::PTY_SUPERVISOR_SUBCOMMAND,
         koshi_daemon::session_server::SESSION_SERVER_SUBCOMMAND,
         koshi_daemon::session_server::RESUME_SUPPORT_SUBCOMMAND,
@@ -1378,6 +1392,7 @@ fn the_help_hides_the_self_run_subcommands_and_attach() {
         [
             "attach",
             "serve-router",
+            "start-router",
             "serve-session",
             "serve-pty-supervisor",
             "resume-support"
@@ -1654,7 +1669,7 @@ fn new_pane_without_a_direction_flag_follows_the_config_file() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             working_directory: None,
@@ -1679,7 +1694,7 @@ fn an_explicit_direction_flag_wins_over_the_config_file() {
         command_args.placement,
         NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Left,
         }
     );
@@ -1693,7 +1708,7 @@ fn an_explicit_direction_flag_wins_over_the_config_file() {
         command_args.placement,
         NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Down,
         }
     );
@@ -1718,7 +1733,7 @@ fn no_config_file_leaves_the_built_in_split_direction() {
         command_args.placement,
         NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         }
     );
@@ -1759,8 +1774,6 @@ fn new_pane_parses_session_tab_and_client_targets() {
 
 #[test]
 fn new_pane_tab_given_as_an_id_reaches_the_command_without_a_lookup() {
-    // With no resolved targets, a `--tab` id still reaches the command's
-    // `tab` field.
     let tab_flag = format!("tab-{}", build_fixed_test_uuid());
     let (_, mapped_command) = build_cli_action(&["koshi", "new-pane", "--tab", &tab_flag]);
     assert_eq!(
@@ -1768,7 +1781,9 @@ fn new_pane_tab_given_as_an_id_reaches_the_command_without_a_lookup() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(TabId::from_uuid(build_fixed_test_uuid())),
+                tab_reference: Some(TabReference::TabId(TabId::from_uuid(
+                    build_fixed_test_uuid()
+                ))),
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -1892,7 +1907,7 @@ fn toggle_pane_fullscreen_takes_a_client_flag() {
 
     // The flag never reaches the command; it rides on the command's source.
     let (action_reference, mapped_command) = parsed_command
-        .build_action_command(&ResolvedTargets::default(), Direction::Right)
+        .build_action_command(None, Direction::Right)
         .expect("toggle-pane-fullscreen is an action");
     assert_eq!(
         action_reference,
@@ -1929,7 +1944,7 @@ fn resize_pane_takes_a_client_flag_that_rides_on_the_source() {
 
     // The flag never reaches the command; it rides on the command's source.
     let (_, mapped_command) = parsed_command
-        .build_action_command(&ResolvedTargets::default(), Direction::Left)
+        .build_action_command(None, Direction::Left)
         .expect("resize-pane is an action");
     assert_eq!(
         mapped_command,
@@ -1976,7 +1991,7 @@ fn every_direction_value_parses_to_its_core_direction() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: *expected_direction,
                 },
                 working_directory: None,
@@ -2087,24 +2102,6 @@ fn place_pane_requires_a_tab_and_direction_or_a_stack_target() {
     }
 }
 
-/// The `(action, command)` pair `argument_values` maps to, with the routing
-/// layer's `--tab` answer `resolved_tab_id`.
-fn build_cli_action_with_resolved_tab(
-    argument_values: &[&str],
-    resolved_tab_id: TabId,
-) -> (ActionReference, Command) {
-    parse_cli_command(argument_values)
-        .build_action_command(
-            &ResolvedTargets {
-                session_id: None,
-                tab_id: Some(resolved_tab_id),
-                pane_id: None,
-            },
-            Direction::Right,
-        )
-        .expect("argument values must map to an action")
-}
-
 /// The `core:` action reference named `action_name`.
 fn build_core_action_reference(action_name: &str) -> ActionReference {
     ActionReference::from_core_action_name(action_name).expect("action name is valid")
@@ -2126,7 +2123,6 @@ fn place_pane_stack_onto_builds_a_stack_target_with_no_tab() {
     ]);
     assert_eq!(parsed_command.get_target_tab_reference(), None);
     assert_eq!(parsed_command.get_target_pane_id(), Some(pane_id));
-    assert!(!parsed_command.is_bare_dock_pane());
     assert_eq!(
         build_cli_action(&[
             "koshi",
@@ -2165,11 +2161,10 @@ fn place_pane_without_a_pane_places_the_focused_pane() {
             build_core_action_reference("place-pane"),
             Command::PlacePane(PlacePaneArgs {
                 source_pane_id: None,
-                placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                    destination_tab_id: tab_id,
-                    anchor: PanePlacementAnchor::Tab,
+                placement_target: PanePlacementTarget::TabSide {
+                    tab_reference: Some(TabReference::TabId(tab_id)),
                     direction: Direction::Down,
-                }),
+                },
             }),
         )
     );
@@ -2249,29 +2244,37 @@ fn undock_pane_floats_the_named_or_focused_pane_at_an_optional_cell() {
 }
 
 #[test]
-fn dock_pane_with_no_tab_is_bare_and_lands_on_its_right_side() {
-    let tab_id = TabId::from_uuid(build_fixed_test_uuid());
-    let parsed_command = parse_cli_command(&["koshi", "dock-pane"]);
-    assert!(parsed_command.is_bare_dock_pane());
-    assert_eq!(parsed_command.get_target_tab_reference(), None);
+fn dock_pane_with_no_tab_lands_on_a_side_of_the_tab_the_command_acts_in() {
     assert_eq!(
-        build_cli_action_with_resolved_tab(&["koshi", "dock-pane"], tab_id),
+        build_cli_action(&["koshi", "dock-pane"]),
         (
             build_core_action_reference("dock-pane"),
             Command::PlacePane(PlacePaneArgs {
                 source_pane_id: None,
-                placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                    destination_tab_id: tab_id,
-                    anchor: PanePlacementAnchor::Tab,
+                placement_target: PanePlacementTarget::TabSide {
+                    tab_reference: None,
                     direction: Direction::Right,
-                }),
+                },
+            }),
+        )
+    );
+    assert_eq!(
+        build_cli_action(&["koshi", "dock-pane", "--all", "--direction", "up"]),
+        (
+            build_core_action_reference("dock-pane"),
+            Command::DockFloatingPane(DockFloatingPaneArgs {
+                pane_id: None,
+                dock_destination: DockDestination::TabSide {
+                    tab_reference: None,
+                    direction: Direction::Up,
+                },
             }),
         )
     );
 }
 
 #[test]
-fn dock_pane_with_a_tab_or_a_stack_target_is_not_bare() {
+fn dock_pane_with_a_tab_or_a_stack_target_names_that_destination() {
     let pane_id = PaneId::from_uuid(build_fixed_test_uuid());
     let pane_flag = pane_id.to_string();
     let tab_id = TabId::new();
@@ -2289,31 +2292,28 @@ fn dock_pane_with_a_tab_or_a_stack_target_is_not_bare() {
         "--direction",
         "up",
     ]);
-    assert!(!tab_command.is_bare_dock_pane());
     assert_eq!(
         tab_command.get_target_tab_reference(),
         Some(&TabReference::TabId(tab_id))
     );
     assert_eq!(
-        tab_command.build_action_command(&ResolvedTargets::default(), Direction::Right),
+        tab_command.build_action_command(None, Direction::Right),
         Some((
             build_core_action_reference("dock-pane"),
             Command::PlacePane(PlacePaneArgs {
                 source_pane_id: Some(pane_id),
-                placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                    destination_tab_id: tab_id,
-                    anchor: PanePlacementAnchor::Tab,
+                placement_target: PanePlacementTarget::TabSide {
+                    tab_reference: Some(TabReference::TabId(tab_id)),
                     direction: Direction::Up,
-                }),
+                },
             }),
         ))
     );
 
     let stack_command = parse_cli_command(&["koshi", "dock-pane", "--stack-onto", &stack_flag]);
-    assert!(!stack_command.is_bare_dock_pane());
     assert_eq!(stack_command.get_target_pane_id(), Some(stack_pane_id));
     assert_eq!(
-        stack_command.build_action_command(&ResolvedTargets::default(), Direction::Right),
+        stack_command.build_action_command(None, Direction::Right),
         Some((
             build_core_action_reference("dock-pane"),
             Command::PlacePane(PlacePaneArgs {
@@ -2331,34 +2331,39 @@ fn dock_pane_all_docks_the_whole_floating_pane_that_holds_the_pane() {
     let pane_id = PaneId::from_uuid(build_fixed_test_uuid());
     let pane_flag = pane_id.to_string();
     let tab_id = TabId::from_uuid(build_fixed_test_uuid());
+    let tab_flag = tab_id.to_string();
     let stack_pane_id = PaneId::new();
     let stack_flag = stack_pane_id.to_string();
 
     assert_eq!(
-        build_cli_action_with_resolved_tab(
-            &["koshi", "dock-pane", "--pane", &pane_flag, "--all"],
-            tab_id
-        ),
+        build_cli_action(&[
+            "koshi",
+            "dock-pane",
+            "--pane",
+            &pane_flag,
+            "--all",
+            "--tab",
+            &tab_flag,
+        ]),
         (
             build_core_action_reference("dock-pane"),
             Command::DockFloatingPane(DockFloatingPaneArgs {
                 pane_id: Some(pane_id),
-                placement_target: Some(TiledPlacementTarget::Split {
-                    destination_tab_id: tab_id,
-                    anchor: PanePlacementAnchor::Tab,
+                dock_destination: DockDestination::TabSide {
+                    tab_reference: Some(TabReference::TabId(tab_id)),
                     direction: Direction::Right,
-                }),
+                },
             }),
         )
     );
     assert_eq!(
         parse_cli_command(&["koshi", "dock-pane", "--all", "--stack-onto", &stack_flag])
-            .build_action_command(&ResolvedTargets::default(), Direction::Right),
+            .build_action_command(None, Direction::Right),
         Some((
             build_core_action_reference("dock-pane"),
             Command::DockFloatingPane(DockFloatingPaneArgs {
                 pane_id: None,
-                placement_target: Some(TiledPlacementTarget::Stack {
+                dock_destination: DockDestination::Tiled(TiledPlacementTarget::Stack {
                     target_pane_id: stack_pane_id,
                 }),
             }),
@@ -2945,7 +2950,9 @@ fn tab_focus_commands_take_an_optional_client() {
     assert_eq!(
         mapped_command,
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(TabId::from_uuid(build_fixed_test_uuid())),
+            focus_target: TabTarget::Tab(TabReference::TabId(TabId::from_uuid(
+                build_fixed_test_uuid()
+            ))),
             client_id: Some(client_id),
         })
     );
@@ -3116,7 +3123,7 @@ fn run_takes_an_optional_source_pane() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(PaneId::from_uuid(build_fixed_test_uuid())),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -3383,20 +3390,6 @@ fn parse_event_age_takes_up_to_u64_seconds_and_names_that_limit_past_it() {
 }
 
 #[test]
-fn resolve_tab_reference_id_yields_an_id_only_when_the_flag_carried_one() {
-    let tab_id = TabId::from_uuid(build_fixed_test_uuid());
-    assert_eq!(
-        resolve_tab_reference_id(&Some(TabReference::TabId(tab_id))),
-        Some(tab_id)
-    );
-    assert_eq!(
-        resolve_tab_reference_id(&Some(TabReference::TabName("logs".to_string()))),
-        None
-    );
-    assert_eq!(resolve_tab_reference_id(&None), None);
-}
-
-#[test]
 fn build_spawn_spec_from_arguments_takes_the_first_token_as_the_program() {
     assert_eq!(
         build_spawn_spec_from_arguments(&["htop".to_string(), "-d".to_string(), "5".to_string()]),
@@ -3463,7 +3456,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction: Direction::Right,
                 },
                 working_directory: None,
@@ -3477,7 +3470,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Stacked {
                     source_pane_id: Some(pane_id),
-                    tab_id: None,
+                    tab_reference: None,
                 },
                 working_directory: None,
                 spawn_spec: None,
@@ -3562,11 +3555,10 @@ fn action_subcommands_map_to_their_exact_commands() {
             "place-pane",
             Command::PlacePane(PlacePaneArgs {
                 source_pane_id: Some(pane_id),
-                placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                    destination_tab_id: tab_id,
-                    anchor: PanePlacementAnchor::Tab,
+                placement_target: PanePlacementTarget::TabSide {
+                    tab_reference: Some(TabReference::TabId(tab_id)),
                     direction: Direction::Left,
-                }),
+                },
             }),
         ),
         (
@@ -3601,7 +3593,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             vec!["koshi", "close-tab", "--tab", &tab_flag],
             "close-tab",
             Command::CloseTab(CloseTabArgs {
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 should_force_close: false,
                 should_kill_process_tree: false,
             }),
@@ -3626,7 +3618,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             vec!["koshi", "move-tab", "--index", "3", "--tab", &tab_flag],
             "move-tab",
             Command::MoveTab(MoveTabArgs {
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 target_tab_index: 3,
             }),
         ),
@@ -3642,7 +3634,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             vec!["koshi", "focus-tab", "--tab", &tab_flag],
             "focus-tab",
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabId(tab_id)),
                 client_id: None,
             }),
         ),
@@ -3681,7 +3673,7 @@ fn action_subcommands_map_to_their_exact_commands() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Stacked {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                 },
                 working_directory: None,
                 spawn_spec: Some(SpawnSpec {
@@ -3819,7 +3811,7 @@ fn non_action_subcommands_map_to_none() {
             "{argument_values:?} must not be an action"
         );
         assert_eq!(
-            parsed_command.build_action_command(&ResolvedTargets::default(), Direction::Right),
+            parsed_command.build_action_command(None, Direction::Right),
             None,
             "for {argument_values:?}"
         );
@@ -3849,7 +3841,7 @@ fn the_self_run_and_store_verbs_map_to_no_action() {
             "{argument_values:?} must not be an action"
         );
         assert_eq!(
-            parsed_command.build_action_command(&ResolvedTargets::default(), Direction::Right),
+            parsed_command.build_action_command(None, Direction::Right),
             None,
             "for {argument_values:?}"
         );
@@ -4119,68 +4111,19 @@ fn target_client_names_the_client_of_every_verb_that_takes_one() {
     }
 }
 
-/// A `--tab` the routing layer resolved wins over the same flag given
-/// directly as an id.
+/// A pane verb given no `--pane` acts on the issuing pane. A `--pane` flag
+/// wins over it, and `--all` names no pane.
 #[test]
-fn a_resolved_tab_target_wins_over_a_tab_flag_given_as_an_id() {
-    let flag_tab_id = TabId::from_uuid(build_fixed_test_uuid());
-    let resolved_tab_id = TabId::new();
-    assert_ne!(flag_tab_id, resolved_tab_id);
-    let tab_flag = flag_tab_id.to_string();
-    let resolved_targets = ResolvedTargets {
-        session_id: None,
-        tab_id: Some(resolved_tab_id),
-        pane_id: None,
-    };
-
-    let (_, mapped_command) = parse_cli_command(&["koshi", "close-tab", "--tab", &tab_flag])
-        .build_action_command(&resolved_targets, Direction::Right)
-        .expect("close-tab is an action");
-    assert_eq!(
-        mapped_command,
-        Command::CloseTab(CloseTabArgs {
-            tab_id: Some(resolved_tab_id),
-            should_force_close: false,
-            should_kill_process_tree: false,
-        })
-    );
-
-    let (_, mapped_command) = parse_cli_command(&["koshi", "new-pane", "--tab", &tab_flag])
-        .build_action_command(&resolved_targets, Direction::Right)
-        .expect("new-pane is an action");
-    assert_eq!(
-        mapped_command,
-        Command::NewPane(NewPaneArgs {
-            placement: NewPanePlacement::Split {
-                source_pane_id: None,
-                tab_id: Some(resolved_tab_id),
-                direction: Direction::Right,
-            },
-            working_directory: None,
-            spawn_spec: None,
-            client_id: None,
-        })
-    );
-}
-
-/// A pane verb given no `--pane` acts on the default pane the routing layer
-/// resolved. A `--pane` flag wins over it, and `--all` names no pane.
-#[test]
-fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
+fn a_pane_verb_given_no_pane_flag_acts_on_the_issuing_pane() {
     let flag_pane_id = PaneId::from_uuid(build_fixed_test_uuid());
     let pane_flag = format!("pane-{}", build_fixed_test_uuid());
-    let default_pane_id = PaneId::new();
-    assert_ne!(flag_pane_id, default_pane_id);
-    let resolved_targets = ResolvedTargets {
-        session_id: None,
-        tab_id: None,
-        pane_id: Some(default_pane_id),
-    };
+    let issuing_pane_id = PaneId::new();
+    assert_ne!(flag_pane_id, issuing_pane_id);
     let expected_commands = [
         (
             vec!["koshi", "resize-pane", "--direction", "left"],
             Command::ResizePane(ResizePaneArgs {
-                pane_id: Some(default_pane_id),
+                pane_id: Some(issuing_pane_id),
                 direction: Direction::Left,
                 resize_amount_cells: 1,
             }),
@@ -4188,21 +4131,21 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
         (
             vec!["koshi", "scroll-pane", "--lines", "3"],
             Command::ScrollPane(ScrollPaneArgs {
-                pane_id: Some(default_pane_id),
+                pane_id: Some(issuing_pane_id),
                 scroll_line_count: 3,
             }),
         ),
         (
             vec!["koshi", "move-pane", "--direction", "up"],
             Command::MovePane(MovePaneArgs {
-                pane_id: Some(default_pane_id),
+                pane_id: Some(issuing_pane_id),
                 direction: Direction::Up,
             }),
         ),
         (
             vec!["koshi", "place-pane", "--stack-onto", &pane_flag],
             Command::PlacePane(PlacePaneArgs {
-                source_pane_id: Some(default_pane_id),
+                source_pane_id: Some(issuing_pane_id),
                 placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Stack {
                     target_pane_id: flag_pane_id,
                 }),
@@ -4211,7 +4154,7 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
         (
             vec!["koshi", "undock-pane"],
             Command::PlacePane(PlacePaneArgs {
-                source_pane_id: Some(default_pane_id),
+                source_pane_id: Some(issuing_pane_id),
                 placement_target: PanePlacementTarget::Floating {
                     top_left_cell: None,
                 },
@@ -4220,7 +4163,7 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
         (
             vec!["koshi", "dock-pane", "--stack-onto", &pane_flag],
             Command::PlacePane(PlacePaneArgs {
-                source_pane_id: Some(default_pane_id),
+                source_pane_id: Some(issuing_pane_id),
                 placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Stack {
                     target_pane_id: flag_pane_id,
                 }),
@@ -4229,7 +4172,7 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
         (
             vec!["koshi", "pin-pane"],
             Command::SetFloatingPanePinned(SetFloatingPanePinnedArgs {
-                pane_id: Some(default_pane_id),
+                pane_id: Some(issuing_pane_id),
                 is_pinned: true,
             }),
         ),
@@ -4243,7 +4186,7 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
         (
             vec!["koshi", "minimize-pane"],
             Command::SetFloatingPaneMinimized(SetFloatingPaneMinimizedArgs {
-                pane_id: Some(default_pane_id),
+                pane_id: Some(issuing_pane_id),
                 is_minimized: true,
             }),
         ),
@@ -4256,7 +4199,7 @@ fn a_pane_verb_given_no_pane_flag_acts_on_the_resolved_default_pane() {
     ];
     for (argument_values, expected_command) in expected_commands {
         let (_, mapped_command) = parse_cli_command(&argument_values)
-            .build_action_command(&resolved_targets, Direction::Right)
+            .build_action_command(Some(issuing_pane_id), Direction::Right)
             .expect("every listed verb is an action");
         assert_eq!(mapped_command, expected_command, "for {argument_values:?}");
     }
@@ -4589,7 +4532,7 @@ fn run_accepts_an_empty_program_token() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -4718,10 +4661,8 @@ fn every_tab_argument_parses_an_id_or_a_name() {
     }
 }
 
-/// A `--tab` id rides into the mapped command with no resolved targets; a
-/// `--tab` name rides in as the id the routing layer resolved it to.
 #[test]
-fn move_tab_and_focus_tab_carry_their_tab_id_into_the_command() {
+fn move_tab_and_focus_tab_carry_a_tab_id_or_a_tab_name_into_the_command() {
     let tab_id = TabId::from_uuid(build_fixed_test_uuid());
     let tab_flag = format!("tab-{}", build_fixed_test_uuid());
 
@@ -4730,7 +4671,7 @@ fn move_tab_and_focus_tab_carry_their_tab_id_into_the_command() {
     assert_eq!(
         mapped_command,
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
             target_tab_index: 2,
         })
     );
@@ -4738,34 +4679,29 @@ fn move_tab_and_focus_tab_carry_their_tab_id_into_the_command() {
     assert_eq!(
         mapped_command,
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(tab_id)),
             client_id: None,
         })
     );
 
-    let resolved_targets = ResolvedTargets {
-        session_id: None,
-        tab_id: Some(tab_id),
-        pane_id: None,
-    };
     assert_eq!(
         parse_cli_command(&["koshi", "move-tab", "--index", "2", "--tab", "logs"])
-            .build_action_command(&resolved_targets, Direction::Right),
+            .build_action_command(None, Direction::Right),
         Some((
             ActionReference::from_core_action_name("move-tab").expect("valid"),
             Command::MoveTab(MoveTabArgs {
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabName("logs".to_string())),
                 target_tab_index: 2,
             })
         ))
     );
     assert_eq!(
         parse_cli_command(&["koshi", "focus-tab", "--tab", "logs"])
-            .build_action_command(&resolved_targets, Direction::Right),
+            .build_action_command(None, Direction::Right),
         Some((
             ActionReference::from_core_action_name("focus-tab").expect("valid"),
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabName("logs".to_string())),
                 client_id: None,
             })
         ))
@@ -4773,10 +4709,9 @@ fn move_tab_and_focus_tab_carry_their_tab_id_into_the_command() {
 }
 
 #[test]
-fn place_pane_with_a_named_tab_is_classified_before_routing_resolves_the_tab() {
+fn place_pane_with_a_named_tab_carries_the_name_into_the_command() {
     let pane_id = PaneId::from_uuid(build_fixed_test_uuid());
     let pane_flag = format!("pane-{}", build_fixed_test_uuid());
-    let destination_tab_id = TabId::from_uuid(build_fixed_test_uuid());
     let parsed_command = parse_cli_command(&[
         "koshi",
         "place-pane",
@@ -4788,27 +4723,17 @@ fn place_pane_with_a_named_tab_is_classified_before_routing_resolves_the_tab() {
         "left",
     ]);
 
-    assert!(parsed_command.is_action_verb());
-
     let (_, mapped_command) = parsed_command
-        .build_action_command(
-            &ResolvedTargets {
-                session_id: None,
-                tab_id: Some(destination_tab_id),
-                pane_id: None,
-            },
-            Direction::Right,
-        )
-        .expect("a routed place-pane command maps to a core command");
+        .build_action_command(None, Direction::Right)
+        .expect("place-pane is an action");
     assert_eq!(
         mapped_command,
         Command::PlacePane(PlacePaneArgs {
             source_pane_id: Some(pane_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id,
-                anchor: PanePlacementAnchor::Tab,
+            placement_target: PanePlacementTarget::TabSide {
+                tab_reference: Some(TabReference::TabName("monitoring".to_string())),
                 direction: Direction::Left,
-            }),
+            },
         })
     );
 }
@@ -4877,13 +4802,12 @@ fn server_version_rejects_an_unknown_format() {
 #[test]
 fn neither_version_verb_is_an_action_the_socket_serves() {
     assert_eq!(
-        parse_cli_command(&["koshi", "version"])
-            .build_action_command(&ResolvedTargets::default(), Direction::Right),
+        parse_cli_command(&["koshi", "version"]).build_action_command(None, Direction::Right),
         None
     );
     assert_eq!(
         parse_cli_command(&["koshi", "server-version"])
-            .build_action_command(&ResolvedTargets::default(), Direction::Right),
+            .build_action_command(None, Direction::Right),
         None
     );
 }
@@ -5021,7 +4945,7 @@ fn every_cli_action_name_is_a_registered_core_action() {
             "{argument_values:?} must be an action"
         );
         let (action_reference, _) = parsed_command
-            .build_action_command(&ResolvedTargets::default(), Direction::Right)
+            .build_action_command(None, Direction::Right)
             .unwrap_or_else(|| panic!("{argument_values:?} maps to an action"));
         assert!(
             registered_core_action_names.contains(&action_reference.to_string()),
@@ -5150,7 +5074,7 @@ fn build_actions_run_request_for(action_reference_text: &str) -> Result<SessionR
 fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its_arguments() {
     let action_registry = ActionRegistry::new();
     let action_seeds = build_core_action_seeds();
-    assert_eq!(action_seeds.len(), 108);
+    assert_eq!(action_seeds.len(), 110);
     for (action_reference, action_metadata) in &action_seeds {
         let key_dispatch_plan = koshi_core::resolve::resolve_action_with_scroll_line_count(
             action_reference,
@@ -5259,7 +5183,7 @@ fn actions_run_builds_with_this_clis_direction_and_scroll_line_count() {
         SessionRequest::Command(Box::new(Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             working_directory: None,
@@ -5298,7 +5222,7 @@ fn actions_run_is_an_action_verb_whose_client_rides_on_its_source() {
         &["--client <client-id>"]
     );
     assert_eq!(
-        parsed_command.build_action_command(&ResolvedTargets::default(), Direction::Right),
+        parsed_command.build_action_command(None, Direction::Right),
         None
     );
     for argument_values in [
@@ -5313,7 +5237,7 @@ fn actions_run_is_an_action_verb_whose_client_rides_on_its_source() {
 fn the_session_request_of_a_verb_is_its_command_and_of_actions_run_is_its_request() {
     let new_tab_command = parse_cli_command(&["koshi", "new-tab"]);
     assert_eq!(
-        new_tab_command.build_session_request(&ResolvedTargets::default(), Direction::Right, None),
+        new_tab_command.build_session_request(None, Direction::Right, None),
         SessionRequest::Command(Box::new(Command::NewTab(NewTabArgs::default())))
     );
 
@@ -5321,7 +5245,7 @@ fn the_session_request_of_a_verb_is_its_command_and_of_actions_run_is_its_reques
     let actions_run_request = build_actions_run_request_for("new-tab").expect("registered");
     assert_eq!(
         actions_run_command.build_session_request(
-            &ResolvedTargets::default(),
+            None,
             Direction::Right,
             Some(actions_run_request.clone()),
         ),
@@ -5380,7 +5304,7 @@ fn move_tab_with_several_clients_names_the_tab_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one; specify an explicit id\n  several clients are attached; \
+        "target matched more than one\n  several clients are attached; \
          pass --tab <name-or-id>"
     );
 }
@@ -5400,7 +5324,7 @@ fn lock_with_several_clients_names_the_client_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one; specify an explicit id\n  several clients are attached; \
+        "target matched more than one\n  several clients are attached; \
          pass --client <client-id>"
     );
 }
@@ -5439,8 +5363,51 @@ fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() 
 }
 
 #[test]
+fn a_command_with_no_terminal_attached_names_the_flag_that_replaces_it_or_asks_for_one() {
+    let help_cases: [(&[&str], &str); 4] = [
+        (
+            &["koshi", "next-tab"],
+            "the command acts on an attached terminal; attach one first",
+        ),
+        (
+            &["koshi", "lock"],
+            "the command acts on an attached terminal; attach one first",
+        ),
+        (&["koshi", "close-tab"], "pass --tab <name-or-id>"),
+        (&["koshi", "close-pane"], "pass --pane <pane-id>"),
+    ];
+    for (argument_values, expected_help) in help_cases {
+        assert_eq!(
+            CliCommand::format_command_rejection_help(
+                &parse_cli_command(argument_values),
+                RejectReason::NoClientAttached,
+                None,
+            )
+            .as_deref(),
+            Some(expected_help),
+            "{argument_values:?}"
+        );
+    }
+}
+
+#[test]
 fn each_verb_names_the_flags_that_pick_the_client_it_acts_for() {
-    let client_choice_cases: [(&[&str], &[&str]); 10] = [
+    let client_choice_cases: [(&[&str], &[&str]); 12] = [
+        (
+            &["koshi", "new-pane", "--tab", "one"],
+            &["--client <client-id>"],
+        ),
+        (
+            &[
+                "koshi",
+                "run",
+                "--pane",
+                &PaneId::new().to_string(),
+                "--",
+                "true",
+            ],
+            &["--client <client-id>"],
+        ),
         (
             &["koshi", "new-pane"],
             &[
@@ -5625,4 +5592,82 @@ fn folder_mounts_a_server_and_close_unmounts_it() {
             }
         );
     }
+}
+
+#[test]
+fn every_command_that_a_session_or_its_server_answers_runs_with_remote() {
+    for argument_values in [
+        &["koshi", "list-sessions"][..],
+        &["koshi", "list-tabs"],
+        &["koshi", "list-panes"],
+        &["koshi", "list-clients"],
+        &["koshi", "inspect", "session", "work"],
+        &["koshi", "join", "work"],
+        &["koshi", "attach", "work"],
+        &["koshi", "detach", "work"],
+        &["koshi", "kill-session"],
+        &["koshi", "server-version"],
+        &["koshi", "new-tab"],
+        &["koshi", "actions", "run", "new-tab"],
+    ] {
+        assert!(
+            parse_cli_command(argument_values).can_run_on_server(),
+            "{argument_values:?}"
+        );
+    }
+    for argument_values in [
+        &["koshi", "doctor"][..],
+        &["koshi", "invite"],
+        &["koshi", "restart-servers"],
+        &["koshi", "update"],
+        &["koshi", "version"],
+        &["koshi", "actions", "list"],
+        &["koshi", "debug", "dump-state"],
+    ] {
+        assert!(
+            !parse_cli_command(argument_values).can_run_on_server(),
+            "{argument_values:?}"
+        );
+    }
+}
+
+#[test]
+fn every_command_that_names_a_session_reports_a_session_of_another_users_folder() {
+    let session_id = SessionId::from_uuid(build_fixed_test_uuid());
+    let owned_session_text = format!("1001/{session_id}");
+    let session_text = session_id.to_string();
+    for command_words in [
+        &["join"][..],
+        &["detach"],
+        &["detach", "--all"],
+        &["kill-session"],
+        &["server-version", "--session"],
+        &["list-panes", "--session"],
+        &["inspect", "session"],
+        &["new-tab", "--session"],
+        &["forward", "--session"],
+    ] {
+        let find_owned_session_id = |session_text: &str| {
+            parse_cli_command(&[&["koshi"], command_words, &[session_text]].concat())
+                .find_owned_session_argument()
+        };
+        assert_eq!(
+            find_owned_session_id(&owned_session_text),
+            Ok(Some(OwnedSessionId {
+                owner_user_id: 1001,
+                session_id,
+            })),
+            "{command_words:?}"
+        );
+        assert_eq!(
+            find_owned_session_id(&session_text),
+            Ok(None),
+            "{command_words:?}"
+        );
+        assert_eq!(find_owned_session_id("work"), Ok(None), "{command_words:?}");
+    }
+    assert_eq!(
+        parse_cli_command(&["koshi", "detach", "1001/work"]).find_owned_session_argument(),
+        parse_owned_session_id("1001/work").map(|_| None)
+    );
 }

@@ -1,6 +1,6 @@
 //! File service writes and name changes: the commit gate, change
 //! folders, and the serving of `WriteSessionFile`, `CreateFile`,
-//! `CreateFolder`, `SetUnixMode`, `CreateLink`, `Delete` and `Rename`.
+//! `CreateFolder`, `SetAttributes`, `CreateLink`, `Delete` and `Rename`.
 //!
 //! Every change call checks its whole path with
 //! [`validate_path_names`] before any lookup, opens the parent folder
@@ -17,9 +17,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 
 use koshi_ipc::file_service::{
-    select_readable_execute_bits, validate_written_ranges, CreatedLinkTarget, FileServiceAnswer,
+    validate_written_ranges, CreatedLinkTarget, EntryTime, EntryTimes, FileServiceAnswer,
     FileServiceRefusal, NotWritableReason, WrittenRange,
 };
+use koshi_storage::disk_sync::{sync_file, SyncStrength};
 
 use super::write_journal::{
     JournaledWriteStep, RecordedFileIdentity, RecordedModeChange, ReplayOutcome, WriteJournal,
@@ -562,9 +563,9 @@ fn refused_write(refusal: FileServiceRefusal) -> WriteCallOutcome {
     }
 }
 
-fn saved_write(new_version: String) -> WriteCallOutcome {
+fn saved_write(attributes: FileServiceAttributes) -> WriteCallOutcome {
     WriteCallOutcome {
-        outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { new_version }),
+        outcome: CallServeOutcome::Answered(FileServiceAnswer::Saved { attributes }),
         staging_path_to_delete_after_answer: None,
     }
 }
@@ -573,12 +574,14 @@ fn saved_write(new_version: String) -> WriteCallOutcome {
 /// target unchanged. If a commit and its rollback both fail, the journal
 /// keeps the backup and holds the file for replay. The caller removes
 /// unreferenced staging files after the answer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_write_session_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     base_version: &str,
     file_length_bytes: u64,
     written_ranges: &[WrittenRange],
+    entry_times: EntryTimes,
     stream_socket: &mut StreamSocket,
 ) -> WriteCallOutcome {
     let total_byte_count = match validate_written_ranges(written_ranges, file_length_bytes) {
@@ -658,6 +661,7 @@ pub(crate) fn serve_write_session_file_call(
         staged_byte_count: total_byte_count,
         old_file_length_bytes: entry_stat.file_length_bytes,
         file_length_bytes,
+        entry_times,
     };
     let mut write_outcome = receive_and_commit_staged_write(
         write_context,
@@ -675,7 +679,7 @@ pub(crate) fn serve_write_session_file_call(
     write_outcome
 }
 
-/// The staged bytes of one write and the shape of the new file.
+/// The staged bytes of one write, and the shape and the times of the new file.
 struct StagedWrite<'call> {
     write_id: String,
     staging_path: PathBuf,
@@ -683,6 +687,7 @@ struct StagedWrite<'call> {
     staged_byte_count: u64,
     old_file_length_bytes: u64,
     file_length_bytes: u64,
+    entry_times: EntryTimes,
 }
 
 impl StagedWrite<'_> {
@@ -752,9 +757,10 @@ fn receive_and_commit_staged_write(
         entry_stat,
         base_version,
         staged_write,
+        sync_strength: write_journal.find_commit_sync_strength(&change_target.change_folder.folder),
     };
     match staged_commit.commit() {
-        Ok(new_version) => saved_write(new_version),
+        Ok(saved_attributes) => saved_write(saved_attributes),
         Err(CommitFailure::Refused(refusal)) => refused_write(refusal),
         Err(CommitFailure::Undone {
             refusal,
@@ -804,21 +810,27 @@ struct StagedCommit<'call> {
     entry_stat: &'call EntryStat,
     base_version: &'call str,
     staged_write: &'call StagedWrite<'call>,
+    /// How each step but the last one syncs. The last step deletes the journal
+    /// record, with a sync that puts every step on permanent storage.
+    sync_strength: SyncStrength,
 }
 
 impl StagedCommit<'_> {
-    /// Commit the staged bytes in place, and answer the new version.
+    /// Commit the staged bytes in place, and answer the target's attributes
+    /// after the commit.
     ///
     /// 1. Opens the target at the base version.
     /// 2. Backs up the old bytes, syncs them, and records the commit in the
     ///    journal.
-    /// 3. Writes the ranges, sets the length, and syncs the target.
-    /// 4. Deletes the journal record.
+    /// 3. Writes the ranges, sets the length and the times, and syncs the
+    ///    target.
+    /// 4. Deletes the journal record, and syncs its folder. Every earlier step
+    ///    is then on permanent storage too.
     ///
     /// A failure after the first written byte puts the old bytes back. If that
     /// fails too, the record and the staging file stay, and the journal holds
     /// the target.
-    fn commit(&self) -> Result<String, CommitFailure> {
+    fn commit(&self) -> Result<FileServiceAttributes, CommitFailure> {
         let mut commit_target = self.open_commit_target()?;
         let mut staging_file = self
             .prepare_commit(&mut commit_target)
@@ -829,11 +841,13 @@ impl StagedCommit<'_> {
             &mut staging_file,
             self.staged_write.written_ranges,
             self.staged_write.file_length_bytes,
+            self.staged_write.entry_times,
+            self.sync_strength,
         )
         .map_err(|write_error| map_write_io_error(&write_error))
-        .and_then(|()| file_version_of_opened_file(target_file));
-        let new_version = match apply_result {
-            Ok(new_version) => new_version,
+        .and_then(|()| stat_held_file(target_file));
+        let saved_attributes = match apply_result {
+            Ok(saved_stat) => saved_stat.attributes(),
             Err(refusal) => return Err(self.roll_back(target_file, &mut staging_file, refusal)),
         };
         let write_id = self.staged_write.write_id.as_str();
@@ -847,7 +861,7 @@ impl StagedCommit<'_> {
             }
             return Err(self.roll_back(target_file, &mut staging_file, refusal));
         }
-        Ok(new_version)
+        Ok(saved_attributes)
     }
 
     /// Open the target for reading and writing at the base version. If only its
@@ -967,6 +981,7 @@ impl StagedCommit<'_> {
             &backed_up_ranges,
             &staged_write.staging_path,
             staged_write.staged_byte_count,
+            self.sync_strength,
         )
         .map_err(|backup_error| map_write_io_error(&backup_error))?;
         if commit_target.mode_change.is_none() || !backed_up_ranges.is_empty() {
@@ -1038,7 +1053,7 @@ impl StagedCommit<'_> {
 
     fn record_write_step(&self, write_step: &JournaledWriteStep) -> Result<(), FileServiceRefusal> {
         self.write_journal
-            .record_write_step(&self.staged_write.write_id, write_step)
+            .record_write_step(&self.staged_write.write_id, write_step, self.sync_strength)
             .map_err(|record_error| FileServiceRefusal::IoError {
                 error_detail: record_error.to_string(),
             })
@@ -1640,13 +1655,15 @@ pub(super) fn list_backed_up_ranges(
 
 /// Write the old bytes of each backed-up range of `target_file` into
 /// the staging file, one after another in range order from
-/// `backup_start_offset_byte_count`, then sync the staging file. The
-/// one sync covers the received bytes before that offset too.
+/// `backup_start_offset_byte_count`, then sync the staging file as
+/// `sync_strength` says. The one sync covers the received bytes before that
+/// offset too.
 fn write_backup_into_staging_file(
     target_file: &mut File,
     backed_up_ranges: &[WrittenRange],
     staging_path: &Path,
     backup_start_offset_byte_count: u64,
+    sync_strength: SyncStrength,
 ) -> io::Result<()> {
     let mut staging_file = std::fs::OpenOptions::new().write(true).open(staging_path)?;
     let mut backup_offset_byte_count = backup_start_offset_byte_count;
@@ -1660,7 +1677,7 @@ fn write_backup_into_staging_file(
         )?;
         backup_offset_byte_count += backed_up_range.byte_count;
     }
-    staging_file.sync_all()
+    sync_file(&staging_file, sync_strength)
 }
 
 /// Open a staging file that holds the upload and every backup range.
@@ -1713,13 +1730,16 @@ pub(super) fn restore_backed_up_bytes(
 }
 
 /// Write each staging range at its offset in `target_file`, set its
-/// length, and sync it. On Windows, closing `target_file` then leaves its
-/// last write time as the sync set it.
+/// length, give it `entry_times`, and sync it as `sync_strength` says. Times
+/// that the file system refuses leave a warning in the log, and the bytes stay.
+/// On Windows, closing `target_file` then leaves its last write time as it is.
 fn apply_in_place_ranges(
     target_file: &mut File,
     staging_file: &mut File,
     written_ranges: &[WrittenRange],
     file_length_bytes: u64,
+    entry_times: EntryTimes,
+    sync_strength: SyncStrength,
 ) -> io::Result<()> {
     let mut staging_offset_byte_count: u64 = 0;
     for written_range in written_ranges {
@@ -1733,10 +1753,165 @@ fn apply_in_place_ranges(
         staging_offset_byte_count += written_range.byte_count;
     }
     target_file.set_len(file_length_bytes)?;
-    target_file.sync_all()?;
+    if let Err(time_error) = set_times_of_opened_file(target_file, entry_times) {
+        tracing::warn!(%time_error, "a saved file did not get the times of its edit");
+    }
+    sync_file(target_file, sync_strength)?;
     #[cfg(windows)]
     keep_last_write_time_at_close(target_file)?;
     Ok(())
+}
+
+/// Give the file or folder that `opened_file` holds each time that
+/// `entry_times` holds. Its birth time stays.
+///
+/// # Errors
+/// The operating system error of the call that sets the times.
+#[cfg(unix)]
+pub(crate) fn set_times_of_opened_file(
+    opened_file: &File,
+    entry_times: EntryTimes,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if entry_times.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if macos_entry_attributes::set_held_entry_times(opened_file.as_raw_fd(), entry_times)? {
+        return Ok(());
+    }
+    let time_specs = build_time_specs(entry_times);
+    // SAFETY: the descriptor is open, and `time_specs` holds two times.
+    let set_result = unsafe { libc::futimens(opened_file.as_raw_fd(), time_specs.as_ptr()) };
+    if set_result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Give the entry that `opened_file` holds each time that `entry_times` holds.
+/// The handle needs `FILE_WRITE_ATTRIBUTES`.
+///
+/// # Errors
+/// The operating system error of `SetFileTime`.
+#[cfg(windows)]
+pub(crate) fn set_times_of_opened_file(
+    opened_file: &File,
+    entry_times: EntryTimes,
+) -> io::Result<()> {
+    if entry_times.is_empty() {
+        return Ok(());
+    }
+    let compute_system_time = |entry_time| match entry_time {
+        EntryTime::Now => std::time::SystemTime::now(),
+        EntryTime::UnixNanoseconds(unix_nanoseconds) => {
+            let distance_from_epoch =
+                std::time::Duration::from_nanos(unix_nanoseconds.unsigned_abs());
+            if unix_nanoseconds < 0 {
+                std::time::UNIX_EPOCH - distance_from_epoch
+            } else {
+                std::time::UNIX_EPOCH + distance_from_epoch
+            }
+        }
+    };
+    let mut file_times = std::fs::FileTimes::new();
+    if let Some(accessed_time) = entry_times.accessed_time {
+        file_times = file_times.set_accessed(compute_system_time(accessed_time));
+    }
+    if let Some(modified_time) = entry_times.modified_time {
+        file_times = file_times.set_modified(compute_system_time(modified_time));
+    }
+    opened_file.set_times(file_times)
+}
+
+/// The access time and the modification time of `entry_times` for `utimensat`
+/// and `futimens`.
+#[cfg(unix)]
+fn build_time_specs(entry_times: EntryTimes) -> [libc::timespec; 2] {
+    [entry_times.accessed_time, entry_times.modified_time].map(|entry_time| match entry_time {
+        None => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        Some(EntryTime::Now) => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+        Some(EntryTime::UnixNanoseconds(unix_nanoseconds)) => build_time_spec(unix_nanoseconds),
+    })
+}
+
+/// The `timespec` of a time in nanoseconds since 1970. A time before 1970 has
+/// negative seconds.
+#[cfg(unix)]
+pub(super) fn build_time_spec(unix_nanoseconds: i64) -> libc::timespec {
+    libc::timespec {
+        tv_sec: unix_nanoseconds.div_euclid(1_000_000_000),
+        tv_nsec: unix_nanoseconds.rem_euclid(1_000_000_000),
+    }
+}
+
+/// Give the entry `entry_name` each time that `entry_times` holds. Its birth
+/// time stays. A link is not followed.
+///
+/// # Errors
+/// The mapped refusal of a time that this account may not set, and
+/// [`FileServiceRefusal::NotFound`] when the name holds no entry.
+#[cfg(unix)]
+fn set_times_in_change_folder(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    entry_times: EntryTimes,
+) -> Result<(), FileServiceRefusal> {
+    use std::os::fd::AsRawFd;
+    let entry_c_string =
+        c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
+    #[cfg(target_os = "macos")]
+    if macos_entry_attributes::set_named_entry_times(
+        change_folder.folder.as_raw_fd(),
+        entry_c_string.as_ptr(),
+        entry_times,
+    )
+    .map_err(|set_error| map_unix_change_error(&set_error))?
+    {
+        return Ok(());
+    }
+    let time_specs = build_time_specs(entry_times);
+    // SAFETY: the folder handle is open, the name ends at a NUL, and
+    // `time_specs` holds two times.
+    let set_result = unsafe {
+        libc::utimensat(
+            change_folder.folder.as_raw_fd(),
+            entry_c_string.as_ptr(),
+            time_specs.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if set_result != 0 {
+        return Err(map_unix_change_error(&io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Give the entry `entry_name` each time that `entry_times` holds. A link is
+/// not followed.
+///
+/// # Errors
+/// The refusal of a failed open or time change.
+#[cfg(windows)]
+fn set_times_in_change_folder(
+    change_folder: &ChangeFolder,
+    entry_name: &str,
+    entry_times: EntryTimes,
+) -> Result<(), FileServiceRefusal> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
+    let opened_entry_file = open_relative_to_folder(
+        &change_folder.folder,
+        entry_name,
+        false,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
+    set_times_of_opened_file(&opened_entry_file, entry_times).map_err(map_io_error_to_refusal)
 }
 
 /// Tell the file system not to set the last write time of `written_file`
@@ -1835,37 +2010,29 @@ pub(crate) fn serve_create_folder_call(
     })
 }
 
-/// The mode that the entry of `entry_stat` gets from a `SetUnixMode` call
+/// The mode that the entry of `entry_stat` gets from a `SetAttributes` call
 /// that asks for `requested_mode`, by the rules of
-/// [`FileServiceCall::SetUnixMode`](koshi_ipc::file_service::FileServiceCall::SetUnixMode).
+/// [`FileServiceCall::SetAttributes`](koshi_ipc::file_service::FileServiceCall::SetAttributes).
+/// The mode that the viewer sees gives the mode that the entry has.
 fn compute_changed_mode(entry_stat: &EntryStat, requested_mode: u32) -> u32 {
-    let current_mode = entry_stat.unix_mode;
-    let is_regular_file = entry_stat.entry_kind == FileEntryKind::RegularFile;
-    let kept_special_bits = current_mode & requested_mode & 0o7000;
+    let kept_special_bits = entry_stat.unix_mode & requested_mode & 0o7000;
     let changed_mode = (requested_mode & 0o777) | kept_special_bits;
-    let mode_the_viewer_sees = if is_regular_file {
-        entry_stat.account_unix_mode & !0o111
-    } else {
-        entry_stat.account_unix_mode
-    };
-    if changed_mode == mode_the_viewer_sees {
-        return current_mode;
+    if changed_mode == entry_stat.account_unix_mode {
+        return entry_stat.unix_mode;
     }
-    if !is_regular_file {
-        return changed_mode;
-    }
-    changed_mode | select_readable_execute_bits(current_mode, requested_mode)
+    changed_mode
 }
 
-/// Serve one `SetUnixMode` call. An entry that already has the mode is not
-/// written.
+/// Serve one `SetAttributes` call. An entry that already has the mode gets no
+/// mode change.
 ///
-/// A link, a socket, a FIFO and a device answer `PermissionDenied`, and so
-/// does a mode that adds a set-user-id, set-group-id or sticky bit.
-pub(crate) fn serve_set_unix_mode_call(
+/// A mode for a link, a socket, a FIFO or a device answers `PermissionDenied`,
+/// and so does a mode that adds a set-user-id, set-group-id or sticky bit.
+pub(crate) fn serve_set_attributes_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
-    unix_mode: u32,
+    unix_mode: Option<u32>,
+    entry_times: EntryTimes,
 ) -> CallServeOutcome {
     let change_target = match resolve_change_target(path_names) {
         Ok(change_target) => change_target,
@@ -1878,45 +2045,67 @@ pub(crate) fn serve_set_unix_mode_call(
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
-    if !matches!(
+    let can_take_mode = matches!(
         entry_stat.entry_kind,
         FileEntryKind::RegularFile | FileEntryKind::Directory
-    ) {
+    );
+    if unix_mode.is_some() && !can_take_mode {
         return CallServeOutcome::Refused(FileServiceRefusal::PermissionDenied);
     }
     let _commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
         Ok(permit) => permit,
         Err(outcome) => return outcome,
     };
-    match set_verified_entry_mode(&change_target, &entry_stat.identity_key, unix_mode) {
+    match set_verified_entry_attributes(
+        &change_target,
+        &entry_stat.identity_key,
+        unix_mode,
+        entry_times,
+    ) {
         Ok(answer) => CallServeOutcome::Answered(answer),
         Err(refusal) => CallServeOutcome::Refused(refusal),
     }
 }
 
-/// Look at the entry again, set its mode, and answer its attributes.
-fn set_verified_entry_mode(
+/// Look at the entry again, set its mode, then its times, and answer its
+/// attributes.
+fn set_verified_entry_attributes(
     change_target: &ChangeTarget,
     identity_key: &str,
-    requested_mode: u32,
+    requested_mode: Option<u32>,
+    entry_times: EntryTimes,
 ) -> Result<FileServiceAnswer, FileServiceRefusal> {
     let change_folder = &change_target.change_folder;
     let entry_name = &change_target.entry_name;
-    let previous_stat = verify_entry_unchanged(change_folder, entry_name, identity_key, None)?;
-    let has_new_special_bit = requested_mode & 0o7000 & !previous_stat.unix_mode != 0;
-    if has_new_special_bit {
-        return Err(FileServiceRefusal::PermissionDenied);
+    let look_again = || verify_entry_unchanged(change_folder, entry_name, identity_key, None);
+    let previous_stat = look_again()?;
+    if let Some(requested_mode) = requested_mode {
+        let has_new_special_bit = requested_mode & 0o7000 & !previous_stat.unix_mode != 0;
+        if has_new_special_bit {
+            return Err(FileServiceRefusal::PermissionDenied);
+        }
+        let changed_mode = compute_changed_mode(&previous_stat, requested_mode);
+        if changed_mode != previous_stat.unix_mode {
+            set_mode_in_change_folder(change_folder, entry_name, &previous_stat, changed_mode)?;
+        }
     }
-    let changed_mode = compute_changed_mode(&previous_stat, requested_mode);
-    if changed_mode != previous_stat.unix_mode {
-        set_mode_in_change_folder(change_folder, entry_name, &previous_stat, changed_mode)?;
+    let has_same_content = |entry_stat: &EntryStat| {
+        entry_stat.file_length_bytes == previous_stat.file_length_bytes
+            && entry_stat.modified_time_unix_ns == previous_stat.modified_time_unix_ns
+    };
+    let mut current_stat = look_again()?;
+    let mut is_content_unchanged = has_same_content(&current_stat);
+    if !entry_times.is_empty() {
+        set_times_in_change_folder(change_folder, entry_name, entry_times)?;
+        current_stat = look_again()?;
+        is_content_unchanged &= match entry_times.modified_time {
+            Some(_) => current_stat.file_length_bytes == previous_stat.file_length_bytes,
+            None => has_same_content(&current_stat),
+        };
     }
-    let current_stat = verify_entry_unchanged(change_folder, entry_name, identity_key, None)?;
-    let has_same_content = current_stat.file_length_bytes == previous_stat.file_length_bytes
-        && current_stat.modified_time_unix_ns == previous_stat.modified_time_unix_ns;
-    Ok(FileServiceAnswer::UnixModeSet {
+    Ok(FileServiceAnswer::AttributesSet {
         attributes: current_stat.attributes(),
-        replaced_version: has_same_content.then_some(previous_stat.file_version),
+        replaced_version: is_content_unchanged.then_some(previous_stat.file_version),
     })
 }
 
@@ -2437,13 +2626,14 @@ fn create_link_in_change_folder(
     })
 }
 
-/// Serve one `Delete` call. The entry goes only while it still holds
-/// the identity and the version `deleted_version` names, looked at
-/// after the commit permit.
+/// Serve one `Delete` call. The entry goes only while it still is the one
+/// that this call found, at `deleted_version`, looked at after the commit
+/// permit. Without `deleted_version`, an empty folder goes at any version, and
+/// every other entry answers `NotFolder`.
 pub(crate) fn serve_delete_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
-    deleted_version: &str,
+    deleted_version: Option<&str>,
 ) -> CallServeOutcome {
     let change_target = match resolve_change_target(path_names) {
         Ok(change_target) => change_target,
@@ -2456,6 +2646,9 @@ pub(crate) fn serve_delete_call(
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
+    if deleted_version.is_none() && entry_stat.entry_kind != FileEntryKind::Directory {
+        return CallServeOutcome::Refused(FileServiceRefusal::NotFolder);
+    }
     let _commit_permit = match write_context.start_entry_commit(&[&entry_stat]) {
         Ok(permit) => permit,
         Err(outcome) => return outcome,
@@ -2471,14 +2664,14 @@ pub(crate) fn serve_delete_call(
 fn delete_verified_entry(
     change_target: &ChangeTarget,
     identity_key: &str,
-    deleted_version: &str,
+    deleted_version: Option<&str>,
 ) -> Result<(), FileServiceRefusal> {
     use std::os::fd::AsRawFd;
     let entry_stat = verify_entry_unchanged(
         &change_target.change_folder,
         &change_target.entry_name,
         identity_key,
-        Some(deleted_version),
+        deleted_version,
     )?;
     let entry_c_string = c_string_for_entry_name(&change_target.entry_name)
         .ok_or(FileServiceRefusal::InvalidName)?;
@@ -2511,7 +2704,7 @@ fn delete_verified_entry(
 fn delete_verified_entry(
     change_target: &ChangeTarget,
     identity_key: &str,
-    deleted_version: &str,
+    deleted_version: Option<&str>,
 ) -> Result<(), FileServiceRefusal> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     let opened_entry = match open_relative_to_folder(
@@ -2526,7 +2719,9 @@ fn delete_verified_entry(
     };
     check_stored_name_of_handle(&opened_entry, &change_target.entry_name)?;
     let entry_stat = windows_entry_stat_of_file(&opened_entry)?;
-    if entry_stat.identity_key != identity_key || entry_stat.file_version != deleted_version {
+    let is_at_deleted_version =
+        deleted_version.is_none_or(|deleted_version| entry_stat.file_version == deleted_version);
+    if entry_stat.identity_key != identity_key || !is_at_deleted_version {
         return Err(FileServiceRefusal::Changed);
     }
     mark_opened_file_for_delete(&opened_entry)
@@ -2537,7 +2732,7 @@ fn delete_verified_entry(
 fn delete_verified_entry(
     _change_target: &ChangeTarget,
     _identity_key: &str,
-    _deleted_version: &str,
+    _deleted_version: Option<&str>,
 ) -> Result<(), FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no delete on this platform".to_string(),
@@ -2547,7 +2742,8 @@ fn delete_verified_entry(
 /// Serve one `Rename` call. With `replaced_version`, the destination
 /// must stand at that version and is replaced; without it, a standing
 /// destination answers `Exists`, unless it is the source itself under
-/// another case. Both entries are looked at again after the commit
+/// another case. With `source_identity_key`, another entry at the source path
+/// answers `Changed`. Both entries are looked at again after the commit
 /// permit. If the source name still holds the source entry after the
 /// rename, the call answers `RenameUnsupportedByFileSystem`.
 pub(crate) fn serve_rename_call(
@@ -2555,6 +2751,7 @@ pub(crate) fn serve_rename_call(
     from_path_names: &[String],
     to_path_names: &[String],
     replaced_version: Option<&str>,
+    source_identity_key: Option<&str>,
 ) -> CallServeOutcome {
     let source_target = match resolve_change_target(from_path_names) {
         Ok(change_target) => change_target,
@@ -2571,6 +2768,9 @@ pub(crate) fn serve_rename_call(
         Ok(entry_stat) => entry_stat,
         Err(refusal) => return CallServeOutcome::Refused(refusal),
     };
+    if source_identity_key.is_some_and(|identity_key| identity_key != source_stat.identity_key) {
+        return CallServeOutcome::Refused(FileServiceRefusal::Changed);
+    }
     let destination_stat = match find_entry_in_change_folder(
         &destination_target.change_folder,
         &destination_target.entry_name,
@@ -2633,41 +2833,8 @@ pub(crate) fn serve_rename_call(
     if is_source_name_standing && from_path_names != to_path_names {
         return CallServeOutcome::Refused(FileServiceRefusal::RenameUnsupportedByFileSystem);
     }
-    if let (Some(_), Some(replaced_stat)) = (replaced_version, &destination_stat) {
-        give_replaced_execute_bits(&destination_target, &source_stat, replaced_stat);
-    }
     attributes_answer_for_path(to_path_names)
 }
-
-/// Give the file that a rename moved to `destination_target` the execute bits
-/// of the file it replaced, each one whose read bit it has. A failure leaves
-/// the mode as it is.
-fn give_replaced_execute_bits(
-    destination_target: &ChangeTarget,
-    moved_stat: &EntryStat,
-    replaced_stat: &EntryStat,
-) {
-    let is_file_over_file = moved_stat.entry_kind == FileEntryKind::RegularFile
-        && replaced_stat.entry_kind == FileEntryKind::RegularFile;
-    if !is_file_over_file {
-        return;
-    }
-    let moved_mode = moved_stat.unix_mode;
-    let mode_with_execute_bits =
-        moved_mode | select_readable_execute_bits(replaced_stat.unix_mode, moved_mode);
-    if mode_with_execute_bits == moved_mode {
-        return;
-    }
-    if let Err(refusal) = set_mode_in_change_folder(
-        &destination_target.change_folder,
-        &destination_target.entry_name,
-        moved_stat,
-        mode_with_execute_bits,
-    ) {
-        tracing::warn!(?refusal, "a replaced file's execute bits were not kept");
-    }
-}
-
 /// One `Rename` call after its checks: both held targets, their path
 /// names, the source stat, and whether a standing destination is
 /// replaced.
@@ -2916,7 +3083,7 @@ fn rename_by_link(
         source_identity: RecordedFileIdentity::from_entry_stat(rename_request.source_stat),
     };
     write_journal
-        .record_write_step(&write_id, &record_step)
+        .record_write_step(&write_id, &record_step, SyncStrength::Durable)
         .map_err(|record_error| map_write_io_error(&record_error))?;
     let source_folder = &rename_request.source_target.change_folder;
     let destination_folder = &rename_request.destination_target.change_folder;

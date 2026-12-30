@@ -43,6 +43,7 @@ use koshi_layout::solver::solve_layout_with_sizing;
 use koshi_layout::tree::LayoutNode;
 use koshi_pty::backend::state::{CarriedPtyPane, PtyBackend};
 use koshi_session::client::{Client, ClientOrigin, ClientRegistry, FloatingPaneView};
+use koshi_session::session::state::DEFAULT_LAST_PANE_AREA;
 use koshi_terminal::engine::GraphicsEvent;
 use koshi_terminal::graphics::{
     DecodedImage, GraphicsProtocol, ImageAction, ImageDisplay, ImageRecord,
@@ -543,6 +544,7 @@ fn migrate_format_five_keeps_the_floating_panes_every_client_view_and_the_saved_
             ]),
             shown_floating_pane_ids: vec![cells_floating_pane_id],
             unannounced_arrival: None,
+            last_taken_request_id: 0,
         }
     );
 }
@@ -1820,7 +1822,7 @@ fn build_populated_server() -> PopulatedServer {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: None,
+                    tab_reference: None,
                     direction,
                 },
                 working_directory: None,
@@ -3952,6 +3954,7 @@ fn a_saved_view_store_crosses_the_file_with_its_waiting_hash_and_its_filed_view(
             floating_pane_view_by_floating_pane_id: HashMap::new(),
             shown_floating_pane_ids: Vec::new(),
             unannounced_arrival: None,
+            last_taken_request_id: 0,
         })
     );
 }
@@ -4177,6 +4180,15 @@ fn a_profile_session_carried_before_any_attach_keeps_its_starting_tab_and_pane()
     let starting_tab_pane_ids = server.session_by_id[&session_id].tabs[&starting_tab_id]
         .get_layout_tree()
         .list_leaf_pane_ids();
+    let last_pane_area = Size {
+        column_count: 132,
+        row_count: 41,
+    };
+    server
+        .session_by_id
+        .get_mut(&session_id)
+        .expect("the session")
+        .last_pane_area = last_pane_area;
     let carried_pty_panes = build_carried_pty_panes(&server, session_id);
     let (resume_header, resume_body) = server
         .carry_out(&carried_pty_panes)
@@ -4191,6 +4203,10 @@ fn a_profile_session_carried_before_any_attach_keeps_its_starting_tab_and_pane()
     assert_eq!(
         resumed_server.session_by_id[&session_id].starting_tab_id,
         Some(starting_tab_id)
+    );
+    assert_eq!(
+        resumed_server.session_by_id[&session_id].last_pane_area,
+        last_pane_area
     );
 
     let attachment = resumed_server
@@ -4396,6 +4412,26 @@ fn list_pane_screen_texts(resume_body: &ResumeBody) -> Vec<(PaneId, String)> {
     pane_screen_texts
 }
 
+/// Remove `last_taken_request_id` from every object in `json_value`. Returns how
+/// many it removed.
+fn remove_last_taken_request_ids(json_value: &mut serde_json::Value) -> usize {
+    match json_value {
+        serde_json::Value::Object(json_fields) => {
+            let removed_count = usize::from(json_fields.remove("last_taken_request_id").is_some());
+            removed_count
+                + json_fields
+                    .values_mut()
+                    .map(remove_last_taken_request_ids)
+                    .sum::<usize>()
+        }
+        serde_json::Value::Array(json_elements) => json_elements
+            .iter_mut()
+            .map(remove_last_taken_request_ids)
+            .sum(),
+        _ => 0,
+    }
+}
+
 #[test]
 fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_operator_tables() {
     // The build's own body, holding plain screens and no link on any cell.
@@ -4435,6 +4471,17 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
         .as_object_mut()
         .expect("the body is an object")
         .remove("last_operator_by_pane_id");
+    resume_file_json["raw_body"]["session_by_id"][session_id.get_uuid().to_string()]
+        .as_object_mut()
+        .expect("the session is an object")
+        .remove("last_pane_area")
+        .expect("the session holds its last pane area");
+    let removed_taken_input_count =
+        remove_last_taken_request_ids(&mut resume_file_json["raw_body"]);
+    assert_eq!(
+        removed_taken_input_count, 2,
+        "one client and one saved view"
+    );
     std::fs::write(
         &resume_file_path,
         serde_json::to_vec(&resume_file_json).expect("the format 6 file encodes"),
@@ -4455,6 +4502,10 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
     );
     assert_eq!(read_body.last_typist_client_id_by_pane_id, HashMap::new());
     assert_eq!(read_body.last_operator_by_pane_id, HashMap::new());
+    assert_eq!(
+        read_body.session_by_id[&session_id].last_pane_area,
+        DEFAULT_LAST_PANE_AREA
+    );
     for carried_pane_state in read_body.carried_pane_state_by_pane_id.values() {
         assert_eq!(
             list_visible_hyperlink_entries(&carried_pane_state.terminal_state),

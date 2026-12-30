@@ -210,6 +210,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
             typed_pane_id: Some(pane_id),
             input_pane_moved_by_others_count: 8,
             dropped_input_request_count: 9,
+            last_taken_request_id: 10,
+            input_refusal_count: 11,
         },
     }
 }
@@ -672,7 +674,9 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                 "is_mouse_selection_enabled": false,
                 "typed_pane_id": "00000000-0000-0000-0000-000000000004",
                 "input_pane_moved_by_others_count": 8,
-                "dropped_input_request_count": 9
+                "dropped_input_request_count": 9,
+                "last_taken_request_id": 10,
+                "input_refusal_count": 11
             }
         })
     );

@@ -1,61 +1,21 @@
-//! Tests for choosing a running session, ending it, and reading the target
-//! of `koshi detach`.
+//! Tests for ending the session `koshi kill-session` names, against stand-in
+//! sessions.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
-use std::time::SystemTime;
 
-use koshi_core::command::CliExitCode;
-use koshi_core::discovery::{SessionDiscovery, SessionOverview};
-use koshi_core::event::{Event, QuitCause, RejectReason};
-use koshi_core::ids::OwnedSessionId;
+use koshi_core::command::{CliExitCode, Command};
+use koshi_core::discovery::SessionOverview;
+use koshi_core::event::{Event, QuitCause};
+use koshi_core::ids::{OwnedSessionId, SessionId};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transport::{Connection, Listener};
-use uuid::Uuid;
 
 use super::*;
-use koshi_test_support::fixtures::{build_accepted_hello_result, send_ipc_reply};
-
-fn build_session_overview(session_name: &str) -> SessionOverview {
-    build_named_session_overview(SessionId::new(), session_name)
-}
-
-fn build_named_session_overview(session_id: SessionId, session_name: &str) -> SessionOverview {
-    SessionOverview {
-        session: SessionDiscovery {
-            session_id,
-            session_name: session_name.to_string(),
-            created_at: SystemTime::UNIX_EPOCH,
-            attached_client_ids: Vec::new(),
-            pane_count: 0,
-        },
-        tabs: Vec::new(),
-        panes: Vec::new(),
-        clients: Vec::new(),
-    }
-}
-
-fn build_complete_discovery(session_overviews: Vec<SessionOverview>) -> Discovered {
-    Discovered {
-        sessions: session_overviews,
-        unasked_session_count: 0,
-        unread_path_count: 0,
-        owner_user_id_by_session_id: HashMap::new(),
-        gap_notes: Vec::new(),
-    }
-}
-
-fn build_incomplete_discovery(session_overviews: Vec<SessionOverview>) -> Discovered {
-    Discovered {
-        sessions: session_overviews,
-        unasked_session_count: 1,
-        unread_path_count: 0,
-        owner_user_id_by_session_id: HashMap::new(),
-        gap_notes: Vec::new(),
-    }
-}
+use koshi_test_support::fixtures::{
+    build_accepted_hello_result, build_session_overview, send_ipc_reply,
+};
 
 fn build_test_runtime_directory(test_label: &str) -> PathBuf {
     #[cfg(unix)]
@@ -204,176 +164,13 @@ fn serve_kill_session_without_discovery(
 }
 
 #[test]
-fn a_name_selects_its_session() {
-    let quiet_session_overview = build_session_overview("quiet-lake");
-    let quiet_session_id = quiet_session_overview.session.session_id;
-    let discovered_sessions = build_complete_discovery(vec![
-        build_session_overview("amber-fox"),
-        quiet_session_overview,
-    ]);
-
-    assert_eq!(
-        resolve_discovered_session_target(&discovered_sessions, Some("quiet-lake"))
-            .expect("name matches"),
-        (quiet_session_id, None)
-    );
-}
-
-#[test]
-fn a_name_selects_another_users_session_with_its_owner() {
-    let quiet_session_overview = build_session_overview("quiet-lake");
-    let quiet_session_id = quiet_session_overview.session.session_id;
-    let discovered_sessions = Discovered {
-        owner_user_id_by_session_id: HashMap::from([(quiet_session_id, 1001)]),
-        ..build_complete_discovery(vec![
-            build_session_overview("amber-fox"),
-            quiet_session_overview,
-        ])
-    };
-
-    assert_eq!(
-        resolve_discovered_session_target(&discovered_sessions, Some("quiet-lake"))
-            .expect("name matches"),
-        (quiet_session_id, Some(1001))
-    );
-}
-
-#[test]
-fn no_name_selects_the_only_running_session() {
-    let quiet_session_overview = build_session_overview("quiet-lake");
-    let quiet_session_id = quiet_session_overview.session.session_id;
-
-    assert_eq!(
-        resolve_discovered_session_target(
-            &build_complete_discovery(vec![quiet_session_overview]),
-            None,
-        )
-        .expect("sole session"),
-        (quiet_session_id, None)
-    );
-}
-
-#[test]
-fn an_unknown_name_uses_the_session_not_found_exit_code() {
-    let session_resolution_error = resolve_discovered_session_target(
-        &build_complete_discovery(vec![build_session_overview("quiet-lake")]),
-        Some("missing"),
-    )
-    .expect_err("name is absent");
-
-    assert_eq!(
-        CliExitCode::from(&session_resolution_error),
-        CliExitCode::SessionNotFound
-    );
-    let CliError::SessionNotFound { session_name } = session_resolution_error else {
-        panic!("expected SessionNotFound, got {session_resolution_error:?}");
-    };
-    assert_eq!(session_name, "missing");
-}
-
-#[test]
-fn no_running_session_uses_the_session_not_found_exit_code() {
-    let session_resolution_error =
-        resolve_discovered_session_target(&build_complete_discovery(Vec::new()), None)
-            .expect_err("nothing to kill");
-
-    assert_eq!(
-        CliExitCode::from(&session_resolution_error),
-        CliExitCode::SessionNotFound
-    );
-    let CliError::NoSessions = session_resolution_error else {
-        panic!("expected NoSessions, got {session_resolution_error:?}");
-    };
-}
-
-#[test]
-fn duplicate_names_list_every_session_id() {
-    let first_session_id = SessionId::from_uuid(Uuid::from_u128(1));
-    let second_session_id = SessionId::from_uuid(Uuid::from_u128(2));
-    let session_resolution_error = resolve_discovered_session_target(
-        &build_complete_discovery(vec![
-            build_named_session_overview(first_session_id, "quiet-lake"),
-            build_named_session_overview(second_session_id, "quiet-lake"),
-        ]),
-        Some("quiet-lake"),
-    )
-    .expect_err("two sessions share the name");
-
-    let CliError::CommandRejected { reason, help } = session_resolution_error else {
-        panic!("expected a rejected command");
-    };
-    assert_eq!(reason, RejectReason::TargetAmbiguous);
-    assert_eq!(
-        help,
-        Some(format!(
-            "several sessions are named `quiet-lake`: {first_session_id}, {second_session_id}; use the session id"
-        ))
-    );
-}
-
-#[test]
-fn several_sessions_need_a_name() {
-    let session_resolution_error = resolve_discovered_session_target(
-        &build_complete_discovery(vec![
-            build_session_overview("quiet-lake"),
-            build_session_overview("amber-fox"),
-        ]),
-        None,
-    )
-    .expect_err("several sessions need a name");
-
-    let CliError::CommandRejected { reason, help } = session_resolution_error else {
-        panic!("expected a rejected command");
-    };
-    assert_eq!(reason, RejectReason::TargetAmbiguous);
-    assert_eq!(
-        help,
-        Some("several sessions are running; name one: koshi kill-session <name>".to_string())
-    );
-}
-
-#[test]
-fn an_incomplete_census_cannot_prove_a_name_is_unique() {
-    let session_resolution_error = resolve_discovered_session_target(
-        &build_incomplete_discovery(vec![build_session_overview("quiet-lake")]),
-        Some("quiet-lake"),
-    )
-    .expect_err("another session may share the name");
-
-    let CliError::IpcUnavailable { detail } = session_resolution_error else {
-        panic!("expected IpcUnavailable, got {session_resolution_error:?}");
-    };
-    assert_eq!(
-        detail,
-        "cannot tell whether `quiet-lake` is unique (1 running session did not answer)"
-    );
-}
-
-#[test]
-fn an_incomplete_census_cannot_apply_the_count_rule() {
-    let session_resolution_error = resolve_discovered_session_target(
-        &build_incomplete_discovery(vec![build_session_overview("quiet-lake")]),
-        None,
-    )
-    .expect_err("another session may be running");
-
-    let CliError::IpcUnavailable { detail } = session_resolution_error else {
-        panic!("expected IpcUnavailable, got {session_resolution_error:?}");
-    };
-    assert_eq!(
-        detail,
-        "cannot tell which session to kill; name one: koshi kill-session <name> \
-         (1 running session did not answer)"
-    );
-}
-
-#[test]
 fn kill_by_name_submits_quit_to_that_session() {
     let runtime_directory = build_test_runtime_directory("named");
-    let quiet_session_overview = build_session_overview("quiet-lake");
+    let quiet_session_overview =
+        build_session_overview("quiet-lake", SessionId::new(), &[], &[], &[]);
     let kill_server_thread = serve_kill_session(&runtime_directory, quiet_session_overview);
 
-    let session_ending = kill_session_in_runtime_directory(
+    let session_end_report = kill_session_in_runtime_directory(
         &runtime_directory,
         None,
         Some(&SessionReference::SessionName("quiet-lake".to_string())),
@@ -381,8 +178,8 @@ fn kill_by_name_submits_quit_to_that_session() {
     .expect("kill exchange succeeds");
 
     assert_eq!(
-        session_ending,
-        SessionEnding::Quit {
+        session_end_report,
+        SessionEndReport::Quit {
             stopped_process_count: 0
         }
     );
@@ -393,15 +190,16 @@ fn kill_by_name_submits_quit_to_that_session() {
 #[test]
 fn kill_without_a_name_submits_quit_to_the_only_session() {
     let runtime_directory = build_test_runtime_directory("sole");
-    let quiet_session_overview = build_session_overview("quiet-lake");
+    let quiet_session_overview =
+        build_session_overview("quiet-lake", SessionId::new(), &[], &[], &[]);
     let kill_server_thread = serve_kill_session(&runtime_directory, quiet_session_overview);
 
-    let session_ending = kill_session_in_runtime_directory(&runtime_directory, None, None)
+    let session_end_report = kill_session_in_runtime_directory(&runtime_directory, None, None)
         .expect("kill exchange succeeds");
 
     assert_eq!(
-        session_ending,
-        SessionEnding::Quit {
+        session_end_report,
+        SessionEndReport::Quit {
             stopped_process_count: 0
         }
     );
@@ -415,7 +213,7 @@ fn kill_by_session_id_submits_quit_without_discovery() {
     let session_id = SessionId::new();
     let kill_server_thread = serve_kill_session_without_discovery(&runtime_directory, session_id);
 
-    let session_ending = kill_session_in_runtime_directory(
+    let session_end_report = kill_session_in_runtime_directory(
         &runtime_directory,
         None,
         Some(&SessionReference::SessionId(session_id)),
@@ -423,8 +221,8 @@ fn kill_by_session_id_submits_quit_without_discovery() {
     .expect("kill exchange succeeds");
 
     assert_eq!(
-        session_ending,
-        SessionEnding::Quit {
+        session_end_report,
+        SessionEndReport::Quit {
             stopped_process_count: 0
         }
     );
@@ -495,24 +293,4 @@ fn kill_by_owned_session_id_looks_in_that_users_folder_alone() {
     };
     assert_eq!(session_name, format!("{other_user_id}/{session_id}"));
     let _ = std::fs::remove_dir_all(&runtime_directory);
-}
-
-#[test]
-fn detach_by_owned_session_id_goes_to_that_session_and_refuses_any_other_slash_form() {
-    let runtime_directory = PathBuf::from("/home/user/missing-runtime");
-    let session_id = SessionId::new();
-
-    assert_eq!(
-        resolve_detach_target(&runtime_directory, None, &format!("1001/{session_id}"))
-            .expect("the owned id reads without a lookup"),
-        (session_id, Some(1001), None)
-    );
-    let malformed_target_result = resolve_detach_target(&runtime_directory, None, "1001/work");
-    let Err(CliError::InvalidArgs { detail }) = malformed_target_result else {
-        panic!("expected InvalidArgs, got {malformed_target_result:?}");
-    };
-    assert_eq!(
-        detail,
-        "expected `<user id>/session-<uuid>`, such as `1001/session-<uuid>`"
-    );
 }

@@ -41,12 +41,19 @@
 //! not the pane that takes the input (`Server::subscribe`).
 
 use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
 
 use crate::server::Server;
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::key::KeyInput;
 use koshi_input::keyboard::encode_key_input;
+use koshi_ipc::machine_uptime::MachineUptime;
+use koshi_ipc::protocol::MAX_INPUT_AGE_DURATION;
 use koshi_layout::content::find_content_rect;
+
+/// The longest time a client waits for the frame that names an input the
+/// session took from it.
+const INPUT_REPORT_DELAY_DURATION: Duration = Duration::from_secs(1);
 
 impl Server {
     /// React to input reaching `pane_id`'s child from `client_id`: drop the
@@ -180,6 +187,64 @@ impl Server {
         let tab_id = attached_client.get_active_tab_id();
         let client_solve = session.compute_client_solve(attached_client, tab_id)?;
         find_content_rect(&client_solve, pane_id).map(|_| pane_id)
+    }
+
+    /// Take the input that request `request_id` of `client_id` carries, typed at
+    /// `typed_at` on this machine's uptime clock, whose reading now is
+    /// `session_uptime`. Returns whether the session handles the input.
+    ///
+    /// - An input typed at most [`MAX_INPUT_AGE_DURATION`] ago is taken:
+    ///   `request_id` becomes the client's last taken input. The client's next
+    ///   frame names it, and with no frame until
+    ///   [`INPUT_REPORT_DELAY_DURATION`] after `current_time`, one goes for it.
+    /// - An older input, and an input whose age is not known because either
+    ///   time is `None`, is refused, and the client's next frame says so
+    ///   ([`Client::refuse_input`](koshi_session::client::Client::refuse_input)).
+    /// - Every input after a refusal is dropped until the client answers the
+    ///   refusal, and so is an input of a client no session holds.
+    /// - An input whose `request_id` is not above the last taken one is dropped:
+    ///   an ended connection brought it before.
+    ///
+    /// Example: Enter typed one second before the lid closes arrives when the
+    /// laptop wakes, 10 minutes later. The session refuses it, and the pane
+    /// gets no byte.
+    pub(crate) fn take_client_input(
+        &mut self,
+        client_id: ClientId,
+        request_id: u64,
+        typed_at: Option<MachineUptime>,
+        session_uptime: Option<MachineUptime>,
+        current_time: Instant,
+    ) -> bool {
+        let Some(client) = self.get_client_mut(client_id) else {
+            return false;
+        };
+        if client.is_refusing_input() || request_id <= client.get_last_taken_request_id() {
+            return false;
+        }
+        let is_recent = match (typed_at, session_uptime) {
+            (Some(typed_at), Some(session_uptime)) => {
+                let input_age_ms = session_uptime
+                    .get_millis()
+                    .saturating_sub(typed_at.get_millis());
+                Duration::from_millis(input_age_ms) <= MAX_INPUT_AGE_DURATION
+            }
+            _ => false,
+        };
+        if !is_recent {
+            client.refuse_input();
+            self.allow_client_frame_now(client_id);
+            return false;
+        }
+        client.set_last_taken_request_id(request_id);
+        for frame_subscription in &mut self.subscriptions {
+            if frame_subscription.client_id == client_id {
+                frame_subscription
+                    .input_report_due_at
+                    .get_or_insert(current_time + INPUT_REPORT_DELAY_DURATION);
+            }
+        }
+        true
     }
 
     /// Whether input that `client_id` typed against a frame carrying

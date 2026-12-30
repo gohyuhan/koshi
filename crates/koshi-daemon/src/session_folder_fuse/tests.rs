@@ -115,6 +115,7 @@ fn open_folder_of_unreachable_server(state_directory: &Path) -> SessionFolder {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     };
     SessionFolder::open(state_directory, &saved_server).expect("the folder opens")
@@ -126,7 +127,16 @@ fn a_truncate_that_has_to_wait_for_a_rename_leaves_the_file_as_it_is() {
     let (held_rename, folder, file_entry_id) =
         SessionFolder::open_with_edited_test_file_in_rename(test_directory.path());
     let file_system = build_test_file_system(&folder, test_directory.path());
-    let truncate = || file_system.set_entry_attributes(file_entry_id, true, None, Some(0), None);
+    let truncate = || {
+        file_system.set_entry_attributes(
+            file_entry_id,
+            true,
+            None,
+            Some(0),
+            EntryTimes::default(),
+            None,
+        )
+    };
 
     assert!(run_without_change_wait(truncate).is_none());
     assert_eq!(folder.read_unfinished_test_edit_length(), Some(4));
@@ -144,7 +154,14 @@ fn a_truncate_gives_the_attributes_with_the_new_length() {
     let file_system = build_test_file_system(&folder, test_directory.path());
 
     let attributes = run_without_change_wait(|| {
-        file_system.set_entry_attributes(file_entry_id, true, None, Some(1), None)
+        file_system.set_entry_attributes(
+            file_entry_id,
+            true,
+            None,
+            Some(1),
+            EntryTimes::default(),
+            None,
+        )
     })
     .expect("the truncate waits for no change")
     .expect("the truncate lands");
@@ -171,8 +188,14 @@ fn a_length_change_by_path_needs_the_write_bit_and_one_by_handle_does_not() {
     };
 
     for unix_mode in [None, Some(0o600)] {
-        let set_result =
-            file_system.set_entry_attributes(file_entry_id, false, unix_mode, Some(3), None);
+        let set_result = file_system.set_entry_attributes(
+            file_entry_id,
+            false,
+            unix_mode,
+            Some(3),
+            EntryTimes::default(),
+            None,
+        );
         assert_eq!(
             set_result.map_err(i32::from).map(|_| ()),
             Err(libc::EACCES),
@@ -181,9 +204,49 @@ fn a_length_change_by_path_needs_the_write_bit_and_one_by_handle_does_not() {
         assert_eq!(read_mode_and_length(), (0o444, 0));
     }
     file_system
-        .set_entry_attributes(file_entry_id, true, None, Some(3), None)
+        .set_entry_attributes(
+            file_entry_id,
+            true,
+            None,
+            Some(3),
+            EntryTimes::default(),
+            None,
+        )
         .expect("the length is set through the open file");
     assert_eq!(read_mode_and_length(), (0o444, 3));
+    folder.close();
+}
+
+#[test]
+fn a_time_change_gives_the_attributes_with_the_new_time() {
+    let test_directory = tempfile::tempdir().expect("the test folder makes");
+    let folder = Arc::new(open_folder_of_unreachable_server(test_directory.path()));
+    let file_entry_id = folder
+        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
+        .expect("the file is made")
+        .entry_id;
+    let file_system = build_test_file_system(&folder, test_directory.path());
+    let old_time = UNIX_EPOCH - Duration::new(1, 500_000_000);
+    let entry_times = EntryTimes {
+        accessed_time: None,
+        modified_time: Some(build_entry_time(TimeOrNow::SpecificTime(old_time))),
+    };
+
+    for file_length_bytes in [None, Some(3)] {
+        let attributes = file_system
+            .set_entry_attributes(
+                file_entry_id,
+                true,
+                None,
+                file_length_bytes,
+                entry_times,
+                None,
+            )
+            .expect("the time is set");
+        assert_eq!(attributes.modified_time_unix_ns, -1_500_000_000);
+        assert_eq!(file_attr(file_entry_id, &attributes).mtime, old_time);
+        assert_eq!(attributes.file_length_bytes, file_length_bytes.unwrap_or(0));
+    }
     folder.close();
 }
 

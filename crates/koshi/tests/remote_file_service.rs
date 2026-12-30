@@ -25,10 +25,10 @@ use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
     format_version_refusal, open_remote_connection, RemoteClientFrame, RemoteServerFrame,
-    REMOTE_REFUSED,
 };
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
 use koshi_ipc::transport::{is_io_timeout, Connection};
+use koshi_link::error::CliError;
 use koshi_link::file_service_client::{
     dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
 };
@@ -129,9 +129,9 @@ fn list_folder_entries(
 
 /// One router with remote access on and one running session.
 struct FileServiceTestSession {
+    _session_processes: RunningSessions,
     _router: RunningRouter,
     router_connection: Connection,
-    _session_processes: RunningSessions,
     listener_address: SocketAddr,
     certificate_fingerprint: String,
     session_id: SessionId,
@@ -280,16 +280,14 @@ fn a_file_service_connection_admitted_by_a_whole_machine_grant_answers_read_call
 }
 
 #[test]
-fn a_file_service_hello_with_a_one_session_grant_gets_the_generic_refusal() {
+fn a_file_service_hello_with_a_one_session_grant_is_not_admitted() {
     let mut test_session = start_file_service_test_session();
     let granted_token = grant_token(
         &mut test_session.router_connection,
         TokenScope::Session(test_session.session_id),
     );
     match dial(&test_session, &granted_token) {
-        Err(FileServiceDialError::Refused { message }) => {
-            assert_eq!(message, REMOTE_REFUSED);
-        }
+        Err(FileServiceDialError::NotAdmitted(CliError::AccessRefused { .. })) => {}
         other => panic!("the dial outcome is {other:?}"),
     }
 }
@@ -317,13 +315,11 @@ fn a_file_service_dial_reaches_the_second_address_when_nothing_listens_at_the_fi
 }
 
 #[test]
-fn a_file_service_hello_with_a_wrong_secret_gets_the_generic_refusal() {
+fn a_file_service_hello_with_a_wrong_secret_is_not_admitted() {
     let test_session = start_file_service_test_session();
     let wrong_token = ConnectionToken::generate();
     match dial(&test_session, &wrong_token) {
-        Err(FileServiceDialError::Refused { message }) => {
-            assert_eq!(message, REMOTE_REFUSED);
-        }
+        Err(FileServiceDialError::NotAdmitted(CliError::AccessRefused { .. })) => {}
         other => panic!("the dial outcome is {other:?}"),
     }
 }
@@ -383,9 +379,7 @@ fn a_revoked_grant_ends_the_file_service_connection() {
 
     wait_until_call_ends(&connection, &file_names);
     match dial(&test_session, &granted_token) {
-        Err(FileServiceDialError::Refused { message }) => {
-            assert_eq!(message, REMOTE_REFUSED);
-        }
+        Err(FileServiceDialError::NotAdmitted(CliError::AccessRefused { .. })) => {}
         other => panic!("the redial outcome is {other:?}"),
     }
 }
@@ -755,7 +749,7 @@ fn a_save_arrives_after_the_last_session_ended() {
     let _entry_name = attributes_answer.entry_name;
     let attributes_before = attributes_answer.attributes;
     end_last_session(&mut test_session);
-    let new_version = connection
+    let saved_attributes = connection
         .write_session_file(
             &file_names,
             &attributes_before.file_version,
@@ -772,7 +766,7 @@ fn a_save_arrives_after_the_last_session_ended() {
         .expect("the attributes read after the save");
     let _entry_name = attributes_answer.entry_name;
     let attributes_after = attributes_answer.attributes;
-    assert_eq!(attributes_after.file_version, new_version);
+    assert_eq!(attributes_after, saved_attributes);
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -878,10 +872,13 @@ fn a_name_change_round_trip_over_tls() {
         .path()
         .join("made-by-call");
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
-    let folder_attributes = connection
+    let created_folder = connection
         .create_folder(&path_names_of(&folder_path), 0o777)
         .expect("the folder creates");
-    assert_eq!(folder_attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(
+        created_folder.folder_attributes.entry_kind,
+        FileEntryKind::Directory
+    );
     let file_path = folder_path.join("new.txt");
     let file_attributes = connection
         .create_file(&path_names_of(&file_path), 0o666)
@@ -893,6 +890,7 @@ fn a_name_change_round_trip_over_tls() {
             &path_names_of(&file_path),
             &path_names_of(&renamed_path),
             None,
+            Some(&file_attributes.entry_identity_key),
         )
         .expect("the file renames");
     assert_eq!(renamed_attributes.entry_kind, FileEntryKind::RegularFile);
@@ -919,7 +917,7 @@ fn a_name_change_round_trip_over_tls() {
     connection
         .delete_entry(
             &path_names_of(&renamed_path),
-            &current_attributes.file_version,
+            Some(&current_attributes.file_version),
         )
         .expect("the file deletes");
     assert!(!renamed_path.exists());

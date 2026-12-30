@@ -6,6 +6,8 @@
 //! [`in_process_session`] runs one session server on a thread of the test
 //! process. [`session_connection`] speaks to a session server either way.
 //! [`session_folder_desk`] starts a desk router and opens session folders on it.
+//! [`saved_desk`] saves a running session's server as `desk`, and reads the
+//! screen of a client that joins it.
 //! [`link_relay`] delays, holds or drops the bytes between a viewer and the
 //! router's remote port.
 //! [`tailscale_stand_in`] gives koshi a `tailscale` that prints the status a test
@@ -28,6 +30,7 @@
 
 pub mod in_process_session;
 pub mod link_relay;
+pub mod saved_desk;
 pub mod session_connection;
 pub mod session_folder_desk;
 pub mod tailscale_stand_in;
@@ -38,15 +41,14 @@ pub mod terminal_client;
 pub mod terminal_client;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use koshi::session_end::list_pane_holder_records;
 use koshi_core::ids::SessionId;
 use koshi_core::process::{PtySize, ShellKind, SpawnSpec};
 use koshi_host::process_tree::{self, ProcessRecord};
@@ -66,6 +68,8 @@ use koshi_ipc::router::{
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_link::router_ends::RouterEndLog;
+use koshi_link::session_end::list_pane_holder_records;
 use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fixtures::start_program_process;
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
@@ -922,12 +926,27 @@ pub fn grant_device_access(
     scope: TokenScope,
     previous_token: Option<&ConnectionToken>,
 ) -> ConnectionToken {
+    grant_device_access_for(router_connection, identity, scope, previous_token, None)
+}
+
+/// Let a device in as [`grant_device_access`] does, for
+/// `grant_lifetime_duration`, or with no end for `None`.
+///
+/// # Panics
+/// When the router makes no invite, or the invite gives no grant.
+pub fn grant_device_access_for(
+    router_connection: &mut Connection,
+    identity: &str,
+    scope: TokenScope,
+    previous_token: Option<&ConnectionToken>,
+    grant_lifetime_duration: Option<Duration>,
+) -> ConnectionToken {
     let invite_result = send_router_request(
         router_connection,
         RouterRequestKind::CreateInvite {
             invited_identity: Some(identity.to_string()),
             scope,
-            expires_in: None,
+            expires_in: grant_lifetime_duration,
             tailscale_node_id: None,
         },
     );
@@ -1028,6 +1047,13 @@ pub fn build_no_such_session_result(session_id: SessionId) -> RouterResult {
         code: IpcErrorCode::NotFound,
         message: format!("no session {session_id} is running"),
     })
+}
+
+/// Wait until the session that starts the next router lets go of the end log
+/// of `runtime_directory`: that router then answers, and the process that
+/// started it has ended.
+pub fn wait_for_end_log_release(runtime_directory: &Path) {
+    drop(RouterEndLog::lock(runtime_directory).expect("the end log opens"));
 }
 
 /// The router serving `runtime_directory`, which a command started on finding
@@ -1375,6 +1401,7 @@ pub fn build_saved_server(
         certificate_fingerprint,
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -1419,4 +1446,42 @@ pub fn list_saved_server_records(
         )
     })
     .collect()
+}
+
+/// Start the echo server on a loopback port: it echoes every chunk back
+/// slowly enough for a cut to land mid-transfer, and ends its write side
+/// at end of input.
+pub fn start_echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
+    let echo_port = listener.local_addr().expect("the echo address").port();
+    std::thread::spawn(move || {
+        for accepted_stream in listener.incoming() {
+            let Ok(mut echo_stream) = accepted_stream else {
+                continue;
+            };
+            let _ = echo_stream.set_read_timeout(Some(WAIT_DURATION));
+            std::thread::spawn(move || {
+                let mut read_buffer = [0u8; 32768];
+                loop {
+                    match echo_stream.read(&mut read_buffer) {
+                        Ok(0) => {
+                            let _ = echo_stream.shutdown(Shutdown::Write);
+                            return;
+                        }
+                        Ok(read_byte_count) => {
+                            if echo_stream
+                                .write_all(&read_buffer[..read_byte_count])
+                                .is_err()
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    echo_port
 }

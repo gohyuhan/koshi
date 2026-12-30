@@ -20,6 +20,7 @@ fn call_record_accepts_the_exact_cap_and_rejects_one_extra_byte() {
             start_offset_byte_count: 0,
             byte_count: 1,
         }],
+        entry_times: EntryTimes::default(),
     };
     let padding = MAX_CALL_RECORD_BYTE_COUNT as usize - serde_json::to_vec(&call).unwrap().len();
     if let FileServiceCall::WriteSessionFile { base_version, .. } = &mut call {
@@ -160,7 +161,7 @@ fn unexpected_roots_answer_names_roots_variant() {
 #[test]
 fn unexpected_saved_answer_names_saved_variant() {
     let answer = FileServiceAnswer::Saved {
-        new_version: "v9".to_string(),
+        attributes: listed_entry(String::new()).attributes,
     };
     assert_eq!(
         unexpected_answer_error(&answer),
@@ -203,37 +204,147 @@ fn expired_slot_deadline_rejects_the_call_even_with_free_slots() {
 #[test]
 fn oversized_range_head_is_rejected_before_writing_bytes() {
     let mut wire = Vec::new();
-    write_file_service_record(
+    write_answer_record(
         &mut wire,
-        &FileServiceAnswer::RangeHead {
+        FileServiceAnswer::RangeHead {
             file_version: "v1".into(),
             byte_count: 9,
         },
-    )
-    .unwrap();
+    );
     let mut bytes = vec![7];
     assert_eq!(
-        read_range_answer(&mut wire.as_slice(), 8, &mut bytes).err(),
+        read_range_answer(&mut wire.as_slice(), &AtomicU64::new(0), 8, &mut bytes).err(),
         Some(malformed_answer("range exceeds the requested byte count"))
     );
     assert_eq!(bytes, [7]);
+}
+
+/// Write the answer of one whole file to `wire`.
+fn write_file_answer(wire: &mut Vec<u8>, file_version: &str, file_bytes: &[u8]) {
+    write_answer_record(
+        wire,
+        FileServiceAnswer::RangeHead {
+            file_version: file_version.into(),
+            byte_count: file_bytes.len() as u64,
+        },
+    );
+    wire.extend_from_slice(file_bytes);
+    write_answer_record(
+        wire,
+        FileServiceAnswer::RangeTrailer {
+            file_version: file_version.into(),
+            file_byte_count: file_bytes.len() as u64,
+        },
+    );
+}
+
+/// Read the answers of the files `src/a`, `src/b` and `docs/a` from `wire`: each
+/// path with its version and bytes or its refusal, and how the call ended.
+#[allow(clippy::type_complexity)]
+fn read_three_file_answers(
+    wire: &[u8],
+) -> (
+    Vec<(String, Result<(String, Vec<u8>), FileServiceRefusal>)>,
+    Result<(), FileServiceCallError>,
+) {
+    let make_folder = |folder_name: &str, file_names: &[&str]| SmallFilesOfFolder {
+        folder_path_names: vec![folder_name.to_string()],
+        file_names: file_names.iter().map(|name| name.to_string()).collect(),
+    };
+    let mut file_answers = Vec::new();
+    let call_result = read_small_file_answers(
+        &mut &wire[..],
+        &AtomicU64::new(0),
+        &[make_folder("src", &["a", "b"]), make_folder("docs", &["a"])],
+        &mut |path_names, file_answer| {
+            file_answers.push((
+                path_names.join("/"),
+                file_answer.map(|(range_answer, file_bytes)| {
+                    (range_answer.head_file_version, file_bytes.to_vec())
+                }),
+            ));
+        },
+    );
+    (file_answers, call_result)
+}
+
+#[test]
+fn small_file_answers_go_on_after_a_refusal_before_and_after_the_bytes_of_a_file() {
+    let mut wire = Vec::new();
+    write_answer_record(
+        &mut wire,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::NotFound,
+        },
+    );
+    write_answer_record(
+        &mut wire,
+        FileServiceAnswer::RangeHead {
+            file_version: "v1".into(),
+            byte_count: 3,
+        },
+    );
+    wire.extend_from_slice(&[0; 3]);
+    write_answer_record(
+        &mut wire,
+        FileServiceAnswer::Refused {
+            refusal: FileServiceRefusal::PermissionDenied,
+        },
+    );
+    write_file_answer(&mut wire, "v2", b"docs");
+    assert_eq!(
+        read_three_file_answers(&wire),
+        (
+            vec![
+                ("src/a".to_string(), Err(FileServiceRefusal::NotFound)),
+                (
+                    "src/b".to_string(),
+                    Err(FileServiceRefusal::PermissionDenied)
+                ),
+                (
+                    "docs/a".to_string(),
+                    Ok(("v2".to_string(), b"docs".to_vec()))
+                ),
+            ],
+            Ok(())
+        )
+    );
+}
+
+#[test]
+fn a_cut_small_files_answer_gives_each_file_before_the_cut() {
+    let mut wire = Vec::new();
+    write_file_answer(&mut wire, "v1", b"whole");
+    let first_file_byte_count = wire.len();
+    write_file_answer(&mut wire, "v1", b"cut");
+    for cut_byte_count in [first_file_byte_count, wire.len() - 1] {
+        assert_eq!(
+            read_three_file_answers(&wire[..cut_byte_count]),
+            (
+                vec![(
+                    "src/a".to_string(),
+                    Ok(("v1".to_string(), b"whole".to_vec()))
+                )],
+                Err(FileServiceCallError::ConnectionEnded)
+            )
+        );
+    }
 }
 
 #[test]
 fn listing_rejects_a_duplicate_folder() {
     let mut wire = Vec::new();
     for _ in 0..2 {
-        write_file_service_record(
+        write_answer_record(
             &mut wire,
-            &FileServiceAnswer::FolderListed {
+            FileServiceAnswer::FolderListed {
                 folder_path_names: vec![],
                 folder: make_unwatched_folder(),
             },
-        )
-        .unwrap();
+        );
     }
     assert_eq!(
-        read_listing(wire.as_slice(), &[]).err(),
+        read_listing(wire.as_slice(), &AtomicU64::new(0), &[]).err(),
         Some(malformed_answer("invalid or repeated listed folder"))
     );
 }
@@ -254,9 +365,10 @@ fn listing_rejects_a_name_past_its_byte_limit() {
             },
             FileServiceAnswer::ListingEnd,
         ] {
-            write_file_service_record(&mut wire, &answer).expect("the answer writes");
+            write_answer_record(&mut wire, answer);
         }
-        read_listing(wire.as_slice(), &[]).map(|listed_folders| listed_folders.len())
+        read_listing(wire.as_slice(), &AtomicU64::new(0), &[])
+            .map(|listed_folders| listed_folders.len())
     };
     let longest_name = "a".repeat(MAX_ENTRY_NAME_BYTE_COUNT);
     let longest_unrepresentable_name = "a".repeat(MAX_UNREPRESENTABLE_NAME_BYTE_COUNT);
@@ -310,6 +422,15 @@ fn an_answered_entry_name_that_no_path_can_hold_is_rejected() {
     );
 }
 
+/// Write one answer record with the answer number 0.
+fn write_answer_record(wire: &mut Vec<u8>, answer: FileServiceAnswer) {
+    let numbered_answer = NumberedAnswer {
+        answer_number: 0,
+        answer,
+    };
+    write_file_service_record(wire, &numbered_answer).expect("the answer writes");
+}
+
 fn make_unwatched_folder() -> FolderWatchState {
     FolderWatchState {
         folder_attributes: listed_entry(String::new()).attributes,
@@ -348,15 +469,14 @@ fn write_entries_records(
                 ))
             })
             .collect();
-        write_file_service_record(
+        write_answer_record(
             wire,
-            &FileServiceAnswer::FolderEntries {
+            FileServiceAnswer::FolderEntries {
                 folder_path_names: folder_path_names.to_vec(),
                 entries,
                 unrepresentable_entry_names: Vec::new(),
             },
-        )
-        .unwrap();
+        );
         written_count += record_count;
     }
 }
@@ -366,16 +486,16 @@ fn listing_accepts_a_requested_folder_larger_than_the_subtree_limit() {
     let mut wire = Vec::new();
     let entry_count = 200_001;
     write_entries_records(&mut wire, &[], entry_count, 0);
-    write_file_service_record(
+    write_answer_record(
         &mut wire,
-        &FileServiceAnswer::FolderListed {
+        FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
             folder: make_unwatched_folder(),
         },
-    )
-    .unwrap();
-    write_file_service_record(&mut wire, &FileServiceAnswer::ListingEnd).unwrap();
-    let listed_folders = read_listing(wire.as_slice(), &[]).expect("the listing reads");
+    );
+    write_answer_record(&mut wire, FileServiceAnswer::ListingEnd);
+    let listed_folders =
+        read_listing(wire.as_slice(), &AtomicU64::new(0), &[]).expect("the listing reads");
     assert_eq!(listed_folders.len(), 1);
     assert_eq!(listed_folders[0].entries.len(), entry_count);
 }
@@ -384,14 +504,13 @@ fn listing_accepts_a_requested_folder_larger_than_the_subtree_limit() {
 fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
     let mut wire = Vec::new();
     write_entries_records(&mut wire, &[], 1, 0);
-    write_file_service_record(
+    write_answer_record(
         &mut wire,
-        &FileServiceAnswer::FolderListed {
+        FileServiceAnswer::FolderListed {
             folder_path_names: Vec::new(),
             folder: make_unwatched_folder(),
         },
-    )
-    .unwrap();
+    );
     let subfolder_names = vec!["sub".to_string()];
     write_entries_records(
         &mut wire,
@@ -399,16 +518,15 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
         MAX_SUBFOLDER_ENTRY_COUNT + 1,
         0,
     );
-    write_file_service_record(
+    write_answer_record(
         &mut wire,
-        &FileServiceAnswer::FolderListed {
+        FileServiceAnswer::FolderListed {
             folder_path_names: subfolder_names,
             folder: make_unwatched_folder(),
         },
-    )
-    .unwrap();
+    );
     assert_eq!(
-        read_listing(wire.as_slice(), &[]).err(),
+        read_listing(wire.as_slice(), &AtomicU64::new(0), &[]).err(),
         Some(malformed_answer("subtree exceeds the entry count"))
     );
 }
@@ -431,17 +549,37 @@ fn listing_accepts_a_drive_root_answer_with_a_canonical_drive_letter() {
     let mut wire = Vec::new();
     let drive_path_names = vec!["C".to_string()];
     write_entries_records(&mut wire, &drive_path_names, 1, 0);
-    write_file_service_record(
+    write_answer_record(
         &mut wire,
-        &FileServiceAnswer::FolderListed {
+        FileServiceAnswer::FolderListed {
             folder_path_names: drive_path_names.clone(),
             folder: make_unwatched_folder(),
         },
-    )
-    .unwrap();
-    write_file_service_record(&mut wire, &FileServiceAnswer::ListingEnd).unwrap();
-    let listed_folders =
-        read_listing(wire.as_slice(), &drive_path_names).expect("the listing reads");
+    );
+    write_answer_record(&mut wire, FileServiceAnswer::ListingEnd);
+    let listed_folders = read_listing(wire.as_slice(), &AtomicU64::new(0), &drive_path_names)
+        .expect("the listing reads");
     assert_eq!(listed_folders.len(), 1);
     assert_eq!(listed_folders[0].folder_path_names, drive_path_names);
+}
+
+#[test]
+fn an_answer_with_a_lower_number_does_not_lower_the_last_answer_number() {
+    let last_answer_number = AtomicU64::new(0);
+    for (answer_number, expected_last_number) in [(4, 4), (3, 4), (5, 5)] {
+        let mut wire = Vec::new();
+        let numbered_answer = NumberedAnswer {
+            answer_number,
+            answer: FileServiceAnswer::Deleted,
+        };
+        write_file_service_record(&mut wire, &numbered_answer).expect("the answer writes");
+        assert_eq!(
+            read_answer(&mut wire.as_slice(), &last_answer_number),
+            Ok(FileServiceAnswer::Deleted)
+        );
+        assert_eq!(
+            last_answer_number.load(Ordering::SeqCst),
+            expected_last_number
+        );
+    }
 }

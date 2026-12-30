@@ -29,8 +29,8 @@ pub(super) enum FolderChange {
     Delete { path_names: Vec<String> },
     /// The entry appears.
     Create { path_names: Vec<String> },
-    /// The entry gets other permission bits.
-    SetMode { path_names: Vec<String> },
+    /// The entry gets other permission bits, other times, or both.
+    SetAttributes { path_names: Vec<String> },
 }
 
 impl FolderChange {
@@ -42,7 +42,7 @@ impl FolderChange {
             } => vec![from_path_names, to_path_names],
             FolderChange::Delete { path_names }
             | FolderChange::Create { path_names }
-            | FolderChange::SetMode { path_names } => vec![path_names],
+            | FolderChange::SetAttributes { path_names } => vec![path_names],
         }
     }
 

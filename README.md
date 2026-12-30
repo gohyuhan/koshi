@@ -79,9 +79,13 @@ small KDL files, and shell commands can control a running session.
 - ⚙️ **Config files** — keep app settings, themes, keybindings, and layouts separate; a change applies as soon as the file is saved.
 - 💾 **Saved layouts** — start tabs, panes, commands, directories, environment values, and locked input from a profile.
 - 🪵 **Logging** — write optional per-session and router text or JSON logs without terminal content, each file capped in size, with the logs of old sessions deleted.
+- 📂 **Session folder** — the files of another machine show in `~/koshi/<server>` on yours; every app opens and saves them there, also while the network is away, and Ctrl+click on a path in a pane opens it (Linux and macOS).
+- 🔌 **Port forwards** — `koshi forward` brings a port of another machine to `localhost`, from a shell or from a pane; `auto-forward-ports` does it for each port that a program in a pane listens on, and a forward outlives a dropped link.
+- 🪄 **Your machine at hand** — `koshi open` in a pane opens a link or a file on the machine you sit at, `koshi paste` reads its clipboard, and `git` and `ssh` in the pane use its ssh agent; the first join asks whether a server may do this.
+- ⚡ **Fast on a slow link** — typed text shows at once, before the other machine answers.
 - 🌐 **Remote sessions** — attach to a session on another machine over TLS 1.3 with the hybrid post-quantum key exchange `X25519MLKEM768` only, a certificate fingerprint check, and an access token.
 - 🔑 **Access tokens** — grant, revoke, and list the tokens that reach your sessions; each grant covers one session or every session.
-- 🔁 **Reconnect** — a dropped remote link dials again for two minutes and puts your tabs, focus, and scroll position back.
+- 🔁 **Reconnect** — a dropped remote link dials again until you quit, at once when your network comes back, and puts your tabs, focus, and scroll position back.
 - 👤 **Same-machine sharing** — let the other users of this machine list, attach to, and kill your sessions (macOS and Linux).
 - ♻️ **Update in place** — `koshi update` restarts each running session into the new build, keeping its panes, their programs, and their scrollback.
 - 🩺 **Installation check** — `koshi doctor` rates config, shell, terminal, directories, router, and remote access.
@@ -382,7 +386,9 @@ List and inspect commands accept `--format table` or `--format json`.
 
 ### Panes
 
-Inside Koshi, omitted targets use the current session, tab, pane, or client.
+Inside Koshi, omitted targets use the current session, tab, and pane, and the
+terminal that typed in the pane last. A session with no terminal attached also
+takes `new-tab`, `new-pane`, and `run`.
 Outside Koshi, give a target unless exactly one running session can be chosen.
 
 | Command | Result |
@@ -446,7 +452,8 @@ holding a `fail` row exits 1, and a run of only `ok` and `warn` rows exits 0.
 ### Sharing and remote access
 
 The global `--remote <SERVER>` flag runs one command against another machine.
-It works with `join`, `list-sessions`, and the pane, tab and input commands.
+It works with `join`, `detach`, `kill-session`, `server-version`, the listings,
+and the pane, tab and input commands.
 
 To let a device in, run `koshi invite` on the machine holding the sessions. Then
 run `koshi join --invite` on the device and paste the code.
@@ -460,10 +467,22 @@ run `koshi join --invite` on the device and paste the code.
 | `koshi invite --revoke <NAME> [--session <SESSION>]` | Stop the access that a name has |
 | `koshi join --invite [--remote <ADDRESS>]` | Take a code, save the machine that made it, and open its sessions |
 | `koshi join --remote <SERVER> [SESSION]` | Open a session on the saved server `SERVER` names, or on a device of your tailnet that invited this one |
-| `koshi list-sessions --remote <SERVER>` | List the sessions on that server |
+| `koshi list-sessions --remote <SERVER>` | List the sessions on that server. `list-tabs`, `list-panes`, `list-clients` and `inspect` take `--remote` too |
+| `koshi detach <ID> --remote <SERVER>` | Detach a client of that server |
+| `koshi kill-session [SESSION] --remote <SERVER>` | End a session on that server |
+| `koshi server-version --remote <SERVER>` | List the koshi build that each koshi server of that machine runs |
 | `koshi remote list [--format table\|json]` | List the servers this machine has saved |
 | `koshi remote edit <SERVER>` | Change one saved server's name or addresses |
 | `koshi remote forget <SERVER>` | Drop one saved server |
+| `koshi forward [-L <SPEC>]... [-R <SPEC>]... [--remote <SERVER>]` | Forward ports between your machine and the server, from a shell with `--remote` or from a pane |
+| `koshi forward open <PORT\|URL\|PANE_ID> [--remote <SERVER>]` | Forward one port of the server to the same port of your machine |
+| `koshi forward list` and `koshi forward close <FORWARD_ID>\|--all` | List the forwards, or end them. Both take `--remote` |
+| `koshi forward ssh-agent --remote <SERVER>` | Share your ssh agent with the panes of that server while the command runs |
+| `koshi folder <SERVER> [--close]` | Show the files of a saved server under `~/koshi/<SERVER>`, or unmount them |
+| `koshi open <PATH or URL>...` | In a pane: open files, folders and links on the machine you sit at |
+| `koshi paste` | In a pane: print the clipboard text of the machine you sit at |
+| `koshi download <PATH>... [--remote <SERVER>] [--to <FOLDER>] [--replace]` | In a pane: offer files to your terminal. With `--remote`: copy files of that server here |
+| `koshi upload <PATH>... --remote <SERVER>` | Copy files of this machine into the uploads folder of that server |
 
 `koshi invite` runs on the machine holding the sessions; the rest run on the
 machine connecting to it.

@@ -7,7 +7,7 @@
 //! under a pane holder are ended and counted once the session quit.
 
 use std::path::PathBuf;
-use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::process::Child;
 
 use koshi_core::ids::parse_prefixed_uuid;
 use koshi_ipc::endpoint::compute_socket_address;
@@ -18,13 +18,16 @@ use koshi_test_support::fixtures::{
     build_restarting_refusal, spawn_session_listening_before_it_advertises,
     spawn_session_replacing_its_image, start_program_process, NO_SUCH_PROCESS_ID,
 };
+use koshi_test_support::stand_in_session::{
+    build_stand_in_command, end_stand_in_session, format_stand_in_file_name, run_stand_in_session,
+    spawn_long_running_child, start_stand_in_session, STAND_IN_CHILD_COUNT,
+};
 use tempfile::TempDir;
 
 use super::*;
 
-/// The environment variable that makes [`run_stand_in_session_process`] start
-/// its children and wait.
-const STAND_IN_SESSION_VARIABLE: &str = "KOSHI_TEST_STAND_IN_SESSION";
+/// The name of the ignored test a stand-in session process runs.
+const STAND_IN_TEST_NAME: &str = "session_end::tests::run_stand_in_session_process";
 
 /// The environment variable naming the directory in which
 /// [`run_stand_in_session_process`] writes an endpoint file naming its own
@@ -41,9 +44,6 @@ const STAND_IN_PANE_HOLDER_DIRECTORY_VARIABLE: &str = "KOSHI_TEST_STAND_IN_PANE_
 /// The environment variable holding the session id, such as
 /// `session-<uuid>`, whose pane holder address a stand-in serves.
 const STAND_IN_PANE_HOLDER_SESSION_VARIABLE: &str = "KOSHI_TEST_STAND_IN_PANE_HOLDER_SESSION";
-
-/// The number of children a stand-in session starts.
-const STAND_IN_CHILD_COUNT: usize = 2;
 
 /// A fresh runtime directory under `/tmp` on Unix, where a session socket
 /// path fits a Unix socket address, and under the folder
@@ -78,27 +78,6 @@ fn write_endpoint_file_naming_process(
     endpoint_file_path
 }
 
-/// A child process that runs for 600 s: `/bin/sleep 600` on Linux and macOS,
-/// `ping` 600 times on Windows. On Linux and macOS the spawn searches no
-/// `PATH` directory, and starts no process other than the child.
-fn spawn_long_running_child() -> Child {
-    let mut child_command = if cfg!(windows) {
-        let mut child_command = ProcessCommand::new("ping");
-        child_command.args(["-n", "600", "127.0.0.1"]);
-        child_command
-    } else {
-        let mut child_command = ProcessCommand::new("/bin/sleep");
-        child_command.arg("600");
-        child_command
-    };
-    child_command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the child process starts")
-}
-
 /// A child from [`spawn_long_running_child`], and its record.
 fn start_recorded_long_running_child() -> (Child, ProcessRecord) {
     let child = spawn_long_running_child();
@@ -116,9 +95,7 @@ fn end_child(mut child: Child) {
 /// [`STAND_IN_SELF_CHECK_VARIABLE`] set, it runs that check and exits. With
 /// [`STAND_IN_PANE_HOLDER_DIRECTORY_VARIABLE`] set, it serves the address
 /// [`compute_supervisor_socket_address`] gives for its own process id and
-/// waits 600 s. With [`STAND_IN_SESSION_VARIABLE`] set, it starts
-/// [`STAND_IN_CHILD_COUNT`] children from [`spawn_long_running_child`] and
-/// waits 600 s. Without any of them, it does nothing.
+/// waits 600 s. With neither, it runs [`run_stand_in_session`].
 #[test]
 #[ignore = "runs only inside a stand-in session process"]
 fn run_stand_in_session_process() {
@@ -150,92 +127,7 @@ fn run_stand_in_session_process() {
             find_server_process_record(&endpoint_file_path, std::process::id()).is_none();
         std::process::exit(if is_refused { 0 } else { 1 });
     }
-    if std::env::var_os(STAND_IN_SESSION_VARIABLE).is_none() {
-        return;
-    }
-    let _children: Vec<Child> = (0..STAND_IN_CHILD_COUNT)
-        .map(|_| spawn_long_running_child())
-        .collect();
-    std::thread::sleep(Duration::from_secs(600));
-}
-
-/// The command that runs [`run_stand_in_session_process`] in a copy of this
-/// test binary saved as `program_file_name` in `program_directory`, with no
-/// input and its output discarded. Start it with [`start_program_process`].
-fn build_stand_in_command(program_directory: &Path, program_file_name: &str) -> ProcessCommand {
-    let program_path = program_directory.join(program_file_name);
-    std::fs::copy(
-        std::env::current_exe().expect("the test binary has a path"),
-        &program_path,
-    )
-    .expect("the test binary is copied");
-    let mut stand_in_command = ProcessCommand::new(&program_path);
-    stand_in_command
-        .args([
-            "--exact",
-            "session_end::tests::run_stand_in_session_process",
-            "--ignored",
-            "--test-threads=1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    stand_in_command
-}
-
-/// A stand-in session process: a copy of this test binary saved as
-/// `program_file_name` in `program_directory`, running
-/// [`run_stand_in_session_process`]. Hands back the process, its record, and
-/// the records of its children once all of them run.
-pub(crate) fn start_stand_in_session(
-    program_directory: &Path,
-    program_file_name: &str,
-) -> (Child, ProcessRecord, Vec<ProcessRecord>) {
-    let mut child = start_program_process(
-        build_stand_in_command(program_directory, program_file_name)
-            .env(STAND_IN_SESSION_VARIABLE, "1"),
-    );
-    let wait_end = Instant::now() + Duration::from_secs(10);
-    let started_records = loop {
-        if let Some(child_record) = process_tree::find_process_record(child.id()) {
-            let member_records = process_tree::list_member_records(
-                std::slice::from_ref(&child_record),
-                &process_tree::list_process_records().expect("the process list is readable"),
-            );
-            if member_records.len() == STAND_IN_CHILD_COUNT {
-                break Some((child_record, member_records));
-            }
-        }
-        if Instant::now() >= wait_end {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let Some((child_record, member_records)) = started_records else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("the stand-in session never started its children");
-    };
-    assert_eq!(child_record.executable_name, program_file_name);
-    (child, child_record, member_records)
-}
-
-/// End a stand-in session process and its children.
-pub(crate) fn end_stand_in_session(mut child: Child, member_records: &[ProcessRecord]) {
-    let _ = child.kill();
-    let _ = child.wait();
-    process_tree::stop_processes(member_records, Duration::ZERO);
-}
-
-/// The file name a stand-in session runs under: `koshi` or `koshi.exe` for a
-/// session, and another name for a process that is not koshi.
-pub(crate) fn format_stand_in_file_name(is_koshi: bool) -> &'static str {
-    match (is_koshi, cfg!(windows)) {
-        (true, true) => "koshi.exe",
-        (true, false) => "koshi",
-        (false, true) => "other.exe",
-        (false, false) => "other",
-    }
+    run_stand_in_session();
 }
 
 #[test]
@@ -381,8 +273,12 @@ fn find_server_process_record_refuses_the_koshi_process_that_asks() {
     let runtime_directory = build_short_runtime_directory();
 
     let self_check_status = start_program_process(
-        build_stand_in_command(runtime_directory.path(), format_stand_in_file_name(true))
-            .env(STAND_IN_SELF_CHECK_VARIABLE, runtime_directory.path()),
+        build_stand_in_command(
+            runtime_directory.path(),
+            format_stand_in_file_name(true),
+            STAND_IN_TEST_NAME,
+        )
+        .env(STAND_IN_SELF_CHECK_VARIABLE, runtime_directory.path()),
     )
     .wait()
     .expect("the stand-in runs its check");
@@ -393,8 +289,11 @@ fn find_server_process_record_refuses_the_koshi_process_that_asks() {
 #[test]
 fn find_server_process_record_refuses_a_process_that_does_not_run_koshi() {
     let runtime_directory = build_short_runtime_directory();
-    let (child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(false));
+    let (child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(false),
+        STAND_IN_TEST_NAME,
+    );
     let endpoint_file_path =
         write_endpoint_file_naming_process(runtime_directory.path(), SessionId::new(), child.id());
 
@@ -413,8 +312,11 @@ fn find_server_process_record_refuses_a_process_that_does_not_run_koshi() {
 #[test]
 fn find_server_process_record_accepts_koshi_that_started_before_its_endpoint_file() {
     let runtime_directory = build_short_runtime_directory();
-    let (child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     let endpoint_file_path =
         write_endpoint_file_naming_process(runtime_directory.path(), SessionId::new(), child.id());
 
@@ -440,8 +342,11 @@ fn find_server_process_record_accepts_koshi_that_started_before_its_endpoint_fil
 #[test]
 fn find_server_process_record_accepts_koshi_whose_program_file_was_renamed_to_a_backup_name() {
     let runtime_directory = build_short_runtime_directory();
-    let (child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     std::fs::rename(
         runtime_directory
             .path()
@@ -465,8 +370,11 @@ fn find_server_process_record_accepts_koshi_whose_program_file_was_renamed_to_a_
 fn end_session_leaves_an_unconfirmed_process_running_and_names_it() {
     let runtime_directory = build_short_runtime_directory();
     let session_id = SessionId::new();
-    let (child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(false));
+    let (child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(false),
+        STAND_IN_TEST_NAME,
+    );
     write_endpoint_file_naming_process(runtime_directory.path(), session_id, child.id());
 
     let end_error = end_session(runtime_directory.path(), None, session_id, None)
@@ -508,8 +416,11 @@ fn end_session_gives_the_quit_failure_for_an_endpoint_naming_no_running_process(
 fn end_session_ends_a_confirmed_session_that_cannot_quit_and_every_process_under_it() {
     let runtime_directory = build_short_runtime_directory();
     let session_id = SessionId::new();
-    let (mut child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_endpoint_file_naming_process(runtime_directory.path(), session_id, child.id());
 
     let session_ending = end_session(runtime_directory.path(), None, session_id, None)
@@ -517,7 +428,7 @@ fn end_session_ends_a_confirmed_session_that_cannot_quit_and_every_process_under
 
     assert_eq!(
         session_ending,
-        SessionEnding::Stopped {
+        SessionEndReport::Stopped {
             kill_session_failure: format!("session {session_id} is not running"),
             session_process_id: child.id(),
             stopped_process_count: STAND_IN_CHILD_COUNT,
@@ -575,8 +486,11 @@ fn end_session_ends_the_processes_under_a_session_that_exits_while_its_quit_runs
     // closes with no answer.
     let runtime_directory = build_short_runtime_directory();
     let session_id = SessionId::new();
-    let (mut child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_endpoint_file_naming_process(runtime_directory.path(), session_id, child.id());
     let socket_address = compute_socket_address(runtime_directory.path(), session_id);
     let session_listener = Listener::bind(&socket_address).expect("bind the session socket");
@@ -595,7 +509,7 @@ fn end_session_ends_the_processes_under_a_session_that_exits_while_its_quit_runs
         .expect("the stand-in session ended");
     assert_eq!(
         session_ending.expect("the session is ended"),
-        SessionEnding::Quit {
+        SessionEndReport::Quit {
             stopped_process_count: STAND_IN_CHILD_COUNT,
         }
     );
@@ -617,7 +531,7 @@ fn start_stand_in_pane_holder(
     session_id: SessionId,
 ) -> (Child, bool) {
     let pane_holder_child = start_program_process(
-        build_stand_in_command(program_directory, program_file_name)
+        build_stand_in_command(program_directory, program_file_name, STAND_IN_TEST_NAME)
             .env(STAND_IN_PANE_HOLDER_DIRECTORY_VARIABLE, runtime_directory)
             .env(
                 STAND_IN_PANE_HOLDER_SESSION_VARIABLE,
@@ -708,8 +622,11 @@ fn end_session_ends_a_pane_holder_that_still_runs_after_its_session_quit_on_wind
     let runtime_directory = build_short_runtime_directory();
     let pane_holder_program_directory = build_short_runtime_directory();
     let session_id = SessionId::new();
-    let (mut child, child_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut child, child_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     let (mut pane_holder_child, is_address_bound) = start_stand_in_pane_holder(
         pane_holder_program_directory.path(),
         runtime_directory.path(),
@@ -760,7 +677,7 @@ fn end_session_ends_a_pane_holder_that_still_runs_after_its_session_quit_on_wind
     };
     assert_eq!(
         session_ending.expect("the session is ended"),
-        SessionEnding::Quit {
+        SessionEndReport::Quit {
             stopped_process_count: expected_stopped_process_count,
         }
     );
@@ -822,8 +739,11 @@ fn stop_pane_holder_trees_left_running_ends_nothing_when_the_holder_and_its_list
 #[test]
 fn stop_pane_holder_trees_left_running_ends_a_holder_that_still_runs_with_every_process_under_it() {
     let program_directory = build_short_runtime_directory();
-    let (pane_holder_child, pane_holder_record, member_records) =
-        start_stand_in_session(program_directory.path(), format_stand_in_file_name(true));
+    let (pane_holder_child, pane_holder_record, member_records) = start_stand_in_session(
+        program_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
 
     let stopped_records = stop_pane_holder_trees_left_running(
         vec![pane_holder_record.clone()],
@@ -850,8 +770,11 @@ fn stop_pane_holder_trees_left_running_leaves_running_the_processes_under_an_end
     // process and an earlier start time. A child listed under the ended pane
     // holder still runs.
     let program_directory = build_short_runtime_directory();
-    let (reusing_child, reusing_record, reusing_member_records) =
-        start_stand_in_session(program_directory.path(), format_stand_in_file_name(false));
+    let (reusing_child, reusing_record, reusing_member_records) = start_stand_in_session(
+        program_directory.path(),
+        format_stand_in_file_name(false),
+        STAND_IN_TEST_NAME,
+    );
     let ended_pane_holder_record = ProcessRecord {
         started_at: std::time::UNIX_EPOCH + Duration::from_secs(1),
         ..reusing_record.clone()

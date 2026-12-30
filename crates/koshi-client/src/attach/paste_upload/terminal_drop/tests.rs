@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use koshi_core::ids::SessionId;
 use koshi_core::lock::LockMode;
 use koshi_ipc::protocol::{IpcRequest, IpcRequestKind};
-use koshi_renderer::file_upload_card::FileUploadCardKind;
+use koshi_renderer::prompt_card::PromptCardKind;
 
 use super::*;
 use crate::attach::paste_upload::{PasteClass, PasteUploadEvent, RemoteSession, UploadDestination};
@@ -227,6 +227,36 @@ fn a_drop_of_text_goes_up_as_a_paste_and_ends_the_drop() {
 }
 
 #[test]
+fn a_drop_of_text_with_no_link_goes_up_on_the_next_link() {
+    let mut client = build_test_client();
+    let mut test_drop_uplink = TestDropUplink::new();
+    test_drop_uplink.uplink.note_link_lost(&mut client);
+
+    drop_text(
+        &mut test_drop_uplink,
+        &mut client,
+        "text/plain",
+        1,
+        "hello there",
+    );
+    assert_eq!(test_drop_uplink.take_sent_request_kinds(), Vec::new());
+
+    test_drop_uplink
+        .uplink
+        .note_link_restored(&mut client, None);
+    test_drop_uplink.uplink.send_offline_hold(&mut client);
+
+    assert_eq!(
+        test_drop_uplink.take_sent_request_kinds(),
+        vec![IpcRequestKind::Paste {
+            pasted_text: "hello there".to_string(),
+            painted_input_pane_moved_by_others_count: 0,
+            input_sequence: None,
+        }]
+    );
+}
+
+#[test]
 fn a_drop_of_a_web_url_pastes_the_url_and_fetches_nothing() {
     let mut client = build_test_client();
     let mut test_drop_uplink = TestDropUplink::new();
@@ -303,7 +333,7 @@ fn a_drop_of_files_starts_a_flow_that_ends_the_drop_when_it_ends() {
         },
     );
     assert_eq!(
-        client.find_file_upload_card_mode(),
+        client.find_prompt_card_mode(),
         Some(LockMode::FileUploadProgress)
     );
 
@@ -404,7 +434,10 @@ fn data_that_is_not_base64_ends_the_drop_and_pastes_nothing() {
 fn a_drop_while_a_local_mode_owns_the_keyboard_is_refused() {
     let mut client = build_test_client();
     let mut test_drop_uplink = TestDropUplink::new();
-    client.set_file_upload_card(FileUploadCardKind::Question, "Upload a.png?".to_string());
+    client.set_prompt_card(
+        PromptCardKind::FileUploadQuestion,
+        "Upload a.png?".to_string(),
+    );
     let read_stamp: InputReadStamp = build_input_read_stamp(std::time::Instant::now());
 
     handle_host_drag_and_drop(

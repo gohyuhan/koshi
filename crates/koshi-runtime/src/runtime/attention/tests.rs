@@ -11,6 +11,7 @@ use koshi_core::command::{
     ClosePaneArgs, Command, CommandEnvelope, CommandResult, CommandSource, FocusPaneArgs,
     FocusTabArgs, FocusTarget, TabTarget, ToggleLockModeArgs, WriteToPaneArgs,
 };
+use koshi_core::command_target::TabReference;
 use koshi_core::event::PaneRemoved;
 use koshi_core::geometry::Point;
 use koshi_core::ids::{CommandId, SessionId, TabId};
@@ -131,6 +132,7 @@ fn build_attention_fixture() -> AttentionFixture {
         koshi_ipc::protocol::ViewerConsent {
             can_server_act_on_viewer: false,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: true,
         },
     );
@@ -1094,7 +1096,7 @@ fn a_key_binding_or_mouse_command_that_lands_the_input_on_a_waiting_pane_clears_
         fixture.dispatch_command(
             build_command_source(alice_client_id),
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(fixture.code_tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabId(fixture.code_tab_id)),
                 client_id: None,
             }),
         );
@@ -1180,7 +1182,7 @@ fn a_cli_command_that_lands_the_input_on_a_waiting_pane_clears_nothing() {
         fixture.dispatch_command(
             command_source,
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(fixture.code_tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabId(fixture.code_tab_id)),
                 client_id: Some(alice_client_id),
             }),
         );

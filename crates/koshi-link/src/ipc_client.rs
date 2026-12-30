@@ -58,8 +58,8 @@ use koshi_ipc::previous_release::{
 };
 use koshi_ipc::protocol::{
     ClipboardCopyRefusal, ClipboardReadOutcome, ConnectionToken, IncomingResponse, IpcErrorCode,
-    IpcRequest, IpcRequestKind, IpcResult, ProcessImageId, ViewerOpenOptions, ViewerOpenOutcome,
-    ViewerOpenTarget,
+    IpcRequest, IpcRequestKind, IpcResult, ProcessImageId, RemoteCaller, ViewerOpenOptions,
+    ViewerOpenOutcome, ViewerOpenTarget, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::transport::{
     compute_remaining_duration_until, Connection, FrameReader, FrameWriter, CONNECT_WAIT_DURATION,
@@ -325,6 +325,7 @@ pub fn open_clipboard_copy_exchange(
                 open_session_exchange(
                     session_endpoint,
                     in_session_context.session_id,
+                    None,
                     build_clipboard_copy_request(
                         first_request_id,
                         in_session_context.pane_id,
@@ -2909,7 +2910,7 @@ fn exchange_session_request(
     answer_deadline: Option<Instant>,
 ) -> Result<IpcResult, CliError> {
     let (_, _, _, ipc_result) =
-        open_session_exchange(endpoint, session_id, ipc_request, answer_deadline)?;
+        open_session_exchange(endpoint, session_id, None, ipc_request, answer_deadline)?;
     Ok(ipc_result)
 }
 
@@ -2922,6 +2923,64 @@ struct PreparedRequestExchange {
     /// the answer to the request the `Prepare` handed over, or the failure
     /// that ended the exchange after the `Prepare` was answered.
     request_result: Result<IpcResult, CliError>,
+}
+
+/// How long a session has to answer the `Commit` of a request that
+/// [`submit_remote_caller_request`] hands it: 20 seconds.
+const REMOTE_CALLER_COMMIT_TIMEOUT_DURATION: Duration = Duration::from_secs(20);
+
+/// What the running session `session_id` of `runtime_directory` answers to
+/// `prepared_request_kind`, a request that changes the session, sent for
+/// `remote_caller`, a caller on another machine.
+///
+/// The request goes inside a `Prepare` and runs with a `Commit`. The `Prepare`,
+/// with every wait for a session that replaces its process image, is answered
+/// within [`RESTART_WINDOW_DURATION`], and the `Commit` within 20 seconds after
+/// it.
+///
+/// # Errors
+/// [`CliError::SessionNotFound`] for a session that is not running,
+/// [`CliError::SessionRestarting`] for one that restarts,
+/// [`CliError::IpcUnavailable`] for one that does not answer the `Prepare`, [`CliError::CommittedRequestUnanswered`] for one that gave no
+/// answer to the `Commit`, and the refusal of the session otherwise.
+pub fn submit_remote_caller_request(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    remote_caller: &RemoteCaller,
+    prepared_request_kind: IpcRequestKind,
+) -> Result<IpcResult, CliError> {
+    let answer_deadline = Some(Instant::now() + RESTART_WINDOW_DURATION);
+    let prepare_request = IpcRequest {
+        request_id: 2,
+        request_kind: IpcRequestKind::Prepare(Box::new(prepared_request_kind)),
+    };
+    run_session_exchange_across_restart(
+        runtime_directory,
+        None,
+        session_id,
+        None,
+        answer_deadline,
+        |endpoint_file| {
+            let (mut response_reader, mut request_writer, _, prepare_result) =
+                open_session_exchange(
+                    endpoint_file,
+                    session_id,
+                    Some(remote_caller),
+                    prepare_request.clone(),
+                    answer_deadline,
+                )?;
+            let request_result = commit_after_prepare_answer(
+                prepare_result,
+                &mut response_reader,
+                &mut request_writer,
+                Some(REMOTE_CALLER_COMMIT_TIMEOUT_DURATION),
+            )?;
+            match request_result {
+                IpcResult::Error(refusal) => Err(build_peer_refusal_error(&refusal)),
+                answer_result => Ok(answer_result),
+            }
+        },
+    )
 }
 
 /// What the session at `endpoint` answers to the Hello and to
@@ -2954,7 +3013,7 @@ fn exchange_prepared_session_request(
         request_kind: IpcRequestKind::Prepare(Box::new(prepared_request_kind)),
     };
     let (mut response_reader, mut request_writer, hello_answer, prepare_result) =
-        open_session_exchange(endpoint, session_id, prepare_request, answer_deadline)?;
+        open_session_exchange(endpoint, session_id, None, prepare_request, answer_deadline)?;
     let commit_timeout = answer_deadline.map(|_| SERVER_ANSWER_TIMEOUT_DURATION);
     let request_result = commit_after_prepare_answer(
         prepare_result,
@@ -3050,6 +3109,10 @@ pub fn commit_prepared_request(
 /// the Hello koshi 0.6.0 decodes is sent and its answer is returned, which
 /// refuses this build's protocol version.
 ///
+/// `remote_caller` names the caller on another machine that the exchange runs
+/// for, and the session applies the rules of that caller's grant. `None` is a
+/// caller on this machine.
+///
 /// With `answer_deadline`, the connect and every write and read after it end
 /// by that moment, as [`connect_to_session`] states, and a failure once it is
 /// reached is [`CliError::SessionAnswerTimedOut`]. Both halves keep that
@@ -3058,6 +3121,7 @@ pub fn commit_prepared_request(
 pub(crate) fn open_session_exchange(
     endpoint: &EndpointFile,
     session_id: SessionId,
+    remote_caller: Option<&RemoteCaller>,
     ipc_request: IpcRequest,
     answer_deadline: Option<Instant>,
 ) -> Result<(FrameReader, FrameWriter, SessionHelloAnswer, IpcResult), CliError> {
@@ -3069,7 +3133,12 @@ pub(crate) fn open_session_exchange(
         |ipc_error: IpcError| build_session_exchange_error(ipc_error, answer_deadline);
     let hello_request = IpcRequest {
         request_id: 1,
-        request_kind: IpcRequestKind::build_hello_request(endpoint.connection_token.clone()),
+        request_kind: IpcRequestKind::Hello {
+            minimum_protocol_version: MIN_PROTOCOL_VERSION,
+            maximum_protocol_version: PROTOCOL_VERSION,
+            connection_token: endpoint.connection_token.clone(),
+            remote_caller: remote_caller.cloned(),
+        },
     };
     request_writer
         .send(&hello_request)

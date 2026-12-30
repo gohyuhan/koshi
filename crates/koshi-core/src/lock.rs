@@ -4,7 +4,7 @@
 //! keystrokes drive the focused pane, are held verbatim for the pane, or are
 //! interpreted by one of Koshi's modal layers (pane placement, the pane move
 //! chooser, floating pane move, the floating pane tray, the notification
-//! center, the file upload cards, the keybinding hint popup).
+//! center, the prompt cards, the keybinding hint popup).
 //! It is client-scoped: two clients attached to the same session hold
 //! independent modes. The command layer's `SetLockMode` carries a `bool` and
 //! moves a client only into or out of [`LockMode::Locked`].
@@ -114,6 +114,16 @@ pub enum LockMode {
     /// - Every other key, binding and paste is held, and reaches the pane after
     ///   the rewritten paste.
     FileUploadProgress,
+    /// The send-Enter question card, shown when an Enter or a paste with a line
+    /// break is typed after typed input did not reach the session.
+    ///
+    /// - The viewer overlays the mode on Normal or Locked without changing the
+    ///   stored base mode.
+    /// - `core:send-enter` sends the withheld Enter or paste to the pane, and
+    ///   `core:cancel-enter` drops it. Each one ends the mode.
+    /// - Every other key, binding and paste drops the withheld input, ends the
+    ///   mode, and then acts as it does in the base mode.
+    SendEnterQuestion,
     /// The keybinding hint popup, opened by `core:toggle-keybinding-hint-popup`
     /// from every mode, while it is open.
     ///
@@ -137,15 +147,16 @@ impl LockMode {
     /// `Normal` and `Locked` pass what they do not bind; the modal layers
     /// (`PanePlacement`, `PaneMoveChoice`, `FloatingPaneMove`,
     /// `FloatingPaneTray`, `NotificationCenter`, `FileUploadQuestion`,
-    /// `FileUploadProgress`, `KeybindingHintPopup`) own
-    /// the keyboard while they are held and pass it to no pane.
+    /// `FileUploadProgress`, `SendEnterQuestion`,
+    /// `KeybindingHintPopup`) own the keyboard while they are held and pass it
+    /// to no pane.
     #[must_use]
     pub fn should_pass_unbound_input_to_pane(self) -> bool {
         matches!(self, LockMode::Normal | LockMode::Locked)
     }
 
     /// Every built-in mode, in declaration order.
-    pub const ALL: [LockMode; 10] = [
+    pub const ALL: [LockMode; 11] = [
         LockMode::Normal,
         LockMode::Locked,
         LockMode::PanePlacement,
@@ -155,6 +166,7 @@ impl LockMode {
         LockMode::NotificationCenter,
         LockMode::FileUploadQuestion,
         LockMode::FileUploadProgress,
+        LockMode::SendEnterQuestion,
         LockMode::KeybindingHintPopup,
     ];
 
@@ -172,6 +184,7 @@ impl LockMode {
             LockMode::NotificationCenter => "notification-center",
             LockMode::FileUploadQuestion => "file-upload-question",
             LockMode::FileUploadProgress => "file-upload-progress",
+            LockMode::SendEnterQuestion => "send-enter-question",
             LockMode::KeybindingHintPopup => "keybinding-hint-popup",
         }
     }

@@ -401,6 +401,22 @@ impl SessionFolderService {
                 WaitingEditsChange::Unchanged,
                 Some(SessionFolderEvent::EditSaved { path_names }),
             ),
+            SessionFolderSignal::DeletionRefused {
+                path_names,
+                reason_text,
+            } => self.send_folder_change(
+                server_identity,
+                WaitingEditsChange::Unchanged,
+                Some(SessionFolderEvent::DeletionRefused {
+                    path_names,
+                    reason_text,
+                }),
+            ),
+            SessionFolderSignal::NamesHidden { hidden_names } => self.send_folder_change(
+                server_identity,
+                WaitingEditsChange::Unchanged,
+                Some(SessionFolderEvent::NamesHidden { hidden_names }),
+            ),
             SessionFolderSignal::GrantRefused => {
                 let session_folder =
                     Arc::clone(&mounted_folder_record.mounted_folder.session_folder);
@@ -799,24 +815,24 @@ impl SessionFolderService {
 }
 
 /// Detach each session folder mount under
-/// [`resolve_session_folders_directory`] that is not in `served_mount_paths`. A
+/// [`koshi_paths::resolve_session_folders_directory`] that is not in `served_mount_paths`. A
 /// router that ended without an unmount leaves such a mount. On macOS, the
 /// system first dials the ended router, and the detach takes some seconds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn detach_stale_session_folder_mounts(served_mount_paths: &HashSet<PathBuf>) {
-    let mounted_session_folder_paths =
-        match resolve_session_folders_directory().and_then(|session_folders_directory| {
+    let mounted_session_folder_paths = match koshi_paths::resolve_session_folders_directory()
+        .and_then(|session_folders_directory| {
             crate::session_folder_mount::list_mounted_session_folder_paths(
                 &session_folders_directory,
             )
             .map_err(|list_error| list_error.to_string())
         }) {
-            Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
-            Err(list_error) => {
-                tracing::warn!(%list_error, "the session folder mounts could not be listed");
-                return;
-            }
-        };
+        Ok(mounted_session_folder_paths) => mounted_session_folder_paths,
+        Err(list_error) => {
+            tracing::warn!(%list_error, "the session folder mounts could not be listed");
+            return;
+        }
+    };
     for mount_path in mounted_session_folder_paths {
         if served_mount_paths.contains(&mount_path) {
             continue;
@@ -1077,38 +1093,15 @@ fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn session_folder_mount_path(mount_key: &str) -> Result<PathBuf, String> {
-    Ok(resolve_session_folders_directory()?.join(mount_key))
-}
-
-/// The folder that holds every session folder mount: `~/koshi`, with each
-/// symbolic link in its path resolved, as the mount table of the system names
-/// it. Example: with `/home` a link to `/var/home`, the home folder
-/// `/home/user` gives `/var/home/user/koshi`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn resolve_session_folders_directory() -> Result<PathBuf, String> {
-    let home_directory = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set".to_string())?;
-    let session_folders_directory = home_directory.join("koshi");
-    match std::fs::canonicalize(&session_folders_directory) {
-        Ok(real_directory) => Ok(real_directory),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::canonicalize(&home_directory)
-                .map(|real_home_directory| real_home_directory.join("koshi"))
-        }
-        Err(error) => Err(error),
-    }
-    .map_err(|error| {
-        format!(
-            "the folder {} could not be read: {error}",
-            session_folders_directory.display()
-        )
-    })
+    Ok(koshi_paths::resolve_session_folders_directory()?.join(mount_key))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn missing_mount_tool_message(server_name: &str) -> String {
-    format!("this machine has no session folder mount tool, so {server_name}'s folder does not show here")
+    format!(
+        "this machine cannot show the folder of {server_name}: {}",
+        crate::session_folder_mount::MISSING_MOUNT_TOOL_TEXT
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

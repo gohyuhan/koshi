@@ -30,6 +30,10 @@
 //! in each folder, the name as given, then the name with each `PATHEXT`
 //! extension appended. Example: `nu` with `PATH=C:\tools` and
 //! `PATHEXT=.COM;.EXE` starts `C:\tools\nu.EXE` when that file exists.
+//!
+//! The program starts with Ctrl+C processing on. Example: a server started with
+//! `CREATE_NEW_PROCESS_GROUP` ignores Ctrl+C, and Ctrl+C typed in its pane ends
+//! `ping -t 127.0.0.1`.
 
 use std::{
     cmp::Ordering,
@@ -55,7 +59,7 @@ use windows_sys::{
         },
         Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
         System::{
-            Console::{COORD, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR},
+            Console::{SetConsoleCtrlHandler, COORD, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR},
             Environment::ExpandEnvironmentStringsW,
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Pipes::CreatePipe,
@@ -74,7 +78,11 @@ use windows_sys::{
     },
 };
 
-use crate::{env::build_environment_overlay, error::PtyError, kill::PaneJob};
+use crate::{
+    env::{build_environment_overlay, list_removed_variable_names},
+    error::PtyError,
+    kill::PaneJob,
+};
 
 /// `PSEUDOCONSOLE_RESIZE_QUIRK` in `src/winconpty/winconpty.h` of
 /// microsoft/terminal `v1.18.3181.0`.
@@ -292,6 +300,9 @@ pub(crate) struct SpawnedPaneProgram {
 /// Start `spawn_spec`'s program in a new pseudoconsole of `pty_size`, inside
 /// `pane_job`'s jobs.
 ///
+/// Turns Ctrl+C processing on for this process first: a program inherits
+/// whether its parent ignores Ctrl+C. The setting stays on after the call.
+///
 /// The program, its arguments, its working directory and its environment
 /// follow the module documentation. A working directory that is not a folder
 /// falls back to the environment's `USERPROFILE` when that is a folder, and to
@@ -303,8 +314,8 @@ pub(crate) struct SpawnedPaneProgram {
 /// when a side of `pty_size` is past 32767 cells, when the program, an
 /// argument, the working directory or an environment entry holds a NUL
 /// character, when a pipe, the pseudoconsole or the attribute list cannot be
-/// created, or when `CreateProcessW` fails. Nothing keeps running after an
-/// error.
+/// created, or when `SetConsoleCtrlHandler` or `CreateProcessW` fails. Nothing
+/// keeps running after an error.
 pub(crate) fn spawn_pane_program(
     spawn_spec: &SpawnSpec,
     pty_size: PtySize,
@@ -320,7 +331,7 @@ pub(crate) fn spawn_pane_program(
         std::env::vars_os(),
         list_registry_environment_variables(HKEY_LOCAL_MACHINE, SYSTEM_ENVIRONMENT_KEY_PATH),
         list_registry_environment_variables(HKEY_CURRENT_USER, USER_ENVIRONMENT_KEY_PATH),
-        &spawn_spec.environment_variable_removals,
+        &list_removed_variable_names(spawn_spec, std::env::var_os("TERM_PROGRAM").as_deref()),
         &build_environment_overlay(spawn_spec),
     );
     let mut environment_block = build_environment_block(&environment_variables)?;
@@ -418,6 +429,14 @@ pub(crate) fn spawn_pane_program(
     startup_information.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
     startup_information.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     startup_information.lpAttributeList = process_attributes.as_attribute_list_pointer();
+
+    // SAFETY: a NULL handler and `FALSE` name no memory.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        let ctrl_c_error = io::Error::last_os_error();
+        return Err(build_spawn_error(format!(
+            "SetConsoleCtrlHandler failed: {ctrl_c_error}"
+        )));
+    }
 
     let mut process_information = PROCESS_INFORMATION::default();
     // SAFETY: `program_path_units`, `working_directory_units` and
@@ -699,7 +718,7 @@ fn find_environment_variable<'variables>(
 ///
 /// Sets `process_variables`, then each of `system_variables` except
 /// `USERNAME`, then each of `user_variables`, removes each name in
-/// `environment_variable_removals`, then sets each entry of
+/// `removed_variable_names`, then sets each entry of
 /// `environment_overlay`, each replacing the variable whose name it equals and
 /// keeping its own casing. A user variable named `PATH` in any casing takes the
 /// value set before it, `;`, then its own value.
@@ -710,7 +729,7 @@ fn merge_environment_variables(
     process_variables: impl IntoIterator<Item = (OsString, OsString)>,
     system_variables: Vec<(OsString, OsString)>,
     user_variables: Vec<(OsString, OsString)>,
-    environment_variable_removals: &BTreeSet<String>,
+    removed_variable_names: &BTreeSet<String>,
     environment_overlay: &BTreeMap<String, String>,
 ) -> EnvironmentVariableByKey {
     let username_key = EnvironmentVariableKey::from_name(OsStr::new("USERNAME"));
@@ -757,7 +776,7 @@ fn merge_environment_variables(
             },
         );
     }
-    for removed_name in environment_variable_removals {
+    for removed_name in removed_variable_names {
         environment_variables.remove(&EnvironmentVariableKey::from_name(OsStr::new(removed_name)));
     }
     for (name, variable_value) in environment_overlay {

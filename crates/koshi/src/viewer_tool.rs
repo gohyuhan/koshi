@@ -368,6 +368,9 @@ fn format_copy_refusal(refusal: &koshi_ipc::protocol::ClipboardCopyRefusal) -> S
         ClipboardCopyRefusal::SeveralReceivingTerminals => {
             "several terminals are attached and no operator is recorded".to_owned()
         }
+        ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label } => {
+            format!("{client_label} takes no copies from this machine; allow-clipboard-writes")
+        }
         ClipboardCopyRefusal::ReceivingTerminalRefused { client_label } => {
             format!("{client_label} did not take the clipboard copy")
         }

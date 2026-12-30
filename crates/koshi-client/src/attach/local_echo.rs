@@ -11,9 +11,8 @@
 //! The `local-echo` setting decides. `never` predicts nothing, and `always`
 //! predicts at every round trip. `auto` starts once a measured round trip is
 //! over 30 ms and stops once one is under 20 ms. The heartbeat of the
-//! attachment loop measures it: while the setting is not `never`, the
-//! heartbeat request is `MeasureRoundTrip`, and the time until its answer is the
-//! round trip. A session on this machine is never predicted or measured.
+//! attachment loop measures it: the heartbeat request is `MeasureRoundTrip`,
+//! and the time until its answer is the round trip. A session on this machine is never predicted or measured.
 //!
 //! While the viewer predicts, each key that writes bytes to a pane, each paste
 //! and each mouse round carries an input number, counted from 1 on each
@@ -175,18 +174,21 @@ impl LocalEcho {
         self.update_prediction_state(None);
     }
 
-    /// The request the next heartbeat sends: `MeasureRoundTrip` when the setting
-    /// is not `never`, the session runs on another machine and no measurement
-    /// waits for its answer, and else `Ping`.
+    /// The request the next heartbeat sends: `MeasureRoundTrip` when the session
+    /// runs on another machine and no measurement waits for its answer, and else
+    /// `Ping`.
     pub(super) fn build_heartbeat_request(&self) -> IpcRequestKind {
-        if self.is_remote_session
-            && self.local_echo_mode != LocalEchoMode::Never
-            && self.waiting_round_trip_request.is_none()
-        {
+        if self.is_remote_session && self.waiting_round_trip_request.is_none() {
             IpcRequestKind::MeasureRoundTrip
         } else {
             IpcRequestKind::Ping
         }
+    }
+
+    /// The last round trip measured on this connection, or zero before the
+    /// first.
+    pub(super) fn get_round_trip_duration(&self) -> Duration {
+        self.round_trip_duration.unwrap_or_default()
     }
 
     /// Take the answer to the round trip request `request_id`, read at
@@ -350,13 +352,14 @@ impl LocalEcho {
     /// Take the input numbers of a painted frame the viewer read, and where that
     /// frame says the keys go, whether or not the viewer draws it. A frame that
     /// names another pane as the one that takes the keys, or that counts a new
-    /// dropped input request, drops every prediction.
+    /// dropped input request or a new refusal, drops every prediction.
     pub(super) fn take_frame_numbers(&mut self, received_painted_frame: &ReceivedPaintedFrame) {
         let painted_frame = &received_painted_frame.painted_frame;
         let frame_client = &painted_frame.client_snapshot;
         let frame_input_target = InputTarget {
             typed_pane_id: frame_client.typed_pane_id,
             dropped_input_request_count: frame_client.dropped_input_request_count,
+            input_refusal_count: frame_client.input_refusal_count,
         };
         let last_input_target = self.input_target.replace(frame_input_target);
         let Some(pane_echo) = &mut self.pane_echo else {
@@ -492,6 +495,24 @@ enum InputEffect {
     NoBytes,
 }
 
+/// Take the input numbers out of `request_kind`, a request that goes up again:
+/// each key, a paste and a mouse round carry none, as before
+/// [`LocalEcho::record_request`] saw them.
+pub(super) fn remove_input_numbers(request_kind: &mut IpcRequestKind) {
+    match request_kind {
+        IpcRequestKind::Keyboard { key_inputs, .. } => {
+            for key_input in key_inputs {
+                key_input.input_sequence = None;
+            }
+        }
+        IpcRequestKind::Paste { input_sequence, .. } => *input_sequence = None,
+        IpcRequestKind::NumberedMouse { actions, .. } => {
+            *request_kind = IpcRequestKind::Mouse(std::mem::take(actions));
+        }
+        _ => {}
+    }
+}
+
 /// The effect of `key_input`, read from the bytes a pane with no keyboard flags
 /// gets for it, or `None` for a key that writes none.
 fn find_input_effect(key_input: &KeyInput) -> Option<InputEffect> {
@@ -542,6 +563,8 @@ struct InputTarget {
     typed_pane_id: Option<PaneId>,
     /// How many key and paste requests the session dropped.
     dropped_input_request_count: u64,
+    /// How many times the session refused the client's input.
+    input_refusal_count: u64,
 }
 
 /// The content of the pane that takes the keys, as the newest complete frame

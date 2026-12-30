@@ -494,7 +494,8 @@ impl crate::server::Server {
 
     /// Advance every subscriber's input sequences to `current_time`, remove
     /// panes no longer present, mark frames whose settled or prompt values
-    /// changed, and count frames taken by writing threads.
+    /// changed and frames due to name a last taken input, and count frames
+    /// taken by writing threads.
     pub(crate) fn update_input_sequences(&mut self, current_time: Instant) {
         for subscription_index in 0..self.subscriptions.len() {
             let viewing_client_id = self.subscriptions[subscription_index].client_id;
@@ -508,10 +509,15 @@ impl crate::server::Server {
             }
             let has_changed = input_sequence_view.advance_to(current_time);
             self.subscriptions[subscription_index].input_sequence_view = input_sequence_view;
-            if has_changed {
-                self.subscriptions[subscription_index]
-                    .frame_pace
-                    .mark_view_changed();
+            let frame_subscription = &mut self.subscriptions[subscription_index];
+            let is_input_report_due = frame_subscription
+                .input_report_due_at
+                .is_some_and(|input_report_due_at| input_report_due_at <= current_time);
+            if is_input_report_due {
+                frame_subscription.input_report_due_at = None;
+            }
+            if has_changed || is_input_report_due {
+                frame_subscription.frame_pace.mark_view_changed();
             }
             self.record_all_frame_values_taken(subscription_index, current_time);
         }

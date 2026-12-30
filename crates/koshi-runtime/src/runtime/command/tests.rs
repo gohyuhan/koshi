@@ -64,7 +64,7 @@ use koshi_renderer::snapshot::{Delivery, PlacementSnapshot};
 use super::*;
 use koshi_core::event::{
     FloatingPaneMinimizedChanged, PaneClosing, PaneCreated, PaneFocused, PaneRemoved, QuitCause,
-    TabClosed, TabFocused, TerminalTooSmallCause, TerminalTooSmallEntered,
+    TabClosed, TabCreated, TabFocused, TerminalTooSmallCause, TerminalTooSmallEntered,
     SEVERAL_CLIENTS_ATTACHED_HELP,
 };
 use koshi_test_support::fixtures::{build_new_pane_args, build_spawn_spec};
@@ -392,6 +392,7 @@ pub(crate) fn build_remote_viewer_runtime(
         ViewerConsent {
             can_server_act_on_viewer,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -621,7 +622,7 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         }),
         Command::NewTab(NewTabArgs::default()),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
             should_force_close: true,
             should_kill_process_tree: false,
         }),
@@ -644,7 +645,7 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         })),
         Command::TogglePaneFullscreen,
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
             target_tab_index: 1,
         }),
         Command::MovePane(MovePaneArgs {
@@ -2210,7 +2211,7 @@ fn tab_command_without_session_context_is_not_found() {
     // A CLI source naming no session has no session context to resolve a tab within.
     let command_records = vec![
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(TabId::new()),
+            tab_reference: Some(TabReference::TabId(TabId::new())),
             should_force_close: false,
             should_kill_process_tree: false,
         }),
@@ -2220,7 +2221,7 @@ fn tab_command_without_session_context_is_not_found() {
         }),
         Command::CloseTab(CloseTabArgs::default()),
         Command::MoveTab(MoveTabArgs {
-            tab_id: None,
+            tab_reference: None,
             target_tab_index: 0,
         }),
     ];
@@ -2250,7 +2251,7 @@ fn session_scoped_command_without_session_is_not_found() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -2280,7 +2281,7 @@ fn new_pane_explicit_source_absent_is_not_found() {
     let command_envelope = build_sessionless_cli_command_envelope(Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: Some(PaneId::new()),
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         },
         ..build_new_pane_args()
@@ -2309,7 +2310,7 @@ fn new_pane_without_an_anchor_is_not_found() {
         NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         },
@@ -2399,7 +2400,7 @@ fn new_pane_splits_the_direction_the_command_names() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             ..build_new_pane_args()
@@ -2446,7 +2447,7 @@ fn new_pane_stacked_on_a_plain_leaf_creates_a_stack() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -2519,7 +2520,7 @@ fn new_pane_stacked_onto_a_stack_member_appends_and_leaves_other_viewers_on_thei
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -2717,7 +2718,7 @@ fn new_pane_stacked_with_a_missing_source_is_not_found() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: Some(missing_pane_id),
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -2767,7 +2768,7 @@ fn new_pane_stacked_with_no_space_is_min_size() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -2809,7 +2810,7 @@ fn new_pane_stacked_spawn_failure_leaves_no_trace() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -2889,7 +2890,7 @@ fn new_pane_with_no_space_is_min_size() {
 }
 
 #[test]
-fn new_pane_explicit_pane_in_session_without_clients_is_rejected() {
+fn new_pane_explicit_pane_in_session_without_clients_opens_at_the_last_pane_area() {
     let (mut runtime, _runtime_event_sender) = build_runtime();
 
     // The first session holds the acting client.
@@ -2921,34 +2922,37 @@ fn new_pane_explicit_pane_in_session_without_clients_is_rejected() {
         .session_by_id
         .insert(second_session_id, second_session);
 
-    // A global `--pane` targets the second session, which has no client to view
-    // the tab: the command is rejected.
+    // A global `--pane` targets the second session, which has no client: the
+    // split is sized against its last pane area, `80x22`.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(second_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
         }),
     );
     let command_id = command_envelope.command_id;
+    let command_result = runtime.dispatch(command_envelope);
+    let new_pane_id = find_other_pane_id(&runtime, second_session_id, &[second_pane_id]);
     assert_eq!(
-        runtime.dispatch(command_envelope),
-        CommandResult::Rejected {
+        command_result,
+        CommandResult::Ok {
             command_id,
-            reason: RejectReason::InvalidState,
-            help: Some("no attached client to view the new pane's tab".to_string()),
+            emitted_events: vec![
+                Event::PaneCreated(PaneCreated {
+                    pane_id: new_pane_id,
+                    tab_id: Some(second_tab_id),
+                }),
+                Event::LayoutChanged(LayoutChanged {
+                    tab_id: second_tab_id,
+                }),
+                build_pty_resized(new_pane_id, 38, 20),
+            ],
         }
-    );
-    // Rejected before mutating: neither session grew a pane.
-    assert_eq!(
-        runtime.session_by_id[&second_session_id]
-            .panes
-            .count_pane_records(),
-        1
     );
     assert_eq!(
         runtime.session_by_id[&first_session_id]
@@ -5246,7 +5250,7 @@ fn a_new_pane_naming_another_terminal_with_no_room_names_that_terminal() {
             client_id: Some(named_client_id),
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5338,7 +5342,7 @@ fn a_new_pane_at_the_shared_minimum_names_only_the_terminal_too_small_for_it() {
             client_id: Some(starving_client_id),
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5381,7 +5385,7 @@ fn a_new_pane_with_a_sole_client_with_no_room_names_that_terminal() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5460,7 +5464,7 @@ fn a_new_pane_fits_every_viewer_whose_zoom_it_drops() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5539,7 +5543,7 @@ fn a_new_pane_with_no_room_names_every_terminal_that_is_too_small() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5626,7 +5630,7 @@ fn a_new_pane_with_no_tiled_viewer_names_the_terminal_with_no_room() {
             client_id: Some(starving_client_id),
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -5815,7 +5819,7 @@ fn a_new_pane_fits_a_fullscreen_client_that_sent_the_command() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(tab_id),
+                tab_reference: Some(TabReference::TabId(tab_id)),
                 direction: Direction::Right,
             },
             client_id: Some(fullscreen_client_id),
@@ -5933,7 +5937,7 @@ fn focus_activation_reflows_the_expanded_member_pty() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -6438,7 +6442,7 @@ fn new_pane_with_command_carries_the_working_directory_into_it() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: Some(PathBuf::from("/work")),
@@ -6933,7 +6937,7 @@ fn new_pane_adoption_spawn_failure_leaves_no_trace() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -6991,7 +6995,7 @@ fn new_pane_on_a_background_tab_adopts_a_viewer() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -7092,7 +7096,7 @@ fn new_pane_on_a_background_tab_adopts_the_issuing_client() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -7189,7 +7193,7 @@ fn new_pane_external_multiple_clients_is_ambiguous() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -7201,7 +7205,7 @@ fn new_pane_external_multiple_clients_is_ambiguous() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::TargetAmbiguous,
-            help: Some("multiple clients; name a target client for the new pane".to_string()),
+            help: Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string()),
         }
     );
     let session = &runtime.session_by_id[&session_id];
@@ -7261,7 +7265,7 @@ fn new_pane_external_targets_a_named_client() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             client_id: Some(target_client_id),
@@ -7322,7 +7326,7 @@ fn new_pane_external_unattached_target_client_is_not_found() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             client_id: Some(unattached_client_id),
@@ -7482,7 +7486,7 @@ fn new_pane_stacked_external_named_client_stacks_onto_that_clients_focused_pane(
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             client_id: Some(second_client_id),
             ..build_new_pane_args()
@@ -7569,9 +7573,9 @@ fn new_pane_external_unattached_named_client_is_not_found_for_every_anchor() {
 
     // The named client's focused pane, a named tab and a named pane: each
     // anchor refuses a client that is not attached, and nothing changes.
-    for (source_pane_id, tab_id) in [
+    for (source_pane_id, tab_reference) in [
         (None, None),
-        (None, Some(second_tab_id)),
+        (None, Some(TabReference::TabId(second_tab_id))),
         (Some(second_pane_id), None),
     ] {
         let command_envelope = build_command_envelope(
@@ -7579,7 +7583,7 @@ fn new_pane_external_unattached_named_client_is_not_found_for_every_anchor() {
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id,
-                    tab_id,
+                    tab_reference,
                     direction: Direction::Right,
                 },
                 client_id: Some(unattached_client_id),
@@ -7621,7 +7625,7 @@ fn new_pane_external_tab_and_named_client_moves_that_client_onto_the_tab() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(second_tab_id),
+                tab_reference: Some(TabReference::TabId(second_tab_id)),
                 direction: Direction::Right,
             },
             client_id: Some(first_client_id),
@@ -7680,7 +7684,7 @@ fn close_tab_from_an_external_cli_naming_a_client_closes_that_clients_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_external_cli(Some(session_id), Some(second_client_id)),
         Command::CloseTab(CloseTabArgs {
-            tab_id: None,
+            tab_reference: None,
             should_force_close: true,
             should_kill_process_tree: false,
         }),
@@ -7833,7 +7837,7 @@ fn new_pane_wont_fit_on_a_background_tab_changes_nothing() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -7923,7 +7927,7 @@ fn new_pane_adoption_reflows_the_vacated_tab() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -7986,7 +7990,7 @@ fn new_pane_adoption_vacated_tab_with_no_viewer_keeps_sizes() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -8104,7 +8108,7 @@ fn new_pane_adoption_reflows_a_stale_sized_background_sibling() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -8172,7 +8176,7 @@ fn new_pane_external_sole_client_that_cannot_fit_is_min_size() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -8478,7 +8482,7 @@ fn new_pane_external_into_a_viewed_tab_adopts_no_one() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(root_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -8533,7 +8537,7 @@ fn new_pane_external_naming_no_pane_and_no_client_is_focused_and_shown_by_the_so
         (
             NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             build_split_layout_tree,
@@ -8541,7 +8545,7 @@ fn new_pane_external_naming_no_pane_and_no_client_is_focused_and_shown_by_the_so
         (
             NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             build_stacked_layout_tree,
         ),
@@ -8560,7 +8564,7 @@ fn new_pane_external_naming_no_pane_and_no_client_is_focused_and_shown_by_the_so
         let command_result = runtime.dispatch(build_command_envelope(
             CommandSource::from_external_cli(Some(session_id), None),
             Command::NewPane(NewPaneArgs {
-                placement,
+                placement: placement.clone(),
                 ..build_new_pane_args()
             }),
         ));
@@ -8775,7 +8779,7 @@ fn new_pane_cross_session_sizes_to_a_target_session_viewer() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(second_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -9510,7 +9514,7 @@ fn close_pane_reflow_skips_a_survivor_whose_rect_is_unchanged() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(root_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -9604,7 +9608,7 @@ fn close_pane_in_a_tab_with_no_viewer_keeps_pty_sizes() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -9870,7 +9874,7 @@ fn close_pane_reflow_skips_a_collapsed_stack_member() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -10175,7 +10179,7 @@ fn close_tab_clears_the_view_state_of_its_panes() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(second_tab_id),
+            tab_reference: Some(TabReference::TabId(second_tab_id)),
             should_force_close: false,
             should_kill_process_tree: false,
         }),
@@ -10222,7 +10226,7 @@ fn close_pane_stacked_member_collapses_the_stack() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -12659,7 +12663,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(split_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             working_directory: None,
@@ -13207,7 +13211,7 @@ fn resize_pane_in_a_nested_split_moves_the_enclosing_border() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(root_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -13693,34 +13697,442 @@ fn new_tab_external_source_with_two_clients_is_ambiguous() {
     assert!(fake_pty_backend.list_spawned_pane_ids().is_empty());
 }
 
-#[test]
-fn new_tab_with_no_attached_client_is_refused_as_no_client_attached() {
+/// The size of a terminal of 80 columns and 24 rows.
+const STANDARD_VIEWPORT: Size = Size {
+    column_count: 80,
+    row_count: 24,
+};
+
+/// A runtime holding one session as the session server starts it: one tab, one
+/// shell pane, and no client.
+fn build_unattended_runtime() -> (Server, Arc<FakePtyBackend>, SessionId, TabId, PaneId) {
     let (mut runtime, fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
-    let first_tab_id = TabId::new();
-    let first_pane_id = PaneId::new();
-    let mut session = build_bare_session(SessionId::new());
-    register_pane_record(&mut session, first_pane_id);
-    register_session_tab(&mut session, first_tab_id, first_pane_id);
-    let session_id = session.session_id;
-    runtime.session_by_id.insert(session_id, session);
+    let session_id = SessionId::new();
+    runtime
+        .bootstrap_session(
+            session_id,
+            "work".to_string(),
+            STANDARD_VIEWPORT,
+            SystemTime::UNIX_EPOCH,
+        )
+        .expect("bootstrap the session");
+    let session = &runtime.session_by_id[&session_id];
+    let tab_id = *session.tabs.keys().next().expect("the session holds a tab");
+    let pane_id = session
+        .panes
+        .list_pane_records()
+        .next()
+        .expect("the session holds a pane")
+        .get_pane_id();
+    (runtime, fake_pty_backend, session_id, tab_id, pane_id)
+}
+
+/// Attach a client with no saved view to the runtime's session, as a terminal
+/// of `viewport_size` does. Returns its id and the tab it opens on.
+fn attach_new_client(runtime: &mut Server, viewport_size: Size) -> (ClientId, TabId) {
+    let attach_accepted = runtime
+        .handle_ipc_attach(
+            None,
+            None,
+            viewport_size,
+            None,
+            None,
+            true,
+            SystemTime::UNIX_EPOCH,
+            ClientOrigin::Local { is_same_user: true },
+            None,
+            60,
+            None,
+            None,
+            false,
+        )
+        .expect("the session takes the client");
+    let active_tab_id = runtime
+        .get_session_for_client(attach_accepted.client_id)
+        .and_then(|session| session.clients.get_client_by_id(attach_accepted.client_id))
+        .expect("the client is attached")
+        .get_active_tab_id();
+    (attach_accepted.client_id, active_tab_id)
+}
+
+#[test]
+fn new_tab_with_no_attached_client_opens_at_the_last_pane_area_and_the_next_client_opens_on_it() {
+    let (mut runtime, fake_pty_backend, session_id, first_tab_id, first_pane_id) =
+        build_unattended_runtime();
+    fake_pty_backend.set_live_working_directory(first_pane_id, PathBuf::from("/srv/work"));
 
     let command_envelope = build_command_envelope(
-        CommandSource::ExternalCli {
-            session_id: Some(session_id),
-            target_client_id: None,
-        },
+        CommandSource::from_external_cli(Some(session_id), None),
         Command::NewTab(NewTabArgs::default()),
     );
     let command_id = command_envelope.command_id;
+    let command_result = runtime.dispatch(command_envelope);
+
+    let new_pane_id = find_other_pane_id(&runtime, session_id, &[first_pane_id]);
+    let new_tab_id = runtime.session_by_id[&session_id]
+        .find_tab_by_pane_id(new_pane_id)
+        .expect("the new pane is in a tab")
+        .get_tab_id();
+    assert_ne!(new_tab_id, first_tab_id);
+    assert_eq!(
+        command_result,
+        CommandResult::Ok {
+            command_id,
+            emitted_events: vec![
+                Event::TabCreated(TabCreated { tab_id: new_tab_id }),
+                Event::PaneCreated(PaneCreated {
+                    pane_id: new_pane_id,
+                    tab_id: Some(new_tab_id),
+                }),
+                build_pty_resized(new_pane_id, 78, 20),
+            ],
+        }
+    );
+    let spawn_spec = fake_pty_backend
+        .get_spawn_spec(new_pane_id)
+        .expect("the pane was spawned");
+    assert_eq!(
+        spawn_spec.environment_variables.get("KOSHI_CLIENT_ID"),
+        None
+    );
+    assert_eq!(
+        spawn_spec.working_directory,
+        Some(PathBuf::from("/srv/work"))
+    );
+
+    let (_, opened_tab_id) = attach_new_client(
+        &mut runtime,
+        Size {
+            column_count: 120,
+            row_count: 40,
+        },
+    );
+    assert_eq!(opened_tab_id, new_tab_id);
+    assert_eq!(
+        fake_pty_backend
+            .list_pane_sizes(new_pane_id)
+            .expect("the pane was spawned"),
+        [(78, 20), (118, 36)].map(|(column_count, row_count)| PtySize {
+            column_count,
+            row_count,
+        })
+    );
+}
+
+#[test]
+fn a_new_pane_with_no_attached_client_takes_the_size_of_the_last_client_that_left() {
+    let (mut runtime, fake_pty_backend, session_id, tab_id, first_pane_id) =
+        build_unattended_runtime();
+    let (client_id, _) = attach_new_client(
+        &mut runtime,
+        Size {
+            column_count: 120,
+            row_count: 40,
+        },
+    );
+    let _ = runtime.handle_client_detach(client_id);
+
+    // `koshi run` from a script splits the first pane of the tab.
+    let command_envelope = build_command_envelope(
+        CommandSource::from_external_cli(Some(session_id), None),
+        Command::NewPane(build_new_pane_args()),
+    );
+    let command_id = command_envelope.command_id;
+    let command_result = runtime.dispatch(command_envelope);
+
+    let new_pane_id = find_other_pane_id(&runtime, session_id, &[first_pane_id]);
+    assert_eq!(
+        command_result,
+        CommandResult::Ok {
+            command_id,
+            emitted_events: vec![
+                Event::PaneCreated(PaneCreated {
+                    pane_id: new_pane_id,
+                    tab_id: Some(tab_id),
+                }),
+                Event::LayoutChanged(LayoutChanged { tab_id }),
+                build_pty_resized(new_pane_id, 58, 36),
+            ],
+        }
+    );
+    assert_eq!(
+        fake_pty_backend.list_spawned_pane_ids(),
+        vec![first_pane_id, new_pane_id]
+    );
+}
+
+#[test]
+fn a_new_pane_that_the_last_pane_area_has_no_room_for_is_refused_with_that_size() {
+    let (mut runtime, fake_pty_backend, session_id, _, first_pane_id) = build_unattended_runtime();
+    runtime
+        .session_by_id
+        .get_mut(&session_id)
+        .expect("the session runs")
+        .last_pane_area = Size {
+        column_count: 5,
+        row_count: 5,
+    };
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_external_cli(Some(session_id), None),
+        Command::NewPane(build_new_pane_args()),
+    );
+    let command_id = command_envelope.command_id;
+
     assert_eq!(
         runtime.dispatch(command_envelope),
         CommandResult::Rejected {
             command_id,
-            reason: RejectReason::NoClientAttached,
-            help: None,
+            reason: RejectReason::MinimumSize,
+            help: Some(
+                "not enough space for a new pane at the last size of the session (5x5)".to_string()
+            ),
         }
     );
-    assert!(fake_pty_backend.list_spawned_pane_ids().is_empty());
+    assert_eq!(
+        fake_pty_backend.list_spawned_pane_ids(),
+        vec![first_pane_id]
+    );
+}
+
+#[test]
+fn a_command_from_a_pane_with_no_attached_client_splits_that_pane_and_opens_a_tab() {
+    let (mut runtime, _fake_pty_backend, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let command_source = build_in_session_source(session_id, None, pane_id);
+
+    let split_result = runtime.dispatch(build_command_envelope(
+        command_source.clone(),
+        Command::NewPane(build_new_pane_args()),
+    ));
+    assert_eq!(
+        get_command_outcome(&split_result),
+        Ok(vec!["PaneCreated", "LayoutChanged", "PtyResized"])
+    );
+    let tab_result = runtime.dispatch(build_command_envelope(
+        command_source.clone(),
+        Command::NewTab(NewTabArgs::default()),
+    ));
+    assert_eq!(
+        get_command_outcome(&tab_result),
+        Ok(vec!["TabCreated", "PaneCreated", "PtyResized"])
+    );
+    let session = &runtime.session_by_id[&session_id];
+    assert_eq!(session.tabs.len(), 2);
+    assert_eq!(
+        session.tabs[&tab_id]
+            .get_layout_tree()
+            .list_leaf_pane_ids()
+            .len(),
+        2
+    );
+
+    // A view belongs to a terminal, and none is attached.
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_command_envelope(
+            command_source,
+            Command::FocusTab(FocusTabArgs {
+                focus_target: TabTarget::Next,
+                client_id: None,
+            }),
+        ))),
+        Err((RejectReason::NoClientAttached, None))
+    );
+}
+
+/// alice, bob and carol attached to one session with two tabs, all three on
+/// the first tab. alice opened `pane_id` in it.
+struct ThreeClientFixture {
+    runtime: Server,
+    session_id: SessionId,
+    pane_id: PaneId,
+    tab_ids: [TabId; 2],
+    alice_client_id: ClientId,
+    bob_client_id: ClientId,
+    carol_client_id: ClientId,
+}
+
+fn build_three_client_fixture() -> ThreeClientFixture {
+    let (mut runtime, _fake_pty_backend, session_id, first_tab_id, pane_id) =
+        build_unattended_runtime();
+    let second_pane_id = PaneId::new();
+    let second_tab_id = TabId::new();
+    let session = runtime
+        .session_by_id
+        .get_mut(&session_id)
+        .expect("the session runs");
+    register_pane_record(session, second_pane_id);
+    register_session_tab(session, second_tab_id, second_pane_id);
+    let [alice_client_id, bob_client_id, carol_client_id] =
+        [(); 3].map(|()| attach_client_viewing(&mut runtime, session_id, first_tab_id));
+    ThreeClientFixture {
+        runtime,
+        session_id,
+        pane_id,
+        tab_ids: [first_tab_id, second_tab_id],
+        alice_client_id,
+        bob_client_id,
+        carol_client_id,
+    }
+}
+
+/// Attach a local client of [`STANDARD_VIEWPORT`] to `tab_id` and return its
+/// id.
+fn attach_client_viewing(runtime: &mut Server, session_id: SessionId, tab_id: TabId) -> ClientId {
+    let client_id = ClientId::new();
+    let _ = runtime.handle_client_attach(
+        session_id,
+        client_id,
+        STANDARD_VIEWPORT,
+        None,
+        tab_id,
+        None,
+        true,
+        SystemTime::UNIX_EPOCH,
+        ClientOrigin::Local { is_same_user: true },
+        None,
+        None,
+    );
+    client_id
+}
+
+/// The client whose lock mode `koshi lock` from `command_source` turned on,
+/// or its rejection. Turns the mode off again.
+fn find_locked_client(
+    runtime: &mut Server,
+    command_source: CommandSource,
+) -> Result<ClientId, (RejectReason, Option<String>)> {
+    match runtime.dispatch(build_command_envelope(
+        command_source,
+        Command::ToggleLockMode(ToggleLockModeArgs::default()),
+    )) {
+        CommandResult::Ok { emitted_events, .. } => {
+            let [Event::InputModeChanged(InputModeChanged { client_id, .. })] =
+                emitted_events.as_slice()
+            else {
+                panic!("one lock mode changed: {emitted_events:?}");
+            };
+            Ok(*client_id)
+        }
+        CommandResult::Rejected { reason, help, .. } => Err((reason, help)),
+    }
+}
+
+#[test]
+fn a_command_from_a_pane_acts_for_its_last_typist_then_its_opener_then_the_only_client() {
+    let ThreeClientFixture {
+        mut runtime,
+        session_id,
+        pane_id,
+        alice_client_id,
+        bob_client_id,
+        carol_client_id,
+        ..
+    } = build_three_client_fixture();
+    let command_source = build_in_session_source(session_id, Some(alice_client_id), pane_id);
+
+    // Nobody typed in the pane: the command acts for alice, who opened it.
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source.clone()),
+        Ok(alice_client_id)
+    );
+    runtime.record_pane_typist(bob_client_id, pane_id);
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source.clone()),
+        Ok(bob_client_id)
+    );
+    // A program that runs after carol typed acts for carol.
+    runtime.record_pane_typist(carol_client_id, pane_id);
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source.clone()),
+        Ok(carol_client_id)
+    );
+    // A key binding acts for the client that pressed it.
+    assert_eq!(
+        find_locked_client(&mut runtime, CommandSource::from_key_binding(bob_client_id)),
+        Ok(bob_client_id)
+    );
+
+    let _ = runtime.handle_client_detach(carol_client_id);
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source.clone()),
+        Ok(alice_client_id)
+    );
+    let _ = runtime.handle_client_detach(alice_client_id);
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source.clone()),
+        Ok(bob_client_id)
+    );
+    attach_second_client(&mut runtime, bob_client_id, None);
+    assert_eq!(
+        find_locked_client(&mut runtime, command_source),
+        Err((
+            RejectReason::TargetAmbiguous,
+            Some(SEVERAL_CLIENTS_ATTACHED_HELP.to_string())
+        ))
+    );
+}
+
+#[test]
+fn next_tab_fullscreen_and_detach_from_a_pane_change_the_view_of_the_client_that_typed() {
+    let ThreeClientFixture {
+        mut runtime,
+        session_id,
+        pane_id,
+        tab_ids: [first_tab_id, second_tab_id],
+        alice_client_id,
+        bob_client_id,
+        carol_client_id,
+    } = build_three_client_fixture();
+    runtime.record_pane_typist(bob_client_id, pane_id);
+    let command_source = build_in_session_source(session_id, Some(alice_client_id), pane_id);
+
+    let zoom_result = runtime.dispatch(build_command_envelope(
+        command_source.clone(),
+        Command::TogglePaneFullscreen,
+    ));
+    assert_eq!(get_command_outcome(&zoom_result), Ok(vec!["LayoutChanged"]));
+    let tab_result = runtime.dispatch(build_command_envelope(
+        command_source.clone(),
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Next,
+            client_id: None,
+        }),
+    ));
+    assert_eq!(
+        get_command_outcome(&tab_result),
+        Ok(vec!["TabFocused", "PaneFocused"])
+    );
+    let list_views = |runtime: &Server| {
+        [alice_client_id, bob_client_id, carol_client_id].map(|client_id| {
+            runtime.session_by_id[&session_id]
+                .clients
+                .get_client_by_id(client_id)
+                .map(|client| {
+                    (
+                        client.get_active_tab_id(),
+                        client.get_zoomed_pane_id(first_tab_id),
+                    )
+                })
+        })
+    };
+    assert_eq!(
+        list_views(&runtime),
+        [
+            Some((first_tab_id, None)),
+            Some((second_tab_id, Some(pane_id))),
+            Some((first_tab_id, None)),
+        ]
+    );
+
+    let detach_result = runtime.dispatch(build_command_envelope(
+        command_source,
+        Command::Detach(DetachArgs { client_id: None }),
+    ));
+    assert!(matches!(detach_result, CommandResult::Ok { .. }));
+    assert_eq!(
+        list_views(&runtime),
+        [Some((first_tab_id, None)), None, Some((first_tab_id, None)),]
+    );
 }
 
 #[test]
@@ -13859,7 +14271,7 @@ fn close_tab_removes_state_kills_children_and_moves_viewers() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(second_tab_id),
+            tab_reference: Some(TabReference::TabId(second_tab_id)),
             should_force_close: false,
             should_kill_process_tree: false,
         }),
@@ -13971,7 +14383,7 @@ fn close_tab_kills_every_pane_concurrently() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(second_tab_id),
+            tab_reference: Some(TabReference::TabId(second_tab_id)),
             should_force_close: false,
             should_kill_process_tree: false,
         }),
@@ -14081,7 +14493,7 @@ fn close_tab_force_kills_its_panes_at_once() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(second_tab_id),
+            tab_reference: Some(TabReference::TabId(second_tab_id)),
             should_force_close: true,
             should_kill_process_tree: false,
         }),
@@ -14161,7 +14573,7 @@ fn close_tab_with_an_unknown_explicit_tab_is_not_found() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(unknown_tab_id),
+            tab_reference: Some(TabReference::TabId(unknown_tab_id)),
             should_force_close: false,
             should_kill_process_tree: false,
         }),
@@ -14313,7 +14725,7 @@ fn move_tab_reorders_and_emits() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(third_tab_id),
+            tab_reference: Some(TabReference::TabId(third_tab_id)),
             target_tab_index: 0,
         }),
     );
@@ -14372,7 +14784,7 @@ fn move_tab_defaults_to_the_issuers_active_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::MoveTab(MoveTabArgs {
-            tab_id: None,
+            tab_reference: None,
             target_tab_index: 0,
         }),
     ));
@@ -14412,7 +14824,7 @@ fn move_tab_to_the_last_slot_moves_it_behind_every_other_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(first_tab_id),
+            tab_reference: Some(TabReference::TabId(first_tab_id)),
             target_tab_index: 2,
         }),
     ));
@@ -14457,7 +14869,7 @@ fn move_tab_past_the_last_slot_is_refused_and_names_the_session_and_its_indexes(
         let command_envelope = build_command_envelope(
             CommandSource::from_key_binding(client_id),
             Command::MoveTab(MoveTabArgs {
-                tab_id: Some(tab_ids[0]),
+                tab_reference: Some(TabReference::TabId(tab_ids[0])),
                 target_tab_index,
             }),
         );
@@ -14503,7 +14915,7 @@ fn move_tab_to_its_current_slot_is_ok_with_no_events() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(first_tab_id),
+            tab_reference: Some(TabReference::TabId(first_tab_id)),
             target_tab_index: 0,
         }),
     ));
@@ -14545,7 +14957,7 @@ fn in_session_cli_move_tab_defaults_to_the_source_pane_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         command_source,
         Command::MoveTab(MoveTabArgs {
-            tab_id: None,
+            tab_reference: None,
             target_tab_index: 1,
         }),
     ));
@@ -14579,7 +14991,7 @@ fn move_tab_with_an_unknown_tab_is_rejected() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::MoveTab(MoveTabArgs {
-            tab_id: Some(unknown_tab_id),
+            tab_reference: Some(TabReference::TabId(unknown_tab_id)),
             target_tab_index: 99,
         }),
     );
@@ -14621,7 +15033,7 @@ fn focus_tab_switches_the_view_and_emits() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: None,
         }),
     );
@@ -14743,7 +15155,7 @@ fn focus_tab_on_the_already_active_tab_is_ok_with_no_events() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(first_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(first_tab_id)),
             client_id: None,
         }),
     ));
@@ -14788,21 +15200,21 @@ fn an_unknown_id_named_in_or_outside_a_pane_is_refused_naming_it_and_the_session
         ),
         (
             Command::CloseTab(CloseTabArgs {
-                tab_id: Some(unknown_tab_id),
+                tab_reference: Some(TabReference::TabId(unknown_tab_id)),
                 ..CloseTabArgs::default()
             }),
             tab_help,
         ),
         (
             Command::MoveTab(MoveTabArgs {
-                tab_id: Some(unknown_tab_id),
+                tab_reference: Some(TabReference::TabId(unknown_tab_id)),
                 target_tab_index: 0,
             }),
             tab_help,
         ),
         (
             Command::FocusTab(FocusTabArgs {
-                focus_target: TabTarget::Id(unknown_tab_id),
+                focus_target: TabTarget::Tab(TabReference::TabId(unknown_tab_id)),
                 client_id: None,
             }),
             tab_help,
@@ -14811,7 +15223,7 @@ fn an_unknown_id_named_in_or_outside_a_pane_is_refused_naming_it_and_the_session
             Command::NewPane(NewPaneArgs {
                 placement: NewPanePlacement::Split {
                     source_pane_id: None,
-                    tab_id: Some(unknown_tab_id),
+                    tab_reference: Some(TabReference::TabId(unknown_tab_id)),
                     direction: Direction::Right,
                 },
                 ..build_new_pane_args()
@@ -14888,7 +15300,7 @@ fn focus_tab_with_an_unknown_id_is_not_found() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(unknown_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(unknown_tab_id)),
             client_id: None,
         }),
     );
@@ -14998,7 +15410,7 @@ fn focus_tab_explicit_client_wins_over_the_issuer() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(issuer_client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: Some(named_client_id),
         }),
     ));
@@ -15047,7 +15459,7 @@ fn focus_tab_with_an_unattached_explicit_client_is_rejected() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: Some(unattached_client_id),
         }),
     );
@@ -15095,7 +15507,7 @@ fn focus_tab_external_source_defaults_to_the_sole_client() {
             target_client_id: None,
         },
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: None,
         }),
     ));
@@ -15132,7 +15544,7 @@ fn focus_tab_external_source_with_two_clients_is_ambiguous() {
             target_client_id: None,
         },
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(first_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(first_tab_id)),
             client_id: None,
         }),
     );
@@ -15164,7 +15576,7 @@ fn focus_tab_with_no_attached_client_is_refused_as_no_client_attached() {
             target_client_id: None,
         },
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(first_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(first_tab_id)),
             client_id: None,
         }),
     );
@@ -15266,7 +15678,7 @@ fn focus_tab_reflows_both_the_target_and_the_left_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(moving_client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(staying_client_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(staying_client_tab_id)),
             client_id: None,
         }),
     ));
@@ -15298,7 +15710,7 @@ fn focus_tab_reflows_both_the_target_and_the_left_tab() {
     let command_result = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(moving_client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(moving_client_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(moving_client_tab_id)),
             client_id: None,
         }),
     ));
@@ -19449,7 +19861,7 @@ fn unviewed_tab_adoption_sizes_the_new_pane_to_the_pane_region() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(back_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             client_id: Some(adopting_client_id),
@@ -19492,7 +19904,7 @@ fn dispatched_command_marks_the_view_changed() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -20252,7 +20664,7 @@ fn a_rejected_command_writes_a_warning_naming_the_reason() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(ClientId::new()),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(TabId::new()),
+            focus_target: TabTarget::Tab(TabReference::TabId(TabId::new())),
             client_id: None,
         }),
     );
@@ -20753,7 +21165,7 @@ fn focus_tab_from_a_detached_client_falls_back_to_the_sole_client() {
     let command_envelope = build_command_envelope(
         command_source,
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: None,
         }),
     );
@@ -20790,7 +21202,7 @@ fn an_explicit_client_outranks_the_sole_client_fallback() {
     let command_envelope = build_command_envelope(
         command_source,
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: Some(named_client_id),
         }),
     );
@@ -20836,7 +21248,7 @@ fn an_explicit_client_that_is_not_attached_never_falls_back() {
     let command_envelope = build_command_envelope(
         command_source,
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(second_tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
             client_id: Some(stranger_client_id),
         }),
     );
@@ -21027,7 +21439,7 @@ fn external_tab_default_acts_on_the_sole_clients_active_tab() {
     let command_envelope = build_command_envelope(
         command_source,
         Command::MoveTab(MoveTabArgs {
-            tab_id: None,
+            tab_reference: None,
             target_tab_index: 1,
         }),
     );
@@ -21081,7 +21493,7 @@ fn new_pane_with_a_tab_target_splits_that_tabs_recent_pane() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(back_tab_id),
+                tab_reference: Some(TabReference::TabId(back_tab_id)),
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -21151,7 +21563,7 @@ fn new_pane_tab_target_with_no_focus_history_splits_the_first_pane() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(back_tab_id),
+                tab_reference: Some(TabReference::TabId(back_tab_id)),
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -21199,7 +21611,7 @@ fn new_pane_with_an_unknown_tab_target_is_not_found() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: Some(unknown_tab_id),
+                tab_reference: Some(TabReference::TabId(unknown_tab_id)),
                 direction: Direction::Right,
             },
             working_directory: None,
@@ -23728,7 +24140,7 @@ fn a_floating_new_pane_whose_child_cannot_launch_commits_nothing() {
 }
 
 #[test]
-fn a_floating_new_pane_with_no_client_attached_takes_the_floating_minimum_and_cannot_be_placed() {
+fn a_floating_new_pane_with_no_client_attached_takes_the_last_pane_area_and_cannot_be_placed() {
     let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let tab_id = TabId::new();
     let tiled_pane_id = PaneId::new();
@@ -23780,15 +24192,16 @@ fn a_floating_new_pane_with_no_client_attached_takes_the_floating_minimum_and_ca
                     pane_id: htop_pane_id,
                     tab_id: None,
                 }),
-                build_pty_resized(htop_pane_id, 2, 1),
+                build_pty_resized(htop_pane_id, 46, 10),
             ],
         }
     );
+    // 60% of the last pane area, `80x22`.
     assert_eq!(
         get_floating_pane_holding(&runtime, session_id, htop_pane_id).get_solved_size(),
         Size {
-            column_count: 4,
-            row_count: 4,
+            column_count: 48,
+            row_count: 13,
         }
     );
 }
@@ -24216,7 +24629,7 @@ fn a_stacked_new_pane_in_a_floating_pane_shows_for_the_acting_client() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: Some(htop_pane_id),
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -24283,7 +24696,7 @@ fn a_split_from_a_floating_panes_shell_divides_the_floating_pane_it_runs_in() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             ..build_new_pane_args()
@@ -24395,7 +24808,7 @@ fn a_split_while_zoomed_in_a_floating_pane_drops_the_splitting_clients_zoom() {
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: None,
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Down,
             },
             ..build_new_pane_args()
@@ -24471,7 +24884,7 @@ fn a_split_naming_no_client_drops_every_zoom_in_the_floating_pane_and_moves_no_f
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(htop_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             ..build_new_pane_args()
@@ -25198,7 +25611,7 @@ fn focusing_a_collapsed_stack_member_inside_a_floating_pane_opens_it_for_the_cli
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: Some(htop_pane_id),
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -25258,7 +25671,7 @@ fn focusing_a_collapsed_stack_member_of_a_minimized_floating_pane_reflows_once_a
         Command::NewPane(NewPaneArgs {
             placement: NewPanePlacement::Stacked {
                 source_pane_id: Some(htop_pane_id),
-                tab_id: None,
+                tab_reference: None,
             },
             ..build_new_pane_args()
         }),
@@ -26941,7 +27354,7 @@ fn closing_the_last_tab_ends_every_floating_pane_before_the_quit() {
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
         Command::CloseTab(CloseTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
             should_force_close: true,
             should_kill_process_tree: false,
         }),
@@ -31488,7 +31901,7 @@ fn docking_a_floating_pane_into_another_tab_moves_the_issuer_there() {
     let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
         Command::FocusTab(FocusTabArgs {
-            focus_target: TabTarget::Id(tab_id),
+            focus_target: TabTarget::Tab(TabReference::TabId(tab_id)),
             client_id: None,
         }),
     )) else {
@@ -31888,17 +32301,123 @@ fn docking_into_a_tab_with_no_room_is_refused_with_the_tab_name() {
     assert_eq!(serialize_session_records(&runtime), session_records_before);
 }
 
+#[test]
+fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_issuing_pane() {
+    let ThreeClientFixture {
+        mut runtime,
+        session_id,
+        pane_id: tiled_pane_id,
+        tab_ids: [first_tab_id, second_tab_id],
+        alice_client_id,
+        bob_client_id,
+        ..
+    } = build_three_client_fixture();
+    let _ = runtime.dispatch(build_command_envelope(
+        CommandSource::from_key_binding(bob_client_id),
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Tab(TabReference::TabId(second_tab_id)),
+            client_id: None,
+        }),
+    ));
+    let mut create_floating_pane = || {
+        let known_pane_ids: Vec<PaneId> = runtime.session_by_id[&session_id]
+            .panes
+            .list_pane_records()
+            .map(PaneRecord::get_pane_id)
+            .collect();
+        let _ = runtime.dispatch(build_command_envelope(
+            CommandSource::from_key_binding(alice_client_id),
+            Command::NewPane(build_floating_new_pane_args(None, None, false)),
+        ));
+        find_other_pane_id(&runtime, session_id, &known_pane_ids)
+    };
+    let [typed_pane_id, whole_pane_id, named_pane_id] = [(); 3].map(|()| create_floating_pane());
+    for floating_pane_id in [typed_pane_id, whole_pane_id] {
+        runtime.record_pane_typist(bob_client_id, floating_pane_id);
+    }
+    let place_at_acting_tab_side = |source_pane_id: Option<PaneId>| {
+        Command::PlacePane(PlacePaneArgs {
+            source_pane_id,
+            placement_target: PanePlacementTarget::TabSide {
+                tab_reference: None,
+                direction: Direction::Right,
+            },
+        })
+    };
+
+    // Typed by bob in a floating pane that alice opened: bob views the second
+    // tab. Typed in a tiled pane: the tab of that pane.
+    for (issuing_pane_id, command, docked_pane_id, expected_tab_id, expected_direction) in [
+        (
+            typed_pane_id,
+            place_at_acting_tab_side(None),
+            typed_pane_id,
+            second_tab_id,
+            Direction::Right,
+        ),
+        (
+            whole_pane_id,
+            Command::DockFloatingPane(DockFloatingPaneArgs {
+                pane_id: None,
+                dock_destination: DockDestination::TabSide {
+                    tab_reference: None,
+                    direction: Direction::Down,
+                },
+            }),
+            whole_pane_id,
+            second_tab_id,
+            Direction::Down,
+        ),
+        (
+            tiled_pane_id,
+            place_at_acting_tab_side(Some(named_pane_id)),
+            named_pane_id,
+            first_tab_id,
+            Direction::Right,
+        ),
+    ] {
+        let command_result = runtime.dispatch(build_command_envelope(
+            build_in_session_source(session_id, Some(alice_client_id), issuing_pane_id),
+            command,
+        ));
+        let CommandResult::Ok { emitted_events, .. } = command_result else {
+            panic!("the pane docks: {command_result:?}");
+        };
+        let committed_targets: Vec<PanePlacementTarget> = emitted_events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::PanePlacementCommitted(placement) => Some(placement.placement_target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            committed_targets,
+            vec![PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
+                destination_tab_id: expected_tab_id,
+                anchor: PanePlacementAnchor::Tab,
+                direction: expected_direction,
+            })]
+        );
+        assert_eq!(
+            runtime.session_by_id[&session_id]
+                .find_tab_by_pane_id(docked_pane_id)
+                .map(|tab| tab.get_tab_id()),
+            Some(expected_tab_id)
+        );
+    }
+}
+
 // --- Dock a whole floating pane ----------------------------------------------
 
 /// A [`Command::DockFloatingPane`] of the floating pane that holds `pane_id`,
-/// at `placement_target`.
+/// at `placement_target`, else at the nearest destination.
 fn build_dock_floating_pane_command(
     pane_id: Option<PaneId>,
     placement_target: Option<TiledPlacementTarget>,
 ) -> Command {
     Command::DockFloatingPane(DockFloatingPaneArgs {
         pane_id,
-        placement_target,
+        dock_destination: placement_target.map_or(DockDestination::Nearest, DockDestination::Tiled),
     })
 }
 
@@ -32849,6 +33368,143 @@ fn a_client_that_cannot_draw_floating_panes_is_refused_every_command_that_shows_
                 command,
             ))),
             Err((RejectReason::InvalidState, Some(expected_help)))
+        );
+        assert_eq!(serialize_session_records(&runtime), session_records_before);
+    }
+}
+
+/// A command that names a tab by its display name acts on the one tab that has
+/// that name, as the same command with the tab's id does.
+#[test]
+fn a_command_with_a_tab_name_acts_on_the_only_tab_with_that_name() {
+    let TwoViewedTabsFixture {
+        mut runtime,
+        session_id,
+        first_client_id,
+        first_tab_id,
+        second_tab_id,
+        second_pane_id,
+        ..
+    } = build_two_viewed_tabs_fixture();
+    runtime
+        .session_by_id
+        .get_mut(&session_id)
+        .expect("the session is registered")
+        .tabs
+        .insert(
+            second_tab_id,
+            build_tab(second_tab_id, "logs", 1, LayoutNode::Pane(second_pane_id)),
+        );
+
+    let command_result = runtime.dispatch(build_command_envelope(
+        CommandSource::from_external_cli(Some(session_id), None),
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Tab(TabReference::TabName("logs".to_string())),
+            client_id: Some(first_client_id),
+        }),
+    ));
+    assert_eq!(
+        get_command_outcome(&command_result),
+        Ok(vec!["TabFocused", "PaneFocused"])
+    );
+    assert_eq!(
+        runtime.session_by_id[&session_id]
+            .clients
+            .get_client_by_id(first_client_id)
+            .expect("the client is attached")
+            .get_active_tab_id(),
+        second_tab_id
+    );
+
+    let missing_name_envelope = build_command_envelope(
+        CommandSource::from_external_cli(Some(session_id), None),
+        Command::CloseTab(CloseTabArgs {
+            tab_reference: Some(TabReference::TabName("Logs".to_string())),
+            should_force_close: true,
+            should_kill_process_tree: false,
+        }),
+    );
+    let command_id = missing_name_envelope.command_id;
+    assert_eq!(
+        runtime.dispatch(missing_name_envelope),
+        CommandResult::Rejected {
+            command_id,
+            reason: RejectReason::TargetNotFound,
+            help: Some("no tab named `Logs` in session `s`".to_string()),
+        }
+    );
+    let mut tab_ids: Vec<TabId> = runtime.session_by_id[&session_id]
+        .tabs
+        .keys()
+        .copied()
+        .collect();
+    tab_ids.sort();
+    let mut expected_tab_ids = vec![first_tab_id, second_tab_id];
+    expected_tab_ids.sort();
+    assert_eq!(tab_ids, expected_tab_ids);
+}
+
+/// Each command that names a tab refuses a name of two tabs with both ids in
+/// tab order, and changes nothing.
+#[test]
+fn a_command_with_a_name_of_two_tabs_is_refused_with_both_tab_ids() {
+    let TwoViewedTabsFixture {
+        mut runtime,
+        session_id,
+        first_client_id,
+        first_tab_id,
+        first_pane_id,
+        second_tab_id,
+        ..
+    } = build_two_viewed_tabs_fixture();
+    let session_records_before = serialize_session_records(&runtime);
+    let shared_tab_name = TabReference::TabName("t".to_string());
+    for command in [
+        Command::CloseTab(CloseTabArgs {
+            tab_reference: Some(shared_tab_name.clone()),
+            should_force_close: true,
+            should_kill_process_tree: false,
+        }),
+        Command::MoveTab(MoveTabArgs {
+            tab_reference: Some(shared_tab_name.clone()),
+            target_tab_index: 1,
+        }),
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Tab(shared_tab_name.clone()),
+            client_id: Some(first_client_id),
+        }),
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: None,
+                tab_reference: Some(shared_tab_name.clone()),
+                direction: Direction::Right,
+            },
+            ..build_new_pane_args()
+        }),
+        Command::PlacePane(PlacePaneArgs {
+            source_pane_id: Some(first_pane_id),
+            placement_target: PanePlacementTarget::TabSide {
+                tab_reference: Some(shared_tab_name.clone()),
+                direction: Direction::Right,
+            },
+        }),
+    ] {
+        let command_envelope = build_command_envelope(
+            CommandSource::from_external_cli(Some(session_id), None),
+            command.clone(),
+        );
+        let command_id = command_envelope.command_id;
+        assert_eq!(
+            runtime.dispatch(command_envelope),
+            CommandResult::Rejected {
+                command_id,
+                reason: RejectReason::TargetAmbiguous,
+                help: Some(format!(
+                    "several tabs are named `t` in session `s`: {first_tab_id}, \
+                     {second_tab_id}; use the tab id"
+                )),
+            },
+            "{command:?}"
         );
         assert_eq!(serialize_session_records(&runtime), session_records_before);
     }

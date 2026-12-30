@@ -18,7 +18,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::transfer::{
     DownloadRefusal, OsFamily, TransferEntry, TransferFailure, TransferId, UploadRefusal,
@@ -47,6 +47,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::layout::SessionLayout;
+use crate::machine_uptime::MachineUptime;
 use crate::placement::PanePlacementPreviewTarget;
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
@@ -201,14 +202,40 @@ impl ProcessImageId {
 /// know. A misspelled `request_id` is an error.
 ///
 /// `RequestKind` is the request kind. A sender uses `IpcRequest`, where
-/// `RequestKind` is
-/// [`IpcRequestKind`]. A server uses [`IncomingRequest`], where a kind this
-/// build does not have arrives as [`MaybeKnown::Unknown`].
+/// `RequestKind` is [`IpcRequestKind`]. A session server reads every request as
+/// an [`IncomingRequest`].
 pub type IpcRequest<RequestKind = IpcRequestKind> = Envelope<RequestKind>;
 
-/// A request as a server reads it: the kind may name something this build does
-/// not have.
-pub type IncomingRequest = IpcRequest<MaybeKnown<IpcRequestKind>>;
+/// A request as a session server reads it, sent as an [`IpcRequest`] or as a
+/// [`ClientRequest`]. A kind this build does not have arrives as
+/// [`MaybeKnown::Unknown`].
+pub type IncomingRequest = ClientRequest<MaybeKnown<IpcRequestKind>>;
+
+/// The longest time between the moment a person types an input and the moment
+/// the session takes it.
+pub const MAX_INPUT_AGE_DURATION: Duration = Duration::from_secs(30);
+
+/// One request on a connection that serves an attached client: an
+/// [`IpcRequest`] with the time the person typed the input it carries.
+///
+/// The fields are fixed: decoding rejects any field it does not know.
+/// `RequestKind` is as [`IpcRequest`] says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRequest<RequestKind = IpcRequestKind> {
+    /// The number of the request. Numbers rise by one from request to request
+    /// over every connection of one attachment, and are never used twice.
+    pub request_id: u64,
+    /// When the person typed the input the request carries
+    /// ([`IpcRequestKind::is_typed_input`]), on the uptime clock of the
+    /// session's machine. Left off the wire when `None`: the request carries no
+    /// input, or the client could not tell the time. The session refuses an
+    /// input without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_at: Option<MachineUptime>,
+    /// What is being asked.
+    pub request_kind: RequestKind,
+}
 
 /// The field names [`GraphicsCapabilities`] reads, named in the error for a
 /// retired field name.
@@ -386,6 +413,10 @@ pub struct ViewerConsent {
     /// `remote-server` block of this server, with
     /// `can_server_act_on_viewer`. `false` on a local attach.
     pub should_auto_forward_ports: bool,
+    /// Whether a copy that a program in a pane makes reaches the terminal's
+    /// clipboard: the `allow-clipboard-writes` key of the `remote-server`
+    /// block of this server. `true` on a local attach.
+    pub can_server_write_clipboard: bool,
     /// Whether a program's desktop notification may reach the terminal app:
     /// the `system-notifications` key of the `notifications` block.
     pub should_show_system_notifications: bool,
@@ -737,13 +768,24 @@ pub enum IpcRequestKind {
     /// [`Commit`](Self::Commit): then the session reads the `Ping` and drops
     /// it.
     Ping,
-    /// An attached client asks how long a round trip to the session takes. The
-    /// session answers with one
+    /// An attached client asks how long a round trip to the session takes, and
+    /// for the uptime of the session's machine. The session answers with one
     /// [`SessionEvent::RoundTripAnswer`](crate::event::SessionEvent::RoundTripAnswer)
     /// that carries this request's `request_id`. A request that arrives before
     /// the session wrote the answer to an earlier one takes its place. On a
     /// connection with no attached client, it closes the connection.
     MeasureRoundTrip,
+    /// The attached client read that the session refused its input, and dropped
+    /// each input it had sent and the session had not taken. The session takes
+    /// the input that follows this request. A count that is not the client's
+    /// current
+    /// [`FrameClient::input_refusal_count`](crate::frame::FrameClient::input_refusal_count)
+    /// changes nothing. Nothing answers it. On a connection with no attached
+    /// client, it closes the connection.
+    AcceptInputAfterRefusal {
+        /// The refusal the client read.
+        input_refusal_count: u64,
+    },
     /// The attached client read the [`IpcResult::Attached`] answer to its
     /// `Attach`. The client sends it as its first request after that answer,
     /// on every attach. The session then stops taking the `resume_token` the
@@ -1273,6 +1315,21 @@ pub struct RemoteCaller {
 }
 
 impl IpcRequestKind {
+    /// Whether the request carries input that an attached client's person typed
+    /// or made with the mouse: `Keyboard`, `Paste`, `Mouse`,
+    /// `NumberedMouse` or `SubmitCommand`.
+    #[must_use]
+    pub fn is_typed_input(&self) -> bool {
+        matches!(
+            self,
+            IpcRequestKind::Keyboard { .. }
+                | IpcRequestKind::Paste { .. }
+                | IpcRequestKind::Mouse(_)
+                | IpcRequestKind::NumberedMouse { .. }
+                | IpcRequestKind::SubmitCommand { .. }
+        )
+    }
+
     /// The Hello this build opens a connection with: the versions it speaks,
     /// [`MIN_PROTOCOL_VERSION`] then [`PROTOCOL_VERSION`], the connection
     /// token the caller presents, and no `remote_caller`.
@@ -1312,6 +1369,7 @@ impl IpcRequestKind {
             IpcRequestKind::Leaving { .. } => "Leaving",
             IpcRequestKind::Ping => "Ping",
             IpcRequestKind::MeasureRoundTrip => "MeasureRoundTrip",
+            IpcRequestKind::AcceptInputAfterRefusal { .. } => "AcceptInputAfterRefusal",
             IpcRequestKind::AttachAnswerReceived => "AttachAnswerReceived",
             IpcRequestKind::PaintedUpdate { .. } => "PaintedUpdate",
             IpcRequestKind::ClipboardCopyPart { .. } => "ClipboardCopyPart",
@@ -1475,6 +1533,13 @@ pub enum IpcResult {
         /// The system the session runs on, which says how a path in its panes
         /// reads. An answer without it fails to decode.
         session_os_family: OsFamily,
+        /// The `request_id` of the last input the session took from the client
+        /// record this attach took back: `0` when that client sent none, and
+        /// `None` when the attach took back no record.
+        last_taken_request_id: Option<u64>,
+        /// The uptime of the session's machine when it built this answer, or
+        /// `None` when its system does not give it.
+        session_uptime: Option<MachineUptime>,
     },
     /// What dispatching the submitted command produced.
     CommandResult(CommandResult),
@@ -1814,6 +1879,12 @@ pub enum ClipboardCopyRefusal {
     /// More than one terminal is attached to the pane's session and no
     /// operator is recorded.
     SeveralReceivingTerminals,
+    /// The receiving terminal takes no copy that a program of this server
+    /// makes: its `allow-clipboard-writes` is off.
+    ViewerClipboardWritesDisabled {
+        /// The label of the receiving terminal: `bob (laptop)`.
+        client_label: String,
+    },
     /// The receiving terminal did not take the copy.
     ReceivingTerminalRefused {
         /// The label of the receiving terminal: `bob (laptop)`.
@@ -1874,7 +1945,8 @@ pub enum ForwardStartOutcome {
     },
     /// The terminal did not start the forward.
     Refused {
-        /// Why it did not.
+        /// Why it did not, in the words for a reader on the session's machine:
+        /// this terminal's machine is `that machine`.
         message: String,
     },
 }
@@ -1993,6 +2065,7 @@ impl WireVariants for IpcRequestKind {
         "Leaving",
         "Ping",
         "MeasureRoundTrip",
+        "AcceptInputAfterRefusal",
         "AttachAnswerReceived",
         "PaintedUpdate",
         "ClipboardCopyPart",

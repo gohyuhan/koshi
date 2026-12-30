@@ -148,7 +148,8 @@ fn refusals_use_the_documented_text() {
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::InvalidUrl),
-        "the receiving terminal opens no such link; a file:// link opens with its path"
+        "the receiving terminal opens no such link: it has no scheme, it holds a space or a \
+         control character, or its host is not valid; a file opens with its path"
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::DeclinedByViewer),

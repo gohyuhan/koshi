@@ -110,6 +110,7 @@ pub fn open_download_offer(
                 open_session_exchange(
                     session_endpoint,
                     in_session_context.session_id,
+                    None,
                     offer_request,
                     Some(answer_deadline),
                 )?;

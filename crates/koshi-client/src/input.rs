@@ -184,6 +184,8 @@ pub(crate) fn resolve_requested_client_action_modes(
         ClientActionKind::PastePastedText => Ends(LockMode::FileUploadQuestion),
         ClientActionKind::StopFileUpload => Ends(LockMode::FileUploadProgress),
         ClientActionKind::UploadClipboardImage => RunsIn(BASE_INPUT_MODES),
+        ClientActionKind::SendEnter => RunsIn(&[LockMode::SendEnterQuestion]),
+        ClientActionKind::CancelEnter => Ends(LockMode::SendEnterQuestion),
     }
 }
 
@@ -376,19 +378,18 @@ impl Client {
     /// Return the keymap mode that owns this viewer's keyboard with the
     /// keybinding hint popup closed.
     ///
-    /// The file upload card, the floating pane tray, the open notification
-    /// center, pane placement mode, the move chooser, and floating pane move
+    /// The prompt card, the floating pane tray, the open notification center, pane placement mode, the move chooser, and floating pane move
     /// mode are local submodes layered over the stored normal or locked mode
     /// ([`find_viewer_local_input_mode`](Self::find_viewer_local_input_mode)).
     /// Entering one changes key resolution only; it does not change the
-    /// session lock state. The file upload card's mode owns the keyboard
+    /// session lock state. The prompt card's mode owns the keyboard
     /// whatever the link does. Every other submode owns it only while the
     /// viewer is [`LinkStatus::Linked`]: with no link, the stored base mode
     /// does, and `<C-q>` in the default keymap reaches `core:quit`.
     #[must_use]
     pub(crate) fn get_input_mode_under_keybinding_hint_popup(&self) -> LockMode {
-        if let Some(file_upload_card_mode) = self.find_file_upload_card_mode() {
-            return file_upload_card_mode;
+        if let Some(prompt_card_mode) = self.find_prompt_card_mode() {
+            return prompt_card_mode;
         }
         if self.link_status != LinkStatus::Linked {
             return self.lock_mode;
@@ -407,7 +408,8 @@ impl Client {
     /// is open, `PanePlacement` while pane placement mode is active,
     /// `PaneMoveChoice` while the move chooser is on, and
     /// `FloatingPaneMove` while floating pane move mode is on. `None` when no
-    /// submode is on.
+    /// submode is on, and under the question before an Enter: the keys it does
+    /// not bind go to the pane.
     #[must_use]
     pub(crate) fn find_viewer_local_input_mode(&self) -> Option<LockMode> {
         std::iter::once(LockMode::KeybindingHintPopup)
@@ -430,9 +432,9 @@ impl Client {
                 matches!(self.pane_move_mode, Some(PaneMoveMode::FloatingPaneMove(_)))
             }
             LockMode::KeybindingHintPopup => self.keybinding_hint_popup.is_some(),
-            LockMode::FileUploadQuestion | LockMode::FileUploadProgress => {
-                self.find_file_upload_card_mode() == Some(lock_mode)
-            }
+            LockMode::FileUploadQuestion
+            | LockMode::FileUploadProgress
+            | LockMode::SendEnterQuestion => self.find_prompt_card_mode() == Some(lock_mode),
         }
     }
 
@@ -842,6 +844,12 @@ impl Client {
             ClientActionKind::UploadClipboardImage => PlacementInputAction::FileUpload {
                 file_upload_action: FileUploadAction::UploadClipboardImage,
             },
+            ClientActionKind::SendEnter => {
+                PlacementInputAction::AnswerSendEnterQuestion { should_send: true }
+            }
+            ClientActionKind::CancelEnter => {
+                PlacementInputAction::AnswerSendEnterQuestion { should_send: false }
+            }
             ClientActionKind::CloseKeybindingHintPopup => {
                 self.close_keybinding_hint_popup();
                 PlacementInputAction::Consumed
@@ -1203,7 +1211,7 @@ impl Client {
             command_id: CommandId::new(),
             command: Command::FocusPane(FocusPaneArgs {
                 focus_target: FocusTarget::Pane(pane_id),
-                client_id: Some(self.client_id),
+                client_id: None,
             }),
         }
     }
@@ -1572,7 +1580,7 @@ impl Client {
     /// open sequence but toggles the keybinding hint popup on its own fires
     /// that toggle and keeps the sequence open, which the popup reads when it
     /// opens: `<C-p>` then `<A-/>` fires
-    /// `core:toggle-keybinding-hint-popup`. Under a file upload card, a sequence whose
+    /// `core:toggle-keybinding-hint-popup`. Under a prompt card, a sequence whose
     /// first chord the card's mode binds resolves in the card's mode, and every
     /// other sequence resolves in the base mode: `Esc` on the progress card fires
     /// `core:stop-file-upload`, and `a` over normal mode yields
@@ -1733,7 +1741,7 @@ impl Client {
     /// The keymap mode that resolves a key sequence whose first chord is
     /// `first_chord`: the mode that owns the keyboard
     /// ([`get_active_input_mode`](Self::get_active_input_mode)), except under a
-    /// file upload card. There, a sequence whose first chord the card's mode
+    /// prompt card. There, a sequence whose first chord the card's mode
     /// binds, alone or as a prefix, resolves in the card's mode, and every other
     /// sequence resolves in the stored base mode. Example: on the question card,
     /// `Enter` resolves in `file-upload-question`, and `<C-t>` resolves in
@@ -1742,7 +1750,9 @@ impl Client {
         let active_input_mode = self.get_active_input_mode();
         if !matches!(
             active_input_mode,
-            LockMode::FileUploadQuestion | LockMode::FileUploadProgress
+            LockMode::FileUploadQuestion
+                | LockMode::FileUploadProgress
+                | LockMode::SendEnterQuestion
         ) {
             return active_input_mode;
         }

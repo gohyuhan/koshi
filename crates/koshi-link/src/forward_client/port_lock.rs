@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use koshi_core::compat::FORWARD_PORT_LOCK_FORMAT;
 
+use crate::router_ends::wait_for_exclusive_lock;
+
 #[cfg(test)]
 mod tests;
 
@@ -91,13 +93,7 @@ impl Drop for ForwardPortLock {
 /// read, or of a process end that could not be waited on.
 pub fn wait_for_forward_port_release(port_lock_directory: &Path, port: u16) -> io::Result<()> {
     let mut lock_file = open_lock_file(port_lock_directory, port)?;
-    loop {
-        match lock_file.lock() {
-            Ok(()) => break,
-            Err(lock_error) if lock_error.kind() == io::ErrorKind::Interrupted => {}
-            Err(lock_error) => return Err(lock_error),
-        }
-    }
+    wait_for_exclusive_lock(&lock_file)?;
     let mut holder_text = String::new();
     let read_outcome = lock_file.read_to_string(&mut holder_text);
     lock_file.unlock()?;

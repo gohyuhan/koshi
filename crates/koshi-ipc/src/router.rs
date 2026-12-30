@@ -552,7 +552,7 @@ pub enum RouterResult {
         /// How many connections from another machine this router holds
         /// admitted right now, whether they have attached to a session or
         /// not.
-        remote_connection_count: usize,
+        remote_connection_count: u32,
     },
     /// Answers [`RouterRequestKind::OpenConfiguredRemotePort`]: the remote port
     /// is open.
@@ -580,7 +580,7 @@ pub enum RouterResult {
     /// `koshi.kdl` is unchanged.
     RemotePortRefused {
         /// Why, with no closing period.
-        open_refusal: String,
+        open_refusal: Box<str>,
         /// Whether the operator has switched remote access on.
         is_remote_access_enabled: bool,
         /// The port that is still open, or `None` when none is.
@@ -610,7 +610,7 @@ pub enum RouterResult {
     SessionFolderClosed,
     /// Answers [`RouterRequestKind::FollowSessionFolder`], once at once and
     /// once after each change.
-    SessionFolderChanged(SessionFolderChange),
+    SessionFolderChanged(Box<SessionFolderChange>),
     /// Waiting edits that belong in front of the edits of the next
     /// `SessionFolderChanged` on the same connection.
     WaitingEditsPart(Vec<WaitingEdit>),
@@ -809,6 +809,16 @@ pub fn resolve_router_program_file_path(runtime_directory: &Path) -> PathBuf {
 #[must_use]
 pub fn resolve_router_lock_path(runtime_directory: &Path) -> PathBuf {
     runtime_directory.join("router.lock")
+}
+
+/// Where the log of the ends of the router lives: `router.ends` directly
+/// inside `runtime_directory`, in
+/// [`ROUTER_END_LOG_FORMAT`](koshi_core::compat::ROUTER_END_LOG_FORMAT).
+///
+/// Callers resolve `runtime_directory` through `koshi_paths::resolve_runtime_directory()`.
+#[must_use]
+pub fn resolve_router_end_log_path(runtime_directory: &Path) -> PathBuf {
+    runtime_directory.join("router.ends")
 }
 
 impl WireVariants for RouterRequestKind {

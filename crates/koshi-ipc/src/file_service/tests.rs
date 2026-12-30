@@ -132,12 +132,12 @@ fn an_answer_with_a_version_text_past_its_byte_limit_does_not_decode() {
                 file_version: version_text.to_string(),
                 file_byte_count: 1,
             },
-            FileServiceAnswer::UnixModeSet {
+            FileServiceAnswer::AttributesSet {
                 attributes: make_attributes("v1", "1"),
                 replaced_version: Some(version_text.to_string()),
             },
             FileServiceAnswer::Saved {
-                new_version: version_text.to_string(),
+                attributes: make_attributes(version_text, "1"),
             },
             FileServiceAnswer::EntryAbsent {
                 parent_folder: FolderWatchState {
@@ -178,11 +178,13 @@ fn a_watch_record_keeps_only_names_that_a_viewer_can_use() {
             change_kind: EntryChangeKind::Created,
             attributes: None,
             folder_attributes: Some(make_attributes("v1", "1")),
+            last_answer_number: 3,
         };
     let build_folder_record = |folder_name: &str| FileServiceWatchRecord::FolderChanged {
         watch_number: 7,
         folder_path_names: name_list(&[folder_name]),
         folder_attributes: Some(make_attributes("v1", "1")),
+        last_answer_number: 3,
     };
     let build_end_record = |folder_name: &str| FileServiceWatchRecord::WatchEnded {
         watch_number: 7,
@@ -782,10 +784,21 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
                     byte_count: 2,
                 },
             ],
+            entry_times: EntryTimes {
+                accessed_time: Some(EntryTime::Now),
+                modified_time: Some(EntryTime::UnixNanoseconds(-1_500_000_000)),
+            },
         },
         FileServiceCall::ListFolder {
             path_names: name_list(&["home"]),
             maximum_entry_count: Some(2048),
+            should_include_subfolders: true,
+        },
+        FileServiceCall::ReadSmallFiles {
+            folders: vec![SmallFilesOfFolder {
+                folder_path_names: name_list(&["home", "src"]),
+                file_names: name_list(&["a.rs", "b.rs"]),
+            }],
         },
         FileServiceCall::CreateFile {
             path_names: name_list(&["a.txt"]),
@@ -795,9 +808,18 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
             path_names: name_list(&["dir"]),
             unix_mode: 0o777,
         },
-        FileServiceCall::SetUnixMode {
+        FileServiceCall::SetAttributes {
             path_names: name_list(&["run.sh"]),
-            unix_mode: 0o755,
+            unix_mode: Some(0o755),
+            entry_times: EntryTimes::default(),
+        },
+        FileServiceCall::SetAttributes {
+            path_names: name_list(&["old.txt"]),
+            unix_mode: None,
+            entry_times: EntryTimes {
+                accessed_time: Some(EntryTime::UnixNanoseconds(i64::MIN)),
+                modified_time: Some(EntryTime::UnixNanoseconds(i64::MAX)),
+            },
         },
         FileServiceCall::CreateLink {
             path_names: name_list(&["link"]),
@@ -813,17 +835,23 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
         },
         FileServiceCall::Delete {
             path_names: name_list(&["a.txt"]),
-            deleted_version: "v9".into(),
+            deleted_version: Some("v9".into()),
+        },
+        FileServiceCall::Delete {
+            path_names: name_list(&["folder"]),
+            deleted_version: None,
         },
         FileServiceCall::Rename {
             from_path_names: name_list(&["a.txt"]),
             to_path_names: name_list(&["b.txt"]),
             replaced_version: None,
+            source_identity_key: None,
         },
         FileServiceCall::Rename {
             from_path_names: name_list(&["a.txt"]),
             to_path_names: name_list(&["b.txt"]),
             replaced_version: Some("v2".into()),
+            source_identity_key: Some("identity-1".into()),
         },
     ];
     for call in calls {
@@ -861,9 +889,15 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             },
         },
         FileServiceAnswer::Saved {
-            new_version: "v2".into(),
+            attributes: attributes.clone(),
         },
         FileServiceAnswer::Deleted,
+        FileServiceAnswer::FolderCreated {
+            folder: FolderWatchState {
+                folder_attributes: attributes.clone(),
+                change_watch_number: Some(5),
+            },
+        },
         FileServiceAnswer::FolderListed {
             folder_path_names: name_list(&["home"]),
             folder: FolderWatchState {
@@ -881,10 +915,13 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
     ];
     for answer in answers {
         let mut bytes: Vec<u8> = Vec::new();
-        write_file_service_record(&mut bytes, &answer).expect("write");
-        let back: FileServiceAnswer =
-            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
-        assert_eq!(back, answer);
+        let numbered_answer = NumberedAnswer {
+            answer_number: 5,
+            answer,
+        };
+        write_file_service_record(&mut bytes, &numbered_answer).expect("write");
+        let back: NumberedAnswer = read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, numbered_answer);
     }
     let refusals = vec![
         FileServiceRefusal::TooManyEntries,
@@ -910,10 +947,13 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
     for refusal in refusals {
         let answer = FileServiceAnswer::Refused { refusal };
         let mut bytes: Vec<u8> = Vec::new();
-        write_file_service_record(&mut bytes, &answer).expect("write");
-        let back: FileServiceAnswer =
-            read_file_service_record(&mut Cursor::new(bytes)).expect("read");
-        assert_eq!(back, answer);
+        let numbered_answer = NumberedAnswer {
+            answer_number: 5,
+            answer,
+        };
+        write_file_service_record(&mut bytes, &numbered_answer).expect("write");
+        let back: NumberedAnswer = read_file_service_record(&mut Cursor::new(bytes)).expect("read");
+        assert_eq!(back, numbered_answer);
     }
     let records = vec![
         FileServiceWatchRecord::EntryChanged {
@@ -923,11 +963,13 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             change_kind: EntryChangeKind::Created,
             attributes: Some(attributes.clone()),
             folder_attributes: Some(attributes.clone()),
+            last_answer_number: 0,
         },
         FileServiceWatchRecord::FolderChanged {
             watch_number: 7,
             folder_path_names: name_list(&["home"]),
             folder_attributes: Some(attributes.clone()),
+            last_answer_number: 12,
         },
         FileServiceWatchRecord::EntryChanged {
             watch_number: 7,
@@ -936,6 +978,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             change_kind: EntryChangeKind::Removed,
             attributes: None,
             folder_attributes: None,
+            last_answer_number: u64::MAX,
         },
         FileServiceWatchRecord::WatchEnded {
             watch_number: 7,
@@ -964,6 +1007,7 @@ fn new_answers_refusals_and_watch_records_round_trip_with_exact_values() {
             change_kind: kind,
             attributes: None,
             folder_attributes: None,
+            last_answer_number: 1,
         };
         let mut bytes: Vec<u8> = Vec::new();
         write_file_service_record(&mut bytes, &record).expect("write");

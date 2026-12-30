@@ -146,10 +146,11 @@ use koshi_ipc::remote_state::{
 };
 use koshi_ipc::remote_tokens::{
     hash_connection_token, is_token_hash_matching, resolve_token_store_lock_path,
-    resolve_token_store_path, AdmittedGrant, TokenScope, TokenStore,
+    resolve_token_store_path, AdmittedGrant, GrantPeriod, TokenScope, TokenStore,
 };
 use koshi_ipc::remote_wire::{
-    ForwardCredential, ForwardReturn, RemoteSessionRow, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    ForwardCredential, ForwardReturn, RemoteSessionListing, RemoteSessionRow,
+    MAX_LIVE_TRANSFER_CONNECTION_COUNT,
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
@@ -190,8 +191,8 @@ use crate::process;
 use crate::remote_listener::{
     self, AdmissionAsk, AdmissionLimits, AdmissionRefusal, BoundRemoteListener,
     FileServiceAdmission, ForwardAdmission, LocateRefusal, LocatedSession,
-    RemoteConnectionAdmission, RemoteListenerIdentity, RemoteLocatePurpose, RemoteSessionOpening,
-    ServingRemoteListener, TransferAdmission,
+    RemoteConnectionAdmission, RemoteListenerIdentity, RemoteLocatePurpose, RemoteRequestAdmission,
+    RemoteSessionOpening, ServingRemoteListener, TransferAdmission,
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
@@ -468,7 +469,7 @@ struct WaitingRemoteLocate {
     awaited_session_ids: BTreeSet<SessionId>,
     /// [`SESSION_DISCOVERY_TIMEOUT_DURATION`] after the request arrived.
     answer_deadline: Instant,
-    /// Where the session opening, or [`LocateRefusal::NotReached`], goes.
+    /// Where the session opening, or the refusal, goes.
     response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
 }
 
@@ -837,11 +838,24 @@ struct AdmittedRemoteConnection {
     granted_identity: String,
     /// Whether the grant reaches every session of this machine.
     has_whole_machine_grant: bool,
-    /// When the grant stops working on its own, or `None` when it never
-    /// does.
-    grant_expires_at: Option<SystemTime>,
+    /// From when to when the grant works.
+    grant_period: GrantPeriod,
     /// What the connection is for, as far as it got.
     connection_role: RemoteConnectionRole,
+}
+
+impl AdmittedRemoteConnection {
+    /// The caller of this connection, as the session-plane Hello names it, with
+    /// `transfer_ticket` for an attach.
+    fn build_remote_caller(&self, transfer_ticket: Option<ConnectionToken>) -> RemoteCaller {
+        RemoteCaller {
+            granted_identity: self.granted_identity.clone(),
+            grant_token_hash: self.token_hash.clone(),
+            has_whole_machine_grant: self.has_whole_machine_grant,
+            transfer_ticket,
+            grant_expires_at: self.grant_period.expires_at,
+        }
+    }
 }
 
 /// What one admitted remote connection is for.
@@ -1170,13 +1184,7 @@ impl RemoteState {
         remote_connection.connection_role = connection_role;
         Some(RemoteSessionOpening {
             located_session,
-            remote_caller: RemoteCaller {
-                granted_identity: remote_connection.granted_identity.clone(),
-                grant_token_hash: remote_connection.token_hash.clone(),
-                has_whole_machine_grant: remote_connection.has_whole_machine_grant,
-                transfer_ticket,
-                grant_expires_at: remote_connection.grant_expires_at,
-            },
+            remote_caller: remote_connection.build_remote_caller(transfer_ticket),
             transfer_place_wait,
         })
     }
@@ -1283,7 +1291,7 @@ impl RemoteState {
         let token_hash = ticket_attach.token_hash.clone();
         let granted_identity = ticket_attach.granted_identity.clone();
         let has_whole_machine_grant = ticket_attach.has_whole_machine_grant;
-        let grant_expires_at = ticket_attach.grant_expires_at;
+        let grant_period = ticket_attach.grant_period;
         let ticket_attach_connection_id = ticket_attach.remote_connection_id;
         self.check_can_register(is_restart_pending)?;
         let (connection_role, transfer_place_wait) =
@@ -1297,7 +1305,7 @@ impl RemoteState {
                 remote_connection_id,
                 granted_identity: granted_identity.clone(),
                 has_whole_machine_grant,
-                grant_expires_at,
+                grant_period,
                 connection_role,
             });
         Ok(TransferAdmission {
@@ -1309,10 +1317,11 @@ impl RemoteState {
                     grant_token_hash: token_hash,
                     has_whole_machine_grant,
                     transfer_ticket: Some(transfer_ticket.clone()),
-                    grant_expires_at,
+                    grant_expires_at: grant_period.expires_at,
                 },
                 transfer_place_wait,
             },
+            access_term: grant_period.compute_access_term(SystemTime::now()),
             link_timeout_ms,
         })
     }
@@ -1344,7 +1353,7 @@ impl RemoteState {
         forward_return: Option<ForwardReturn>,
         remote_connection_stream: TcpStream,
     ) -> Result<ForwardAdmission, AdmissionRefusal> {
-        let (grant_token_hash, granted_identity, grant_expires_at) = match &forward_credential {
+        let (grant_token_hash, granted_identity, grant_period) = match &forward_credential {
             ForwardCredential::GrantSecret(connection_token) => {
                 let (grant_token_hash, admitted_grant) = self.admit_grant_secret(
                     token_store_path,
@@ -1355,7 +1364,7 @@ impl RemoteState {
                 (
                     grant_token_hash,
                     sanitize_client_label(&admitted_grant.granted_identity),
-                    admitted_grant.grant_expires_at,
+                    admitted_grant.grant_period,
                 )
             }
             ForwardCredential::TransferTicket(transfer_ticket) => {
@@ -1378,7 +1387,7 @@ impl RemoteState {
                 let granted = (
                     ticket_attach.token_hash.clone(),
                     ticket_attach.granted_identity.clone(),
-                    ticket_attach.grant_expires_at,
+                    ticket_attach.grant_period,
                 );
                 self.check_can_register(is_restart_pending)?;
                 granted
@@ -1488,7 +1497,7 @@ impl RemoteState {
                 remote_connection_id,
                 granted_identity,
                 has_whole_machine_grant: true,
-                grant_expires_at,
+                grant_period,
                 connection_role: RemoteConnectionRole::Forward {
                     forward_engine: forward_engine.clone(),
                     current_resume_token_hash: current_resume_token_hash.clone(),
@@ -1592,7 +1601,7 @@ impl RemoteState {
                 remote_connection_id,
                 granted_identity: sanitize_client_label(&admitted_grant.granted_identity),
                 has_whole_machine_grant: true,
-                grant_expires_at: admitted_grant.grant_expires_at,
+                grant_period: admitted_grant.grant_period,
                 connection_role: RemoteConnectionRole::FileService {
                     file_service_engine: file_service_engine.clone(),
                 },
@@ -1754,11 +1763,12 @@ impl std::error::Error for ChildReapError {}
 /// this call returns `Ok(())` having bound nothing, and the caller connects
 /// to that router instead. `should_wait_for_lock` waits up to `LOCK_HANDOVER_TIMEOUT_DURATION`
 /// for that router to release it, and yields the same way once the wait runs
-/// out. With the lock held, format 1 remote files are converted, the
-/// socket is bound, the endpoint file is written, every session already
-/// running is asked to describe itself through `create_router_sessions`, and
-/// the dispatcher serves requests until an idle window passes with no session
-/// running and no remote port open.
+/// out. A router that restarted in place waits the same way, as
+/// `is_restarted_router_image` states. With the lock held, format 1 remote
+/// files are converted, the socket is bound, the endpoint file is written,
+/// every session already running is asked to describe itself through
+/// `create_router_sessions`, and the dispatcher serves requests until an idle
+/// window passes with no session running and no remote port open.
 ///
 /// Once the lock is held, the router's program file is written beside its
 /// endpoint file, and every connection runs a check of that program file, as
@@ -1854,7 +1864,10 @@ pub fn run_router(
         .write(true)
         .truncate(false)
         .open(resolve_router_lock_path(runtime_directory))?;
-    if !take_router_lock(&lock_file, should_wait_for_lock)? {
+    if !take_router_lock(
+        &lock_file,
+        should_wait_for_lock || is_restarted_router_image(runtime_directory),
+    )? {
         return Ok(());
     }
     // A resume record the previous image wrote stands read and deleted here,
@@ -2267,7 +2280,11 @@ pub fn run_router(
     drop(runtime_file_keeper);
     drop(upload_cleaner);
     let _ = std::fs::remove_file(&program_file_path);
-    let _ = std::fs::remove_file(&endpoint_path);
+    // A router that failed leaves its endpoint file. Its sessions read that file
+    // as a router that ended, and one of them starts the next router.
+    if router_end.is_ok() {
+        let _ = std::fs::remove_file(&endpoint_path);
+    }
     delete_socket_file(&router_socket_address);
     if let Some(write_journal) = &remote_state.file_service_write_context.write_journal {
         write_journal.release_journal_lock();
@@ -2299,6 +2316,15 @@ fn start_router_file_keeper(runtime_directory: &Path) -> RuntimeFileKeeper {
         PathBuf::from(compute_router_socket_address(runtime_directory)),
         resolve_router_lock_path(runtime_directory),
     ])
+}
+
+/// Whether this process is a router that restarted in place: the endpoint file
+/// of `runtime_directory` names this process id. The system can hold the router
+/// lock of the image that ended for some milliseconds after the new image
+/// starts.
+fn is_restarted_router_image(runtime_directory: &Path) -> bool {
+    EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory))
+        .is_ok_and(|router_endpoint| router_endpoint.process_id == std::process::id())
 }
 
 /// Take the router lock. `true` means this process holds it, and `false` that
@@ -2443,7 +2469,7 @@ fn load_or_create_certificate(
 ///
 /// A successful exec closes the router lock file with every other descriptor
 /// the standard library opened close-on-exec. The new image's [`run_router`]
-/// then takes the lock, reclaims the socket path, binds, writes a fresh
+/// then waits for the lock and takes it, reclaims the socket path, binds, writes a fresh
 /// endpoint file, and asks every running session to describe itself — under
 /// the same process id.
 #[cfg(unix)]
@@ -3077,7 +3103,7 @@ fn serve_session_folder_follow(
                     .take_waiting_edits_parts()
                     .into_iter()
                     .map(RouterResult::WaitingEditsPart)
-                    .chain([RouterResult::SessionFolderChanged(folder_change)])
+                    .chain([RouterResult::SessionFolderChanged(Box::new(folder_change))])
                     .all(|answer_result| {
                         let router_response = RouterResponse {
                             request_id: Some(request_id),
@@ -4072,16 +4098,17 @@ fn serve_remote_admission(
             scope,
             response_sender,
         } => {
-            start_unlisted_session_descriptions(
+            let asked_session_ids = start_unlisted_session_descriptions(
                 runtime_directory,
                 router_sessions,
                 router_events_sender,
                 list_own_sessions_or_none(runtime_directory),
                 ForeignSessionListing::default(),
             );
-            let _ = response_sender.send(list_remote_session_rows(
-                &router_sessions.session_registry,
+            let _ = response_sender.send(build_remote_session_listing(
+                router_sessions,
                 &scope,
+                &asked_session_ids,
             ));
         }
         AdmissionAsk::Locate {
@@ -4115,6 +4142,17 @@ fn serve_remote_admission(
                     answer_deadline: Instant::now() + SESSION_DISCOVERY_TIMEOUT_DURATION,
                     response_sender,
                 });
+        }
+        AdmissionAsk::StartRequest {
+            remote_connection_id,
+            response_sender,
+        } => {
+            let _ = response_sender.send(start_remote_request(
+                runtime_directory,
+                router_sessions.is_restart_pending,
+                remote_state,
+                remote_connection_id,
+            ));
         }
         AdmissionAsk::AdmitTransfer {
             transfer_ticket,
@@ -4276,13 +4314,16 @@ fn admit_remote_token(
             remote_connection_id,
             granted_identity: granted_identity.clone(),
             has_whole_machine_grant: admitted_grant.token_scope == TokenScope::HostWide,
-            grant_expires_at: admitted_grant.grant_expires_at,
+            grant_period: admitted_grant.grant_period,
             connection_role: RemoteConnectionRole::Admitted,
         });
     Ok(RemoteConnectionAdmission {
         scope: admitted_grant.token_scope,
         granted_identity,
         remote_connection_id,
+        access_term: admitted_grant
+            .grant_period
+            .compute_access_term(SystemTime::now()),
     })
 }
 
@@ -4327,33 +4368,44 @@ fn list_remote_session_rows(
     remote_session_rows
 }
 
+/// The sessions an admitted scope reaches, as [`list_remote_session_rows`]
+/// gives them, and how many of `asked_session_ids` the scope reaches and the
+/// router's list leaves out for a reason that
+/// [`find_unanswered_session_reason`] gives.
+fn build_remote_session_listing(
+    router_sessions: &RouterSessions,
+    scope: &TokenScope,
+    asked_session_ids: &BTreeSet<SessionId>,
+) -> RemoteSessionListing {
+    let unanswered_session_count = asked_session_ids
+        .iter()
+        .filter(|session_id| {
+            scope.is_allowed_for_session(**session_id)
+                && find_unanswered_session_reason(router_sessions, **session_id).is_some()
+        })
+        .count();
+    RemoteSessionListing {
+        session_rows: list_remote_session_rows(&router_sessions.session_registry, scope),
+        has_whole_machine_grant: matches!(scope, TokenScope::HostWide),
+        unanswered_session_count,
+    }
+}
+
 /// The session an admitted client asked for, in `runtime_directory`, when the
-/// connection numbered `remote_connection_id` still stands, the session is one
-/// of this user's, and its scope covers that session.
+/// session is one of this user's and `scope` covers it.
 ///
-/// Checks in this order: the connection numbered `remote_connection_id` is
-/// still registered, [`resolve_session_selector`] names a session of this
+/// Checks in this order: [`resolve_session_selector`] names a session of this
 /// user's in the router's own in-memory list, and `scope` covers that session.
 /// No socket is opened, nothing is waited for, and no file is touched.
 ///
-/// `None` for all three failures: a connection a revoke dropped, a session
-/// selector naming no session of this user's, and a session the scope does not
-/// cover.
+/// `None` for a session selector naming no session of this user's, and for a
+/// session the scope does not cover.
 fn locate_remote_session(
     runtime_directory: &Path,
     session_registry: &SessionRegistry,
-    remote_state: &RemoteState,
     scope: &TokenScope,
-    remote_connection_id: u64,
     session_selector: &SessionSelector,
 ) -> Option<LocatedSession> {
-    if !remote_state
-        .admitted_remote_connections
-        .iter()
-        .any(|remote_connection| remote_connection.remote_connection_id == remote_connection_id)
-    {
-        return None;
-    }
     let SessionSelection::ThisUser(session_id) =
         resolve_session_selector(session_registry, session_selector)
     else {
@@ -4412,7 +4464,8 @@ fn build_remote_status_result(
                 .as_str()
                 .into()
         }),
-        remote_connection_count: remote_state.admitted_remote_connections.len(),
+        remote_connection_count: u32::try_from(remote_state.admitted_remote_connections.len())
+            .unwrap_or(u32::MAX),
     }
 }
 
@@ -4547,6 +4600,35 @@ pub(crate) struct OpenedRemotePort {
     _restart_hold: CommitPermit,
 }
 
+/// What the request of the connection `remote_connection_id` needs to run: the
+/// caller, and a permit that keeps a due restart waiting while the request runs.
+///
+/// # Errors
+/// [`LocateRefusal::RouterRestarting`] when a restart is due, and
+/// [`LocateRefusal::ConnectionDropped`] when no admitted connection has that
+/// number.
+fn start_remote_request(
+    runtime_directory: &Path,
+    is_restart_pending: bool,
+    remote_state: &RemoteState,
+    remote_connection_id: u64,
+) -> Result<RemoteRequestAdmission, LocateRefusal> {
+    if is_restart_pending {
+        return Err(LocateRefusal::RouterRestarting);
+    }
+    let restart_hold = hold_restart(remote_state).ok_or(LocateRefusal::RouterRestarting)?;
+    let remote_connection = remote_state
+        .admitted_remote_connections
+        .iter()
+        .find(|remote_connection| remote_connection.remote_connection_id == remote_connection_id)
+        .ok_or(LocateRefusal::ConnectionDropped)?;
+    Ok(RemoteRequestAdmission {
+        runtime_directory: runtime_directory.to_path_buf(),
+        remote_caller: remote_connection.build_remote_caller(None),
+        _restart_hold: restart_hold,
+    })
+}
+
 /// A permit that keeps a due restart waiting until it drops, or `None` when a
 /// restart is already due.
 fn hold_restart(remote_state: &RemoteState) -> Option<CommitPermit> {
@@ -4626,7 +4708,7 @@ fn build_remote_port_refused_result(
     open_refusal: String,
 ) -> RouterResult {
     RouterResult::RemotePortRefused {
-        open_refusal,
+        open_refusal: open_refusal.into_boxed_str(),
         is_remote_access_enabled: remote_state
             .data_directory
             .as_deref()
@@ -5736,8 +5818,14 @@ fn advance_attach_lookup(
 
 /// Move one waiting remote attach on at `now`. While
 /// [`find_description_wait_end`] says it waits for a description, it keeps
-/// waiting, whatever its selector names. Otherwise it is answered through
-/// [`locate_remote_session`].
+/// waiting, whatever its selector names. Otherwise it is answered:
+///
+/// 1. [`LocateRefusal::ConnectionDropped`] when a revoke dropped the
+///    connection.
+/// 2. The opening of the session that [`locate_remote_session`] gives.
+/// 3. [`LocateRefusal::SessionNotReached`] when it gives none, with the
+///    sessions the scope reaches. For a session id, only the session with that
+///    id counts as unanswered.
 ///
 /// Returns the request while it still waits, and `None` once it is answered.
 fn advance_remote_locate(
@@ -5757,26 +5845,55 @@ fn advance_remote_locate(
     {
         return Some(remote_locate);
     }
-    let remote_session_opening = locate_remote_session(
+    let locate_answer = open_located_remote_session(
+        runtime_directory,
+        router_sessions,
+        remote_state,
+        &remote_locate,
+    );
+    let _ = remote_locate.response_sender.send(locate_answer);
+    None
+}
+
+/// How the connection of `remote_locate` opens the session it names, as
+/// [`advance_remote_locate`] states.
+fn open_located_remote_session(
+    runtime_directory: &Path,
+    router_sessions: &RouterSessions,
+    remote_state: &mut RemoteState,
+    remote_locate: &WaitingRemoteLocate,
+) -> Result<RemoteSessionOpening, LocateRefusal> {
+    if !remote_state
+        .admitted_remote_connections
+        .iter()
+        .any(|remote_connection| {
+            remote_connection.remote_connection_id == remote_locate.remote_connection_id
+        })
+    {
+        return Err(LocateRefusal::ConnectionDropped);
+    }
+    let Some(located_session) = locate_remote_session(
         runtime_directory,
         &router_sessions.session_registry,
-        remote_state,
         &remote_locate.scope,
-        remote_locate.remote_connection_id,
         &remote_locate.session_selector,
-    )
-    .and_then(|located_session| {
-        remote_state.open_remote_session(
+    ) else {
+        let mut asked_session_ids = remote_locate.awaited_session_ids.clone();
+        if let SessionSelector::SessionId(selected_session_id) = &remote_locate.session_selector {
+            asked_session_ids.retain(|session_id| session_id == selected_session_id);
+        }
+        return Err(LocateRefusal::SessionNotReached(
+            build_remote_session_listing(router_sessions, &remote_locate.scope, &asked_session_ids),
+        ));
+    };
+    remote_state
+        .open_remote_session(
             remote_locate.remote_connection_id,
             located_session,
             remote_locate.locate_purpose,
             remote_locate.link_timeout_ms,
         )
-    });
-    let _ = remote_locate
-        .response_sender
-        .send(remote_session_opening.ok_or(LocateRefusal::NotReached));
-    None
+        .ok_or(LocateRefusal::ConnectionDropped)
 }
 
 /// The moment a request waiting for the descriptions of `awaited_session_ids`

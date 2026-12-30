@@ -107,6 +107,7 @@ fn attach_client_with_attach_answer_hold(
         ViewerConsent {
             can_server_act_on_viewer: can_server_act,
             should_auto_forward_ports,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );
@@ -436,6 +437,7 @@ fn a_client_turning_eligible_gets_the_current_set() {
         ViewerConsent {
             can_server_act_on_viewer: true,
             should_auto_forward_ports: true,
+            can_server_write_clipboard: true,
             should_show_system_notifications: false,
         },
     );

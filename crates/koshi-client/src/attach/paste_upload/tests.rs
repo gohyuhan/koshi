@@ -7,6 +7,7 @@
 use super::*;
 
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use koshi_core::ids::{PaneId, SessionId};
@@ -14,7 +15,7 @@ use koshi_core::lock::LockMode;
 use koshi_ipc::protocol::{IpcRequest, PaintedInputView};
 
 use crate::attach::tests::{
-    build_counted_attempt, build_expected_lock_command, build_input_incoming,
+    build_attempt_socket, build_counted_attempt, build_expected_lock_command, build_input_incoming,
     build_key_inputs_for_text, build_quit_chord, build_test_server_handle, build_test_uplink,
     TestViewerWithoutLink,
 };
@@ -28,12 +29,13 @@ use crate::tests::{build_core_fired_action, build_test_client};
 use koshi_core::geometry::Point;
 use koshi_core::key::BindingModifierFlags;
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
-use koshi_renderer::file_upload_card::FileUploadCardButton;
+use koshi_ipc::machine_uptime::MachineUptime;
+use koshi_renderer::prompt_card::PromptCardButton;
 use koshi_renderer::{resolve_hit_region, HitRegion};
 use koshi_runtime::runtime::event::RuntimeEvent;
 
-/// The session name every flow here reports.
-const TEST_SESSION_NAME: &str = "desk";
+/// The saved server every flow here names.
+const TEST_SERVER_NAME: &str = "desk";
 
 /// A test uplink whose paste upload goes to the server `host:7654` with no
 /// transfer ticket, the requests it sends, and the worker events.
@@ -47,7 +49,7 @@ struct TestPasteUpload {
 }
 
 impl TestPasteUpload {
-    /// The uplink, its session named [`TEST_SESSION_NAME`].
+    /// The uplink, to the session `work` on [`TEST_SERVER_NAME`].
     fn new() -> Self {
         let (request_sender, request_receiver) = mpsc::channel();
         let mut uplink = build_test_uplink(request_sender);
@@ -60,7 +62,9 @@ impl TestPasteUpload {
             })),
             incoming_sender,
         );
-        uplink.session_name = TEST_SESSION_NAME.to_string();
+        uplink.session_name = "work".to_string();
+        uplink.server_label = Some(TEST_SERVER_NAME.to_string());
+        uplink.session_answered_at = MachineUptime::read();
         TestPasteUpload {
             uplink,
             request_receiver,
@@ -154,13 +158,11 @@ fn list_notice_texts(client: &Client) -> Vec<String> {
 }
 
 /// The card `client` shows: its kind and its text.
-fn find_card(client: &Client) -> Option<(FileUploadCardKind, String)> {
-    client.file_upload_card.as_ref().map(|file_upload_card| {
-        (
-            file_upload_card.card_kind,
-            file_upload_card.card_text.clone(),
-        )
-    })
+fn find_card(client: &Client) -> Option<(PromptCardKind, String)> {
+    client
+        .prompt_card
+        .as_ref()
+        .map(|prompt_card| (prompt_card.card_kind, prompt_card.card_text.clone()))
 }
 
 #[test]
@@ -278,7 +280,7 @@ fn a_drop_asks_when_ask_before_upload_is_on_and_counts_on_the_question_card() {
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Question,
+            PromptCardKind::FileUploadQuestion,
             "Upload a.png and 1 more (counting…) to desk?".to_string()
         ))
     );
@@ -293,7 +295,7 @@ fn a_drop_asks_when_ask_before_upload_is_on_and_counts_on_the_question_card() {
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Question,
+            PromptCardKind::FileUploadQuestion,
             "Upload a.png and 1 more (counting; uploads when counted) to desk?".to_string()
         ))
     );
@@ -327,7 +329,7 @@ fn a_drop_with_no_question_shows_the_progress_card_and_the_count_starts_the_atte
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Progress,
+            PromptCardKind::FileUploadProgress,
             "Uploading clipboard-20261127T100000Z.png to desk · counting…".to_string()
         ))
     );
@@ -410,9 +412,7 @@ fn esc_on_the_question_card_sends_the_paste_as_it_was_then_the_held_input() {
         },
         Some(build_one_file_inventory("a.png", 3)),
     );
-    test_paste_upload
-        .uplink
-        .update_file_upload_card(&mut client);
+    test_paste_upload.uplink.update_prompt_card(&mut client);
     test_paste_upload
         .uplink
         .hold_upload_input(&mut client, build_held_keys("ls"));
@@ -447,9 +447,7 @@ fn a_stop_drops_the_hold_puts_back_the_lock_mode_and_counts_the_dropped_keys() {
         },
         None,
     );
-    test_paste_upload
-        .uplink
-        .update_file_upload_card(&mut client);
+    test_paste_upload.uplink.update_prompt_card(&mut client);
     let held_lock_input = build_held_binding(
         &mut client,
         DispatchPlan::Command(Box::new(build_expected_lock_command(true))),
@@ -499,7 +497,7 @@ fn a_click_on_stop_with_no_link_stops_the_upload() {
     test_paste_upload.uplink.note_link_lost(&mut viewer.client);
     test_paste_upload
         .uplink
-        .update_file_upload_card(&mut viewer.client);
+        .update_prompt_card(&mut viewer.client);
     let viewport_size = viewer.mouse_frame.client_snapshot.viewport_size;
     let frame_layout = viewer
         .client
@@ -508,8 +506,8 @@ fn a_click_on_stop_with_no_link_stops_the_upload() {
         .flat_map(|row| (0..viewport_size.column_count).map(move |column| Point { column, row }))
         .find(|screen_point| {
             resolve_hit_region(frame_layout.clone(), *screen_point)
-                == HitRegion::FileUploadCardButton {
-                    card_button: FileUploadCardButton::Stop,
+                == HitRegion::PromptCardButton {
+                    card_button: PromptCardButton::Stop,
                 }
         })
         .expect("the progress card draws [Stop]");
@@ -723,6 +721,45 @@ fn a_path_count_that_differs_from_the_dropped_entries_fails_the_upload() {
 }
 
 #[test]
+fn a_silent_link_ends_the_connection_of_a_running_upload_and_keeps_the_upload() {
+    let mut test_paste_upload = TestPasteUpload::new();
+    test_paste_upload.install_flow(
+        PasteSource::EmptyPaste {
+            painted_input_pane_moved_by_others_count: 0,
+        },
+        "clipboard-20261127T100000Z.png",
+        UploadStep::Uploading {
+            upload_attempt: UploadAttempt::Running {
+                attempt_started_at: Instant::now(),
+                attempt_start_held_byte_count: 0,
+                running_transfer_count: None,
+            },
+        },
+        Some(build_one_file_inventory(
+            "clipboard-20261127T100000Z.png",
+            4,
+        )),
+    );
+    let (attempt_socket, mut peer_socket) = build_attempt_socket();
+    let transfer_stop = test_paste_upload
+        .uplink
+        .paste_upload
+        .upload_flow
+        .as_ref()
+        .map(|upload_flow| Arc::clone(&upload_flow.transfer_stop))
+        .expect("the flow stands");
+    transfer_stop.register_attempt_socket(attempt_socket.try_clone().expect("clone the socket"));
+
+    test_paste_upload.uplink.end_silent_connections();
+
+    assert_eq!(
+        std::io::Read::read(&mut peer_socket, &mut [0; 1]).expect("the peer reads the end"),
+        0
+    );
+    assert!(!transfer_stop.get_stop_flag().load(Ordering::SeqCst));
+}
+
+#[test]
 fn an_upload_that_ends_with_no_link_pastes_on_the_next_link() {
     let mut client = build_test_client();
     let mut test_paste_upload = TestPasteUpload::new();
@@ -756,7 +793,7 @@ fn an_upload_that_ends_with_no_link_pastes_on_the_next_link() {
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Progress,
+            PromptCardKind::FileUploadProgress,
             "Uploading clipboard-20261127T100000Z.png to desk · 100% · waiting for the link"
                 .to_string()
         ))
@@ -814,6 +851,56 @@ fn esc_on_the_question_card_with_no_link_pastes_the_text_on_the_next_link() {
 }
 
 #[test]
+fn an_upload_across_a_long_cut_goes_on_and_loses_the_input_it_held() {
+    let mut client = build_test_client();
+    let mut test_paste_upload = TestPasteUpload::new();
+    test_paste_upload.uplink.server_label = Some("desk".to_string());
+    test_paste_upload.install_flow(
+        build_two_path_paste_source(),
+        "a.png and 1 more",
+        UploadStep::Asking {
+            is_upload_chosen: false,
+        },
+        None,
+    );
+    test_paste_upload
+        .uplink
+        .hold_upload_input(&mut client, build_held_keys("rm"));
+    test_paste_upload.uplink.note_link_lost(&mut client);
+    // When the session answered last is not known.
+    test_paste_upload.uplink.session_answered_at = None;
+
+    test_paste_upload
+        .uplink
+        .note_link_restored(&mut client, None);
+    test_paste_upload.uplink.send_offline_hold(&mut client);
+
+    assert_eq!(test_paste_upload.take_sent_request_kinds(), Vec::new());
+    assert_eq!(
+        list_notice_texts(&client),
+        vec!["2 keys did not reach desk".to_string()]
+    );
+    assert_eq!(
+        find_card(&client).map(|(card_kind, _)| card_kind),
+        Some(PromptCardKind::FileUploadQuestion)
+    );
+    assert!(test_paste_upload.uplink.line_check.is_on);
+
+    test_paste_upload.uplink.run_file_upload_action(
+        &mut client,
+        FileUploadAction::PastePastedText,
+        0,
+        None,
+    );
+    assert_eq!(
+        test_paste_upload.take_sent_request_kinds(),
+        vec![build_paste_request_kind(
+            "/home/user/a.png /home/user/b.log"
+        )]
+    );
+}
+
+#[test]
 fn a_lost_connection_with_the_link_up_fails_the_upload_once_the_link_timeout_passes() {
     let mut client = build_test_client();
     let mut test_paste_upload = TestPasteUpload::new();
@@ -854,7 +941,7 @@ fn a_lost_connection_with_the_link_up_fails_the_upload_once_the_link_timeout_pas
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Progress,
+            PromptCardKind::FileUploadProgress,
             "Uploading a.png and 1 more to desk · 0% · waiting for the link".to_string()
         ))
     );
@@ -1015,7 +1102,7 @@ fn the_classify_deadline_asks_for_a_paste_and_sends_an_empty_paste_unchanged() {
     assert_eq!(
         find_card(&client),
         Some((
-            FileUploadCardKind::Question,
+            PromptCardKind::FileUploadQuestion,
             "Upload a.png and 1 more (counting…) to desk?".to_string()
         ))
     );

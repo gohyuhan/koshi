@@ -23,7 +23,8 @@
 //! the copy to no terminal. A pane copy whose session allows writes keeps its
 //! text as the session's clipboard text when the targets include `c` and the
 //! bytes are UTF-8. The last two copies reach a client only while
-//! `pane-clipboard-writes` allows writes.
+//! `pane-clipboard-writes` of the session and `allow-clipboard-writes` of the
+//! client's terminal allow writes.
 //!
 //! Example: a client on this machine without a real `pbcopy` types in pane 3,
 //! and a client on another machine presses a mouse button in a program that
@@ -56,8 +57,17 @@ impl Server {
     ) {
         self.queue_host_write(
             client_id,
-            HostWrite::from_clipboard_copy(pane_id, "c", copied_text.into_bytes()),
+            HostWrite::from_clipboard_copy(pane_id, "c", copied_text.into_bytes(), false),
         );
+    }
+
+    /// Whether the terminal of `client_id` takes the copies that programs in
+    /// panes make, as its last `ViewerConsent` says. A client that sent none
+    /// takes them.
+    fn can_program_write_client_clipboard(&self, client_id: ClientId) -> bool {
+        self.viewer_consent_by_client_id
+            .get(&client_id)
+            .is_none_or(|viewer_consent| viewer_consent.can_server_write_clipboard)
     }
 
     /// Queue each of `clipboard_copies`, the `OSC 52` copies the program in
@@ -66,9 +76,10 @@ impl Server {
     /// goes to the pane's operator, or, with no operator, to the one client
     /// attached to the pane's session. It goes to no client when the pane's
     /// session has several attached clients and no operator, when the pane is
-    /// gone, or when the client that would take it has no subscriber or its
-    /// waiting host writes refuse the copy. Each copy in `clipboard_copies`
-    /// that the session takes is also kept as the session's clipboard text
+    /// gone, or when the client that would take it has `allow-clipboard-writes`
+    /// off, has no subscriber, or its waiting host writes refuse the copy.
+    /// Each copy in `clipboard_copies` that the session takes is also kept as
+    /// the session's clipboard text
     /// ([`record_pane_clipboard_text`](Self::record_pane_clipboard_text)).
     /// A copy that `pane-clipboard-writes` does not allow, or that is longer
     /// than its `max-copy-bytes`, goes to no client
@@ -79,7 +90,11 @@ impl Server {
         clipboard_copies: Vec<ClipboardCopy>,
     ) {
         let recipient = match self.find_clipboard_copy_recipient(pane_id) {
-            Ok(ClipboardCopyRecipient::Client { client_id, .. }) => Some(client_id),
+            Ok(ClipboardCopyRecipient::Client { client_id, .. })
+                if self.can_program_write_client_clipboard(client_id) =>
+            {
+                Some(client_id)
+            }
             _ => None,
         };
         for clipboard_copy in clipboard_copies {
@@ -98,6 +113,7 @@ impl Server {
                 pane_id,
                 &clipboard_copy.clipboard_targets,
                 clipboard_copy.copied_bytes,
+                true,
             );
             self.queue_host_write(client_id, host_write);
         }
@@ -148,10 +164,14 @@ impl Server {
         if matches!(client_origin, ClientOrigin::Local { .. }) && has_local_clipboard_tool {
             return Ok(false);
         }
+        if !self.can_program_write_client_clipboard(client_id) {
+            return Err(ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label });
+        }
         let host_write = HostWrite::from_clipboard_copy(
             pane_id,
             &filter_clipboard_targets(clipboard_targets.as_bytes()),
             copied_bytes,
+            true,
         );
         if self.queue_host_write(client_id, host_write) {
             Ok(true)

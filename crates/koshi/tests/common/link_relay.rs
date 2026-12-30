@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
@@ -53,15 +53,24 @@ pub struct LinkRelay {
     pub relay_address: SocketAddr,
     /// Set by [`LinkRelay::drop_every_byte`].
     is_dropping_bytes: Arc<AtomicBool>,
+    /// Set by [`LinkRelay::take_link_down`].
+    is_link_down: Arc<AtomicBool>,
     client_byte_hold: Arc<ClientByteHold>,
     /// Set when the relay is dropped. The accept thread ends at the next
     /// connection it accepts.
     is_stopped: Arc<AtomicBool>,
     /// One handle of each connection the relay accepted or opened.
     relayed_streams: Arc<Mutex<Vec<TcpStream>>>,
+    /// How many connections the relay took to the listener.
+    relayed_connection_count: Arc<AtomicUsize>,
 }
 
 impl LinkRelay {
+    /// How many connections clients opened through the relay so far.
+    pub fn count_relayed_connections(&self) -> usize {
+        self.relayed_connection_count.load(Ordering::SeqCst)
+    }
+
     /// Drop every byte read from here on, in both directions, and keep every
     /// connection open. The end of one side then leaves the other side open.
     pub fn drop_every_byte(&self) {
@@ -79,6 +88,18 @@ impl LinkRelay {
         {
             let _ = relayed_stream.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Shut every connection the relay holds, and end each new one at once until
+    /// [`LinkRelay::bring_link_up`].
+    pub fn take_link_down(&self) {
+        self.is_link_down.store(true, Ordering::SeqCst);
+        self.cut_every_connection();
+    }
+
+    /// Pass the next connection a client opens.
+    pub fn bring_link_up(&self) {
+        self.is_link_down.store(false, Ordering::SeqCst);
     }
 
     /// Keep back every byte that goes to the client, until
@@ -112,14 +133,18 @@ pub fn start_link_relay(listener_address: SocketAddr, one_way_delay: Duration) -
     let link_relay = LinkRelay {
         relay_address,
         is_dropping_bytes: Arc::default(),
+        is_link_down: Arc::default(),
         client_byte_hold: Arc::default(),
         is_stopped: Arc::default(),
         relayed_streams: Arc::default(),
+        relayed_connection_count: Arc::default(),
     };
     let is_dropping_bytes = Arc::clone(&link_relay.is_dropping_bytes);
+    let is_link_down = Arc::clone(&link_relay.is_link_down);
     let client_byte_hold = Arc::clone(&link_relay.client_byte_hold);
     let is_stopped = Arc::clone(&link_relay.is_stopped);
     let relayed_streams = Arc::clone(&link_relay.relayed_streams);
+    let relayed_connection_count = Arc::clone(&link_relay.relayed_connection_count);
     thread::spawn(move || {
         for accepted_stream in relay_listener.incoming() {
             if is_stopped.load(Ordering::SeqCst) {
@@ -128,9 +153,18 @@ pub fn start_link_relay(listener_address: SocketAddr, one_way_delay: Duration) -
             let Ok(client_stream) = accepted_stream else {
                 return;
             };
+            if is_link_down.load(Ordering::SeqCst) {
+                continue;
+            }
             let Ok(listener_stream) = TcpStream::connect(listener_address) else {
                 return;
             };
+            relayed_connection_count.fetch_add(1, Ordering::SeqCst);
+            for relayed_stream in [&client_stream, &listener_stream] {
+                relayed_stream
+                    .set_nodelay(true)
+                    .expect("the relay's sockets take TCP_NODELAY");
+            }
             let (Ok(client_source), Ok(listener_destination)) =
                 (client_stream.try_clone(), listener_stream.try_clone())
             else {

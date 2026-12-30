@@ -1,4 +1,4 @@
-//! Tests for the range cache: the byte cap, header checks, failed
+//! Tests for the range cache: the byte cap, trailer checks, failed
 //! writes, reopen, and eviction order.
 
 use std::cell::Cell;
@@ -95,7 +95,7 @@ fn cache_bytes_on_disk_never_pass_limit_while_reading_3_mib_through_1_mib_cache(
 }
 
 #[test]
-fn block_with_wrong_header_is_a_miss_and_file_is_deleted() {
+fn block_with_wrong_trailer_is_a_miss_and_file_is_deleted() {
     let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
     test_cache
         .cache
@@ -378,7 +378,7 @@ fn concurrent_puts_never_pass_the_byte_limit() {
 }
 
 #[test]
-fn recovery_drops_partial_duplicate_and_oversized_headers() {
+fn recovery_drops_partial_duplicate_and_oversized_trailers() {
     let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
     let path = &test_cache.cache_folder_path;
     test_cache
@@ -621,5 +621,170 @@ fn a_block_file_that_does_not_read_now_is_a_miss_and_its_block_stays() {
     assert_eq!(
         cache.read_block(&path_names, "v1", 0, 3),
         Some(b"abc".to_vec())
+    );
+}
+
+/// The version `file_version` of the file `path_names`, with
+/// `file_length_bytes` bytes.
+fn build_file_version<'a>(
+    path_names: &'a [String],
+    file_version: &'a str,
+    file_length_bytes: u64,
+) -> DeskFileVersion<'a> {
+    DeskFileVersion {
+        path_names,
+        file_version,
+        file_length_bytes,
+    }
+}
+
+#[test]
+fn a_moved_block_keeps_its_file_and_its_bytes_and_stands_under_its_new_key_after_a_reopen() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let old_path_names = ["draft.txt".to_string()];
+    let new_path_names = [
+        "a folder with a longer name".to_string(),
+        "é.txt".to_string(),
+    ];
+    let last_block_bytes = block_bytes(0x71, 10);
+    cache
+        .put_block(
+            &old_path_names,
+            "v1",
+            1,
+            &last_block_bytes,
+            || 0,
+            |_, _| false,
+        )
+        .expect("the block stores");
+    let file_names = file_names_in(&test_cache.cache_folder_path);
+    let file_length_bytes = RANGE_CACHE_BLOCK_BYTE_COUNT + 10;
+    let move_block = |from: (&[String], &str), to: (&[String], &str)| {
+        cache
+            .move_block(
+                &build_file_version(from.0, from.1, file_length_bytes),
+                &build_file_version(to.0, to.1, file_length_bytes),
+                1,
+                || 0,
+                |_, _| false,
+            )
+            .expect("the block moves");
+    };
+
+    move_block((&old_path_names, "v1"), (&new_path_names, "version 2"));
+    assert_eq!(cache.read_block(&old_path_names, "v1", 1, 10), None);
+    assert_eq!(
+        cache.read_block(&new_path_names, "version 2", 1, 10),
+        Some(last_block_bytes.clone())
+    );
+    move_block((&new_path_names, "version 2"), (&old_path_names, "v3"));
+
+    assert_eq!(file_names_in(&test_cache.cache_folder_path), file_names);
+    assert_eq!(index_byte_total(cache), MIN_BLOCK_COST_BYTES);
+    assert_eq!(lock(&cache.index).reserved_byte_count, 0);
+    let reopened_cache = RangeCache::open(&test_cache.cache_folder_path, ONE_MIB_BYTE_COUNT)
+        .expect("the cache opens again");
+    assert_eq!(
+        reopened_cache.read_block(&old_path_names, "v3", 1, 10),
+        Some(last_block_bytes)
+    );
+}
+
+#[test]
+fn a_moved_block_replaces_the_block_under_its_new_key() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let saved_file = ["notes.txt.tmp".to_string()];
+    let replaced_file = ["notes.txt".to_string()];
+    for (path_names, block_seed) in [(&saved_file, 1), (&replaced_file, 2)] {
+        cache
+            .put_block(
+                path_names,
+                "v1",
+                0,
+                &block_bytes(block_seed, 8),
+                || 0,
+                |_, _| false,
+            )
+            .expect("the block stores");
+    }
+    cache
+        .move_block(
+            &build_file_version(&saved_file, "v1", 8),
+            &build_file_version(&replaced_file, "v1", 8),
+            0,
+            || 0,
+            |_, _| false,
+        )
+        .expect("the block moves");
+
+    assert_eq!(
+        cache.read_block(&replaced_file, "v1", 0, 8),
+        Some(block_bytes(1, 8))
+    );
+    assert_eq!(file_names_in(&test_cache.cache_folder_path).len(), 1);
+    assert_eq!(index_byte_total(cache), MIN_BLOCK_COST_BYTES);
+}
+
+#[test]
+fn a_block_whose_file_does_not_match_does_not_move_and_leaves_the_cache() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let path_names = ["file.bin".to_string()];
+    cache
+        .put_block(&path_names, "v1", 0, &block_bytes(3, 8), || 0, |_, _| false)
+        .expect("the block stores");
+    let move_error = cache
+        .move_block(
+            &build_file_version(&path_names, "v1", 9),
+            &build_file_version(&path_names, "v2", 9),
+            0,
+            || 0,
+            |_, _| false,
+        )
+        .expect_err("the file holds 8 bytes, not 9");
+
+    assert_eq!(
+        move_error.to_string(),
+        "the block file does not match its key"
+    );
+    assert_eq!(
+        file_names_in(&test_cache.cache_folder_path),
+        Vec::<String>::new()
+    );
+    assert_eq!(index_byte_total(cache), 0);
+    assert_eq!(lock(&cache.index).reserved_byte_count, 0);
+}
+
+#[test]
+fn a_read_of_a_block_that_moved_meanwhile_leaves_the_moved_block() {
+    let test_cache = open_test_cache(ONE_MIB_BYTE_COUNT);
+    let cache = &test_cache.cache;
+    let path_names = ["file.bin".to_string()];
+    cache
+        .put_block(&path_names, "v1", 0, &block_bytes(3, 8), || 0, |_, _| false)
+        .expect("the block stores");
+    let block_file_name = file_names_in(&test_cache.cache_folder_path).remove(0);
+    cache
+        .move_block(
+            &build_file_version(&path_names, "v1", 8),
+            &build_file_version(&path_names, "v2", 8),
+            0,
+            || 0,
+            |_, _| false,
+        )
+        .expect("the block moves");
+
+    let old_block_key = CacheBlockKey {
+        path_names: path_names.to_vec(),
+        file_version: "v1".to_string(),
+        block_index: 0,
+    };
+    cache.delete_unreadable_block(&old_block_key, &block_file_name);
+
+    assert_eq!(
+        cache.read_block(&path_names, "v2", 0, 8),
+        Some(block_bytes(3, 8))
     );
 }

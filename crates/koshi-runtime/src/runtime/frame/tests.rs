@@ -257,6 +257,8 @@ pub(crate) fn build_render_snapshot(
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -910,6 +912,8 @@ fn the_session_tab_slot_and_client_fields_copy_straight_across() {
             typed_pane_id: Some(focused_pane_id),
             input_pane_moved_by_others_count: 4,
             dropped_input_request_count: 5,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         }
     );
 }

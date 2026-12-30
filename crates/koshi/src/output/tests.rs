@@ -530,6 +530,7 @@ fn every_lock_mode_prints_its_keymap_name_in_the_table_and_in_json() {
         (LockMode::KeybindingHintPopup, "keybinding-hint-popup"),
         (LockMode::FileUploadQuestion, "file-upload-question"),
         (LockMode::FileUploadProgress, "file-upload-progress"),
+        (LockMode::SendEnterQuestion, "send-enter-question"),
     ];
     assert_eq!(expected_mode_words.len(), LockMode::ALL.len());
 

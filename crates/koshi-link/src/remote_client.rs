@@ -35,6 +35,7 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,35 +48,32 @@ use self::dial_stage::{format_dial_stage_text, DialStage};
 use self::pending_join::{request_join, JoinRequestError, JoinRequestOutcome};
 use crate::progress_line::ProgressLine;
 
-use koshi_core::action::ActionReference;
-use koshi_core::command::{Command, CommandEnvelope, CommandResult, CommandSource};
-use koshi_core::discovery::SessionOverview;
-use koshi_core::ids::{ClientId, CommandId, SessionId};
+use koshi_core::command::SessionEndReport;
+use koshi_core::discovery::ServerBuild;
 use koshi_core::text::{is_refused_character, remove_refused_characters, sanitize_reported_text};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::invite_code::{parse_invite_code, InviteCode, InviteCodeError, INVITE_CODE_PREFIX};
 use koshi_ipc::protocol::{
-    ConnectionToken, IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION,
+    ConnectionToken, IncomingResponse, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use koshi_ipc::remote_migration::migrate_saved_server_file;
 use koshi_ipc::remote_servers::{
-    resolve_server_store_lock_path, resolve_server_store_path, InviteAnswer, JoinSettlement,
-    SavedServer, SavedServerLookup, ServerAddresses, ServerStore,
+    resolve_server_store_lock_path, resolve_server_store_path, AccessEnd, InviteAnswer,
+    JoinSettlement, SavedServer, SavedServerLookup, ServerAddresses, ServerStore,
 };
 use koshi_ipc::remote_wire::{
-    self, OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionRow,
-    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION, SESSION_NOT_ANSWERING_MESSAGE,
+    self, AccessTerm, OpenedRemoteConnection, RemoteClientFrame, RemoteRequest,
+    RemoteRequestAnswer, RemoteRequestFailure, RemoteServerFrame, RemoteSessionListing,
+    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::transfer::TransferStop;
 use koshi_ipc::transport::{parse_answer, FrameReader, FrameWriter};
-use koshi_ipc::wire::WireName;
 use serde_json::value::RawValue;
 
-use crate::error::CliError;
-use crate::ipc_client;
-use crate::talk::{self, build_ipc_unavailable_error, build_peer_refusal_error};
+use crate::error::{format_running_session_names, CliError};
+use crate::talk::{self, build_ipc_unavailable_error};
 
 /// How long one dial has to open: the name lookup aside, the connect, the TLS
 /// handshake and the secret exchange share it.
@@ -101,6 +99,11 @@ pub const JOIN_TIMEOUT_DURATION: Duration = Duration::from_secs(20);
 /// `DIAL_TIMEOUT_DURATION + REPLY_TIMEOUT_DURATION`. A client that joins a session as a viewer
 /// passes [`JOIN_TIMEOUT_DURATION`] instead.
 pub const REPLY_TIMEOUT_DURATION: Duration = Duration::from_secs(20);
+
+/// How long a server has to answer one request of a command, from the moment it
+/// admits the connection: 60 seconds. The server spends up to 30 s of it on a
+/// session that restarts, and up to 20 s on the session's answer.
+pub const REMOTE_REQUEST_TIMEOUT_DURATION: Duration = Duration::from_secs(60);
 
 /// How many saved servers [`reach_all_saved_servers`] asks at once, one thread each. Records
 /// past this count are not asked; [`reach_all_saved_servers`] names how many on stderr.
@@ -186,6 +189,11 @@ pub struct RemoteLink {
     pub frame_writer: FrameWriter,
     /// The address the connection opened on, as `host:port`.
     pub server_address: String,
+    /// The address of this machine that the connection leaves from.
+    pub local_address: SocketAddr,
+    /// How long the server said the secret still works, or `None` for a secret
+    /// with no end.
+    pub access_term: Option<AccessTerm>,
 }
 
 /// Why one dial did not hand back a connection.
@@ -238,8 +246,8 @@ enum Reach {
     Reached {
         /// The server's name when it has one, else its first address.
         server_label: String,
-        /// The sessions, in the order the server sent them.
-        session_rows: Vec<RemoteSessionRow>,
+        /// What the server answered.
+        remote_session_listing: RemoteSessionListing,
     },
     /// The dial or the listing failed before the deadline: the server refused
     /// the secret or the listing, presented a certificate other than the one
@@ -1207,6 +1215,9 @@ fn build_input_ended_error() -> CliError {
 /// before `connection_token` is sent, and the refusal names `koshi remote forget
 /// <saved_server_label>` as the first step.
 ///
+/// `request_frame`, when given, is written right after `connection_token`, before
+/// the server's answer to it.
+///
 /// `dial_timeout` bounds the name lookups, the dials of every address and the
 /// secret exchange together. `reply_timeout` bounds the reply after the
 /// connection opens when it is `Some`.
@@ -1231,6 +1242,7 @@ pub fn connect_remote_server(
     connection_token: &ConnectionToken,
     saved_server_label: &str,
     expected_certificate_fingerprint: &str,
+    request_frame: Option<&RemoteClientFrame>,
     dial_timeout: Duration,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
@@ -1243,17 +1255,18 @@ pub fn connect_remote_server(
         maximum_protocol_version: PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
-    let opened_connection = remote_wire::open_remote_connection(
+    let opened_connection = remote_wire::open_remote_connection_with_request(
         server_addresses,
         expected_certificate_fingerprint,
         &remote_hello,
+        request_frame,
         dial_timeout,
         reply_timeout,
         transfer_stop,
         report_tls_handshake_done,
     )
     .map_err(|ipc_error| classify_dial_failure(ipc_error, saved_server_label))?;
-    validate_remote_server_answer(
+    let access_term = parse_remote_welcome(
         &opened_connection.reached_address,
         &opened_connection.opening_answer,
     )?;
@@ -1261,29 +1274,43 @@ pub fn connect_remote_server(
         frame_reader: opened_connection.frame_reader,
         frame_writer: opened_connection.frame_writer,
         server_address: opened_connection.reached_address,
+        local_address: opened_connection.local_address,
+        access_term,
     })
 }
 
-/// How one dial's transport failure classifies. A certificate that is not the
-/// expected one, at every address dialled, is [`DialError::Refused`]. Every
+/// How one dial's transport failure classifies. A request sent with the Hello
+/// that got no answer is [`DialError::Refused`] carrying
+/// [`CliError::RemoteRequestUnanswered`]. A certificate that is not the
+/// expected one, at every address dialled, is [`DialError::Refused`] carrying
+/// [`CliError::ServerCertificateMismatch`]. Every
 /// other transport failure is [`DialError::Unreachable`], a dial where one
 /// address presented another certificate and one did not answer included.
 ///
-/// The message is [`build_ipc_unavailable_error`]'s. A message about another
+/// The message is [`IpcError::render_sanitized_message`]'s. A message about another
 /// certificate names `saved_server_label` as the saved server to forget.
 fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialError {
     match ipc_error {
+        IpcError::RequestUnanswered { request_failure } => {
+            DialError::Refused(CliError::RemoteRequestUnanswered {
+                server_label: saved_server_label.to_string(),
+                detail: request_failure.render_sanitized_message(),
+            })
+        }
         IpcError::CertificateMismatch {
             server_address,
             expected_certificate_fingerprint,
             presented_certificate_fingerprint,
             ..
-        } => DialError::Refused(build_ipc_unavailable_error(IpcError::CertificateMismatch {
-            server_address,
-            expected_certificate_fingerprint,
-            presented_certificate_fingerprint,
-            saved_server_label: Some(saved_server_label.to_string()),
-        })),
+        } => DialError::Refused(CliError::ServerCertificateMismatch {
+            detail: IpcError::CertificateMismatch {
+                server_address,
+                expected_certificate_fingerprint,
+                presented_certificate_fingerprint,
+                saved_server_label: Some(saved_server_label.to_string()),
+            }
+            .render_sanitized_message(),
+        }),
         IpcError::NoServerAddressAnswered {
             address_failures, ..
         } => {
@@ -1293,22 +1320,24 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
                     IpcError::CertificateMismatch { .. }
                 )
             });
-            let dial_failure = build_ipc_unavailable_error(IpcError::NoServerAddressAnswered {
+            let dial_failure = IpcError::NoServerAddressAnswered {
                 server_label: Some(saved_server_label.to_string()),
                 address_failures,
-            });
+            };
             if is_every_certificate_refused {
-                DialError::Refused(dial_failure)
+                DialError::Refused(CliError::ServerCertificateMismatch {
+                    detail: dial_failure.render_sanitized_message(),
+                })
             } else {
-                DialError::Unreachable(dial_failure)
+                DialError::Unreachable(build_ipc_unavailable_error(dial_failure))
             }
         }
         _ => DialError::Unreachable(build_ipc_unavailable_error(ipc_error)),
     }
 }
 
-/// `Ok(())` when `remote_server_frame` is a `Welcome` carrying a remote
-/// protocol version between [`MIN_REMOTE_PROTOCOL_VERSION`] and
+/// The `access_term` of `remote_server_frame` when it is a `Welcome` carrying a
+/// remote protocol version between [`MIN_REMOTE_PROTOCOL_VERSION`] and
 /// [`REMOTE_PROTOCOL_VERSION`], else the [`DialError`] to report:
 /// [`DialError::Unreachable`] for a refusal that a later dial may not get
 /// ([`remote_wire::is_retryable_refusal`]), and [`DialError::Refused`] for every
@@ -1346,20 +1375,22 @@ fn classify_dial_failure(ipc_error: IpcError, saved_server_label: &str) -> DialE
 /// Example — a `Refused` frame carrying `"the session is gone"` from
 /// `desk.local:7654` reads `"the session is gone (server desk.local:7654)"`.
 /// A frame carrying `"\u{1b}[2Jgone"` reads `"[2Jgone (server desk.local:7654)"`.
-fn validate_remote_server_answer(
+fn parse_remote_welcome(
     server_address: &str,
     remote_server_frame: &RemoteServerFrame,
-) -> Result<(), DialError> {
+) -> Result<Option<AccessTerm>, DialError> {
     match remote_server_frame {
         RemoteServerFrame::Welcome {
             remote_protocol_version,
+            access_term,
         } if (MIN_REMOTE_PROTOCOL_VERSION..=REMOTE_PROTOCOL_VERSION)
             .contains(remote_protocol_version) =>
         {
-            Ok(())
+            Ok(*access_term)
         }
         RemoteServerFrame::Welcome {
             remote_protocol_version,
+            ..
         } => Err(DialError::Refused(CliError::Runtime {
             detail: format!(
                 "server {server_address} settled on remote protocol version \
@@ -1448,40 +1479,70 @@ fn validate_remote_server_answer(
                 sanitize_reported_text(refusal_message.as_str())
             ),
         })),
-        RemoteServerFrame::Sessions { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "Sessions"),
-        })),
-        RemoteServerFrame::Bridged { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "Bridged"),
-        })),
-        RemoteServerFrame::TransferWaiting { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "TransferWaiting"),
-        })),
-        RemoteServerFrame::ForwardAdmitted { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "ForwardAdmitted"),
-        })),
-        RemoteServerFrame::FileServiceAdmitted { .. } => {
-            Err(DialError::Refused(CliError::Runtime {
-                detail: format_unexpected_remote_answer(server_address, "FileServiceAdmitted"),
-            }))
-        }
-        RemoteServerFrame::InviteRedeemed { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "InviteRedeemed"),
-        })),
-        RemoteServerFrame::InviteRefused { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "InviteRefused"),
-        })),
-        RemoteServerFrame::InviteCollected { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "InviteCollected"),
-        })),
-        RemoteServerFrame::CollectRefused { .. } => Err(DialError::Refused(CliError::Runtime {
-            detail: format_unexpected_remote_answer(server_address, "CollectRefused"),
+        unexpected_frame => Err(DialError::Refused(CliError::Runtime {
+            detail: format_unexpected_remote_answer(
+                server_address,
+                unexpected_frame.get_wire_name(),
+            ),
         })),
     }
 }
 
+/// The error of a server at `server_address` whose `opening_answer` refuses a
+/// forward connection or a file service connection, when every such dial with
+/// the same secret and the same two releases gets that answer. `None` for every
+/// other answer.
+///
+/// - A `Refused` frame carrying [`remote_wire::REMOTE_REFUSED`] and no
+///   `remote_protocol_version` gives [`CliError::OutdatedServer`]: `the koshi
+///   on desk:7654 cannot read this request: it runs an older release than this
+///   koshi 0.8.0. update koshi on desk:7654`.
+/// - One carrying [`remote_wire::REMOTE_REFUSED`] and a
+///   `remote_protocol_version` gives [`CliError::AccessRefused`], which names
+///   what can be wrong with the token, a token of one session among them, and
+///   the commands that give a new one.
+/// - One that names the versions of another release gives the
+///   [`CliError::OutdatedServer`] or [`CliError::OutdatedKoshi`] of
+///   [`parse_remote_welcome`].
+pub(crate) fn find_lasting_refusal(
+    server_address: &str,
+    opening_answer: &RemoteServerFrame,
+) -> Option<CliError> {
+    match opening_answer {
+        RemoteServerFrame::Refused {
+            message,
+            remote_protocol_version: None,
+            ..
+        } if message == remote_wire::REMOTE_REFUSED => Some(CliError::OutdatedServer {
+            detail: format!(
+                "the koshi on {server_address} cannot read this request: it runs an older release \
+                 than this koshi {}. update koshi on {server_address}",
+                env!("CARGO_PKG_VERSION")
+            ),
+        }),
+        RemoteServerFrame::Refused { message, .. } if message == remote_wire::REMOTE_REFUSED => {
+            Some(CliError::AccessRefused {
+                detail: format!(
+                    "the server {server_address} did not admit the connection: the token expired, \
+                     was revoked, was never granted on that machine, or opens one session only. \
+                     `koshi invite --list` on that machine shows when each grant expires or was \
+                     revoked. for access to the whole machine, run `koshi invite` there, then \
+                     `koshi join --invite` on this machine"
+                ),
+            })
+        }
+        _ => match parse_remote_welcome(server_address, opening_answer) {
+            Err(DialError::Refused(
+                release_refusal
+                @ (CliError::OutdatedServer { .. } | CliError::OutdatedKoshi { .. }),
+            )) => Some(release_refusal),
+            _ => None,
+        },
+    }
+}
+
 /// Open a connection to `saved_server`, and stamp its record with the time and
-/// the address the connection opened on.
+/// the address the connection opened on, and with the end of its access.
 ///
 /// The connection presents the secret the record holds and expects the
 /// fingerprint the record holds. A join that is pending in the record is
@@ -1506,6 +1567,27 @@ pub fn connect_saved_server(
     saved_server: &SavedServer,
     reply_timeout: Option<Duration>,
     transfer_stop: Option<&TransferStop>,
+    dial_progress_line: Option<&mut ProgressLine>,
+) -> Result<(RemoteLink, SavedServer), DialError> {
+    connect_saved_server_with_request(
+        saved_server,
+        None,
+        reply_timeout,
+        transfer_stop,
+        dial_progress_line,
+    )
+}
+
+/// Open a connection as [`connect_saved_server`] does, and write
+/// `request_frame`, when given, right after the Hello.
+///
+/// # Errors
+/// What [`connect_saved_server`] reports.
+fn connect_saved_server_with_request(
+    saved_server: &SavedServer,
+    request_frame: Option<&RemoteClientFrame>,
+    reply_timeout: Option<Duration>,
+    transfer_stop: Option<&TransferStop>,
     mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<(RemoteLink, SavedServer), DialError> {
     if let Some(dial_progress_line) = dial_progress_line.as_deref_mut() {
@@ -1514,10 +1596,25 @@ pub fn connect_saved_server(
         }));
     }
     let mut saved_server = prepare_saved_server(saved_server, None)?;
-    let remote_link = dial_saved_server(&saved_server, reply_timeout, transfer_stop, || {
-        show_authenticating_stage(dial_progress_line);
-    })?;
+    let Some(saved_certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref()
+    else {
+        return Err(DialError::Refused(build_missing_fingerprint_error(
+            &format_saved_server_label(&saved_server),
+        )));
+    };
+    let remote_link = connect_remote_server(
+        &saved_server.list_addresses_in_dial_order(),
+        &saved_server.connection_token,
+        &format_saved_server_label(&saved_server),
+        saved_certificate_fingerprint,
+        request_frame,
+        DIAL_TIMEOUT_DURATION,
+        reply_timeout,
+        transfer_stop,
+        || show_authenticating_stage(dial_progress_line),
+    )?;
     let connection_opened_at = SystemTime::now();
+    let access_end = AccessEnd::from_access_term(remote_link.access_term, connection_opened_at);
     let store_update_result = update_saved_server_store(|saved_server_store| {
         if let Some(certificate_fingerprint) = &saved_server.certificate_fingerprint {
             saved_server_store.mark_server_used(
@@ -1526,6 +1623,7 @@ pub fn connect_saved_server(
                 connection_opened_at,
             );
         }
+        saved_server_store.set_access_end(&saved_server.connection_token, access_end);
         Ok(())
     });
     if let Err(store_update_error) = store_update_result {
@@ -1533,6 +1631,7 @@ pub fn connect_saved_server(
     }
     saved_server.last_used_at = Some(connection_opened_at);
     saved_server.last_reached_address = Some(remote_link.server_address.clone());
+    saved_server.access_end = Some(access_end);
     Ok((remote_link, saved_server))
 }
 
@@ -1542,42 +1641,6 @@ fn show_authenticating_stage(dial_progress_line: Option<&mut ProgressLine>) {
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Authenticating));
     }
-}
-
-/// Open a connection to the saved server `saved_server_record` names,
-/// presenting the secret its record holds and expecting the fingerprint its
-/// record holds, as [`connect_remote_server`] does with the record's name,
-/// else its first address, [`DIAL_TIMEOUT_DURATION`], `reply_timeout`,
-/// `transfer_stop` and `report_tls_handshake_done`. The saved-server store
-/// is not read or written.
-///
-/// # Errors
-/// [`DialError::Refused`] carrying [`CliError::InvalidArgs`] when the record
-/// holds no fingerprint, and nothing is dialled. Whatever
-/// [`connect_remote_server`] reports.
-fn dial_saved_server(
-    saved_server_record: &SavedServer,
-    reply_timeout: Option<Duration>,
-    transfer_stop: Option<&TransferStop>,
-    report_tls_handshake_done: impl FnOnce(),
-) -> Result<RemoteLink, DialError> {
-    let Some(saved_certificate_fingerprint) =
-        saved_server_record.certificate_fingerprint.as_deref()
-    else {
-        return Err(DialError::Refused(build_missing_fingerprint_error(
-            &format_saved_server_label(saved_server_record),
-        )));
-    };
-    connect_remote_server(
-        &saved_server_record.list_addresses_in_dial_order(),
-        &saved_server_record.connection_token,
-        &format_saved_server_label(saved_server_record),
-        saved_certificate_fingerprint,
-        DIAL_TIMEOUT_DURATION,
-        reply_timeout,
-        transfer_stop,
-        report_tls_handshake_done,
-    )
 }
 
 /// The sessions this connection's secret reaches, in the order the server
@@ -1592,63 +1655,55 @@ fn dial_saved_server(
 /// when the server answered something else.
 pub fn list_remote_sessions(
     remote_link: &mut RemoteLink,
-) -> Result<Vec<RemoteSessionRow>, DialError> {
-    let build_link_failure =
-        |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
+) -> Result<RemoteSessionListing, DialError> {
     remote_link
         .frame_writer
         .send(&RemoteClientFrame::List)
-        .map_err(build_link_failure)?;
-    match remote_link
-        .frame_reader
+        .map_err(build_listing_link_failure)?;
+    read_session_listing(&mut remote_link.frame_reader)
+}
+
+/// The failure of a listing whose frame was not written or not read.
+fn build_listing_link_failure(ipc_error: IpcError) -> DialError {
+    DialError::Unreachable(build_ipc_unavailable_error(ipc_error))
+}
+
+/// The sessions the secret of `saved_server` reaches, as
+/// [`list_remote_sessions`] gives them, asked for on a new connection. The Hello
+/// and the listing request go out back to back.
+///
+/// # Errors
+/// What [`connect_saved_server`] and [`list_remote_sessions`] report.
+pub fn list_saved_server_sessions(
+    saved_server: &SavedServer,
+) -> Result<RemoteSessionListing, CliError> {
+    let (mut remote_link, _) = connect_saved_server_with_request(
+        saved_server,
+        Some(&RemoteClientFrame::List),
+        Some(REPLY_TIMEOUT_DURATION),
+        None,
+        None,
+    )
+    .map_err(|dial_error| build_lost_read_error(dial_error.into()))?;
+    Ok(read_session_listing(&mut remote_link.frame_reader)?)
+}
+
+/// The sessions of the listing that `frame_reader` gives next.
+///
+/// # Errors
+/// What [`list_remote_sessions`] reports for the answer.
+fn read_session_listing(frame_reader: &mut FrameReader) -> Result<RemoteSessionListing, DialError> {
+    match frame_reader
         .recv::<RemoteServerFrame>()
-        .map_err(build_link_failure)?
+        .map_err(build_listing_link_failure)?
     {
-        RemoteServerFrame::Sessions { session_rows } => Ok(session_rows),
+        RemoteServerFrame::Sessions(remote_session_listing) => Ok(remote_session_listing),
         RemoteServerFrame::Refused { message, .. } => Err(DialError::Refused(CliError::Runtime {
             detail: sanitize_reported_text(&message),
         })),
-        RemoteServerFrame::Welcome { .. } => Err(DialError::Refused(CliError::IpcUnavailable {
-            detail: format_unexpected_remote_answer("the server", "Welcome"),
+        unexpected_frame => Err(DialError::Refused(CliError::IpcUnavailable {
+            detail: format_unexpected_remote_answer("the server", unexpected_frame.get_wire_name()),
         })),
-        RemoteServerFrame::Bridged { .. } => Err(DialError::Refused(CliError::IpcUnavailable {
-            detail: format_unexpected_remote_answer("the server", "Bridged"),
-        })),
-        RemoteServerFrame::TransferWaiting { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "TransferWaiting"),
-            }))
-        }
-        RemoteServerFrame::ForwardAdmitted { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "ForwardAdmitted"),
-            }))
-        }
-        RemoteServerFrame::FileServiceAdmitted { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "FileServiceAdmitted"),
-            }))
-        }
-        RemoteServerFrame::InviteRedeemed { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "InviteRedeemed"),
-            }))
-        }
-        RemoteServerFrame::InviteRefused { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "InviteRefused"),
-            }))
-        }
-        RemoteServerFrame::InviteCollected { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "InviteCollected"),
-            }))
-        }
-        RemoteServerFrame::CollectRefused { .. } => {
-            Err(DialError::Refused(CliError::IpcUnavailable {
-                detail: format_unexpected_remote_answer("the server", "CollectRefused"),
-            }))
-        }
     }
 }
 
@@ -1722,12 +1777,14 @@ pub struct ForwardedHelloAnswer {
 ///
 /// # Errors
 /// [`DialError::Unreachable`] when a frame could not be written or read.
-/// For a refusal, what [`read_forwarded_hello_answer`] gives an Attach.
+/// For a refusal and for a server that runs no such session, what
+/// [`read_forwarded_hello_answer`] gives an Attach.
 /// [`DialError::Refused`] for any other first frame, and
 /// [`DialError::from_session_refusal`] of a Hello answer that refuses the
 /// connection.
 pub fn open_remote_transfer(
     remote_link: RemoteLink,
+    server_label: &str,
     session_selector: &SessionSelector,
     link_timeout: Duration,
     mut report_transfer_wait: impl FnMut(u32),
@@ -1735,7 +1792,9 @@ pub fn open_remote_transfer(
     let RemoteLink {
         mut frame_reader,
         mut frame_writer,
-        server_address,
+        server_address: _,
+        local_address: _,
+        access_term: _,
     } = remote_link;
     let build_link_failure =
         |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
@@ -1766,9 +1825,16 @@ pub fn open_remote_transfer(
             ..
         }) => {
             return Err(build_forwarded_attach_refusal(
-                refusal_message,
-                &server_address,
+                &refusal_message,
+                server_label,
                 session_selector,
+            ));
+        }
+        Ok(RemoteServerFrame::SessionNotReached(remote_session_listing)) => {
+            return Err(build_session_not_reached_error(
+                server_label,
+                session_selector,
+                &remote_session_listing,
             ));
         }
         _ => {
@@ -1794,29 +1860,31 @@ pub fn open_remote_transfer(
 /// machine's `Bridged`, then the session server's answer to the Hello the
 /// serving machine wrote on this caller's behalf.
 ///
-/// `server_address` is the address of the serving machine. Every refusal read
-/// here names it.
+/// `server_label` is the saved name of the server, else its first address.
+/// Every refusal read here names it.
 ///
 /// Two senders write the first frame: the serving machine writes a refusal
-/// when it does not attach the caller, and otherwise its `Bridged`. The frame
+/// or a `SessionNotReached` when it does not attach the caller, and otherwise
+/// its `Bridged`. The frame
 /// after `Bridged` is the session server's own answer, arriving unread through
 /// the bridge. Each frame is held as its JSON text and parsed as a remote
 /// frame first, then as an [`IncomingResponse`].
 ///
 /// Example — a `Refused` frame carrying [`ROUTER_RESTARTING_MESSAGE`] is
 /// [`DialError::Restarting`]. One carrying
-/// [`SESSION_NOT_ANSWERING_MESSAGE`] from `desk.local:7654` for the selector
+/// [`SESSION_NOT_ANSWERING_MESSAGE`] from `desk` for the selector
 /// `quiet-lake` is [`DialError::Refused`] reading `session quiet-lake did not
-/// answer on the server desk.local:7654`, and one carrying any other sentence
-/// reads `the token saved for the server desk.local:7654 does not reach
-/// session quiet-lake`. An answer from a koshi 0.4.0 session
+/// answer on desk`, and one carrying `<sentence>` reads `desk did not open
+/// session quiet-lake: <sentence>`. A `SessionNotReached` gives the error
+/// [`build_no_session_error`] states. An answer from a koshi 0.4.0 session
 /// `quiet-lake` is [`DialError::Refused`] reading `session quiet-lake answered
 /// in the format of koshi 0.4.0 or older, which this koshi cannot talk to; on
 /// the machine that serves it, the user who started it runs: koshi
 /// restart-servers`.
 ///
 /// # Errors
-/// [`DialError::Unreachable`] when the frame could not be read at all.
+/// [`DialError::Unreachable`] when the frame could not be read at all, and for
+/// a `SessionNotReached` that counts a session with no answer.
 /// [`DialError::Restarting`] for a refusal carrying
 /// [`ROUTER_RESTARTING_MESSAGE`]. [`DialError::Refused`] for every other
 /// refusal, for a first frame that is neither a refusal nor a `Bridged`, for
@@ -1825,7 +1893,7 @@ pub fn open_remote_transfer(
 /// [`sanitize_reported_text`].
 pub fn read_forwarded_hello_answer(
     frame_reader: &mut FrameReader,
-    server_address: &str,
+    server_label: &str,
     session_selector: &SessionSelector,
 ) -> Result<ForwardedHelloAnswer, DialError> {
     let first_frame: Box<RawValue> = frame_reader
@@ -1838,9 +1906,16 @@ pub fn read_forwarded_hello_answer(
             ..
         }) => {
             return Err(build_forwarded_attach_refusal(
-                refusal_message,
-                server_address,
+                &refusal_message,
+                server_label,
                 session_selector,
+            ))
+        }
+        Ok(RemoteServerFrame::SessionNotReached(remote_session_listing)) => {
+            return Err(build_session_not_reached_error(
+                server_label,
+                session_selector,
+                &remote_session_listing,
             ))
         }
         _ => {
@@ -1923,6 +1998,7 @@ pub fn open_ticket_transfer_connection(
         mut frame_writer,
         opening_answer,
         reached_address,
+        local_address: _,
     } = remote_wire::open_remote_connection(
         &dial_addresses,
         expected_certificate_fingerprint,
@@ -1937,6 +2013,7 @@ pub fn open_ticket_transfer_connection(
         &mut frame_reader,
         opening_answer,
         &reached_address,
+        &saved_server_label,
         session_selector,
         report_transfer_wait,
     )?;
@@ -1960,8 +2037,8 @@ pub fn open_ticket_transfer_connection(
 ///    is taken off after it.
 ///
 /// Example — a `Refused` frame carrying [`remote_wire::REMOTE_REFUSED`] from
-/// `desk.local:7654` reads `the server desk.local:7654 did not admit the
-/// transfer connection: the attach that holds its ticket has ended`.
+/// the server labelled `desk` reads `desk did not admit the transfer
+/// connection: the attach that holds its ticket has ended`.
 ///
 /// # Errors
 /// [`DialError::Unreachable`] when a frame could not be read, and for a refusal of
@@ -1974,6 +2051,7 @@ fn read_transfer_connection_answers(
     frame_reader: &mut FrameReader,
     first_server_frame: RemoteServerFrame,
     server_address: &str,
+    server_label: &str,
     session_selector: &SessionSelector,
     mut report_transfer_wait: impl FnMut(u32),
 ) -> Result<(), DialError> {
@@ -2002,12 +2080,14 @@ fn read_transfer_connection_answers(
         } if refusal_message == remote_wire::REMOTE_REFUSED => {
             return Err(DialError::Refused(CliError::Runtime {
                 detail: format!(
-                    "the server {server_address} did not admit the transfer connection: the \
-                     attach that holds its ticket has ended"
+                    "{server_label} did not admit the transfer connection: the attach that \
+                     holds its ticket has ended"
                 ),
             }));
         }
-        _ => validate_remote_server_answer(server_address, &server_frame)?,
+        _ => {
+            parse_remote_welcome(server_address, &server_frame)?;
+        }
     }
     frame_reader.set_deadline(Some(Instant::now() + JOIN_TIMEOUT_DURATION));
     let hello_answer_frame: Box<RawValue> = frame_reader.recv().map_err(build_link_failure)?;
@@ -2017,8 +2097,8 @@ fn read_transfer_connection_answers(
     }) = serde_json::from_str(hello_answer_frame.get())
     {
         return Err(build_forwarded_attach_refusal(
-            refusal_message,
-            server_address,
+            &refusal_message,
+            server_label,
             session_selector,
         ));
     }
@@ -2029,32 +2109,150 @@ fn read_transfer_connection_answers(
 }
 
 /// The error a refusal frame carrying `refusal_message` gives an Attach for
-/// `session_selector` on `server_address`, as
+/// `session_selector` on the server labelled `server_label`, as
 /// [`read_forwarded_hello_answer`] states.
 fn build_forwarded_attach_refusal(
-    refusal_message: String,
-    server_address: &str,
+    refusal_message: &str,
+    server_label: &str,
     session_selector: &SessionSelector,
 ) -> DialError {
     if refusal_message == ROUTER_RESTARTING_MESSAGE {
         return DialError::Restarting(CliError::IpcUnavailable {
-            detail: refusal_message,
+            detail: refusal_message.to_string(),
         });
     }
     if refusal_message == SESSION_NOT_ANSWERING_MESSAGE {
         return DialError::Refused(CliError::Runtime {
             detail: format!(
-                "session {} did not answer on the server {server_address}",
+                "session {} did not answer on {server_label}",
                 format_session_selector_name(session_selector)
             ),
         });
     }
     DialError::Refused(CliError::Runtime {
         detail: format!(
-            "the token saved for the server {server_address} does not reach session {}",
-            format_session_selector_name(session_selector)
+            "{server_label} did not open session {}: {}",
+            format_session_selector_name(session_selector),
+            sanitize_reported_text(refusal_message)
         ),
     })
+}
+
+/// The error of an Attach or an OpenTransfer for `session_selector` that the
+/// server answered with `remote_session_listing`: [`DialError::Unreachable`]
+/// when a session gave no answer, and [`DialError::Refused`] otherwise, each
+/// carrying what [`build_no_session_error`] gives.
+fn build_session_not_reached_error(
+    server_label: &str,
+    session_selector: &SessionSelector,
+    remote_session_listing: &RemoteSessionListing,
+) -> DialError {
+    let session_name = format_session_selector_name(session_selector);
+    let no_session_error =
+        build_no_session_error(server_label, Some(&session_name), remote_session_listing);
+    if remote_session_listing.unanswered_session_count > 0 {
+        DialError::Unreachable(no_session_error)
+    } else {
+        DialError::Refused(no_session_error)
+    }
+}
+
+/// The error for the server labelled `server_label` that runs no session this
+/// machine can open: none named `session_name`, or none at all for `None`.
+/// `remote_session_listing` is what the server answered.
+///
+/// For `desk` and `Some("work")`, checked in this order:
+///
+/// 1. One session gave no answer: `cannot tell whether desk runs session work: 1
+///    session there did not answer; try again in a moment`.
+/// 2. Other sessions run: `desk runs no session work; running sessions:
+///    amber-fox, blue-owl`, with at most 10 names.
+/// 3. The secret reaches every session: ``desk runs no session work, and no
+///    other session; run `koshi` on desk to start one, then `koshi join --remote
+///    desk` here to open it``.
+/// 4. The secret reaches one session: ``desk runs no session work; this machine
+///    can open one session there, and it ended; for new access, run `koshi
+///    invite` on desk, then `koshi join --invite` here``.
+///
+/// With `None`, the name and `, and no other session` are left out: ``desk runs
+/// no session; run `koshi` on desk to start one, …``.
+///
+/// The first gives [`CliError::Runtime`], and the others give
+/// [`CliError::RemoteSessionNotRunning`].
+#[must_use]
+pub fn build_no_session_error(
+    server_label: &str,
+    session_name: Option<&str>,
+    remote_session_listing: &RemoteSessionListing,
+) -> CliError {
+    let unanswered_session_count = remote_session_listing.unanswered_session_count;
+    if unanswered_session_count > 0 {
+        let sought_session = match session_name {
+            Some(session_name) => format!("session {session_name}"),
+            None => "a session".to_string(),
+        };
+        let unanswered_sessions = match unanswered_session_count {
+            1 => "1 session".to_string(),
+            _ => format!("{unanswered_session_count} sessions"),
+        };
+        return CliError::Runtime {
+            detail: format!(
+                "cannot tell whether {server_label} runs {sought_session}: {unanswered_sessions} \
+                 there did not answer; try again in a moment"
+            ),
+        };
+    }
+    let missing_session = match session_name {
+        Some(session_name) => format!("{server_label} runs no session {session_name}"),
+        None => format!("{server_label} runs no session"),
+    };
+    let mut running_session_names: Vec<String> = remote_session_listing
+        .session_rows
+        .iter()
+        .map(|remote_session_row| sanitize_reported_text(&remote_session_row.session_name))
+        .collect();
+    running_session_names.dedup();
+    let detail = if !running_session_names.is_empty() {
+        format!(
+            "{missing_session}; running sessions: {}",
+            format_running_session_names(&running_session_names)
+        )
+    } else if remote_session_listing.has_whole_machine_grant {
+        let no_other_session = match session_name {
+            Some(_) => ", and no other session",
+            None => "",
+        };
+        format!(
+            "{missing_session}{no_other_session}; run `koshi` on {server_label} to start one, \
+             then `koshi join --remote {server_label}` here to open it"
+        )
+    } else {
+        format!(
+            "{missing_session}; this machine can open one session there, and it ended; for new \
+             access, run `koshi invite` on {server_label}, then `koshi join --invite` here"
+        )
+    };
+    CliError::RemoteSessionNotRunning { detail }
+}
+
+/// The line that says `unanswered_session_count` sessions of the server labelled
+/// `server_label` are missing from a listing, or `None` for `0`: `desk: 1 session
+/// did not answer, so it is not listed`.
+#[must_use]
+pub fn format_unanswered_session_note(
+    server_label: &str,
+    unanswered_session_count: usize,
+) -> Option<String> {
+    match unanswered_session_count {
+        0 => None,
+        1 => Some(format!(
+            "{server_label}: 1 session did not answer, so it is not listed"
+        )),
+        _ => Some(format!(
+            "{server_label}: {unanswered_session_count} sessions did not answer, so they are not \
+             listed"
+        )),
+    }
 }
 
 /// The session server's answer to the Hello, read from `hello_answer_frame`,
@@ -2131,270 +2329,204 @@ pub fn dial_through_router_restart<Joined>(
     }
 }
 
-/// Submit `command` to the session `session_id` on the saved server
-/// `saved_server_record` names, and hand back the dispatcher's result.
+/// Send `remote_request` to the saved server `server_reference` names and hand
+/// back its answer, with every text in it filtered by
+/// [`sanitize_reported_text`]. Each of the server's gap notes prints on stderr
+/// after `koshi: <server>: `.
 ///
-/// The command's source is [`CommandSource::ExternalCli`] carrying `session_id`
-/// and `client_id`. A pane-creating command carrying no working directory
-/// keeps none. A rejection's hint is filtered by [`sanitize_reported_text`].
+/// `server_reference` is the name this machine saved that server under, or the
+/// `host:port` it listens on, as [`resolve_server`] states.
 ///
-/// Naming a `client_id` changes nothing about the exchange: the session's Hello
-/// answer settles the version either way, and a session that settled on a
-/// version this build does not speak is refused before the command is written.
-///
-/// The command goes inside a `Prepare`. Once the session answers `Prepared`, a
-/// `Commit` runs it, and the `Commit`'s answer has [`REPLY_TIMEOUT_DURATION`]
-/// from the moment it is written. Example: a session whose dispatcher stays
-/// busy past the reply timeout never runs the command, and this gives
-/// [`CliError::IpcUnavailable`].
-///
-/// A session that refuses the `Prepare` or the `Commit` with `Restarting`
-/// did not run the command, and is dialled again through
-/// [`dial_through_router_restart`] until
+/// The Hello and the request go out back to back on one connection, and the
+/// answer has [`REMOTE_REQUEST_TIMEOUT_DURATION`] from the moment the server
+/// admits the connection. A server whose router is about to restart ran
+/// nothing, and is dialled again through [`dial_through_router_restart`] until
 /// [`RESTART_WINDOW_DURATION`](koshi_ipc::endpoint::RESTART_WINDOW_DURATION)
 /// has passed.
 ///
 /// # Errors
-/// [`CliError::InvalidArgs`] when the saved record holds no fingerprint, and
-/// nothing is dialled. The error inside what [`connect_remote_server`] reports,
-/// and [`CliError::IpcUnavailable`] when the exchange failed before the
-/// `Commit`, or the `Prepare` got an answer that is neither `Prepared` nor a
-/// refusal: the command never runs. [`CliError::CommittedRequestUnanswered`]
-/// when the `Commit` got no answer, or an answer that is not the command's
-/// result: the command may run. [`CliError::SessionRestarting`] when the
-/// session still refuses once the restart window has passed.
-pub fn submit_remote_command(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-    client_id: Option<ClientId>,
-    command: Command,
-) -> Result<CommandResult, CliError> {
-    let command_envelope = CommandEnvelope::from_parts(
-        CommandId::new(),
-        CommandSource::from_external_cli(Some(session_id), client_id),
-        command,
-    );
-    submit_remote_prepared_request(
-        saved_server_record,
-        session_id,
-        IpcRequestKind::SubmitCommand {
-            command_envelope: Box::new(command_envelope),
-            fired_action: None,
-        },
-    )
-}
-
-/// Ask the session `session_id` on the saved server `saved_server_record`
-/// names to have the client `client_id` run `action_reference`, a
-/// viewer-local action such as `core:toggle-notification-center`, and hand
-/// back the answer: `Ok` once that client ran the action, else the rejection
-/// that names the cause. With no `client_id`, the session picks its acting
-/// client.
-///
-/// Same exchange, timeouts, restart handling and errors as
-/// [`submit_remote_command`], with a `RunClientAction` inside the `Prepare`.
-/// The session answers within 5 s of the request, inside
-/// [`REPLY_TIMEOUT_DURATION`].
-pub fn submit_remote_client_action(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-    client_id: Option<ClientId>,
-    action_reference: &ActionReference,
-) -> Result<CommandResult, CliError> {
-    submit_remote_prepared_request(
-        saved_server_record,
-        session_id,
-        IpcRequestKind::RunClientAction {
-            command_id: CommandId::new(),
-            command_source: CommandSource::from_external_cli(Some(session_id), client_id),
-            action_reference: action_reference.clone(),
-        },
-    )
-}
-
-/// The command result the session `session_id` on the saved server
-/// `saved_server_record` names answers to `prepared_request_kind`, handed
-/// over inside a `Prepare` and run with a `Commit`, as
-/// [`submit_remote_command`] states.
-fn submit_remote_prepared_request(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-    prepared_request_kind: IpcRequestKind,
-) -> Result<CommandResult, CliError> {
-    let prepare_request = IpcRequest {
-        request_id: 2,
-        request_kind: IpcRequestKind::Prepare(Box::new(prepared_request_kind)),
-    };
-    run_remote_session_exchange(
-        saved_server_record,
-        session_id,
-        &prepare_request,
-        |frame_reader, frame_writer, prepare_result| {
-            let command_ipc_result = ipc_client::commit_after_prepare_answer(
-                prepare_result,
-                frame_reader,
-                frame_writer,
-                Some(REPLY_TIMEOUT_DURATION),
+/// What [`resolve_server`] and [`connect_saved_server`] report, and nothing
+/// ran. [`CliError::RemoteRequestFailed`] with the exit code and the message of
+/// the server. [`CliError::RemoteRequestUnanswered`] when the connection ended
+/// or ran out of time after the request left: the request may have run. For a
+/// request that changes nothing ([`RemoteRequest::is_read_only`]), that failure
+/// is [`CliError::IpcUnavailable`].
+pub fn submit_remote_request(
+    server_reference: &str,
+    remote_request: RemoteRequest,
+) -> Result<RemoteRequestAnswer, CliError> {
+    let saved_server = resolve_server(server_reference)?;
+    let server_label = format_saved_server_label(&saved_server);
+    let is_read_only = remote_request.is_read_only();
+    let request_frame = RemoteClientFrame::Request(Box::new(remote_request));
+    let (gap_notes, request_result) =
+        dial_through_router_restart(koshi_ipc::endpoint::RESTART_WINDOW_DURATION, || {
+            let (mut remote_link, _) = connect_saved_server_with_request(
+                &saved_server,
+                Some(&request_frame),
+                Some(REMOTE_REQUEST_TIMEOUT_DURATION),
+                None,
+                None,
             )?;
-            match command_ipc_result {
-                IpcResult::CommandResult(command_result) => {
-                    Ok(talk::filter_rejection_hint(command_result))
-                }
-                IpcResult::Error(ipc_error_payload) => {
-                    Err(build_peer_refusal_error(&ipc_error_payload))
-                }
-                unexpected_ipc_result => Err(CliError::CommittedRequestUnanswered {
-                    detail: talk::SESSION_PEER_WORDS
-                        .format_unexpected_reply_detail(unexpected_ipc_result.get_wire_name()),
-                }),
-            }
-        },
-    )
+            read_request_answer(&mut remote_link.frame_reader, &server_label)
+        })
+        .map_err(|dial_error| match CliError::from(dial_error) {
+            request_error if is_read_only => build_lost_read_error(request_error),
+            request_error => request_error,
+        })?;
+    for gap_note in &gap_notes {
+        eprintln!(
+            "koshi: {server_label}: {}",
+            sanitize_reported_text(gap_note)
+        );
+    }
+    match request_result {
+        Ok(request_answer) => Ok(filter_request_answer_text(*request_answer)),
+        Err(RemoteRequestFailure { exit_code, message }) => Err(CliError::RemoteRequestFailed {
+            exit_code,
+            detail: format!("{server_label}: {}", filter_failure_message(&message)),
+        }),
+    }
 }
 
-/// Ask the session `session_id` on the saved server `saved_server_record`
-/// names one prepared request and hand back its raw answer, as the
-/// prepared command exchange does but without the
-/// command-result shape: the forward starts and pane-port lists this
-/// row adds answer with their own result variants.
-pub fn submit_remote_forward_request(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-    prepared_request_kind: IpcRequestKind,
-) -> Result<IpcResult, CliError> {
-    let prepare_request = IpcRequest {
-        request_id: 2,
-        request_kind: IpcRequestKind::Prepare(Box::new(prepared_request_kind)),
-    };
-    run_remote_session_exchange(
-        saved_server_record,
-        session_id,
-        &prepare_request,
-        |frame_reader, frame_writer, prepare_result| {
-            let ipc_result = ipc_client::commit_after_prepare_answer(
-                prepare_result,
-                frame_reader,
-                frame_writer,
-                Some(REPLY_TIMEOUT_DURATION),
-            )?;
-            match ipc_result {
-                IpcResult::Error(ipc_error_payload) => {
-                    Err(build_peer_refusal_error(&ipc_error_payload))
-                }
-                answer_result => Ok(answer_result),
-            }
+/// The failure of a request that changes nothing on the server:
+/// [`CliError::IpcUnavailable`] naming the server and the reason for
+/// [`CliError::RemoteRequestUnanswered`], and `request_error` itself for every
+/// other failure.
+fn build_lost_read_error(request_error: CliError) -> CliError {
+    match request_error {
+        CliError::RemoteRequestUnanswered {
+            server_label,
+            detail,
+        } => CliError::IpcUnavailable {
+            detail: format!("{server_label} gave no answer: {detail}"),
         },
-    )
+        request_error => request_error,
+    }
 }
 
-/// Ask the session `session_id` on the saved server `saved_server_record`
-/// names to describe itself in full: tabs, panes, and attached clients.
-///
-/// Sends [`IpcRequestKind::Discovery`] over one remote connection of its own.
-/// The answer passes through
-/// [`filter_session_overview_text`](crate::discovery::filter_session_overview_text) before it
-/// is handed back: the session name, the tab names, and each pane's title,
-/// working directory and argv are filtered.
-///
-/// A session that refuses the request with `Restarting` is dialled again
-/// through [`dial_through_router_restart`] until
-/// [`RESTART_WINDOW_DURATION`](koshi_ipc::endpoint::RESTART_WINDOW_DURATION)
-/// has passed.
+/// The first 8 lines of `failure_message`, each filtered by
+/// [`sanitize_reported_text`]. A rejection holds its reason on the first line and
+/// its hint on the ones after it.
+fn filter_failure_message(failure_message: &str) -> String {
+    failure_message
+        .lines()
+        .take(8)
+        .map(sanitize_reported_text)
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// The gap notes and the result of one [`RemoteServerFrame::RequestAnswer`].
+type RequestAnswerParts = (
+    Vec<String>,
+    Result<Box<RemoteRequestAnswer>, RemoteRequestFailure>,
+);
+
+/// The gap notes and the result of the [`RemoteServerFrame::RequestAnswer`]
+/// that `frame_reader` gives next, from the server `server_label` names.
 ///
 /// # Errors
-/// [`CliError::InvalidArgs`] when the saved record holds no fingerprint, and
-/// nothing is dialled. The error inside what [`connect_remote_server`] reports,
-/// and [`CliError::IpcUnavailable`] when the exchange failed.
-/// [`CliError::SessionRestarting`] when the session still refuses once the
-/// restart window has passed.
-pub fn fetch_remote_overview(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-) -> Result<SessionOverview, CliError> {
-    let discovery_request = IpcRequest {
-        request_id: 2,
-        request_kind: IpcRequestKind::Discovery,
+/// [`DialError::Restarting`] when the server refused the request with
+/// [`ROUTER_RESTARTING_MESSAGE`], and it ran nothing. [`DialError::Refused`]
+/// carrying [`CliError::Runtime`] for any other refusal, with the server's own
+/// sentence, and carrying [`CliError::RemoteRequestUnanswered`] for a read that
+/// failed and for any other frame.
+fn read_request_answer(
+    frame_reader: &mut FrameReader,
+    server_label: &str,
+) -> Result<RequestAnswerParts, DialError> {
+    let build_unanswered_error = |answer_failure: String| {
+        DialError::Refused(CliError::RemoteRequestUnanswered {
+            server_label: server_label.to_string(),
+            detail: answer_failure,
+        })
     };
-    run_remote_session_exchange(
-        saved_server_record,
-        session_id,
-        &discovery_request,
-        |_, _, discovery_result| match discovery_result {
-            IpcResult::Overview(mut session_overview) => {
-                crate::discovery::filter_session_overview_text(&mut session_overview);
-                Ok(session_overview)
-            }
-            IpcResult::Error(ipc_error_payload) => {
-                Err(build_peer_refusal_error(&ipc_error_payload))
-            }
-            unexpected_ipc_result => {
-                Err(talk::SESSION_PEER_WORDS.build_unexpected_reply_error(&unexpected_ipc_result))
-            }
-        },
-    )
+    let answer_frame = frame_reader
+        .recv::<RemoteServerFrame>()
+        .map_err(|ipc_error| build_unanswered_error(ipc_error.render_sanitized_message()))?;
+    match answer_frame {
+        RemoteServerFrame::RequestAnswer {
+            gap_notes,
+            request_result,
+        } => Ok((gap_notes, request_result)),
+        RemoteServerFrame::Refused { message, .. } => {
+            let refusal_error = CliError::Runtime {
+                detail: format!("{server_label}: {}", sanitize_reported_text(&message)),
+            };
+            Err(if message == ROUTER_RESTARTING_MESSAGE {
+                DialError::Restarting(refusal_error)
+            } else {
+                DialError::Refused(refusal_error)
+            })
+        }
+        unexpected_frame => Err(build_unanswered_error(format!(
+            "it answered {}",
+            unexpected_frame.get_wire_name()
+        ))),
+    }
 }
 
-/// One request against one remote session on the saved server
-/// `saved_server_record` names: dial as [`dial_saved_server`] states, attach,
-/// settle the version from the Hello answer the server sent on this caller's
-/// behalf, send `ipc_request`, read its result, and hand both halves of the
-/// link, which stay open, and that result to `finish_exchange`. Gives what
-/// `finish_exchange` gives.
-///
-/// The Attach names [`REPLY_TIMEOUT_DURATION`] as its link timeout.
-///
-/// Each dial runs through [`dial_through_router_restart`] with
-/// [`RESTART_WINDOW_DURATION`](koshi_ipc::endpoint::RESTART_WINDOW_DURATION):
-/// a server whose router is restarting, and a `finish_exchange` that gives
-/// [`CliError::SessionRestarting`] for a session that refused the request
-/// while it replaced its process image, are dialed again until the window has
-/// passed. A request refused that way did not run.
-///
-/// # Errors
-/// What the last dial gives: what [`dial_saved_server`] reports,
-/// [`CliError::IpcUnavailable`] for a write or read that failed before
-/// `finish_exchange` ran, and what `finish_exchange` gives.
-fn run_remote_session_exchange<ExchangeAnswer>(
-    saved_server_record: &SavedServer,
-    session_id: SessionId,
-    ipc_request: &IpcRequest,
-    mut finish_exchange: impl FnMut(
-        &mut FrameReader,
-        &mut FrameWriter,
-        IpcResult,
-    ) -> Result<ExchangeAnswer, CliError>,
-) -> Result<ExchangeAnswer, CliError> {
-    let session_selector = SessionSelector::SessionId(session_id);
-    let build_link_failure =
-        |ipc_error| DialError::Unreachable(build_ipc_unavailable_error(ipc_error));
-    dial_through_router_restart(koshi_ipc::endpoint::RESTART_WINDOW_DURATION, || {
-        let remote_link = dial_saved_server(
-            saved_server_record,
-            Some(REPLY_TIMEOUT_DURATION),
-            None,
-            || {},
-        )?;
-        let server_address = remote_link.server_address.clone();
-        let (mut frame_reader, mut frame_writer) = attach_remote_session(
-            remote_link,
-            session_selector.clone(),
-            REPLY_TIMEOUT_DURATION,
-        )
-        .map_err(DialError::Unreachable)?;
-        let forwarded_hello_answer =
-            read_forwarded_hello_answer(&mut frame_reader, &server_address, &session_selector)?;
-        talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
-            .map_err(DialError::Refused)?;
-        frame_writer.send(ipc_request).map_err(build_link_failure)?;
-        let incoming_response: IncomingResponse =
-            frame_reader.recv_answer().map_err(build_link_failure)?;
-        let ipc_result = talk::SESSION_PEER_WORDS
-            .take_response_result(incoming_response)
-            .map_err(DialError::Refused)?;
-        finish_exchange(&mut frame_reader, &mut frame_writer, ipc_result)
-            .map_err(DialError::from_session_refusal)
-    })
-    .map_err(CliError::from)
+/// The failure for `request_answer`, an answer that does not belong to the
+/// request that was sent.
+#[must_use]
+pub fn build_unexpected_request_answer_error(request_answer: &RemoteRequestAnswer) -> CliError {
+    CliError::IpcUnavailable {
+        detail: format_unexpected_remote_answer("the server", request_answer.get_wire_name()),
+    }
+}
+
+/// `request_answer` with the texts of the server filtered by
+/// [`sanitize_reported_text`]: a rejection's hint, the texts of each session, the
+/// failure of a session that did not quit, and the build and failure of each
+/// server.
+fn filter_request_answer_text(request_answer: RemoteRequestAnswer) -> RemoteRequestAnswer {
+    match request_answer {
+        RemoteRequestAnswer::CommandResult(command_result) => {
+            RemoteRequestAnswer::CommandResult(talk::filter_rejection_hint(command_result))
+        }
+        RemoteRequestAnswer::Sessions {
+            mut session_overviews,
+            unasked_session_count,
+            unread_path_count,
+        } => {
+            for session_overview in &mut session_overviews {
+                crate::discovery::filter_session_overview_text(session_overview);
+            }
+            RemoteRequestAnswer::Sessions {
+                session_overviews,
+                unasked_session_count,
+                unread_path_count,
+            }
+        }
+        RemoteRequestAnswer::SessionEnded(SessionEndReport::Stopped {
+            kill_session_failure,
+            session_process_id,
+            stopped_process_count,
+        }) => RemoteRequestAnswer::SessionEnded(SessionEndReport::Stopped {
+            kill_session_failure: sanitize_reported_text(&kill_session_failure),
+            session_process_id,
+            stopped_process_count,
+        }),
+        RemoteRequestAnswer::ServerVersions(mut version_report) => {
+            for server_version_row in &mut version_report.server_version_rows {
+                match &mut server_version_row.build {
+                    ServerBuild::Running {
+                        version: build_text,
+                    }
+                    | ServerBuild::Unreachable { detail: build_text } => {
+                        *build_text = sanitize_reported_text(build_text);
+                    }
+                    ServerBuild::Unnamed | ServerBuild::NotRunning => {}
+                }
+            }
+            RemoteRequestAnswer::ServerVersions(version_report)
+        }
+        text_free_answer @ (RemoteRequestAnswer::PaneListeningPorts { .. }
+        | RemoteRequestAnswer::SessionEnded(SessionEndReport::Quit {
+            ..
+        })) => text_free_answer,
+    }
 }
 
 /// The sessions on every saved server that answered within 2 seconds, each
@@ -2407,6 +2539,9 @@ fn run_remote_session_exchange<ExchangeAnswer>(
 /// one line on standard error names the count, and the rest add no row:
 /// ``koshi: asking the first 16 of <count> saved servers; name one with
 /// `--remote <server>` to reach the rest``.
+///
+/// A server with sessions that gave it no answer prints the line
+/// [`format_unanswered_session_note`] gives, after `koshi: `.
 ///
 /// Every other asked server prints one line on standard error and adds no row:
 ///
@@ -2424,10 +2559,17 @@ pub fn list_saved_server_session_rows() -> Vec<(String, RemoteSessionRow)> {
         match reach {
             Reach::Reached {
                 server_label,
-                session_rows,
+                remote_session_listing,
             } => {
+                if let Some(unanswered_session_note) = format_unanswered_session_note(
+                    &server_label,
+                    remote_session_listing.unanswered_session_count,
+                ) {
+                    eprintln!("koshi: {unanswered_session_note}");
+                }
                 saved_server_session_rows.extend(
-                    session_rows
+                    remote_session_listing
+                        .session_rows
                         .into_iter()
                         .map(|remote_session_row| (server_label.clone(), remote_session_row)),
                 );
@@ -2697,18 +2839,19 @@ fn probe_saved_server(
         connection_token,
         &server_label,
         saved_certificate_fingerprint,
+        None,
         remaining_wait_duration,
         Some(remaining_wait_duration),
         None,
         || {},
     )
     .and_then(|mut remote_link| {
-        let session_rows = list_remote_sessions(&mut remote_link)?;
-        Ok((session_rows, remote_link.server_address))
+        let remote_session_listing = list_remote_sessions(&mut remote_link)?;
+        Ok((remote_session_listing, remote_link.server_address))
     })
     .map_err(CliError::from);
     let reach = match listing_result {
-        Ok((session_rows, reached_address)) => {
+        Ok((remote_session_listing, reached_address)) => {
             if reached_address != dial_addresses[0] {
                 store_changes.push(ReachStoreChange::AddressReached {
                     certificate_fingerprint: saved_certificate_fingerprint.to_string(),
@@ -2717,7 +2860,7 @@ fn probe_saved_server(
             }
             Reach::Reached {
                 server_label,
-                session_rows,
+                remote_session_listing,
             }
         }
         Err(listing_error) => build_failed_reach(server_label, listing_error),

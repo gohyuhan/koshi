@@ -11,11 +11,17 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::time::SystemTime;
 
+use koshi_core::command::{CliExitCode, CommandResult};
+use koshi_core::discovery::{ServerKind, ServerVersionReport, ServerVersionRow, SessionOverview};
+use koshi_core::event::RejectReason;
+use koshi_core::ids::{CommandId, SessionId};
 use koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT;
 use koshi_ipc::error::ServerAddressFailure;
-use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, ProcessImageId};
+use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult, ProcessImageId};
 use koshi_ipc::wire::MaybeKnown;
-use koshi_test_support::fixtures::PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT;
+use koshi_test_support::fixtures::{
+    build_session_overview, PREVIOUS_RELEASE_MALFORMED_REQUEST_ANSWER_TEXT,
+};
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
 
 use koshi_ipc::remote_servers::{PendingInvite, PendingJoin, SERVER_STORE_FORMAT};
@@ -178,6 +184,7 @@ fn build_saved_server() -> SavedServer {
         certificate_fingerprint: Some("aa".repeat(32)),
         added_at: SystemTime::UNIX_EPOCH,
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }
@@ -302,8 +309,9 @@ fn a_welcome_naming_a_remote_protocol_version_this_build_speaks_opens_the_connec
     for remote_protocol_version in [MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION] {
         let server_frame = RemoteServerFrame::Welcome {
             remote_protocol_version,
+            access_term: None,
         };
-        validate_remote_server_answer("desk.local:7654", &server_frame).unwrap_or_else(|_| {
+        parse_remote_welcome("desk.local:7654", &server_frame).unwrap_or_else(|_| {
             panic!(
                 "remote protocol version {remote_protocol_version} is inside the range this build \
                  speaks"
@@ -316,9 +324,10 @@ fn a_welcome_naming_a_remote_protocol_version_this_build_speaks_opens_the_connec
 fn a_welcome_naming_a_remote_protocol_version_this_build_does_not_speak_is_refused() {
     let server_frame = RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION + 1,
+        access_term: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("the remote protocol version is too new");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -338,9 +347,10 @@ fn a_welcome_naming_a_remote_protocol_version_this_build_does_not_speak_is_refus
 fn a_welcome_naming_a_remote_protocol_version_older_than_this_build_speaks_is_refused() {
     let server_frame = RemoteServerFrame::Welcome {
         remote_protocol_version: MIN_REMOTE_PROTOCOL_VERSION - 1,
+        access_term: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("the remote protocol version is too old");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -358,14 +368,16 @@ fn a_welcome_naming_a_remote_protocol_version_older_than_this_build_speaks_is_re
 
 #[test]
 fn a_session_listing_where_a_welcome_belongs_is_refused() {
-    let server_frame = RemoteServerFrame::Sessions {
+    let server_frame = RemoteServerFrame::Sessions(RemoteSessionListing {
         session_rows: Vec::new(),
-    };
+        has_whole_machine_grant: true,
+        unanswered_session_count: 0,
+    });
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a listing is not a welcome");
 
-    // Every refusal `validate_remote_server_answer` builds carries
+    // Every refusal `parse_remote_welcome` builds carries
     // `CliError::Runtime`.
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
         panic!("a server that answered gives every dial after it the same answer");
@@ -405,7 +417,7 @@ fn a_refusal_naming_the_settled_version_names_expiry_and_no_old_koshi() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::AccessRefused { detail }) = refusal else {
@@ -428,7 +440,7 @@ fn a_version_refusal_from_an_older_server_names_the_step_on_that_machine() {
         server_remote_protocol_versions: Some((2, 2)),
     };
     let Err(DialError::Refused(CliError::OutdatedServer { detail })) =
-        validate_remote_server_answer("desk.local:7654", &server_frame)
+        parse_remote_welcome("desk.local:7654", &server_frame)
     else {
         panic!("a version refusal is refused");
     };
@@ -451,7 +463,7 @@ fn a_version_refusal_from_a_newer_server_names_the_step_on_this_machine() {
         server_remote_protocol_versions: Some((5, 5)),
     };
     let Err(DialError::Refused(CliError::OutdatedKoshi { detail })) =
-        validate_remote_server_answer("desk.local:7654", &server_frame)
+        parse_remote_welcome("desk.local:7654", &server_frame)
     else {
         panic!("a version refusal is refused");
     };
@@ -474,7 +486,7 @@ fn a_version_refusal_without_the_server_range_names_an_older_release_and_the_ste
         server_remote_protocol_versions: None,
     };
     let Err(DialError::Refused(CliError::OutdatedServer { detail })) =
-        validate_remote_server_answer("desk.local:7654", &server_frame)
+        parse_remote_welcome("desk.local:7654", &server_frame)
     else {
         panic!("a refusal is refused");
     };
@@ -497,7 +509,7 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::AccessRefused { detail }) = refusal else {
@@ -514,6 +526,80 @@ fn a_refusal_naming_no_version_names_the_token_first_and_an_old_koshi_last() {
     );
 }
 
+/// A `Refused` frame with [`remote_wire::REMOTE_REFUSED`].
+fn build_remote_refusal_frame(remote_protocol_version: Option<u32>) -> RemoteServerFrame {
+    RemoteServerFrame::Refused {
+        message: remote_wire::REMOTE_REFUSED.to_string(),
+        remote_protocol_version,
+        server_remote_protocol_versions: None,
+    }
+}
+
+#[test]
+fn a_server_that_cannot_read_an_opening_frame_is_named_as_an_older_release() {
+    let lasting_refusal = find_lasting_refusal("desk:7654", &build_remote_refusal_frame(None));
+
+    let Some(CliError::OutdatedServer { detail }) = lasting_refusal else {
+        panic!("expected an older server, got {lasting_refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "the koshi on desk:7654 cannot read this request: it runs an older release than this \
+             koshi {}. update koshi on desk:7654",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[test]
+fn a_secret_that_opens_no_forward_and_no_folder_names_a_token_of_one_session() {
+    let lasting_refusal = find_lasting_refusal("desk:7654", &build_remote_refusal_frame(Some(4)));
+
+    let Some(CliError::AccessRefused { detail }) = lasting_refusal else {
+        panic!("expected a refused secret, got {lasting_refusal:?}");
+    };
+    assert_eq!(
+        detail,
+        "the server desk:7654 did not admit the connection: the token expired, was revoked, was \
+         never granted on that machine, or opens one session only. `koshi invite --list` on that \
+         machine shows when each grant expires or was revoked. for access to the whole machine, \
+         run `koshi invite` there, then `koshi join --invite` on this machine"
+    );
+}
+
+#[test]
+fn a_refusal_that_names_other_versions_is_lasting_and_a_full_server_is_not() {
+    let build_version_refusal = |server_versions| RemoteServerFrame::Refused {
+        message: "any sentence the server wrote".to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: Some(server_versions),
+    };
+    assert!(matches!(
+        find_lasting_refusal("desk:7654", &build_version_refusal((3, 3))),
+        Some(CliError::OutdatedServer { .. })
+    ));
+    assert!(matches!(
+        find_lasting_refusal("desk:7654", &build_version_refusal((5, 5))),
+        Some(CliError::OutdatedKoshi { .. })
+    ));
+    for refusal_message in [
+        remote_wire::CONNECTION_LIMIT_MESSAGE,
+        remote_wire::CONNECTION_NOT_SERVED_MESSAGE,
+        ROUTER_RESTARTING_MESSAGE,
+    ] {
+        let refusal_frame = RemoteServerFrame::Refused {
+            message: refusal_message.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        };
+        assert!(
+            find_lasting_refusal("desk:7654", &refusal_frame).is_none(),
+            "{refusal_message}"
+        );
+    }
+}
+
 #[test]
 fn a_refusal_that_says_nothing_against_the_secret_lets_the_next_dial_run() {
     for refusal_message in [
@@ -527,7 +613,7 @@ fn a_refusal_that_says_nothing_against_the_secret_lets_the_next_dial_run() {
             server_remote_protocol_versions: None,
         };
 
-        let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+        let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
             .expect_err("a refusal is not a welcome");
 
         let DialError::Unreachable(CliError::Runtime { detail }) = refusal else {
@@ -550,6 +636,7 @@ fn a_transfer_connection_a_full_server_refuses_does_not_say_that_the_attach_ende
             server_remote_protocol_versions: None,
         },
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -575,7 +662,7 @@ fn any_other_refusal_keeps_the_servers_own_sentence_and_names_the_server() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -598,7 +685,9 @@ fn a_certificate_that_is_not_the_expected_one_is_refused_naming_how_to_join_agai
         "work",
     );
 
-    let DialError::Refused(CliError::IpcUnavailable { detail }) = certificate_mismatch_error else {
+    let DialError::Refused(CliError::ServerCertificateMismatch { detail }) =
+        certificate_mismatch_error
+    else {
         panic!("a certificate that is not the expected one is an IPC failure the dial refuses");
     };
     assert_eq!(
@@ -724,7 +813,7 @@ fn read_hidden_terminal_line_reports_an_entry_that_ended_before_anything_was_typ
 fn a_server_not_heard_from_comes_back_unanswered() {
     let received_reaches = vec![Reach::Reached {
         server_label: "desk".to_string(),
-        session_rows: Vec::new(),
+        remote_session_listing: build_empty_session_listing(),
     }];
     let requested_server_labels = vec!["desk".to_string(), "work".to_string()];
 
@@ -733,7 +822,7 @@ fn a_server_not_heard_from_comes_back_unanswered() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                session_rows: Vec::new(),
+                remote_session_listing: build_empty_session_listing(),
             },
             Reach::Unanswered {
                 server_label: "work".to_string(),
@@ -751,7 +840,7 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
-            session_rows: Vec::new(),
+            remote_session_listing: build_empty_session_listing(),
         },
     ];
     let requested_server_labels = vec!["desk".to_string(), "work".to_string()];
@@ -761,7 +850,7 @@ fn a_sweep_with_every_server_heard_adds_nothing_and_sorts_by_server() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                session_rows: Vec::new(),
+                remote_session_listing: build_empty_session_listing(),
             },
             Reach::Failed {
                 server_label: "work".to_string(),
@@ -850,10 +939,16 @@ fn build_remote_link(server_frame_bytes: Vec<u8>) -> (RemoteLink, SharedWrittenB
             frame_reader,
             frame_writer,
             server_address: "desk.local:7654".to_string(),
+            local_address: TEST_LOCAL_ADDRESS,
+            access_term: None,
         },
         written_bytes,
     )
 }
+
+/// The address a test link leaves from.
+const TEST_LOCAL_ADDRESS: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40000);
 
 /// Serialize `server_frame` as the bytes a server sends.
 fn serialize_server_frame(server_frame: &impl serde::Serialize) -> Vec<u8> {
@@ -878,6 +973,16 @@ fn deserialize_client_frame(client_frame_bytes: Vec<u8>) -> RemoteClientFrame {
         .expect("the frame deserializes")
 }
 
+/// The listing of a secret of the whole machine on a server that runs no
+/// session.
+fn build_empty_session_listing() -> RemoteSessionListing {
+    RemoteSessionListing {
+        session_rows: Vec::new(),
+        has_whole_machine_grant: true,
+        unanswered_session_count: 0,
+    }
+}
+
 /// A link whose server side already answered `server_frame`, and whose own writes
 /// go into a kept buffer nobody reads.
 fn build_link_with_server_response(server_frame: &RemoteServerFrame) -> RemoteLink {
@@ -888,19 +993,25 @@ fn build_link_with_server_response(server_frame: &RemoteServerFrame) -> RemoteLi
 fn listed_rows_arrive_exactly_as_the_server_sent_them() {
     // The listing carries the name bytes the server sent, unfiltered.
     let session_id = SessionId::new();
-    let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Sessions {
-        session_rows: vec![RemoteSessionRow {
-            session_id,
-            session_name: "dev\x1b[2K".to_string(),
-        }],
-    });
+    let mut remote_link =
+        build_link_with_server_response(&RemoteServerFrame::Sessions(RemoteSessionListing {
+            session_rows: vec![RemoteSessionRow {
+                session_id,
+                session_name: "dev\x1b[2K".to_string(),
+            }],
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }));
 
     assert_eq!(
         list_remote_sessions(&mut remote_link).expect("the sessions frame is the answer"),
-        vec![RemoteSessionRow {
-            session_id,
-            session_name: "dev\x1b[2K".to_string(),
-        }]
+        RemoteSessionListing {
+            session_rows: vec![RemoteSessionRow {
+                session_id,
+                session_name: "dev\x1b[2K".to_string(),
+            }],
+            ..build_empty_session_listing()
+        }
     );
 }
 
@@ -913,25 +1024,34 @@ fn a_listing_keeps_the_order_the_server_holds_its_sessions_in() {
             session_name: session_name.to_string(),
         })
         .collect();
-    let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Sessions {
-        session_rows: session_rows.clone(),
-    });
+    let mut remote_link =
+        build_link_with_server_response(&RemoteServerFrame::Sessions(RemoteSessionListing {
+            session_rows: session_rows.clone(),
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }));
 
     assert_eq!(
         list_remote_sessions(&mut remote_link).expect("the sessions frame is the answer"),
-        session_rows
+        RemoteSessionListing {
+            session_rows,
+            ..build_empty_session_listing()
+        }
     );
 }
 
 #[test]
 fn a_server_holding_no_session_lists_nothing() {
-    let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Sessions {
-        session_rows: Vec::new(),
-    });
+    let mut remote_link =
+        build_link_with_server_response(&RemoteServerFrame::Sessions(RemoteSessionListing {
+            session_rows: Vec::new(),
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }));
 
     assert_eq!(
         list_remote_sessions(&mut remote_link).expect("an empty listing is an answer"),
-        Vec::<RemoteSessionRow>::new()
+        build_empty_session_listing()
     );
 }
 
@@ -955,6 +1075,7 @@ fn a_refused_listing_carries_the_sentence_the_server_sent() {
 fn a_welcome_where_a_listing_belongs_is_refused() {
     let mut remote_link = build_link_with_server_response(&RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
     });
 
     let refusal = list_remote_sessions(&mut remote_link).expect_err("a welcome is not a listing");
@@ -1144,7 +1265,7 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         },
         Reach::Reached {
             server_label: "desk".to_string(),
-            session_rows: Vec::new(),
+            remote_session_listing: build_empty_session_listing(),
         },
     ];
 
@@ -1156,7 +1277,7 @@ fn an_unchecked_server_takes_its_place_among_the_answers() {
         vec![
             Reach::Reached {
                 server_label: "desk".to_string(),
-                session_rows: Vec::new(),
+                remote_session_listing: build_empty_session_listing(),
             },
             Reach::Unchecked {
                 server_label: "work".to_string(),
@@ -1372,7 +1493,7 @@ fn a_refused_dial_loses_what_a_terminal_would_act_on() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -1389,7 +1510,7 @@ fn a_refusal_longer_than_the_cap_is_cut_to_it() {
         server_remote_protocol_versions: None,
     };
 
-    let refusal = validate_remote_server_answer("desk.local:7654", &server_frame)
+    let refusal = parse_remote_welcome("desk.local:7654", &server_frame)
         .expect_err("a refusal is not a welcome");
 
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
@@ -1485,12 +1606,147 @@ fn a_forwarded_refusal_carrying_the_not_answering_sentence_names_that_session() 
     };
     assert_eq!(
         detail,
-        "session quiet-lake did not answer on the server desk.local:7654"
+        "session quiet-lake did not answer on desk.local:7654"
+    );
+}
+
+/// What an Attach for the session name `quiet-lake` on `desk` ends with when the
+/// server answers `remote_session_listing` in a `SessionNotReached`.
+fn read_missing_session_error(remote_session_listing: RemoteSessionListing) -> DialError {
+    let mut frame_reader = build_frame_reader(serialize_server_frame(
+        &RemoteServerFrame::SessionNotReached(remote_session_listing),
+    ));
+    read_forwarded_hello_answer(
+        &mut frame_reader,
+        "desk",
+        &SessionSelector::SessionName(String::from("quiet-lake")),
+    )
+    .expect_err("the server runs no such session")
+}
+
+/// One listing row per name in `session_names`.
+fn build_named_session_rows(session_names: &[&str]) -> Vec<RemoteSessionRow> {
+    session_names
+        .iter()
+        .map(|session_name| RemoteSessionRow {
+            session_id: SessionId::new(),
+            session_name: (*session_name).to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn an_attach_to_a_session_that_does_not_run_names_the_server_and_its_sessions() {
+    let listed_error_by_listing = [
+        (
+            RemoteSessionListing {
+                session_rows: build_named_session_rows(&[
+                    "amber-fox",
+                    "blue\x1b[2K-owl",
+                    "red",
+                    "red",
+                ]),
+                ..build_empty_session_listing()
+            },
+            "desk runs no session quiet-lake; running sessions: amber-fox, blue[2K-owl, red",
+        ),
+        (
+            build_empty_session_listing(),
+            "desk runs no session quiet-lake, and no other session; run `koshi` on desk to start \
+             one, then `koshi join --remote desk` here to open it",
+        ),
+        (
+            RemoteSessionListing {
+                has_whole_machine_grant: false,
+                ..build_empty_session_listing()
+            },
+            "desk runs no session quiet-lake; this machine can open one session there, and it \
+             ended; for new access, run `koshi invite` on desk, then `koshi join --invite` here",
+        ),
+    ];
+
+    for (remote_session_listing, expected_detail) in listed_error_by_listing {
+        let dial_error = read_missing_session_error(remote_session_listing);
+        let DialError::Refused(CliError::RemoteSessionNotRunning { detail }) = dial_error else {
+            panic!("expected a session that does not run, got {dial_error:?}");
+        };
+        assert_eq!(detail, expected_detail);
+    }
+}
+
+#[test]
+fn an_attach_while_a_session_gives_no_answer_can_be_dialled_again() {
+    for (unanswered_session_count, expected_detail) in [
+        (
+            1,
+            "cannot tell whether desk runs session quiet-lake: 1 session there did not answer; \
+             try again in a moment",
+        ),
+        (
+            2,
+            "cannot tell whether desk runs session quiet-lake: 2 sessions there did not answer; \
+             try again in a moment",
+        ),
+    ] {
+        let dial_error = read_missing_session_error(RemoteSessionListing {
+            session_rows: build_named_session_rows(&["amber-fox"]),
+            unanswered_session_count,
+            ..build_empty_session_listing()
+        });
+        let DialError::Unreachable(CliError::Runtime { detail }) = dial_error else {
+            panic!("expected a dial that can succeed again, got {dial_error:?}");
+        };
+        assert_eq!(detail, expected_detail);
+    }
+}
+
+#[test]
+fn a_server_with_no_session_names_the_next_command() {
+    for (remote_session_listing, expected_message) in [
+        (
+            build_empty_session_listing(),
+            "desk runs no session; run `koshi` on desk to start one, then `koshi join --remote \
+             desk` here to open it",
+        ),
+        (
+            RemoteSessionListing {
+                has_whole_machine_grant: false,
+                ..build_empty_session_listing()
+            },
+            "desk runs no session; this machine can open one session there, and it ended; for new \
+             access, run `koshi invite` on desk, then `koshi join --invite` here",
+        ),
+        (
+            RemoteSessionListing {
+                unanswered_session_count: 1,
+                ..build_empty_session_listing()
+            },
+            "cannot tell whether desk runs a session: 1 session there did not answer; try again \
+             in a moment",
+        ),
+    ] {
+        assert_eq!(
+            build_no_session_error("desk", None, &remote_session_listing).to_string(),
+            expected_message
+        );
+    }
+}
+
+#[test]
+fn a_listing_note_counts_the_sessions_that_gave_no_answer() {
+    assert_eq!(format_unanswered_session_note("desk", 0), None);
+    assert_eq!(
+        format_unanswered_session_note("desk", 1).as_deref(),
+        Some("desk: 1 session did not answer, so it is not listed")
+    );
+    assert_eq!(
+        format_unanswered_session_note("desk", 3).as_deref(),
+        Some("desk: 3 sessions did not answer, so they are not listed")
     );
 }
 
 #[test]
-fn any_other_forwarded_refusal_reads_as_the_token_not_reaching_the_session() {
+fn any_other_forwarded_refusal_carries_the_sentence_of_the_server() {
     let mut frame_reader =
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Refused {
             message: remote_wire::REMOTE_REFUSED.to_string(),
@@ -1509,7 +1765,7 @@ fn any_other_forwarded_refusal_reads_as_the_token_not_reaching_the_session() {
     };
     assert_eq!(
         detail,
-        "the token saved for the server desk.local:7654 does not reach session quiet-lake"
+        "desk.local:7654 did not open session quiet-lake: this server did not admit the connection"
     );
 }
 
@@ -1552,6 +1808,7 @@ fn a_first_forwarded_frame_that_is_neither_a_refusal_nor_bridged_is_refused() {
     let mut frame_reader =
         build_frame_reader(serialize_server_frame(&RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         }));
 
     let forwarded_answer_result = read_forwarded_hello_answer(
@@ -1593,6 +1850,7 @@ fn a_link_that_ends_after_bridged_is_unreachable() {
 fn a_forwarded_answer_that_parses_as_neither_is_refused_naming_the_parse_error() {
     let welcome_frame = RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
     };
     let response_parse_error = serde_json::from_str::<IncomingResponse>(
         &serde_json::to_string(&welcome_frame).expect("a frame serializes"),
@@ -1880,6 +2138,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: None,
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
                     last_used_at: None,
+                    access_end: None,
                     pending_join: None,
                 },
                 SavedServer {
@@ -1890,6 +2149,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: Some("ab".repeat(32)),
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
                     last_used_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(30)),
+                    access_end: None,
                     pending_join: None,
                 },
                 SavedServer {
@@ -1900,6 +2160,7 @@ fn a_saved_name_with_the_shape_of_a_secret_or_a_refused_character_is_dropped_on_
                     certificate_fingerprint: Some("cd".repeat(32)),
                     added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(40),
                     last_used_at: None,
+                    access_end: None,
                     pending_join: None,
                 },
             ],
@@ -1966,6 +2227,7 @@ fn a_format_1_store_naming_a_server_with_a_secret_loads_with_the_name_dropped() 
             certificate_fingerprint: None,
             added_at: SystemTime::UNIX_EPOCH + Duration::from_secs(10),
             last_used_at: None,
+            access_end: None,
             pending_join: None,
         }],
         ..ServerStore::new()
@@ -2007,6 +2269,7 @@ fn build_transfer_session_selector() -> SessionSelector {
 fn build_current_welcome() -> RemoteServerFrame {
     RemoteServerFrame::Welcome {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
     }
 }
 
@@ -2028,6 +2291,7 @@ fn a_transfer_connection_reports_each_wait_then_opens_on_the_welcome_and_the_ses
             live_transfer_connection_count: 4,
         },
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |live_transfer_connection_count| reported_wait_counts.push(live_transfer_connection_count),
     )
@@ -2048,6 +2312,7 @@ fn a_transfer_ticket_no_live_attach_holds_is_refused_naming_the_ended_attach() {
             server_remote_protocol_versions: None,
         },
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2058,7 +2323,7 @@ fn a_transfer_ticket_no_live_attach_holds_is_refused_naming_the_ended_attach() {
     };
     assert_eq!(
         detail,
-        "the server desk.local:7654 did not admit the transfer connection: the attach that \
+        "desk did not admit the transfer connection: the attach that \
          holds its ticket has ended"
     );
 }
@@ -2075,6 +2340,7 @@ fn a_transfer_connection_refused_while_the_router_restarts_reads_as_restarting()
             server_remote_protocol_versions: None,
         },
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2099,6 +2365,7 @@ fn a_transfer_connection_whose_session_does_not_answer_after_the_welcome_names_t
         &mut frame_reader,
         build_current_welcome(),
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2107,10 +2374,7 @@ fn a_transfer_connection_whose_session_does_not_answer_after_the_welcome_names_t
     let DialError::Refused(CliError::Runtime { detail }) = refusal else {
         panic!("expected a refusal, got {refusal:?}");
     };
-    assert_eq!(
-        detail,
-        "session quiet-lake did not answer on the server desk.local:7654"
-    );
+    assert_eq!(detail, "session quiet-lake did not answer on desk");
 }
 
 #[test]
@@ -2127,6 +2391,7 @@ fn a_transfer_connection_whose_session_refuses_the_hello_carries_that_refusal() 
         &mut frame_reader,
         build_current_welcome(),
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2146,8 +2411,10 @@ fn a_transfer_connection_whose_welcome_names_a_version_this_build_does_not_speak
         &mut frame_reader,
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION + 1,
+            access_term: None,
         },
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2174,6 +2441,7 @@ fn a_transfer_connection_that_ends_after_the_welcome_is_unreachable() {
         &mut frame_reader,
         build_current_welcome(),
         "desk.local:7654",
+        "desk",
         &build_transfer_session_selector(),
         |_| panic!("no wait is reported"),
     )
@@ -2657,7 +2925,7 @@ fn another_certificate_at_every_address_is_refused_and_at_one_address_is_dialled
                             was installed again, run `koshi remote forget work` here and `koshi \
                             invite` there, then `koshi join --invite` here";
 
-    let DialError::Refused(CliError::IpcUnavailable { detail }) =
+    let DialError::Refused(CliError::ServerCertificateMismatch { detail }) =
         classify_dial_failure(build_two_address_failure(false), "work")
     else {
         panic!("another certificate at every address ends the dialling");
@@ -2948,4 +3216,193 @@ fn a_waiting_join_no_address_answers_fails_the_probe_and_changes_nothing() {
         "{failure_message}"
     );
     assert_eq!(store_changes, Vec::new());
+}
+
+/// What [`read_request_answer`] gives for a server that answered
+/// `server_frame`.
+fn read_scripted_request_answer(
+    server_frame: &RemoteServerFrame,
+) -> Result<RequestAnswerParts, DialError> {
+    let mut remote_link = build_link_with_server_response(server_frame);
+    read_request_answer(&mut remote_link.frame_reader, "desk")
+}
+
+fn build_refusal_frame(message: &str) -> RemoteServerFrame {
+    RemoteServerFrame::Refused {
+        message: message.to_string(),
+        remote_protocol_version: None,
+        server_remote_protocol_versions: None,
+    }
+}
+
+#[test]
+fn a_request_answer_gives_the_gap_notes_and_the_result_the_server_sent() {
+    let request_failure = RemoteRequestFailure {
+        exit_code: CliExitCode::SessionNotFound,
+        message: "session ghost is not running".to_string(),
+    };
+    let (gap_notes, request_result) =
+        read_scripted_request_answer(&RemoteServerFrame::RequestAnswer {
+            gap_notes: vec!["session s did not answer".to_string()],
+            request_result: Err(request_failure.clone()),
+        })
+        .expect("the server answered the request");
+    assert_eq!(gap_notes, ["session s did not answer"]);
+    assert_eq!(request_result, Err(request_failure));
+}
+
+/// A server that restarts ran nothing, so the request is sent again. Any other
+/// refusal ends the command, and a frame of another kind leaves open whether the
+/// request ran.
+#[test]
+fn a_frame_that_is_no_request_answer_says_whether_the_request_can_be_sent_again() {
+    let Err(DialError::Restarting(CliError::Runtime { detail })) =
+        read_scripted_request_answer(&build_refusal_frame(ROUTER_RESTARTING_MESSAGE))
+    else {
+        panic!("a restarting server is dialled again");
+    };
+    assert_eq!(detail, format!("desk: {ROUTER_RESTARTING_MESSAGE}"));
+
+    let Err(DialError::Refused(CliError::Runtime { detail })) =
+        read_scripted_request_answer(&build_refusal_frame("no\x1b[31m entry"))
+    else {
+        panic!("a refusal ends the command");
+    };
+    assert_eq!(
+        detail,
+        format!("desk: {}", sanitize_reported_text("no\x1b[31m entry"))
+    );
+
+    let Err(DialError::Refused(CliError::RemoteRequestUnanswered {
+        server_label,
+        detail,
+    })) = read_scripted_request_answer(&RemoteServerFrame::Welcome {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
+    })
+    else {
+        panic!("a second Welcome answers no request");
+    };
+    assert_eq!(
+        (server_label.as_str(), detail.as_str()),
+        ("desk", "it answered Welcome")
+    );
+
+    let (mut ended_link, _) = build_remote_link(Vec::new());
+    let Err(DialError::Refused(CliError::RemoteRequestUnanswered { detail, .. })) =
+        read_request_answer(&mut ended_link.frame_reader, "desk")
+    else {
+        panic!("a link that ended answers no request");
+    };
+    assert_eq!(detail, "ipc peer disconnected");
+}
+
+#[test]
+fn a_failure_message_keeps_its_first_eight_lines_with_their_control_characters_removed() {
+    let failure_message = (1..=9)
+        .map(|line_number| format!("line {line_number}\x1b[2J"))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let expected_message = (1..=8)
+        .map(|line_number| sanitize_reported_text(&format!("line {line_number}\x1b[2J")))
+        .collect::<Vec<String>>()
+        .join("\n");
+    let filtered_message = filter_failure_message(&failure_message);
+    assert_eq!(filtered_message, expected_message);
+    assert!(!filtered_message.contains('\x1b'));
+}
+
+/// A server controls every text in an answer. None of them reaches the terminal
+/// with an escape character in it.
+#[test]
+fn every_text_of_a_request_answer_is_filtered() {
+    let hostile_text = "a\x1b]0;title\x07b".to_string();
+    let filtered_text = sanitize_reported_text(&hostile_text);
+    let mut hostile_overview =
+        build_session_overview(&hostile_text, SessionId::new(), &[], &[], &[]);
+    assert_eq!(
+        filter_request_answer_text(RemoteRequestAnswer::SessionEnded(
+            SessionEndReport::Stopped {
+                kill_session_failure: hostile_text.clone(),
+                session_process_id: 5000,
+                stopped_process_count: 1,
+            }
+        )),
+        RemoteRequestAnswer::SessionEnded(SessionEndReport::Stopped {
+            kill_session_failure: filtered_text.clone(),
+            session_process_id: 5000,
+            stopped_process_count: 1,
+        })
+    );
+    let build_version_answer = |build_texts: [&str; 2]| {
+        let [version, detail] = build_texts.map(str::to_string);
+        RemoteRequestAnswer::ServerVersions(ServerVersionReport {
+            server_version_rows: [
+                ServerBuild::Running { version },
+                ServerBuild::Unreachable { detail },
+                ServerBuild::Unnamed,
+            ]
+            .map(|build| ServerVersionRow {
+                server_kind: ServerKind::Router,
+                session_id: None,
+                build,
+            })
+            .to_vec(),
+            unlisted_session_count: 0,
+            unread_path_count: 0,
+            gap_notes: Vec::new(),
+        })
+    };
+    assert_eq!(
+        filter_request_answer_text(build_version_answer([&hostile_text, &hostile_text])),
+        build_version_answer([&filtered_text, &filtered_text])
+    );
+    let build_sessions_answer =
+        |session_overview: &SessionOverview| RemoteRequestAnswer::Sessions {
+            session_overviews: vec![session_overview.clone()],
+            unasked_session_count: 1,
+            unread_path_count: 2,
+        };
+    let filtered_answer = filter_request_answer_text(build_sessions_answer(&hostile_overview));
+    crate::discovery::filter_session_overview_text(&mut hostile_overview);
+    assert_eq!(filtered_answer, build_sessions_answer(&hostile_overview));
+    assert!(!hostile_overview.session.session_name.contains('\x1b'));
+    let build_rejection = |help: String| CommandResult::Rejected {
+        command_id: CommandId::from_uuid(uuid::Uuid::nil()),
+        reason: RejectReason::TargetNotFound,
+        help: Some(help),
+    };
+    let RemoteRequestAnswer::CommandResult(CommandResult::Rejected {
+        help: Some(filtered_help),
+        ..
+    }) = filter_request_answer_text(RemoteRequestAnswer::CommandResult(build_rejection(
+        hostile_text,
+    )))
+    else {
+        panic!("a rejection stays a rejection");
+    };
+    assert!(!filtered_help.contains('\x1b'), "{filtered_help:?}");
+}
+
+/// A request that went out with the Hello and got no answer is not dialled
+/// again, and only a request that changes the server warns that it may have run.
+#[test]
+fn a_lost_request_is_refused_and_a_lost_read_says_only_that_no_answer_came() {
+    let DialError::Refused(request_error) = classify_dial_failure(
+        IpcError::RequestUnanswered {
+            request_failure: Box::new(IpcError::Disconnected),
+        },
+        "desk",
+    ) else {
+        panic!("a request that may have run is not sent again");
+    };
+    assert_eq!(
+        request_error.to_string(),
+        "IPC unavailable: desk gave no answer (ipc peer disconnected); the command may have run \
+         there, so check before you run it again"
+    );
+    assert_eq!(
+        build_lost_read_error(request_error).to_string(),
+        "IPC unavailable: desk gave no answer: ipc peer disconnected"
+    );
 }

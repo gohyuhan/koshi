@@ -35,20 +35,24 @@ fn an_address_of_no_interface_is_not_usable() {
 
 #[test]
 fn dropping_a_watch_on_another_thread_ends_its_notices() {
-    for address_text in ["192.0.2.78", "2001:db8::78", "::ffff:192.0.2.78"] {
+    for followed_addresses in [
+        FollowedAddresses::One(parse_ip_address("192.0.2.78")),
+        FollowedAddresses::One(parse_ip_address("2001:db8::78")),
+        FollowedAddresses::One(parse_ip_address("::ffff:192.0.2.78")),
+        FollowedAddresses::Every,
+    ] {
         let (notice_sender, notice_receiver) = mpsc::channel();
-        let address_watch =
-            AddressWatch::start(parse_ip_address(address_text), move |address_notice| {
-                let _ = notice_sender.send(address_notice);
-            })
-            .expect("start the watch");
+        let address_watch = AddressWatch::start(followed_addresses, move |address_notice| {
+            let _ = notice_sender.send(address_notice);
+        })
+        .expect("start the watch");
         std::thread::spawn(move || drop(address_watch))
             .join()
             .expect("the watch ends");
         let last_answer = loop {
             match notice_receiver.try_recv() {
                 Ok(AddressNotice::WatchEnded { watch_error }) => {
-                    panic!("the watch of {address_text} ended: {watch_error}")
+                    panic!("the watch of {followed_addresses:?} ended: {watch_error}")
                 }
                 Ok(_) => {}
                 Err(receive_error) => break receive_error,
@@ -57,7 +61,7 @@ fn dropping_a_watch_on_another_thread_ends_its_notices() {
         assert_eq!(
             last_answer,
             mpsc::TryRecvError::Disconnected,
-            "the watch of {address_text} still holds its callback"
+            "the watch of {followed_addresses:?} still holds its callback"
         );
     }
 }
@@ -99,9 +103,8 @@ mod unix_tests {
         let platform_watch = PlatformWatch::from_notice_sockets(
             vec![NoticeSocket {
                 socket,
-                is_address_change: |message_bytes, _| is_change_text(message_bytes),
+                is_address_change: Box::new(is_change_text),
             }],
-            parse_ip_address("192.0.2.77"),
             move |address_notice| {
                 let _ = notice_sender.send(address_notice);
             },
@@ -465,33 +468,21 @@ mod linux_tests {
 
 #[cfg(target_os = "macos")]
 mod macos_tests {
-    use super::*;
-
     use crate::address_watch::platform::{
-        is_kernel_event_address_change, is_route_message_address_change,
+        is_ipv4_event_address_change, is_route_message_address_change,
     };
 
-    /// One kernel event with the code `event_code` about `event_address`: the
-    /// event header, the interface `lo0`, then the address as the family of
-    /// `event_address` holds it.
-    fn build_kernel_event(event_code: u32, event_address: &str) -> Vec<u8> {
-        let (event_subclass, address_bytes) = match parse_ip_address(event_address) {
-            IpAddr::V4(ipv4_address) => (1u32, ipv4_address.octets().to_vec()),
-            IpAddr::V6(ipv6_address) => {
-                let mut socket_address_bytes = vec![28, 30, 0, 0, 0, 0, 0, 0];
-                socket_address_bytes.extend(ipv6_address.octets());
-                socket_address_bytes.extend([0; 4]);
-                (6, socket_address_bytes)
-            }
-        };
+    /// One IPv4 kernel event with the code `event_code` about `192.0.2.77`: the
+    /// event header, the interface `lo0`, then the address.
+    fn build_ipv4_event(event_code: u32) -> Vec<u8> {
         let mut event_bytes = Vec::new();
-        for header_field in [0, 1, 1, event_subclass, 5, event_code] {
+        for header_field in [0, 1, 1, 1, 5, event_code] {
             event_bytes.extend(header_field.to_ne_bytes());
         }
         event_bytes.extend(24u32.to_ne_bytes());
         event_bytes.extend(0u32.to_ne_bytes());
         event_bytes.extend(b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-        event_bytes.extend(address_bytes);
+        event_bytes.extend([192, 0, 2, 77]);
         event_bytes.resize(event_bytes.len() + 24, 0);
         let event_byte_count = u32::try_from(event_bytes.len()).expect("a short event");
         event_bytes[..4].copy_from_slice(&event_byte_count.to_ne_bytes());
@@ -499,35 +490,22 @@ mod macos_tests {
     }
 
     #[test]
-    fn every_event_counts_but_an_ipv4_port_in_use() {
-        for (event_code, followed_address, is_address_change) in [
-            (1, "192.0.2.77", true),
-            (1, "2001:db8::77", true),
-            (3, "192.0.2.77", true),
-            (3, "2001:db8::77", true),
-            (8, "192.0.2.77", false),
-            (8, "2001:db8::77", true),
-        ] {
+    fn every_ipv4_event_counts_but_a_port_in_use() {
+        for (event_code, is_address_change) in [(1, true), (3, true), (8, false)] {
             assert_eq!(
-                is_kernel_event_address_change(
-                    &build_kernel_event(event_code, followed_address),
-                    parse_ip_address(followed_address)
-                ),
+                is_ipv4_event_address_change(&build_ipv4_event(event_code)),
                 is_address_change,
-                "event {event_code} of {followed_address}"
+                "event {event_code}"
             );
         }
     }
 
     #[test]
     fn an_event_that_ends_before_its_code_counts() {
-        let whole_event = build_kernel_event(8, "192.0.2.77");
+        let whole_event = build_ipv4_event(8);
         for byte_count in [0, 20, 23] {
             assert!(
-                is_kernel_event_address_change(
-                    &whole_event[..byte_count],
-                    parse_ip_address("192.0.2.77")
-                ),
+                is_ipv4_event_address_change(&whole_event[..byte_count]),
                 "cut to {byte_count} bytes"
             );
         }
@@ -535,7 +513,6 @@ mod macos_tests {
 
     #[test]
     fn a_route_message_counts_for_a_new_address_alone() {
-        let followed_ip_address = parse_ip_address("2001:db8::77");
         for (message_type, is_address_change) in [
             (libc::RTM_NEWADDR, true),
             (libc::RTM_DELADDR, false),
@@ -543,17 +520,11 @@ mod macos_tests {
         ] {
             let message_type = u8::try_from(message_type).expect("a one-byte type");
             assert_eq!(
-                is_route_message_address_change(
-                    &[20, 0, 5, message_type, 0, 0],
-                    followed_ip_address
-                ),
+                is_route_message_address_change(&[20, 0, 5, message_type, 0, 0]),
                 is_address_change
             );
         }
-        assert!(!is_route_message_address_change(
-            &[20, 0, 5],
-            followed_ip_address
-        ));
+        assert!(!is_route_message_address_change(&[20, 0, 5]));
     }
 }
 
@@ -687,9 +658,9 @@ fn wait_for_notice(notice_receiver: &Receiver<(AddressNotice, bool)>, is_usable_
     }
 }
 
-/// Follow `watched_ip_address` while its address `ip_address` comes to the
+/// Follow `followed_addresses` while `ip_address`, one of them, comes to the
 /// loopback interface, goes, and comes again. A notice arrives for each change.
-fn check_watch_follows_loopback_address(watched_ip_address: IpAddr, ip_address: IpAddr) {
+fn check_watch_follows_loopback_address(followed_addresses: FollowedAddresses, ip_address: IpAddr) {
     let socket_address = SocketAddr::new(ip_address, 0);
     assert!(
         !is_address_usable(socket_address),
@@ -697,7 +668,7 @@ fn check_watch_follows_loopback_address(watched_ip_address: IpAddr, ip_address: 
     );
     let start_watch = || {
         let (notice_sender, notice_receiver) = mpsc::channel();
-        let address_watch = AddressWatch::start(watched_ip_address, move |address_notice| {
+        let address_watch = AddressWatch::start(followed_addresses, move |address_notice| {
             let _ = notice_sender.send((address_notice, is_address_usable(socket_address)));
         })
         .expect("start the watch");
@@ -711,17 +682,7 @@ fn check_watch_follows_loopback_address(watched_ip_address: IpAddr, ip_address: 
 
     let (_second_watch, second_notice_receiver) = start_watch();
     drop(loopback_address);
-    if cfg!(target_os = "linux") && ip_address.is_ipv4() {
-        // Linux reports a removed IPv4 address before a bind to it fails. The
-        // watch started after the address came, and gets no notice of another
-        // address: its first notice is the removal.
-        let (address_notice, _) = second_notice_receiver
-            .recv_timeout(NOTICE_WAIT_DURATION)
-            .expect("a notice comes for the removal");
-        assert_eq!(address_notice, AddressNotice::AddressesChanged);
-    } else {
-        wait_for_notice(&second_notice_receiver, false);
-    }
+    wait_for_notice(&second_notice_receiver, false);
     assert!(!is_address_usable(socket_address));
 
     let _loopback_address = LoopbackAddress::add(ip_address);
@@ -760,8 +721,12 @@ fn wait_until_usable(ip_address: IpAddr) {
 #[ignore = "adds 192.0.2.77 to the loopback interface: run it as root or administrator"]
 fn a_watch_follows_an_ipv4_address_that_comes_and_goes() {
     let ip_address = parse_ip_address("192.0.2.77");
-    for watched_address in ["192.0.2.77", "::ffff:192.0.2.77"] {
-        check_watch_follows_loopback_address(parse_ip_address(watched_address), ip_address);
+    for followed_addresses in [
+        FollowedAddresses::One(ip_address),
+        FollowedAddresses::One(parse_ip_address("::ffff:192.0.2.77")),
+        FollowedAddresses::Every,
+    ] {
+        check_watch_follows_loopback_address(followed_addresses, ip_address);
     }
 }
 
@@ -769,7 +734,9 @@ fn a_watch_follows_an_ipv4_address_that_comes_and_goes() {
 #[ignore = "adds 2001:db8::77 to the loopback interface: run it as root or administrator"]
 fn a_watch_follows_an_ipv6_address_that_comes_and_goes() {
     let ip_address = parse_ip_address("2001:db8::77");
-    check_watch_follows_loopback_address(ip_address, ip_address);
+    for followed_addresses in [FollowedAddresses::One(ip_address), FollowedAddresses::Every] {
+        check_watch_follows_loopback_address(followed_addresses, ip_address);
+    }
 }
 
 #[test]

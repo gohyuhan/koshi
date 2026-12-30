@@ -4,12 +4,21 @@
 //! One listing reads many entries per `getattrlistbulk` call. One name is read
 //! with `getattrlistat`, and one open entry with `fgetattrlist`. The three calls
 //! ask for the same attributes, and one parser reads their answers.
+//!
+//! `setattrlistat` and `fsetattrlist` set the times of an entry together with
+//! its birth time. The system gives an entry an earlier birth time when another
+//! call sets a modification time that is earlier than its birth time.
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::time::SystemTime;
 
+use koshi_ipc::file_service::{EntryTime, EntryTimes};
+
+use super::write::build_time_spec;
 use super::{birth_time_from_seconds_and_nanoseconds, UnixEntryStat, OWNER_ACCESS_BITS};
+use crate::session_folder::write_log::compute_unix_nanoseconds;
 
 #[cfg(test)]
 mod tests;
@@ -115,6 +124,124 @@ pub(super) fn stat_held_entry(entry_descriptor: libc::c_int) -> io::Result<UnixE
         return Err(io::Error::last_os_error());
     }
     parse_entry_attributes(&attribute_bytes)
+}
+
+/// The attributes of one call that sets times: the birth time, the modification
+/// time and, when it is asked for, the access time. The call reads the times in
+/// this order.
+struct TimeChange {
+    attribute_list: libc::attrlist,
+    time_specs: Vec<libc::timespec>,
+}
+
+/// The call that gives an entry `entry_times` and the birth time that
+/// `entry_stat` has. `None` when `entry_times` holds no modification time to set
+/// to a given value, and when the entry has no birth time.
+fn build_time_change(entry_stat: &UnixEntryStat, entry_times: EntryTimes) -> Option<TimeChange> {
+    let Some(EntryTime::UnixNanoseconds(modified_time_unix_ns)) = entry_times.modified_time else {
+        return None;
+    };
+    let (birth_seconds, birth_nanoseconds) = entry_stat.birth_time?;
+    let mut set_attributes = libc::ATTR_CMN_CRTIME | libc::ATTR_CMN_MODTIME;
+    let mut time_specs = vec![
+        libc::timespec {
+            tv_sec: birth_seconds,
+            tv_nsec: i64::from(birth_nanoseconds),
+        },
+        build_time_spec(modified_time_unix_ns),
+    ];
+    if let Some(accessed_time) = entry_times.accessed_time {
+        set_attributes |= libc::ATTR_CMN_ACCTIME;
+        time_specs.push(build_time_spec(match accessed_time {
+            EntryTime::Now => compute_unix_nanoseconds(SystemTime::now()),
+            EntryTime::UnixNanoseconds(accessed_time_unix_ns) => accessed_time_unix_ns,
+        }));
+    }
+    Some(TimeChange {
+        attribute_list: libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: set_attributes,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        },
+        time_specs,
+    })
+}
+
+/// Whether a call that set times succeeded. `false` for a file system that
+/// stores no birth time.
+///
+/// # Errors
+/// Every other error of the call.
+fn read_time_change_end(set_result: libc::c_int) -> io::Result<bool> {
+    if set_result == 0 {
+        return Ok(true);
+    }
+    let set_error = io::Error::last_os_error();
+    match set_error.raw_os_error() {
+        Some(libc::ENOTSUP | libc::EINVAL) => Ok(false),
+        _ => Err(set_error),
+    }
+}
+
+/// Give the entry that `entry_name_pointer` names in the open folder
+/// `entry_times`, and keep its birth time. A link is not followed. Returns
+/// `false`, with nothing changed, when `entry_times` holds no modification time
+/// to set to a given value, and when the file system stores no birth time.
+///
+/// # Errors
+/// The failed `getattrlistat` or `setattrlistat` call.
+pub(super) fn set_named_entry_times(
+    folder_descriptor: libc::c_int,
+    entry_name_pointer: *const libc::c_char,
+    entry_times: EntryTimes,
+) -> io::Result<bool> {
+    let entry_stat = stat_named_entry(folder_descriptor, entry_name_pointer)?;
+    let Some(mut time_change) = build_time_change(&entry_stat, entry_times) else {
+        return Ok(false);
+    };
+    // SAFETY: the folder is open, the name ends at a NUL, and both blocks are
+    // storage of the sizes given.
+    let set_result = unsafe {
+        libc::setattrlistat(
+            folder_descriptor,
+            entry_name_pointer,
+            (&raw mut time_change.attribute_list).cast(),
+            time_change.time_specs.as_mut_ptr().cast(),
+            size_of_val(time_change.time_specs.as_slice()),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    read_time_change_end(set_result)
+}
+
+/// [`set_named_entry_times`] for the entry that `entry_descriptor` holds.
+///
+/// # Errors
+/// The failed `fgetattrlist` or `fsetattrlist` call.
+pub(super) fn set_held_entry_times(
+    entry_descriptor: libc::c_int,
+    entry_times: EntryTimes,
+) -> io::Result<bool> {
+    let entry_stat = stat_held_entry(entry_descriptor)?;
+    let Some(mut time_change) = build_time_change(&entry_stat, entry_times) else {
+        return Ok(false);
+    };
+    // SAFETY: the entry is open, and both blocks are storage of the sizes
+    // given.
+    let set_result = unsafe {
+        libc::fsetattrlist(
+            entry_descriptor,
+            (&raw mut time_change.attribute_list).cast(),
+            time_change.time_specs.as_mut_ptr().cast(),
+            size_of_val(time_change.time_specs.as_slice()),
+            0,
+        )
+    };
+    read_time_change_end(set_result)
 }
 
 /// Parse the answer of a call that reads one entry.

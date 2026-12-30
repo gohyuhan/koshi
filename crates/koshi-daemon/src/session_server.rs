@@ -110,6 +110,7 @@ use koshi_link::router_client::RUNTIME_DIRECTORY_FLAG;
 
 #[cfg(unix)]
 use crate::process::{list_child_process_ids, wait_for_child_exit};
+use crate::router_watch::start_router_watch;
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
 #[cfg(unix)]
@@ -551,6 +552,14 @@ pub fn run_session_server(
             None
         }
     };
+    if let Err(watch_start_error) =
+        start_router_watch(runtime_directory, session_id, runtime_event_sender.clone())
+    {
+        tracing::warn!(
+            %watch_start_error,
+            "the router is not watched; this session does not start it again"
+        );
+    }
     #[cfg(unix)]
     let mut runtime_file_keeper = start_session_file_keeper(&session_start, &ipc_server);
 

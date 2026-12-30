@@ -4,6 +4,7 @@
 
 use super::*;
 use koshi_core::client::compute_client_number;
+use koshi_core::event::SEVERAL_CLIENTS_ATTACHED_HELP;
 use koshi_ipc::protocol::FiredAction;
 use std::num::NonZeroU64;
 
@@ -72,7 +73,9 @@ impl Server {
     /// session's sole client, whose focused pane is the source pane, else (an
     /// external command source, tab unviewed) the session's sole client; a
     /// session with several attached clients and no named target is rejected as
-    /// ambiguous, and one with no attached client at all is rejected. An
+    /// ambiguous. With no attached client at all, the pane is sized against the
+    /// session's [`last_pane_area`](Session::last_pane_area), and no client is
+    /// designated. An
     /// external command source naming a `--pane` or `--tab` and no client on a
     /// tab a client already views designates no client, and no client's focus
     /// moves. The designated
@@ -102,16 +105,16 @@ impl Server {
         command_source: &CommandSource,
         command_args: &NewPaneArgs,
     ) -> Result<CommandResult, Rejection> {
-        let (source_pane_id, tab_id, split_direction) = match command_args.placement {
+        let (source_pane_id, tab_reference, split_direction) = match &command_args.placement {
             NewPanePlacement::Split {
                 source_pane_id,
-                tab_id,
+                tab_reference,
                 direction,
-            } => (source_pane_id, tab_id, Some(direction)),
+            } => (*source_pane_id, tab_reference, Some(*direction)),
             NewPanePlacement::Stacked {
                 source_pane_id,
-                tab_id,
-            } => (source_pane_id, tab_id, None),
+                tab_reference,
+            } => (*source_pane_id, tab_reference, None),
             NewPanePlacement::Floating {
                 size,
                 top_left_cell,
@@ -121,16 +124,16 @@ impl Server {
                     command_id,
                     command_source,
                     command_args,
-                    size,
-                    top_left_cell,
-                    is_pinned,
+                    *size,
+                    *top_left_cell,
+                    *is_pinned,
                 );
             }
         };
         let acting_session = self.resolve_acting_session(command_source)?;
         let new_pane_target = self.resolve_new_pane_source(
             source_pane_id,
-            tab_id,
+            tab_reference.as_ref(),
             command_args.client_id,
             command_source,
             acting_session,
@@ -742,6 +745,7 @@ impl Server {
         self.command_started_at_by_pane_id.remove(&pane_id);
         self.last_operator_by_pane_id.remove(&pane_id);
         self.last_typist_client_id_by_pane_id.remove(&pane_id);
+        self.withdraw_clipboard_reads_of_pane(pane_id);
         self.notification_relay_windows_by_pane_id.remove(&pane_id);
         self.pane_animation_deadlines
             .set_pane_render_deadline(pane_id, None);
@@ -1495,6 +1499,26 @@ impl Server {
     ) -> Result<CommandResult, Rejection> {
         let tiled_placement_target = match &command_args.placement_target {
             PanePlacementTarget::Tiled(tiled_placement_target) => tiled_placement_target,
+            PanePlacementTarget::TabSide {
+                tab_reference,
+                direction,
+            } => {
+                let tiled_placement_target = self.resolve_tab_side(
+                    tab_reference.as_ref(),
+                    *direction,
+                    command_source,
+                    self.resolve_acting_session(command_source)?,
+                )?;
+                return self.apply_place_pane(
+                    command_id,
+                    command_source,
+                    &PlacePaneArgs {
+                        source_pane_id: command_args.source_pane_id,
+                        placement_target: PanePlacementTarget::Tiled(tiled_placement_target),
+                    },
+                    expected_placed_tab_layout,
+                );
+            }
             PanePlacementTarget::Floating { top_left_cell } => {
                 return self.apply_undock_pane(
                     command_id,
@@ -2920,7 +2944,9 @@ impl Server {
     /// every viewer and designates no one (the pane just appears, no view
     /// moves); an unviewed tab defaults to the session's sole client, and a
     /// session with several attached clients is
-    /// [`RejectReason::TargetAmbiguous`].
+    /// [`RejectReason::TargetAmbiguous`]. With no client attached at all, the
+    /// split is fit against the session's
+    /// [`last_pane_area`](Session::last_pane_area) and designates no one.
     ///
     /// Each contributing client contributes [`Client::get_pane_area`]; a client
     /// reporting [`PaneArea::Starving`] contributes nothing. With a
@@ -2932,9 +2958,7 @@ impl Server {
     ///
     /// `candidate_layout_tree` is the post-split tree fit is judged against. It
     /// must fit every contributing viewer's area. Fails
-    /// [`RejectReason::MinimumSize`] when it does not, and
-    /// [`RejectReason::InvalidState`] when the tab has no viewer and the
-    /// session has no attached client at all. A bystander client is never
+    /// [`RejectReason::MinimumSize`] when it does not. A bystander client is never
     /// switched to satisfy a command that named none.
     fn resolve_new_pane_tab_size(
         session: &Session,
@@ -3043,13 +3067,30 @@ impl Server {
             if let Some(focus_client_id) = focus_client_id {
                 return Err(build_no_room_rejection(&[(focus_client_id, None)]));
             }
-            // Unviewed and no designated client: default to the session's
-            // sole client; reject when there are several (name one) or none.
-            let sole_client = Self::resolve_sole_attached_client(
-                session,
-                "to view the new pane's tab",
-                "the new pane",
-            )?;
+            // Unviewed and no designated client: with no client attached, fit
+            // the last pane area; else default to the session's sole client,
+            // and reject when there are several (name one).
+            let mut attached_clients = session.clients.list_attached_clients();
+            let sole_client = attached_clients.next();
+            if attached_clients.next().is_some() {
+                return Err(Rejection::from_reason_and_help(
+                    RejectReason::TargetAmbiguous,
+                    SEVERAL_CLIENTS_ATTACHED_HELP,
+                ));
+            }
+            let Some(sole_client) = sole_client else {
+                let last_pane_area = session.last_pane_area;
+                if !can_fit_candidate_layout(last_pane_area) {
+                    return Err(Rejection::from_reason_and_help(
+                        RejectReason::MinimumSize,
+                        &format!(
+                            "not enough space for a new pane at the last size of the session ({}x{})",
+                            last_pane_area.column_count, last_pane_area.row_count
+                        ),
+                    ));
+                }
+                return Ok((last_pane_area, None));
+            };
             let Some(sole_client_area) = sole_client.get_pane_area() else {
                 return Err(build_no_room_rejection(&[(
                     sole_client.get_client_id(),

@@ -512,6 +512,7 @@ fn a_question_with_no_number_is_about_no_pane_and_survives_a_serde_round_trip() 
 fn every_waiting_edit_question_is_about_no_pane_and_survives_a_serde_round_trip() {
     for waiting_edit_question in [
         WaitingEditQuestion::SendEdit,
+        WaitingEditQuestion::SendDeletion,
         WaitingEditQuestion::ReplaceChangedFile {
             server_reference: "desk".to_string(),
             copy_file_name: "report (laptop).pdf".to_string(),

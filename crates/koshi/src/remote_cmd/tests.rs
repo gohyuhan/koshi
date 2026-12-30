@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::remote_servers::{PendingInvite, PendingJoin, SavedServer, ServerAddresses};
+use koshi_ipc::remote_servers::{
+    AccessEnd, PendingInvite, PendingJoin, SavedServer, ServerAddresses,
+};
 
 use crate::cli::{Cli, CliCommand, OutputFormat};
 
@@ -44,6 +46,7 @@ fn build_two_saved_server_records() -> Vec<SavedServer> {
             certificate_fingerprint: Some("aa".repeat(32)),
             added_at: build_test_system_time_at_seconds(10),
             last_used_at: Some(build_test_system_time_at_seconds(20)),
+            access_end: Some(AccessEnd::At(build_test_system_time_at_seconds(3_620))),
             pending_join: None,
         },
         SavedServer {
@@ -54,6 +57,7 @@ fn build_two_saved_server_records() -> Vec<SavedServer> {
             certificate_fingerprint: Some("bb".repeat(32)),
             added_at: build_test_system_time_at_seconds(30),
             last_used_at: None,
+            access_end: None,
             pending_join: None,
         },
     ]
@@ -101,9 +105,9 @@ fn a_listing_renders_one_table_row_per_saved_server_with_an_absent_value_as_a_da
     assert_eq!(
         output::render_remote_list(&build_two_saved_server_records(), OutputFormat::Table),
         format!(
-            "name  addresses          fingerprint{}  last_used\n\
-             work  laptop.local:7654  sha256:{}  1970-01-01T00:00:20Z\n\
-             -     192.0.2.4:7654     sha256:{}  -\n",
+            "name  addresses          fingerprint{}  last_used             access_ends\n\
+             work  laptop.local:7654  sha256:{}  1970-01-01T00:00:20Z  1970-01-01T01:00:20Z\n\
+             -     192.0.2.4:7654     sha256:{}  -                     -\n",
             " ".repeat("sha256:".len() + 64 - "fingerprint".len()),
             "aa".repeat(32),
             "bb".repeat(32)
@@ -124,6 +128,7 @@ fn a_listing_renders_every_saved_server_as_json_with_the_time_the_table_prints()
     ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": "1970-01-01T00:00:20Z",
+    "access_ends_at": "1970-01-01T01:00:20Z",
     "is_join_pending": false
   }},
   {{
@@ -133,6 +138,7 @@ fn a_listing_renders_every_saved_server_as_json_with_the_time_the_table_prints()
     ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": false
   }}
 ]
@@ -148,12 +154,13 @@ fn a_listing_renders_every_address_of_a_server_in_the_order_the_user_gave() {
     let mut saved_server = build_two_saved_server_records().remove(0);
     saved_server.server_addresses = build_two_server_addresses();
     saved_server.last_reached_address = Some("100.101.102.103:7654".to_string());
+    saved_server.access_end = Some(AccessEnd::Never);
 
     assert_eq!(
         output::render_remote_list(std::slice::from_ref(&saved_server), OutputFormat::Table),
         format!(
-            "name  addresses                                fingerprint{}  last_used\n\
-             work  laptop.local:7654, 100.101.102.103:7654  sha256:{}  1970-01-01T00:00:20Z\n",
+            "name  addresses                                fingerprint{}  last_used             access_ends\n\
+             work  laptop.local:7654, 100.101.102.103:7654  sha256:{}  1970-01-01T00:00:20Z  never\n",
             " ".repeat("sha256:".len() + 64 - "fingerprint".len()),
             "aa".repeat(32),
         )
@@ -170,6 +177,7 @@ fn a_listing_renders_every_address_of_a_server_in_the_order_the_user_gave() {
     ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": "1970-01-01T00:00:20Z",
+    "access_ends_at": "never",
     "is_join_pending": false
   }}
 ]
@@ -183,6 +191,7 @@ fn a_listing_renders_every_address_of_a_server_in_the_order_the_user_gave() {
 fn a_listing_says_which_server_has_not_answered_the_join() {
     let mut waiting_server = build_two_saved_server_records().remove(0);
     waiting_server.last_used_at = None;
+    waiting_server.access_end = None;
     waiting_server.pending_join = Some(PendingJoin {
         newest_invite: PendingInvite {
             invite_secret: ConnectionToken::from_secret("c0de"),
@@ -195,8 +204,8 @@ fn a_listing_says_which_server_has_not_answered_the_join() {
     assert_eq!(
         output::render_remote_list(std::slice::from_ref(&waiting_server), OutputFormat::Table),
         format!(
-            "name  addresses          fingerprint{}  last_used\n\
-             work  laptop.local:7654  sha256:{}  join not finished\n",
+            "name  addresses          fingerprint{}  last_used          access_ends\n\
+             work  laptop.local:7654  sha256:{}  join not finished  -\n",
             " ".repeat("sha256:".len() + 64 - "fingerprint".len()),
             "aa".repeat(32),
         )
@@ -212,6 +221,7 @@ fn a_listing_says_which_server_has_not_answered_the_join() {
     ],
     "certificate_fingerprint": "sha256:{}",
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": true
   }}
 ]
@@ -253,7 +263,7 @@ fn a_listing_never_prints_a_saved_secret_in_either_format() {
 fn an_empty_listing_is_the_header_row_alone_and_an_empty_json_array() {
     assert_eq!(
         output::render_remote_list(&[], OutputFormat::Table),
-        "name  addresses  fingerprint  last_used\n"
+        "name  addresses  fingerprint  last_used  access_ends\n"
     );
     assert_eq!(output::render_remote_list(&[], OutputFormat::Json), "[]\n");
 }
@@ -348,6 +358,7 @@ fn a_word_naming_one_server_and_addressing_another_is_refused_as_ambiguous() {
             certificate_fingerprint: Some("aa".repeat(32)),
             added_at: build_test_system_time_at_seconds(10),
             last_used_at: None,
+            access_end: None,
             pending_join: None,
         },
         SavedServer {
@@ -358,6 +369,7 @@ fn a_word_naming_one_server_and_addressing_another_is_refused_as_ambiguous() {
             certificate_fingerprint: Some("bb".repeat(32)),
             added_at: build_test_system_time_at_seconds(20),
             last_used_at: None,
+            access_end: None,
             pending_join: None,
         },
     ]);
@@ -564,6 +576,7 @@ fn build_new_saved_server_record() -> SavedServer {
         certificate_fingerprint: Some("cc".repeat(32)),
         added_at: build_test_system_time_at_seconds(40),
         last_used_at: None,
+        access_end: None,
         pending_join: None,
     }
 }

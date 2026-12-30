@@ -30,9 +30,10 @@ use koshi_core::{
     ids::{ClientId, CommandId, PaneId, SessionId, TabId},
     key::KeyInput,
     mouse::MouseInput,
-    notification::NotificationQueue,
+    notification::{NotificationQueue, NotificationSeverity},
 };
 use koshi_ipc::layout::SessionLayout;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
     ClientActionRefusal, ConnectionToken, FiredAction, IpcResult, PaintedInputView, ViewerConsent,
@@ -138,6 +139,17 @@ pub enum RuntimeEvent {
         /// file order.
         new_config_warnings: Vec<String>,
     },
+    /// Post one notification from koshi in the session `session_id`, as
+    /// [`Server::post_session_notification`](crate::server::Server::post_session_notification)
+    /// states.
+    PostSessionNotification {
+        /// The session whose clients see the notification.
+        session_id: SessionId,
+        /// How serious the notification is.
+        severity: NotificationSeverity,
+        /// What the notification says.
+        text: String,
+    },
     /// A request to stop the event loop and shut the process down. Produced
     /// when reading a client's outer terminal fails, which is that terminal
     /// reaching end of stream. An explicit quit travels through
@@ -154,6 +166,30 @@ pub enum RuntimeEvent {
         client_id: ClientId,
         /// The complete key event the client's terminal reported.
         key_input: KeyInput,
+    },
+    /// One input that an attached client's connection brought: a
+    /// `ClientKeyboard`, `ClientPaste` or `ClientMouse` of that client, or an
+    /// `Ipc` command its key or mouse built. The server handles
+    /// `input_event` when it takes the input (`Server::take_client_input`), and
+    /// drops it otherwise.
+    ClientInput {
+        /// The client whose connection brought the input.
+        client_id: ClientId,
+        /// The number of the request that carried the input.
+        request_id: u64,
+        /// When the person typed the input, on this machine's uptime clock, or
+        /// `None` when the request names no time.
+        typed_at: Option<MachineUptime>,
+        /// The input.
+        input_event: Box<RuntimeEvent>,
+    },
+    /// An attached client answered a refusal of its input: its connection sent
+    /// `AcceptInputAfterRefusal`.
+    ClientAcceptedInputRefusal {
+        /// The client that answered.
+        client_id: ClientId,
+        /// The refusal count the client read.
+        input_refusal_count: u64,
     },
     /// The keyboard events an attached client sent for the pane it is typing
     /// into, from one read of its terminal: its keymap bound nothing to each
@@ -270,7 +306,7 @@ pub enum RuntimeEvent {
     },
     /// A `koshi download` connection offers files to one attached terminal
     /// ([`IpcRequestKind::OfferDownload`](koshi_ipc::protocol::IpcRequestKind::OfferDownload)).
-    /// The dispatcher answers into the request's `response_sender`
+    /// The dispatcher answers into its `caller`
     /// (`Server::offer_download`).
     IpcOfferDownload {
         /// The offer, with where its answer and updates go.
@@ -332,7 +368,7 @@ pub enum RuntimeEvent {
     /// A `koshi forward` command asks the receiving terminal of one
     /// pane to start a forward
     /// ([`IpcRequestKind::StartForward`](koshi_ipc::protocol::IpcRequestKind::StartForward)).
-    /// The dispatcher answers into the request's `response_sender`
+    /// The dispatcher answers into its `caller`
     /// (`Server::start_forward_on_receiving_client`).
     IpcForwardStart {
         /// The pane the forward is started for.
@@ -343,8 +379,8 @@ pub enum RuntimeEvent {
         listen_end: koshi_ipc::forward_stream::ForwardListenEnd,
         /// The end a connection through the forward connects to.
         connect_end: koshi_ipc::forward_stream::ForwardConnectEnd,
-        /// Where the dispatcher sends the answer.
-        response_sender: Sender<IpcResult>,
+        /// The pane command that waits for the answer.
+        caller: ViewerRequestCaller,
     },
     /// An attached client's answer to the forward start numbered
     /// `forward_start_request_id`
@@ -359,7 +395,7 @@ pub enum RuntimeEvent {
     },
     /// A pane command asks the receiving terminal of one pane to open viewer
     /// targets (`IpcRequestKind::OpenOnViewer`). The dispatcher answers into
-    /// the request's `response_sender`.
+    /// the request's `caller`.
     IpcOpenOnViewer {
         /// The origin of the connection that sent the request.
         caller_origin: ClientOrigin,
@@ -371,8 +407,8 @@ pub enum RuntimeEvent {
         targets: Vec<koshi_ipc::protocol::ViewerOpenTarget>,
         /// How the viewer opens them.
         options: koshi_ipc::protocol::ViewerOpenOptions,
-        /// Where the dispatcher sends the answer.
-        response_sender: Sender<IpcResult>,
+        /// The pane command that waits for the answer.
+        caller: ViewerRequestCaller,
     },
     /// An attached client's answer to the open request numbered
     /// `open_on_viewer_request_id`.
@@ -386,7 +422,7 @@ pub enum RuntimeEvent {
     },
     /// A pane command asks the receiving terminal of one pane to read its
     /// clipboard (`IpcRequestKind::ClipboardRead`). The dispatcher answers into
-    /// the request's `response_sender`.
+    /// the request's `caller`.
     IpcClipboardRead {
         /// The origin of the connection that sent the request.
         caller_origin: ClientOrigin,
@@ -399,8 +435,15 @@ pub enum RuntimeEvent {
         /// Whether the caller is a clipboard read stand-in that prints the
         /// kept text when the receiving terminal refuses or cannot receive.
         is_read_stand_in: bool,
-        /// Where the dispatcher sends the answer.
-        response_sender: Sender<IpcResult>,
+        /// The pane command that waits for the answer.
+        caller: ViewerRequestCaller,
+    },
+    /// The caller of a forward start, a viewer open or a clipboard read closed
+    /// its connection: the request it made waits for no answer.
+    IpcViewerRequestCallerLeft {
+        /// The number the session's IPC server filed the caller's connection
+        /// under.
+        connection_number: u64,
     },
     /// An attached client's answer to the clipboard read numbered
     /// `clipboard_read_request_id`.
@@ -773,6 +816,8 @@ impl RuntimeEvent {
             | RuntimeEvent::CellSize { client_id, .. }
             | RuntimeEvent::ClientDetached { client_id, .. }
             | RuntimeEvent::ClientAttachAnswerReceived { client_id }
+            | RuntimeEvent::ClientInput { client_id, .. }
+            | RuntimeEvent::ClientAcceptedInputRefusal { client_id, .. }
             | RuntimeEvent::KeyInput { client_id, .. }
             | RuntimeEvent::ClientKeyboard { client_id, .. }
             | RuntimeEvent::ClientMouse { client_id, .. }
@@ -804,10 +849,12 @@ impl RuntimeEvent {
             RuntimeEvent::PtyReadable { .. }
             | RuntimeEvent::Quit
             | RuntimeEvent::AppConfigFileRead { .. }
+            | RuntimeEvent::PostSessionNotification { .. }
             | RuntimeEvent::IpcClientAction { .. }
             | RuntimeEvent::IpcForwardStart { .. }
             | RuntimeEvent::IpcOpenOnViewer { .. }
             | RuntimeEvent::IpcClipboardRead { .. }
+            | RuntimeEvent::IpcViewerRequestCallerLeft { .. }
             | RuntimeEvent::PaneLinkFileCheckFinished { .. }
             | RuntimeEvent::IpcListPaneListeningPorts { .. }
             | RuntimeEvent::IpcOfferDownload { .. }
@@ -834,6 +881,16 @@ impl RuntimeEvent {
             | RuntimeEvent::ViewerSocketRelayWriterFinished { .. } => None,
         }
     }
+}
+
+/// The pane command that made a forward start, a viewer open or a clipboard
+/// read, and waits for its answer.
+#[derive(Debug, Clone)]
+pub struct ViewerRequestCaller {
+    /// The number the session's IPC server filed the caller's connection under.
+    pub connection_number: u64,
+    /// Where the dispatcher sends the answer.
+    pub response_sender: Sender<IpcResult>,
 }
 
 /// What the dispatcher minted for one [`RuntimeEvent::IpcAttach`]: the client
@@ -871,6 +928,9 @@ pub struct AttachAccepted {
     /// The pane region the session holds for this client, exactly as the
     /// attach reported it.
     pub pane_area: Option<PaneArea>,
+    /// The `request_id` of the last input the session took from the client
+    /// record this attach took back, or `None` when it took back none.
+    pub last_taken_request_id: Option<u64>,
 }
 
 /// How a client's event stream ends: the last frame that client's writing

@@ -116,7 +116,9 @@ jobs:
       # that step built.
       - name: Test as a second user
         if: runner.os != 'Windows'
-        run: sudo -E env "PATH=$PATH" cargo test -p koshi --test other_user_access --all-features --locked
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p koshi --test other_user_access --all-features --locked
+          sudo -E env "PATH=$PATH" cargo test -p koshi-ipc --lib --all-features --locked another_account
 
       # The full-disk write test needs a small volume and root (admin on
       # Windows, where the runner already runs elevated). On Windows the

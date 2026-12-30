@@ -15,7 +15,7 @@
 //! | [`resolve_uploads_directory`] | `~/.local/state/koshi/uploads` | `~/Library/Application Support/koshi/uploads` | `%LOCALAPPDATA%\koshi\data\uploads` |
 //! | [`resolve_runtime_directory`] | `/tmp/koshi-<uid>` | `/tmp/koshi-<uid>` | `<data_directory>\run` |
 //! | `resolve_shared_sessions_directory` | `/tmp/koshi` | `/tmp/koshi` | none |
-//! | [`resolve_download_directory`] | `XDG_DOWNLOAD_DIR`, or none | `~/Downloads` | `FOLDERID_Downloads` |
+//! | [`resolve_download_directory`] | `XDG_DOWNLOAD_DIR`, or `~/Downloads` | `~/Downloads` | `FOLDERID_Downloads` |
 //! | [`resolve_previous_release_runtime_directories`] | `$XDG_RUNTIME_DIR/koshi` or `/run/user/<uid>/koshi`, `~/.local/share/koshi/run` | `~/Library/Application Support/koshi/run` | `%APPDATA%\koshi\data\run` |
 //!
 //! The [`directories`] crate resolves [`resolve_config_directory`], [`resolve_data_directory`], and
@@ -31,7 +31,8 @@
 //! Windows, the matching variable must hold an absolute path, or the `%APPDATA%` and
 //! `%LOCALAPPDATA%` known folders must resolve.
 //!
-//! Resolvers do not inspect the filesystem or create directories. Startup uses
+//! Resolvers do not inspect the filesystem or create directories, except that
+//! `resolve_session_folders_directory` resolves the symbolic links of `~/koshi`. Startup uses
 //! [`ensure_private_directory`] to create the directories it needs, and on Linux and macOS
 //! `ensure_shared_base` and `ensure_shared_user_directory`.
 
@@ -427,13 +428,45 @@ pub fn ensure_private_directory(directory_path: &Path) -> io::Result<()> {
 
 /// The download folder of the OS: `$HOME/Downloads` on macOS, the
 /// `XDG_DOWNLOAD_DIR` of `user-dirs.dirs` on Linux, and the known folder
-/// `FOLDERID_Downloads` on Windows. `None` when the OS names none, such as a
-/// Linux account with no `XDG_DOWNLOAD_DIR`.
+/// `FOLDERID_Downloads` on Windows. An account with none of these, such as a
+/// Linux account with no `user-dirs.dirs`, gets `Downloads` in its home folder.
+/// The folder may be missing. `None` for an account with no home folder.
 #[must_use]
 pub fn resolve_download_directory() -> Option<PathBuf> {
-    directories::UserDirs::new()?
-        .download_dir()
-        .map(Path::to_path_buf)
+    let user_directories = directories::UserDirs::new()?;
+    match user_directories.download_dir() {
+        Some(download_directory) => Some(download_directory.to_path_buf()),
+        None => Some(user_directories.home_dir().join("Downloads")),
+    }
+}
+
+/// The folder that holds every session folder mount: `~/koshi`, with each
+/// symbolic link in its path resolved, as the mount table of the system names
+/// it. Example: with `/home` a link to `/var/home`, the home folder
+/// `/home/user` gives `/var/home/user/koshi`. The folder may be missing.
+///
+/// # Errors
+/// `HOME is not set`, or a sentence that names the folder that cannot be read.
+#[cfg(unix)]
+pub fn resolve_session_folders_directory() -> Result<PathBuf, String> {
+    let home_directory = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set".to_string())?;
+    let session_folders_directory = home_directory.join("koshi");
+    match std::fs::canonicalize(&session_folders_directory) {
+        Ok(real_directory) => Ok(real_directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::canonicalize(&home_directory)
+                .map(|real_home_directory| real_home_directory.join("koshi"))
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        format!(
+            "the folder {} could not be read: {error}",
+            session_folders_directory.display()
+        )
+    })
 }
 
 /// Moves the file or folder at `source_path` to `destination_path` in one

@@ -294,7 +294,7 @@ pub struct ClientConfig {
     pub should_stay_in_pane_placement_mode_after_placement: bool,
     /// Whether a viewer whose link to a session on another machine drops dials
     /// that machine again by itself. While it dials, the viewer draws
-    /// `RECONNECTING` on its tab strip and keeps trying for up to 120 seconds,
+    /// `RECONNECTING` on its tab strip and keeps trying until the user quits,
     /// and joining again puts back the tab, the focused and zoomed pane of each
     /// tab, and the scroll offset of each pane. `false` ends the viewer on a
     /// dropped link, with the message that names how to attach again by hand. A
@@ -391,6 +391,49 @@ pub fn is_viewer_socket_variable_name(name: &str) -> bool {
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
+/// Whether `target_text` names one TCP port as `<host>:<port>`, in the form
+/// [`format_forward_target`] writes: a host of lowercase printable ASCII with
+/// no space, an IPv6 address in brackets, and a port from 1 to 65535 with no
+/// leading zero.
+///
+/// Example: `localhost:3000` and `[::1]:3000` do. `localhost`, `::1:3000`,
+/// `Desk:80` and `localhost:0` do not.
+#[must_use]
+pub fn is_forward_target(target_text: &str) -> bool {
+    let Some((host_text, port_text)) = target_text.rsplit_once(':') else {
+        return false;
+    };
+    let host = host_text
+        .strip_prefix('[')
+        .and_then(|unbracketed_text| unbracketed_text.strip_suffix(']'))
+        .unwrap_or(host_text);
+    port_text
+        .parse::<u16>()
+        .is_ok_and(|port| format_forward_target(host, port).as_deref() == Some(target_text))
+}
+
+/// `host` and `port` as `<host>:<port>`, with the host in lowercase and an
+/// IPv6 address in brackets. `None` for port 0, for an empty host, and for a
+/// host with a character that is not printable ASCII or is a space, `[` or
+/// `]`.
+///
+/// Example: `Desk.lan` and `80` give `desk.lan:80`, and `::1` and `3000` give
+/// `[::1]:3000`.
+#[must_use]
+pub fn format_forward_target(host: &str, port: u16) -> Option<String> {
+    let is_host_printable = host
+        .bytes()
+        .all(|host_byte| host_byte.is_ascii_graphic() && !matches!(host_byte, b'[' | b']'));
+    if port == 0 || host.is_empty() || !is_host_printable {
+        return None;
+    }
+    let lowercase_host = host.to_ascii_lowercase();
+    if lowercase_host.contains(':') {
+        return Some(format!("[{lowercase_host}]:{port}"));
+    }
+    Some(format!("{lowercase_host}:{port}"))
+}
+
 /// The viewer's keys of one `remote-server "<server>"` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteServerConfig {
@@ -404,6 +447,10 @@ pub struct RemoteServerConfig {
     /// forwarded to this machine by itself: the `auto-forward-ports` key.
     /// It acts only with `can_server_act_on_viewer`. `false` by default.
     pub should_auto_forward_ports: bool,
+    /// Whether a copy that a program in a pane of that server makes reaches
+    /// this terminal's clipboard: the `allow-clipboard-writes` key. `true`
+    /// by default, whatever `can_server_act_on_viewer` holds.
+    pub can_server_write_clipboard: bool,
     /// Minutes without an attached terminal before the session folder
     /// unmounts: the `session-folder-idle-minutes` key, from
     /// [`LOWEST_SESSION_FOLDER_IDLE_MINUTES`] to
@@ -413,6 +460,11 @@ pub struct RemoteServerConfig {
     /// The environment variables this server may share a viewer socket for:
     /// the `share-sockets` key. Empty by default.
     pub share_sockets: Vec<String>,
+    /// The TCP ports that a forward started in a pane of this server may
+    /// connect to from this machine with no question: the
+    /// `allow-forward-targets` key, each as `<host>:<port>`
+    /// ([`is_forward_target`]). Empty by default.
+    pub allowed_forward_targets: Vec<String>,
 }
 
 impl RemoteServerConfig {
@@ -424,8 +476,10 @@ impl RemoteServerConfig {
             server_reference: server_reference.to_string(),
             can_server_act_on_viewer: None,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             session_folder_idle_minutes: DEFAULT_SESSION_FOLDER_IDLE_MINUTES,
             share_sockets: Vec::new(),
+            allowed_forward_targets: Vec::new(),
         }
     }
 }
@@ -709,7 +763,8 @@ pub struct ModeBindings {
 /// mode, the floating pane move actions in the `floating-pane-move` mode, the
 /// tray actions in the `floating-pane-tray` mode, the notification center
 /// actions in the `notification-center` mode, the file upload card actions in
-/// the `file-upload-question` and `file-upload-progress` modes, and the
+/// the `file-upload-question` and `file-upload-progress` modes, the
+/// send-Enter question actions in the `send-enter-question` mode, and the
 /// keybinding hint popup actions in the `keybinding-hint-popup` mode. Every mode binds `<A-/>` to
 /// `core:toggle-keybinding-hint-popup`.
 ///
@@ -1228,6 +1283,25 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
     .into_iter()
     .collect();
 
+    // The send-Enter question takes Ctrl+y to send and Esc to cancel. Every
+    // other key ends the question and acts in the base mode.
+    let send_enter_question_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<C-y>"),
+            build_bound_action("send-enter"),
+        ),
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("cancel-enter"),
+        ),
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
     // The keybinding hint popup holds the keys that scroll and close it. Every
     // other key only closes the popup, and no pane gets it.
     let keybinding_hint_popup_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
@@ -1320,6 +1394,13 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             ModeName::from_text(LockMode::FileUploadProgress.get_keymap_name()),
             ModeBindings {
                 bound_action_by_key_sequence: file_upload_progress_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::SendEnterQuestion.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: send_enter_question_mode_bindings,
                 removed_key_sequences: BTreeSet::new(),
             },
         ),

@@ -70,7 +70,7 @@ use koshi_core::{
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty};
 
 #[cfg(unix)]
-use crate::env::build_environment_overlay;
+use crate::env::{build_environment_overlay, list_removed_variable_names};
 use crate::{
     backend::state::{
         CarriedPtyPane, PtyBackend, PtySink, MAX_QUEUED_PANE_INPUT_BYTE_COUNT, UNOBSERVED_EXIT,
@@ -2384,11 +2384,15 @@ impl PtyBackend for PortablePtyBackend {
             //    `OsString`, and non-UTF-8 vars survive intact.
             //    `build_environment_overlay` returns only koshi's overlay
             //    (terminal identity + shell bootstrap + the spawn
-            //    specification's environment variables). A variable in the
-            //    spawn specification's removals is taken out of the inherited
-            //    environment; each overlay key replaces any remaining value.
-            for removed_environment_variable_name in &spawn_spec.environment_variable_removals {
-                command_builder.env_remove(removed_environment_variable_name);
+            //    specification's environment variables). Each variable that
+            //    `list_removed_variable_names` gives is taken out of the
+            //    inherited environment; each overlay key replaces any remaining
+            //    value.
+            let inherited_terminal_program = std::env::var_os("TERM_PROGRAM");
+            for removed_variable_name in
+                list_removed_variable_names(&spawn_spec, inherited_terminal_program.as_deref())
+            {
+                command_builder.env_remove(removed_variable_name);
             }
             for (environment_variable_name, environment_variable_value) in
                 build_environment_overlay(&spawn_spec)

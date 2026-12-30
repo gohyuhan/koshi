@@ -184,7 +184,7 @@ fn a_terminal_with_no_ticket_marks_each_start_link_failed() {
         take_waiting_reports(&incoming_receiver),
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: "desk's port 5173 is not forwarded: this terminal holds no ticket to carry a \
+            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a \
                    forward"
                 .to_string(),
         })]
@@ -221,6 +221,39 @@ fn a_stop_clears_the_desired_ports_and_reports_nothing() {
         forward_worker.automatic_forward_book.take_next_start(),
         AutomaticStartStep::Finished { cap_notice: None },
         "the stop left no desired port"
+    );
+}
+
+#[test]
+fn ending_every_forward_with_none_held_clears_the_desired_ports_and_reports_nothing() {
+    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
+    let (mut forward_worker, incoming_receiver) =
+        build_test_forward_worker(build_unreachable_carrier(port_lock_directory.path()), None);
+    run_test_jobs(
+        &mut forward_worker,
+        vec![ForwardWorkerJob::SetDesiredPorts {
+            desired_ports: vec![build_desired_port(5173)],
+        }],
+    );
+    take_waiting_reports(&incoming_receiver);
+    run_test_jobs(
+        &mut forward_worker,
+        vec![ForwardWorkerJob::EndForwardsWithoutPermission],
+    );
+    assert_eq!(
+        take_waiting_reports(&incoming_receiver),
+        Vec::<ForwardWorkerReport>::new()
+    );
+    assert_eq!(
+        forward_worker
+            .automatic_forward_book
+            .plan_reconcile(&[], AutomaticForwardTrigger::ReceivedPorts),
+        Vec::<u16>::new()
+    );
+    assert_eq!(
+        forward_worker.automatic_forward_book.take_next_start(),
+        AutomaticStartStep::Finished { cap_notice: None },
+        "no desired port stands"
     );
 }
 
@@ -371,7 +404,7 @@ fn end_all_answers_after_every_earlier_job_and_ends_the_thread() {
         take_waiting_reports(&incoming_receiver),
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: "desk's port 5173 is not forwarded: this terminal holds no ticket to carry a \
+            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a \
                    forward"
                 .to_string(),
         })],

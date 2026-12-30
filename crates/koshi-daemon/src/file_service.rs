@@ -18,16 +18,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::{
-    read_file_service_record_with_cap, validate_path_names, write_file_service_record,
-    FileEntryKind, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, FileServiceStreamKind, FolderWatchState, MAX_CALL_RECORD_BYTE_COUNT,
-    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SUBFOLDER_ENTRY_COUNT,
+    read_file_service_record_with_cap, validate_one_path_name, validate_path_names,
+    write_file_service_record, FileEntryKind, FileServiceAnswer, FileServiceAttributes,
+    FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceStreamKind, FolderWatchState,
+    NumberedAnswer, SmallFilesOfFolder, MAX_CALL_RECORD_BYTE_COUNT,
+    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SMALL_FILE_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
+#[cfg(target_os = "macos")]
+mod followed_files;
 #[cfg(target_os = "macos")]
 mod macos_entry_attributes;
 pub(crate) mod watch;
@@ -59,6 +63,8 @@ pub(crate) struct FileServiceCallServer {
     pub(crate) connection_watch_slot: Mutex<Option<Arc<watch::ConnectionWatches>>>,
     /// The write context of the router.
     pub(crate) write_context: Arc<write::FileServiceWriteContext>,
+    /// The number of the connection's last answer record. 0 before the first.
+    last_answer_number: AtomicU64,
 }
 
 impl FileServiceCallServer {
@@ -112,6 +118,7 @@ pub(crate) fn create_call_server(
         watch_registry: Arc::clone(watch_registry),
         connection_watch_slot: Mutex::new(None),
         write_context: Arc::clone(write_context),
+        last_answer_number: AtomicU64::new(0),
     })
 }
 
@@ -173,8 +180,11 @@ pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_soc
         }
     };
     if let Err(refusal) = dispatch_call(server, &call, &mut stream_socket) {
-        let _ =
-            write_file_service_record(&mut stream_socket, &FileServiceAnswer::Refused { refusal });
+        let _ = write_answer(
+            server,
+            &mut stream_socket,
+            FileServiceAnswer::Refused { refusal },
+        );
     }
     let _ = stream_socket.shutdown_write();
     drain_unread_call_bytes(&stream_socket, compute_announced_range_byte_count(&call));
@@ -224,29 +234,39 @@ fn dispatch_call(
 ) -> Result<(), FileServiceRefusal> {
     match call {
         FileServiceCall::ListRoots => write_answer(
+            server,
             stream_socket,
-            &FileServiceAnswer::Roots {
+            FileServiceAnswer::Roots {
                 root_path_name_lists: list_root_path_name_lists(),
             },
         ),
         FileServiceCall::ReadAttributes { path_names } => {
             let answer = answer_read_attributes_call(server, path_names)?;
-            write_answer(stream_socket, &answer)
+            write_answer(server, stream_socket, answer)
         }
         FileServiceCall::ListFolder {
             path_names,
             maximum_entry_count,
-        } => {
-            match serve_list_folder_call(server, path_names, *maximum_entry_count, stream_socket) {
-                ListServeOutcome::Answered | ListServeOutcome::StreamEnded => Ok(()),
-                ListServeOutcome::Refused(refusal) => Err(refusal),
-            }
+            should_include_subfolders,
+        } => match serve_list_folder_call(
+            server,
+            path_names,
+            *maximum_entry_count,
+            *should_include_subfolders,
+            stream_socket,
+        ) {
+            ListServeOutcome::Answered | ListServeOutcome::StreamEnded => Ok(()),
+            ListServeOutcome::Refused(refusal) => Err(refusal),
+        },
+        FileServiceCall::ReadSmallFiles { folders } => {
+            serve_read_small_files_call(server, folders, stream_socket)
         }
         FileServiceCall::ReadRange {
             path_names,
             start_offset_byte_count,
             byte_count,
         } => match serve_read_range_call(
+            server,
             path_names,
             *start_offset_byte_count,
             *byte_count,
@@ -258,8 +278,9 @@ fn dispatch_call(
         FileServiceCall::ReadLink { path_names } => {
             let contained_link_target_names = read_link_target_names(path_names)?;
             write_answer(
+                server,
                 stream_socket,
-                &FileServiceAnswer::LinkTarget {
+                FileServiceAnswer::LinkTarget {
                     contained_link_target_names,
                 },
             )
@@ -269,6 +290,7 @@ fn dispatch_call(
             base_version,
             file_length_bytes,
             written_ranges,
+            entry_times,
         } => {
             let write_outcome = write::serve_write_session_file_call(
                 &server.write_context,
@@ -276,13 +298,18 @@ fn dispatch_call(
                 base_version,
                 *file_length_bytes,
                 written_ranges,
+                *entry_times,
                 stream_socket,
             );
             let write_result = match write_outcome.outcome {
-                write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
-                write::CallServeOutcome::Refused(refusal) => {
-                    write_answer(stream_socket, &FileServiceAnswer::Refused { refusal })
+                write::CallServeOutcome::Answered(answer) => {
+                    write_answer(server, stream_socket, answer)
                 }
+                write::CallServeOutcome::Refused(refusal) => write_answer(
+                    server,
+                    stream_socket,
+                    FileServiceAnswer::Refused { refusal },
+                ),
                 write::CallServeOutcome::StreamEnded => Ok(()),
             };
             if let Some(staging_path) = &write_outcome.staging_path_to_delete_after_answer {
@@ -294,27 +321,46 @@ fn dispatch_call(
             path_names,
             unix_mode,
         } => serve_name_change_outcome(
+            server,
             write::serve_create_file_call(&server.write_context, path_names, *unix_mode),
             stream_socket,
         ),
         FileServiceCall::CreateFolder {
             path_names,
             unix_mode,
-        } => serve_name_change_outcome(
-            write::serve_create_folder_call(&server.write_context, path_names, *unix_mode),
-            stream_socket,
-        ),
-        FileServiceCall::SetUnixMode {
+        } => {
+            let outcome =
+                write::serve_create_folder_call(&server.write_context, path_names, *unix_mode);
+            let outcome = match outcome {
+                write::CallServeOutcome::Answered(FileServiceAnswer::Attributes {
+                    attributes,
+                    ..
+                }) => write::CallServeOutcome::Answered(FileServiceAnswer::FolderCreated {
+                    folder: watch_created_folder(server, path_names, attributes),
+                }),
+                other_outcome => other_outcome,
+            };
+            serve_name_change_outcome(server, outcome, stream_socket)
+        }
+        FileServiceCall::SetAttributes {
             path_names,
             unix_mode,
+            entry_times,
         } => serve_name_change_outcome(
-            write::serve_set_unix_mode_call(&server.write_context, path_names, *unix_mode),
+            server,
+            write::serve_set_attributes_call(
+                &server.write_context,
+                path_names,
+                *unix_mode,
+                *entry_times,
+            ),
             stream_socket,
         ),
         FileServiceCall::CreateLink {
             path_names,
             link_target,
         } => serve_name_change_outcome(
+            server,
             write::serve_create_link_call(&server.write_context, path_names, link_target),
             stream_socket,
         ),
@@ -322,19 +368,27 @@ fn dispatch_call(
             path_names,
             deleted_version,
         } => serve_name_change_outcome(
-            write::serve_delete_call(&server.write_context, path_names, deleted_version),
+            server,
+            write::serve_delete_call(
+                &server.write_context,
+                path_names,
+                deleted_version.as_deref(),
+            ),
             stream_socket,
         ),
         FileServiceCall::Rename {
             from_path_names,
             to_path_names,
             replaced_version,
+            source_identity_key,
         } => serve_name_change_outcome(
+            server,
             write::serve_rename_call(
                 &server.write_context,
                 from_path_names,
                 to_path_names,
                 replaced_version.as_deref(),
+                source_identity_key.as_deref(),
             ),
             stream_socket,
         ),
@@ -343,23 +397,30 @@ fn dispatch_call(
 
 /// Write the answer of one name-change call outcome.
 fn serve_name_change_outcome(
+    server: &FileServiceCallServer,
     outcome: write::CallServeOutcome,
     stream_socket: &mut StreamSocket,
 ) -> Result<(), FileServiceRefusal> {
     match outcome {
-        write::CallServeOutcome::Answered(answer) => write_answer(stream_socket, &answer),
+        write::CallServeOutcome::Answered(answer) => write_answer(server, stream_socket, answer),
         write::CallServeOutcome::Refused(refusal) => Err(refusal),
         write::CallServeOutcome::StreamEnded => Ok(()),
     }
 }
 
-/// Write one answer record. A write failure reads as an `IoError`
-/// refusal: the stream is ending either way.
+/// Write one answer record with the next answer number of the connection. A
+/// write failure reads as an `IoError` refusal: the stream is ending either
+/// way.
 fn write_answer(
+    server: &FileServiceCallServer,
     stream_socket: &mut StreamSocket,
-    answer: &FileServiceAnswer,
+    answer: FileServiceAnswer,
 ) -> Result<(), FileServiceRefusal> {
-    write_file_service_record(stream_socket, answer).map_err(|write_error| {
+    let numbered_answer = NumberedAnswer {
+        answer_number: server.last_answer_number.fetch_add(1, Ordering::SeqCst) + 1,
+        answer,
+    };
+    write_file_service_record(stream_socket, &numbered_answer).map_err(|write_error| {
         FileServiceRefusal::IoError {
             error_detail: write_error.to_string(),
         }
@@ -1841,7 +1902,7 @@ pub(crate) struct EntryStat {
     /// them.
     #[cfg(windows)]
     effective_access: Option<u32>,
-    modified_time_unix_ns: u64,
+    modified_time_unix_ns: i64,
     file_version: String,
     identity_key: String,
     volume_number: String,
@@ -2008,17 +2069,13 @@ pub(crate) fn file_version_without_volume(file_version: &str) -> String {
     version_fields.join(":")
 }
 
-/// Seconds and nanoseconds since the epoch as one nanosecond count.
-/// A time before the epoch reads as zero.
+/// Seconds and nanoseconds since the epoch as one nanosecond count, negative
+/// before the epoch. A time outside `i64` gives the nearest count in it.
 #[cfg(unix)]
-fn unix_time_to_nanoseconds(seconds: i64, nanoseconds: i64) -> u64 {
-    if seconds < 0 {
-        0
-    } else {
-        (seconds as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(nanoseconds.max(0) as u64)
-    }
+fn unix_time_to_nanoseconds(seconds: i64, nanoseconds: i64) -> i64 {
+    seconds
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nanoseconds)
 }
 
 /// One entry stat from the open Windows file that holds the entry.
@@ -2207,6 +2264,51 @@ fn stat_held_file(held_file: &File) -> Result<EntryStat, FileServiceRefusal> {
         Err(FileServiceRefusal::IoError {
             error_detail: "no entry stat on this platform".to_string(),
         })
+    }
+}
+
+/// Watch the folder `path_names`, which this connection made with
+/// `created_attributes`, and answer it. A folder that cannot be watched, that
+/// already holds a name, or that another folder replaced gives
+/// `created_attributes` and no watch.
+fn watch_created_folder(
+    server: &FileServiceCallServer,
+    path_names: &[String],
+    created_attributes: FileServiceAttributes,
+) -> FolderWatchState {
+    let unwatched_folder = |folder_attributes| FolderWatchState {
+        folder_attributes,
+        change_watch_number: None,
+    };
+    let Ok((folder_path_names, folder_file)) = open_listed_folder(path_names) else {
+        return unwatched_folder(created_attributes);
+    };
+    let watch_registry = &server.watch_registry;
+    let change_watch_number = watch_registry
+        .add_folder_watches(
+            server,
+            &[(folder_path_names.clone(), &folder_file)],
+            watch_registry.take_listing_start_sequence(),
+        )
+        .first()
+        .copied()
+        .flatten();
+    let watched_attributes = read_open_folder_attributes(&folder_file)
+        .ok()
+        .filter(|attributes| {
+            attributes.entry_identity_key == created_attributes.entry_identity_key
+        });
+    let is_empty = read_folder_entries(folder_file)
+        .is_ok_and(|mut entry_iterator| entry_iterator.next().is_none());
+    match watched_attributes {
+        Some(folder_attributes) if is_empty => FolderWatchState {
+            folder_attributes,
+            change_watch_number,
+        },
+        _ => {
+            watch_registry.end_folder_watch(server, &folder_path_names, change_watch_number);
+            unwatched_folder(created_attributes)
+        }
     }
 }
 
@@ -2701,16 +2803,14 @@ fn file_time_ticks_to_birth_time(file_time_ticks: i64) -> Option<(i64, u32)> {
 }
 
 /// One FILETIME tick count (100-nanosecond intervals since 1601) as
-/// nanoseconds since the Unix epoch. Windows only.
+/// nanoseconds since the Unix epoch, negative before it. A time outside `i64`
+/// gives the nearest count in it. Windows only.
 #[cfg(windows)]
-fn file_time_ticks_to_unix_ns(file_time_ticks: i64) -> u64 {
+fn file_time_ticks_to_unix_ns(file_time_ticks: i64) -> i64 {
     const UNIX_EPOCH_IN_FILE_TIME_TICKS: i64 = 116_444_736_000_000_000;
-    let unix_time_ticks = file_time_ticks.saturating_sub(UNIX_EPOCH_IN_FILE_TIME_TICKS);
-    if unix_time_ticks <= 0 {
-        0
-    } else {
-        (unix_time_ticks as u64).saturating_mul(100)
-    }
+    file_time_ticks
+        .saturating_sub(UNIX_EPOCH_IN_FILE_TIME_TICKS)
+        .saturating_mul(100)
 }
 
 /// How one folder listing call ended on the serving side.
@@ -2724,9 +2824,10 @@ enum ListServeOutcome {
 }
 
 /// Serve one folder listing call. The requested folder streams as it is
-/// read, complete whatever its size. Each subfolder joins the answer
-/// only when its whole listing fits in what is left of the subtree cap.
-/// The root never carries a subtree.
+/// read, complete whatever its size. The subfolders join the answer when
+/// `should_include_subfolders` is `true` or the folder's parent was listed inside the
+/// subtree window. Each subfolder joins only when its whole listing fits in
+/// what is left of the subtree cap. The root never carries a subtree.
 ///
 /// # Behaviour by state
 /// - The path names no folder: `NotFolder`, before any record.
@@ -2738,6 +2839,7 @@ fn serve_list_folder_call(
     server: &FileServiceCallServer,
     path_names: &[String],
     maximum_entry_count: Option<u64>,
+    should_include_subfolders: bool,
     stream_socket: &mut StreamSocket,
 ) -> ListServeOutcome {
     let (folder_path_names, folder_file) = match open_listed_folder(path_names) {
@@ -2751,7 +2853,8 @@ fn serve_list_folder_call(
     }
     server.prune_listings();
     let should_include_subtree = !is_root_path_names(&folder_path_names)
-        && server.is_recently_listed(&parent_path_names(&folder_path_names));
+        && (should_include_subfolders
+            || server.is_recently_listed(&parent_path_names(&folder_path_names)));
     let watch_registry = &server.watch_registry;
     let listing_start_sequence = watch_registry.take_listing_start_sequence();
     let requested_watch_number = watch_registry
@@ -2779,6 +2882,7 @@ fn serve_list_folder_call(
     let mut folders_to_list = VecDeque::new();
     let mut remaining_entry_count = MAX_SUBFOLDER_ENTRY_COUNT;
     if stream_folder_entries(
+        server,
         stream_socket,
         &folder_path_names,
         entry_iterator,
@@ -2786,7 +2890,7 @@ fn serve_list_folder_call(
         &mut remaining_entry_count,
     )
     .is_err()
-        || write_folder_listed(stream_socket, &folder_path_names, requested_folder).is_err()
+        || write_folder_listed(server, stream_socket, &folder_path_names, requested_folder).is_err()
     {
         return ListServeOutcome::StreamEnded;
     }
@@ -2843,6 +2947,7 @@ fn serve_list_folder_call(
             }
             let mut unbudgeted_entry_count = usize::MAX;
             if stream_folder_entries(
+                server,
                 stream_socket,
                 &stored_names,
                 entries.into_iter().map(Ok),
@@ -2851,6 +2956,7 @@ fn serve_list_folder_call(
             )
             .is_err()
                 || write_folder_listed(
+                    server,
                     stream_socket,
                     &stored_names,
                     FolderWatchState {
@@ -2865,7 +2971,7 @@ fn serve_list_folder_call(
             server.record_listings(std::slice::from_ref(&stored_names));
         }
     }
-    match write_answer(stream_socket, &FileServiceAnswer::ListingEnd) {
+    match write_answer(server, stream_socket, FileServiceAnswer::ListingEnd) {
         Ok(()) => ListServeOutcome::Answered,
         Err(_) => ListServeOutcome::StreamEnded,
     }
@@ -2873,13 +2979,15 @@ fn serve_list_folder_call(
 
 /// Write the `FolderListed` record that closes one folder listing.
 fn write_folder_listed(
+    server: &FileServiceCallServer,
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],
     folder: FolderWatchState,
 ) -> Result<(), FileServiceRefusal> {
     write_answer(
+        server,
         stream_socket,
-        &FileServiceAnswer::FolderListed {
+        FileServiceAnswer::FolderListed {
             folder_path_names: folder_path_names.to_vec(),
             folder,
         },
@@ -2945,11 +3053,13 @@ fn read_folder_entries(folder_file: File) -> Result<FolderEntryIterator, FileSer
     }
 }
 
-/// Write at most 1024 names per record. The caller ends the listing
-/// with `FolderListed`. Each name uses one place in the subtree budget.
+/// Write at most 1024 names per record. A name that breaks a rule of
+/// [`validate_one_path_name`] goes with the unrepresentable names. The caller
+/// ends the listing with `FolderListed`. Each name uses one place in the subtree budget.
 /// The requested folder continues after the budget reaches zero.
 /// An iterator or write error ends the stream.
 fn stream_folder_entries(
+    server: &FileServiceCallServer,
     stream_socket: &mut StreamSocket,
     folder_path_names: &[String],
     entry_iterator: impl Iterator<Item = Result<FolderEntryOutcome, FileServiceRefusal>>,
@@ -2964,6 +3074,11 @@ fn stream_folder_entries(
             folders_to_list = None;
         }
         match entry_outcome? {
+            FolderEntryOutcome::Entry(folder_entry)
+                if validate_one_path_name(&folder_entry.entry_name, has_drive_roots()).is_err() =>
+            {
+                unrepresentable_entry_names.push(folder_entry.entry_name);
+            }
             FolderEntryOutcome::Entry(folder_entry) => {
                 if let (FileEntryKind::Directory, Some(pending_folders)) =
                     (&folder_entry.attributes.entry_kind, &mut folders_to_list)
@@ -2980,8 +3095,9 @@ fn stream_folder_entries(
         }
         if entries.len() + unrepresentable_entry_names.len() == MAX_LISTED_NAME_COUNT_PER_RECORD {
             write_answer(
+                server,
                 stream_socket,
-                &FileServiceAnswer::FolderEntries {
+                FileServiceAnswer::FolderEntries {
                     folder_path_names: folder_path_names.to_vec(),
                     entries: std::mem::take(&mut entries),
                     unrepresentable_entry_names: std::mem::take(&mut unrepresentable_entry_names),
@@ -2991,8 +3107,9 @@ fn stream_folder_entries(
     }
     if !entries.is_empty() || !unrepresentable_entry_names.is_empty() {
         write_answer(
+            server,
             stream_socket,
-            &FileServiceAnswer::FolderEntries {
+            FileServiceAnswer::FolderEntries {
                 folder_path_names: folder_path_names.to_vec(),
                 entries,
                 unrepresentable_entry_names,
@@ -3006,16 +3123,54 @@ fn stream_folder_entries(
 enum RangeServeOutcome {
     /// Head, bytes and trailer stand written.
     Answered,
-    /// The call was refused before the head record. The refusal record
-    /// follows.
+    /// The file does not open or does not read. The refusal record follows, in
+    /// place of the head record or after the raw bytes.
     Refused(FileServiceRefusal),
-    /// The head record stands written and the stream ends here. No
-    /// refusal record follows a head record.
+    /// The viewer took no more bytes. The stream ends here.
     StreamEnded,
+}
+
+/// Serve one small files call: the whole range answer of each file, in the order
+/// of the call.
+///
+/// # Errors
+/// The write error of a refusal record.
+fn serve_read_small_files_call(
+    server: &FileServiceCallServer,
+    folders: &[SmallFilesOfFolder],
+    stream_socket: &mut StreamSocket,
+) -> Result<(), FileServiceRefusal> {
+    for folder in folders {
+        let mut path_names = folder.folder_path_names.clone();
+        for file_name in &folder.file_names {
+            path_names.push(file_name.clone());
+            let range_outcome = serve_read_range_call(
+                server,
+                &path_names,
+                0,
+                MAX_SMALL_FILE_BYTE_COUNT,
+                stream_socket,
+            );
+            path_names.pop();
+            match range_outcome {
+                RangeServeOutcome::Answered => {}
+                RangeServeOutcome::Refused(refusal) => {
+                    write_answer(
+                        server,
+                        stream_socket,
+                        FileServiceAnswer::Refused { refusal },
+                    )?;
+                }
+                RangeServeOutcome::StreamEnded => return Ok(()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Serve one byte range call: head record, raw bytes, trailer record.
 fn serve_read_range_call(
+    server: &FileServiceCallServer,
     path_names: &[String],
     start_offset_byte_count: u64,
     byte_count: u64,
@@ -3035,6 +3190,8 @@ fn serve_read_range_call(
     let Some(entry_name) = &resolved.entry_name else {
         return RangeServeOutcome::Refused(FileServiceRefusal::NotRegularFile);
     };
+    #[cfg(target_os = "macos")]
+    server.watch_registry.follow_read_file(path_names);
     let (mut opened_file, opened_metadata) = match open_verified_regular_file_at(
         &resolved.parent_folder,
         entry_name,
@@ -3052,8 +3209,9 @@ fn serve_read_range_call(
     let announced_byte_count =
         byte_count.min(file_length_bytes.saturating_sub(start_offset_byte_count));
     if write_answer(
+        server,
         stream_socket,
-        &FileServiceAnswer::RangeHead {
+        FileServiceAnswer::RangeHead {
             file_version: opened_version,
             byte_count: announced_byte_count,
         },
@@ -3069,11 +3227,13 @@ fn serve_read_range_call(
         stream_socket,
     ) {
         Ok(version_and_byte_count) => version_and_byte_count,
-        Err(_) => return RangeServeOutcome::StreamEnded,
+        Err(RangeCopyError::File(refusal)) => return RangeServeOutcome::Refused(refusal),
+        Err(RangeCopyError::Writer) => return RangeServeOutcome::StreamEnded,
     };
     if write_answer(
+        server,
         stream_socket,
-        &FileServiceAnswer::RangeTrailer {
+        FileServiceAnswer::RangeTrailer {
             file_version: trailer_file_version,
             file_byte_count,
         },
@@ -3134,6 +3294,15 @@ fn file_version_of_opened_file(opened_file: &File) -> Result<String, FileService
     }
 }
 
+/// Why one range copy failed.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeCopyError {
+    /// The file did not read. The writer holds the announced count of bytes.
+    File(FileServiceRefusal),
+    /// The writer took no more bytes.
+    Writer,
+}
+
 /// Copy `announced_byte_count` bytes of `opened_file` to `writer`, from
 /// the offset. Returns the version after the copy, and how many of the copied
 /// bytes the file held.
@@ -3144,18 +3313,19 @@ fn file_version_of_opened_file(opened_file: &File) -> Result<String, FileService
 /// the head version when the length changed.
 ///
 /// # Errors
-/// The mapped refusal of a seek, read, write or identity failure. A
-/// read error ends the copy here: the caller ends the stream with no
-/// trailer.
+/// [`RangeCopyError::File`] for a seek, read or version failure, after the rest
+/// of the count is padded with zero bytes. [`RangeCopyError::Writer`] for a
+/// write failure.
 fn copy_range_to_writer(
     opened_file: &mut File,
     start_offset_byte_count: u64,
     announced_byte_count: u64,
     writer: &mut impl Write,
-) -> Result<(String, u64), FileServiceRefusal> {
-    opened_file
+) -> Result<(String, u64), RangeCopyError> {
+    let mut read_refusal = opened_file
         .seek(SeekFrom::Start(start_offset_byte_count))
-        .map_err(map_io_error_to_refusal)?;
+        .err()
+        .map(map_io_error_to_refusal);
     let mut remaining_byte_count = announced_byte_count;
     let mut file_byte_count = 0;
     let mut transfer_buffer = [0u8; 64 * 1024];
@@ -3163,29 +3333,32 @@ fn copy_range_to_writer(
         let wanted_byte_count =
             usize::try_from(remaining_byte_count.min(transfer_buffer.len() as u64))
                 .unwrap_or(transfer_buffer.len());
-        let read_byte_count = opened_file
-            .read(&mut transfer_buffer[..wanted_byte_count])
-            .map_err(map_io_error_to_refusal)?;
+        let read_byte_count = if read_refusal.is_some() {
+            0
+        } else {
+            opened_file
+                .read(&mut transfer_buffer[..wanted_byte_count])
+                .unwrap_or_else(|read_error| {
+                    read_refusal = Some(map_io_error_to_refusal(read_error));
+                    0
+                })
+        };
         if read_byte_count == 0 {
-            let zero_chunk = [0u8; 8192];
-            while remaining_byte_count > 0 {
-                let padding_byte_count =
-                    usize::try_from(remaining_byte_count.min(zero_chunk.len() as u64))
-                        .unwrap_or(zero_chunk.len());
-                writer
-                    .write_all(&zero_chunk[..padding_byte_count])
-                    .map_err(map_io_error_to_refusal)?;
-                remaining_byte_count -= padding_byte_count as u64;
-            }
+            io::copy(&mut io::repeat(0).take(remaining_byte_count), writer)
+                .map_err(|_| RangeCopyError::Writer)?;
             break;
         }
         writer
             .write_all(&transfer_buffer[..read_byte_count])
-            .map_err(map_io_error_to_refusal)?;
+            .map_err(|_| RangeCopyError::Writer)?;
         file_byte_count += read_byte_count as u64;
         remaining_byte_count -= read_byte_count as u64;
     }
-    Ok((file_version_of_opened_file(opened_file)?, file_byte_count))
+    if let Some(refusal) = read_refusal {
+        return Err(RangeCopyError::File(refusal));
+    }
+    let file_version = file_version_of_opened_file(opened_file).map_err(RangeCopyError::File)?;
+    Ok((file_version, file_byte_count))
 }
 
 /// The contained target names of the link at `path_names`.

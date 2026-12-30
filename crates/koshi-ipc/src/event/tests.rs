@@ -104,6 +104,17 @@ fn list_test_events() -> Vec<SessionEvent> {
                 offer_summary: build_report_offer_summary(),
             }],
             pane_listening_ports: Some(vec![build_test_pane_listening_port(pane_id)]),
+            waiting_viewer_requests: vec![
+                ViewerRequest::OpenOnViewer {
+                    open_on_viewer_request_id: 7,
+                },
+                ViewerRequest::ClipboardRead {
+                    clipboard_read_request_id: 8,
+                },
+                ViewerRequest::ForwardStart {
+                    forward_start_request_id: 9,
+                },
+            ],
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -123,7 +134,10 @@ fn list_test_events() -> Vec<SessionEvent> {
             help: Some("the pane is at its minimum width".to_string()),
         },
         SessionEvent::Pong,
-        SessionEvent::RoundTripAnswer { request_id: 9 },
+        SessionEvent::RoundTripAnswer {
+            request_id: 9,
+            session_uptime: Some(MachineUptime::from_millis(5000)),
+        },
         SessionEvent::PaneLinkFound {
             request_id: 10,
             pane_link: crate::protocol::PaneLink::Uri {
@@ -156,6 +170,11 @@ fn list_test_events() -> Vec<SessionEvent> {
         },
         SessionEvent::PaneListeningPortsChanged {
             pane_listening_ports: vec![build_test_pane_listening_port(pane_id)],
+        },
+        SessionEvent::ViewerRequestWithdrawn {
+            viewer_request: ViewerRequest::OpenOnViewer {
+                open_on_viewer_request_id: 7,
+            },
         },
     ]
 }
@@ -454,7 +473,12 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                     "port": 5173,
                     "connect_host": "127.0.0.1",
                     "program_name": "vite"
-                }]
+                }],
+                "waiting_viewer_requests": [
+                    { "OpenOnViewer": { "open_on_viewer_request_id": 7 } },
+                    { "ClipboardRead": { "clipboard_read_request_id": 8 } },
+                    { "ForwardStart": { "forward_start_request_id": 9 } }
+                ]
             } }),
             json!({ "NotificationPosted": {
                 "revision": 1,
@@ -468,7 +492,7 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 "help": "the pane is at its minimum width"
             } }),
             json!("Pong"),
-            json!({ "RoundTripAnswer": { "request_id": 9 } }),
+            json!({ "RoundTripAnswer": { "request_id": 9, "session_uptime": 5000 } }),
             json!({ "PaneLinkFound": {
                 "request_id": 10,
                 "pane_link": { "Uri": { "uri": "https://example.com" } }
@@ -506,6 +530,9 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 "connect_host": "127.0.0.1",
                 "program_name": "vite"
             }] } }),
+            json!({ "ViewerRequestWithdrawn": {
+                "viewer_request": { "OpenOnViewer": { "open_on_viewer_request_id": 7 } }
+            } }),
         ]
     );
 }
@@ -629,12 +656,14 @@ fn the_payload_frames_wire_shape_belongs_to_this_protocol_version() {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "cp".to_string(),
             copied_bytes: b"hi".to_vec(),
+            is_program_copy: true,
         })
         .expect("event encodes"),
         json!({ "ClipboardCopyRequested": {
             "pane_id": build_fixed_test_uuid().to_string(),
             "clipboard_targets": "cp",
-            "copied_bytes": "aGk="
+            "copied_bytes": "aGk=",
+            "is_program_copy": true
         } })
     );
 }
@@ -752,6 +781,7 @@ fn numeric_fields_round_trip_at_their_extremes() {
             dropped_command_rejection_count: u64::MAX,
             download_offers: Vec::new(),
             pane_listening_ports: None,
+            waiting_viewer_requests: Vec::new(),
         },
         SessionEvent::MouseAnswer {
             request_id: u64::MAX,
@@ -767,6 +797,7 @@ fn numeric_fields_round_trip_at_their_extremes() {
             pane_id: PaneId::new(),
             clipboard_targets: String::new(),
             copied_bytes: vec![0, 255],
+            is_program_copy: true,
         },
     ];
 
@@ -988,6 +1019,7 @@ fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
         pane_id: PaneId::new(),
         clipboard_targets: "01234567cpqs".to_string(),
         copied_bytes: vec![0xff; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
+        is_program_copy: true,
     };
 
     assert_eq!(
@@ -1000,6 +1032,6 @@ fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
         write_session_event_frame(&clipboard_copy)
             .expect("the largest copy with every target fits one frame")
             .len(),
-        4 + 16_777_126
+        4 + 16_777_149
     );
 }

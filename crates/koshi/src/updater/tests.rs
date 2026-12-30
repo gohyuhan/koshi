@@ -53,9 +53,19 @@ use koshi_test_support::fixtures::{
     BUSY_PROGRAM_RETRY_INTERVAL_DURATION, BUSY_PROGRAM_WAIT_DURATION,
 };
 
-use crate::session_end::tests::{
-    end_stand_in_session, format_stand_in_file_name, start_stand_in_session,
+use koshi_test_support::stand_in_session::{
+    end_stand_in_session, format_stand_in_file_name, run_stand_in_session, start_stand_in_session,
 };
+
+/// The name of the ignored test a stand-in session process runs.
+const STAND_IN_TEST_NAME: &str = "updater::tests::run_stand_in_session_process";
+
+/// The body of a stand-in session process.
+#[test]
+#[ignore = "runs only inside a stand-in session process"]
+fn run_stand_in_session_process() {
+    run_stand_in_session();
+}
 
 /// Bind the router's address in `runtime_directory` and write the endpoint
 /// file advertising it, as a router would. Hands back the listener and the
@@ -501,15 +511,18 @@ fn write_router_endpoint_naming_process(runtime_directory: &Path, process_id: u3
 }
 
 #[test]
-fn stop_incompatible_router_ends_the_confirmed_router_process_and_nothing_under_it() {
+fn stop_router_ends_the_confirmed_router_process_and_nothing_under_it() {
     let runtime_directory = build_test_runtime_directory();
-    let (mut router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
 
     assert_eq!(
-        stop_incompatible_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
-        IncompatibleRouterStop::Stopped {
+        stop_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
+        RouterStop::Stopped {
             router_process_id: router_child.id()
         }
     );
@@ -524,15 +537,18 @@ fn stop_incompatible_router_ends_the_confirmed_router_process_and_nothing_under_
 }
 
 #[test]
-fn stop_incompatible_router_leaves_an_unconfirmed_process_running() {
+fn stop_router_leaves_an_unconfirmed_process_running() {
     let runtime_directory = build_test_runtime_directory();
-    let (router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(false));
+    let (router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(false),
+        STAND_IN_TEST_NAME,
+    );
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
 
     assert_eq!(
-        stop_incompatible_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
-        IncompatibleRouterStop::NotStopped
+        stop_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
+        RouterStop::NotStopped
     );
 
     assert!(process_tree::is_process_running(&router_record));
@@ -581,8 +597,11 @@ fn spawn_router_replaced_after_its_first_hello(
 /// answered after it. Hands back what [`restart_router_into_version`] gave.
 fn replace_stand_in_router(first_hello_answer_text: String) -> bool {
     let runtime_directory = build_test_runtime_directory();
-    let (mut router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     let router_listener = Listener::bind(&compute_router_socket_address(runtime_directory.path()))
         .expect("bind the stand-in router");
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
@@ -631,6 +650,7 @@ fn restart_router_into_version_replaces_a_confirmed_router_of_koshi_0_4_0() {
 fn a_started_router_on_the_expected_version_confirms_the_replacement() {
     assert!(report_started_router(
         5000,
+        UNKNOWN_PROTOCOL_ROUTER_TEXT,
         "3.3.3",
         Ok("3.3.3".to_string())
     ));
@@ -640,6 +660,7 @@ fn a_started_router_on_the_expected_version_confirms_the_replacement() {
 fn a_started_router_on_another_version_fails_the_replacement() {
     assert!(!report_started_router(
         5000,
+        UNKNOWN_PROTOCOL_ROUTER_TEXT,
         "3.3.3",
         Ok("3.3.2".to_string())
     ));
@@ -649,6 +670,7 @@ fn a_started_router_on_another_version_fails_the_replacement() {
 fn a_router_that_did_not_start_fails_the_replacement() {
     assert!(!report_started_router(
         5000,
+        UNKNOWN_PROTOCOL_ROUTER_TEXT,
         "3.3.3",
         Err(CliError::IpcUnavailable {
             detail: "the router did not start".to_string(),
@@ -657,20 +679,23 @@ fn a_router_that_did_not_start_fails_the_replacement() {
 }
 
 #[test]
-fn stop_incompatible_router_ends_nothing_without_a_router_endpoint_file() {
+fn stop_router_ends_nothing_without_a_router_endpoint_file() {
     let runtime_directory = build_test_runtime_directory();
 
     assert_eq!(
-        stop_incompatible_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
-        IncompatibleRouterStop::NotStopped
+        stop_router(runtime_directory.path(), "3.3.3", VERSION_REFUSAL_SENTENCE),
+        RouterStop::NotStopped
     );
 }
 
 #[test]
-fn stop_incompatible_router_leaves_a_router_on_the_newer_installed_version_running() {
+fn stop_router_leaves_a_router_on_the_newer_installed_version_running() {
     let runtime_directory = build_test_runtime_directory();
-    let (router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
     write_router_program_file(
         runtime_directory.path(),
@@ -680,12 +705,12 @@ fn stop_incompatible_router_leaves_a_router_on_the_newer_installed_version_runni
     );
 
     assert_eq!(
-        stop_incompatible_router(
+        stop_router(
             runtime_directory.path(),
             "9999.0.0",
             VERSION_REFUSAL_SENTENCE
         ),
-        IncompatibleRouterStop::AlreadyOnVersion
+        RouterStop::AlreadyOnVersion
     );
 
     assert!(process_tree::is_process_running(&router_record));
@@ -693,10 +718,13 @@ fn stop_incompatible_router_leaves_a_router_on_the_newer_installed_version_runni
 }
 
 #[test]
-fn stop_incompatible_router_leaves_a_router_on_another_newer_version_running() {
+fn stop_router_leaves_a_router_on_another_newer_version_running() {
     let runtime_directory = build_test_runtime_directory();
-    let (router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
     write_router_program_file(
         runtime_directory.path(),
@@ -706,12 +734,12 @@ fn stop_incompatible_router_leaves_a_router_on_another_newer_version_running() {
     );
 
     assert_eq!(
-        stop_incompatible_router(
+        stop_router(
             runtime_directory.path(),
             "9999.0.0",
             VERSION_REFUSAL_SENTENCE
         ),
-        IncompatibleRouterStop::NotStopped
+        RouterStop::NotStopped
     );
 
     assert!(process_tree::is_process_running(&router_record));
@@ -719,10 +747,13 @@ fn stop_incompatible_router_leaves_a_router_on_another_newer_version_running() {
 }
 
 #[test]
-fn stop_incompatible_router_ends_a_router_whose_program_file_names_an_older_version() {
+fn stop_router_ends_a_router_whose_program_file_names_an_older_version() {
     let runtime_directory = build_test_runtime_directory();
-    let (mut router_child, router_record, member_records) =
-        start_stand_in_session(runtime_directory.path(), format_stand_in_file_name(true));
+    let (mut router_child, router_record, member_records) = start_stand_in_session(
+        runtime_directory.path(),
+        format_stand_in_file_name(true),
+        STAND_IN_TEST_NAME,
+    );
     write_router_endpoint_naming_process(runtime_directory.path(), router_child.id());
     write_router_program_file(
         runtime_directory.path(),
@@ -732,12 +763,12 @@ fn stop_incompatible_router_ends_a_router_whose_program_file_names_an_older_vers
     );
 
     assert_eq!(
-        stop_incompatible_router(
+        stop_router(
             runtime_directory.path(),
             "9999.0.0",
             VERSION_REFUSAL_SENTENCE
         ),
-        IncompatibleRouterStop::Stopped {
+        RouterStop::Stopped {
             router_process_id: router_child.id()
         }
     );
@@ -2241,7 +2272,7 @@ fn a_windows_replacement_takes_the_next_backup_name_while_a_process_runs_from_th
     let executable_path = test_directory.path().join("koshi.exe");
     let first_backup_path = test_directory.path().join("koshi.old");
     let (stand_in_child, _, member_records) =
-        start_stand_in_session(test_directory.path(), "koshi.exe");
+        start_stand_in_session(test_directory.path(), "koshi.exe", STAND_IN_TEST_NAME);
     fs::rename(&executable_path, &first_backup_path)
         .expect("rename the running executable to the first backup name");
     fs::write(&executable_path, b"installed-binary").expect("write the installed executable");

@@ -86,6 +86,7 @@ impl Server {
             session_started_at,
             ClientRegistry::new(),
         );
+        session.last_pane_area = pane_area_size;
         let _ = session.update_pane_sizing(self.get_pane_sizing());
 
         let tab_name = generate_tab_name(&session);
@@ -285,6 +286,7 @@ impl Server {
         );
         session.should_start_locked = template.is_locked;
         session.starting_tab_id = Some(profile_tab_plans[focused_tab_index].tab_id);
+        session.last_pane_area = tab_pane_area_size;
         let _ = session.update_pane_sizing(pane_sizing);
 
         for tab_plan in profile_tab_plans {

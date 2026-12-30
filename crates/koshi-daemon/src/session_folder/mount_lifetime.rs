@@ -46,6 +46,11 @@ impl SessionFolderMountLifetime {
         }
     }
 
+    /// Whether a terminal is attached.
+    pub(crate) fn has_attached_terminal(&self) -> bool {
+        self.attached_terminal_count > 0
+    }
+
     /// Record that `attached_terminal_count` terminals are attached. The idle
     /// time starts when the last one detaches, and stops while any is attached.
     pub(crate) fn set_attached_terminal_count(

@@ -556,13 +556,13 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
     let mut question_entry = build_test_notification_entry(
         0,
         NotificationSeverity::Info,
-        "Let desk act on this machine? It can open links and files, forward its ports, show \
-         notifications, and ask for your clipboard and ssh agent. Change it later in koshi.kdl.",
+        "Let desk act on this machine? It can open links and files, forward its ports, \
+         and ask for your clipboard and ssh agent. Change it later in koshi.kdl.",
         1,
     );
     question_entry.subject = Some(NotificationSubject::RemoteActionRequest);
     let notification_entries = VecDeque::from([question_entry]);
-    let mut viewer_chrome = build_top_right_toast_viewer_chrome(9, 0);
+    let mut viewer_chrome = build_top_right_toast_viewer_chrome(8, 0);
     if let Some(notification_toast) = &mut viewer_chrome.notification_toast {
         notification_toast.toast_control =
             Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions));
@@ -581,7 +581,7 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 1..13),
+        format_right_box_rows(&render_buffer, 1..12),
         [
             "┌─────── Allow Deny ✕ ─┐",
             "│ [Koshi] Info         │",
@@ -589,7 +589,6 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
             "│ machine? It can open │",
             "│ links and files,     │",
             "│ forward its ports,   │",
-            "│ show notifications,  │",
             "│ and ask for your     │",
             "│ clipboard and ssh    │",
             "│ agent. Change it     │",

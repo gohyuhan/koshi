@@ -50,8 +50,8 @@ use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
     connect_to_router, copy_koshi_binary, create_session, grant_device_access,
     resolve_data_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
-    start_router_from_binary, start_router_with_remote_access, write_saved_server_store,
-    write_test_config, RunningRouter, RunningSessions, WAIT_DURATION,
+    start_echo_server, start_router_from_binary, start_router_with_remote_access,
+    write_saved_server_store, write_test_config, RunningRouter, RunningSessions, WAIT_DURATION,
 };
 
 /// How long a dial in this test may take.
@@ -62,12 +62,12 @@ const TRANSFER_BYTE_COUNT: usize = 8 * 1024 * 1024;
 
 /// One router with remote access on and one running session.
 struct ForwardTestSession {
+    /// The session's processes, ended when the test ends, before the router.
+    _session_processes: RunningSessions,
     /// The router serving its remote listener.
     _router: RunningRouter,
     /// A connection to the router, for grants.
     router_connection: Connection,
-    /// The session's processes, ended when the test ends.
-    _session_processes: RunningSessions,
     /// Where the remote listener serves.
     listener_address: SocketAddr,
     /// The fingerprint of the certificate the listener presents.
@@ -113,44 +113,6 @@ fn build_tcp_pair() -> (TcpStream, TcpStream) {
     let client_stream = TcpStream::connect(listener_address).expect("connect the pair");
     let (server_stream, _) = listener.accept().expect("accept the pair");
     (client_stream, server_stream)
-}
-
-/// Start the echo server on a loopback port: it echoes every chunk back
-/// slowly enough for a cut to land mid-transfer, and ends its write side
-/// at end of input.
-fn start_echo_server() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the echo server");
-    let echo_port = listener.local_addr().expect("the echo address").port();
-    std::thread::spawn(move || {
-        for accepted_stream in listener.incoming() {
-            let Ok(mut echo_stream) = accepted_stream else {
-                continue;
-            };
-            let _ = echo_stream.set_read_timeout(Some(TEST_DIAL_TIMEOUT_DURATION));
-            std::thread::spawn(move || {
-                let mut read_buffer = [0u8; 32768];
-                loop {
-                    match echo_stream.read(&mut read_buffer) {
-                        Ok(0) => {
-                            let _ = echo_stream.shutdown(Shutdown::Write);
-                            return;
-                        }
-                        Ok(read_byte_count) => {
-                            if echo_stream
-                                .write_all(&read_buffer[..read_byte_count])
-                                .is_err()
-                            {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => return,
-                    }
-                }
-            });
-        }
-    });
-    echo_port
 }
 
 /// A byte proxy between the viewer dial and the router listener. Closing
@@ -377,6 +339,7 @@ fn attach_to_test_session(
     {
         RemoteServerFrame::Welcome {
             remote_protocol_version,
+            access_term: None,
         } => assert_eq!(remote_protocol_version, REMOTE_PROTOCOL_VERSION),
         other_frame => panic!("want the welcome frame, got {other_frame:?}"),
     }
@@ -386,6 +349,8 @@ fn attach_to_test_session(
             frame_reader: attach_frame_reader,
             frame_writer: attach_frame_writer,
             server_address: test_session.listener_address.to_string(),
+            local_address: test_session.listener_address,
+            access_term: None,
         },
         SessionSelector::SessionId(test_session.session_id),
         Duration::from_secs(30),
@@ -509,7 +474,7 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
 }
 
 /// How many remote connections the test router holds admitted now.
-fn remote_connection_count(router_connection: &mut Connection) -> usize {
+fn remote_connection_count(router_connection: &mut Connection) -> u32 {
     match send_router_request(router_connection, RouterRequestKind::RemoteStatus) {
         RouterResult::RemoteStatus {
             remote_connection_count,
@@ -919,6 +884,109 @@ fn a_router_listener_carries_a_connection_from_the_session_machine() {
     assert_eq!(forward_rows[0].state, ForwardRecordState::Active);
 }
 
+/// Send `sent_text` through `forwarded_stream` to the echo server and back.
+fn echo_through(forwarded_stream: &mut TcpStream, sent_text: &str) {
+    forwarded_stream
+        .set_read_timeout(Some(WAIT_DURATION))
+        .expect("set the read timeout");
+    forwarded_stream
+        .write_all(sent_text.as_bytes())
+        .expect("the forward takes bytes");
+    let mut echoed_bytes = vec![0u8; sent_text.len()];
+    forwarded_stream
+        .read_exact(&mut echoed_bytes)
+        .expect("the bytes come back");
+    assert_eq!(echoed_bytes, sent_text.as_bytes());
+}
+
+/// Wait until `forwarded_stream` ends with no further byte.
+fn assert_stream_ends(forwarded_stream: &mut TcpStream) {
+    match forwarded_stream.read(&mut [0u8; 1]) {
+        Ok(0) => {}
+        Err(read_error)
+            if matches!(
+                read_error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("the connection stands after its forward ended: {other:?}"),
+    }
+}
+
+/// End every forward of a carrier that holds one forward in each direction with
+/// an open connection each, with the link up, or cut first when
+/// `is_link_cut`. Both connections end, both viewer ends are gone, and a
+/// carrier whose link returns ends both records on the router.
+fn check_ending_every_forward(is_link_cut: bool) {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let proxy = start_link_proxy(test_session.listener_address);
+    let carrier = build_test_carrier(&test_session, proxy.proxy_address.to_string());
+    let mut forward_ids = Vec::new();
+    let mut open_streams = Vec::new();
+    for direction in [
+        ForwardDirection::ViewerListen,
+        ForwardDirection::RouterListen,
+    ] {
+        let registered_forward = carrier
+            .start_forward(
+                grant_credential(&granted_token),
+                direction,
+                &loopback_listen_end(0),
+                &tcp_connect_end(echo_port),
+            )
+            .expect("the forward starts");
+        let ForwardListenEnd::Tcp { port, .. } = registered_forward.bound_listen_end else {
+            panic!("a loopback listen end fills its port");
+        };
+        let mut open_stream =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect to the forward");
+        echo_through(&mut open_stream, "before the end");
+        forward_ids.push(Some(registered_forward.forward_id));
+        open_streams.push((port, open_stream));
+    }
+    if is_link_cut {
+        proxy.set_blocked(true);
+        proxy.cut();
+    }
+
+    assert_eq!(carrier.end_every_forward(), forward_ids);
+
+    assert_stream_ends(&mut open_streams[0].1);
+    TcpStream::connect((Ipv4Addr::LOCALHOST, open_streams[0].0))
+        .expect_err("the viewer listener is closed");
+    if is_link_cut {
+        proxy.set_blocked(false);
+        carrier
+            .note_link_restored(grant_credential(&granted_token))
+            .expect("the carrier returns after the cut");
+    } else {
+        for forward_id in &forward_ids {
+            carrier
+                .close_forward(grant_credential(&granted_token), *forward_id)
+                .expect("the router closes the record");
+        }
+    }
+    assert_stream_ends(&mut open_streams[1].1);
+    assert_eq!(
+        carrier
+            .list_forwards(grant_credential(&granted_token))
+            .expect("list the forwards"),
+        Vec::new()
+    );
+    assert_eq!(carrier.end_every_forward(), Vec::new());
+}
+
+#[test]
+fn ending_every_forward_closes_the_open_connections_of_both_directions() {
+    check_ending_every_forward(false);
+}
+
+#[test]
+fn ending_every_forward_while_the_link_is_down_ends_the_records_when_it_returns() {
+    check_ending_every_forward(true);
+}
+
 #[test]
 fn a_taken_viewer_port_refuses_with_that_port() {
     let mut test_session = start_forward_test_session();
@@ -1257,8 +1325,21 @@ fn dropping_the_carrier_ends_its_records_on_the_router() {
     }
 }
 
+/// Ctrl+C, a closed terminal and `kill` each end `koshi forward` with no record
+/// left. On Windows the test sends Ctrl+Break, which reaches one process group.
 #[test]
-fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
+fn ending_koshi_forward_removes_its_records_from_the_list() {
+    #[cfg(unix)]
+    for signal_name in ["INT", "HUP", "TERM", "QUIT"] {
+        check_ending_koshi_forward(signal_name);
+    }
+    #[cfg(windows)]
+    check_ending_koshi_forward("BREAK");
+}
+
+/// Start `koshi forward`, send a connection through it, end it with
+/// `signal_name`, and check that the server lists no forward.
+fn check_ending_koshi_forward(signal_name: &str) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
@@ -1330,10 +1411,13 @@ fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
     {
         let child_id = child.id() as i32;
         let kill_output = std::process::Command::new("kill")
-            .args(["-INT", &child_id.to_string()])
+            .args([&format!("-{signal_name}"), &child_id.to_string()])
             .output()
             .expect("the kill command runs");
-        assert!(kill_output.status.success(), "SIGINT sent to the child");
+        assert!(
+            kill_output.status.success(),
+            "SIG{signal_name} sent to the child"
+        );
     }
     #[cfg(windows)]
     {
@@ -1352,7 +1436,7 @@ fn ctrl_c_on_koshi_forward_removes_its_records_from_the_list() {
         assert_ne!(is_sent, 0, "Ctrl+Break reaches the child's process group");
     }
     let child_status = child.wait().expect("the child ends");
-    assert_eq!(child_status.code(), Some(0));
+    assert_eq!(child_status.code(), Some(0), "after {signal_name}");
 
     let listing_connection = dial_forward_connection(
         &[test_session.listener_address.to_string()],
@@ -1383,6 +1467,26 @@ fn format_terminal_output_tail(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
     let locked_output_bytes = output_bytes.lock().expect("the terminal output lock");
     let tail_start = locked_output_bytes.len().saturating_sub(2000);
     String::from_utf8_lossy(&locked_output_bytes[tail_start..]).into_owned()
+}
+
+/// The text of `output_bytes` with no escape sequence, no space and no line
+/// break. A painted line has a cursor move between two words.
+fn read_printed_text(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    let output_text =
+        String::from_utf8_lossy(&output_bytes.lock().expect("the terminal output lock"))
+            .into_owned();
+    let mut printed_text = String::new();
+    let mut characters = output_text.chars();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            if characters.next() == Some('[') {
+                characters.find(|character| ('@'..='~').contains(character));
+            }
+        } else if !character.is_whitespace() {
+            printed_text.push(character);
+        }
+    }
+    printed_text
 }
 
 /// One attach client started on a pseudo terminal: its writer, the
@@ -1624,6 +1728,41 @@ fn a_forward_run_in_a_pane_reaches_the_session_side_through_the_receiving_termin
     );
     start_forward_from_pane(&mut attach_client, listen_port, echo_port);
     drop(connect_to_pane_forward(&attach_client, listen_port));
+
+    (attach_client.terminate)();
+}
+
+#[test]
+fn a_forward_run_in_a_pane_names_the_terminal_whose_port_is_taken() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let viewer_home_directory = build_short_test_directory();
+    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
+    write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
+    write_test_config(
+        viewer_home_directory.path(),
+        "version 1\nremote-server \"desk\" {\n    allow-remote-actions #true\n}\n",
+    );
+    let taken_listener = TcpListener::bind("127.0.0.1:0").expect("bind the taken port");
+    let taken_port = taken_listener.local_addr().expect("the taken port").port();
+    let mut attach_client = spawn_attach_client_on_pty(
+        viewer_home_directory.path(),
+        &test_session.session_id.to_string(),
+    );
+
+    start_forward_from_pane(&mut attach_client, taken_port, 5173);
+
+    let refusal_text =
+        format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine;");
+    let refusal_deadline = Instant::now() + Duration::from_secs(20);
+    while !read_printed_text(&attach_client.output_bytes).contains(&refusal_text) {
+        assert!(
+            Instant::now() < refusal_deadline,
+            "the pane never showed the refusal; terminal tail: {}",
+            format_terminal_output_tail(&attach_client.output_bytes)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     (attach_client.terminate)();
 }
@@ -2259,7 +2398,7 @@ fn a_pane_program_listening_port_is_not_forwarded_when_auto_forward_ports_is_off
 
 /// Poll the router until it holds exactly `expected_count` admitted remote
 /// connections.
-fn wait_for_remote_connection_count(router_connection: &mut Connection, expected_count: usize) {
+fn wait_for_remote_connection_count(router_connection: &mut Connection, expected_count: u32) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while remote_connection_count(router_connection) != expected_count {
         assert!(

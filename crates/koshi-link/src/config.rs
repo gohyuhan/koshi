@@ -47,7 +47,7 @@ use koshi_config::layer::{
 use koshi_config::parser::ParsedConfigFile;
 use koshi_config::profile::{parse_profile, ProfileError};
 use koshi_config::theme::parse_theme;
-use koshi_config::types::{ClientConfig, ServerConfig, DEFAULT_THEME_NAME};
+use koshi_config::types::{ClientConfig, RemoteServerConfig, ServerConfig, DEFAULT_THEME_NAME};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::router::RemoteListenSetting;
 use koshi_layout::template::ProfileTemplate;
@@ -1405,10 +1405,67 @@ pub fn add_share_socket_to_config(
             detail: format!("`{variable_name}` is not an environment variable name"),
         });
     }
+    add_remote_server_list_value_to_config(
+        config_directory,
+        server_reference,
+        "share-sockets",
+        variable_name,
+        |remote_server_config| &remote_server_config.share_sockets,
+    )
+}
+
+/// Add `forward_target`, a `<host>:<port>` text, to the
+/// `allow-forward-targets` line of the `remote-server` block for
+/// `server_reference` in the `koshi.kdl` in `config_directory`. The block and
+/// the line change as [`add_share_socket_to_config`] states.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] for a `forward_target` that
+/// [`is_forward_target`](koshi_config::types::is_forward_target) refuses, and
+/// what `update_app_config_file` gives.
+pub fn add_allowed_forward_target_to_config(
+    config_directory: &Path,
+    server_reference: &str,
+    forward_target: &str,
+) -> Result<(), CliError> {
+    if !koshi_config::types::is_forward_target(forward_target) {
+        return Err(CliError::InvalidArgs {
+            detail: format!("`{forward_target}` is not a `<host>:<port>` in lowercase"),
+        });
+    }
+    add_remote_server_list_value_to_config(
+        config_directory,
+        server_reference,
+        "allow-forward-targets",
+        forward_target,
+        |remote_server_config| &remote_server_config.allowed_forward_targets,
+    )
+}
+
+/// Add `added_value` to the `list_key` line of the `remote-server` block for
+/// `server_reference` in the `koshi.kdl` in `config_directory`.
+/// `read_listed_values` reads that list from the parsed block.
+///
+/// # Errors
+/// What `update_app_config_file` gives.
+fn add_remote_server_list_value_to_config(
+    config_directory: &Path,
+    server_reference: &str,
+    list_key: &str,
+    added_value: &str,
+    read_listed_values: impl Fn(&RemoteServerConfig) -> &[String],
+) -> Result<(), CliError> {
     update_app_config_file(
         config_directory,
-        "share-sockets",
-        |config_text| add_share_socket_to_config_text(config_text, server_reference, variable_name),
+        list_key,
+        |config_text| {
+            add_remote_server_list_value_to_config_text(
+                config_text,
+                server_reference,
+                list_key,
+                added_value,
+            )
+        },
         |app_config_layer| {
             app_config_layer
                 .remote_servers
@@ -1416,28 +1473,28 @@ pub fn add_share_socket_to_config(
                 .is_some_and(|remote_servers| {
                     remote_servers.iter().any(|remote_server_config| {
                         remote_server_config.server_reference == server_reference.trim()
-                            && remote_server_config
-                                .share_sockets
+                            && read_listed_values(remote_server_config)
                                 .iter()
-                                .any(|listed_name| listed_name == variable_name)
+                                .any(|listed_value| listed_value == added_value)
                     })
                 })
         },
     )
 }
 
-/// `config_text` with `variable_name` added to the `share-sockets` child of
-/// the `remote-server` block that names `server_reference`
+/// `config_text` with `added_value` added to the `list_key` child of the
+/// `remote-server` block that names `server_reference`
 /// ([`find_remote_server_block`]), or with a new block at the end when none
-/// does. `Ok(None)` when the block already names `variable_name`. Every other
+/// does. `Ok(None)` when the child already lists `added_value`. Every other
 /// byte stays.
-fn add_share_socket_to_config_text(
+fn add_remote_server_list_value_to_config_text(
     config_text: &str,
     server_reference: &str,
-    variable_name: &str,
+    list_key: &str,
+    added_value: &str,
 ) -> Result<Option<String>, ()> {
     let config_document: kdl::KdlDocument = config_text.parse().map_err(|_| ())?;
-    let added_child_text = format!("share-sockets \"{}\"", escape_kdl_string(variable_name));
+    let added_child_text = format!("{list_key} \"{}\"", escape_kdl_string(added_value));
     let Some((block_node_index, block_node)) =
         find_remote_server_block(&config_document, server_reference)
     else {
@@ -1447,10 +1504,10 @@ fn add_share_socket_to_config_text(
             &added_child_text,
         )));
     };
-    let share_sockets_node = block_node
+    let list_node = block_node
         .children()
-        .and_then(|block_children| block_children.get("share-sockets"));
-    let Some(share_sockets_node) = share_sockets_node else {
+        .and_then(|block_children| block_children.get(list_key));
+    let Some(list_node) = list_node else {
         return add_remote_server_block_child(
             config_text,
             &config_document,
@@ -1459,16 +1516,16 @@ fn add_share_socket_to_config_text(
         )
         .map(Some);
     };
-    let has_variable_name = share_sockets_node.entries().iter().any(|socket_entry| {
-        socket_entry.name().is_none() && socket_entry.value().as_string() == Some(variable_name)
+    let is_value_listed = list_node.entries().iter().any(|list_entry| {
+        list_entry.name().is_none() && list_entry.value().as_string() == Some(added_value)
     });
-    if has_variable_name {
+    if is_value_listed {
         return Ok(None);
     }
     let mut updated_config_text = config_text.to_string();
     updated_config_text.insert_str(
-        compute_node_entries_end_offset(share_sockets_node),
-        &format!(" \"{}\"", escape_kdl_string(variable_name)),
+        compute_node_entries_end_offset(list_node),
+        &format!(" \"{}\"", escape_kdl_string(added_value)),
     );
     Ok(Some(updated_config_text))
 }

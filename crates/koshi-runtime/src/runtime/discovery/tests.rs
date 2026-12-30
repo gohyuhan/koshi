@@ -132,7 +132,7 @@ fn a_command_pane_reports_its_argv_program_first() {
         Command::NewPane(koshi_core::command::NewPaneArgs {
             placement: NewPanePlacement::Split {
                 source_pane_id: Some(root_pane_id),
-                tab_id: None,
+                tab_reference: None,
                 direction: Direction::Right,
             },
             working_directory: None,

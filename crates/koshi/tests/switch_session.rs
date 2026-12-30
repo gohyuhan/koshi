@@ -18,7 +18,8 @@
 use koshi_core::command::{Command, CommandEnvelope, CommandSource, SwitchSessionArgs};
 use koshi_core::ids::{ClientId, CommandId};
 use koshi_ipc::event::SessionEvent;
-use koshi_ipc::protocol::{IpcRequest, IpcRequestKind};
+use koshi_ipc::machine_uptime::MachineUptime;
+use koshi_ipc::protocol::{ClientRequest, IpcRequestKind};
 use koshi_ipc::transport::Connection;
 
 mod common;
@@ -41,8 +42,9 @@ fn submit_session_command(connection: &mut Connection, client_id: ClientId, comm
         CommandSource::from_key_binding(client_id),
         command,
     );
-    let submit_request = IpcRequest {
+    let submit_request = ClientRequest {
         request_id: 3,
+        typed_at: MachineUptime::read(),
         request_kind: IpcRequestKind::SubmitCommand {
             command_envelope: Box::new(command_envelope),
             fired_action: None,

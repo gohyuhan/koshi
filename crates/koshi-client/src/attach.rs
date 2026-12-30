@@ -42,21 +42,19 @@
 //! carried layout back holds no record, a record whose tab closed is not
 //! handed back, and a record an earlier attach already claimed is not handed
 //! back again. A session that moves this client to another session comes back
-//! the same way. Keys and pastes typed while the client comes back are held in
-//! the order typed and sent after the size report on the new link. The hold
-//! keeps at most 1024 inputs and one frame of paste text: past either, every
-//! input typed during that restart is dropped. While pane placement mode, the
-//! move chooser, or floating pane move mode is on, nothing is held.
+//! the same way. The input typed on either side of the restart goes up again
+//! under the rules of `sent_input`. While pane placement mode, the move
+//! chooser, or floating pane move mode is on, nothing is held.
 //!
 //! A viewer of a session on a server sends a `Ping` every third of
 //! `remote-link-timeout-ms` while it waits for the session's answer to its
 //! `Attach`. Once joined, it sends `AttachAnswerReceived` at once, and its
 //! next request goes up at once too: a `Ping` on the first link, the size
 //! report on each link it gets back, followed by a `Ping`. A `Ping` then
-//! follows every third of `remote-link-timeout-ms` after the last one. While
-//! `local-echo` is not `never` and no answer is waited for, that `Ping` is a
-//! `MeasureRoundTrip`, and the time until its answer is the round trip that
-//! `local-echo "auto"` reads. The
+//! follows every third of `remote-link-timeout-ms` after the last one. While no
+//! answer to an earlier one is waited for, that `Ping` is a `MeasureRoundTrip`,
+//! and the time until its answer is the round trip that `local-echo "auto"` and
+//! `link_check` read. The
 //! session writes a `Pong` whenever it has written the viewer nothing for a
 //! third of `remote-link-timeout-ms`. A viewer that reads nothing on the link
 //! for `remote-link-timeout-ms` counts the link as dropped. A write to the
@@ -64,20 +62,31 @@
 //! thread that writes the link, with the requests it holds. A paste that takes
 //! longer than that keeps the link while each socket write puts bytes on it,
 //! and the session's `Pong` frames keep reaching the viewer meanwhile.
-//! Example: with the default `30000`, a laptop that sleeps, or a network that
-//! changes under the link, drops it 30 seconds after the last bytes read. A
+//! Example: with the default `30000`, a link whose network stops passing bytes
+//! drops 30 seconds after the last bytes read. A
 //! link to a session on this machine sends no `Ping` and has no limit.
+//!
+//! A change of this machine's addresses, or its wake from sleep, checks a link
+//! to a session on a server sooner (`link_check`). A link whose own address is
+//! gone drops at once. Another link gets a `MeasureRoundTrip`, and drops when
+//! no byte arrives for 2 seconds plus the last measured round trip. The
+//! forwards, the paste uploads and the pane downloads leave a link that drops
+//! this way with the viewer. Typed input that gets no byte back for 5 seconds
+//! draws `no answer for 5s` on the tab strip.
 //!
 //! A dropped link to a session on a server is not a way out either, while
 //! `remote-reconnect` is on. The viewer draws
 //! `RECONNECTING (attempt 1, retry in 1s)` on its tab strip, counting the
 //! seconds down to each dial, and `RECONNECTING (attempt 1, dialing)` while a
-//! dial runs. It dials that server again — after 1 second, then 2, 4, 8, and 8
-//! seconds before every dial after that — until it joins or 120 seconds pass.
-//! A dial the server answers with a refusal — a certificate that
-//! is not the expected one, a secret it does not admit, a session that secret does
-//! not reach, or a protocol version this build does not accept — is not dialed
-//! again, and the viewer stops there.
+//! dial runs. It dials that server again — after 1 second, then 2, 4, 8, 16, 32,
+//! and 60 seconds before every dial after that — until it joins or the user
+//! quits. A key press, a change of this machine's addresses and a wake from
+//! sleep start the next dial at once, at most one each second, and that dial
+//! takes the place of one that still runs. A server that presents another
+//! certificate is dialed again, and the viewer posts one notification about it.
+//! A dial the server answers with a refusal — a secret it does not admit, a
+//! session that secret does not reach, or a protocol version this build does not
+//! accept — is not dialed again, and the viewer stops there.
 //! Each dial first reads the saved server at the address the viewer joined
 //! through from the saved-server store, dials with the secret and the
 //! certificate fingerprint it holds then, and names it by its saved name then:
@@ -90,8 +99,9 @@
 //! scroll offset of each pane, under the same client id. A session that no
 //! longer holds that view, or that still held the viewer's client as attached
 //! when the dial arrived, mints a fresh client, and the viewer takes that id
-//! as its own. Everything typed
-//! while the viewer had no link is dropped and never sent. On the new link the
+//! as its own. The input that the session did not take, and the input typed while
+//! the viewer had no link, go up again under the rules of `sent_input`. On the
+//! new link the
 //! viewer reads the terminal's size again and reports it. The screen keeps the
 //! last frame it drew, at the size it was drawn for, until the viewer joins
 //! again — a terminal resized over that stretch repaints when the first frame
@@ -159,16 +169,18 @@
 //! compares these values with the state shown on the screen and repaints when
 //! one changes.
 
+use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::mem::take;
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(unix)]
 use std::sync::{LazyLock, PoisonError};
@@ -186,7 +198,7 @@ use crate::mouse::MouseAction;
 use crate::PlacementInputAction;
 use crate::{compute_core_pane_area, Client, LinkStatus, PlacementTargetOutcome};
 use koshi_config::layer::PartialKoshiConfig;
-use koshi_config::types::RemoteServerConfig;
+use koshi_config::types::{ClientConfig, RemoteServerConfig};
 use koshi_core::action::{ActionReference, ClientActionKind};
 use koshi_core::attention::HeldPane;
 use koshi_core::client::ClientOrigin;
@@ -202,22 +214,23 @@ use koshi_core::geometry::{Direction, PixelCellSize, Rect as CoreRect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
 use koshi_core::key::{KeyEventKind, KeyInput, KeySequence};
 use koshi_core::lock::LockMode;
-use koshi_core::mouse::{MouseAnswer, MouseInput};
-use koshi_core::notification::NotificationQueue;
+use koshi_core::mouse::{MouseAnswer, MouseInput, MouseKind};
+use koshi_core::notification::{NotificationQueue, NotificationSeverity};
 use koshi_core::registry::ActionRegistry;
 use koshi_core::resolve::{resolve_action_with_scroll_line_count, DispatchPlan, ResolveError};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::error::IpcError;
-use koshi_ipc::event::{IncomingEvent, SessionEvent};
+use koshi_ipc::event::{IncomingEvent, SessionEvent, ViewerRequest};
 use koshi_ipc::image_chunk::ImageChunkFrame;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::placement::PanePlacementPreviewTarget;
 use koshi_ipc::protocol::{
-    ClientActionRefusal, ClipboardReadOutcome, ConnectionToken, FiredAction, IncomingResponse,
-    IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent, ViewerOpenOutcome,
-    WireMouseAction,
+    ClientActionRefusal, ClientRequest, ClipboardReadOutcome, ConnectionToken, FiredAction,
+    IncomingResponse, IpcRequest, IpcRequestKind, IpcResult, PaintedInputView, ViewerConsent,
+    ViewerOpenOutcome, WireMouseAction,
 };
 use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
-use koshi_ipc::remote_wire::RemoteSessionRow;
+use koshi_ipc::remote_wire::{AccessTerm, RemoteSessionListing};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
 };
@@ -243,6 +256,7 @@ use koshi_runtime::runtime::painted_update::{
 use crate::terminal;
 use crate::terminal::build_hyperlink_uri_by_written_id;
 use crate::terminal::TerminalInput;
+use access_end::AccessEndWatch;
 use koshi_core::ids::{format_session_target, parse_owned_session_id, parse_prefixed_uuid};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
 use koshi_link::config::{
@@ -251,7 +265,7 @@ use koshi_link::config::{
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
-use koshi_link::forward_client::carrier::AttachedForwardCarrier;
+use koshi_link::forward_client::carrier::{AttachedForwardCarrier, ForwardedPortReader};
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::progress_line::ProgressLine;
@@ -266,15 +280,21 @@ use koshi_link::remote_client::{
 };
 use koshi_link::router_client::{self, submit_router_request};
 use koshi_link::talk;
+use link_check::{LinkCheck, LinkCheckStep, MachineSleepClock, NetworkWatch};
 use local_echo::{LocalEcho, PredictedEcho};
 use pane_download::{EndedDownloadAttempt, PaneDownload};
 use pane_link_click::clicked_text::{read_clicked_text, ShownFrame};
 use paste_upload::{PasteUpload, PasteUploadEvent, RemoteSession, UploadDestination};
+use send_enter_question::{is_pane_input, LineCheck};
+use sent_input::{is_input_recent, LostInput, SessionClock, UntakenInput};
 
+mod access_end;
 mod automatic_forward;
 mod clipboard_copy;
 mod clipboard_read_request;
+mod forward_start_request;
 mod forward_worker;
+mod link_check;
 mod local_echo;
 /// Rebuilding the snapshot this terminal paints from the frame the session
 /// sent.
@@ -283,6 +303,9 @@ mod pane_download;
 mod pane_link_click;
 mod paste_upload;
 mod remote_action_question;
+mod remote_server_list_save;
+mod send_enter_question;
+mod sent_input;
 mod session_folder_follow;
 mod viewer_config_watch;
 mod viewer_open_request;
@@ -306,15 +329,21 @@ const FIRST_POST_ATTACH_REQUEST_ID: u64 = 3;
 /// it dials: 1 second.
 const FIRST_REDIAL_WAIT_DURATION: Duration = Duration::from_secs(1);
 
-/// The longest one redial waits before it dials: 8 seconds.
-const MAX_REDIAL_WAIT_DURATION: Duration = Duration::from_secs(8);
-
-/// How long a remote viewer keeps redialing after its link dropped: 120
+/// The longest one redial of an attached terminal waits before it dials: 60
 /// seconds.
-const REDIAL_WINDOW_DURATION: Duration = Duration::from_secs(120);
+const MAX_REDIAL_WAIT_DURATION: Duration = Duration::from_secs(60);
 
-/// The most keys, fired bindings and pastes a restart rejoin holds for the
-/// restarted session: 1024.
+/// The longest one redial waits while no terminal is attached, where no key and
+/// no change of the network starts a dial: 8 seconds. A terminal that came back
+/// after a restart, `koshi upload --remote` and `koshi download --remote` use
+/// it.
+pub const MAX_UNATTENDED_REDIAL_WAIT_DURATION: Duration = Duration::from_secs(8);
+
+/// The least time between the starts of two dials that a key press or a change
+/// of the network asks for: 1 second.
+const MIN_DIAL_START_INTERVAL_DURATION: Duration = Duration::from_secs(1);
+
+/// The most keys, fired bindings and pastes an [`InputHold`] holds: 1024.
 const MAX_HELD_INPUT_COUNT: usize = 1024;
 
 /// How long quitting with a link waits for the writer thread to hand every
@@ -407,9 +436,9 @@ pub(crate) struct ViewerPaint {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed ([`Client::get_keybinding_hint_popup_content`]).
     pub(crate) keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
-    /// The text of the file upload card, or `None` while no card shows
-    /// ([`Client::get_file_upload_card_text`]).
-    pub(crate) file_upload_card_text: Option<String>,
+    /// The text of the prompt card, or `None` while no card shows
+    /// ([`Client::get_prompt_card_text`]).
+    pub(crate) prompt_card_text: Option<String>,
 }
 
 /// How long one placement preview change, committed placement slide,
@@ -604,7 +633,7 @@ impl ViewerPaint {
             notification_revision: client.get_notification_history().get_revision(),
             config_revision: client.get_config_revision(),
             keybinding_hint_popup_content: client.get_keybinding_hint_popup_content().cloned(),
-            file_upload_card_text: client.get_file_upload_card_text().map(str::to_owned),
+            prompt_card_text: client.get_prompt_card_text().map(str::to_owned),
         }
     }
 }
@@ -2262,8 +2291,8 @@ enum AttachmentEnding {
     /// running without this client.
     RefusedAfterRestart(Box<CliError>),
     /// A remote viewer's link broke and its redial gave up, carrying the cause
-    /// it gave up on: the refusal a dial got, the last unreachable cause when
-    /// the redial window closed, or the panic of an attempt's thread. The
+    /// it gave up on: the refusal a dial got, or the panic of an attempt's
+    /// thread. The
     /// session keeps running without this viewer.
     LinkLost(Box<CliError>),
     /// The quit keybinding fired while the viewer had no link: during a redial
@@ -2434,11 +2463,13 @@ enum Incoming {
         /// Which viewer socket request owns the stream.
         viewer_socket_request_id: u64,
     },
-    /// The result of saving one `Always` viewer socket answer's
-    /// `share-sockets` config write.
-    ViewerSocketShareSaveFinished {
-        /// Why `share-sockets` was not saved, or `None` when it was saved.
-        share_socket_save_failure_detail: Option<String>,
+    /// The result of writing the value of one `Always` answer into a list of the
+    /// server's `remote-server` block.
+    RemoteServerListSaveFinished {
+        /// The list that the value belongs to.
+        list_key: remote_server_list_save::RemoteServerListKey,
+        /// Why the value was not saved, or `None` when it was saved.
+        save_failure_detail: Option<String>,
     },
     /// The answer to the question whether the server may act on this machine
     /// was not written to `koshi.kdl`.
@@ -2461,8 +2492,15 @@ enum Incoming {
     /// reports it, boxed.
     Input(Box<TerminalInput>),
     /// What one attempt to get the link back ended with. Only
-    /// [`run_without_link`] starts an attempt, one at a time.
-    RejoinAnswer(RejoinAnswer),
+    /// [`run_without_link`] starts an attempt.
+    RejoinAttemptEnded {
+        /// What it ended with.
+        rejoin_answer: RejoinAnswer,
+        /// Whether a newer attempt took its place.
+        is_superseded: Arc<AtomicBool>,
+    },
+    /// An address of this machine changed ([`NetworkWatch`]).
+    NetworkChanged,
     /// What a worker of the paste upload reported
     /// ([`Uplink::handle_paste_upload_event`]).
     PasteUpload(PasteUploadEvent),
@@ -2496,7 +2534,7 @@ enum RejoinAnswer {
     /// loop takes it, boxed.
     Joined(Box<JoinedSessionGuard>),
     /// The attempt did not reach the session, for the cause carried here. A
-    /// redial dials again if its next pause fits the window.
+    /// redial dials again.
     Unreachable(CliError),
     /// The attempt ended the attachment with the ending carried here.
     Ended(AttachmentEnding),
@@ -2567,8 +2605,37 @@ struct Uplink {
     /// session owns its own table and runs those commands; this one only names
     /// what they are.
     registry: ActionRegistry,
-    /// The `request_id` the next request carries.
+    /// The `request_id` the next request carries. It rises over every link of
+    /// the attachment.
     next_request_id: u64,
+    /// The typed input sent and not yet taken by the session, oldest first
+    /// ([`sent_input`]). It lives across links.
+    untaken_inputs: VecDeque<UntakenInput>,
+    /// The input typed since the link ended, or `None` once more was typed than
+    /// an [`InputHold`] holds, and while the link stands.
+    offline_hold: Option<InputHold>,
+    /// The time the held input that goes up now was typed, or `None` while the
+    /// viewer sends input as it is typed. The inner `None` is a time that this
+    /// machine could not read.
+    held_input_typed_at: Option<Option<MachineUptime>>,
+    /// The typed input that did not reach the session and that no notice named
+    /// yet.
+    lost_input: LostInput,
+    /// The `input_refusal_count` this link last answered with
+    /// `AcceptInputAfterRefusal`, or `0`.
+    answered_input_refusal_count: u64,
+    /// The uptime clock of the session's machine.
+    session_clock: SessionClock,
+    /// When the session last answered an Attach or a heartbeat, on this
+    /// machine's uptime clock.
+    session_answered_at: Option<MachineUptime>,
+    /// The answer check of the link that stands to a session on another
+    /// machine. `None` for a session on this machine, and while no link
+    /// stands.
+    link_check: Option<LinkCheck>,
+    /// The check of the line at the pane's prompt after lost input
+    /// ([`send_enter_question`]).
+    line_check: LineCheck,
     /// The placement target this link last named as the client's pane
     /// placement preview, in the link's Attach or in its last
     /// `SetPanePlacementPreview`, or `None` when it names none.
@@ -2585,6 +2652,12 @@ struct Uplink {
     /// The session's name as the last painted frame named it, or its id
     /// before the first frame.
     session_name: String,
+    /// The name or address of the server that runs the session, such as
+    /// `desk`, as the dial of the newest link read it, or `None` for a session
+    /// on this machine.
+    server_label: Option<String>,
+    /// The warning before the access to that server ends.
+    access_end_watch: AccessEndWatch,
     /// Whether the attachment holds a link to the session.
     is_linked: bool,
     /// How many times the attachment's link to the session came back. Each
@@ -2608,6 +2681,9 @@ struct Uplink {
     /// The forward worker's job queue, or `None` before the carrier's
     /// first start. Lives across links.
     forward_job_sender: Option<mpsc::Sender<forward_worker::ForwardWorkerJob>>,
+    /// Tells which loopback ports the forward worker forwards, or `None`
+    /// before the carrier's first start.
+    forwarded_port_reader: Option<ForwardedPortReader>,
     /// The transfer ticket the forward worker's starts and closes
     /// present, shared with the worker thread. The loop sets it on every
     /// restored link.
@@ -2616,7 +2692,8 @@ struct Uplink {
     /// reports onto.
     incoming_sender: mpsc::SyncSender<Incoming>,
     /// Whether the forward worker may hold automatic forwards: a port set
-    /// went to it after its last `StopAutomaticForwards` job.
+    /// went to it after its last `StopAutomaticForwards` or
+    /// `EndForwardsWithoutPermission` job.
     is_automatic_forwarding_on: bool,
     /// The numbers of the inputs sent, and the typed text drawn before the
     /// session's frame arrives.
@@ -2640,7 +2717,7 @@ struct Uplink {
 /// One item the writer thread writes: a numbered JSON request, or one viewer
 /// socket stream frame.
 enum UplinkFrame {
-    Request(IpcRequest),
+    Request(Arc<ClientRequest>),
     ViewerSocketBinary {
         frame_head: [u8; koshi_ipc::viewer_socket_stream::VIEWER_SOCKET_FRAME_HEAD_BYTE_COUNT],
         frame_body: Vec<u8>,
@@ -2749,6 +2826,9 @@ struct UplinkWriter {
     /// Reports [`mpsc::RecvTimeoutError::Disconnected`] once the thread has
     /// ended. Nothing is ever sent on it.
     writer_end_receiver: mpsc::Receiver<()>,
+    /// The `request_id` of the newest request that the link took, or `0`
+    /// before the first.
+    last_written_request_id: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
@@ -2761,6 +2841,7 @@ impl UplinkWriter {
             request_sender: frame_sender,
             direct_request_sender: Some(request_sender),
             writer_end_receiver: mpsc::channel().1,
+            last_written_request_id: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 }
@@ -2771,6 +2852,14 @@ impl Uplink {
     /// doing, so this never waits. `local_echo` numbers and predicts the inputs
     /// the request carries first ([`LocalEcho::record_request`]).
     ///
+    /// A request that carries typed input
+    /// ([`IpcRequestKind::is_typed_input`]) names the time it was typed: the
+    /// time of the held input that goes up now, and else the time of this call.
+    /// It stays in `untaken_inputs` until the session takes it.
+    ///
+    /// Typed input and a `MeasureRoundTrip` start the wait for an answer of the
+    /// session ([`LinkCheck::note_request_sent`]).
+    ///
     /// A request over the frame cap is dropped by the writer and never
     /// answered. A queue nobody takes from is a writer thread that has ended,
     /// which only a broken connection does; the reading half meets that same
@@ -2778,24 +2867,77 @@ impl Uplink {
     /// dropped and the number is still taken.
     fn send_request(&mut self, mut request_kind: IpcRequestKind) -> u64 {
         let request_id = self.next_request_id;
+        let sent_at = Instant::now();
         self.local_echo
-            .record_request(&mut request_kind, request_id, Instant::now());
-        let ipc_request = IpcRequest {
-            request_id,
-            request_kind,
+            .record_request(&mut request_kind, request_id, sent_at);
+        let is_round_trip_request = matches!(request_kind, IpcRequestKind::MeasureRoundTrip);
+        if is_round_trip_request {
+            self.session_clock
+                .note_round_trip_request(request_id, MachineUptime::read());
+        }
+        let is_typed_input = request_kind.is_typed_input();
+        if let Some(link_check) = &mut self.link_check {
+            if is_typed_input || is_round_trip_request {
+                link_check.note_request_sent(is_round_trip_request.then_some(request_id), sent_at);
+            }
+        }
+        let typed_at = if is_typed_input {
+            self.held_input_typed_at.unwrap_or_else(MachineUptime::read)
+        } else {
+            None
         };
+        let client_request = Arc::new(ClientRequest {
+            request_id,
+            typed_at: self.session_clock.find_session_uptime(typed_at),
+            request_kind,
+        });
+        if is_typed_input {
+            self.untaken_inputs.push_back(UntakenInput {
+                client_request: Arc::clone(&client_request),
+                typed_at,
+            });
+        }
         self.next_request_id += 1;
         if let Some(uplink_writer) = &self.uplink_writer {
             #[cfg(test)]
             if let Some(direct_request_sender) = &uplink_writer.direct_request_sender {
-                let _ = direct_request_sender.send(ipc_request);
+                let _ = direct_request_sender.send(IpcRequest {
+                    request_id,
+                    request_kind: client_request.request_kind.clone(),
+                });
                 return request_id;
             }
             let _ = uplink_writer
                 .request_sender
-                .send(UplinkFrame::Request(ipc_request));
+                .send(UplinkFrame::Request(client_request));
         }
         request_id
+    }
+
+    /// Take `session_uptime` from the session's answer to the round trip
+    /// request `request_id`, which arrived now.
+    fn take_round_trip_uptime(&mut self, request_id: u64, session_uptime: Option<MachineUptime>) {
+        if let Some(link_check) = &mut self.link_check {
+            link_check.note_round_trip_answer(request_id);
+        }
+        self.session_answered_at = MachineUptime::read();
+        self.session_clock.take_round_trip_answer(
+            request_id,
+            session_uptime,
+            self.session_answered_at,
+        );
+    }
+
+    /// Take `session_uptime` from the answer to an Attach, which arrived at
+    /// `attach_answered_at` on this machine's uptime clock.
+    fn take_attach_uptime(
+        &mut self,
+        session_uptime: Option<MachineUptime>,
+        attach_answered_at: Option<MachineUptime>,
+    ) {
+        self.session_answered_at = attach_answered_at;
+        self.session_clock
+            .take_attach_answer(session_uptime, attach_answered_at);
     }
 
     /// Queue one viewer socket stream frame for the writer thread.
@@ -2830,6 +2972,37 @@ impl Uplink {
                 frame_body,
                 byte_permit,
             });
+    }
+
+    /// Run the answer check of the link at `current_time`, and send the check
+    /// request when it is due. `has_network_changed` says that an address of
+    /// this machine changed, or that this machine slept, since the last call.
+    /// Returns whether the link is dead ([`LinkCheck`]): `false` for a session
+    /// on this machine.
+    fn is_link_dead(&mut self, has_network_changed: bool, current_time: Instant) -> bool {
+        let round_trip_duration = self.local_echo.get_round_trip_duration();
+        let last_written_request_id = self.uplink_writer.as_ref().map_or(0, |uplink_writer| {
+            uplink_writer.last_written_request_id.load(Ordering::SeqCst)
+        });
+        let Some(link_check) = &mut self.link_check else {
+            return false;
+        };
+        if has_network_changed && !link_check.note_network_change(round_trip_duration, current_time)
+        {
+            tracing::info!("this machine no longer has the address of the link");
+            return true;
+        }
+        match link_check.take_due_step(round_trip_duration, last_written_request_id, current_time) {
+            LinkCheckStep::Wait => false,
+            LinkCheckStep::SendCheck => {
+                self.send_request(IpcRequestKind::MeasureRoundTrip);
+                false
+            }
+            LinkCheckStep::LeaveLink => {
+                tracing::info!("the link gave no answer after the network changed");
+                true
+            }
+        }
     }
 
     /// Close the request queue and wait until its writer thread has written
@@ -2872,8 +3045,8 @@ impl Uplink {
     }
 
     /// Point the uplink at `uplink_writer`, a new connection to the session:
-    /// each request the loop sends goes there, numbered from
-    /// [`FIRST_POST_ATTACH_REQUEST_ID`]. The placement
+    /// each request the loop sends goes there, and the numbers go on. The
+    /// session refused no input on it. The placement
     /// target, the local input mode and the machine-action consent this link
     /// last named become `sent_placement_preview_target`,
     /// `is_sent_viewer_local_input_mode_on` and `sent_viewer_consent`, the
@@ -2887,7 +3060,7 @@ impl Uplink {
         sent_viewer_consent: ViewerConsent,
     ) {
         self.uplink_writer = Some(uplink_writer);
-        self.next_request_id = FIRST_POST_ATTACH_REQUEST_ID;
+        self.answered_input_refusal_count = 0;
         self.sent_placement_preview_target = sent_placement_preview_target;
         self.is_sent_viewer_local_input_mode_on = is_sent_viewer_local_input_mode_on;
         self.sent_viewer_consent = sent_viewer_consent;
@@ -2909,28 +3082,87 @@ impl Uplink {
     }
 
     /// Note that the attachment's link to the session ended, and apply it to
-    /// the forward worker, the paste upload and the pane downloads.
+    /// the forward worker, the paste upload and the pane downloads. An input
+    /// that waits for the answer to the question before an Enter is dropped, as
+    /// `[Cancel]` drops it. Input typed from here on is held for the next link
+    /// ([`start_offline_hold`](Self::start_offline_hold)).
     fn note_link_lost(&mut self, client: &mut Client) {
         self.is_linked = false;
+        self.link_check = None;
+        self.answer_send_enter_question(client, false);
+        self.start_offline_hold();
+        if self.server_label.is_none() {
+            self.session_answered_at = MachineUptime::read();
+        }
         self.queue_forward_job(forward_worker::ForwardWorkerJob::NoteAttachLinkLost);
         self.note_upload_link_lost(client);
         self.note_download_link_lost();
     }
 
+    /// End the forward link and each transfer connection to the session's
+    /// machine at once: the attachment's own link gave no answer after a change
+    /// of the network. Each one starts again on the next link, from the bytes
+    /// it already moved.
+    fn end_silent_connections(&mut self) {
+        self.queue_forward_job(forward_worker::ForwardWorkerJob::DropForwardLink);
+        self.paste_upload.end_attempt_connection();
+        self.pane_download.end_attempt_connections();
+    }
+
     /// Note that the attachment holds a link again, on an attach that the
     /// server handed `transfer_ticket`, add 1 to the link serial, and apply it
     /// to the paste upload and the pane downloads.
+    ///
+    /// When the session last answered on the old link more than
+    /// [`MAX_INPUT_AGE_DURATION`](koshi_ipc::protocol::MAX_INPUT_AGE_DURATION)
+    /// ago, the input that the paste upload holds is lost first
+    /// ([`lose_upload_hold`](Self::lose_upload_hold)).
     fn note_link_restored(
         &mut self,
         client: &mut Client,
         transfer_ticket: Option<ConnectionToken>,
     ) {
+        if !is_input_recent(self.session_answered_at, MachineUptime::read()) {
+            self.lose_upload_hold(client);
+        }
         self.is_linked = true;
         self.link_serial += 1;
         self.set_transfer_ticket(transfer_ticket.clone());
         self.note_forward_link_restored();
         self.note_upload_link_restored(client);
         self.note_download_link_restored(client);
+    }
+
+    /// Take `server_access`, the server that admitted the link: name it on
+    /// `client`'s tabline, and count to the warning before its access ends. A
+    /// `None`, for a session on this machine, changes nothing.
+    fn take_server_access(&mut self, client: &mut Client, server_access: Option<ServerAccess>) {
+        let Some(ServerAccess {
+            server_label,
+            access_term,
+            admitted_at,
+        }) = server_access
+        else {
+            return;
+        };
+        client.set_server_label(&server_label);
+        self.server_label = Some(server_label);
+        if let Some(admitted_at) = admitted_at {
+            self.access_end_watch
+                .take_access_term(access_term, admitted_at);
+        }
+    }
+
+    /// Post the warning on `client` that the access to the server ends soon,
+    /// when it is due ([`AccessEndWatch::post_due_warning`]).
+    fn post_due_access_end_warning(&mut self, client: &mut Client) {
+        let Some(server_label) = &self.server_label else {
+            return;
+        };
+        let granted_session_name =
+            (!self.can_find_pane_links).then_some(self.session_name.as_str());
+        self.access_end_watch
+            .post_due_warning(client, server_label, granted_session_name);
     }
 
     /// Set the transfer ticket the forward worker's start and close
@@ -2953,6 +3185,14 @@ impl Uplink {
         self.queue_forward_job(forward_worker::ForwardWorkerJob::RestoreLink {
             credential: koshi_ipc::remote_wire::ForwardCredential::TransferTicket(transfer_ticket),
         });
+    }
+
+    /// Whether this terminal forwards the loopback port `port` to the session's
+    /// machine, for a pane, for an opened URL or for a detected port.
+    fn is_port_forwarded(&self, port: u16) -> bool {
+        self.forwarded_port_reader
+            .as_ref()
+            .is_some_and(|forwarded_port_reader| forwarded_port_reader.is_port_forwarded(port))
     }
 
     /// Queue `forward_worker_job` on the forward worker thread. With no
@@ -2998,7 +3238,7 @@ impl Uplink {
         use koshi_ipc::protocol::ForwardStartOutcome;
         if !self.sent_viewer_consent.can_server_act_on_viewer {
             return Some(ForwardStartOutcome::Refused {
-                message: "allow-remote-actions is off for this server".to_string(),
+                message: forward_start_request::REMOTE_ACTIONS_OFF_TEXT.to_string(),
             });
         }
         let Home::Remote {
@@ -3006,12 +3246,12 @@ impl Uplink {
         } = home
         else {
             return Some(ForwardStartOutcome::Refused {
-                message: "this terminal has no server to forward to".to_string(),
+                message: "the terminal has no server to forward to".to_string(),
             });
         };
         if self.transfer_ticket.is_none() {
             return Some(ForwardStartOutcome::Refused {
-                message: "this terminal holds no ticket to carry a forward".to_string(),
+                message: forward_worker::NO_TICKET_TEXT.to_string(),
             });
         }
         if let Err(message) = self.ensure_forward_worker(saved_server_handle) {
@@ -3097,8 +3337,9 @@ impl Uplink {
 
     /// Give `carrier` to a new worker thread whose notices name the
     /// session's machine `server_label`. The thread owns the carrier
-    /// alone; this link keeps only its job queue.
+    /// alone; this link keeps its job queue and the reader of its ports.
     fn install_forward_worker(&mut self, carrier: AttachedForwardCarrier, server_label: String) {
+        self.forwarded_port_reader = Some(carrier.build_forwarded_port_reader());
         self.forward_job_sender = Some(forward_worker::spawn_forward_worker(
             carrier,
             server_label,
@@ -3180,16 +3421,26 @@ impl Uplink {
         self.is_sent_viewer_local_input_mode_on = is_viewer_local_input_mode_on;
     }
 
-    /// Say what the session may do on this machine (`SetViewerConsent`)
-    /// when `viewer_consent` differs from what this link said last. Sends
-    /// nothing when they are equal. A consent that does not allow automatic
-    /// forwards while the forward worker may hold some first queues a
-    /// `StopAutomaticForwards` job.
-    fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
-        if !viewer_consent.should_auto_forward_ports && self.is_automatic_forwarding_on {
+    /// End the forwards that `viewer_consent` does not allow: every forward of
+    /// this terminal when the server may not act on this machine, else the
+    /// automatic ones when it may not forward its ports by itself.
+    fn end_forwards_without_consent(&mut self, viewer_consent: ViewerConsent) {
+        if !viewer_consent.can_server_act_on_viewer {
+            self.is_automatic_forwarding_on = false;
+            self.queue_forward_job(forward_worker::ForwardWorkerJob::EndForwardsWithoutPermission);
+        } else if !viewer_consent.should_auto_forward_ports && self.is_automatic_forwarding_on {
             self.is_automatic_forwarding_on = false;
             self.queue_forward_job(forward_worker::ForwardWorkerJob::StopAutomaticForwards);
         }
+    }
+
+    /// End the forwards that `viewer_consent` does not allow
+    /// ([`end_forwards_without_consent`](Self::end_forwards_without_consent)),
+    /// then say what the session may do on this machine (`SetViewerConsent`)
+    /// when `viewer_consent` differs from what this link said last. Sends
+    /// nothing when they are equal.
+    fn send_viewer_consent(&mut self, viewer_consent: ViewerConsent) {
+        self.end_forwards_without_consent(viewer_consent);
         if self.sent_viewer_consent == viewer_consent {
             return;
         }
@@ -3227,7 +3478,7 @@ impl Uplink {
             CommandSource::from_mouse(client.get_client_id()),
             Command::FocusPane(FocusPaneArgs {
                 focus_target: FocusTarget::Pane(pane_id),
-                client_id: Some(client.get_client_id()),
+                client_id: None,
             }),
         );
         self.send_request(IpcRequestKind::SubmitCommand {
@@ -3247,6 +3498,8 @@ impl Uplink {
     /// - `FileUpload` runs its action on the paste upload
     ///   ([`Uplink::run_file_upload_action`]), typed against the move count of
     ///   `fired_action`, or of the newest painted frame for a mouse event.
+    /// - `AnswerSendEnterQuestion` answers the question before an Enter
+    ///   ([`Uplink::answer_send_enter_question`]).
     /// - `Consumed` sends nothing.
     fn submit_placement_input_action(
         &mut self,
@@ -3277,6 +3530,9 @@ impl Uplink {
                     expected_placed_tab_layout: *expected_placed_tab_layout,
                     fired_action: fired_action.cloned(),
                 });
+            }
+            PlacementInputAction::AnswerSendEnterQuestion { should_send } => {
+                self.answer_send_enter_question(client, should_send);
             }
             PlacementInputAction::FileUpload { file_upload_action } => {
                 let painted_input_pane_moved_by_others_count = match fired_action {
@@ -3405,7 +3661,12 @@ impl Uplink {
     /// A lock binding switches `client` to the lock mode it sets at once, as
     /// [`Client::apply_lock_command`] says, and goes up as `SetLockMode` for
     /// that mode under a new command id: `core:toggle-lock` in `Normal` goes
-    /// up as `SetLockMode` with `is_locked: true`. Every other plan runs as
+    /// up as `SetLockMode` with `is_locked: true`.
+    ///
+    /// An input that waits for the answer to the question before an Enter is
+    /// dropped first, except by the question's own actions and the keybinding
+    /// hint popup's. A binding that writes to a pane goes through the check of
+    /// the line ([`Uplink::send_held_input`]). Every other plan runs as
     /// [`Self::run_dispatch_plan`] runs it. An action the table refuses sends
     /// nothing.
     fn submit_bound_action(
@@ -3421,6 +3682,18 @@ impl Uplink {
         else {
             return ControlFlow::Continue(());
         };
+        let is_question_kept = matches!(
+            &dispatch_plan,
+            DispatchPlan::ClientAction(client_action_kind)
+                if client_action_kind.is_keybinding_hint_popup_action()
+                    || matches!(
+                        client_action_kind,
+                        ClientActionKind::SendEnter | ClientActionKind::CancelEnter
+                    )
+        );
+        if !is_question_kept {
+            self.answer_send_enter_question(client, false);
+        }
         let is_run_while_held = match &dispatch_plan {
             DispatchPlan::ClientAction(client_action_kind) => {
                 is_run_while_input_is_held(*client_action_kind)
@@ -3440,6 +3713,17 @@ impl Uplink {
                 lock_command_id,
                 build_set_lock_mode_command(lock_mode),
                 Some(&fired_action),
+            );
+            return ControlFlow::Continue(());
+        }
+        if matches!(&dispatch_plan, DispatchPlan::Command(command) if is_pane_input(command)) {
+            client.close_notification_center();
+            self.send_held_input(
+                client,
+                HeldInput::FiredBinding {
+                    dispatch_plan,
+                    fired_action,
+                },
             );
             return ControlFlow::Continue(());
         }
@@ -3602,12 +3886,32 @@ struct JoinedSession {
     connection_token: ConnectionToken,
     /// What the session answered to this client's Attach.
     attach_answer: SessionAttachAnswer,
+    /// When that answer arrived, on this machine's uptime clock.
+    attach_answered_at: Option<MachineUptime>,
     /// The ticket the serving machine handed this attach, which opens its
     /// transfer connections while the attach lives. `None` on a connection to
     /// a session on this machine.
     transfer_ticket: Option<ConnectionToken>,
     /// The exact consent this connection's Attach carried.
     attach_viewer_consent: ViewerConsent,
+    /// The address of this machine that the connection leaves from. `None` on
+    /// a connection to a session on this machine.
+    local_address: Option<SocketAddr>,
+    /// The server that admitted this connection. `None` on a connection to a
+    /// session on this machine.
+    server_access: Option<ServerAccess>,
+}
+
+/// The server that admitted one connection, and how long its access lasts.
+struct ServerAccess {
+    /// The server's name, else its first address, as its record held it at the
+    /// dial ([`remote_client::format_saved_server_label`]).
+    server_label: String,
+    /// How long the access still worked at `admitted_at`, or `None` for access
+    /// with no end.
+    access_term: Option<AccessTerm>,
+    /// When the server admitted the connection, on this machine's uptime clock.
+    admitted_at: Option<MachineUptime>,
 }
 
 /// What a session answered to this client's Attach.
@@ -3628,6 +3932,11 @@ struct SessionAttachAnswer {
     client_origin: ClientOrigin,
     /// The system the session says it runs on.
     session_os_family: OsFamily,
+    /// The number of the last input the session took from the client this
+    /// attach got back, or `None` when the session has no record of one.
+    last_taken_request_id: Option<u64>,
+    /// The uptime of the session's machine when it answered.
+    session_uptime: Option<MachineUptime>,
 }
 
 /// Resolve what the user typed to one running session, through
@@ -3820,8 +4129,8 @@ pub fn return_to_remote_session(
 /// the attach takes a new client.
 ///
 /// # Errors
-/// [`CliError::Runtime`] when nothing this secret reaches is running on the
-/// server, and what ends the attachment.
+/// What [`remote_client::build_no_session_error`] gives when the server runs no
+/// session that this secret reaches, and what ends the attachment.
 pub fn attach_remote_session(
     mut server_connection: RemoteLink,
     saved_server: SavedServer,
@@ -3876,8 +4185,7 @@ pub fn connect_for_listing(
 /// session.
 ///
 /// A `selector` goes to the server with no listing before it. With `None`, the
-/// sessions are listed, and the answer is `false`, with nothing attached, when the
-/// server runs no session that this machine reaches.
+/// sessions are listed first.
 ///
 /// # Errors
 /// Those of [`attach_remote_session`], and with no `selector` those of
@@ -3886,19 +4194,17 @@ pub fn attach_joined_server(
     joined_server: SavedServer,
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
-) -> Result<bool, CliError> {
+) -> Result<(), CliError> {
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
         None => {
             let (mut server_connection, _) = connect_for_listing(&joined_server)?;
-            let remote_session_rows = remote_client::list_remote_sessions(&mut server_connection)?;
+            let remote_session_listing =
+                remote_client::list_remote_sessions(&mut server_connection)?;
             drop(server_connection);
-            if remote_session_rows.is_empty() {
-                return Ok(false);
-            }
             select_remote_session(
                 &remote_client::format_saved_server_label(&joined_server),
-                &remote_session_rows,
+                &remote_session_listing,
             )?
         }
     };
@@ -3913,8 +4219,7 @@ pub fn attach_joined_server(
         koshi_paths::resolve_config_directory().as_deref(),
         loaded_app_config,
         Ok(None),
-    )?;
-    Ok(true)
+    )
 }
 
 /// Join the session a bare `koshi join` picks, from this user's own sessions
@@ -3998,18 +4303,27 @@ fn attach_selected_session_from_listing(
 /// so the prompt is a plain stdin read.
 ///
 /// # Errors
-/// [`CliError::Runtime`] when the secret reaches no running session on that
-/// server.
+/// What [`remote_client::build_no_session_error`] gives when
+/// `remote_session_listing` holds no session.
 fn select_remote_session(
     server_label: &str,
-    remote_session_rows: &[RemoteSessionRow],
+    remote_session_listing: &RemoteSessionListing,
 ) -> Result<SessionSelector, CliError> {
-    if remote_session_rows.is_empty() {
-        return Err(CliError::Runtime {
-            detail: format!("no session is reachable on {server_label}"),
-        });
+    if remote_session_listing.session_rows.is_empty() {
+        return Err(remote_client::build_no_session_error(
+            server_label,
+            None,
+            remote_session_listing,
+        ));
     }
-    let listed_session_rows: Vec<SessionRow> = remote_session_rows
+    if let Some(unanswered_session_note) = remote_client::format_unanswered_session_note(
+        server_label,
+        remote_session_listing.unanswered_session_count,
+    ) {
+        eprintln!("koshi: {unanswered_session_note}");
+    }
+    let listed_session_rows: Vec<SessionRow> = remote_session_listing
+        .session_rows
         .iter()
         .map(|remote_session_row| {
             SessionRow::from_session(
@@ -4333,9 +4647,14 @@ fn attach_once(
                 held_panes,
                 client_origin,
                 session_os_family,
+                last_taken_request_id,
+                session_uptime,
             },
+        attach_answered_at,
         transfer_ticket,
         attach_viewer_consent,
+        local_address,
+        server_access,
     } = joined_session_guard.release_joined_session();
     if should_read_input {
         spawn_input_relay(input_receiver, incoming_sender.clone());
@@ -4352,6 +4671,7 @@ fn attach_once(
     // sender to start the reader and the attempts it comes back on. A broken
     // connection reaches the loop as the failed read its own reader writes
     // here, so the link ends on that frame, not on the channel closing.
+    let (reader, link_check) = start_link_check(reader, local_address);
     spawn_frame_reader(reader, INITIAL_CONNECTION_INDEX, incoming_sender.clone());
 
     // The viewer half: this terminal's own keymap, colors and hint bar, read
@@ -4402,12 +4722,24 @@ fn attach_once(
     let mut uplink = Uplink {
         uplink_writer: Some(spawn_uplink_writer(writer)),
         registry: ActionRegistry::new(),
-        next_request_id: FIRST_POST_ATTACH_REQUEST_ID,
+        next_request_id: FIRST_POST_ATTACH_REQUEST_ID
+            .max(last_taken_request_id.map_or(0, |last_taken| last_taken + 1)),
+        untaken_inputs: VecDeque::new(),
+        offline_hold: None,
+        held_input_typed_at: None,
+        lost_input: LostInput::default(),
+        answered_input_refusal_count: 0,
+        session_clock: SessionClock::default(),
+        session_answered_at: None,
+        link_check,
+        line_check: LineCheck::default(),
         sent_placement_preview_target: None,
         is_sent_viewer_local_input_mode_on: false,
         sent_viewer_consent: attach_viewer_consent,
         sent_is_terminal_focused: None,
         session_name: session_id.to_string(),
+        server_label: None,
+        access_end_watch: AccessEndWatch::default(),
         is_linked: true,
         link_serial: 0,
         transfer_ticket,
@@ -4415,6 +4747,7 @@ fn attach_once(
         paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
         pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
         forward_job_sender: None,
+        forwarded_port_reader: None,
         transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
         incoming_sender: incoming_sender.clone(),
         is_automatic_forwarding_on: false,
@@ -4431,22 +4764,15 @@ fn attach_once(
             &incoming_sender,
         ),
     };
+    uplink.take_attach_uptime(session_uptime, attach_answered_at);
+    uplink.take_server_access(&mut client, server_access);
     uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
     let saved_server = find_home_saved_server(home);
-    let viewer_consent = build_viewer_consent(
-        saved_server.as_ref().and_then(|saved_server| {
-            find_remote_server_config(
-                &client.get_client_config().remote_servers,
-                saved_server.server_name.as_deref(),
-                &saved_server.server_addresses,
-            )
-        }),
-        client
-            .get_client_config()
-            .notifications
-            .should_show_system_notifications,
-    );
-    uplink.send_viewer_consent(viewer_consent);
+    uplink.send_viewer_consent(build_home_viewer_consent(
+        home,
+        saved_server.as_ref(),
+        client.get_client_config(),
+    ));
     remote_action_question::ask_remote_action_question(
         &mut client,
         saved_server.as_ref(),
@@ -4602,6 +4928,11 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// when that `Ping` is a `MeasureRoundTrip`. Example: `30000` sends one at the
 /// start, then one every 10 seconds.
 ///
+/// On `Home::Remote`, the loop also runs the answer check of its link
+/// ([`link_check::LinkCheck`]). A link that the check finds dead after a change
+/// of the network counts as dropped, and its forwards, uploads and downloads
+/// leave it too ([`Uplink::end_silent_connections`]).
+///
 /// A loop that ends as [`AttachmentEnding::TerminalGone`],
 /// [`AttachmentEnding::SwitchSession`] or
 /// [`AttachmentEnding::RemoteRefusedThisBuild`] ends every forward first
@@ -4726,6 +5057,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         incoming_sender.clone(),
         host_clipboard_reader,
     );
+    let mut forward_start_requests = forward_start_request::ForwardStartRequests::new(
+        config_directory.map(Path::to_path_buf),
+        incoming_sender.clone(),
+    );
     let mut clipboard_copies =
         clipboard_copy::ClipboardCopies::new(incoming_sender.clone(), host_clipboard_writer);
     let mut remote_action_save_thread: Option<thread::JoinHandle<()>> = None;
@@ -4758,6 +5093,12 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         Home::Remote { .. } => Some(Instant::now()),
         Home::Local { .. } => None,
     };
+    // Reports a change of this machine's addresses, for a link that crosses a
+    // network.
+    let network_watch = match home {
+        Home::Remote { .. } => Some(NetworkWatch::start(incoming_sender.clone())),
+        Home::Local { .. } => None,
+    };
 
     let attachment_ending = loop {
         write_host_reply_bytes(uplink, terminal_writer);
@@ -4773,13 +5114,19 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         ),
                     ),
                     select_earliest_duration(
-                        uplink.paste_upload.compute_next_wakeup(current_time),
+                        select_earliest_duration(
+                            uplink.paste_upload.compute_next_wakeup(current_time),
+                            uplink.access_end_watch.compute_next_wakeup(),
+                        ),
                         uplink.pane_download.compute_next_wakeup(current_time),
                     ),
                 ),
                 select_earliest_duration(
                     select_earliest_duration(
-                        viewer_socket_requests.compute_next_wakeup(current_time),
+                        select_earliest_duration(
+                            viewer_socket_requests.compute_next_wakeup(current_time),
+                            forward_start_requests.compute_next_wakeup(current_time),
+                        ),
                         clipboard_read_requests.compute_next_wakeup(current_time),
                     ),
                     next_ping_at
@@ -4793,8 +5140,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         client.compute_next_notification_wakeup(current_time),
                     ),
                     select_earliest_duration(
-                        client.compute_next_reconnected_tag_wakeup(current_time),
-                        uplink.local_echo.compute_next_wakeup(current_time),
+                        select_earliest_duration(
+                            client.compute_next_reconnected_tag_wakeup(current_time),
+                            uplink.local_echo.compute_next_wakeup(current_time),
+                        ),
+                        uplink
+                            .link_check
+                            .as_ref()
+                            .and_then(|link_check| link_check.compute_next_wakeup(current_time)),
                     ),
                 ),
                 select_earliest_duration(
@@ -4803,6 +5156,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 ),
             ),
         );
+        let sleep_clock = MachineSleepClock::start(next_wakeup_duration);
         let incoming_event = match deferred_incoming_event.take() {
             Some(incoming_event) => Some(incoming_event),
             None => match next_wakeup_duration {
@@ -4819,6 +5173,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 },
             },
         };
+        let mut has_network_changed = network_watch.as_ref().is_some_and(|network_watch| {
+            network_watch.take_network_change() || sleep_clock.has_machine_slept()
+        });
         // Take a bounded group of queued events. A full group leaves the next
         // event in the channel, so the next pass starts without waiting and
         // image output, input timers, and outbound requests run between groups.
@@ -4864,6 +5221,16 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     ..
                 } => {
                     let update_sequence = received_painted_frame.update_sequence;
+                    let frame_client = &received_painted_frame.painted_frame.client_snapshot;
+                    if uplink.take_input_report(
+                        client,
+                        frame_client.last_taken_request_id,
+                        frame_client.input_refusal_count,
+                    ) {
+                        client.end_mouse_gestures();
+                        sent_border_moves.clear();
+                        pending_mouse_actions.clear();
+                    }
                     uplink
                         .local_echo
                         .take_frame_numbers(&received_painted_frame);
@@ -4930,6 +5297,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 } => {
                     viewer_socket_requests.handle_session_socket_frame(
                         uplink,
+                        client,
                         connection_index,
                         viewer_socket_frame,
                     );
@@ -5000,13 +5368,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         local_connection_result,
                     );
                 }
-                Incoming::ViewerSocketShareSaveFinished {
-                    share_socket_save_failure_detail,
-                    ..
+                Incoming::RemoteServerListSaveFinished {
+                    list_key,
+                    save_failure_detail,
                 } => {
-                    viewer_socket_request::post_share_socket_save_failure(
+                    remote_server_list_save::post_remote_server_list_save_failure(
                         client,
-                        share_socket_save_failure_detail.as_deref(),
+                        list_key,
+                        save_failure_detail.as_deref(),
                     );
                 }
                 Incoming::RemoteActionSaveFailed {
@@ -5119,6 +5488,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             dropped_command_rejection_count,
                             download_offers,
                             pane_listening_ports,
+                            waiting_viewer_requests,
                             ..
                         }) => {
                             uplink.reconcile_download_offers(client, &download_offers);
@@ -5140,7 +5510,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 &|pane_id| screen.is_pane_content_drawn(pane_id),
                             );
                             viewer_socket_requests.reset_viewer_sockets(uplink, client);
-                            clipboard_read_requests.reset_clipboard_reads(uplink, client);
+                            viewer_open_requests
+                                .withdraw_unlisted_open_requests(client, &waiting_viewer_requests);
+                            clipboard_read_requests.withdraw_unlisted_clipboard_reads(
+                                client,
+                                &waiting_viewer_requests,
+                            );
+                            forward_start_requests
+                                .withdraw_unlisted_forward_starts(client, &waiting_viewer_requests);
                             if let Err(take_error) = client.take_held_command_rejections(
                                 &held_command_rejections,
                                 dropped_command_rejection_count,
@@ -5163,6 +5540,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         Ok(SessionEvent::ClipboardCopyRequested {
                             clipboard_targets,
                             copied_bytes,
+                            is_program_copy,
                             ..
                         }) => {
                             // A copy that came in one event moves on as it is.
@@ -5172,15 +5550,19 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 held_copy_bytes.extend_from_slice(&copied_bytes);
                                 std::mem::take(&mut held_copy_bytes)
                             };
-                            clipboard_read_requests.record_session_clipboard_copy(
-                                &clipboard_targets,
-                                &whole_copy_bytes,
-                            );
-                            clipboard_copies.take_clipboard_copy(
-                                terminal_writer,
-                                &clipboard_targets,
-                                whole_copy_bytes,
-                            );
+                            let is_copy_allowed = !is_program_copy
+                                || uplink.sent_viewer_consent.can_server_write_clipboard;
+                            if is_copy_allowed {
+                                clipboard_read_requests.record_session_clipboard_copy(
+                                    &clipboard_targets,
+                                    &whole_copy_bytes,
+                                );
+                                clipboard_copies.take_clipboard_copy(
+                                    terminal_writer,
+                                    &clipboard_targets,
+                                    whole_copy_bytes,
+                                );
+                            }
                         }
                         // `koshi actions run` asked this viewer to run one
                         // viewer-local action; the answer names the request.
@@ -5200,25 +5582,43 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 refusal,
                             });
                         }
-                        // A pane asked this terminal to carry one
-                        // forward; the answer names the start.
+                        // A pane asked this terminal to carry one forward
+                        // (`forward_start_request`).
                         Ok(SessionEvent::ForwardStartRequested {
                             forward_start_request_id,
+                            pane_id,
                             direction,
                             listen_end,
                             connect_end,
                         }) => {
-                            if let Some(outcome) = uplink.take_forward_start(
+                            forward_start_requests.take_forward_start_request(
+                                uplink,
+                                client,
                                 home,
-                                forward_start_request_id,
-                                direction,
-                                listen_end,
-                                connect_end,
-                            ) {
-                                uplink.send_request(IpcRequestKind::ForwardStartAnswer {
+                                forward_start_request::RequestedForward {
                                     forward_start_request_id,
-                                    outcome,
-                                });
+                                    pane_id,
+                                    direction,
+                                    listen_end,
+                                    connect_end,
+                                },
+                            );
+                        }
+                        // The pane command that made the request ended.
+                        Ok(SessionEvent::ViewerRequestWithdrawn { viewer_request }) => {
+                            match viewer_request {
+                                ViewerRequest::OpenOnViewer {
+                                    open_on_viewer_request_id,
+                                } => viewer_open_requests
+                                    .withdraw_open_request(client, open_on_viewer_request_id),
+                                ViewerRequest::ClipboardRead {
+                                    clipboard_read_request_id,
+                                } => clipboard_read_requests
+                                    .withdraw_clipboard_read(client, clipboard_read_request_id),
+                                ViewerRequest::ForwardStart {
+                                    forward_start_request_id,
+                                } => forward_start_requests
+                                    .withdraw_forward_start(client, forward_start_request_id),
                             }
                         }
                         // The whole set of pane listening ports changed:
@@ -5229,7 +5629,11 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         }) => {
                             uplink.note_pane_listening_ports_received(home, pane_listening_ports);
                         }
-                        Ok(SessionEvent::RoundTripAnswer { request_id }) => {
+                        Ok(SessionEvent::RoundTripAnswer {
+                            request_id,
+                            session_uptime,
+                        }) => {
+                            uplink.take_round_trip_uptime(request_id, session_uptime);
                             uplink.local_echo.take_round_trip_answer(
                                 request_id,
                                 Instant::now(),
@@ -5278,9 +5682,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         // (`viewer_open_request`).
                         Ok(SessionEvent::OpenOnViewerRequested {
                             open_on_viewer_request_id,
+                            pane_id,
                             targets,
                             options,
-                            ..
                         }) => {
                             viewer_open_requests.take_open_request(
                                 uplink,
@@ -5288,6 +5692,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 home,
                                 current_connection_index,
                                 open_on_viewer_request_id,
+                                pane_id,
                                 targets,
                                 options,
                             );
@@ -5357,10 +5762,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         break;
                     }
                 }
-                // No answer reaches this loop: [`run_without_link`] reads the
-                // answer of its one running attempt before it hands a link
-                // back, and the loop ends when it hands none back.
-                Incoming::RejoinAnswer(_) => {}
+                // The answer of an attempt that another one overtook. A join it
+                // holds leaves the session as it drops.
+                Incoming::RejoinAttemptEnded { .. } => {}
+                Incoming::NetworkChanged => has_network_changed = true,
                 Incoming::PasteUpload(paste_upload_event) => {
                     uplink.handle_paste_upload_event(client, paste_upload_event);
                 }
@@ -5390,6 +5795,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         &mut viewer_socket_requests,
                         &mut clipboard_read_requests,
                     );
+                    forward_start_requests.refuse_without_permission(uplink, client);
                 }
                 Incoming::ViewerOpenFinished {
                     connection_index,
@@ -5419,6 +5825,18 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             }
             screen.set_held_image_byte_count(image_cache.compute_held_image_byte_count());
         }
+        let link_checked_at = Instant::now();
+        let is_link_dead = attachment_ending.is_none()
+            && uplink.is_link_dead(has_network_changed, link_checked_at);
+        if is_link_dead {
+            attachment_ending = Some(AttachmentEnding::ConnectionDied);
+        }
+        client.set_no_answer_seconds(
+            uplink
+                .link_check
+                .as_ref()
+                .and_then(|link_check| link_check.find_no_answer_seconds(link_checked_at)),
+        );
         if let Some(attachment_ending) = attachment_ending {
             // The floating pane tray and the notification center end with the
             // link. The local input modes still on after that are the ones the
@@ -5429,6 +5847,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             viewer_open_requests.drop_waiting_opens(client);
             viewer_socket_requests.drop_viewer_sockets(client);
             clipboard_read_requests.drop_clipboard_reads(client);
+            forward_start_requests.drop_forward_start_questions(client);
             let placement_preview_target = client.find_placement_preview_target();
             let painted_input_view = client.get_painted_input_view();
             let is_viewer_local_input_mode_on = client.find_viewer_local_input_mode().is_some();
@@ -5437,60 +5856,12 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             // frame takes its place.
             screen.pending_snapshot = None;
             screen.predicted_echo = None;
-            let (link_recovery, attempt_rejoin): (
-                LinkRecovery,
-                Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
-            ) = match (attachment_ending, home) {
-                // The session is replacing its own process image. The terminal
-                // keeps every mode it is in and the screen is left alone; the
-                // session's first frame on the new connection paints the panes
-                // again.
-                (AttachmentEnding::Restarting, _) => {
-                    let rejoin_home = home.clone();
-                    let rejoin_connection_token = connection_token.clone();
-                    let rejoin_resume_token = resume_token.clone();
-                    let rejoin_remote_servers = client.get_client_config().remote_servers.clone();
-                    let rejoin_should_show_system_notifications = client
-                        .get_client_config()
-                        .notifications
-                        .should_show_system_notifications;
-                    let cell_size = cell_size_query.get_current_cell_size();
-                    (
-                        LinkRecovery::RestartRejoin {
-                            input_hold: Some(InputHold::default()),
-                        },
-                        Arc::new(move || {
-                            match reconnect_after_restart(
-                                &rejoin_home,
-                                session_id,
-                                client_id,
-                                &rejoin_connection_token,
-                                rejoin_resume_token.as_ref(),
-                                attach_settings,
-                                cell_size,
-                                placement_preview_target,
-                                painted_input_view,
-                                is_viewer_local_input_mode_on,
-                                &rejoin_remote_servers,
-                                rejoin_should_show_system_notifications,
-                                remote_link_timeout_ms,
-                            ) {
-                                Ok(joined_session) => RejoinAnswer::Joined(Box::new(
-                                    JoinedSessionGuard::from_joined_session(joined_session),
-                                )),
-                                Err(restart_ending) => RejoinAnswer::Ended(restart_ending),
-                            }
-                        }),
-                    )
-                }
-                // The link to a session on a server broke, and
-                // `remote-reconnect` is on: the viewer dials that server again.
-                (
-                    AttachmentEnding::ConnectionDied,
-                    Home::Remote {
-                        saved_server_handle,
-                    },
-                ) if client.get_client_config().should_reconnect_remote_session => {
+            // Dials the server again, for a session on another machine with
+            // `remote-reconnect` on.
+            let attempt_redial: Option<AttemptRejoin> = match home {
+                Home::Remote {
+                    saved_server_handle,
+                } if client.get_client_config().should_reconnect_remote_session => {
                     let redial_server_handle = saved_server_handle.clone();
                     let redial_resume_token = resume_token.clone();
                     let redial_remote_servers = client.get_client_config().remote_servers.clone();
@@ -5499,33 +5870,90 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         .notifications
                         .should_show_system_notifications;
                     let cell_size = cell_size_query.get_current_cell_size();
-                    (
-                        LinkRecovery::Redial(RedialSchedule::from_link_drop_at(Instant::now())),
-                        Arc::new(move || {
-                            build_redial_answer(
-                                dial_remote(
-                                    &redial_server_handle,
-                                    &SessionSelector::SessionId(session_id),
-                                    None,
-                                    redial_resume_token.as_ref(),
+                    Some(Arc::new(move |is_superseded: &AtomicBool| {
+                        build_redial_answer(
+                            dial_remote(
+                                &redial_server_handle,
+                                &SessionSelector::SessionId(session_id),
+                                None,
+                                redial_resume_token.as_ref(),
+                                attach_settings,
+                                cell_size,
+                                placement_preview_target,
+                                painted_input_view,
+                                is_viewer_local_input_mode_on,
+                                &redial_remote_servers,
+                                redial_should_show_system_notifications,
+                                remote_link_timeout_ms,
+                                is_superseded,
+                                None,
+                            ),
+                            client_id,
+                            redial_resume_token.as_ref(),
+                        )
+                    }))
+                }
+                _ => None,
+            };
+            let (link_recovery, attempt_rejoin): (LinkRecovery, AttemptRejoin) =
+                match (attachment_ending, &attempt_redial) {
+                    // The session is replacing its own process image. The terminal
+                    // keeps every mode it is in and the screen is left alone; the
+                    // session's first frame on the new connection paints the panes
+                    // again.
+                    (AttachmentEnding::Restarting, _) => {
+                        let rejoin_home = home.clone();
+                        let rejoin_connection_token = connection_token.clone();
+                        let rejoin_resume_token = resume_token.clone();
+                        let rejoin_remote_servers =
+                            client.get_client_config().remote_servers.clone();
+                        let rejoin_should_show_system_notifications = client
+                            .get_client_config()
+                            .notifications
+                            .should_show_system_notifications;
+                        let cell_size = cell_size_query.get_current_cell_size();
+                        (
+                            LinkRecovery::RestartRejoin,
+                            Arc::new(
+                                move |is_superseded: &AtomicBool| match reconnect_after_restart(
+                                    &rejoin_home,
+                                    session_id,
+                                    client_id,
+                                    &rejoin_connection_token,
+                                    rejoin_resume_token.as_ref(),
                                     attach_settings,
                                     cell_size,
                                     placement_preview_target,
                                     painted_input_view,
                                     is_viewer_local_input_mode_on,
-                                    &redial_remote_servers,
-                                    redial_should_show_system_notifications,
+                                    &rejoin_remote_servers,
+                                    rejoin_should_show_system_notifications,
                                     remote_link_timeout_ms,
-                                    None,
-                                ),
-                                client_id,
-                                redial_resume_token.as_ref(),
-                            )
-                        }),
-                    )
-                }
-                (attachment_ending, _) => break attachment_ending,
-            };
+                                    is_superseded,
+                                ) {
+                                    Ok(joined_session) => RejoinAnswer::Joined(Box::new(
+                                        JoinedSessionGuard::from_joined_session(joined_session),
+                                    )),
+                                    Err(restart_ending) => RejoinAnswer::Ended(restart_ending),
+                                },
+                            ),
+                        )
+                    }
+                    // The link to a session on a server broke: the viewer dials that
+                    // server again, at once when the network changed.
+                    (AttachmentEnding::ConnectionDied, Some(attempt_redial)) => {
+                        let mut redial_schedule =
+                            RedialSchedule::from_link_drop_at(link_checked_at);
+                        if is_link_dead || has_network_changed {
+                            redial_schedule.dial_at_once(link_checked_at);
+                        }
+                        (
+                            LinkRecovery::Redial(redial_schedule),
+                            Arc::clone(attempt_redial),
+                        )
+                    }
+                    (attachment_ending, _) => break attachment_ending,
+                };
             // The last request on this connection. The queue is written in
             // order, so it leaves behind every key already on it, and the
             // writer thread ends once it has written it. This viewer attaches
@@ -5534,13 +5962,19 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             let _ = uplink.drain_request_queue(Instant::now());
             client.prepare_placement_reconciliation();
             uplink.note_link_lost(client);
+            if is_link_dead {
+                uplink.end_silent_connections();
+            }
             let leftover_events: Vec<Incoming> = incoming_batch_events
                 .chain(deferred_incoming_event.take())
                 .collect();
-            let (joined_session, held_inputs) = match run_without_link(
+            let joined_session = match run_without_link(
+                home,
                 link_recovery,
                 leftover_events,
                 &attempt_rejoin,
+                attempt_redial.as_ref(),
+                network_watch.as_ref(),
                 client,
                 screen,
                 last_mouse_frame.as_ref(),
@@ -5552,7 +5986,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 &incoming_sender,
                 &incoming_receiver,
             ) {
-                Ok(rejoined_link) => rejoined_link,
+                Ok(joined_session) => joined_session,
                 Err(no_link_ending) => break no_link_ending,
             };
             let attach_answer = joined_session.attach_answer;
@@ -5584,11 +6018,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             current_connection_index += 1;
             image_cache.clear_image_cache();
             held_copy_bytes = Vec::new();
-            spawn_frame_reader(
-                joined_session.reader,
-                current_connection_index,
-                incoming_sender.clone(),
-            );
+            let (reader, link_check) =
+                start_link_check(joined_session.reader, joined_session.local_address);
+            uplink.link_check = link_check;
+            spawn_frame_reader(reader, current_connection_index, incoming_sender.clone());
             uplink.start_connection(
                 spawn_uplink_writer(joined_session.writer),
                 placement_preview_target,
@@ -5614,8 +6047,18 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             if let Some(is_terminal_focused) = client.find_reported_terminal_focus() {
                 uplink.send_terminal_focus(is_terminal_focused);
             }
+            uplink.take_attach_uptime(
+                attach_answer.session_uptime,
+                joined_session.attach_answered_at,
+            );
+            uplink.send_untaken_inputs(
+                client,
+                attach_answer.last_taken_request_id,
+                MachineUptime::read(),
+            );
+            uplink.take_server_access(client, joined_session.server_access);
             uplink.note_link_restored(client, joined_session.transfer_ticket);
-            send_held_inputs(client, uplink, held_inputs);
+            uplink.send_offline_hold(client);
             // The new connection numbers its rounds from the start, so no
             // answer to a border move written on the old one can arrive. The
             // next move asks for its whole distance from the drag anchor.
@@ -5633,6 +6076,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         let current_time = Instant::now();
         viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
         clipboard_read_requests.expire_clipboard_reads(uplink, client, current_time);
+        forward_start_requests.expire_forward_start_questions(uplink, client, current_time);
         viewer_socket_requests.expire_ended_forward_ssh_agent_streams(uplink, current_time);
         if next_ping_at.is_some_and(|ping_due_at| current_time >= ping_due_at) {
             let heartbeat_request = uplink.local_echo.build_heartbeat_request();
@@ -5640,6 +6084,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             next_ping_at = Some(current_time + ping_interval);
         }
         uplink.expire_paste_upload_timers(client, current_time);
+        uplink.post_due_access_end_warning(client);
         uplink.expire_download_timers(client, current_time);
         uplink.expire_link_click(current_time);
         // The input timers run at the clock only once every input event the
@@ -5676,6 +6121,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         uplink.apply_download_answers(client);
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
+        forward_start_requests.apply_forward_start_answers(uplink, client, home);
         if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
             client,
             home,
@@ -5795,7 +6241,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         Incoming::Frame { .. }
         | Incoming::Painted { .. }
         | Incoming::Input(_)
-        | Incoming::RejoinAnswer(_)
+        | Incoming::RejoinAttemptEnded { .. }
+        | Incoming::NetworkChanged
         | Incoming::PasteUpload(_)
         | Incoming::DownloadAttemptEnded(_)
         | Incoming::ForwardWorkerReport(_)
@@ -5808,7 +6255,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerSocketLocalBytes { .. }
         | Incoming::ViewerSocketLocalEnded { .. }
         | Incoming::ViewerSocketLocalWriterFinished { .. }
-        | Incoming::ViewerSocketShareSaveFinished { .. }
+        | Incoming::RemoteServerListSaveFinished { .. }
         | Incoming::RemoteActionSaveFailed { .. }
         | Incoming::ViewerSocketLocalConnectFinished { .. }
         | Incoming::ClipboardReadFinished { .. }
@@ -5852,6 +6299,11 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
 /// client back when it still holds the record, no attach has claimed the
 /// record since the swap, and the token proves the claim, and mints a new
 /// client otherwise: the claim never makes the dial fail.
+///
+/// # Errors
+/// What the last dial gives. A connection that ends after the `Commit` of the
+/// join gives [`CliError::IpcUnavailable`], as one that ends before it does.
+/// Example: `IPC unavailable: ipc peer disconnected`.
 #[allow(clippy::too_many_arguments)]
 fn dial_session(
     home: &Home,
@@ -5866,7 +6318,7 @@ fn dial_session(
 ) -> Result<JoinedSession, CliError> {
     let resume_client_id = rejoin_claim.map(|rejoin_claim| rejoin_claim.client_id);
     let resume_token = rejoin_claim.map(|rejoin_claim| &rejoin_claim.resume_token);
-    match home {
+    let dial_result = match home {
         Home::Local {
             runtime_directory,
             owner_user_id,
@@ -5903,6 +6355,7 @@ fn dial_session(
                         ViewerConsent {
                             can_server_act_on_viewer: false,
                             should_auto_forward_ports: false,
+                            can_server_write_clipboard: true,
                             should_show_system_notifications,
                         },
                         None,
@@ -5912,12 +6365,16 @@ fn dial_session(
                         writer,
                         connection_token: endpoint.connection_token.clone(),
                         attach_answer,
+                        attach_answered_at: MachineUptime::read(),
                         transfer_ticket: None,
                         attach_viewer_consent: ViewerConsent {
                             can_server_act_on_viewer: false,
                             should_auto_forward_ports: false,
+                            can_server_write_clipboard: true,
                             should_show_system_notifications,
                         },
+                        local_address: None,
+                        server_access: None,
                     })
                 },
             )
@@ -5940,6 +6397,7 @@ fn dial_session(
                     remote_servers,
                     should_show_system_notifications,
                     remote_link_timeout_ms,
+                    &AtomicBool::new(false),
                     Some(&mut dial_progress_line),
                 )
             };
@@ -5952,13 +6410,17 @@ fn dial_session(
             };
             dial_result.map_err(CliError::from)
         }
-    }
+    };
+    dial_result.map_err(|dial_error| match dial_error {
+        CliError::CommittedRequestUnanswered { detail } => CliError::IpcUnavailable { detail },
+        dial_error => dial_error,
+    })
 }
 
 /// Run `dial_connection` for a terminal that came back after a restart into
-/// another koshi build, and dial again while the link that dropped before that
-/// restart stays down, on the pauses of [`RedialSchedule`]: 2 seconds after the
-/// first failed dial, then 4, 8, and 8, inside 120 seconds.
+/// another koshi build, and dial again until the server answers, on the pauses
+/// of [`RedialSchedule`]: 2 seconds after the first failed dial, then 4, 8, and
+/// 8. Ctrl+C ends the wait with the process.
 ///
 /// A dial that is [`DialError::Unreachable`] or [`DialError::Restarting`] is
 /// dialled again. So is a [`DialError::Refused`] that says the server or the
@@ -5968,13 +6430,17 @@ fn dial_session(
 /// into it once it gets such a dial.
 ///
 /// # Errors
-/// Every other [`DialError::Refused`], at once. Else the last dial's answer
-/// once its window has passed.
+/// Every other [`DialError::Refused`], at once. The last refusal that names
+/// another release, once `restart_window_duration` has passed.
 fn dial_after_relaunch<Joined>(
     restart_window_duration: Duration,
     mut dial_connection: impl FnMut() -> Result<Joined, DialError>,
 ) -> Result<Joined, DialError> {
-    let mut redial_schedule = RedialSchedule::from_link_drop_at(Instant::now());
+    let dialled_at = Instant::now();
+    let mut redial_schedule = RedialSchedule::from_link_drop_at(dialled_at)
+        .with_maximum_retry_wait(MAX_UNATTENDED_REDIAL_WAIT_DURATION);
+    redial_schedule.dial_at_once(dialled_at);
+    redial_schedule.start_due_dial(dialled_at);
     let mut server_restart_deadline = None;
     loop {
         let dial_error = match dial_connection() {
@@ -5993,28 +6459,28 @@ fn dial_after_relaunch<Joined>(
             }
             DialError::Refused(_) => false,
         };
-        if !is_dial_worth_repeating || !redial_schedule.schedule_next_dial(dial_failed_at) {
+        if !is_dial_worth_repeating {
             return Err(dial_error);
         }
+        redial_schedule.schedule_next_dial(dial_failed_at);
         redial_schedule.wait_for_next_dial();
     }
 }
 
-/// The block of `remote_servers` naming the saved server called `server_name`
-/// at `server_addresses`: its `server_reference` equals the name with its
-/// surrounding whitespace removed, or one of the addresses when the server has
-/// no name. A name of whitespace alone is no name.
+/// The block of `remote_servers` that names `saved_server`: its
+/// `server_reference` equals the server's name with its surrounding whitespace
+/// removed, or one of the server's addresses when the server has no name. A
+/// name of whitespace alone is no name.
 fn find_remote_server_config<'a>(
     remote_servers: &'a [RemoteServerConfig],
-    server_name: Option<&str>,
-    server_addresses: &ServerAddresses,
+    saved_server: &SavedServer,
 ) -> Option<&'a RemoteServerConfig> {
-    let config_server_name = find_config_server_name(server_name);
+    let config_server_name = find_config_server_name(saved_server.server_name.as_deref());
     remote_servers.iter().find(|remote_server_config| {
         let server_reference = remote_server_config.server_reference.as_str();
         match config_server_name {
             Some(config_server_name) => config_server_name == server_reference,
-            None => server_addresses.has_address(server_reference),
+            None => saved_server.server_addresses.has_address(server_reference),
         }
     })
 }
@@ -6060,7 +6526,9 @@ fn find_home_saved_server(home: &Home) -> Option<SavedServer> {
 /// block that names its server, lets it act on this machine when its
 /// `can_server_act_on_viewer` is `Some(true)`, and lets it forward its ports
 /// when it also holds `should_auto_forward_ports`. `None`, for a local session
-/// and for a server that no block names, allows neither.
+/// and for a server that no block names, allows neither. The copies of its
+/// programs reach this terminal's clipboard unless the block holds
+/// `can_server_write_clipboard` `false`.
 /// `should_show_system_notifications` goes in as given.
 fn build_viewer_consent(
     remote_server_config: Option<&RemoteServerConfig>,
@@ -6072,12 +6540,42 @@ fn build_viewer_consent(
         can_server_act_on_viewer: allowing_config.is_some(),
         should_auto_forward_ports: allowing_config
             .is_some_and(|config| config.should_auto_forward_ports),
+        can_server_write_clipboard: remote_server_config
+            .is_none_or(|config| config.can_server_write_clipboard),
         should_show_system_notifications,
     }
 }
 
+/// What the session of `home` is allowed on this machine
+/// ([`build_viewer_consent`]), with `saved_server` the server the store gives
+/// for `home` ([`find_home_saved_server`]). A remote home whose server the
+/// store does not give is allowed nothing but the system notifications of
+/// `client_config`.
+fn build_home_viewer_consent(
+    home: &Home,
+    saved_server: Option<&SavedServer>,
+    client_config: &ClientConfig,
+) -> ViewerConsent {
+    let should_show_system_notifications =
+        client_config.notifications.should_show_system_notifications;
+    if matches!(home, Home::Remote { .. }) && saved_server.is_none() {
+        return ViewerConsent {
+            can_server_act_on_viewer: false,
+            should_auto_forward_ports: false,
+            can_server_write_clipboard: false,
+            should_show_system_notifications,
+        };
+    }
+    build_viewer_consent(
+        saved_server.and_then(|saved_server| {
+            find_remote_server_config(&client_config.remote_servers, saved_server)
+        }),
+        should_show_system_notifications,
+    )
+}
+
 /// Send the session what `client`'s running config allows the server of
-/// `home` on this machine ([`build_viewer_consent`]), and apply it to the
+/// `home` on this machine ([`build_home_viewer_consent`]), and apply it to the
 /// open requests, the viewer socket requests and the clipboard read requests
 /// of `connection_index`. A config that holds an answer for the server
 /// removes the question whether the server may act on this machine.
@@ -6090,21 +6588,15 @@ fn apply_home_viewer_consent(
     viewer_socket_requests: &mut viewer_socket_request::ViewerSocketRequests,
     clipboard_read_requests: &mut clipboard_read_request::ClipboardReadRequests,
 ) {
-    let saved_server = find_home_saved_server(home);
     let client_config = client.get_client_config();
-    let remote_server_config = saved_server.as_ref().and_then(|saved_server| {
-        find_remote_server_config(
-            &client_config.remote_servers,
-            saved_server.server_name.as_deref(),
-            &saved_server.server_addresses,
-        )
-    });
-    let has_stored_answer =
-        remote_server_config.is_some_and(|config| config.can_server_act_on_viewer.is_some());
-    let viewer_consent = build_viewer_consent(
-        remote_server_config,
-        client_config.notifications.should_show_system_notifications,
-    );
+    let saved_server = find_home_saved_server(home);
+    let has_stored_answer = saved_server
+        .as_ref()
+        .and_then(|saved_server| {
+            find_remote_server_config(&client_config.remote_servers, saved_server)
+        })
+        .is_some_and(|config| config.can_server_act_on_viewer.is_some());
+    let viewer_consent = build_home_viewer_consent(home, saved_server.as_ref(), client_config);
     if has_stored_answer {
         client.remove_remote_action_request_notification();
     }
@@ -6159,6 +6651,9 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// ([`remote_client::connect_saved_server`]), then `attaching…` while the
 /// session joins this client.
 ///
+/// `is_superseded` says that a newer dial took the place of this one, which
+/// ends the join before its `Commit`.
+///
 /// # Errors
 /// [`DialError::Refused`] carrying the [`CliError`] of the
 /// [`SavedServerAtAddressError`]
@@ -6183,6 +6678,7 @@ fn dial_remote(
     remote_servers: &[RemoteServerConfig],
     should_show_system_notifications: bool,
     remote_link_timeout_ms: u32,
+    is_superseded: &AtomicBool,
     mut dial_progress_line: Option<&mut ProgressLine>,
 ) -> Result<JoinedSession, DialError> {
     let stored_saved_server = saved_server_handle
@@ -6194,19 +6690,21 @@ fn dial_remote(
         None,
         dial_progress_line.as_deref_mut(),
     )?;
+    let server_access = ServerAccess {
+        server_label: remote_client::format_saved_server_label(&saved_server),
+        access_term: remote_link.access_term,
+        admitted_at: MachineUptime::read(),
+    };
     if let Some(dial_progress_line) = dial_progress_line {
         dial_progress_line.show_text(&format_dial_stage_text(DialStage::Attaching));
     }
     let viewer_consent = build_viewer_consent(
-        find_remote_server_config(
-            remote_servers,
-            saved_server.server_name.as_deref(),
-            &saved_server.server_addresses,
-        ),
+        find_remote_server_config(remote_servers, &saved_server),
         should_show_system_notifications,
     );
-    join_remote_session(
+    let joined_session = join_remote_session(
         remote_link,
+        &server_access.server_label,
         saved_server.connection_token,
         session_selector,
         resume_client_id,
@@ -6218,13 +6716,18 @@ fn dial_remote(
         is_viewer_local_input_mode_on,
         viewer_consent,
         remote_link_timeout_ms,
-    )
+        is_superseded,
+    )?;
+    Ok(JoinedSession {
+        server_access: Some(server_access),
+        ..joined_session
+    })
 }
 
 /// Join the session `session_selector` names, as a client, over `remote_link`:
 /// an open connection to a server that admitted `connection_token`. The
-/// returned session carries `connection_token`. A refusal of the join names the
-/// address the link reached.
+/// returned session carries `connection_token`. A refusal of the join names
+/// `server_label`, the saved name of the server, else its first address.
 ///
 /// The serving machine presents that session's endpoint token and writes the
 /// Hello on this client's behalf. The Attach and this client's own `Prepare`,
@@ -6257,9 +6760,12 @@ fn dial_remote(
 /// ([`FrameReader::set_idle_timeout`], [`FrameWriter::set_idle_timeout`]).
 /// A read or a write that waits longer fails with a timeout.
 ///
+/// `is_superseded` is read once, before the `Commit`: `true` ends the join, and
+/// the session attaches nothing.
+///
 /// # Errors
-/// [`DialError::Unreachable`] when a frame of the join could not be written or
-/// read. After the `Commit` starts to be written, it carries
+/// [`DialError::Unreachable`] when `is_superseded` was `true`, and when a frame
+/// of the join could not be written or read. After the `Commit` starts to be written, it carries
 /// [`CliError::CommittedRequestUnanswered`]: the session may still attach the
 /// client. So does a failed write of `AttachAnswerReceived`, after which the
 /// session holds the client. [`DialError::Restarting`] when the serving
@@ -6274,6 +6780,7 @@ fn dial_remote(
 #[allow(clippy::too_many_arguments)]
 fn join_remote_session(
     remote_link: RemoteLink,
+    server_label: &str,
     connection_token: ConnectionToken,
     session_selector: &SessionSelector,
     resume_client_id: Option<ClientId>,
@@ -6285,9 +6792,10 @@ fn join_remote_session(
     is_viewer_local_input_mode_on: bool,
     viewer_consent: ViewerConsent,
     remote_link_timeout_ms: u32,
+    is_superseded: &AtomicBool,
 ) -> Result<JoinedSession, DialError> {
     let link_timeout = Duration::from_millis(u64::from(remote_link_timeout_ms));
-    let server_address = remote_link.server_address.clone();
+    let local_address = remote_link.local_address;
     let (mut reader, mut writer) =
         remote_client::attach_remote_session(remote_link, session_selector.clone(), link_timeout)
             .map_err(DialError::Unreachable)?;
@@ -6305,13 +6813,18 @@ fn join_remote_session(
         ))
         .map_err(build_link_failure)?;
     let forwarded_hello_answer =
-        remote_client::read_forwarded_hello_answer(&mut reader, &server_address, session_selector)?;
+        remote_client::read_forwarded_hello_answer(&mut reader, server_label, session_selector)?;
     talk::parse_session_hello_answer(forwarded_hello_answer.hello_response)
         .map_err(DialError::Refused)?;
     let ping_interval = compute_heartbeat_interval(remote_link_timeout_ms);
     let prepare_response = read_answer_while_pinging(&mut reader, &mut writer, ping_interval)
         .map_err(build_link_failure)?;
     validate_attach_prepare_answer(prepare_response)?;
+    if is_superseded.load(Ordering::SeqCst) {
+        return Err(DialError::Unreachable(CliError::Runtime {
+            detail: String::from("a newer dial took the place of this one"),
+        }));
+    }
     let commit_deadline = Instant::now() + remote_client::JOIN_TIMEOUT_DURATION;
     reader.set_deadline(Some(commit_deadline));
     writer.set_deadline(Some(commit_deadline));
@@ -6349,8 +6862,11 @@ fn join_remote_session(
         writer,
         connection_token,
         attach_answer,
+        attach_answered_at: MachineUptime::read(),
         transfer_ticket: forwarded_hello_answer.transfer_ticket,
         attach_viewer_consent: viewer_consent,
+        local_address: Some(local_address),
+        server_access: None,
     })
 }
 
@@ -6470,6 +6986,9 @@ fn validate_attach_prepare_answer(prepare_response: IncomingResponse) -> Result<
 /// another token is not proven. Example: a record whose tab closed is taken over by its token,
 /// and the fresh client comes back with that record's view on the first tab.
 ///
+/// `is_superseded` says that a newer attempt took the place of this one. On a
+/// server, the join it reads `true` in ends before its `Commit`.
+///
 /// `Err` carries the ending the attachment reports: what [`rejoin_session`]
 /// answers on this machine, and what [`redial_restarted_remote_session_with`]
 /// answers on a server.
@@ -6495,6 +7014,7 @@ fn reconnect_after_restart(
     remote_servers: &[RemoteServerConfig],
     should_show_system_notifications: bool,
     remote_link_timeout_ms: u32,
+    is_superseded: &AtomicBool,
 ) -> Result<JoinedSession, AttachmentEnding> {
     let restart_deadline = Instant::now() + RESTART_WINDOW_DURATION;
     match home {
@@ -6561,6 +7081,7 @@ fn reconnect_after_restart(
                     remote_servers,
                     should_show_system_notifications,
                     remote_link_timeout_ms,
+                    is_superseded,
                     None,
                 )
             },
@@ -6643,55 +7164,54 @@ fn build_rejoin_claim(
     })
 }
 
-/// Whether a pause of `pause_duration`, begun `elapsed_duration` after the
-/// link dropped, ends inside [`REDIAL_WINDOW_DURATION`].
-///
-/// `elapsed_duration` 111 seconds with an 8-second `pause_duration` ends at
-/// 119 and fits; 112 seconds with the same `pause_duration` ends at 120 and
-/// does not.
-fn can_redial_pause_fit(elapsed_duration: Duration, pause_duration: Duration) -> bool {
-    elapsed_duration + pause_duration < REDIAL_WINDOW_DURATION
-}
-
-/// The wait one failed redial hands the next: `current_wait_duration`
-/// doubled, held at [`MAX_REDIAL_WAIT_DURATION`].
-///
-/// From [`FIRST_REDIAL_WAIT_DURATION`] that walks 1 second → 2 → 4 → 8 → 8,
-/// and stays at 8 seconds however many dials follow.
-fn compute_next_redial_wait(current_wait_duration: Duration) -> Duration {
-    (current_wait_duration * 2).min(MAX_REDIAL_WAIT_DURATION)
-}
-
-/// When a remote viewer whose link dropped dials its server again, and what its
-/// tag reads at each moment. `koshi download --remote` and
+/// When a viewer whose link dropped dials its server again, and what its tag
+/// reads at each moment. `koshi download --remote` and
 /// `koshi upload --remote` dial again on the same schedule.
 ///
 /// The first dial goes out 1 second after the link dropped, and each failed
-/// dial widens the pause before the next: 1 second, 2, 4, 8, then 8. A pause
-/// that would end on or past 120 seconds from the drop is not taken.
+/// dial doubles the pause before the next: 1 second, 2, 4, 8, 16, 32, then 60,
+/// or the maximum that
+/// [`with_maximum_retry_wait`](Self::with_maximum_retry_wait) sets. The
+/// schedule has no end.
 /// The countdown is read from the next dial's deadline at each moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedialSchedule {
-    /// When the link dropped. The redial window counts from here.
-    started_at: Instant,
     /// The dial that runs or comes next, counting from 1.
     attempt: u32,
     /// The pause taken before the dial `attempt` names.
     retry_wait: Duration,
+    /// The longest pause.
+    maximum_retry_wait: Duration,
     /// When the dial `attempt` names goes out, or `None` while it runs.
     next_dial_at: Option<Instant>,
+    /// When the last dial went out, or `None` before the first.
+    last_dial_started_at: Option<Instant>,
 }
 
 impl RedialSchedule {
     /// The schedule of a link that dropped at `link_dropped_at`: attempt 1,
-    /// going out 1 second after the drop.
+    /// going out 1 second after the drop, and pauses of at most 60 seconds.
     pub fn from_link_drop_at(link_dropped_at: Instant) -> Self {
         RedialSchedule {
-            started_at: link_dropped_at,
             attempt: 1,
             retry_wait: FIRST_REDIAL_WAIT_DURATION,
+            maximum_retry_wait: MAX_REDIAL_WAIT_DURATION,
             next_dial_at: Some(link_dropped_at + FIRST_REDIAL_WAIT_DURATION),
+            last_dial_started_at: None,
         }
+    }
+
+    /// This schedule with pauses of at most `maximum_retry_wait`.
+    #[must_use]
+    pub fn with_maximum_retry_wait(mut self, maximum_retry_wait: Duration) -> Self {
+        self.maximum_retry_wait = maximum_retry_wait;
+        self
+    }
+
+    /// When the next dial goes out, or `None` while a dial runs.
+    #[must_use]
+    pub fn get_next_dial_at(&self) -> Option<Instant> {
+        self.next_dial_at
     }
 
     /// The tag state at `current_time`: the attempt, and the whole seconds left
@@ -6732,6 +7252,7 @@ impl RedialSchedule {
             .is_some_and(|next_dial_at| next_dial_at <= current_time);
         if is_dial_due {
             self.next_dial_at = None;
+            self.last_dial_started_at = Some(current_time);
         }
         is_dial_due
     }
@@ -6739,92 +7260,80 @@ impl RedialSchedule {
     /// Sleep until the next dial is due, then mark it as running. Returns at once
     /// while a dial runs.
     pub fn wait_for_next_dial(&mut self) {
-        if let Some(next_dial_at) = self.next_dial_at.take() {
+        if let Some(next_dial_at) = self.next_dial_at {
             thread::sleep(next_dial_at.saturating_duration_since(Instant::now()));
+            self.start_due_dial(Instant::now());
         }
     }
 
     /// Schedule the next dial after the running one failed at
-    /// `dial_failed_at`: the pause widens to the next of 1 second, 2, 4, 8,
-    /// then 8, and the attempt counts up. Returns `false`, changing nothing,
-    /// when that pause does not end before 120 seconds from `started_at`.
-    /// Example: a failure 112 seconds after the drop with an 8-second pause
-    /// ends at 120, and returns `false`.
-    pub fn schedule_next_dial(&mut self, dial_failed_at: Instant) -> bool {
-        let retry_wait = compute_next_redial_wait(self.retry_wait);
-        if !can_redial_pause_fit(
-            dial_failed_at.saturating_duration_since(self.started_at),
-            retry_wait,
-        ) {
-            return false;
+    /// `dial_failed_at`: the pause doubles, up to the longest one, and the
+    /// attempt counts up. Changes nothing when the next dial is scheduled
+    /// already.
+    pub fn schedule_next_dial(&mut self, dial_failed_at: Instant) {
+        if self.next_dial_at.is_some() {
+            return;
         }
-        self.retry_wait = retry_wait;
+        self.retry_wait = (self.retry_wait * 2).min(self.maximum_retry_wait);
         self.attempt += 1;
-        self.next_dial_at = Some(dial_failed_at + retry_wait);
-        true
+        self.next_dial_at = Some(dial_failed_at + self.retry_wait);
+    }
+
+    /// Schedule a dial at `current_time`, or 1 second after the last dial went
+    /// out when that is later. The pauses start again from 1 second. While a
+    /// dial runs, the new dial is the attempt after it.
+    fn dial_at_once(&mut self, current_time: Instant) {
+        if self.next_dial_at.is_none() {
+            self.attempt += 1;
+        }
+        self.retry_wait = FIRST_REDIAL_WAIT_DURATION;
+        self.next_dial_at = Some(match self.last_dial_started_at {
+            Some(last_dial_started_at) => {
+                current_time.max(last_dial_started_at + MIN_DIAL_START_INTERVAL_DURATION)
+            }
+            None => current_time,
+        });
+    }
+
+    /// Schedule a dial as [`dial_at_once`](Self::dial_at_once) does for a key
+    /// that a person pressed. Changes nothing while a dial runs.
+    fn dial_for_key_press(&mut self, current_time: Instant) {
+        if self.next_dial_at.is_some() {
+            self.dial_at_once(current_time);
+        }
     }
 }
+
+/// Runs one attempt to get the link back. The flag says that a newer attempt
+/// took its place: an attempt that reads it set joins nothing.
+type AttemptRejoin = Arc<dyn Fn(&AtomicBool) -> RejoinAnswer + Send + Sync>;
 
 /// How the loop gets a link back after the one it held ended.
 #[derive(Debug)]
 enum LinkRecovery {
-    /// A remote viewer dials its server again on this schedule. Input typed
-    /// meanwhile is dropped.
+    /// A remote viewer dials its server again on this schedule.
     Redial(RedialSchedule),
-    /// The viewer joins its restarted session again. Input typed meanwhile is
-    /// held in `input_hold` and sent once the client joins. `None` once the
-    /// hold overflowed: everything typed during this rejoin is dropped.
-    RestartRejoin {
-        /// The held input, or `None` after an overflow.
-        input_hold: Option<InputHold>,
-    },
+    /// The viewer joins its restarted session again.
+    RestartRejoin,
 }
 
-impl LinkRecovery {
-    /// Hold `held_input` for a restarted session, oldest first, through
-    /// [`hold_input_in`]. A redial drops it, and so does a rejoin while pane
-    /// placement mode, the move chooser, or floating pane move mode is on for
-    /// `client`. A dropped [`HeldInput::LockCommand`] puts back the lock mode
-    /// it changed ([`roll_back_held_lock_commands`]).
-    fn hold_input(&mut self, client: &mut Client, held_input: HeldInput) {
-        match self {
-            LinkRecovery::RestartRejoin { input_hold }
-                if client.find_viewer_local_input_mode().is_none() =>
-            {
-                hold_input_in(input_hold, client, held_input);
-            }
-            LinkRecovery::RestartRejoin { .. } | LinkRecovery::Redial(_) => {
-                roll_back_held_lock_commands(client, std::slice::from_ref(&held_input));
-            }
-        }
-    }
-}
-
-/// Hold `held_input` in `input_hold_slot`, oldest first, and return `true`.
-/// An input past [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or
-/// past [`MAX_FRAME_BYTE_COUNT`] bytes of paste text, drops everything held,
-/// leaves `None` in the slot, and returns `false`. A slot that holds `None`
-/// drops every input and returns `false`. Each dropped
-/// [`HeldInput::LockCommand`] puts back the lock mode it changed
-/// ([`roll_back_held_lock_commands`]).
-fn hold_input_in(
-    input_hold_slot: &mut Option<InputHold>,
-    client: &mut Client,
-    held_input: HeldInput,
-) -> bool {
+/// Hold `held_input` in `input_hold_slot`, after the inputs already there, and
+/// return the inputs that this drops, oldest first: none when the hold takes
+/// it. An input past the limits of [`InputHold`] drops everything held and
+/// itself, and leaves `None` in the slot. A slot that holds `None` drops every
+/// input.
+fn hold_input_in(input_hold_slot: &mut Option<InputHold>, held_input: HeldInput) -> Vec<HeldInput> {
     let Some(input_hold) = input_hold_slot else {
-        roll_back_held_lock_commands(client, std::slice::from_ref(&held_input));
-        return false;
+        return vec![held_input];
     };
     let Err(refused_input) = input_hold.hold_input(held_input) else {
-        return true;
+        return Vec::new();
     };
     tracing::warn!("more input arrived than this client holds; everything held is dropped");
-    let mut dropped_inputs = std::mem::take(&mut input_hold.held_inputs);
+    let mut dropped_inputs = take(&mut input_hold.held_inputs);
     dropped_inputs.push(refused_input);
-    roll_back_held_lock_commands(client, &dropped_inputs);
     *input_hold_slot = None;
-    false
+    dropped_inputs
 }
 
 /// Put back the lock mode and the pending lock command that `client` had
@@ -6850,15 +7359,19 @@ fn roll_back_held_lock_commands(client: &mut Client, dropped_inputs: &[HeldInput
     client.set_pending_lock_command_id(pending_lock_command_id);
 }
 
-/// The keys, fired bindings and pastes a restart rejoin or a paste upload
-/// holds, in the order they were typed.
+/// The keys, fired bindings and pastes that the time with no link or a paste
+/// upload holds, in the order they were typed.
 #[derive(Debug, Default)]
 struct InputHold {
     /// The held input, oldest first.
     held_inputs: Vec<HeldInput>,
-    /// The keys, fired bindings and pastes in `held_inputs`: a
-    /// [`HeldInput::Keyboard`] counts each of its keys. At most
-    /// [`MAX_HELD_INPUT_COUNT`].
+    /// The time each input of `held_inputs` was held, on this machine's uptime
+    /// clock, in the same order.
+    typed_times: Vec<Option<MachineUptime>>,
+    /// The keys, fired bindings and pastes that count toward
+    /// [`MAX_HELD_INPUT_COUNT`]: the ones in `held_inputs`, where a
+    /// [`HeldInput::Keyboard`] counts each of its keys, and the ones that
+    /// [`with_input_count`](Self::with_input_count) started with.
     held_input_count: usize,
     /// The bytes of paste text in `held_inputs`. At most
     /// [`MAX_FRAME_BYTE_COUNT`].
@@ -6866,6 +7379,15 @@ struct InputHold {
 }
 
 impl InputHold {
+    /// An empty hold in which `input_count` keys, fired bindings and pastes
+    /// count already.
+    fn with_input_count(input_count: usize) -> Self {
+        InputHold {
+            held_input_count: input_count,
+            ..InputHold::default()
+        }
+    }
+
     /// Add `held_input` after the inputs already held. Gives `held_input` back,
     /// holding nothing more, when the hold would then carry more than
     /// [`MAX_HELD_INPUT_COUNT`] keys, fired bindings and pastes, or more than
@@ -6887,12 +7409,12 @@ impl InputHold {
         self.held_input_count = held_input_count;
         self.held_paste_byte_count = held_paste_byte_count;
         self.held_inputs.push(held_input);
+        self.typed_times.push(MachineUptime::read());
         Ok(())
     }
 }
 
-/// One input a restart rejoin holds, in the form it goes up once the client
-/// joins. Each one carries the move count of the frame on the screen when its
+/// One held input, in the form it goes up once it is released. Each one carries the move count of the frame on the screen when its
 /// read happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HeldInput {
@@ -6936,7 +7458,7 @@ enum HeldInput {
 
 /// Run the stretch with no link: read this terminal, keep the tag on the
 /// screen, run the attempts to get the link back, and hand back the session
-/// one of them joined together with the input held for it.
+/// one of them joined.
 ///
 /// `leftover_events` are read first, in order, then the loop's channel. Each
 /// attempt runs `attempt_rejoin` on its own thread through
@@ -6944,12 +7466,20 @@ enum HeldInput {
 /// rejoin starts one attempt at once. A redial starts one each time its
 /// [`RedialSchedule`] says a dial is due, and draws
 /// `RECONNECTING (attempt 2, retry in 2s)`, then
-/// `RECONNECTING (attempt 2, dialing)` while the dial runs. Each read waits
+/// `RECONNECTING (attempt 2, dialing)` while the dial runs. A key press, a
+/// change that `network_watch` reports, and a sleep of this machine make the next
+/// dial due at once. An attempt that starts while another runs takes its place:
+/// only a join of the older one still counts. A dial that meets another
+/// certificate is dialed again, and the first one posts a notification.
+///
+/// `attempt_redial` is the attempt of a redial, or `None` when `attempt_rejoin`
+/// is one. A restart rejoin that cannot reach the machine becomes a redial with
+/// it, and ends with `None`. Each read waits
 /// until the earliest of: the next tag change or due dial, the open key
 /// sequence's ambiguity deadline, and the screen's image or animation wakeup.
 ///
 /// Keys resolve against the base keymap, never the pane placement keymap; under
-/// a file upload card, the keys the card's keymap binds resolve there. A paste
+/// a prompt card, the keys the card's keymap binds resolve there. A paste
 /// upload keeps running: its worker events and its deadlines are handled, the
 /// card's actions run at once ([`is_run_while_input_is_held`]), and every other
 /// key, binding and paste goes to its hold while it holds input
@@ -6958,8 +7488,8 @@ enum HeldInput {
 /// [`AttachmentEnding::LeftWhileReconnecting`] at once. A join that is still on
 /// the channel then sends `Leaving { is_returning: true }` when the channel is
 /// dropped, as [`JoinedSessionGuard`] states. Every other key and paste is held
-/// through [`LinkRecovery::hold_input`] for a restart rejoin, and dropped for a
-/// redial, as [`hold_fired_binding`] says for a binding. The keys of one read
+/// for the next link ([`Uplink::hold_offline_input`]), and [`hold_fired_binding`]
+/// says what a binding does. The keys of one read
 /// that go to the pane are held as one [`HeldInput::Keyboard`], which ends at
 /// any event or key outcome that is not such a key; a key that opens a
 /// sequence keeps its breadcrumb. A held lock binding switches the lock mode
@@ -6971,9 +7501,9 @@ enum HeldInput {
 /// `<C-y>` binds `core:new-tab` and opens `<C-y> a`, and a paste is read 600 ms
 /// after `<C-y>` with a 500 ms chord timeout: the held `NewTab` comes before
 /// the held paste. A frame from the connection that ended is dropped. A resize
-/// is dropped and not recorded. A mouse event goes to the file upload card
+/// is dropped and not recorded. A mouse event goes to the prompt card
 /// against `last_mouse_frame`, the frame this terminal last painted
-/// ([`Client::handle_file_upload_card_mouse`]): a left click on `[Stop]` stops
+/// ([`Client::handle_prompt_card_mouse`]): a left click on `[Stop]` stops
 /// the upload, as it does while the link is up. Every other mouse event is
 /// dropped and not recorded. A cell-size reply is taken
 /// by `cell_size_query` and not sent. A terminal focus report goes to
@@ -6989,15 +7519,16 @@ enum HeldInput {
 /// [`AttachmentEnding::TerminalGone`] when this terminal hangs up.
 /// [`AttachmentEnding::LeftWhileReconnecting`] for the quit binding. The ending
 /// an attempt answered with [`RejoinAnswer::Ended`].
-/// [`AttachmentEnding::LinkLost`] carrying the last unreachable cause once a
-/// redial's next pause does not fit the window, and
-/// [`AttachmentEnding::Restarting`] for an unreachable answer to a restart
-/// rejoin.
+/// [`AttachmentEnding::Restarting`] for a restart rejoin that cannot reach the
+/// session, with no `attempt_redial`.
 #[allow(clippy::too_many_arguments)]
 fn run_without_link<B: Backend, W: Write>(
+    home: &Home,
     mut link_recovery: LinkRecovery,
     leftover_events: Vec<Incoming>,
-    attempt_rejoin: &Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+    attempt_rejoin: &AttemptRejoin,
+    attempt_redial: Option<&AttemptRejoin>,
+    network_watch: Option<&NetworkWatch>,
     client: &mut Client,
     screen: &mut Screen<B>,
     last_mouse_frame: Option<&MouseFrame>,
@@ -7008,31 +7539,50 @@ fn run_without_link<B: Backend, W: Write>(
     clipboard_copies: &mut clipboard_copy::ClipboardCopies,
     incoming_sender: &mpsc::SyncSender<Incoming>,
     incoming_receiver: &mpsc::Receiver<Incoming>,
-) -> Result<(JoinedSession, Vec<HeldInput>), AttachmentEnding> {
+) -> Result<JoinedSession, AttachmentEnding> {
     let active_tab_id =
         last_mouse_frame.map(|mouse_frame| mouse_frame.client_snapshot.active_tab_id);
-    if let LinkRecovery::RestartRejoin { .. } = link_recovery {
-        spawn_rejoin_attempt(Arc::clone(attempt_rejoin), incoming_sender.clone());
+    // Set once a newer attempt takes the place of the newest one, or once the
+    // stretch ends.
+    let mut is_newest_attempt_superseded = Arc::new(AtomicBool::new(false));
+    if let LinkRecovery::RestartRejoin = link_recovery {
+        is_newest_attempt_superseded =
+            spawn_rejoin_attempt(Arc::clone(attempt_rejoin), incoming_sender.clone());
     }
+    let mut has_network_changed = false;
+    let mut is_other_certificate_posted = false;
     let mut leftover_events = leftover_events.into_iter();
     let rejoin_result = 'stretch: loop {
         let current_time = Instant::now();
+        if network_watch.is_some_and(NetworkWatch::take_network_change) {
+            has_network_changed = true;
+        }
+        if take(&mut has_network_changed) {
+            if let LinkRecovery::Redial(redial_schedule) = &mut link_recovery {
+                redial_schedule.dial_at_once(current_time);
+            }
+        }
         let link_status = match &mut link_recovery {
             LinkRecovery::Redial(redial_schedule) => {
                 if redial_schedule.start_due_dial(current_time) {
-                    spawn_rejoin_attempt(Arc::clone(attempt_rejoin), incoming_sender.clone());
+                    is_newest_attempt_superseded.store(true, Ordering::SeqCst);
+                    is_newest_attempt_superseded = spawn_rejoin_attempt(
+                        Arc::clone(attempt_redial.unwrap_or(attempt_rejoin)),
+                        incoming_sender.clone(),
+                    );
                 }
                 LinkStatus::Redialing(redial_schedule.build_reconnecting(current_time))
             }
-            LinkRecovery::RestartRejoin { .. } => LinkStatus::AwaitingRestartedSession,
+            LinkRecovery::RestartRejoin => LinkStatus::AwaitingRestartedSession,
         };
         client.set_link_status(link_status);
         uplink.expire_paste_upload_timers(client, current_time);
+        uplink.post_due_access_end_warning(client);
         let input_judge_time = client.get_input_read_clock().find_input_judge_time();
         if let Some(fired_action) = input_judge_time
             .and_then(|input_judge_time| client.expire_key_sequence(input_judge_time))
         {
-            if hold_fired_binding(&mut link_recovery, client, uplink, fired_action).is_break() {
+            if hold_fired_binding(client, uplink, fired_action).is_break() {
                 break Err(AttachmentEnding::LeftWhileReconnecting);
             }
         }
@@ -7046,7 +7596,7 @@ fn run_without_link<B: Backend, W: Write>(
                     LinkRecovery::Redial(redial_schedule) => {
                         redial_schedule.compute_next_wakeup(wakeup_computed_at)
                     }
-                    LinkRecovery::RestartRejoin { .. } => None,
+                    LinkRecovery::RestartRejoin => None,
                 };
                 let next_wakeup_duration = select_earliest_duration(
                     select_earliest_duration(
@@ -7054,7 +7604,10 @@ fn run_without_link<B: Backend, W: Write>(
                             tag_wakeup_duration,
                             client.compute_next_key_wakeup(wakeup_computed_at),
                         ),
-                        uplink.paste_upload.compute_next_wakeup(wakeup_computed_at),
+                        select_earliest_duration(
+                            uplink.paste_upload.compute_next_wakeup(wakeup_computed_at),
+                            uplink.access_end_watch.compute_next_wakeup(),
+                        ),
                     ),
                     select_earliest_duration(
                         select_earliest_duration(
@@ -7069,12 +7622,14 @@ fn run_without_link<B: Backend, W: Write>(
                         ),
                     ),
                 );
+                let sleep_clock = MachineSleepClock::start(next_wakeup_duration);
                 let receive_result = match next_wakeup_duration {
                     Some(wakeup_duration) => incoming_receiver.recv_timeout(wakeup_duration),
                     None => incoming_receiver
                         .recv()
                         .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                 };
+                has_network_changed = sleep_clock.has_machine_slept();
                 match receive_result {
                     Ok(incoming_event) => incoming_event,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -7111,13 +7666,14 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::HostClipboardWriteEnded => {
                 clipboard_copies.settle_host_write(terminal_writer);
             }
-            Incoming::ViewerSocketShareSaveFinished {
-                share_socket_save_failure_detail,
-                ..
+            Incoming::RemoteServerListSaveFinished {
+                list_key,
+                save_failure_detail,
             } => {
-                viewer_socket_request::post_share_socket_save_failure(
+                remote_server_list_save::post_remote_server_list_save_failure(
                     client,
-                    share_socket_save_failure_detail.as_deref(),
+                    list_key,
+                    save_failure_detail.as_deref(),
                 );
             }
             Incoming::RemoteActionSaveFailed {
@@ -7161,23 +7717,50 @@ fn run_without_link<B: Backend, W: Write>(
             }
             Incoming::ConfigFilesRead(config_files_read) => {
                 viewer_config_watch::apply_config_files_read(client, *config_files_read);
+                let client_config = client.get_client_config();
                 uplink
                     .local_echo
-                    .set_local_echo_mode(client.get_client_config().local_echo, None);
+                    .set_local_echo_mode(client_config.local_echo, None);
+                uplink.end_forwards_without_consent(build_home_viewer_consent(
+                    home,
+                    find_home_saved_server(home).as_ref(),
+                    client_config,
+                ));
             }
-            Incoming::RejoinAnswer(rejoin_answer) => match rejoin_answer {
+            Incoming::NetworkChanged => has_network_changed = true,
+            Incoming::RejoinAttemptEnded {
+                rejoin_answer,
+                is_superseded,
+            } => match rejoin_answer {
                 RejoinAnswer::Joined(joined_session_guard) => {
                     break Ok(joined_session_guard.release_joined_session())
+                }
+                _ if is_superseded.load(Ordering::SeqCst) => {}
+                // The machine of the restarted session went out of reach.
+                RejoinAnswer::Ended(AttachmentEnding::Restarting) if attempt_redial.is_some() => {
+                    let restart_failed_at = Instant::now();
+                    let mut redial_schedule = RedialSchedule::from_link_drop_at(restart_failed_at);
+                    redial_schedule.dial_at_once(restart_failed_at);
+                    link_recovery = LinkRecovery::Redial(redial_schedule);
                 }
                 RejoinAnswer::Ended(attachment_ending) => break Err(attachment_ending),
                 RejoinAnswer::Unreachable(dial_failure) => match &mut link_recovery {
                     LinkRecovery::Redial(redial_schedule) => {
-                        if !redial_schedule.schedule_next_dial(Instant::now()) {
-                            tracing::warn!(%dial_failure, "could not join the session again");
-                            break Err(AttachmentEnding::LinkLost(Box::new(dial_failure)));
+                        tracing::debug!(%dial_failure, "could not join the session again");
+                        redial_schedule.schedule_next_dial(Instant::now());
+                        if let CliError::ServerCertificateMismatch { detail } = &dial_failure {
+                            if !is_other_certificate_posted {
+                                is_other_certificate_posted = true;
+                                client.post_core_notification(
+                                    NotificationSeverity::Warning,
+                                    &format!("{detail}. koshi dials again until you quit"),
+                                    NonZeroU32::MIN,
+                                    SystemTime::now(),
+                                );
+                            }
                         }
                     }
-                    LinkRecovery::RestartRejoin { .. } => {
+                    LinkRecovery::RestartRejoin => {
                         tracing::warn!(%dial_failure, "could not reach the restarted session");
                         break Err(AttachmentEnding::Restarting);
                     }
@@ -7194,12 +7777,15 @@ fn run_without_link<B: Backend, W: Write>(
                 client
                     .get_input_read_clock()
                     .note_input_taken(read_stamp.read_at);
+                if let LinkRecovery::Redial(redial_schedule) = &mut link_recovery {
+                    if runtime_events.iter().any(is_key_press) {
+                        redial_schedule.dial_for_key_press(Instant::now());
+                    }
+                }
                 // A sequence whose deadline passed before this read fires
                 // first, and the read's events are handled after it.
                 if let Some(expired_fired_action) = client.expire_key_sequence(read_stamp.read_at) {
-                    if hold_fired_binding(&mut link_recovery, client, uplink, expired_fired_action)
-                        .is_break()
-                    {
+                    if hold_fired_binding(client, uplink, expired_fired_action).is_break() {
                         break Err(AttachmentEnding::LeftWhileReconnecting);
                     }
                 }
@@ -7209,13 +7795,7 @@ fn run_without_link<B: Backend, W: Write>(
                 let mut pane_key_inputs = Vec::new();
                 for runtime_event in runtime_events {
                     if !matches!(runtime_event, RuntimeEvent::KeyInput { .. }) {
-                        hold_pane_key_inputs(
-                            &mut link_recovery,
-                            client,
-                            uplink,
-                            &mut pane_key_inputs,
-                            read_stamp,
-                        );
+                        send_pane_key_inputs(client, uplink, &mut pane_key_inputs, read_stamp);
                     }
                     match runtime_event {
                         RuntimeEvent::KeyInput { key_input, .. } => {
@@ -7233,21 +7813,13 @@ fn run_without_link<B: Backend, W: Write>(
                             };
                             match client.resolve_key(chord, read_stamp) {
                                 KeyOutcome::Fire(fired_action) => {
-                                    hold_pane_key_inputs(
-                                        &mut link_recovery,
+                                    send_pane_key_inputs(
                                         client,
                                         uplink,
                                         &mut pane_key_inputs,
                                         read_stamp,
                                     );
-                                    if hold_fired_binding(
-                                        &mut link_recovery,
-                                        client,
-                                        uplink,
-                                        fired_action,
-                                    )
-                                    .is_break()
-                                    {
+                                    if hold_fired_binding(client, uplink, fired_action).is_break() {
                                         break 'stretch Err(
                                             AttachmentEnding::LeftWhileReconnecting,
                                         );
@@ -7255,8 +7827,7 @@ fn run_without_link<B: Backend, W: Write>(
                                 }
                                 KeyOutcome::PassThrough(_) => pane_key_inputs.push(key_input),
                                 KeyOutcome::Pending | KeyOutcome::Discard => {
-                                    hold_pane_key_inputs(
-                                        &mut link_recovery,
+                                    send_pane_key_inputs(
                                         client,
                                         uplink,
                                         &mut pane_key_inputs,
@@ -7269,10 +7840,8 @@ fn run_without_link<B: Backend, W: Write>(
                             if client.close_keybinding_hint_popup() {
                                 continue;
                             }
-                            hold_unlinked_input(
-                                &mut link_recovery,
+                            uplink.send_held_input(
                                 client,
-                                uplink,
                                 HeldInput::Paste {
                                     pasted_text,
                                     painted_input_pane_moved_by_others_count: read_stamp
@@ -7305,7 +7874,7 @@ fn run_without_link<B: Backend, W: Write>(
                                 continue;
                             };
                             if let Some(card_input_action) =
-                                client.handle_file_upload_card_mouse(mouse_input, mouse_frame)
+                                client.handle_prompt_card_mouse(mouse_input, mouse_frame)
                             {
                                 uplink.submit_placement_input_action(
                                     client,
@@ -7319,61 +7888,69 @@ fn run_without_link<B: Backend, W: Write>(
                         _ => {}
                     }
                 }
-                hold_pane_key_inputs(
-                    &mut link_recovery,
-                    client,
-                    uplink,
-                    &mut pane_key_inputs,
-                    read_stamp,
-                );
+                send_pane_key_inputs(client, uplink, &mut pane_key_inputs, read_stamp);
             }
         }
     };
+    is_newest_attempt_superseded.store(true, Ordering::SeqCst);
     client.set_link_status(LinkStatus::Linked);
     let joined_session = rejoin_result?;
     if let LinkRecovery::Redial(_) = link_recovery {
         client.show_reconnected_tag(Instant::now());
     }
     screen.refresh(client, active_tab_id);
-    let held_inputs = match link_recovery {
-        LinkRecovery::RestartRejoin {
-            input_hold: Some(input_hold),
-        } => input_hold.held_inputs,
-        LinkRecovery::RestartRejoin { input_hold: None } | LinkRecovery::Redial(_) => Vec::new(),
-    };
-    Ok((joined_session, held_inputs))
+    Ok(joined_session)
+}
+
+/// Whether `runtime_event` is a key that went down or repeats.
+fn is_key_press(runtime_event: &RuntimeEvent) -> bool {
+    matches!(
+        runtime_event,
+        RuntimeEvent::KeyInput { key_input, .. }
+            if key_input.key_event_kind != KeyEventKind::Release
+    )
 }
 
 /// Run `attempt_rejoin` on its own `koshi-attach-rejoin` thread, and put its
 /// answer on the loop's channel through `incoming_sender` as
-/// [`Incoming::RejoinAnswer`].
+/// [`Incoming::RejoinAttemptEnded`]. The returned flag, set by the caller, says
+/// that a newer attempt took the place of this one.
 ///
 /// A panic in `attempt_rejoin` answers [`RejoinAnswer::Ended`] carrying
 /// [`AttachmentEnding::LinkLost`]. An answer that the loop no longer reads is
 /// dropped: a connection it joined sends `Leaving { is_returning: true }`,
 /// then closes, as [`JoinedSessionGuard`] states.
 fn spawn_rejoin_attempt(
-    attempt_rejoin: Arc<dyn Fn() -> RejoinAnswer + Send + Sync>,
+    attempt_rejoin: AttemptRejoin,
     incoming_sender: mpsc::SyncSender<Incoming>,
-) {
+) -> Arc<AtomicBool> {
+    let is_superseded = Arc::new(AtomicBool::new(false));
+    let is_attempt_superseded = Arc::clone(&is_superseded);
     let _ = thread::Builder::new()
         .name("koshi-attach-rejoin".to_string())
         .spawn(move || {
             let rejoin_answer =
-                catch_unwind(AssertUnwindSafe(|| attempt_rejoin())).unwrap_or_else(|_| {
-                    RejoinAnswer::Ended(AttachmentEnding::LinkLost(Box::new(CliError::Runtime {
+                catch_unwind(AssertUnwindSafe(|| attempt_rejoin(&is_attempt_superseded)))
+                    .unwrap_or_else(|_| {
+                        RejoinAnswer::Ended(AttachmentEnding::LinkLost(Box::new(CliError::Runtime {
                         detail: String::from(
                             "the attempt to reach the session again stopped on an internal error",
                         ),
                     })))
-                });
-            let _ = incoming_sender.send(Incoming::RejoinAnswer(rejoin_answer));
+                    });
+            let _ = incoming_sender.send(Incoming::RejoinAttemptEnded {
+                rejoin_answer,
+                is_superseded: is_attempt_superseded,
+            });
         })
         .expect("spawn attach rejoin thread");
+    is_superseded
 }
 
 /// The answer one redial gives the loop: [`RejoinAnswer::Joined`] for a dial
-/// that joined; [`RejoinAnswer::Ended`] for a [`DialError::Refused`], which every
+/// that joined; [`RejoinAnswer::Unreachable`] for a
+/// [`CliError::ServerCertificateMismatch`], where another machine holds the
+/// address on the network this machine is in; [`RejoinAnswer::Ended`] for a [`DialError::Refused`], which every
 /// identical dial gets again, carrying
 /// [`AttachmentEnding::RemoteRefusedThisBuild`] with the claim on `client_id` and
 /// `resume_token` when the refusal names the build of this koshi
@@ -7389,6 +7966,9 @@ fn build_redial_answer(
         Ok(joined_session) => RejoinAnswer::Joined(Box::new(
             JoinedSessionGuard::from_joined_session(joined_session),
         )),
+        Err(DialError::Refused(
+            certificate_mismatch @ CliError::ServerCertificateMismatch { .. },
+        )) => RejoinAnswer::Unreachable(certificate_mismatch),
         Err(DialError::Refused(dial_refusal)) => {
             tracing::warn!(%dial_refusal, "the server refused this client's dial");
             RejoinAnswer::Ended(if is_build_refusal(&dial_refusal) {
@@ -7406,32 +7986,6 @@ fn build_redial_answer(
     }
 }
 
-/// Hold `pane_key_inputs`, the keys of the read `read_stamp` stamped that go
-/// to the pane, as one [`HeldInput::Keyboard`] carrying the move count of
-/// `read_stamp`, through [`hold_unlinked_input`], and leave it empty. Holds
-/// nothing when it has no key.
-fn hold_pane_key_inputs(
-    link_recovery: &mut LinkRecovery,
-    client: &mut Client,
-    uplink: &mut Uplink,
-    pane_key_inputs: &mut Vec<KeyInput>,
-    read_stamp: InputReadStamp,
-) {
-    if pane_key_inputs.is_empty() {
-        return;
-    }
-    hold_unlinked_input(
-        link_recovery,
-        client,
-        uplink,
-        HeldInput::Keyboard {
-            key_inputs: take(pane_key_inputs),
-            painted_input_pane_moved_by_others_count: read_stamp
-                .painted_input_pane_moved_by_others_count,
-        },
-    );
-}
-
 /// Answer one binding that fired while this viewer has no link, against the
 /// action table. Returns [`ControlFlow::Break`] for the quit binding, holding
 /// nothing, and [`ControlFlow::Continue`] for every other binding.
@@ -7440,12 +7994,9 @@ fn hold_pane_key_inputs(
 /// runs on `client` at once with no painted frame
 /// ([`Client::apply_client_action`]), and what it asks goes through
 /// [`Uplink::submit_placement_input_action`]. Every other binding is held as
-/// [`build_held_binding`] builds it, in the paste upload's hold while one
-/// holds input ([`Uplink::hold_upload_input`]), and else through
-/// [`LinkRecovery::hold_input`]. A binding that [`refuse_stale_fired_action`]
+/// [`build_held_binding`] builds it ([`Uplink::send_held_input`]). A binding that [`refuse_stale_fired_action`]
 /// refuses, and an action the table refuses, are held as nothing.
 fn hold_fired_binding(
-    link_recovery: &mut LinkRecovery,
     client: &mut Client,
     uplink: &mut Uplink,
     fired_action: FiredAction,
@@ -7472,24 +8023,8 @@ fn hold_fired_binding(
         }
     }
     let held_input = build_held_binding(client, dispatch_plan, fired_action);
-    hold_unlinked_input(link_recovery, client, uplink, held_input);
+    uplink.send_held_input(client, held_input);
     ControlFlow::Continue(())
-}
-
-/// Hold `held_input`, typed with no link, in the paste upload's hold while one
-/// holds input ([`Uplink::hold_upload_input`]), and else through
-/// [`LinkRecovery::hold_input`].
-fn hold_unlinked_input(
-    link_recovery: &mut LinkRecovery,
-    client: &mut Client,
-    uplink: &mut Uplink,
-    held_input: HeldInput,
-) {
-    if uplink.paste_upload.is_holding_input() {
-        uplink.hold_upload_input(client, held_input);
-    } else {
-        link_recovery.hold_input(client, held_input);
-    }
 }
 
 /// Whether `client_action_kind` runs at once while input is held: a
@@ -7531,26 +8066,6 @@ fn build_held_binding(
         lock_mode,
         fired_action,
         lock_state_before_command,
-    }
-}
-
-/// Send what a restart rejoin held up a new connection, oldest first, each
-/// input as [`Uplink::send_held_input`] sends it: the keys of one read as one
-/// [`IpcRequestKind::Keyboard`], a binding's plan through
-/// [`Uplink::run_dispatch_plan`] with no painted frame, a lock command as
-/// `SetLockMode` under its own command id, each naming the action its binding
-/// fired, and a paste through [`Uplink::submit_paste`]. A paste that starts a
-/// paste upload holds every input after it in that upload's hold.
-///
-/// `client` stops waiting for a lock command sent on the connection that
-/// ended, and waits for the last held lock command sent here, as
-/// [`Client::set_pending_lock_command_id`] says. With no held lock command,
-/// the new connection's first frame sets the lock mode. The lock mode each
-/// held lock command set when it was held stays as it is.
-fn send_held_inputs(client: &mut Client, uplink: &mut Uplink, held_inputs: Vec<HeldInput>) {
-    client.set_pending_lock_command_id(None);
-    for held_input in held_inputs {
-        uplink.send_held_input(client, held_input);
     }
 }
 
@@ -7989,6 +8504,8 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
             pane_area,
             client_origin,
             session_os_family,
+            last_taken_request_id,
+            session_uptime,
         } => {
             if pane_area.is_none() {
                 tracing::debug!("the session echoed no pane area in its attach answer");
@@ -8001,6 +8518,8 @@ fn parse_attached_session(attach_result: IpcResult) -> Result<SessionAttachAnswe
                 held_panes,
                 client_origin,
                 session_os_family,
+                last_taken_request_id,
+                session_uptime,
             })
         }
         IpcResult::Error(refusal) => Err(talk::build_peer_refusal_error(&refusal)),
@@ -8087,6 +8606,7 @@ fn rejoin_session(
     let viewer_consent = ViewerConsent {
         can_server_act_on_viewer: false,
         should_auto_forward_ports: false,
+        can_server_write_clipboard: true,
         should_show_system_notifications,
     };
     if connection_token.expose_secret().is_empty() {
@@ -8161,8 +8681,11 @@ fn rejoin_session(
             writer,
             connection_token: endpoint.connection_token,
             attach_answer,
+            attach_answered_at: MachineUptime::read(),
             transfer_ticket: None,
             attach_viewer_consent: viewer_consent,
+            local_address: None,
+            server_access: None,
         });
     }
 }
@@ -8179,6 +8702,22 @@ fn get_terminal_viewport_size() -> Size {
             tracing::warn!(%size_read_error, "could not read the terminal size");
             FALLBACK_VIEWPORT
         }
+    }
+}
+
+/// The answer check of a link that leaves from `local_address`, and
+/// `frame_reader`, the reading half of that link ([`LinkCheck::start`]). No
+/// check, and `frame_reader` as given, with no `local_address`.
+fn start_link_check(
+    frame_reader: FrameReader,
+    local_address: Option<SocketAddr>,
+) -> (FrameReader, Option<LinkCheck>) {
+    match local_address {
+        Some(local_address) => {
+            let (frame_reader, link_check) = LinkCheck::start(frame_reader, local_address);
+            (frame_reader, Some(link_check))
+        }
+        None => (frame_reader, None),
     }
 }
 
@@ -8280,6 +8819,8 @@ fn spawn_frame_reader(
 fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
     let (request_sender, request_receiver) = mpsc::channel::<UplinkFrame>();
     let (writer_end_sender, writer_end_receiver) = mpsc::channel::<()>();
+    let last_written_request_id = Arc::new(AtomicU64::new(0));
+    let written_request_id = Arc::clone(&last_written_request_id);
     let _ = thread::Builder::new()
         .name("koshi-attach-writer".to_string())
         .spawn(move || {
@@ -8288,8 +8829,10 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
             let _writer_end_sender = writer_end_sender;
             for uplink_frame in request_receiver {
                 match uplink_frame {
-                    UplinkFrame::Request(ipc_request) => match writer.send(&ipc_request) {
-                        Ok(()) => {}
+                    UplinkFrame::Request(client_request) => match writer.send(&*client_request) {
+                        Ok(()) => {
+                            written_request_id.store(client_request.request_id, Ordering::SeqCst);
+                        }
                         Err(IpcError::FrameTooLarge {
                             frame_byte_count,
                             maximum_frame_byte_count,
@@ -8297,7 +8840,7 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
                             tracing::warn!(
                                 frame_byte_count,
                                 maximum_frame_byte_count,
-                                kind = ipc_request.request_kind.get_request_kind_name(),
+                                kind = client_request.request_kind.get_request_kind_name(),
                                 "request over the cap was not sent"
                             );
                         }
@@ -8326,6 +8869,7 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
         #[cfg(test)]
         direct_request_sender: None,
         writer_end_receiver,
+        last_written_request_id,
     }
 }
 
@@ -8369,9 +8913,9 @@ static CONSOLE_CLOSE_INCOMING_SENDER: std::sync::Mutex<Option<mpsc::SyncSender<I
 #[cfg(windows)]
 static HAS_RECEIVED_CONSOLE_BREAK: AtomicBool = AtomicBool::new(false);
 
-/// The signals that end `koshi join` on Linux and macOS.
+/// The signals that end `koshi join` and `koshi forward` on Linux and macOS.
 #[cfg(unix)]
-const TERMINATION_SIGNALS: [libc::c_int; 4] =
+pub const TERMINATION_SIGNALS: [libc::c_int; 4] =
     [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGQUIT];
 
 /// The actions this process registers for the [`TERMINATION_SIGNALS`], once
@@ -8565,7 +9109,7 @@ impl Drop for TerminalCloseWatch {
 /// # Errors
 /// The failure of `sigaction` to read the action.
 #[cfg(unix)]
-pub(crate) fn is_signal_ignored(signal: libc::c_int) -> io::Result<bool> {
+pub fn is_signal_ignored(signal: libc::c_int) -> io::Result<bool> {
     // SAFETY: an all-zero `sigaction` is valid.
     let mut signal_action: libc::sigaction = unsafe { std::mem::zeroed() };
     // SAFETY: a null new action makes `sigaction` only write the current
@@ -8807,6 +9351,7 @@ fn process_runtime_input_with_cell_size(
             // The text belongs to the program in the pane, so a selection
             // gesture over it is over.
             client.end_mouse_selection();
+            uplink.answer_send_enter_question(client, false);
             uplink.submit_paste(
                 client,
                 pasted_text,
@@ -8850,6 +9395,9 @@ fn handle_host_drag_and_drop(
     {
         uplink.paste_upload.refuse_terminal_drop();
         return;
+    }
+    if drag_and_drop_message.message_type == b'M' {
+        uplink.answer_send_enter_question(client, false);
     }
     uplink.handle_terminal_drop_message(
         client,
@@ -8943,11 +9491,13 @@ fn expire_input_timers(
 ///
 /// - A mouse event that the keybinding hint popup takes
 ///   ([`Client::handle_keybinding_hint_popup_mouse`]) adds the actions it
-///   decided to `pending_mouse_actions`. While the file upload card shows, it
-///   takes every other mouse event ([`Client::handle_file_upload_card_mouse`]):
+///   decided to `pending_mouse_actions`. While a file upload card shows, it
+///   takes every other mouse event ([`Client::handle_prompt_card_mouse`]):
 ///   the held mouse actions go up as one round, then what a card button asks.
 ///   While a paste upload holds input and shows no card, as it does while it
-///   classifies the paste, every other mouse event changes nothing.
+///   classifies the paste, every other mouse event changes nothing. A press
+///   off the card of the question before an Enter drops the input that waits
+///   for the answer, and then acts as the lines below say.
 /// - A mouse event that the toast's close control takes
 ///   ([`Client::handle_notification_toast_mouse`]), then the floating pane
 ///   tray ([`Client::handle_floating_pane_tray_mouse`]), then the notification
@@ -9031,51 +9581,60 @@ fn handle_terminal_input_event(
                 {
                     queue_mouse_actions(pending_mouse_actions, mouse_actions);
                 } else if let Some(card_input_action) =
-                    client.handle_file_upload_card_mouse(mouse_input, mouse_frame)
+                    client.handle_prompt_card_mouse(mouse_input, mouse_frame)
                 {
                     flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
                     uplink.submit_placement_input_action(client, card_input_action, None);
                 } else if uplink.paste_upload.is_holding_input() {
                     // The paste upload classifies the paste, and the event
                     // changes nothing.
-                } else if let Some(mouse_actions) = client
-                    .handle_notification_toast_mouse(mouse_input, mouse_frame)
-                    .or_else(|| client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame))
-                    .or_else(|| client.handle_notification_center_mouse(mouse_input, mouse_frame))
-                {
-                    queue_mouse_actions(pending_mouse_actions, mouse_actions);
-                } else if let Some(placement_input_action) =
-                    client.handle_placement_mouse(mouse_input, mouse_frame, read_at)
-                {
-                    flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
-                    uplink.submit_placement_input_action(client, placement_input_action, None);
                 } else {
-                    let link_click_cell =
-                        if uplink.can_find_pane_links && uplink.waiting_link_click.is_none() {
-                            client.find_link_click_cell(mouse_input, mouse_frame)
-                        } else {
-                            None
-                        };
-                    if let Some((pane_id, grid_position)) = link_click_cell {
+                    if matches!(mouse_input.mouse_kind, MouseKind::Press(_)) {
+                        uplink.answer_send_enter_question(client, false);
+                    }
+                    if let Some(mouse_actions) = client
+                        .handle_notification_toast_mouse(mouse_input, mouse_frame)
+                        .or_else(|| {
+                            client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame)
+                        })
+                        .or_else(|| {
+                            client.handle_notification_center_mouse(mouse_input, mouse_frame)
+                        })
+                    {
+                        queue_mouse_actions(pending_mouse_actions, mouse_actions);
+                    } else if let Some(placement_input_action) =
+                        client.handle_placement_mouse(mouse_input, mouse_frame, read_at)
+                    {
                         flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
-                        let clicked_text = shown_frame.and_then(|shown_frame| {
-                            read_clicked_text(shown_frame, mouse_frame, pane_id, grid_position)
-                        });
-                        uplink.send_link_click(
-                            pane_id,
-                            grid_position,
-                            clicked_text,
-                            mouse_input.position,
-                            Instant::now(),
+                        uplink.submit_placement_input_action(client, placement_input_action, None);
+                    } else {
+                        let link_click_cell =
+                            if uplink.can_find_pane_links && uplink.waiting_link_click.is_none() {
+                                client.find_link_click_cell(mouse_input, mouse_frame)
+                            } else {
+                                None
+                            };
+                        if let Some((pane_id, grid_position)) = link_click_cell {
+                            flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
+                            let clicked_text = shown_frame.and_then(|shown_frame| {
+                                read_clicked_text(shown_frame, mouse_frame, pane_id, grid_position)
+                            });
+                            uplink.send_link_click(
+                                pane_id,
+                                grid_position,
+                                clicked_text,
+                                mouse_input.position,
+                                Instant::now(),
+                            );
+                        }
+                        handle_mouse_event(
+                            client,
+                            mouse_frame,
+                            mouse_input,
+                            read_at,
+                            pending_mouse_actions,
                         );
                     }
-                    handle_mouse_event(
-                        client,
-                        mouse_frame,
-                        mouse_input,
-                        read_at,
-                        pending_mouse_actions,
-                    );
                 }
                 client.update_pointer_hover(mouse_input, mouse_frame);
             }
@@ -9112,10 +9671,11 @@ fn handle_terminal_input_event(
 }
 
 /// Send `pane_key_inputs`, keys of the read `read_stamp` stamped that go to
-/// the pane, as one [`IpcRequestKind::Keyboard`] request tagged with the
-/// move count of `read_stamp`, and leave it empty. While the paste upload
-/// holds input, the keys go into its hold as one [`HeldInput::Keyboard`]
-/// ([`Uplink::hold_upload_input`]) instead. Sends nothing when it has no key.
+/// the pane, as one [`HeldInput::Keyboard`] with the move count of
+/// `read_stamp` ([`Uplink::send_held_input`]), and leave it empty. Keys that
+/// write to the pane first drop an input that waits for the answer to the
+/// question before an Enter ([`Uplink::cancel_withheld_input_for_keys`]). Sends
+/// nothing when it has no key.
 fn send_pane_key_inputs(
     client: &mut Client,
     uplink: &mut Uplink,
@@ -9126,22 +9686,15 @@ fn send_pane_key_inputs(
         return;
     }
     let key_inputs = take(pane_key_inputs);
-    let painted_input_pane_moved_by_others_count =
-        read_stamp.painted_input_pane_moved_by_others_count;
-    if uplink.paste_upload.is_holding_input() {
-        uplink.hold_upload_input(
-            client,
-            HeldInput::Keyboard {
-                key_inputs,
-                painted_input_pane_moved_by_others_count,
-            },
-        );
-        return;
-    }
-    uplink.send_request(IpcRequestKind::Keyboard {
-        key_inputs,
-        painted_input_pane_moved_by_others_count,
-    });
+    uplink.cancel_withheld_input_for_keys(client, &key_inputs);
+    uplink.send_held_input(
+        client,
+        HeldInput::Keyboard {
+            key_inputs,
+            painted_input_pane_moved_by_others_count: read_stamp
+                .painted_input_pane_moved_by_others_count,
+        },
+    );
 }
 
 /// Draw `render_snapshot`, a painted frame whose image records are complete,
@@ -9719,6 +10272,9 @@ fn classify_session_event(
 /// cause names the build of this koshi, the viewer has a claim to come back
 /// with, and `client_executable_watch` finds another program file at its path,
 /// `koshi join --remote <addresses> <session id>` runs from that path instead.
+/// A cause that says the session does not run
+/// ([`CliError::RemoteSessionNotRunning`]) prints `the session ended while the
+/// link was down`, then the cause, and exits zero.
 ///
 /// A viewer that pressed the quit keybinding with no link prints `left session
 /// <session id> while reconnecting`, then `the session continues without you`,
@@ -9786,7 +10342,13 @@ fn report_attachment_ending(
                 build_reattach_instructions(home, session_id)
             ),
         }),
-        AttachmentEnding::LinkLost(cause) => Err(build_link_lost_error(home, session_id, &cause)),
+        AttachmentEnding::LinkLost(cause) => match *cause {
+            CliError::RemoteSessionNotRunning { detail } => {
+                println!("the session ended while the link was down\n  {detail}");
+                Ok(None)
+            }
+            cause => Err(build_link_lost_error(home, session_id, &cause)),
+        },
         AttachmentEnding::LeftWhileReconnecting => {
             println!(
                 "left session {session_id} while reconnecting\n  the session continues without you\n  {}",

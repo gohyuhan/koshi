@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use clap::Parser;
 use koshi::cli::{
     self, parse_session_reference, ActionsCommand, Cli, CliCommand, DebugCommand, InspectTarget,
-    KeysCommand, OutputFormat, SessionReference, SessionRequest, TabReference,
+    KeysCommand, OutputFormat,
 };
 use koshi::config_command;
 use koshi::doctor;
@@ -27,16 +27,20 @@ use koshi_client::attach;
 use koshi_config::conflict::KeymapVerdict;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::command::{CliExitCode, Command, CommandResult, DetachArgs};
-use koshi_core::ids::parse_owned_session_id;
+use koshi_core::command_target::{DetachTarget, SessionRequest, TabReference};
 use koshi_daemon::pty_supervisor;
 use koshi_daemon::router;
 use koshi_daemon::session_server::{self, ResumeSupport};
+use koshi_ipc::remote_state::is_remote_access_enabled;
 use koshi_link::config;
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
 use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client;
 use koshi_link::remote_client;
+use koshi_link::router_client;
+use koshi_link::server_versions::build_unreachable_server_error;
+use koshi_link::targeting::resolve_tab_reference;
 
 const CLI_PARSER_STACK_SIZE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -141,46 +145,37 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     // becomes starts on the same `koshi.kdl`.
     config::apply_beta_gate(loaded_app_config.find_app_config_layer().cloned());
 
-    // The action verb is classified before routing. The command that travels
-    // the socket is built after routing resolves the targets.
-    let is_action_verb = cli.command.as_ref().is_some_and(CliCommand::is_action_verb);
-
-    // `--remote` runs with `join`, with `list-sessions`, with `download`,
-    // with `upload`, with `forward`, and with an action verb. Every other
-    // verb, `--headless`, and a bare `koshi --remote <server>` are refused.
+    // `--remote` runs with every command [`CliCommand::can_run_on_server`]
+    // accepts. Every other verb, `--headless`, and a bare
+    // `koshi --remote <server>` are refused.
     if cli.remote_server_reference.is_some()
-        && !is_action_verb
-        && !matches!(
-            cli.command,
-            Some(CliCommand::Join { .. })
-                | Some(CliCommand::ListSessions { .. })
-                | Some(CliCommand::Download { .. })
-                | Some(CliCommand::Upload { .. })
-                | Some(CliCommand::Forward { .. })
-        )
+        && !cli
+            .command
+            .as_ref()
+            .is_some_and(CliCommand::can_run_on_server)
     {
+        let detail = if matches!(cli.command, Some(CliCommand::Doctor { .. })) {
+            "`koshi doctor` checks the machine it runs on; to check another machine, run it there"
+        } else {
+            "--remote works with `join`, the `list-*` commands, `inspect`, `detach`, \
+             `kill-session`, `server-version`, `download`, `upload`, `forward`, and the action \
+             verbs, such as `koshi join --remote <server>`"
+        };
         return Err(CliError::InvalidArgs {
-            detail: "--remote works with `join`, `list-sessions`, `download`, `upload`, \
-                     `forward`, and the action verbs, such as `koshi join --remote <server>`"
-                .to_string(),
+            detail: detail.to_string(),
         });
     }
 
     // `--remote` names a session by its id or name: `<user id>/<session id>`
     // is refused with it, and so is any other text with a `/`.
     if cli.remote_server_reference.is_some() {
-        let owned_session_id = match &cli.command {
-            Some(CliCommand::Join {
-                session_argument: Some(session_argument),
-                ..
-            }) => parse_owned_session_id(session_argument)
-                .map_err(|detail| CliError::InvalidArgs { detail })?,
-            Some(cli_command) => match cli_command.get_target_session_reference() {
-                Some(SessionReference::OwnedSessionId(owned_session_id)) => Some(*owned_session_id),
-                _ => None,
-            },
-            None => None,
-        };
+        let owned_session_id = cli
+            .command
+            .as_ref()
+            .map(CliCommand::find_owned_session_argument)
+            .transpose()
+            .map_err(|detail| CliError::InvalidArgs { detail })?
+            .flatten();
         if let Some(owned_session_id) = owned_session_id {
             return Err(CliError::InvalidArgs {
                 detail: format!(
@@ -293,11 +288,17 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     }
 
     if let Some(CliCommand::Attach { previous_arguments }) = &cli.command {
-        let session_id_text = join::parse_previous_attach_arguments(
-            previous_arguments,
-            cli.remote_server_reference.as_deref(),
-        )?;
-        return attach::attach_selected_session(Some(&session_id_text), loaded_app_config);
+        let server_reference = cli.remote_server_reference.as_deref();
+        let session_argument =
+            join::parse_previous_attach_arguments(previous_arguments, server_reference)?;
+        return match server_reference {
+            Some(server_reference) => join::run_join_with_remote(
+                server_reference,
+                session_argument.as_deref(),
+                loaded_app_config,
+            ),
+            None => attach::attach_selected_session(session_argument.as_deref(), loaded_app_config),
+        };
     }
 
     if let Some(CliCommand::Remote { command }) = &cli.command {
@@ -383,6 +384,12 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // Doctor reads this machine's own files and asks the running router
         // one question. It dispatches no command and starts no router.
         return doctor::run_doctor_checks(*output_format, loaded_app_config);
+    }
+
+    if let Some(CliCommand::StartRouter { runtime_directory }) = &cli.command {
+        // A session server runs this when its router ended. The router outlives
+        // this process, and is no child of the session server.
+        return router_client::start_router(runtime_directory).map(|_| ());
     }
 
     if let Some(CliCommand::ServeRouter {
@@ -527,13 +534,19 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // Each koshi server names its own build in its greeting; this
         // dispatches no command. The rows print whether or not every server
         // answered, and the exit code carries the gap.
-        let server_version_report = version::list_server_version_rows(
-            session_reference.as_ref(),
-            config::resolve_shared_sessions_base_directory_for_layer(
-                loaded_app_config.find_app_config_layer(),
-            )
-            .as_deref(),
-        )?;
+        let server_version_report = match cli.remote_server_reference.as_deref() {
+            Some(server_reference) => targeting::list_remote_server_versions(
+                server_reference,
+                session_reference.as_ref(),
+            )?,
+            None => session_control::list_server_versions(
+                session_reference.as_ref(),
+                config::resolve_shared_sessions_base_directory_for_layer(
+                    loaded_app_config.find_app_config_layer(),
+                )
+                .as_deref(),
+            )?,
+        };
         print!(
             "{}",
             output::render_server_versions(
@@ -541,7 +554,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                 *output_format
             )
         );
-        return match version::build_unreachable_server_error(
+        return match build_unreachable_server_error(
             &server_version_report.server_version_rows,
             server_version_report.unlisted_session_count,
             server_version_report.unread_path_count,
@@ -577,14 +590,19 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     }
 
     if let Some(CliCommand::KillSession { session_reference }) = &cli.command {
-        let session_ending = session_control::kill_session(
-            session_reference.as_ref(),
-            config::resolve_shared_sessions_base_directory_for_layer(
-                loaded_app_config.find_app_config_layer(),
-            )
-            .as_deref(),
-        )?;
-        print!("{}", output::render_session_ending(&session_ending));
+        let session_end_report = match cli.remote_server_reference.as_deref() {
+            Some(server_reference) => {
+                targeting::kill_remote_session(server_reference, session_reference.as_ref())?
+            }
+            None => session_control::kill_session(
+                session_reference.as_ref(),
+                config::resolve_shared_sessions_base_directory_for_layer(
+                    loaded_app_config.find_app_config_layer(),
+                )
+                .as_deref(),
+            )?,
+        };
+        print!("{}", output::render_session_end_report(&session_end_report));
         return Ok(());
     }
 
@@ -592,7 +610,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         // The session is created and left running with nothing attached. Its
         // id prints as `[SESSION ID]: <id>` on standard output.
         let runtime_directory = ipc_client::resolve_runtime_directory()?;
-        let session_id = koshi_link::router_client::request_new_session(
+        let session_id = router_client::request_new_session(
             &runtime_directory,
             cli.profile_name.as_deref(),
             cli.should_allow_other_users.then_some(true),
@@ -654,61 +672,58 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         should_detach_all_clients,
     }) = &cli.command
     {
-        return match (detach_target.as_deref(), should_detach_all_clients) {
-            (None, false) => {
-                let in_session_context = in_session_context
-                    .as_ref()
-                    .ok_or_else(|| CliError::InvalidArgs {
-                    detail: "bare koshi detach only works inside a koshi session; outside one use koshi detach <id>".to_string(),
-                    })?;
-                render_command_result(
-                    ipc_client::submit_in_session_command(
-                        in_session_context,
-                        Command::Detach(DetachArgs { client_id: None }),
-                    )?,
-                    None,
-                )
-            }
-            (Some(target_text), false) => render_command_result(
-                session_control::detach_client_or_session(
-                    target_text,
-                    config::resolve_shared_sessions_base_directory_for_layer(
-                        loaded_app_config.find_app_config_layer(),
-                    )
-                    .as_deref(),
-                )?,
-                None,
+        let build_invalid_args_error = |detail| CliError::InvalidArgs { detail };
+        let detach_target = match detach_target.as_deref() {
+            Some(target_text) if *should_detach_all_clients => Some(DetachTarget::EveryClientOf(
+                parse_session_reference(target_text).map_err(build_invalid_args_error)?,
+            )),
+            Some(target_text) => Some(
+                DetachTarget::from_target_text(target_text).map_err(build_invalid_args_error)?,
             ),
-            (None, true) => {
-                let in_session_context = in_session_context
-                    .as_ref()
-                    .ok_or_else(|| CliError::InvalidArgs {
-                    detail: "bare koshi detach --all only works inside a koshi session; outside one use koshi detach --all <session>".to_string(),
-                    })?;
-                render_command_result(
-                    ipc_client::submit_in_session_command(in_session_context, Command::DetachAll)?,
-                    None,
-                )
+            None => None,
+        };
+        let detach_result = match (detach_target, cli.remote_server_reference.as_deref()) {
+            (Some(detach_target), Some(server_reference)) => {
+                targeting::detach_remote_clients(server_reference, detach_target)?
             }
-            (Some(target_text), true) => {
-                let target_session_reference =
-                    parse_session_reference(target_text).map_err(|parse_error_detail| {
-                        CliError::InvalidArgs {
-                            detail: parse_error_detail,
-                        }
-                    })?;
-                render_command_result(
-                    session_control::detach_all_session(
-                        Some(&target_session_reference),
-                        config::resolve_shared_sessions_base_directory_for_layer(
-                            loaded_app_config.find_app_config_layer(),
-                        )
-                        .as_deref(),
-                    )?,
-                    None,
+            (Some(detach_target), None) => session_control::detach_target_clients(
+                &detach_target,
+                config::resolve_shared_sessions_base_directory_for_layer(
+                    loaded_app_config.find_app_config_layer(),
                 )
+                .as_deref(),
+            )?,
+            (None, Some(server_reference)) => {
+                return Err(CliError::InvalidArgs {
+                    detail: format!(
+                        "koshi detach --remote needs an id; \
+                         `koshi list-clients --remote {server_reference}` prints them"
+                    ),
+                });
+            }
+            (None, None) => {
+                let (command_words, id_words, detach_command) = if *should_detach_all_clients {
+                    ("koshi detach --all", "<session>", Command::DetachAll)
+                } else {
+                    (
+                        "koshi detach",
+                        "<id>",
+                        Command::Detach(DetachArgs { client_id: None }),
+                    )
+                };
+                let in_session_context =
+                    in_session_context
+                        .as_ref()
+                        .ok_or_else(|| CliError::InvalidArgs {
+                            detail: format!(
+                                "bare {command_words} only works inside a koshi session; \
+                                 outside one use {command_words} {id_words}"
+                            ),
+                        })?;
+                ipc_client::submit_in_session_command(in_session_context, detach_command)?
             }
         };
+        return render_command_result(detach_result, None);
     }
 
     let cli_command = cli
@@ -760,11 +775,11 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             in_session_context.as_ref(),
             shared_sessions_base_directory.as_deref(),
         )? {
-            Route::InSession(resolved_targets) => {
+            Route::InSession => {
                 let in_session_context =
                     in_session_context.expect("an in-session route needs the pane identity");
                 match cli_command.build_session_request(
-                    &resolved_targets,
+                    None,
                     new_pane_direction,
                     actions_run_request,
                 ) {
@@ -782,9 +797,9 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             Route::External {
                 session_id,
                 owner_user_id,
-                targets: resolved_targets,
+                issuing_pane_id,
             } => match cli_command.build_session_request(
-                &resolved_targets,
+                issuing_pane_id,
                 new_pane_direction,
                 actions_run_request,
             ) {
@@ -831,6 +846,33 @@ fn render_command_result(
     }
 }
 
+/// Start the router of `runtime_directory` when none runs and this machine
+/// needs one: `running_session_count` is above 0, or remote access is on and
+/// `app_config_layer` names a remote listen address. A router that does not
+/// start is named on stderr.
+fn start_missing_router(
+    runtime_directory: &Path,
+    running_session_count: usize,
+    app_config_layer: Option<&PartialKoshiConfig>,
+) {
+    let is_remote_port_named = config::resolve_server_config(app_config_layer)
+        .remote_listen_address
+        .is_some();
+    let is_router_needed = running_session_count > 0
+        || is_remote_port_named
+            && koshi_paths::resolve_data_directory()
+                .is_some_and(|data_directory| is_remote_access_enabled(&data_directory));
+    if !is_router_needed || router_client::is_router_running(runtime_directory) {
+        return;
+    }
+    match router_client::start_router(runtime_directory) {
+        Ok(_) => eprintln!("koshi: no router was running; koshi started one"),
+        Err(router_start_error) => {
+            eprintln!("koshi: no router runs, and koshi could not start one: {router_start_error}")
+        }
+    }
+}
+
 /// Serve a discovery query from live state: probe the running sessions the
 /// query is scoped to, keep the rows it asked for, and print them.
 ///
@@ -844,16 +886,19 @@ fn render_command_result(
 /// as a failure. An `inspect` that finds its entity succeeds whatever the other
 /// sessions answered.
 ///
+/// With `--remote`, the sessions are the ones on that server that this machine's
+/// secret reaches, and the server describes them in one request.
+///
 /// `list-sessions` also lists the sessions on the saved servers: a bare one
 /// sweeps every saved server and appends each session that answered, named
 /// under its server in the `server` column; `--remote <server>` lists that one
-/// server's sessions alone. A saved
-/// server that refused, did not answer, or holds no certificate fingerprint is
-/// named on stderr and its sessions are left out;
-/// a refusal carries the sentence a dial to that server reports. Only a
-/// session on this machine that could not answer fails the listing. A bare
-/// one also names on stderr each runtime directory of koshi 0.1.0 and 0.2.0
-/// that sessions or koshi 0.1.0 windows still run from, as
+/// server's sessions alone. A saved server that refused, did not answer, or
+/// holds no certificate fingerprint is named on stderr and its sessions are
+/// left out; a refusal carries the sentence a dial to that server reports. Only
+/// a session on this machine that could not answer fails the listing. A bare
+/// one starts a missing router, as [`start_missing_router`] states. It also
+/// names on stderr each runtime directory of koshi 0.1.0 and 0.2.0 that
+/// sessions or koshi 0.1.0 windows still run from, as
 /// [`format_previous_release_session_note`](updater::format_previous_release_session_note)
 /// and
 /// [`format_koshi_0_1_0_window_note`](updater::format_koshi_0_1_0_window_note)
@@ -867,15 +912,16 @@ fn run_discovery(
         (command, remote_server_reference)
     {
         let saved_server = remote_client::resolve_server(remote_server_reference)?;
-        let (mut remote_link, _) = remote_client::connect_saved_server(
-            &saved_server,
-            Some(remote_client::REPLY_TIMEOUT_DURATION),
-            None,
-            None,
-        )?;
-        let remote_session_rows = remote_client::list_remote_sessions(&mut remote_link)?;
+        let remote_session_listing = remote_client::list_saved_server_sessions(&saved_server)?;
         let server_label = remote_client::format_saved_server_label(&saved_server);
-        let session_rows: Vec<SessionRow> = remote_session_rows
+        if let Some(unanswered_session_note) = remote_client::format_unanswered_session_note(
+            &server_label,
+            remote_session_listing.unanswered_session_count,
+        ) {
+            eprintln!("koshi: {unanswered_session_note}");
+        }
+        let session_rows: Vec<SessionRow> = remote_session_listing
+            .session_rows
             .into_iter()
             .map(|remote_session_row| {
                 SessionRow::from_session(
@@ -889,16 +935,22 @@ fn run_discovery(
         return Ok(());
     }
 
-    let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    let discovered_sessions = targeting::resolve_session_scope(
-        &runtime_directory,
-        config::resolve_shared_sessions_base_directory_for_layer(app_config_layer).as_deref(),
-        command.get_discovery_session_reference(),
-    )?;
+    let discovered_sessions = match remote_server_reference {
+        Some(server_reference) => targeting::fetch_remote_sessions(
+            server_reference,
+            command.get_discovery_session_reference(),
+        )?,
+        None => targeting::resolve_session_scope(
+            &ipc_client::resolve_runtime_directory()?,
+            config::resolve_shared_sessions_base_directory_for_layer(app_config_layer).as_deref(),
+            command.get_discovery_session_reference(),
+        )?,
+    };
     let session_overviews = discovered_sessions.sessions.as_slice();
 
     let rendered_output = match command {
         CliCommand::ListSessions { output_format } => {
+            let runtime_directory = ipc_client::resolve_runtime_directory()?;
             for previous_release_runtime_directory in updater::list_other_runtime_directories(
                 koshi_paths::resolve_previous_release_runtime_directories(),
                 &runtime_directory,
@@ -918,6 +970,11 @@ fn run_discovery(
                     eprintln!("koshi: {window_note}");
                 }
             }
+            start_missing_router(
+                &runtime_directory,
+                discovered_sessions.count_own_sessions(),
+                app_config_layer,
+            );
             let mut session_rows = discovery::build_session_rows(&discovered_sessions);
             session_rows.extend(
                 remote_client::list_saved_server_session_rows()
@@ -964,7 +1021,7 @@ fn run_discovery(
                 tab_reference,
                 output_format,
             } => {
-                let tab_id = targeting::resolve_tab_reference(&discovered_sessions, tab_reference)?;
+                let tab_id = resolve_tab_reference(&discovered_sessions, tab_reference)?;
                 output::render_tab(
                     &discovery::find_tab(&discovered_sessions, tab_id)?,
                     *output_format,
@@ -1072,7 +1129,7 @@ fn run_dump_layout(
 
     let tab_layouts = match tab_reference {
         Some(tab_reference) => {
-            let tab_id = targeting::resolve_tab_reference(&discovered_sessions, tab_reference)?;
+            let tab_id = resolve_tab_reference(&discovered_sessions, tab_reference)?;
             let session_id = discovery::find_tab(&discovered_sessions, tab_id)?.session_id;
             vec![ipc_client::fetch_layout(
                 &runtime_directory,

@@ -2146,6 +2146,62 @@ fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
     );
 }
 
+#[test]
+fn adding_an_allowed_forward_target_changes_that_list_alone() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(
+        &config_path,
+        "version 2\nremote-server \"desk\" {\n    share-sockets \"SSH_AUTH_SOCK\"\n}\n",
+    )
+    .expect("the file is written");
+
+    for (forward_target, expected_target_line) in [
+        ("localhost:3000", "allow-forward-targets \"localhost:3000\""),
+        (
+            "[::1]:80",
+            "allow-forward-targets \"localhost:3000\" \"[::1]:80\"",
+        ),
+        (
+            "localhost:3000",
+            "allow-forward-targets \"localhost:3000\" \"[::1]:80\"",
+        ),
+    ] {
+        add_allowed_forward_target_to_config(config_directory.path(), "desk", forward_target)
+            .expect("the target is listed");
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("the file reads"),
+            format!(
+                "version 2\nremote-server \"desk\" {{\n    share-sockets \"SSH_AUTH_SOCK\"\n    \
+                 {expected_target_line}\n}}\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn adding_an_allowed_forward_target_refuses_a_text_that_is_no_target() {
+    let config_directory = tempfile::tempdir().expect("a test directory");
+    let config_path = config_directory.path().join(APP_CONFIG_FILE_NAME);
+    fs::write(&config_path, "version 2\n").expect("the file is written");
+
+    let add_error =
+        add_allowed_forward_target_to_config(config_directory.path(), "desk", "Desk:80")
+            .expect_err("the host is not in lowercase");
+
+    assert_eq!(
+        add_error.to_string(),
+        CliError::InvalidArgs {
+            detail: "`Desk:80` is not a `<host>:<port>` in lowercase".to_string()
+        }
+        .to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("the file reads"),
+        "version 2\n"
+    );
+}
+
 /// Each row holds a `koshi.kdl` text, the answer saved for `desk`, and the
 /// text the file holds after it. Saving the same answer again changes nothing.
 #[test]

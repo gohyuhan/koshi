@@ -6,7 +6,9 @@ use koshi_core::key::KeySequence;
 use koshi_core::lock::LockMode;
 use koshi_layout::regions::{solve_region_rects, Edge, RegionGeometry, SolvedRegions};
 
-use crate::snapshot::{KeymapHints, NotificationButton, PeerSnapshot, Reconnecting, TabMetadata};
+use crate::snapshot::{
+    KeymapHints, LinkedTag, NotificationButton, PeerSnapshot, Reconnecting, TabMetadata,
+};
 
 /// The compiled-in region geometry, in solve order: a one-row tabline on the
 /// top edge, then a one-row statusline on the bottom edge.
@@ -57,6 +59,9 @@ pub(crate) struct StatuslineInputs<'a> {
 /// indexes of the attached clients, but no pane slot or terminal grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TablineInputs<'a> {
+    /// The server that runs the session, shown before its name in the left
+    /// block. `None` for a session on the viewer's machine.
+    pub(crate) server_label: Option<&'a str>,
     /// The session display name shown in the left block.
     pub(crate) session_name: &'a str,
     /// The tab metadata shown between the left and right blocks.
@@ -87,9 +92,9 @@ pub(crate) enum LinkTag {
     /// `RECONNECTING (attempt 4, retry in 8s)` or
     /// `RECONNECTING (attempt 4, dialing)`.
     Reconnecting(Reconnecting),
-    /// The viewer joined its session again after a redial, drawn as
-    /// `RECONNECTED`.
-    Reconnected,
+    /// The viewer holds its link, drawn as `RECONNECTED` or
+    /// `no answer for 5s`.
+    Linked(LinkedTag),
 }
 
 #[cfg(test)]

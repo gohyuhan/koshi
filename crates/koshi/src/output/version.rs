@@ -3,7 +3,9 @@
 //! running koshi server.
 
 use super::*;
-use crate::version::{ClientVersion, ServerBuild, ServerKind, ServerVersionRow};
+use koshi_core::discovery::{ServerBuild, ServerKind, ServerVersionRow};
+
+use crate::version::ClientVersion;
 
 /// Render a `version` answer.
 ///

@@ -5,7 +5,7 @@
 
 use super::*;
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::SystemTime;
 
 use koshi_core::client::ClientOrigin;
@@ -16,6 +16,15 @@ use koshi_renderer::snapshot::Delivery;
 use crate::runtime::command::tests::{
     build_runtime_with_fake, create_session_with_attached_client, get_only_session_slot,
 };
+
+/// The caller of a request, on the connection numbered `0`, that takes its
+/// answer from `response_sender`.
+fn build_test_caller(response_sender: Sender<IpcResult>) -> ViewerRequestCaller {
+    ViewerRequestCaller {
+        connection_number: 0,
+        response_sender,
+    }
+}
 
 /// One runtime, one session, one pane, and a remote client attached
 /// with `origin`, plus its consent record when `can_server_act` stands.
@@ -71,6 +80,7 @@ fn build_runtime_with_remote_client(
         ViewerConsent {
             can_server_act_on_viewer: can_server_act,
             should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
             should_show_system_notifications: can_server_act,
         },
     );
@@ -107,7 +117,7 @@ fn request_forward_start(runtime: &mut Server, pane_id: PaneId) -> Receiver<IpcR
         ForwardDirection::ViewerListen,
         loopback_listen_end(5173),
         tcp_connect_end(5173),
-        response_sender,
+        build_test_caller(response_sender),
     );
     response_receiver
 }
@@ -115,10 +125,12 @@ fn request_forward_start(runtime: &mut Server, pane_id: PaneId) -> Receiver<IpcR
 /// The number of the one forward start on `delivery_receiver`, which
 /// holds the start and nothing after it.
 fn take_forward_start_request_id(
+    expected_pane_id: PaneId,
     delivery_receiver: &crate::runtime::delivery_queue::DeliveryReceiver,
 ) -> u64 {
     let Ok(Delivery::ForwardStartRequested {
         forward_start_request_id,
+        pane_id,
         direction,
         listen_end,
         connect_end,
@@ -126,6 +138,7 @@ fn take_forward_start_request_id(
     else {
         panic!("the queue holds a forward start");
     };
+    assert_eq!(pane_id, expected_pane_id);
     assert_eq!(direction, ForwardDirection::ViewerListen);
     assert_eq!(listen_end, loopback_listen_end(5173));
     assert_eq!(connect_end, tcp_connect_end(5173));
@@ -142,7 +155,10 @@ fn a_forward_start_reaches_the_receiving_terminal_and_its_answer_reaches_the_cal
         true,
     );
     let response_receiver = request_forward_start(&mut runtime, pane_id);
-    assert_eq!(take_forward_start_request_id(&delivery_receiver), 0);
+    assert_eq!(
+        take_forward_start_request_id(pane_id, &delivery_receiver),
+        0
+    );
     assert_eq!(response_receiver.try_recv(), Err(TryRecvError::Empty));
     runtime.answer_forward_start(
         client_id,
@@ -247,7 +263,7 @@ fn a_host_account_terminal_answers_already_here() {
 }
 
 #[test]
-fn a_terminal_refusal_reaches_the_caller_with_its_message() {
+fn a_terminal_refusal_reaches_the_caller_with_the_name_of_the_terminal() {
     let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
         ClientOrigin::Remote {
             has_whole_machine_grant: true,
@@ -255,18 +271,22 @@ fn a_terminal_refusal_reaches_the_caller_with_its_message() {
         true,
     );
     let response_receiver = request_forward_start(&mut runtime, pane_id);
-    let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
+    let forward_start_request_id = take_forward_start_request_id(pane_id, &delivery_receiver);
+    let client_label = runtime.format_client_label(client_id);
     runtime.answer_forward_start(
         client_id,
         forward_start_request_id,
         ForwardStartOutcome::Refused {
-            message: "localhost:5173 is in use on this machine".to_string(),
+            message: "localhost:5173 is in use on that machine".to_string(),
         },
     );
     assert_eq!(
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
-            message: "localhost:5173 is in use on this machine".to_string(),
+            message: format!(
+                "{client_label} did not start the forward: localhost:5173 is in use on that \
+                 machine"
+            ),
         })
     );
 }
@@ -280,7 +300,7 @@ fn a_departed_terminal_answers_the_caller() {
         true,
     );
     let response_receiver = request_forward_start(&mut runtime, pane_id);
-    let _ = take_forward_start_request_id(&delivery_receiver);
+    let _ = take_forward_start_request_id(pane_id, &delivery_receiver);
     let client_label = runtime.format_client_label(client_id);
     runtime.note_forward_start_client_departed(client_id);
     assert_eq!(
@@ -299,6 +319,36 @@ fn a_departed_terminal_answers_the_caller() {
 }
 
 #[test]
+fn a_caller_that_leaves_withdraws_its_forward_start() {
+    let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+    );
+    let response_receiver = request_forward_start(&mut runtime, pane_id);
+    let forward_start_request_id = take_forward_start_request_id(pane_id, &delivery_receiver);
+    let viewer_request = ViewerRequest::ForwardStart {
+        forward_start_request_id,
+    };
+    assert_eq!(
+        runtime.list_client_waiting_viewer_requests(client_id),
+        [viewer_request]
+    );
+
+    runtime.withdraw_viewer_requests_of_connection(1);
+    assert!(delivery_receiver.try_recv().is_err());
+    runtime.withdraw_viewer_requests_of_connection(0);
+
+    assert_eq!(
+        delivery_receiver.try_recv(),
+        Ok(Delivery::ViewerRequestWithdrawn { viewer_request })
+    );
+    assert_eq!(runtime.list_client_waiting_viewer_requests(client_id), []);
+    assert!(response_receiver.try_recv().is_err());
+}
+
+#[test]
 fn a_session_restart_answers_every_waiting_start() {
     let (mut runtime, client_id, pane_id, delivery_receiver) = build_runtime_with_remote_client(
         ClientOrigin::Remote {
@@ -307,7 +357,7 @@ fn a_session_restart_answers_every_waiting_start() {
         true,
     );
     let response_receiver = request_forward_start(&mut runtime, pane_id);
-    let _ = take_forward_start_request_id(&delivery_receiver);
+    let _ = take_forward_start_request_id(pane_id, &delivery_receiver);
     let client_label = runtime.format_client_label(client_id);
     runtime.answer_forward_starts_at_session_ending(SessionEnding::Restarting);
     assert_eq!(
@@ -378,7 +428,7 @@ fn an_answer_from_another_client_is_dropped() {
         true,
     );
     let response_receiver = request_forward_start(&mut runtime, pane_id);
-    let forward_start_request_id = take_forward_start_request_id(&delivery_receiver);
+    let forward_start_request_id = take_forward_start_request_id(pane_id, &delivery_receiver);
     runtime.answer_forward_start(
         ClientId::new(),
         forward_start_request_id,

@@ -90,8 +90,18 @@ pub struct Surface {
 ///   copy for the client's clipboard as its pane, targets and bytes. 6
 ///   carries it as the `OSC 52` sequence in `HostWrite` and
 ///   `HostWritePart`, and 7 has no `HostWritePart`.
-/// - The `MeasureRoundTrip` request asks for one `RoundTripAnswer` event. 6
-///   has no such request or event.
+/// - The `MeasureRoundTrip` request asks for one `RoundTripAnswer` event,
+///   which carries `session_uptime`, the uptime of the session's machine. 6 has
+///   no such request or event.
+/// - A request carries `typed_at`: when the person typed the input it holds, on
+///   the uptime clock of the session's machine. The session refuses an input
+///   with no `typed_at`, and one older than 30 seconds. 6 has no such field.
+/// - The `Attached` answer carries `last_taken_request_id`, the last input the
+///   session took from the client that comes back, and `session_uptime`. 6 has no
+///   such fields.
+/// - The client of each frame carries `last_taken_request_id` and
+///   `input_refusal_count`, and the `AcceptInputAfterRefusal` request answers a
+///   refusal. A frame of 6 has no such fields, and 6 has no such request.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -198,6 +208,10 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// with the sentence naming both version ranges. Its two ends are different
 /// machines. The session protocol the two ends settle after the Welcome is a
 /// separate surface, [`SESSION_PROTOCOL`].
+///
+/// In 4, `Welcome` carries `access_term`: how long the grant that admitted the
+/// connection still works and how long it works in all, or no value for a grant
+/// with no end.
 ///
 /// The following frames are in 4 and not in 3:
 ///
@@ -330,7 +344,8 @@ pub const INVITE_CODE_FORMAT: Surface = Surface {
 /// holds the one `server_address`, which becomes the only entry of the list. It
 /// also holds `last_reached_address`, the address the last connection opened on,
 /// which a server of format 1 or 2 comes without.
-/// So does `pending_join`, the invite codes that the server has not answered yet.
+/// So does `pending_join`, the invite codes that the server has not answered yet,
+/// and `access_end`, when the access to the server ends.
 pub const SAVED_SERVER_FORMAT: Surface = Surface {
     surface_name: "saved server file format",
     minimum_version: 1,
@@ -444,7 +459,11 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// no link. Format 7 also holds each pane's last typist on the body, as
 /// `last_typist_client_id_by_pane_id`, and each pane's last operator, as
 /// `last_operator_by_pane_id`; a body of format 6 or older takes
-/// empty maps. Format 7 also stores each pane state's
+/// empty maps. Format 7 also stores the `last_taken_request_id` of each client
+/// and each saved view, the last input the session took; one of format 6 or older
+/// takes `0`. Format 7 also stores the `last_pane_area` of each session, the size
+/// a new pane takes while no client is attached; one of format 6 or older takes
+/// `80x22`. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
 /// back with a closed request, an empty body and no overflow. The
@@ -529,6 +548,20 @@ pub const FORWARD_PORT_LOCK_FORMAT: Surface = Surface {
     released_version: None,
 };
 
+/// The router end log: `router.ends` in the runtime directory, mode 0600.
+/// The first line is the format number. Each further line is one end of the
+/// router: the time in milliseconds after the Unix epoch, then the hash of
+/// the connection token of the router that ended, such as
+/// `1700000000000 9f86…`, or `-` for a router that ended before it answered.
+///
+/// No release before this one carries this file.
+pub const ROUTER_END_LOG_FORMAT: Surface = Surface {
+    surface_name: "router end log format",
+    minimum_version: 1,
+    maximum_version: 1,
+    released_version: None,
+};
+
 /// The write journal file: `<write id>.journal` in
 /// `file-service-writes/<owner key>` under the per-user state folder,
 /// mode 0600. The owner key is the FNV-1a 64-bit hash of the router's
@@ -589,6 +622,7 @@ pub const SURFACES: &[Surface] = &[
     PROGRAM_FILE_FORMAT,
     ROUTER_RESUME_FORMAT,
     FORWARD_PORT_LOCK_FORMAT,
+    ROUTER_END_LOG_FORMAT,
     FILE_SERVICE_WRITE_JOURNAL_FORMAT,
     SESSION_FOLDER_STATE_FORMAT,
 ];

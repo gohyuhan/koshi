@@ -1762,6 +1762,36 @@ fn a_goodbye_ends_the_link_on_the_router_with_the_goodbye_reason() {
     assert_eq!(count_streams(&engine_pair.router_harness.engine), 0);
 }
 
+/// The socket of the link stays open: the network it went over is gone, and no
+/// end hears of it.
+#[test]
+fn a_silent_link_dropped_by_the_viewer_ends_at_once_and_resumes() {
+    let engine_pair = build_engine_pair();
+    let first_viewer_link_generation = *engine_pair
+        .viewer_link_generation
+        .lock()
+        .expect("the viewer link generation");
+
+    engine_pair
+        .viewer_engine
+        .drop_link(first_viewer_link_generation);
+
+    assert!(!engine_pair.viewer_engine.is_link_live());
+    assert_eq!(
+        engine_pair.viewer_engine.get_link_end_reason(),
+        Some(ForwardLinkEndReason::Dropped)
+    );
+    assert!(!engine_pair.viewer_engine.is_closed());
+    engine_pair.cut_link();
+    engine_pair.resume_after_cut();
+    assert!(engine_pair.viewer_engine.is_link_live());
+    // The dropped generation no longer names a link.
+    engine_pair
+        .viewer_engine
+        .drop_link(first_viewer_link_generation);
+    assert!(engine_pair.viewer_engine.is_link_live());
+}
+
 #[test]
 fn a_wait_on_a_dropped_link_returns_while_a_newer_link_stands() {
     let engine_pair = build_engine_pair();

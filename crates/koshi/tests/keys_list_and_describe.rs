@@ -21,7 +21,7 @@ fn keys_list_refuses_a_mode_that_is_not_built_in_and_names_the_built_in_ones() {
             standard_output: String::new(),
             standard_error: "\
 error: invalid value 'bogus' for '--mode <MODE>'
-  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center, file-upload-question, file-upload-progress, keybinding-hint-popup]
+  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center, file-upload-question, file-upload-progress, send-enter-question, keybinding-hint-popup]
 
 For more information, try '--help'.
 "

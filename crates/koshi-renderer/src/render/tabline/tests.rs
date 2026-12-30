@@ -23,7 +23,8 @@ use koshi_core::lock::LockMode;
 use koshi_layout::mode::LayoutMode;
 
 use crate::snapshot::{
-    ClientSnapshot, FloatingPane, PeerSnapshot, SessionSnapshot, TabMetadata, TabSnapshot,
+    ClientSnapshot, FloatingPane, FrameLayout, PeerSnapshot, SessionSnapshot, TabMetadata,
+    TabSnapshot,
 };
 
 /// Build a tabline-only snapshot. `tab_names_and_activity` are `(name, active)`.
@@ -92,6 +93,8 @@ fn build_tabline_frame(
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     };
@@ -137,15 +140,12 @@ fn build_tabline_area(column_count: u16) -> RatatuiRect {
     }
 }
 
-/// Everything `draw_tabline` paints from `tabline_test_frame`: the tab-row
-/// facts of its frame ([`FrameLayout::get_tabline_inputs`]).
-///
-/// [`FrameLayout::get_tabline_inputs`]: crate::snapshot::FrameLayout::get_tabline_inputs
-fn build_tabline_inputs(tabline_test_frame: &TablineTestFrame) -> TablineInputs<'_> {
+/// The frame layout of `tabline_test_frame`, whose tab-row facts
+/// `draw_tabline` paints.
+fn build_test_frame_layout(tabline_test_frame: &TablineTestFrame) -> FrameLayout<'_> {
     tabline_test_frame
         .render_snapshot
         .build_frame_layout(tabline_test_frame.viewer_chrome.clone())
-        .get_tabline_inputs()
 }
 
 /// Paint the tabline into a fresh one-row buffer of `column_count` cells.
@@ -155,7 +155,7 @@ fn render_tabline(tabline_test_frame: &TablineTestFrame, column_count: u16) -> B
     let render_theme = Theme::default();
     let tabline_layout = solve_tabline_layout(tabline_test_frame, tabline_area);
     draw_tabline(
-        build_tabline_inputs(tabline_test_frame),
+        build_test_frame_layout(tabline_test_frame).get_tabline_inputs(),
         &tabline_layout,
         &render_theme,
         &list_client_colors(
@@ -177,7 +177,10 @@ fn solve_tabline_layout(
     tabline_test_frame: &TablineTestFrame,
     tabline_area: RatatuiRect,
 ) -> TablineLayout {
-    super::solve_tabline_layout(build_tabline_inputs(tabline_test_frame), tabline_area)
+    super::solve_tabline_layout(
+        build_test_frame_layout(tabline_test_frame).get_tabline_inputs(),
+        tabline_area,
+    )
 }
 
 /// The symbol at `column_index` of the single rendered row.
@@ -1120,7 +1123,7 @@ fn a_row_below_the_buffer_leaves_every_cell_untouched() {
     };
     let tabline_layout = solve_tabline_layout(&tabline_frame, below_tabline_area);
     draw_tabline(
-        build_tabline_inputs(&tabline_frame),
+        build_test_frame_layout(&tabline_frame).get_tabline_inputs(),
         &tabline_layout,
         &render_theme,
         &list_client_colors(
@@ -1418,16 +1421,17 @@ fn the_version_badge_text_is_kept_at_exactly_enough_room_and_dropped_one_cell_sh
         .build_frame_layout(tabline_test_frame.viewer_chrome.clone());
     let tabline_inputs = tabline_layout.get_tabline_inputs();
 
-    let full_session_block = build_session_block(tabline_inputs.session_name, u16::MAX);
-    let session_name_width = get_text_width(&full_session_block.session_name_text);
+    let full_session_block = build_session_block(None, tabline_inputs.session_name, u16::MAX);
+    let session_name_width = get_text_width(&full_session_block.session_place_text);
     let exact_session_block_column_count =
         session_name_width + get_text_width(&format_version_badge_text());
 
     let session_block_with_badge = build_session_block(
+        None,
         tabline_inputs.session_name,
         exact_session_block_column_count,
     );
-    assert_eq!(session_block_with_badge.session_name_text, " s ");
+    assert_eq!(session_block_with_badge.session_place_text, " s ");
     assert_eq!(
         session_block_with_badge.version_badge_text,
         Some(format_version_badge_text())
@@ -1438,10 +1442,11 @@ fn the_version_badge_text_is_kept_at_exactly_enough_room_and_dropped_one_cell_sh
     );
 
     let session_block_without_badge = build_session_block(
+        None,
         tabline_inputs.session_name,
         exact_session_block_column_count - 1,
     );
-    assert_eq!(session_block_without_badge.session_name_text, " s ");
+    assert_eq!(session_block_without_badge.session_place_text, " s ");
     assert_eq!(session_block_without_badge.version_badge_text, None);
     assert_eq!(session_block_without_badge.cell_count, session_name_width);
 }
@@ -1451,8 +1456,8 @@ fn the_session_block_reports_its_own_width_even_with_no_room_for_it() {
     // With `session_block_room` at 0 the badge goes and the name stays: the
     // block reports the 3 cells " s " needs, and `solve_tabline_layout` is
     // what clamps that to the row.
-    let session_block = build_session_block("s", 0);
-    assert_eq!(session_block.session_name_text, " s ");
+    let session_block = build_session_block(None, "s", 0);
+    assert_eq!(session_block.session_place_text, " s ");
     assert_eq!(session_block.version_badge_text, None);
     assert_eq!(session_block.cell_count, 3);
 }
@@ -2164,4 +2169,74 @@ fn a_tab_that_holds_a_waiting_pane_draws_a_dot_in_place_of_its_leading_space_at_
             "column {column_index}"
         );
     }
+}
+
+/// The session block text of the session `quiet-lake` on the server
+/// `server_label` in `session_block_room` cells, without the version badge.
+fn build_server_place_text(server_label: &str, session_block_room: u16) -> String {
+    build_session_block(Some(server_label), "quiet-lake", session_block_room).session_place_text
+}
+
+#[test]
+fn a_session_on_a_server_shows_the_server_before_its_name() {
+    let session_block = build_session_block(Some("desk"), "quiet-lake", 68);
+
+    assert_eq!(session_block.session_place_text, " desk / quiet-lake ");
+    assert_eq!(
+        session_block.version_badge_text,
+        Some(format_version_badge_text())
+    );
+}
+
+#[test]
+fn the_server_stands_alone_when_both_names_pass_half_of_the_room() {
+    // ` desk / quiet-lake ` takes 19 cells.
+    assert_eq!(build_server_place_text("desk", 38), " desk / quiet-lake ");
+    assert_eq!(build_server_place_text("desk", 37), " desk ");
+}
+
+#[test]
+fn a_long_server_name_is_cut_to_24_cells() {
+    let long_server_label = "workstation-in-the-back-room.example";
+
+    assert_eq!(
+        build_server_place_text(long_server_label, 200),
+        " workstation-in-the-back… / quiet-lake "
+    );
+    assert_eq!(
+        build_server_place_text(long_server_label, 40),
+        " workstation-in-the-back… "
+    );
+}
+
+#[test]
+fn a_wide_server_name_is_cut_between_two_characters() {
+    assert_eq!(shorten_to_cell_count("漢字漢字", 8), "漢字漢字");
+    assert_eq!(shorten_to_cell_count("漢字漢字", 7), "漢字漢…");
+    assert_eq!(shorten_to_cell_count("漢字漢字", 6), "漢字…");
+}
+
+#[test]
+fn a_40_column_row_shows_the_server_and_the_active_tab() {
+    let mut tabline_test_frame = build_tabline_frame(
+        "quiet-lake",
+        &[("shell", true)],
+        None,
+        LockMode::Normal,
+        false,
+    );
+    tabline_test_frame.viewer_chrome.server_label = Some("desk".into());
+
+    let render_buffer = render_tabline(&tabline_test_frame, 40);
+
+    let row_text: String = (0..40)
+        .map(|column_index| get_rendered_cell_symbol(&render_buffer, column_index))
+        .collect();
+    assert_eq!(
+        row_text,
+        format!(
+            " desk {}  #1  shell   ●  ⧉  BASE ",
+            format_version_badge_text()
+        )
+    );
 }

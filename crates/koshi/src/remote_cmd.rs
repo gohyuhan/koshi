@@ -23,7 +23,9 @@
 
 use std::time::SystemTime;
 
-use koshi_ipc::remote_servers::{SavedServer, SavedServerLookup, ServerAddresses, ServerStore};
+use koshi_ipc::remote_servers::{
+    AccessEnd, SavedServer, SavedServerLookup, ServerAddresses, ServerStore,
+};
 
 use crate::cli::RemoteCommand;
 use crate::{output, prompt};
@@ -49,6 +51,8 @@ enum ServerCheckOutcome {
     Passed {
         /// The address the connection opened on.
         reached_address: String,
+        /// When the server said the access ends.
+        access_end: AccessEnd,
     },
     /// The check did not pass, and the user said to save what they typed.
     Kept,
@@ -112,7 +116,7 @@ pub fn run_remote_command(command: &RemoteCommand) -> Result<(), CliError> {
 /// The saved server on disk must still hold the name, the addresses, the secret
 /// and the fingerprint it held when the questions opened, or nothing is written.
 /// The other values come from the saved server on disk. A check that passed
-/// stamps the last-used time and the last reached address.
+/// stamps the last-used time, the last reached address and the end of the access.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] when `server_reference` names no saved server, when it
@@ -166,9 +170,14 @@ fn edit_saved_server_from_prompts(
             find_unchanged_saved_server(server_store, server_reference, &saved_server)?;
         updated_saved_server.server_name = (!server_name.is_empty()).then_some(server_name);
         updated_saved_server.server_addresses = server_addresses;
-        if let ServerCheckOutcome::Passed { reached_address } = server_check_outcome {
+        if let ServerCheckOutcome::Passed {
+            reached_address,
+            access_end,
+        } = server_check_outcome
+        {
             updated_saved_server.last_used_at = Some(SystemTime::now());
             updated_saved_server.last_reached_address = Some(reached_address);
+            updated_saved_server.access_end = Some(access_end);
         }
         replace_saved_server(server_store, server_reference, &updated_saved_server)?;
         Ok(updated_saved_server)
@@ -311,6 +320,7 @@ fn check_saved_server_connection(
         &saved_server.connection_token,
         &format_saved_server_label(saved_server),
         certificate_fingerprint,
+        None,
         DIAL_TIMEOUT_DURATION,
         Some(REPLY_TIMEOUT_DURATION),
         None,
@@ -321,7 +331,10 @@ fn check_saved_server_connection(
             if server_addresses.list_addresses().len() > 1 {
                 println!("{reached_address} answered.");
             }
-            Ok(ServerCheckOutcome::Passed { reached_address })
+            Ok(ServerCheckOutcome::Passed {
+                reached_address,
+                access_end: AccessEnd::from_access_term(remote_link.access_term, SystemTime::now()),
+            })
         }
         Err(connection_error) => {
             eprintln!("koshi: {}", CliError::from(connection_error));

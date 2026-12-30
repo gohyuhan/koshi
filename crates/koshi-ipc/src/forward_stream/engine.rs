@@ -1496,6 +1496,22 @@ impl ForwardStreamEngine {
         Ok(())
     }
 
+    /// End the link of generation `link_generation` as a dropped link, with no
+    /// wait for its socket. The streams of a forward connection stay for the
+    /// resume. A file service engine closes. Changes nothing when that link no
+    /// longer stands.
+    pub fn drop_link(&self, link_generation: u64) {
+        if !is_link_generation_live_locked(&lock_stream_table(&self.shared_table), link_generation)
+        {
+            return;
+        }
+        end_link(
+            &self.shared_table,
+            link_generation,
+            ForwardLinkEndReason::Dropped,
+        );
+    }
+
     /// Whether a link currently stands.
     #[must_use]
     pub fn is_link_live(&self) -> bool {

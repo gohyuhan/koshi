@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::{compute_socket_address, EndpointFile, ServerProgramFile};
+#[cfg(unix)]
+use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_lock_path, resolve_router_program_file_path,
@@ -23,15 +25,17 @@ use koshi_ipc::transport::Connection;
 
 mod common;
 
+#[cfg(unix)]
+use common::run_koshi_under_home;
 #[cfg(windows)]
 use common::RunningProcess;
 use common::{
     build_koshi_command_under_home, build_no_such_session_result, build_short_test_directory,
     connect_to_router, copy_koshi_binary, create_session, resolve_log_directory_under_home,
     resolve_runtime_directory_under_home, send_attach_lookup, send_router_request,
-    start_router_from_binary, start_router_process, terminate_process,
-    wait_for_session_lookup_refusal, write_test_config, RunningRouter, RunningSessions,
-    POLL_INTERVAL_DURATION, WAIT_DURATION,
+    start_router_from_binary, start_router_process, terminate_process, wait_for_end_log_release,
+    wait_for_session_lookup_refusal, write_test_config, RouterStartedByClient, RunningRouter,
+    RunningSessions, POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 use koshi_test_support::fixtures::build_test_runtime_directory;
 
@@ -233,18 +237,21 @@ fn a_restarted_router_rediscovers_a_session_server_that_outlived_it() {
     let mut connection = connect_to_router(runtime_directory.path());
 
     let created_session = create_session(&mut connection);
+    let _next_router = RouterStartedByClient {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+    };
     let _session_processes = RunningSessions {
         runtime_directory: runtime_directory.path().to_path_buf(),
         session_addresses: vec![created_session.clone()],
     };
 
-    // The router dies with no chance to tidy up; the session server it started
-    // keeps serving its own socket.
+    // The router dies with no chance to tidy up. The session server it started
+    // keeps serving its own socket, and starts the next router.
     drop(connection);
     drop(first_router);
 
-    let _second_router = start_router_process(test_home_directory.path(), runtime_directory.path());
     let mut connection = connect_to_router(runtime_directory.path());
+    wait_for_end_log_release(runtime_directory.path());
 
     // The startup sweep read the session's name from the session server and
     // its process id from the endpoint file: the answer equals the one the
@@ -353,6 +360,9 @@ fn an_adopted_session_server_that_dies_is_dropped_by_the_next_lookup() {
     let mut connection = connect_to_router(runtime_directory.path());
 
     let created_session = create_session(&mut connection);
+    let _next_router = RouterStartedByClient {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+    };
     let _session_processes = RunningSessions {
         runtime_directory: runtime_directory.path().to_path_buf(),
         session_addresses: vec![created_session.clone()],
@@ -361,10 +371,11 @@ fn an_adopted_session_server_that_dies_is_dropped_by_the_next_lookup() {
     drop(connection);
     drop(first_router);
 
-    // The second router adopted this session through its startup sweep: it is
-    // not the session server's parent, and no child exit reaches it.
-    let _second_router = start_router_process(test_home_directory.path(), runtime_directory.path());
+    // The router that the session server starts adopted this session through its
+    // startup sweep: it is not the session server's parent, and no child exit
+    // reaches it.
     let mut connection = connect_to_router(runtime_directory.path());
+    wait_for_end_log_release(runtime_directory.path());
     assert_eq!(
         send_attach_lookup(
             &mut connection,
@@ -431,6 +442,68 @@ fn a_command_run_while_an_ending_router_holds_the_lock_reaches_the_router_starte
     assert_eq!(process_output.status.code(), Some(0));
 }
 
+/// Unix only: a restart in place keeps the process id. The router starts from a
+/// shell script that waits for the endpoint file, which the test writes with
+/// the id of that process, and then replaces itself with `koshi`. The test holds
+/// the router lock for 1 second more, as the image that ended does. `koshi
+/// version` runs first: the first run of a new program file takes longer.
+#[cfg(unix)]
+#[test]
+fn a_restarted_router_waits_while_the_image_that_ended_still_holds_the_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = build_test_runtime_directory();
+    assert_eq!(
+        run_koshi_under_home(test_home_directory.path(), &["version"]).exit_code,
+        Some(0)
+    );
+    let endpoint_path = resolve_router_endpoint_path(runtime_directory.path());
+    let script_path = test_home_directory.path().join("restarting-router");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+            endpoint_path.display(),
+            env!("CARGO_BIN_EXE_koshi")
+        ),
+    )
+    .expect("the script is written");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("the script may run");
+    let router_lock_file =
+        std::fs::File::create(resolve_router_lock_path(runtime_directory.path()))
+            .expect("the router lock file is made");
+    router_lock_file.try_lock().expect("take the router lock");
+
+    let mut router_process = start_router_from_binary(
+        &script_path,
+        test_home_directory.path(),
+        runtime_directory.path(),
+    );
+    let endpoint_before_restart = EndpointFile {
+        socket_address: koshi_ipc::router::compute_router_socket_address(runtime_directory.path()),
+        connection_token: ConnectionToken::generate(),
+        process_id: router_process.get_process_id(),
+    };
+    endpoint_before_restart
+        .write_to_path(&endpoint_path)
+        .expect("the endpoint file is written");
+    std::thread::sleep(HELD_ROUTER_LOCK_DURATION);
+    assert!(!router_process.has_router_exited());
+    drop(router_lock_file);
+
+    let restarted_endpoint = wait_for_restarted_router_endpoint(
+        runtime_directory.path(),
+        &endpoint_before_restart,
+        &mut router_process,
+    );
+    assert_eq!(
+        restarted_endpoint.process_id,
+        endpoint_before_restart.process_id
+    );
+}
+
 #[test]
 fn the_router_ends_itself_once_no_session_is_left() {
     let test_home_directory = build_short_test_directory();
@@ -480,6 +553,9 @@ fn a_restart_keeps_the_sessions_and_the_router_serving() {
     let mut connection = connect_to_router(runtime_directory.path());
 
     let created_session = create_session(&mut connection);
+    let _next_router = RouterStartedByClient {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+    };
     let _session_processes = RunningSessions {
         runtime_directory: runtime_directory.path().to_path_buf(),
         session_addresses: vec![created_session.clone()],
@@ -544,7 +620,7 @@ fn a_restart_keeps_the_sessions_and_the_router_serving() {
         );
     }
     #[cfg(windows)]
-    let _restarted_router_process = {
+    {
         // The restart handed over to a new process, which took the lock the
         // old one released as it exited.
         let handoff_deadline = Instant::now() + WAIT_DURATION;
@@ -559,10 +635,7 @@ fn a_restart_keeps_the_sessions_and_the_router_serving() {
             restarted_endpoint.process_id,
             endpoint_before_restart.process_id
         );
-        RunningProcess {
-            process_id: restarted_endpoint.process_id,
-        }
-    };
+    }
 
     // The restarted router holds the lock: a router started beside it binds
     // nothing and exits.
@@ -881,6 +954,9 @@ fn a_router_that_restarted_restarts_again() {
     let mut connection = connect_to_router(runtime_directory.path());
 
     let created_session = create_session(&mut connection);
+    let _next_router = RouterStartedByClient {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+    };
     let _session_processes = RunningSessions {
         runtime_directory: runtime_directory.path().to_path_buf(),
         session_addresses: vec![created_session.clone()],
@@ -900,10 +976,6 @@ fn a_router_that_restarted_restarts_again() {
         &initial_endpoint,
         &mut router_process,
     );
-    #[cfg(windows)]
-    let _restarted_once = RunningProcess {
-        process_id: first_restart_endpoint.process_id,
-    };
     let mut connection = connect_to_router(runtime_directory.path());
 
     assert_eq!(
@@ -917,10 +989,6 @@ fn a_router_that_restarted_restarts_again() {
         &first_restart_endpoint,
         &mut router_process,
     );
-    #[cfg(windows)]
-    let _restarted_twice = RunningProcess {
-        process_id: second_restart_endpoint.process_id,
-    };
     #[cfg(unix)]
     // Both restarts replaced the running image: the process id the router
     // started with is still the one serving.
@@ -928,6 +996,8 @@ fn a_router_that_restarted_restarts_again() {
         second_restart_endpoint.process_id,
         initial_endpoint.process_id
     );
+    #[cfg(not(unix))]
+    let _ = second_restart_endpoint;
     let mut connection = connect_to_router(runtime_directory.path());
 
     // The session started before either restart is still registered.

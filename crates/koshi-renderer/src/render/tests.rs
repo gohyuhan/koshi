@@ -255,6 +255,8 @@ pub(crate) fn build_render_snapshot(
             last_applied_placement_command_id: None,
             input_pane_moved_by_others_count: 0,
             dropped_input_request_count: 0,
+            last_taken_request_id: 0,
+            input_refusal_count: 0,
         },
         placement_preview: None,
     }
@@ -4794,12 +4796,31 @@ fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
 
     // A redial that joined again reads `RECONNECTED` first, never BASE.
     assert_eq!(
-        build_mode_tags(LockMode::Normal, false, Some(LinkTag::Reconnected)),
+        build_mode_tags(
+            LockMode::Normal,
+            false,
+            Some(LinkTag::Linked(LinkedTag::Reconnected))
+        ),
         "RECONNECTED"
     );
     assert_eq!(
-        build_mode_tags(LockMode::Locked, true, Some(LinkTag::Reconnected)),
+        build_mode_tags(
+            LockMode::Locked,
+            true,
+            Some(LinkTag::Linked(LinkedTag::Reconnected))
+        ),
         "RECONNECTED · LOCK · SELECT"
+    );
+
+    // Input with no answer reads its wait in the same place.
+    let no_answer = Some(LinkTag::Linked(LinkedTag::NoAnswer { waited_seconds: 5 }));
+    assert_eq!(
+        build_mode_tags(LockMode::Normal, false, no_answer),
+        "no answer for 5s"
+    );
+    assert_eq!(
+        build_mode_tags(LockMode::Locked, true, no_answer),
+        "no answer for 5s · LOCK · SELECT"
     );
 }
 

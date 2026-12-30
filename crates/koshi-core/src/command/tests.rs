@@ -16,7 +16,7 @@ fn build_new_pane_args() -> NewPaneArgs {
     NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: None,
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         },
         working_directory: None,
@@ -62,7 +62,7 @@ fn pane_command_variants_round_trip_through_json() {
     assert_json_roundtrip(&Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: Some(PaneId::new()),
-            tab_id: Some(TabId::new()),
+            tab_reference: Some(TabReference::TabId(TabId::new())),
             direction: Direction::Left,
         },
         client_id: Some(ClientId::new()),
@@ -71,7 +71,7 @@ fn pane_command_variants_round_trip_through_json() {
     assert_json_roundtrip(&Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Stacked {
             source_pane_id: Some(PaneId::new()),
-            tab_id: None,
+            tab_reference: None,
         },
         ..build_new_pane_args()
     }));
@@ -278,7 +278,7 @@ fn pane_command_variants_round_trip_through_json() {
     assert_json_roundtrip(&Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: Some(PaneId::new()),
-            tab_id: Some(TabId::new()),
+            tab_reference: Some(TabReference::TabId(TabId::new())),
             direction: Direction::Down,
         },
         working_directory: None,
@@ -330,7 +330,7 @@ fn tab_and_session_command_variants_round_trip_through_json() {
         client_id: None,
     }));
     assert_json_roundtrip(&Command::MoveTab(MoveTabArgs {
-        tab_id: None,
+        tab_reference: None,
         target_tab_index: 0,
     }));
 }
@@ -436,7 +436,7 @@ fn command_variant_names_are_canonical() {
         (Command::TogglePaneFullscreen, "TogglePaneFullscreen"),
         (
             Command::MoveTab(MoveTabArgs {
-                tab_id: None,
+                tab_reference: None,
                 target_tab_index: 0,
             }),
             "MoveTab",
@@ -809,7 +809,7 @@ fn reject_reason_diagnostics_are_human() {
         (RejectReason::TargetGone, "target no longer exists"),
         (
             RejectReason::TargetAmbiguous,
-            "target matched more than one; specify an explicit id",
+            "target matched more than one",
         ),
         (RejectReason::TargetNotFound, "no target matched"),
         (
@@ -1124,7 +1124,7 @@ fn focus_and_tab_target_variants_round_trip_through_json() {
     assert_json_roundtrip(&TabTarget::Previous);
     assert_json_roundtrip(&TabTarget::Index(0));
     assert_json_roundtrip(&TabTarget::Index(usize::MAX));
-    assert_json_roundtrip(&TabTarget::Id(TabId::new()));
+    assert_json_roundtrip(&TabTarget::Tab(TabReference::TabId(TabId::new())));
 }
 
 #[test]
@@ -1156,7 +1156,7 @@ fn extreme_numeric_fields_round_trip_through_json() {
         column_index: 0,
     });
     assert_json_roundtrip(&MoveTabArgs {
-        tab_id: None,
+        tab_reference: None,
         target_tab_index: usize::MAX,
     });
 }

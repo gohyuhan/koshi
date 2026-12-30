@@ -62,9 +62,9 @@ use koshi_terminal::grid::state::{Cell, Grid};
 use koshi_terminal::state::{CursorShape, ImagePlacement, ImagePlacementId};
 use koshi_terminal::style::HyperlinkId;
 
-use crate::file_upload_card::FileUploadCard;
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
 use crate::notification::NotificationCardRow;
+use crate::prompt_card::PromptCard;
 use crate::region::{solve_core_regions, LinkTag, TablineInputs};
 use crate::render::TooltipHover;
 
@@ -389,6 +389,10 @@ pub enum Delivery {
         /// may receive automatic forwards of, in port order, when the
         /// session holds one for this client; `None` when it holds none.
         pane_listening_ports: Option<Vec<koshi_core::forward::PaneListeningPort>>,
+        /// Every request of a pane command that waits for the answer of the
+        /// subscriber's client, in [`ViewerRequest`](koshi_ipc::event::ViewerRequest)
+        /// order.
+        waiting_viewer_requests: Vec<koshi_ipc::event::ViewerRequest>,
     },
     /// One post the session's notification queue took, for every subscriber.
     NotificationPosted {
@@ -455,6 +459,8 @@ pub enum Delivery {
     ForwardStartRequested {
         /// The number the client's answer carries.
         forward_start_request_id: u64,
+        /// The pane the request came from.
+        pane_id: koshi_core::ids::PaneId,
         /// Which machine listens.
         direction: koshi_core::forward::ForwardDirection,
         /// The listen end to start.
@@ -501,6 +507,12 @@ pub enum Delivery {
         pane_id: koshi_core::ids::PaneId,
         /// The environment variable naming the socket.
         variable_name: String,
+    },
+    /// Take the question about `viewer_request` away from the subscriber's
+    /// client: the pane command that made it ended.
+    ViewerRequestWithdrawn {
+        /// The request that waits for no answer.
+        viewer_request: koshi_ipc::event::ViewerRequest,
     },
     /// One frame of a viewer socket stream.
     ViewerSocketFrame {
@@ -566,10 +578,14 @@ pub struct ViewerChrome {
     /// and `RECONNECTING (attempt 4, dialing)` from a
     /// `Redialing(Reconnecting { attempt: 4, retry_in_seconds: None })`.
     pub link_status: LinkStatus,
-    /// Whether the tabline draws `RECONNECTED` while `link_status` is
-    /// [`LinkStatus::Linked`]. The tabline ignores it under any other
-    /// `link_status`.
-    pub is_reconnected_tag_shown: bool,
+    /// The link tag the tabline draws while `link_status` is
+    /// [`LinkStatus::Linked`], or `None` for no tag. The tabline ignores it
+    /// under any other `link_status`.
+    pub linked_tag: Option<LinkedTag>,
+    /// The server on another machine that runs the session, as the tabline
+    /// names it before the session name: `desk`. `None` for a session on the
+    /// viewer's machine.
+    pub server_label: Option<Arc<str>>,
     /// The floating pane this viewer is moving, drawn and hit-tested at the
     /// draft's top-left cell, moved inside the pane area, instead of the cell
     /// the frame places it at. A pinned pane stays at the frame's cell. `None`
@@ -588,10 +604,10 @@ pub struct ViewerChrome {
     /// The viewer's toast as this frame draws it, over every other part of
     /// the pane area. `None` while no toast shows.
     pub notification_toast: Option<NotificationToast>,
-    /// The viewer's file upload card, drawn at the bottom of the pane area
+    /// The viewer's prompt card, drawn at the bottom of the pane area
     /// over the toast and the panes, and hit-tested before the toast. `None`
     /// while no card shows.
-    pub file_upload_card: Option<FileUploadCard>,
+    pub prompt_card: Option<PromptCard>,
     /// The viewer's keybinding hint popup, drawn over every other surface and
     /// hit-tested before every other region. `None` while the popup is
     /// closed.
@@ -727,7 +743,7 @@ pub struct FloatingPaneTray {
 ///   `FloatingPaneMove`, `FloatingPaneTray` and `NotificationCenter` while
 ///   `is_floating_pane_move_waiting` is `false`.
 /// - No hover shows in `PanePlacement`, `FileUploadQuestion`,
-///   `FileUploadProgress` and `KeybindingHintPopup`.
+///   `FileUploadProgress`, `SendEnterQuestion` and `KeybindingHintPopup`.
 ///
 /// `TiledTopBorder { pane_id: pane-123 }` gives itself in `Normal` and `None`
 /// in `FloatingPaneMove`.
@@ -755,6 +771,7 @@ pub fn find_shown_placement_handle_hover(
                 | LockMode::FloatingPaneMove
                 | LockMode::FileUploadQuestion
                 | LockMode::FileUploadProgress
+                | LockMode::SendEnterQuestion
                 | LockMode::KeybindingHintPopup => false,
             }
         }
@@ -768,6 +785,7 @@ pub fn find_shown_placement_handle_hover(
             LockMode::PanePlacement
             | LockMode::FileUploadQuestion
             | LockMode::FileUploadProgress
+            | LockMode::SendEnterQuestion
             | LockMode::KeybindingHintPopup => false,
         },
     };
@@ -818,6 +836,20 @@ pub enum LinkStatus {
     /// The link to a session on a server dropped, and the viewer dials that
     /// server again. The tabline draws the tag this value describes.
     Redialing(Reconnecting),
+}
+
+/// The link tag of a viewer that holds its link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedTag {
+    /// The viewer joined its session again after a redial, drawn as
+    /// `RECONNECTED`.
+    Reconnected,
+    /// Input or a link check waits for an answer of the session, drawn as
+    /// `no answer for 5s`.
+    NoAnswer {
+        /// How many whole seconds it waits: `5` or more.
+        waited_seconds: u32,
+    },
 }
 
 /// A floating pane this viewer draws at a cell of its own choosing, before the
@@ -899,8 +931,9 @@ impl<'a> FrameLayout<'a> {
     /// the lock mode is `FloatingPaneTray`. The client chips come from the
     /// client's `color_index` and the session's `peers`.
     #[must_use]
-    pub(crate) fn get_tabline_inputs(&self) -> TablineInputs<'a> {
+    pub(crate) fn get_tabline_inputs(&self) -> TablineInputs<'_> {
         TablineInputs {
+            server_label: self.viewer_chrome.server_label.as_deref(),
             session_name: &self.session_snapshot.session_name,
             tabs_metadata: &self.session_snapshot.tabs_metadata,
             lock_mode: self
@@ -910,10 +943,8 @@ impl<'a> FrameLayout<'a> {
             is_mouse_selection_enabled: self.client_snapshot.is_mouse_selection_enabled,
             link_tag: match self.viewer_chrome.link_status {
                 LinkStatus::Redialing(reconnecting) => Some(LinkTag::Reconnecting(reconnecting)),
-                LinkStatus::Linked if self.viewer_chrome.is_reconnected_tag_shown => {
-                    Some(LinkTag::Reconnected)
-                }
-                LinkStatus::Linked | LinkStatus::AwaitingRestartedSession => None,
+                LinkStatus::Linked => self.viewer_chrome.linked_tag.map(LinkTag::Linked),
+                LinkStatus::AwaitingRestartedSession => None,
             },
             tabline_offset: self.viewer_chrome.tabline_offset,
             notification_button: self.viewer_chrome.notification_button,
@@ -2294,6 +2325,12 @@ pub struct ClientSnapshot {
     /// screen shows continues the count from that frame. The viewer posts one
     /// warning for each one this count rises by.
     pub dropped_input_request_count: u64,
+    /// The `request_id` of the last input the session took from the client, or
+    /// `0` before the first.
+    pub last_taken_request_id: u64,
+    /// How many times the session refused the client's input on this
+    /// connection.
+    pub input_refusal_count: u64,
 }
 
 #[cfg(test)]

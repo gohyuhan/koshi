@@ -1,130 +1,24 @@
-//! Routing tests: which running session an invocation targets, and how the
-//! `--session`/`--tab` flags resolve — count rules, explicit targets, and
-//! every refusal, checked against hand-built session overviews.
+//! Routing tests: which command stays in the session of its pane, which one goes
+//! to another session, and which flags of a verb reach the session lookup.
 
-use koshi_core::client::{ClientOrigin, TerminalFocus};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
-use std::time::SystemTime;
 
-use koshi_core::discovery::{
-    ClientDiscovery, PaneDiscovery, PaneLifecycle, SessionDiscovery, SessionOverview, TabDiscovery,
-};
+use clap::Parser;
+use koshi_core::command_target::TabReference;
+use koshi_core::discovery::SessionOverview;
 use koshi_core::event::RejectReason;
-use koshi_core::geometry::Size;
-use koshi_core::ids::{ClientId, FloatingPaneId, PaneId, SessionId, TabId};
-use koshi_core::lock::LockMode;
+use koshi_core::ids::{ClientId, OwnedSessionId, TabId};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transport::Listener;
-use uuid::uuid;
-
-use clap::Parser;
+use koshi_test_support::fixtures::{
+    build_accepted_hello_result, build_floating_pane_discovery, build_session_overview,
+    send_ipc_reply,
+};
 
 use super::*;
-
-/// The session choice flags of a verb whose only one is `--session`.
-const SESSION_FLAG_ONLY: &[&str] = &["--session <name-or-id>"];
-use crate::cli::{Cli, CliCommand};
-use koshi_test_support::fixtures::{build_accepted_hello_result, send_ipc_reply};
-
-/// One session overview with the given name and one tab/pane/client per
-/// listed id, wired to each other in order.
-fn build_session_overview(
-    session_name: &str,
-    session_id: SessionId,
-    tab_records: &[(TabId, &str)],
-    pane_records: &[(PaneId, TabId)],
-    client_ids: &[ClientId],
-) -> SessionOverview {
-    SessionOverview {
-        session: SessionDiscovery {
-            session_id,
-            session_name: session_name.to_string(),
-            created_at: SystemTime::UNIX_EPOCH,
-            attached_client_ids: client_ids.to_vec(),
-            pane_count: pane_records.len(),
-        },
-        tabs: tab_records
-            .iter()
-            .enumerate()
-            .map(|(tab_index, (tab_id, tab_name))| TabDiscovery {
-                tab_id: *tab_id,
-                session_id,
-                tab_name: (*tab_name).to_string(),
-                tab_index,
-                active_pane_id: None,
-                pane_count: pane_records
-                    .iter()
-                    .filter(|(_, pane_tab_id)| pane_tab_id == tab_id)
-                    .count(),
-            })
-            .collect(),
-        panes: pane_records
-            .iter()
-            .map(|(pane_id, tab_id)| PaneDiscovery {
-                pane_id: *pane_id,
-                layout_area_id: LayoutAreaId::Tab(*tab_id),
-                session_id,
-                pane_title: None,
-                working_directory: None,
-                command_argv: None,
-                lifecycle: PaneLifecycle::Running,
-                focused_by_client_ids: Vec::new(),
-                attention: None,
-                program_status: None,
-            })
-            .collect(),
-        clients: client_ids
-            .iter()
-            .zip(0..)
-            .map(|(client_id, color_index)| ClientDiscovery {
-                client_id: *client_id,
-                label: format!("C-client-{color_index}"),
-                color_index,
-                session_id,
-                attached_at: SystemTime::UNIX_EPOCH,
-                viewport_size: Size {
-                    column_count: 80,
-                    row_count: 24,
-                },
-                active_tab_id: tab_records[0].0,
-                focused_pane_id: None,
-                lock_mode: LockMode::Normal,
-                origin: ClientOrigin::Local { is_same_user: true },
-                pane_area: None,
-                terminal_focus: TerminalFocus::Unreported,
-            })
-            .collect(),
-    }
-}
-
-/// A census where every running session answered — the normal case, and the
-/// only one in which a "nowhere" or count-rule answer is trustworthy.
-fn build_complete_discovery<const N: usize>(session_overviews: [SessionOverview; N]) -> Discovered {
-    Discovered {
-        sessions: session_overviews.to_vec(),
-        unasked_session_count: 0,
-        unread_path_count: 0,
-        owner_user_id_by_session_id: std::collections::HashMap::new(),
-        gap_notes: Vec::new(),
-    }
-}
-
-/// A census missing `unasked_session_count` sessions: they are running and listening, but
-/// none of them could be asked what they hold.
-fn build_incomplete_discovery<const N: usize>(
-    session_overviews: [SessionOverview; N],
-    unasked_session_count: usize,
-) -> Discovered {
-    Discovered {
-        sessions: session_overviews.to_vec(),
-        unasked_session_count,
-        unread_path_count: 0,
-        owner_user_id_by_session_id: std::collections::HashMap::new(),
-        gap_notes: Vec::new(),
-    }
-}
+use crate::cli::Cli;
 
 /// The rejection reason inside a `CommandRejected`, or a panic naming what
 /// came back instead.
@@ -204,918 +98,6 @@ fn serve_discovery(runtime_directory: &Path, session_overview: SessionOverview) 
 }
 
 #[test]
-fn sole_running_session_is_the_default() {
-    let session_id = SessionId::new();
-    let tab_id = TabId::new();
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        session_id,
-        &[(tab_id, "one")],
-        &[],
-        &[],
-    )]);
-    let selected_session_overview = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("sole session");
-    assert_eq!(selected_session_overview.session.session_id, session_id);
-}
-
-#[test]
-fn no_running_session_reports_no_sessions() {
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &build_complete_discovery([]),
-    )
-    .expect_err("nothing to target");
-    assert!(matches!(selection_error, CliError::NoSessions));
-}
-
-#[test]
-fn a_sole_answering_session_is_not_the_default_while_another_is_unasked() {
-    // One session answered, one is running but could not be asked. The
-    // selection picks neither and refuses.
-    let discovered_sessions = build_incomplete_discovery(
-        [build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[],
-            &[],
-            &[],
-        )],
-        1,
-    );
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("census incomplete");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail == "cannot tell which session to target; name one with \
-                          --session <name-or-id> (1 running session did not answer)"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn no_answer_at_all_is_not_reported_as_no_sessions() {
-    // The only running session could not be asked. The error names the
-    // session that did not answer.
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &build_incomplete_discovery([], 1),
-    )
-    .expect_err("census empty");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail == "cannot tell which session to target; name one with \
-                          --session <name-or-id> (1 running session did not answer)"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn an_unasked_session_does_not_turn_an_explicit_target_into_not_found() {
-    let discovered_sessions = build_incomplete_discovery(
-        [build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[],
-            &[],
-            &[],
-        )],
-        1,
-    );
-    let pane_id = PaneId::new();
-    let selection_error = select_target_session(
-        None,
-        Some(pane_id),
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("the pane may be in the session that stayed silent");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-        if *detail == format!(
-            "pane {pane_id} is in none of the sessions that answered \
-             (1 running session did not answer)"
-        )),
-        "got {selection_error:?}"
-    );
-
-    let session_reference = SessionReference::SessionName("blue-owl".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("the name may belong to the session that stayed silent");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail == "`blue-owl` is not among the sessions that answered \
-                          (1 running session did not answer)"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn a_session_name_with_one_match_is_refused_while_a_session_is_unasked() {
-    // The unasked session may carry the same name, so "exactly one is named
-    // amber-fox" cannot be claimed — the same refusal kill-session gives.
-    let discovered_sessions = build_incomplete_discovery(
-        [build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[],
-            &[],
-            &[],
-        )],
-        1,
-    );
-    let session_reference = SessionReference::SessionName("amber-fox".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("the unasked session may share the name");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail
-                == "cannot tell whether `amber-fox` is unique \
-                    (1 running session did not answer)"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn a_tab_name_with_one_match_is_refused_while_a_session_is_unasked() {
-    // One answering session holds tab `logs`, and one session could not be
-    // asked. The tab name is refused.
-    let tab_id = TabId::new();
-    let discovered_sessions = build_incomplete_discovery(
-        [build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[(tab_id, "logs")],
-            &[],
-            &[],
-        )],
-        1,
-    );
-    let selection_error = select_session_for_tab(
-        &TabReference::TabName("logs".to_string()),
-        &discovered_sessions,
-    )
-    .expect_err("the unasked session may hold a tab of that name");
-    assert!(
-        matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail
-                == "cannot tell whether tab `logs` is unique \
-                    (1 running session did not answer)"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn two_answering_sessions_stay_ambiguous_even_with_one_unasked() {
-    // Two sessions answered and one could not be asked: the selection is
-    // ambiguous.
-    let discovered_sessions = build_incomplete_discovery(
-        [
-            build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-            build_session_overview("blue-owl", SessionId::new(), &[], &[], &[]),
-        ],
-        1,
-    );
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("ambiguous");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetAmbiguous
-    );
-}
-
-#[test]
-fn two_running_sessions_demand_the_session_flag() {
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview("blue-owl", SessionId::new(), &[], &[], &[]),
-    ]);
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("ambiguous");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetAmbiguous
-    );
-}
-
-#[test]
-fn session_name_matches_exactly_one() {
-    let target_session_id = SessionId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview("blue-owl", target_session_id, &[], &[], &[]),
-    ]);
-    let session_reference = SessionReference::SessionName("blue-owl".to_string());
-    let selected_session_overview = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("unique name");
-    assert_eq!(
-        selected_session_overview.session.session_id,
-        target_session_id
-    );
-}
-
-#[test]
-fn unknown_session_name_is_not_running() {
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[],
-        &[],
-        &[],
-    )]);
-    let session_reference = SessionReference::SessionName("blue-owl".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("no match");
-    assert!(
-        matches!(&selection_error, CliError::SessionNotFound { session_name } if session_name == "blue-owl"),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn duplicate_session_name_is_ambiguous() {
-    let first_session_id = SessionId::from_uuid(uuid!("019bb2ba-0000-7000-8000-000000000001"));
-    let second_session_id = SessionId::from_uuid(uuid!("019bb2ba-0000-7000-8000-000000000002"));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", first_session_id, &[], &[], &[]),
-        build_session_overview("amber-fox", second_session_id, &[], &[], &[]),
-    ]);
-    let session_reference = SessionReference::SessionName("amber-fox".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("two match");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "several sessions are named `amber-fox`: \
-         session-019bb2ba-0000-7000-8000-000000000001, \
-         session-019bb2ba-0000-7000-8000-000000000002; use the session id"
-    );
-}
-
-#[test]
-fn session_id_not_advertised_is_not_running() {
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[],
-        &[],
-        &[],
-    )]);
-    let missing_session_id = SessionId::new();
-    let session_reference = SessionReference::SessionId(missing_session_id);
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("not running");
-    assert!(
-        matches!(&selection_error, CliError::SessionNotFound { session_name } if *session_name == missing_session_id.to_string()),
-        "got {selection_error:?}"
-    );
-}
-
-#[test]
-fn explicit_pane_picks_its_owning_session() {
-    let target_session_id = SessionId::new();
-    let tab_id = TabId::new();
-    let pane_id = PaneId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            target_session_id,
-            &[(tab_id, "one")],
-            &[(pane_id, tab_id)],
-            &[],
-        ),
-    ]);
-    let selected_session_overview = select_target_session(
-        None,
-        Some(pane_id),
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("owner found");
-    assert_eq!(
-        selected_session_overview.session.session_id,
-        target_session_id
-    );
-}
-
-#[test]
-fn pane_in_no_session_is_not_found() {
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[],
-        &[],
-        &[],
-    )]);
-    let selection_error = select_target_session(
-        None,
-        Some(PaneId::new()),
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("nowhere");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetNotFound
-    );
-}
-
-#[test]
-fn explicit_session_with_a_pane_from_another_session_refuses() {
-    let named_session_id = SessionId::new();
-    let other_tab_id = TabId::new();
-    let foreign_pane_id = PaneId::from_uuid(uuid!("019bb2ba-0006-7000-8000-000000000001"));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", named_session_id, &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            SessionId::new(),
-            &[(other_tab_id, "one")],
-            &[(foreign_pane_id, other_tab_id)],
-            &[],
-        ),
-    ]);
-    let session_reference = SessionReference::SessionName("amber-fox".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        Some(foreign_pane_id),
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("mismatch never retargets");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetNotFound
-    );
-    // The session answers an in-session `--pane` it does not hold with the
-    // same text.
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "pane pane-019bb2ba-0006-7000-8000-000000000001 is not in session `amber-fox`"
-    );
-}
-
-#[test]
-fn explicit_client_picks_its_session() {
-    let target_session_id = SessionId::new();
-    let tab_id = TabId::new();
-    let client_id = ClientId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            target_session_id,
-            &[(tab_id, "one")],
-            &[],
-            &[client_id],
-        ),
-    ]);
-    let selected_session_overview = select_target_session(
-        None,
-        None,
-        None,
-        Some(client_id),
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("owner found");
-    assert_eq!(
-        selected_session_overview.session.session_id,
-        target_session_id
-    );
-}
-
-#[test]
-fn detached_client_is_not_found_anywhere() {
-    let tab_id = TabId::new();
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(tab_id, "one")],
-        &[],
-        &[],
-    )]);
-    let selection_error = select_target_session(
-        None,
-        None,
-        None,
-        Some(ClientId::new()),
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("attached only");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetNotFound
-    );
-}
-
-#[test]
-fn a_client_from_another_session_is_not_retargeted() {
-    let named_session_id = SessionId::new();
-    let other_tab_id = TabId::new();
-    let foreign_client_id = ClientId::from_uuid(uuid!("019bb2ba-0006-7000-8000-000000000003"));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", named_session_id, &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            SessionId::new(),
-            &[(other_tab_id, "one")],
-            &[],
-            &[foreign_client_id],
-        ),
-    ]);
-    let session_reference = SessionReference::SessionName("amber-fox".to_string());
-    let selection_error = select_target_session(
-        Some(&session_reference),
-        None,
-        None,
-        Some(foreign_client_id),
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("mismatch never retargets");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetNotFound
-    );
-    // The session answers an in-session `--client` it does not hold with the
-    // same text.
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "client client-019bb2ba-0006-7000-8000-000000000003 is not attached to session `amber-fox`"
-    );
-}
-
-#[test]
-fn a_new_tab_client_flag_reaches_the_session_lookup() {
-    let client_session_id = SessionId::new();
-    let client_session_tab_id = TabId::new();
-    let client_id = ClientId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            client_session_id,
-            &[(client_session_tab_id, "one")],
-            &[],
-            &[client_id],
-        ),
-    ]);
-    let command = CliCommand::NewTab {
-        session_reference: None,
-        client_id: Some(client_id),
-    };
-    let (target_session_id, resolved_targets) =
-        resolve_command_targets(&command, &discovered_sessions, None)
-            .expect("the client names its session");
-    assert_eq!(target_session_id, client_session_id);
-    assert_eq!(
-        resolved_targets,
-        ResolvedTargets {
-            session_id: Some(client_session_id),
-            tab_id: None,
-            pane_id: None,
-        }
-    );
-}
-
-#[test]
-fn a_fullscreen_client_flag_reaches_the_session_lookup() {
-    let client_session_id = SessionId::new();
-    let client_session_tab_id = TabId::new();
-    let client_id = ClientId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview(
-            "blue-owl",
-            client_session_id,
-            &[(client_session_tab_id, "one")],
-            &[],
-            &[client_id],
-        ),
-    ]);
-    let command = CliCommand::TogglePaneFullscreen {
-        client_id: Some(client_id),
-    };
-    let (target_session_id, resolved_targets) =
-        resolve_command_targets(&command, &discovered_sessions, None)
-            .expect("the client names its session");
-    assert_eq!(target_session_id, client_session_id);
-    assert_eq!(
-        resolved_targets,
-        ResolvedTargets {
-            session_id: Some(client_session_id),
-            tab_id: None,
-            pane_id: None,
-        }
-    );
-}
-
-#[test]
-fn tab_id_picks_its_owning_session() {
-    let target_session_id = SessionId::new();
-    let tab_id = TabId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview("blue-owl", target_session_id, &[(tab_id, "one")], &[], &[]),
-    ]);
-    let tab_reference = TabReference::TabId(tab_id);
-    let selected_session_overview = select_target_session(
-        None,
-        None,
-        Some(&tab_reference),
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("owner found");
-    assert_eq!(
-        selected_session_overview.session.session_id,
-        target_session_id
-    );
-}
-
-#[test]
-fn tab_name_owned_by_two_sessions_is_ambiguous() {
-    let first_tab_id = TabId::from_uuid(uuid!("019bb2ba-0001-7000-8000-000000000001"));
-    let second_tab_id = TabId::from_uuid(uuid!("019bb2ba-0001-7000-8000-000000000002"));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[(first_tab_id, "logs")],
-            &[],
-            &[],
-        ),
-        build_session_overview(
-            "blue-owl",
-            SessionId::new(),
-            &[(second_tab_id, "logs")],
-            &[],
-            &[],
-        ),
-    ]);
-    let tab_reference = TabReference::TabName("logs".to_string());
-    let selection_error = select_target_session(
-        None,
-        None,
-        Some(&tab_reference),
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("two owners");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "several tabs are named `logs`: \
-         tab-019bb2ba-0001-7000-8000-000000000001 in session `amber-fox`, \
-         tab-019bb2ba-0001-7000-8000-000000000002 in session `blue-owl`; \
-         use the tab id or --session"
-    );
-}
-
-#[test]
-fn two_tabs_of_one_session_sharing_a_name_are_ambiguous() {
-    // Both matches live in one session: that session is the unambiguous
-    // owner, and resolving the tab inside it refuses with the ids —
-    // `--session` is not offered, only the tab ids tell them apart.
-    let session_id = SessionId::new();
-    let first_tab_id = TabId::from_uuid(uuid!("019bb2ba-0002-7000-8000-000000000001"));
-    let second_tab_id = TabId::from_uuid(uuid!("019bb2ba-0002-7000-8000-000000000002"));
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        session_id,
-        &[(first_tab_id, "logs"), (second_tab_id, "logs")],
-        &[],
-        &[],
-    )]);
-    let tab_reference = TabReference::TabName("logs".to_string());
-
-    let selected_session_overview = select_target_session(
-        None,
-        None,
-        Some(&tab_reference),
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("one owning session");
-    assert_eq!(selected_session_overview.session.session_id, session_id);
-
-    let tab_resolution_error = resolve_target_tab(selected_session_overview, &tab_reference)
-        .expect_err("two tabs share the name");
-    assert_eq!(
-        read_rejection_reason(&tab_resolution_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0002-7000-8000-000000000001, \
-         tab-019bb2ba-0002-7000-8000-000000000002; \
-         use the tab id"
-    );
-}
-
-#[test]
-fn inspecting_a_duplicated_tab_name_in_one_session_lists_its_ids() {
-    let first_tab_id = TabId::from_uuid(uuid!("019bb2ba-0004-7000-8000-000000000001"));
-    let second_tab_id = TabId::from_uuid(uuid!("019bb2ba-0004-7000-8000-000000000002"));
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "logs"), (second_tab_id, "logs")],
-        &[],
-        &[],
-    )]);
-
-    let tab_resolution_error = resolve_tab_reference(
-        &discovered_sessions,
-        &TabReference::TabName("logs".to_string()),
-    )
-    .expect_err("two tabs share the name");
-    assert_eq!(
-        read_rejection_reason(&tab_resolution_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0004-7000-8000-000000000001, \
-         tab-019bb2ba-0004-7000-8000-000000000002; \
-         use the tab id"
-    );
-}
-
-#[test]
-fn duplicate_tabs_spanning_sessions_still_offer_the_session_flag() {
-    // Two matches in one session plus one in another: the matches span
-    // sessions, so `--session` can still narrow to the session with the
-    // unique tab.
-    let first_tab_id = TabId::from_uuid(uuid!("019bb2ba-0003-7000-8000-000000000001"));
-    let second_tab_id = TabId::from_uuid(uuid!("019bb2ba-0003-7000-8000-000000000002"));
-    let third_tab_id = TabId::from_uuid(uuid!("019bb2ba-0003-7000-8000-000000000003"));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[(first_tab_id, "logs"), (second_tab_id, "logs")],
-            &[],
-            &[],
-        ),
-        build_session_overview(
-            "blue-owl",
-            SessionId::new(),
-            &[(third_tab_id, "logs")],
-            &[],
-            &[],
-        ),
-    ]);
-    let tab_reference = TabReference::TabName("logs".to_string());
-    let selection_error = select_target_session(
-        None,
-        None,
-        Some(&tab_reference),
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("three tabs");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "several tabs are named `logs`: \
-         tab-019bb2ba-0003-7000-8000-000000000001 in session `amber-fox`, \
-         tab-019bb2ba-0003-7000-8000-000000000002 in session `amber-fox`, \
-         tab-019bb2ba-0003-7000-8000-000000000003 in session `blue-owl`; \
-         use the tab id or --session"
-    );
-}
-
-#[test]
-fn a_tab_name_no_session_holds_is_not_found() {
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(TabId::new(), "work")],
-        &[],
-        &[],
-    )]);
-    let tab_reference = TabReference::TabName("logs".to_string());
-    let selection_error = select_target_session(
-        None,
-        None,
-        Some(&tab_reference),
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect_err("nowhere");
-    assert_eq!(
-        read_rejection_reason(&selection_error),
-        RejectReason::TargetNotFound
-    );
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "no running session has tab named `logs`"
-    );
-}
-
-#[test]
-fn tab_name_resolves_within_the_session() {
-    let session_id = SessionId::new();
-    let logs_tab_id = TabId::new();
-    let session_overview = build_session_overview(
-        "amber-fox",
-        session_id,
-        &[(TabId::new(), "work"), (logs_tab_id, "logs")],
-        &[],
-        &[],
-    );
-    let resolved_tab_id = resolve_target_tab(
-        &session_overview,
-        &TabReference::TabName("logs".to_string()),
-    )
-    .expect("unique name");
-    assert_eq!(resolved_tab_id, logs_tab_id);
-}
-
-#[test]
-fn duplicate_tab_name_in_the_session_is_ambiguous() {
-    let first_tab_id = TabId::from_uuid(uuid!("019bb2ba-0003-7000-8000-000000000001"));
-    let second_tab_id = TabId::from_uuid(uuid!("019bb2ba-0003-7000-8000-000000000002"));
-    let session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "logs"), (second_tab_id, "logs")],
-        &[],
-        &[],
-    );
-    let tab_resolution_error = resolve_target_tab(
-        &session_overview,
-        &TabReference::TabName("logs".to_string()),
-    )
-    .expect_err("two match");
-    assert_eq!(
-        read_rejection_reason(&tab_resolution_error),
-        RejectReason::TargetAmbiguous
-    );
-    assert_eq!(
-        read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0003-7000-8000-000000000001, \
-         tab-019bb2ba-0003-7000-8000-000000000002; use the tab id"
-    );
-}
-
-#[test]
-fn unknown_tab_name_in_the_session_is_not_found() {
-    let session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(TabId::new(), "work")],
-        &[],
-        &[],
-    );
-    let tab_resolution_error = resolve_target_tab(
-        &session_overview,
-        &TabReference::TabName("logs".to_string()),
-    )
-    .expect_err("no match");
-    assert_eq!(
-        read_rejection_reason(&tab_resolution_error),
-        RejectReason::TargetNotFound
-    );
-    assert_eq!(
-        read_rejection_help(&tab_resolution_error),
-        "no tab named `logs` in session `amber-fox`"
-    );
-}
-
-#[test]
-fn tab_id_outside_the_session_is_not_found() {
-    let session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(TabId::new(), "work")],
-        &[],
-        &[],
-    );
-    let foreign_tab_id = TabId::from_uuid(uuid!("019bb2ba-0006-7000-8000-000000000002"));
-    let tab_resolution_error =
-        resolve_target_tab(&session_overview, &TabReference::TabId(foreign_tab_id))
-            .expect_err("foreign tab");
-    assert_eq!(
-        read_rejection_reason(&tab_resolution_error),
-        RejectReason::TargetNotFound
-    );
-    // The session answers an in-session `--tab` it does not hold with the
-    // same text.
-    assert_eq!(
-        read_rejection_help(&tab_resolution_error),
-        "tab tab-019bb2ba-0006-7000-8000-000000000002 is not in session `amber-fox`"
-    );
-}
-
-#[test]
 fn in_session_command_with_no_flags_routes_home_without_probing() {
     let runtime_directory = koshi_test_support::fixtures::build_test_runtime_directory();
     let in_session_context = InSessionContext {
@@ -1135,7 +117,7 @@ fn in_session_command_with_no_flags_routes_home_without_probing() {
         Some(&in_session_context),
     )
     .expect("home route needs no probe");
-    assert_eq!(command_route, Route::InSession(ResolvedTargets::default()));
+    assert_eq!(command_route, Route::InSession);
 }
 
 #[test]
@@ -1257,11 +239,7 @@ fn in_session_command_naming_its_own_session_id_in_another_users_folder_routes_t
         Route::External {
             session_id: in_session_context.session_id,
             owner_user_id: Some(folder_owner_user_id),
-            targets: ResolvedTargets {
-                session_id: Some(in_session_context.session_id),
-                tab_id: None,
-                pane_id: None,
-            },
+            issuing_pane_id: None,
         }
     );
     let _ = std::fs::remove_dir_all(&shared_sessions_base_directory);
@@ -1290,17 +268,49 @@ fn in_session_tab_id_routes_home_and_rides_into_the_command() {
         Some(&in_session_context),
     )
     .expect("id needs no lookup");
-    let Route::InSession(resolved_targets) = command_route else {
-        panic!("expected the home route, got {command_route:?}");
-    };
-    assert_eq!(resolved_targets, ResolvedTargets::default());
+    assert_eq!(command_route, Route::InSession);
     let (_, mapped_command) = command
-        .build_action_command(&resolved_targets, koshi_core::geometry::Direction::Right)
+        .build_action_command(None, koshi_core::geometry::Direction::Right)
         .expect("close-tab is an action");
     assert_eq!(
         mapped_command,
         koshi_core::command::Command::CloseTab(koshi_core::command::CloseTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
+            should_force_close: false,
+            should_kill_process_tree: false,
+        })
+    );
+}
+
+#[test]
+fn an_in_session_tab_name_routes_home_and_rides_into_the_command() {
+    let runtime_directory = koshi_test_support::fixtures::build_test_runtime_directory();
+    let in_session_context = InSessionContext {
+        session_id: SessionId::new(),
+        client_id: None,
+        pane_id: PaneId::new(),
+    };
+    let command = CliCommand::CloseTab {
+        tab_reference: Some(TabReference::TabName("logs".to_string())),
+        session_reference: None,
+        should_force_close: false,
+    };
+    // The runtime directory holds no session, so a lookup would fail.
+    let command_route = resolve_command_route_in_runtime_directory(
+        runtime_directory.path(),
+        None,
+        &command,
+        Some(&in_session_context),
+    )
+    .expect("the session resolves the name itself");
+    assert_eq!(command_route, Route::InSession);
+    let (_, mapped_command) = command
+        .build_action_command(None, koshi_core::geometry::Direction::Right)
+        .expect("close-tab is an action");
+    assert_eq!(
+        mapped_command,
+        koshi_core::command::Command::CloseTab(koshi_core::command::CloseTabArgs {
+            tab_reference: Some(TabReference::TabName("logs".to_string())),
             should_force_close: false,
             should_kill_process_tree: false,
         })
@@ -1329,17 +339,14 @@ fn in_session_move_tab_by_id_routes_home_and_rides_into_the_command() {
         Some(&in_session_context),
     )
     .expect("id needs no lookup");
-    let Route::InSession(resolved_targets) = command_route else {
-        panic!("expected the home route, got {command_route:?}");
-    };
-    assert_eq!(resolved_targets, ResolvedTargets::default());
+    assert_eq!(command_route, Route::InSession);
     let (_, mapped_command) = command
-        .build_action_command(&resolved_targets, koshi_core::geometry::Direction::Right)
+        .build_action_command(None, koshi_core::geometry::Direction::Right)
         .expect("move-tab is an action");
     assert_eq!(
         mapped_command,
         koshi_core::command::Command::MoveTab(koshi_core::command::MoveTabArgs {
-            tab_id: Some(tab_id),
+            tab_reference: Some(TabReference::TabId(tab_id)),
             target_tab_index: 2,
         })
     );
@@ -1366,17 +373,14 @@ fn in_session_focus_tab_by_id_routes_home_and_rides_into_the_command() {
         Some(&in_session_context),
     )
     .expect("id needs no lookup");
-    let Route::InSession(resolved_targets) = command_route else {
-        panic!("expected the home route, got {command_route:?}");
-    };
-    assert_eq!(resolved_targets, ResolvedTargets::default());
+    assert_eq!(command_route, Route::InSession);
     let (_, mapped_command) = command
-        .build_action_command(&resolved_targets, koshi_core::geometry::Direction::Right)
+        .build_action_command(None, koshi_core::geometry::Direction::Right)
         .expect("focus-tab is an action");
     assert_eq!(
         mapped_command,
         koshi_core::command::Command::FocusTab(koshi_core::command::FocusTabArgs {
-            focus_target: koshi_core::command::TabTarget::Id(tab_id),
+            focus_target: koshi_core::command::TabTarget::Tab(TabReference::TabId(tab_id)),
             client_id: None,
         })
     );
@@ -1398,7 +402,7 @@ fn a_named_client_leaves_the_home_route() {
         Some(&in_session_context),
     )
     .expect("no flag needs no lookup");
-    assert_eq!(home_route, Route::InSession(ResolvedTargets::default()));
+    assert_eq!(home_route, Route::InSession);
 
     // The named client leaves home and is looked up across the running
     // sessions, of which the empty runtime directory has none.
@@ -1442,12 +446,9 @@ fn in_session_new_tab_with_a_client_stays_home() {
         Some(&in_session_context),
     )
     .expect("a client needs no lookup");
-    let Route::InSession(resolved_targets) = command_route else {
-        panic!("expected the home route, got {command_route:?}");
-    };
-    assert_eq!(resolved_targets, ResolvedTargets::default());
+    assert_eq!(command_route, Route::InSession);
     let (_, mapped_command) = command
-        .build_action_command(&resolved_targets, koshi_core::geometry::Direction::Right)
+        .build_action_command(None, koshi_core::geometry::Direction::Right)
         .expect("new-tab is an action");
     assert_eq!(
         mapped_command,
@@ -1456,42 +457,6 @@ fn in_session_new_tab_with_a_client_stays_home() {
             client_id: Some(client_id),
         })
     );
-}
-
-#[test]
-fn a_tab_id_resolves_without_any_census() {
-    let tab_id = TabId::new();
-    let resolved_tab_id =
-        resolve_tab_reference(&build_complete_discovery([]), &TabReference::TabId(tab_id))
-            .expect("an id is its own answer");
-    assert_eq!(resolved_tab_id, tab_id);
-}
-
-#[test]
-fn a_tab_name_resolves_across_the_sessions_in_scope() {
-    let logs_tab_id = TabId::new();
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[(TabId::new(), "work")],
-            &[],
-            &[],
-        ),
-        build_session_overview(
-            "blue-owl",
-            SessionId::new(),
-            &[(logs_tab_id, "logs")],
-            &[],
-            &[],
-        ),
-    ]);
-    let resolved_tab_id = resolve_tab_reference(
-        &discovered_sessions,
-        &TabReference::TabName("logs".to_string()),
-    )
-    .expect("one session holds it");
-    assert_eq!(resolved_tab_id, logs_tab_id);
 }
 
 #[test]
@@ -1526,381 +491,77 @@ fn a_session_id_scopes_to_that_session_alone() {
     let _ = std::fs::remove_dir_all(&runtime_directory);
 }
 
-/// One remote session record a server offers, named `session_name` at `session_id`.
-fn build_remote_session_row(session_id: SessionId, session_name: &str) -> RemoteSessionRow {
-    RemoteSessionRow {
-        session_id,
-        session_name: session_name.to_string(),
-    }
-}
-
 #[test]
-fn an_explicit_session_id_asks_that_one_remote_session_and_no_other() {
-    // An explicit id keeps one row out of three.
-    let target_session_id = SessionId::new();
-    let remote_session_rows = vec![
-        build_remote_session_row(SessionId::new(), "S-first"),
-        build_remote_session_row(target_session_id, "S-wanted"),
-        build_remote_session_row(SessionId::new(), "S-third"),
-    ];
-
-    let probed_remote_session_rows = select_remote_rows_to_probe(
-        Some(&SessionReference::SessionId(target_session_id)),
-        remote_session_rows,
+fn every_flag_that_names_an_id_reaches_the_session_lookup() {
+    let (session_id, tab_id) = (SessionId::new(), TabId::new());
+    let (pane_id, client_id) = (PaneId::new(), ClientId::new());
+    let discovered_sessions = Discovered {
+        sessions: vec![
+            build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
+            build_session_overview(
+                "blue-owl",
+                session_id,
+                &[(tab_id, "one")],
+                &[(pane_id, tab_id)],
+                &[client_id],
+            ),
+        ],
+        ..Discovered::default()
+    };
+    let (pane_text, tab_text, client_text) = (
+        pane_id.to_string(),
+        tab_id.to_string(),
+        client_id.to_string(),
     );
-
-    assert_eq!(
-        probed_remote_session_rows,
-        vec![build_remote_session_row(target_session_id, "S-wanted")],
-        "one dial, not three"
-    );
-}
-
-#[test]
-fn a_session_name_asks_every_remote_session() {
-    // A name keeps every row.
-    let remote_session_rows = vec![
-        build_remote_session_row(SessionId::new(), "S-first"),
-        build_remote_session_row(SessionId::new(), "S-second"),
-    ];
-
-    let probed_remote_session_rows = select_remote_rows_to_probe(
-        Some(&SessionReference::SessionName("S-first".to_string())),
-        remote_session_rows.clone(),
-    );
-
-    assert_eq!(
-        probed_remote_session_rows, remote_session_rows,
-        "a name needs the whole picture"
-    );
-}
-
-#[test]
-fn no_session_flag_asks_every_remote_session() {
-    // No flag keeps every row.
-    let remote_session_rows = vec![
-        build_remote_session_row(SessionId::new(), "S-first"),
-        build_remote_session_row(SessionId::new(), "S-second"),
-    ];
-
-    assert_eq!(
-        select_remote_rows_to_probe(None, remote_session_rows.clone()),
-        remote_session_rows
-    );
-}
-
-#[test]
-fn an_explicit_id_no_remote_session_carries_asks_nothing() {
-    // An id no row carries keeps no rows.
-    let remote_session_rows = vec![build_remote_session_row(SessionId::new(), "S-first")];
-
-    assert!(select_remote_rows_to_probe(
-        Some(&SessionReference::SessionId(SessionId::new())),
-        remote_session_rows
-    )
-    .is_empty());
-}
-
-/// The discovery row of pane `pane_id` alone in a new floating pane in
-/// session `session_id`: no title, no working directory, no command, focused
-/// by no client.
-fn build_floating_pane_discovery(pane_id: PaneId, session_id: SessionId) -> PaneDiscovery {
-    PaneDiscovery {
-        pane_id,
-        layout_area_id: LayoutAreaId::FloatingPane(FloatingPaneId::new()),
-        session_id,
-        pane_title: None,
-        working_directory: None,
-        command_argv: None,
-        lifecycle: PaneLifecycle::Running,
-        focused_by_client_ids: Vec::new(),
-        attention: None,
-        program_status: None,
-    }
-}
-
-/// A bare `dock-pane`: no `--pane`, `--tab`, `--stack-onto`, `--direction` or
-/// `--client`.
-fn build_bare_dock_pane_command() -> CliCommand {
-    CliCommand::DockPane {
-        pane_id: None,
-        tab_reference: None,
-        direction: None,
-        stack_onto_pane_id: None,
-        should_dock_floating_pane: false,
-        client_id: None,
-    }
-}
-
-#[test]
-fn a_bare_dock_pane_resolves_the_sole_tab_of_the_target_session() {
-    let session_id = SessionId::new();
-    let tab_id = TabId::new();
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        session_id,
-        &[(tab_id, "one")],
-        &[(PaneId::new(), tab_id)],
-        &[],
-    )]);
-    assert_eq!(
-        resolve_command_targets(&build_bare_dock_pane_command(), &discovered_sessions, None)
-            .expect("one tab resolves"),
-        (
+    for verb_arguments in [
+        &["new-tab", "--client", &client_text][..],
+        &["new-tab", "--session", "blue-owl"],
+        &["toggle-pane-fullscreen", "--client", &client_text],
+        &["close-tab", "--tab", &tab_text],
+        &["close-tab", "--tab", "one"],
+        &["dock-pane", "--stack-onto", &pane_text],
+    ] {
+        let command =
+            Cli::try_parse_from(std::iter::once("koshi").chain(verb_arguments.iter().copied()))
+                .expect("the argv parses")
+                .command
+                .expect("the argv carries a subcommand");
+        let session_overview =
+            select_target_session(&command.build_session_target(), &discovered_sessions)
+                .expect("the flag names its session");
+        assert_eq!(
+            session_overview.session.session_id,
             session_id,
-            ResolvedTargets {
-                session_id: Some(session_id),
-                tab_id: Some(tab_id),
-                pane_id: None,
-            }
-        )
-    );
-}
-
-#[test]
-fn a_bare_dock_pane_with_two_tabs_and_no_client_to_read_names_the_tab_count() {
-    let first_tab_id = TabId::new();
-    let second_tab_id = TabId::new();
-    for client_ids in [Vec::new(), vec![ClientId::new(), ClientId::new()]] {
-        let discovered_sessions = build_complete_discovery([build_session_overview(
-            "amber-fox",
-            SessionId::new(),
-            &[(first_tab_id, "one"), (second_tab_id, "two")],
-            &[
-                (PaneId::new(), first_tab_id),
-                (PaneId::new(), second_tab_id),
-            ],
-            &client_ids,
-        )]);
-        let selection_error =
-            resolve_command_targets(&build_bare_dock_pane_command(), &discovered_sessions, None)
-                .expect_err("two tabs with no client to read are ambiguous");
-        assert_eq!(
-            read_rejection_reason(&selection_error),
-            RejectReason::TargetAmbiguous,
-            "with {} clients",
-            client_ids.len()
-        );
-        assert_eq!(
-            read_rejection_help(&selection_error),
-            "session `amber-fox` has 2 tabs; name one with --tab or --stack-onto",
-            "with {} clients",
-            client_ids.len()
+            "koshi {}",
+            verb_arguments.join(" ")
         );
     }
 }
 
 #[test]
-fn a_bare_dock_pane_docks_into_the_tab_the_only_attached_client_views() {
-    let first_tab_id = TabId::new();
-    let second_tab_id = TabId::new();
-    let mut session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "one"), (second_tab_id, "two")],
-        &[(PaneId::new(), first_tab_id)],
-        &[ClientId::new()],
-    );
-    session_overview.clients[0].active_tab_id = second_tab_id;
-    assert_eq!(
-        resolve_command_tab(&build_bare_dock_pane_command(), &session_overview, None)
-            .expect("the client's tab resolves"),
-        Some(second_tab_id)
-    );
-}
-
-#[test]
-fn a_bare_dock_pane_with_a_client_flag_docks_into_the_tab_that_client_views() {
-    let first_tab_id = TabId::new();
-    let second_tab_id = TabId::new();
-    let tiled_pane_id = PaneId::new();
-    let first_client_id = ClientId::new();
-    let second_client_id = ClientId::new();
-    let mut session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "one"), (second_tab_id, "two")],
-        &[(tiled_pane_id, first_tab_id)],
-        &[first_client_id, second_client_id],
-    );
-    session_overview.clients[1].active_tab_id = second_tab_id;
-    let command = CliCommand::DockPane {
-        pane_id: None,
-        tab_reference: None,
-        direction: None,
-        stack_onto_pane_id: None,
-        should_dock_floating_pane: false,
-        client_id: Some(second_client_id),
-    };
-    // `--client` wins over the tiled pane the CLI runs in and over its own
-    // client.
-    let in_session_context = InSessionContext {
-        session_id: session_overview.session.session_id,
-        client_id: Some(first_client_id),
-        pane_id: tiled_pane_id,
-    };
-    for in_session_context in [None, Some(&in_session_context)] {
-        assert_eq!(
-            resolve_command_tab(&command, &session_overview, in_session_context)
-                .expect("the named client's tab resolves"),
-            Some(second_tab_id),
-            "with in-session context {in_session_context:?}"
-        );
-    }
-}
-
-#[test]
-fn a_bare_dock_pane_typed_in_a_tiled_pane_docks_into_that_panes_tab() {
-    let first_tab_id = TabId::new();
-    let second_tab_id = TabId::new();
-    let tiled_pane_id = PaneId::new();
-    let client_id = ClientId::new();
-    let mut session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "one"), (second_tab_id, "two")],
-        &[(tiled_pane_id, first_tab_id)],
-        &[client_id],
-    );
-    session_overview.clients[0].active_tab_id = second_tab_id;
-    let in_session_context = InSessionContext {
-        session_id: session_overview.session.session_id,
-        client_id: Some(client_id),
-        pane_id: tiled_pane_id,
-    };
-    assert_eq!(
-        resolve_command_tab(
-            &build_bare_dock_pane_command(),
-            &session_overview,
-            Some(&in_session_context)
-        )
-        .expect("the pane's tab resolves"),
-        Some(first_tab_id)
-    );
-}
-
-#[test]
-fn a_bare_dock_pane_typed_in_a_floating_pane_docks_into_the_tab_its_client_views() {
-    let first_tab_id = TabId::new();
-    let second_tab_id = TabId::new();
-    let htop_pane_id = PaneId::new();
-    let first_client_id = ClientId::new();
-    let second_client_id = ClientId::new();
-    let mut session_overview = build_session_overview(
-        "amber-fox",
-        SessionId::new(),
-        &[(first_tab_id, "one"), (second_tab_id, "two")],
-        &[(PaneId::new(), first_tab_id)],
-        &[first_client_id, second_client_id],
-    );
-    session_overview.clients[1].active_tab_id = second_tab_id;
-    session_overview.panes.push(build_floating_pane_discovery(
-        htop_pane_id,
-        session_overview.session.session_id,
-    ));
-    let in_session_context = InSessionContext {
-        session_id: session_overview.session.session_id,
-        client_id: Some(second_client_id),
-        pane_id: htop_pane_id,
-    };
-    assert_eq!(
-        resolve_command_tab(
-            &build_bare_dock_pane_command(),
-            &session_overview,
-            Some(&in_session_context)
-        )
-        .expect("the pane's client's tab resolves"),
-        Some(second_tab_id)
-    );
-
-    // A client that is gone leaves two attached clients to choose from.
-    let detached_client_context = InSessionContext {
-        client_id: Some(ClientId::new()),
-        ..in_session_context
-    };
-    let selection_error = resolve_command_tab(
-        &build_bare_dock_pane_command(),
-        &session_overview,
-        Some(&detached_client_context),
-    )
-    .expect_err("two attached clients are ambiguous");
-    assert_eq!(
-        read_rejection_help(&selection_error),
-        "session `amber-fox` has 2 tabs; name one with --tab or --stack-onto"
-    );
-}
-
-#[test]
-fn a_dock_pane_with_a_stack_target_resolves_no_tab() {
-    let session_id = SessionId::new();
-    let first_tab_id = TabId::new();
-    let stack_pane_id = PaneId::new();
-    let discovered_sessions = build_complete_discovery([build_session_overview(
-        "amber-fox",
-        session_id,
-        &[(first_tab_id, "one"), (TabId::new(), "two")],
-        &[(stack_pane_id, first_tab_id)],
-        &[],
-    )]);
-    let command = CliCommand::DockPane {
-        pane_id: None,
-        tab_reference: None,
-        direction: None,
-        stack_onto_pane_id: Some(stack_pane_id),
-        should_dock_floating_pane: false,
-        client_id: None,
-    };
-    assert_eq!(
-        resolve_command_targets(&command, &discovered_sessions, None)
-            .expect("stack target resolves"),
-        (
-            session_id,
-            ResolvedTargets {
-                session_id: Some(session_id),
-                tab_id: None,
-                pane_id: None,
-            }
-        )
-    );
-}
-
-#[test]
-fn an_in_session_bare_dock_pane_asks_its_own_session_for_its_panes_tab() {
+fn an_in_session_dock_pane_with_no_tab_asks_no_session() {
     let runtime_directory = build_test_runtime_directory("dock-pane-tab");
     let in_session_context = InSessionContext {
         session_id: SessionId::new(),
         client_id: None,
         pane_id: PaneId::new(),
     };
-    let tab_id = TabId::new();
-    let discovery_server_thread = serve_discovery(
-        &runtime_directory,
-        build_session_overview(
-            "amber-fox",
-            in_session_context.session_id,
-            &[(TabId::new(), "one"), (tab_id, "two")],
-            &[(in_session_context.pane_id, tab_id)],
-            &[],
-        ),
-    );
+    // No session serves the runtime directory: a lookup would fail.
     let command_route = resolve_command_route_in_runtime_directory(
         &runtime_directory,
         None,
-        &build_bare_dock_pane_command(),
+        &CliCommand::DockPane {
+            pane_id: None,
+            tab_reference: None,
+            direction: None,
+            stack_onto_pane_id: None,
+            should_dock_floating_pane: false,
+            client_id: None,
+        },
         Some(&in_session_context),
     )
-    .expect("the session answers");
-    assert_eq!(
-        command_route,
-        Route::InSession(ResolvedTargets {
-            session_id: None,
-            tab_id: Some(tab_id),
-            pane_id: None,
-        })
-    );
-    discovery_server_thread
-        .join()
-        .expect("stand-in session exits");
+    .expect("the route needs no lookup");
+    assert_eq!(command_route, Route::InSession);
     let _ = std::fs::remove_dir_all(&runtime_directory);
 }
 
@@ -1945,11 +606,7 @@ fn a_client_flag_typed_in_a_pane_goes_external_with_that_pane_as_the_default_pan
         Route::External {
             session_id: in_session_context.session_id,
             owner_user_id: None,
-            targets: ResolvedTargets {
-                session_id: Some(in_session_context.session_id),
-                tab_id: None,
-                pane_id: Some(in_session_context.pane_id),
-            },
+            issuing_pane_id: Some(in_session_context.pane_id),
         }
     );
     let _ = std::fs::remove_dir_all(&runtime_directory);
@@ -2009,45 +666,10 @@ fn a_client_flag_naming_another_sessions_client_carries_no_default_pane() {
         Route::External {
             session_id: other_session_id,
             owner_user_id: None,
-            targets: ResolvedTargets {
-                session_id: Some(other_session_id),
-                tab_id: None,
-                pane_id: None,
-            },
+            issuing_pane_id: None,
         }
     );
     let _ = std::fs::remove_dir_all(&runtime_directory);
-}
-
-#[test]
-fn an_explicit_floating_pane_picks_its_owning_session() {
-    let target_session_id = SessionId::new();
-    let htop_pane_id = PaneId::new();
-    let mut target_session_overview =
-        build_session_overview("blue-owl", target_session_id, &[], &[], &[]);
-    target_session_overview
-        .panes
-        .push(build_floating_pane_discovery(
-            htop_pane_id,
-            target_session_id,
-        ));
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        target_session_overview,
-    ]);
-    let selected_session_overview = select_target_session(
-        None,
-        Some(htop_pane_id),
-        None,
-        None,
-        SESSION_FLAG_ONLY,
-        &discovered_sessions,
-    )
-    .expect("owner found");
-    assert_eq!(
-        selected_session_overview.session.session_id,
-        target_session_id
-    );
 }
 
 #[test]
@@ -2059,88 +681,63 @@ fn every_pane_verb_naming_a_floating_pane_goes_to_the_session_holding_it() {
     let owner_tab_text = owner_tab_id.to_string();
     let floating_pane_argument = floating_pane_text.as_str();
     let owner_tab_argument = owner_tab_text.as_str();
-    // Each row: the verb's arguments after `koshi`, and the tab the route
-    // resolves for it.
-    let verb_rows: [(&[&str], Option<TabId>); 18] = [
-        (&["close-pane", "--pane", floating_pane_argument], None),
-        (
-            &[
-                "resize-pane",
-                "--direction",
-                "right",
-                "--pane",
-                floating_pane_argument,
-            ],
-            None,
-        ),
-        (
-            &[
-                "move-pane",
-                "--direction",
-                "left",
-                "--pane",
-                floating_pane_argument,
-            ],
-            None,
-        ),
-        (
-            &[
-                "move-pane",
-                "--pane",
-                floating_pane_argument,
-                "--x",
-                "2",
-                "--y",
-                "1",
-            ],
-            None,
-        ),
-        (
-            &[
-                "place-pane",
-                "--pane",
-                floating_pane_argument,
-                "--tab",
-                owner_tab_argument,
-                "--direction",
-                "right",
-            ],
-            Some(owner_tab_id),
-        ),
-        (
-            &["place-pane", "--stack-onto", floating_pane_argument],
-            None,
-        ),
-        (&["undock-pane", "--pane", floating_pane_argument], None),
-        (
-            &["dock-pane", "--pane", floating_pane_argument],
-            Some(owner_tab_id),
-        ),
-        (&["dock-pane", "--stack-onto", floating_pane_argument], None),
-        (&["pin-pane", "--pane", floating_pane_argument], None),
-        (&["unpin-pane", "--pane", floating_pane_argument], None),
-        (&["minimize-pane", "--pane", floating_pane_argument], None),
-        (&["restore-pane", "--pane", floating_pane_argument], None),
-        (
-            &[
-                "scroll-pane",
-                "--lines",
-                "1",
-                "--pane",
-                floating_pane_argument,
-            ],
-            None,
-        ),
-        (&["input", "--pane", floating_pane_argument, "ls"], None),
-        (&["focus-pane", "--pane", floating_pane_argument], None),
-        (&["new-pane", "--pane", floating_pane_argument], None),
-        (
-            &["run", "--pane", floating_pane_argument, "--", "htop"],
-            None,
-        ),
+    // Each row: the verb's arguments after `koshi`.
+    let verb_rows: [&[&str]; 18] = [
+        &["close-pane", "--pane", floating_pane_argument],
+        &[
+            "resize-pane",
+            "--direction",
+            "right",
+            "--pane",
+            floating_pane_argument,
+        ],
+        &[
+            "move-pane",
+            "--direction",
+            "left",
+            "--pane",
+            floating_pane_argument,
+        ],
+        &[
+            "move-pane",
+            "--pane",
+            floating_pane_argument,
+            "--x",
+            "2",
+            "--y",
+            "1",
+        ],
+        &[
+            "place-pane",
+            "--pane",
+            floating_pane_argument,
+            "--tab",
+            owner_tab_argument,
+            "--direction",
+            "right",
+        ],
+        &["place-pane", "--stack-onto", floating_pane_argument],
+        &["undock-pane", "--pane", floating_pane_argument],
+        &["dock-pane", "--pane", floating_pane_argument],
+        &["dock-pane", "--stack-onto", floating_pane_argument],
+        &["pin-pane", "--pane", floating_pane_argument],
+        &["unpin-pane", "--pane", floating_pane_argument],
+        &["minimize-pane", "--pane", floating_pane_argument],
+        &["restore-pane", "--pane", floating_pane_argument],
+        &[
+            "scroll-pane",
+            "--lines",
+            "1",
+            "--pane",
+            floating_pane_argument,
+        ],
+        &["input", "--pane", floating_pane_argument, "ls"],
+        &["focus-pane", "--pane", floating_pane_argument],
+        &["new-pane", "--pane", floating_pane_argument],
+        &["run", "--pane", floating_pane_argument, "--", "htop"],
     ];
 
-    for (verb_index, (verb_arguments, expected_tab_id)) in verb_rows.into_iter().enumerate() {
+    for (verb_index, verb_arguments) in verb_rows.into_iter().enumerate() {
         let runtime_directory =
             build_test_runtime_directory(&format!("floating-pane-verb-{verb_index}"));
         let mut owner_session_overview = build_session_overview(
@@ -2190,11 +787,7 @@ fn every_pane_verb_naming_a_floating_pane_goes_to_the_session_holding_it() {
             Route::External {
                 session_id: owner_session_id,
                 owner_user_id: None,
-                targets: ResolvedTargets {
-                    session_id: Some(owner_session_id),
-                    tab_id: expected_tab_id,
-                    pane_id: None,
-                },
+                issuing_pane_id: None,
             },
             "koshi {}",
             verb_arguments.join(" ")
@@ -2205,10 +798,13 @@ fn every_pane_verb_naming_a_floating_pane_goes_to_the_session_holding_it() {
 
 #[test]
 fn several_sessions_and_no_session_flag_name_the_verbs_own_flags() {
-    let discovered_sessions = build_complete_discovery([
-        build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
-        build_session_overview("blue-owl", SessionId::new(), &[], &[], &[]),
-    ]);
+    let discovered_sessions = Discovered {
+        sessions: vec![
+            build_session_overview("amber-fox", SessionId::new(), &[], &[], &[]),
+            build_session_overview("blue-owl", SessionId::new(), &[], &[], &[]),
+        ],
+        ..Discovered::default()
+    };
     for (verb_arguments, expected_help) in [
         (
             &["lock"][..],
@@ -2233,8 +829,9 @@ fn several_sessions_and_no_session_flag_name_the_verbs_own_flags() {
                 .expect("the argv parses")
                 .command
                 .expect("the argv carries a subcommand");
-        let selection_error = resolve_command_targets(&command, &discovered_sessions, None)
-            .expect_err("two sessions run");
+        let selection_error =
+            select_target_session(&command.build_session_target(), &discovered_sessions)
+                .expect_err("two sessions run");
         assert_eq!(
             read_rejection_reason(&selection_error),
             RejectReason::TargetAmbiguous

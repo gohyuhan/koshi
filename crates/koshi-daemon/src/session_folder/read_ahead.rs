@@ -2,7 +2,8 @@
 //!
 //! A file that an app reads in order gets a window of blocks after the last
 //! block it read. The window starts at [`FIRST_WINDOW_BLOCK_COUNT`] blocks at
-//! the second block read in order, and doubles up to
+//! the second block read in order. When the app read half of it, or as many
+//! blocks as one call fetches, the window is filled again, and it doubles up to
 //! [`MAX_WINDOW_BLOCK_COUNT`] blocks. A jump to another place in the file
 //! ends the window. While one call to desk takes longer than
 //! [`SLOW_CALL_DURATION`], the window halves instead.
@@ -13,8 +14,18 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
+use koshi_ipc::forward_stream::frame::STREAM_RECEIVE_WINDOW_BYTE_COUNT;
+
+use super::range_cache::RANGE_CACHE_BLOCK_BYTE_COUNT;
+
 #[cfg(test)]
 mod tests;
+
+/// The most blocks that one call to desk fetches: 7. Their bytes, with the
+/// records before and after them, stay under the receive window of the call's
+/// stream.
+pub(crate) const MAX_CALL_BLOCK_COUNT: u64 =
+    STREAM_RECEIVE_WINDOW_BYTE_COUNT / RANGE_CACHE_BLOCK_BYTE_COUNT - 1;
 
 /// The blocks of the first window.
 const FIRST_WINDOW_BLOCK_COUNT: u64 = 4;
@@ -99,7 +110,11 @@ impl ReadAhead {
         followed_file.next_block_index = read_blocks.end;
         let window_start = followed_file.window_end_block_index.max(read_blocks.end);
         let remaining_block_count = window_start - read_blocks.end;
-        if remaining_block_count * 2 > followed_file.window_block_count {
+        let read_block_count = followed_file
+            .window_block_count
+            .saturating_sub(remaining_block_count);
+        let is_half_read = remaining_block_count * 2 <= followed_file.window_block_count;
+        if !is_half_read && read_block_count < MAX_CALL_BLOCK_COUNT {
             return 0..0;
         }
         followed_file.window_block_count = match followed_file.window_block_count {
@@ -119,6 +134,12 @@ impl ReadAhead {
     /// Note how long one call to desk for blocks ahead took.
     pub(crate) fn note_call_duration(&mut self, call_duration: Duration) {
         self.is_link_slow = call_duration > SLOW_CALL_DURATION;
+    }
+
+    /// Whether the last call to desk for blocks ahead took longer than
+    /// [`SLOW_CALL_DURATION`].
+    pub(crate) fn is_link_slow(&self) -> bool {
+        self.is_link_slow
     }
 
     /// Follow one more file. A full table drops the file read longest ago.

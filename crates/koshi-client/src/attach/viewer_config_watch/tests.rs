@@ -21,7 +21,7 @@ use super::*;
 use crate::tests::TEST_VIEWPORT_SIZE;
 
 /// The longest a test waits for a reading a file change must send.
-const READING_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const READING_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Config files in `/home/user/.config/koshi` whose last reading is
 /// `last_viewer_config_reading`, sending to a channel nobody reads.

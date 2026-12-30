@@ -359,3 +359,15 @@ fn listing_rows_name_state_and_the_open_mark() {
         "3  away  desk:*:3000 → localhost:3000  open to other machines"
     );
 }
+
+#[test]
+fn closing_an_unknown_forward_id_fails_and_closing_every_forward_of_none_does_not() {
+    assert_eq!(
+        report_closed_forwards(Some(7), &[])
+            .unwrap_err()
+            .to_string(),
+        "no forward with id 7"
+    );
+    assert!(report_closed_forwards(Some(7), &[7]).is_ok());
+    assert!(report_closed_forwards(None, &[]).is_ok());
+}

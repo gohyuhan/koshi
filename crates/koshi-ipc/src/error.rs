@@ -103,6 +103,14 @@ pub enum IpcError {
     /// process that is gone, or nothing exists there at all.
     #[error("no koshi is listening at {socket_address}")]
     NoListener { socket_address: String },
+    /// The connection to a server ended, or ran out of time, after a request was
+    /// sent with the Hello and before the server's first answer. The request may
+    /// have run.
+    #[error("the server gave no answer to the request: {request_failure}")]
+    RequestUnanswered {
+        /// Why no answer came.
+        request_failure: Box<IpcError>,
+    },
     /// The process serving the address runs as another OS user than this
     /// process. The connection was closed before anything was written to it.
     #[error("the koshi listening at {socket_address} runs as another user")]
@@ -409,6 +417,12 @@ impl IpcError {
                 trust_failure_reason,
                 ..
             } => trust_failure_reason,
+            IpcError::RequestUnanswered { request_failure } => {
+                return format!(
+                    "the server gave no answer to the request: {}",
+                    request_failure.render_sanitized_message()
+                );
+            }
             IpcError::Disconnected
             | IpcError::FrameTooLarge { .. }
             | IpcError::UnexpectedBinaryFrame

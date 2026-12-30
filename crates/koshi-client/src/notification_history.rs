@@ -527,6 +527,12 @@ impl NotificationHistory {
         }
     }
 
+    /// Whether an entry asks a question.
+    #[must_use]
+    pub(crate) fn has_question_entry(&self) -> bool {
+        self.list_merged_entries().any(is_question_entry)
+    }
+
     /// Remove the entry `notification_id` and its toast previews. The dropped
     /// count stays, and the marks on the queues stay: a queue or post that
     /// carries the entry again adds it only as a newer arrival, such as a
@@ -780,6 +786,54 @@ impl NotificationHistory {
             .clone();
         let held_entry_index = self.find_merged_entry_index(posted_entry.notification_id);
         self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+    }
+
+    /// Post `text` from koshi in this viewer at `severity`, arriving at
+    /// `created_at`, to the viewer's own queue, in the place of the entry
+    /// `replaced_notification_id`. Returns the id of the posted entry.
+    ///
+    /// The replaced entry leaves the history. Its toast preview shows the posted
+    /// entry, and the center selects the posted entry when it had the replaced
+    /// one selected. The posted entry is the newest arrival. With
+    /// `should_show_toasts` and no such preview, it queues a toast preview while
+    /// the center is closed. An entry that the history no longer holds replaces
+    /// nothing.
+    ///
+    /// Example: `a.txt → desk · saved` shows, and `2 files → desk · saved`
+    /// replaces it. The center lists one entry, and the unread count stays 1.
+    pub(crate) fn post_replacing_core_entry(
+        &mut self,
+        replaced_notification_id: Option<NotificationId>,
+        severity: NotificationSeverity,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> NotificationId {
+        let posted_entry = self
+            .client_queue
+            .post_core_entry(severity, text, None, NonZeroU32::MIN, created_at)
+            .clone();
+        let posted_notification_id = posted_entry.notification_id;
+        let replaced_entry = replaced_notification_id
+            .filter(|replaced_id| *replaced_id != posted_notification_id)
+            .and_then(|replaced_id| {
+                Some((replaced_id, self.find_merged_entry_index(replaced_id)?))
+            });
+        let mut is_replaced_entry_selected = false;
+        if let Some((replaced_id, replaced_entry_index)) = replaced_entry {
+            is_replaced_entry_selected = self.notification_center.is_some_and(|center_state| {
+                center_state.selected_notification_id == Some(replaced_id)
+            });
+            self.remove_merged_entry_at(replaced_entry_index, false);
+            self.notification_toast
+                .repoint_previews(&[replaced_id], &posted_entry);
+        }
+        let held_entry_index = self.find_merged_entry_index(posted_notification_id);
+        self.take_arrival(posted_entry, held_entry_index, should_show_toasts, false);
+        if is_replaced_entry_selected {
+            self.set_selected_notification_id(Some(posted_notification_id));
+        }
+        posted_notification_id
     }
 
     /// Take `notification_queue`, the queue of session `session_id`, as an
@@ -1398,6 +1452,55 @@ impl NotificationHistory {
             .and_then(find_subject_clipboard_read_request_id)
     }
 
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question about the forward start request
+    /// `forward_start_request_id`, with `Always` when `can_remember_target`.
+    /// With `should_show_toasts`, the arrival queues a toast preview while the
+    /// center is closed.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
+    pub(crate) fn post_forward_start_request_entry(
+        &mut self,
+        text: &str,
+        forward_start_request_id: u64,
+        can_remember_target: bool,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> bool {
+        self.post_question_entry(
+            text,
+            NotificationSubject::ForwardStartRequest {
+                forward_start_request_id,
+                can_remember_target,
+            },
+            created_at,
+            should_show_toasts,
+        )
+    }
+
+    /// Remove the entry that asks about the forward start request
+    /// `forward_start_request_id`. Does nothing when no entry asks about it.
+    pub(crate) fn remove_forward_start_request_entry(&mut self, forward_start_request_id: u64) {
+        self.remove_question_entry(|merged_entry| {
+            find_subject_forward_start_request_id(merged_entry) == Some(forward_start_request_id)
+        });
+    }
+
+    /// The forward start request the entry `notification_id` asks about, or
+    /// `None` for an entry the history does not hold and an entry about
+    /// anything else.
+    #[must_use]
+    pub(crate) fn find_entry_forward_start_request_id(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<u64> {
+        self.list_merged_entries()
+            .find(|merged_entry| merged_entry.notification_id == notification_id)
+            .and_then(find_subject_forward_start_request_id)
+    }
+
     /// Remove the entry that asks about the viewer socket request
     /// `viewer_socket_request_id`. Does nothing when no entry asks about it.
     pub(crate) fn remove_viewer_socket_request_entry(&mut self, viewer_socket_request_id: u64) {
@@ -1730,6 +1833,7 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
@@ -1749,6 +1853,7 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
@@ -1768,6 +1873,7 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
@@ -1786,6 +1892,27 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::DownloadOffer { .. }
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::ForwardStartRequest { .. }
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::ClickedFile
+        | NotificationSubject::WaitingEdit { .. } => None,
+    }
+}
+
+/// The forward start request `notification_entry` asks about, or `None`
+/// for an entry about anything else.
+fn find_subject_forward_start_request_id(notification_entry: &NotificationEntry) -> Option<u64> {
+    match notification_entry.subject.as_ref()? {
+        NotificationSubject::ForwardStartRequest {
+            forward_start_request_id,
+            ..
+        } => Some(*forward_start_request_id),
+        NotificationSubject::Client(_)
+        | NotificationSubject::Pane { .. }
+        | NotificationSubject::DownloadOffer { .. }
+        | NotificationSubject::OpenRequest { .. }
+        | NotificationSubject::ViewerSocketRequest { .. }
+        | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
@@ -1803,6 +1930,7 @@ fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> O
         | NotificationSubject::OpenRequest { .. }
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
+        | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
         | NotificationSubject::ClickedFile => None,
     }

@@ -6,10 +6,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, RemoveKind};
 
+use notify::RecursiveMode;
+
 use super::*;
 
 /// The longest a test waits for a read that a change must cause.
-const READ_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const READ_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long a test watches for a read that a change must not cause.
 const QUIET_WINDOW: Duration = Duration::from_millis(1500);

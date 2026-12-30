@@ -60,7 +60,7 @@ use crate::rejoin_claim::{
     REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME, REJOIN_CLIENT_ID_VARIABLE_NAME,
     REJOIN_TOKEN_VARIABLE_NAME,
 };
-use crate::server_build::{resolve_refusing_server_build, ProgramFileMatch, RefusingServerBuild};
+use crate::server_build::{resolve_refusing_server_build, RefusingServerBuild};
 use crate::talk::{self, build_ipc_unavailable_error, RouterHelloAnswer};
 
 #[cfg(test)]
@@ -71,6 +71,11 @@ mod tests;
 /// and [`WAIT_FOR_LOCK_FLAG`] when the started router waits for the router
 /// lock.
 pub const ROUTER_SUBCOMMAND: &str = "serve-router";
+
+/// The hidden subcommand that starts a router when none runs, as
+/// [`start_router`] does, and ends once the router answers. The one argument is
+/// [`RUNTIME_DIRECTORY_FLAG`] with the directory to serve.
+pub const START_ROUTER_SUBCOMMAND: &str = "start-router";
 
 /// The flag naming the runtime directory a started process serves. Takes that
 /// directory as its value.
@@ -203,20 +208,15 @@ fn wait_for_refusing_router(
 /// [`RefusingServerBuild::format_refusal_hint`] gives for the router's program
 /// file after it. Every other result passes through unchanged.
 ///
-/// - A Hello refused for its protocol version: the hint ends `run: koshi
-///   restart-servers` where it names a step. That command ends such a router.
-/// - A request refused with [`IpcErrorCode::UnsupportedKind`]: `koshi
-///   restart-servers` restarts such a router into the program file it runs
-///   from. The hint names that command only when this koshi runs from the same
-///   file. Every other hint that names a step ends with
-///   [`format_router_end_step`].
+/// Those refusals are a Hello refused for its protocol version, and a request
+/// refused with [`IpcErrorCode::UnsupportedKind`]. A hint that names a step
+/// ends `run: koshi restart-servers`.
 ///
 /// Example: a router on `0.7.0` from `/opt/koshi/koshi` that refuses a request
 /// of a `0.8.0` koshi in another place gives `this router has no request kind
 /// named ListForwards; it runs koshi 0.7.0 from /opt/koshi/koshi, a program
-/// file this koshi does not replace; use that koshi for it, or end the router
-/// with: kill 5000; every session keeps running, and the next koshi command
-/// starts a router`.
+/// file this koshi does not replace; use that koshi for it, or run: koshi
+/// restart-servers`.
 fn name_refusing_router_build(
     runtime_directory: &Path,
     router_endpoint: &EndpointFile,
@@ -236,19 +236,12 @@ fn name_refusing_router_build(
         }
         Ok(RouterResult::Error(refusal)) if refusal.code == IpcErrorCode::UnsupportedKind => {
             let router_build = resolve_router_build(runtime_directory, router_endpoint);
-            let router_step = match router_build {
-                RefusingServerBuild::Unordered {
-                    program_file_match: ProgramFileMatch::Same,
-                    ..
-                } => RESTART_SERVERS_STEP.to_string(),
-                _ => format_router_end_step(Some(router_endpoint.process_id)),
-            };
             Ok(RouterResult::Error(IpcErrorPayload {
                 code: refusal.code,
                 message: format!(
                     "{}; {}",
                     refusal.message,
-                    router_build.format_refusal_hint(&router_step)
+                    router_build.format_refusal_hint(RESTART_SERVERS_STEP)
                 ),
             }))
         }
@@ -269,8 +262,8 @@ fn resolve_router_build(
 }
 
 /// The step that ends the router process `router_process_id`: `end the router
-/// with: kill 5000; every session keeps running, and the next koshi command
-/// starts a router`. The command is the one [`format_router_kill_command`]
+/// with: kill 5000; every session keeps running, and a session or the next
+/// koshi command starts a router`. The command is the one [`format_router_kill_command`]
 /// gives. `None` reads `end the koshi router process` in its place.
 #[must_use]
 pub fn format_router_end_step(router_process_id: Option<u32>) -> String {
@@ -282,7 +275,8 @@ pub fn format_router_end_step(router_process_id: Option<u32>) -> String {
         None => "end the koshi router process".to_string(),
     };
     format!(
-        "{router_ending}; every session keeps running, and the next koshi command starts a router"
+        "{router_ending}; every session keeps running, and a session or the next koshi command \
+         starts a router"
     )
 }
 
@@ -354,7 +348,7 @@ pub fn follow_session_folder(
                     RouterResult::SessionFolderChanged(mut session_folder_change) => {
                         session_folder_change
                             .add_leading_waiting_edits(std::mem::take(&mut leading_waiting_edits));
-                        if !take_change(session_folder_change) {
+                        if !take_change(*session_folder_change) {
                             return Ok(Some(()));
                         }
                     }
@@ -394,6 +388,51 @@ pub fn start_router(runtime_directory: &Path) -> Result<String, CliError> {
     start_router_and_exchange(runtime_directory, || {
         find_running_router_version(runtime_directory, None)
     })
+}
+
+/// Whether something listens at the address `router_endpoint` names. Sends
+/// nothing: a router that listens and does not answer gives `true`. Only
+/// [`IpcError::NoListener`] gives `false`. A connect that fails another way,
+/// such as [`IpcError::SocketBusy`], gives `true`.
+#[must_use]
+pub fn is_router_listening(router_endpoint: &EndpointFile) -> bool {
+    !matches!(
+        Connection::connect(&router_endpoint.socket_address),
+        Err(IpcError::NoListener { .. })
+    )
+}
+
+/// Whether a router listens at the address the endpoint file in
+/// `runtime_directory` names ([`is_router_listening`]). `false` when that file
+/// is missing or cannot be read.
+#[must_use]
+pub fn is_router_running(runtime_directory: &Path) -> bool {
+    EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory))
+        .is_ok_and(|router_endpoint| is_router_listening(&router_endpoint))
+}
+
+/// Start the router of `runtime_directory` through a helper process, and
+/// return once the router answers. The helper is
+/// `<program> start-router --runtime-dir <runtime_directory>`, with the
+/// environment [`start_router`] gives a router. It starts the router and ends,
+/// so the router is no child of this process: ending this process and every
+/// process under it leaves the router running.
+///
+/// # Errors
+/// The error of a program path that could not be read and of a helper that
+/// could not be started, and `the router did not start (<exit status>)` for a
+/// helper that failed.
+pub fn start_router_through_helper(runtime_directory: &Path) -> std::io::Result<()> {
+    let program_path = koshi_host::program_path::resolve_program_path()?;
+    let helper_exit_status =
+        build_detached_command(&program_path, START_ROUTER_SUBCOMMAND, runtime_directory)
+            .status()?;
+    if helper_exit_status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "the router did not start ({helper_exit_status})"
+    )))
 }
 
 /// Start the router detached, then run `router_exchange` every
@@ -598,7 +637,7 @@ pub fn query_running_router_remote_status(
                 closed_reason: closed_reason.map(|closed_reason| *closed_reason),
                 address_watch_error: address_watch_error.map(String::from),
                 certificate_fingerprint: certificate_fingerprint.map(String::from),
-                remote_connection_count,
+                remote_connection_count: remote_connection_count as usize,
             })
         }
         Ok(Some(RouterResult::Error(refusal))) => refusal.message,
@@ -1102,30 +1141,42 @@ fn spawn_router_detached(
         })
 }
 
-/// The command `<program_path> serve-router --runtime-dir <runtime_directory>`,
-/// with `--wait-for-lock` last when `should_wait_for_lock` holds,
-/// detached as [`spawn_router_detached`] states. It runs with this process's
-/// environment minus [`REJOIN_CLIENT_ID_VARIABLE_NAME`],
-/// [`REJOIN_TOKEN_VARIABLE_NAME`] and
-/// [`REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME`]. No session the router starts, and no pane
-/// in it, receives them.
+/// The command `<program_path> serve-router --runtime-dir <runtime_directory>`
+/// that [`build_detached_command`] gives, with `--wait-for-lock` last when
+/// `should_wait_for_lock` holds.
 fn build_router_command(
     program_path: &Path,
     runtime_directory: &Path,
     should_wait_for_lock: bool,
 ) -> std::process::Command {
-    let mut router_command = std::process::Command::new(program_path);
-    koshi_host::detached_process::configure_detached_process(&mut router_command)
-        .arg(ROUTER_SUBCOMMAND)
+    let mut router_command =
+        build_detached_command(program_path, ROUTER_SUBCOMMAND, runtime_directory);
+    if should_wait_for_lock {
+        router_command.arg(WAIT_FOR_LOCK_FLAG);
+    }
+    router_command
+}
+
+/// The command `<program_path> <subcommand> --runtime-dir <runtime_directory>`,
+/// detached as [`spawn_router_detached`] states. It runs with this process's
+/// environment minus [`REJOIN_CLIENT_ID_VARIABLE_NAME`],
+/// [`REJOIN_TOKEN_VARIABLE_NAME`] and
+/// [`REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME`]. No session the router starts, and no pane
+/// in it, receives them.
+fn build_detached_command(
+    program_path: &Path,
+    subcommand: &str,
+    runtime_directory: &Path,
+) -> std::process::Command {
+    let mut detached_command = std::process::Command::new(program_path);
+    koshi_host::detached_process::configure_detached_process(&mut detached_command)
+        .arg(subcommand)
         .arg(RUNTIME_DIRECTORY_FLAG)
         .arg(runtime_directory)
         .env_remove(REJOIN_CLIENT_ID_VARIABLE_NAME)
         .env_remove(REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME)
         .env_remove(REJOIN_TOKEN_VARIABLE_NAME);
-    if should_wait_for_lock {
-        router_command.arg(WAIT_FOR_LOCK_FLAG);
-    }
-    router_command
+    detached_command
 }
 
 /// Ask the router to make a new session and hand back its id. Starts a router

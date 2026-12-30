@@ -7,14 +7,16 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use koshi_daemon::session_folder::{
     build_waiting_edits, OutboxChange, OutboxEntryState, OutboxEntrySummary, SaveRefusalReason,
     SessionFolder, SessionFolderError, SessionFolderSignal, SessionMachineChange,
     SessionMachineChangeKind,
 };
-use koshi_ipc::file_service::{FileEntryKind, WrittenRange};
+#[cfg(unix)]
+use koshi_ipc::file_service::CreatedLinkTarget;
+use koshi_ipc::file_service::{EntryTime, EntryTimes, FileEntryKind, WrittenRange};
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
 use koshi_ipc::session_folder::{
@@ -679,7 +681,12 @@ fn a_mode_change_of_an_open_file_does_not_make_its_edit_a_conflict() {
     let edited_folder = EditedFolder::open_with_edit(true);
     edited_folder
         .folder
-        .set_unix_mode(edited_folder.file_entry_id, 0o600, None)
+        .set_attributes(
+            edited_folder.file_entry_id,
+            Some(0o600),
+            EntryTimes::default(),
+            None,
+        )
         .expect("the mode is set");
 
     edited_folder.save_edit();
@@ -696,7 +703,12 @@ fn a_mode_change_that_makes_a_file_writable_lets_its_refused_edit_through() {
     edited_folder.take_saves_on_desk();
     edited_folder
         .folder
-        .set_unix_mode(edited_folder.file_entry_id, 0o644, None)
+        .set_attributes(
+            edited_folder.file_entry_id,
+            Some(0o644),
+            EntryTimes::default(),
+            None,
+        )
         .expect("the mode is set");
 
     edited_folder.assert_applied(&WaitingEditAnswer::Send);
@@ -771,7 +783,7 @@ fn a_new_read_only_file_reaches_desk_with_its_bytes_and_its_mode() {
             .expect("the bytes are written");
         if let Some(later_mode) = later_mode {
             folder
-                .set_unix_mode(entry_id, later_mode, None)
+                .set_attributes(entry_id, Some(later_mode), EntryTimes::default(), None)
                 .expect("the mode is set");
         }
         folder
@@ -881,7 +893,12 @@ fn a_mode_change_does_not_hide_the_change_of_another_person() {
     write_file(&edited_folder.file_path, CHANGED_DESK_BYTES);
     edited_folder
         .folder
-        .set_unix_mode(edited_folder.file_entry_id, 0o600, None)
+        .set_attributes(
+            edited_folder.file_entry_id,
+            Some(0o600),
+            EntryTimes::default(),
+            None,
+        )
         .expect("the mode is set");
 
     edited_folder.save_edit();
@@ -894,42 +911,158 @@ fn a_mode_change_does_not_hide_the_change_of_another_person() {
     edited_folder.folder.close();
 }
 
-#[cfg(unix)]
+/// The entry times that hold the modification time `unix_nanoseconds` alone.
+fn modified_at(unix_nanoseconds: i64) -> EntryTimes {
+    EntryTimes {
+        accessed_time: None,
+        modified_time: Some(EntryTime::UnixNanoseconds(unix_nanoseconds)),
+    }
+}
+
+/// The modification time of `path` on desk. A link is not followed.
+fn read_modified_time(path: &Path) -> std::time::SystemTime {
+    std::fs::symlink_metadata(path)
+        .expect("the entry has attributes")
+        .modified()
+        .expect("the entry has a modification time")
+}
+
+/// A modification time in 2020 with nanoseconds, and the same time as a
+/// `SystemTime`.
+const OLD_TIME_UNIX_NS: i64 = 1_600_000_000_123_456_700;
+
+fn old_time() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_nanos(OLD_TIME_UNIX_NS as u64)
+}
+
 #[test]
-fn a_program_stays_a_program_when_an_editor_moves_it_away_and_writes_it_again() {
-    use std::os::unix::fs::PermissionsExt;
-    let edited_folder = EditedFolder::open_with_edit_after(true, |file_path| {
-        std::fs::set_permissions(file_path, std::fs::Permissions::from_mode(0o755))
-            .expect("the mode is set");
-    });
+fn the_time_that_an_app_gives_an_open_file_reaches_desk_with_its_bytes() {
+    let edited_folder = EditedFolder::open_with_edit(true);
     let folder = &edited_folder.folder;
-    let subject_entry_id = lookup_subject_entry(folder, &edited_folder.subject_folder);
-    folder
-        .rename_entry(
+    let shown_attributes = folder
+        .set_attributes(
             edited_folder.file_entry_id,
-            subject_entry_id,
-            "report.txt~",
+            None,
+            modified_at(OLD_TIME_UNIX_NS),
             None,
         )
-        .expect("the old file moves away");
+        .expect("the time is set");
+    assert_eq!(shown_attributes.modified_time_unix_ns, OLD_TIME_UNIX_NS);
+    assert_ne!(read_modified_time(&edited_folder.file_path), old_time());
 
-    let new_file = folder
-        .create_file(subject_entry_id, "report.txt", 0o644)
-        .expect("the new file is made");
-    let other_file = folder
-        .create_file(subject_entry_id, "other.txt", 0o644)
-        .expect("the other file is made");
+    edited_folder.save_edit();
 
-    assert_eq!(new_file.attributes.unix_mode & 0o111, 0);
-    assert_eq!(other_file.attributes.unix_mode & 0o111, 0);
-    let is_program = |file_name: &str| {
-        let file_path = edited_folder.subject_folder.join(file_name);
-        let metadata = std::fs::metadata(file_path).expect("the metadata reads");
-        metadata.permissions().mode() & 0o100 != 0
-    };
-    assert!(is_program("report.txt"));
-    assert!(!is_program("other.txt"));
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+    assert_eq!(read_modified_time(&edited_folder.file_path), old_time());
     folder.close();
+}
+
+#[test]
+fn a_write_after_a_time_change_gives_the_file_a_new_time() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+    let folder = &edited_folder.folder;
+    let file_entry_id = edited_folder.file_entry_id;
+    folder
+        .set_attributes(file_entry_id, None, modified_at(OLD_TIME_UNIX_NS), None)
+        .expect("the time is set");
+    folder
+        .write_file_range(file_entry_id, 0, b"W")
+        .expect("the app writes");
+
+    edited_folder.save_edit();
+
+    edited_folder.wait_for_empty_outbox();
+    assert_eq!(edited_folder.read_desk_file("report.txt"), b"W1XY456789Z");
+    let desk_time = read_modified_time(&edited_folder.file_path);
+    assert!(desk_time > old_time() + Duration::from_secs(24 * 60 * 60));
+    folder.close();
+}
+
+#[test]
+fn a_time_change_alone_reaches_desk_and_asks_no_question() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+    let folder = &edited_folder.folder;
+    edited_folder.save_edit();
+    edited_folder.wait_for_empty_outbox();
+    let subject_entry_id = lookup_subject_entry(folder, &edited_folder.subject_folder);
+    let new_file_id = folder
+        .create_file(subject_entry_id, "empty.txt", 0o644)
+        .expect("the file is made")
+        .entry_id;
+    let new_folder_id = folder
+        .create_folder(subject_entry_id, "folder", 0o755)
+        .expect("the folder is made")
+        .entry_id;
+    for entry_id in [edited_folder.file_entry_id, new_file_id, new_folder_id] {
+        let shown_attributes = folder
+            .set_attributes(entry_id, None, modified_at(OLD_TIME_UNIX_NS), None)
+            .expect("the time is set");
+        // The lowest bit of the time that a folder shows is a mark.
+        assert_eq!(
+            shown_attributes.modified_time_unix_ns & !1,
+            OLD_TIME_UNIX_NS
+        );
+    }
+    folder.sync_file(new_file_id).expect("the file is saved");
+
+    edited_folder.wait_for_empty_outbox();
+    for entry_name in ["report.txt", "empty.txt", "folder"] {
+        let desk_path = edited_folder.subject_folder.join(entry_name);
+        assert_eq!(read_modified_time(&desk_path), old_time(), "{entry_name}");
+    }
+    assert_eq!(edited_folder.read_desk_file("report.txt"), EDITED_BYTES);
+    folder.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_time_change_of_a_link_leaves_the_time_of_its_target() {
+    let edited_folder = EditedFolder::open_with_edit(false);
+    let folder = &edited_folder.folder;
+    let subject_entry_id = lookup_subject_entry(folder, &edited_folder.subject_folder);
+    let target_time = read_modified_time(&edited_folder.file_path);
+    let link_id = folder
+        .create_link(
+            subject_entry_id,
+            "latest",
+            &CreatedLinkTarget::Relative {
+                target_names: vec!["report.txt".to_string()],
+            },
+        )
+        .expect("the link is made")
+        .entry_id;
+    folder
+        .set_attributes(link_id, None, modified_at(OLD_TIME_UNIX_NS), None)
+        .expect("the time is set");
+    let link_path = edited_folder.subject_folder.join("latest");
+    assert_eq!(read_modified_time(&link_path), old_time());
+    assert_eq!(read_modified_time(&edited_folder.file_path), target_time);
+    folder.close();
+}
+
+#[test]
+fn a_time_change_does_not_hide_the_change_of_another_person() {
+    let edited_folder = EditedFolder::open_with_edit(true);
+    write_file(&edited_folder.file_path, CHANGED_DESK_BYTES);
+    edited_folder
+        .folder
+        .set_attributes(
+            edited_folder.file_entry_id,
+            None,
+            modified_at(OLD_TIME_UNIX_NS),
+            None,
+        )
+        .expect("the time is set");
+
+    edited_folder.save_edit();
+
+    edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
+    assert_eq!(
+        edited_folder.read_desk_file("report.txt"),
+        CHANGED_DESK_BYTES
+    );
+    edited_folder.folder.close();
 }
 
 #[test]

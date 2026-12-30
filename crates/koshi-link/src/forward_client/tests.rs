@@ -23,6 +23,7 @@ fn build_tcp_pair() -> (TcpStream, TcpStream) {
 /// A forward connection built by hand around `engine`, with no dial.
 fn build_test_forward_connection(engine: ForwardStreamEngine) -> ForwardConnection {
     ForwardConnection {
+        link_address_watch: Mutex::new(None),
         engine,
         expected_certificate_fingerprint: "00".repeat(32),
         forward_resume_token: Mutex::new(ConnectionToken::from_secret("resumeToken")),
@@ -143,4 +144,51 @@ fn starting_a_forward_under_a_held_record_id_replaces_its_spec() {
             },
         )]
     );
+}
+
+/// Every refusal that names the machine that listens, for a forward that
+/// connects to port 5173, on `desk`.
+#[test]
+fn a_register_refusal_names_the_machine_that_listens() {
+    for (refusal, direction, expected_text) in [
+        (
+            ForwardRegisterRefusal::ListenPortTaken { port: 3000 },
+            ForwardDirection::ViewerListen,
+            "localhost:3000 is in use on desk; koshi forward -L 3001:5173 listens on another port",
+        ),
+        (
+            ForwardRegisterRefusal::ListenPortTaken { port: 3000 },
+            ForwardDirection::RouterListen,
+            "localhost:3000 is in use on desk; koshi forward -R 3001:5173 listens on another port",
+        ),
+        (
+            ForwardRegisterRefusal::ListenPermissionDenied { port: 80 },
+            ForwardDirection::ViewerListen,
+            "your account on desk cannot listen on port 80",
+        ),
+        (
+            ForwardRegisterRefusal::ListenPathTaken {
+                socket_path_names: vec!["tmp".to_string(), "app.sock".to_string()],
+            },
+            ForwardDirection::ViewerListen,
+            "/tmp/app.sock is in use on desk",
+        ),
+        (
+            ForwardRegisterRefusal::PipeTaken {
+                pipe_name: "app".to_string(),
+            },
+            ForwardDirection::RouterListen,
+            r"\\.\pipe\app is in use on desk",
+        ),
+        (
+            ForwardRegisterRefusal::EndKindNotSupported,
+            ForwardDirection::ViewerListen,
+            "desk has no such listen end",
+        ),
+    ] {
+        assert_eq!(
+            format_forward_register_refusal(&refusal, direction, 5173, "desk"),
+            expected_text
+        );
+    }
 }

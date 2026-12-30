@@ -372,6 +372,9 @@ pub struct AttachedTestClient {
     /// The pane region the session holds for the client, as the attach
     /// reported it.
     pub pane_area: Option<PaneArea>,
+    /// The last input the session took from the client over every connection
+    /// of its attachment. `None` for a new client.
+    pub last_taken_request_id: Option<u64>,
 }
 
 /// Attach on `ipc_connection` reporting `viewport_size`, no pane area and no
@@ -421,6 +424,7 @@ pub fn send_test_attach(
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -437,6 +441,8 @@ pub fn send_test_attach(
         pane_area,
         client_origin: _,
         session_os_family: _,
+        last_taken_request_id,
+        session_uptime: _,
     } = attach_response.answer_result
     else {
         panic!(
@@ -450,6 +456,7 @@ pub fn send_test_attach(
         notification_queue,
         resume_token,
         pane_area,
+        last_taken_request_id,
     }
 }
 
@@ -465,7 +472,7 @@ pub fn create_right_split_pane(
     let command = Command::NewPane(NewPaneArgs {
         placement: NewPanePlacement::Split {
             source_pane_id: Some(source_pane_id),
-            tab_id: None,
+            tab_reference: None,
             direction: Direction::Right,
         },
         working_directory: None,

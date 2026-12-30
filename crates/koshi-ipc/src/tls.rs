@@ -221,6 +221,14 @@ impl TlsReader {
         self.socket.try_clone()
     }
 
+    /// The address of this machine that the connection leaves from.
+    ///
+    /// # Errors
+    /// The system's failure, such as a socket the peer already reset.
+    pub fn get_local_address(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     /// Give this half a deadline, or `None` to take its deadline away.
     ///
     /// Every socket read this half makes ends by `deadline`, however many

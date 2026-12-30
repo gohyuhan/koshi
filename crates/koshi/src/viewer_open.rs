@@ -216,7 +216,8 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
             "the path is not valid on the session machine".to_string()
         }
         ViewerOpenRefusal::InvalidUrl => {
-            "the receiving terminal opens no such link; a file:// link opens with its path"
+            "the receiving terminal opens no such link: it has no scheme, it holds a space or a \
+             control character, or its host is not valid; a file opens with its path"
                 .to_string()
         }
         ViewerOpenRefusal::DeclinedByViewer => {

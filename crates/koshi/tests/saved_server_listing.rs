@@ -25,7 +25,8 @@ use koshi_ipc::remote_servers::{
     resolve_server_store_path, SavedServer, ServerAddresses, ServerStore,
 };
 use koshi_ipc::remote_wire::{
-    RemoteServerFrame, RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteServerFrame, RemoteSessionListing, RemoteSessionRow, REMOTE_PROTOCOL_VERSION,
+    REMOTE_REFUSED,
 };
 use koshi_link::discovery::SessionRow;
 
@@ -145,10 +146,13 @@ fn list_sessions_lists_each_session_a_saved_server_answers_with_beside_its_name(
         spawn_stand_in_remote_server(vec![
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             },
-            RemoteServerFrame::Sessions {
+            RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: remote_session_rows.clone(),
-            },
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }),
         ]);
 
     let listing_output = run_list_sessions_with_saved_servers(vec![build_saved_server(
@@ -187,10 +191,13 @@ fn list_sessions_reaches_a_saved_server_at_its_second_address_and_starts_there_n
     let (answering_server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
         RemoteServerFrame::Welcome {
             remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
         },
-        RemoteServerFrame::Sessions {
+        RemoteServerFrame::Sessions(RemoteSessionListing {
             session_rows: vec![remote_session_row.clone()],
-        },
+            has_whole_machine_grant: true,
+            unanswered_session_count: 0,
+        }),
     ]);
     let saved_server = build_saved_server(
         "work",
@@ -292,10 +299,13 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
         spawn_stand_in_remote_server(vec![
             RemoteServerFrame::Welcome {
                 remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
             },
-            RemoteServerFrame::Sessions {
+            RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![remote_session_row.clone()],
-            },
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }),
         ]);
     let home_directory = build_short_test_directory();
     write_saved_server_store(home_directory.path(), Vec::new());
@@ -323,6 +333,7 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
     ],
     "certificate_fingerprint": "sha256:{answering_server_certificate_fingerprint}",
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": false
   }}
 ]
@@ -393,6 +404,7 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
     ],
     "certificate_fingerprint": null,
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": false
   }},
   {{
@@ -402,6 +414,7 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
     ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": false
   }},
   {{
@@ -411,6 +424,7 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
     ],
     "certificate_fingerprint": "sha256:{saved_certificate_fingerprint}",
     "last_used_at": null,
+    "access_ends_at": null,
     "is_join_pending": false
   }}
 ]

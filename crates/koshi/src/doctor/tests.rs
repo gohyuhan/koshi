@@ -41,6 +41,7 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         term: Some("xterm-256color".to_string()),
         colorterm: None,
         remote_listen_address: None,
+        is_remote_access_enabled: false,
         is_logging_enabled: false,
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
@@ -771,6 +772,78 @@ fn router_is_ok_when_none_runs() {
     );
 }
 
+/// The census of a machine where `running_session_count` sessions of this user
+/// run, with no client attached.
+fn build_census_without_clients(running_session_count: usize) -> AttachedClientCensus {
+    AttachedClientCensus {
+        running_session_count,
+        session_clients: Vec::new(),
+        unasked_session_count: 0,
+        unread_path_count: 0,
+    }
+}
+
+#[test]
+fn router_fails_when_none_runs_beside_a_session() {
+    let test_directory = TempDir::new().unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    for (running_session_count, expected_reason) in [
+        (
+            1,
+            "no router runs beside 1 running session, so no other machine can connect",
+        ),
+        (
+            20,
+            "no router runs beside 20 running sessions, so no other machine can connect",
+        ),
+    ] {
+        doctor_context.attached_clients = Some(build_census_without_clients(running_session_count));
+        assert_eq!(
+            check_router(&doctor_context),
+            DoctorOutcome {
+                verdict: Verdict::Fail,
+                reason: expected_reason.to_string(),
+                help: Some("run: koshi list-sessions".to_string()),
+                detail: None,
+            }
+        );
+    }
+}
+
+#[test]
+fn router_fails_when_none_runs_and_remote_access_is_on() {
+    let test_directory = TempDir::new().unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    doctor_context.attached_clients = Some(build_census_without_clients(0));
+    doctor_context.remote_listen_address = Some("127.0.0.1:7654".parse().unwrap());
+    assert_eq!(
+        check_router(&doctor_context),
+        DoctorOutcome::build_success_outcome("no koshi is running".to_string())
+    );
+
+    doctor_context.is_remote_access_enabled = true;
+    assert_eq!(
+        check_router(&doctor_context),
+        DoctorOutcome {
+            verdict: Verdict::Fail,
+            reason: "no router runs, so nothing listens on 127.0.0.1:7654, the `remote-listen` \
+                     address of koshi.kdl"
+                .to_string(),
+            help: Some("run: koshi list-sessions".to_string()),
+            detail: None,
+        }
+    );
+    assert_eq!(
+        check_remote_listener(&doctor_context),
+        DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "no router runs, so nothing is listening".to_string(),
+            help: Some("follow the router row's help, then run: koshi doctor".to_string()),
+            detail: None,
+        }
+    );
+}
+
 #[test]
 fn router_fails_on_a_router_of_koshi_0_4_0_and_names_restart_servers() {
     let test_directory = TempDir::new().unwrap();
@@ -809,7 +882,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_names_the_command_end
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(format!(
-                "{expected_router_ending_step}; every session keeps running, and the next koshi \
+                "{expected_router_ending_step}; every session keeps running, and a session or the next koshi \
                  command starts a router"
             )),
             detail: Some("connection refused".to_string()),
@@ -832,7 +905,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_its_process_id_is_unk
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(
-                "end the koshi router process; every session keeps running, and the next koshi \
+                "end the koshi router process; every session keeps running, and a session or the next koshi \
                  command starts a router"
                     .to_string()
             ),
@@ -1620,7 +1693,7 @@ fn remote_listener_is_ok_with_no_router_and_warns_with_an_unanswered_router() {
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "no koshi is running, so nothing is listening".to_string(),
+            reason: "no router runs, so nothing is listening".to_string(),
             help: None,
             detail: None,
         }
@@ -1686,7 +1759,7 @@ fn remote_connections_is_ok_when_no_router_runs() {
         check_remote_connections(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "no koshi is running, so nothing from another machine is connected".to_string(),
+            reason: "no router runs, so nothing from another machine is connected".to_string(),
             help: None,
             detail: None,
         }
@@ -1916,6 +1989,8 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "remote listener",
             "remote connections",
             "uploads",
+            #[cfg(target_os = "linux")]
+            "session folder",
             "terminal focus",
         ]
     );
@@ -2394,6 +2469,40 @@ fn the_uploads_check_warns_when_the_uploads_folder_cannot_be_read() {
     );
 }
 
+/// The session folder check, with `fusermount3` on `PATH` at each file mode
+/// and with no such file.
+#[cfg(unix)]
+#[test]
+fn the_session_folder_check_names_the_package_of_a_missing_fusermount3() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_directory = TempDir::new().expect("make a temporary folder");
+    let doctor_context = build_doctor_context(root_directory.path());
+    let missing_tool_outcome = DoctorOutcome::build_warning_outcome(
+        "this machine has no fusermount3 that you can run, so koshi folder shows no folder"
+            .to_string(),
+        "install fuse3",
+    );
+    assert_eq!(check_session_folder(&doctor_context), missing_tool_outcome);
+
+    let mount_tool_path = root_directory.path().join("fusermount3");
+    std::fs::write(&mount_tool_path, "").expect("write the mount tool");
+    let set_file_mode = |file_mode: u32| {
+        std::fs::set_permissions(&mount_tool_path, std::fs::Permissions::from_mode(file_mode))
+            .expect("set the file mode");
+    };
+    set_file_mode(0o644);
+    assert_eq!(check_session_folder(&doctor_context), missing_tool_outcome);
+
+    set_file_mode(0o755);
+    assert_eq!(
+        check_session_folder(&doctor_context),
+        DoctorOutcome::build_success_outcome(
+            "fusermount3 is here, so koshi folder can show the folder of a server".to_string()
+        )
+    );
+}
+
 #[test]
 fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     let root_directory = TempDir::new().expect("make a temporary folder");
@@ -2488,6 +2597,7 @@ fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
     doctor_context.attached_clients = Some(AttachedClientCensus {
+        running_session_count: 2,
         session_clients: vec![
             (
                 "work".to_string(),
@@ -2538,6 +2648,7 @@ fn doctor_terminal_focus_counts_the_one_session_that_did_not_answer_with_no_help
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
     doctor_context.attached_clients = Some(AttachedClientCensus {
+        running_session_count: 2,
         session_clients: vec![(
             "work".to_string(),
             build_attached_client("alice", 0, TerminalFocus::Focused),
@@ -2564,6 +2675,7 @@ fn doctor_terminal_focus_counts_unanswered_sessions_and_unread_paths_in_one_warn
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
     doctor_context.attached_clients = Some(AttachedClientCensus {
+        running_session_count: 2,
         session_clients: Vec::new(),
         unasked_session_count: 2,
         unread_path_count: 3,
@@ -2597,7 +2709,7 @@ fn unchecked_client_clauses_name_one_unread_path_alone() {
 }
 
 #[test]
-fn doctor_terminal_focus_says_no_router_runs_when_none_answered() {
+fn doctor_terminal_focus_checks_no_client_with_no_home_directory() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let mut doctor_context = build_doctor_context(root_directory.path());
     doctor_context.attached_clients = None;
@@ -2605,7 +2717,7 @@ fn doctor_terminal_focus_says_no_router_runs_when_none_answered() {
     assert_eq!(
         check_terminal_focus(&doctor_context),
         vec![DoctorOutcome::build_success_outcome(
-            "no router runs; no client to check".to_string(),
+            "this machine reports no home directory, so there is no client to check".to_string(),
         )]
     );
 }

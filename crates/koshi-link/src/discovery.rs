@@ -208,6 +208,18 @@ impl Discovered {
         self.owner_user_id_by_session_id.get(&session_id).copied()
     }
 
+    /// How many of the sessions that answered belong to this user.
+    #[must_use]
+    pub fn count_own_sessions(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session_overview| {
+                self.find_owner_user_id(session_overview.session.session_id)
+                    .is_none()
+            })
+            .count()
+    }
+
     /// Whether every running session answered, and every listing read
     /// everything.
     #[must_use]
@@ -256,12 +268,26 @@ impl Discovered {
     }
 
     /// The failure for a `--session` no answering session matched: not
-    /// running when every session answered, otherwise a report that one
-    /// could not be asked.
+    /// running, with the names of the sessions that run, when every session
+    /// answered, otherwise a report that one could not be asked.
     pub fn build_missing_session_error(&self, session_name: &str) -> CliError {
         if self.is_complete() {
-            CliError::SessionNotFound {
-                session_name: session_name.to_string(),
+            let mut running_session_names: Vec<String> = self
+                .sessions
+                .iter()
+                .map(|session_overview| session_overview.session.session_name.clone())
+                .collect();
+            running_session_names.sort();
+            running_session_names.dedup();
+            if running_session_names.is_empty() {
+                CliError::SessionNotFound {
+                    session_name: session_name.to_string(),
+                }
+            } else {
+                CliError::UnknownSession {
+                    session_name: session_name.to_string(),
+                    running_session_names,
+                }
             }
         } else {
             self.build_unanswered_error(&format!(

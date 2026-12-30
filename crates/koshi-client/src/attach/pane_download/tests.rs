@@ -4,13 +4,14 @@
 
 use super::*;
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use koshi_core::ids::SessionId;
 use koshi_ipc::protocol::IpcRequest;
 
 use crate::attach::build_incoming_channel;
-use crate::attach::tests::{build_test_server_handle, build_test_uplink};
+use crate::attach::tests::{build_attempt_socket, build_test_server_handle, build_test_uplink};
 use crate::notification_center::tests::list_test_download_offer_ids;
 use crate::tests::build_test_client;
 
@@ -41,7 +42,8 @@ impl TestPaneDownload {
         let (request_sender, request_receiver) = mpsc::channel();
         let mut uplink = build_test_uplink(request_sender);
         let (incoming_sender, incoming_receiver) = build_incoming_channel();
-        uplink.session_name = "desk".to_string();
+        uplink.session_name = "work".to_string();
+        uplink.server_label = is_remote.then(|| "desk".to_string());
         uplink.pane_download = PaneDownload::from_remote_session(
             is_remote.then(|| RemoteSession {
                 saved_server_handle: build_test_server_handle("host:7654"),
@@ -72,6 +74,7 @@ impl TestPaneDownload {
                 download_subject: "report.pdf".to_string(),
                 total_byte_count: 2_400_000,
                 download_step: DownloadStep::Receiving,
+                transfer_stop: Arc::default(),
             },
         );
     }
@@ -695,4 +698,29 @@ fn the_download_question_names_the_folder_in_full_or_the_setting_when_none_is_kn
         "desk sends report.pdf (1.5 kB), and no download folder is known: set download-folder \
          in koshi.kdl"
     );
+}
+
+#[test]
+fn a_silent_link_ends_the_connection_of_a_running_download() {
+    let mut test_pane_download = TestPaneDownload::new(true);
+    test_pane_download.hold_receiving_offer();
+    let (attempt_socket, mut peer_socket) = build_attempt_socket();
+    test_pane_download
+        .uplink
+        .pane_download
+        .offered_download_by_id
+        .get(&test_download_id())
+        .expect("the offer is held")
+        .transfer_stop
+        .register_attempt_socket(attempt_socket.try_clone().expect("clone the socket"));
+
+    test_pane_download.uplink.end_silent_connections();
+
+    assert_eq!(
+        peer_socket
+            .read(&mut [0; 1])
+            .expect("the peer reads the end"),
+        0
+    );
+    assert!(test_pane_download.is_offer_held());
 }

@@ -9,8 +9,9 @@
 //!    request go on.
 //! 3. A request that asks waits for `Open`, `Always` or `Deny`. `Deny`
 //!    answers [`ViewerOpenRefusal::DeclinedByViewer`].
-//! 4. A request whose URLs name loopback ports waits for the forward worker to
-//!    forward each port at the same number. A port that cannot be forwarded
+//! 4. A request whose URLs name loopback ports that this terminal does not
+//!    forward yet waits for the forward worker to forward each one at the same
+//!    number. A port that cannot be forwarded
 //!    answers [`ViewerOpenRefusal::ForwardUnavailable`].
 //! 5. One of [`VIEWER_OPEN_WORKER_THREAD_COUNT`] workers opens the targets.
 //!
@@ -19,24 +20,29 @@
 //! permission. It asks a question only when the text that this terminal showed
 //! at the click does not name the file.
 //!
+//! A request whose program ends while it waits goes with its question, and
+//! nothing opens.
+//!
 //! A request that waits belongs to the connection it arrived on. A new
 //! connection drops every waiting request and its question: the session
 //! refused them when the old connection's client record went.
 //!
-//! Example: `xdg-open zoommtg://join?id=1` in a pane of `work` shows
-//! `work asks to open zoommtg://join?id=1` with ` Open`, ` Always` and
+//! Example: `xdg-open zoommtg://join?id=1` in a pane of `desk` shows
+//! `pane …a1b2 on desk asks to open zoommtg://join?id=1` with ` Open`, ` Always` and
 //! ` Deny`. `Always` adds `zoommtg` to `open-url-schemes` and opens the link.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
+use koshi_core::ids::PaneId;
 use koshi_core::notification::NotificationSeverity;
+use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::protocol::{
     IpcRequestKind, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
@@ -49,7 +55,10 @@ use super::pane_link_click::{
     post_clicked_file_failure, ClickedFile,
 };
 use super::{Home, Incoming, Uplink};
-use crate::viewer_opener::{build_viewer_open_plan, ViewerOpenPlan};
+use crate::viewer_opener::{
+    build_viewer_open_plan, ViewerOpenPlan, ViewerOpenSituation, UNASKED_OPEN_LIMIT,
+    UNASKED_OPEN_WINDOW_DURATION,
+};
 use crate::{Client, ViewerOpenAnswer};
 
 /// Opens the targets of one request on this terminal and returns the outcome:
@@ -181,7 +190,7 @@ struct WaitingViewerOpen {
     /// The request, as a worker takes it.
     viewer_open_job: ViewerOpenJob,
     /// The loopback ports forwarded before the request opens.
-    loopback_ports: Vec<u16>,
+    unforwarded_ports: Vec<u16>,
     /// What the request waits for.
     waiting_step: ViewerOpenWaitingStep,
 }
@@ -220,6 +229,9 @@ pub(super) struct ViewerOpenRequests {
     /// The number of accepted open requests, including those that ask, wait
     /// for forwards, queue, or open.
     active_open_count: Arc<AtomicUsize>,
+    /// When each of the newest [`UNASKED_OPEN_LIMIT`] targets went on to
+    /// open, oldest first.
+    recent_open_times: VecDeque<Instant>,
 }
 
 impl ViewerOpenRequests {
@@ -245,6 +257,29 @@ impl ViewerOpenRequests {
                 revision: 0,
             })),
             active_open_count: Arc::new(AtomicUsize::new(0)),
+            recent_open_times: VecDeque::new(),
+        }
+    }
+
+    /// The targets that went on to open less than
+    /// [`UNASKED_OPEN_WINDOW_DURATION`] before `now`, at most
+    /// [`UNASKED_OPEN_LIMIT`].
+    fn count_recent_opens(&self, now: Instant) -> usize {
+        self.recent_open_times
+            .iter()
+            .filter(|opened_at| {
+                now.saturating_duration_since(**opened_at) < UNASKED_OPEN_WINDOW_DURATION
+            })
+            .count()
+    }
+
+    /// Note that `target_count` targets went on to open at `now`.
+    fn note_recent_opens(&mut self, target_count: usize, now: Instant) {
+        for _ in 0..target_count.min(UNASKED_OPEN_LIMIT) {
+            if self.recent_open_times.len() == UNASKED_OPEN_LIMIT {
+                self.recent_open_times.pop_front();
+            }
+            self.recent_open_times.push_back(now);
         }
     }
 
@@ -301,8 +336,8 @@ impl ViewerOpenRequests {
     }
 
     /// Take the open request `open_on_viewer_request_id` of `targets` with
-    /// `options`, which arrived on the connection `connection_index` of the
-    /// attachment to `home`, as the module's steps 1 to 5 state. The request
+    /// `options` from a program in `pane_id`, which arrived on the connection
+    /// `connection_index` of the attachment to `home`, as the module's steps 1 to 5 state. The request
     /// takes one of [`VIEWER_OPEN_REQUEST_LIMIT`] shared slots and, when it
     /// asks, a question entry ([`Client::post_open_request_notification`]). A refused
     /// request answers [`ViewerOpenRefusal::OpenFailed`].
@@ -314,6 +349,7 @@ impl ViewerOpenRequests {
         home: &Home,
         connection_index: u64,
         open_on_viewer_request_id: u64,
+        pane_id: PaneId,
         targets: Vec<ViewerOpenTarget>,
         options: ViewerOpenOptions,
     ) {
@@ -331,12 +367,23 @@ impl ViewerOpenRequests {
             );
             return;
         }
-        let viewer_open_plan = match build_viewer_open_plan(
-            &uplink.session_name,
-            &targets,
-            &options,
-            &client.get_client_config().open_url_schemes,
-        ) {
+        let saved_server_handle = match home {
+            Home::Local { .. } => None,
+            Home::Remote {
+                saved_server_handle,
+            } => Some(saved_server_handle.clone()),
+        };
+        let server_reference = saved_server_handle
+            .as_ref()
+            .map(SavedServerHandle::refresh_server_reference);
+        let open_situation = ViewerOpenSituation {
+            pane_id,
+            server_reference: server_reference.as_deref(),
+            open_url_schemes: &client.get_client_config().open_url_schemes,
+            is_port_forwarded: &|port| uplink.is_port_forwarded(port),
+            recent_open_count: self.count_recent_opens(Instant::now()),
+        };
+        let viewer_open_plan = match build_viewer_open_plan(&open_situation, &targets, &options) {
             Ok(viewer_open_plan) => viewer_open_plan,
             Err(outcome) => {
                 uplink.send_request(IpcRequestKind::OpenOnViewerAnswer {
@@ -348,7 +395,7 @@ impl ViewerOpenRequests {
         };
         let ViewerOpenPlan {
             open_question,
-            loopback_ports,
+            unforwarded_ports,
         } = viewer_open_plan;
         let Some(active_open_slot) = ViewerOpenActiveSlot::try_acquire(&self.active_open_count)
         else {
@@ -376,18 +423,13 @@ impl ViewerOpenRequests {
             connection_index,
             targets,
             options,
-            saved_server_handle: match home {
-                Home::Local { .. } => None,
-                Home::Remote {
-                    saved_server_handle,
-                } => Some(saved_server_handle.clone()),
-            },
+            saved_server_handle,
             url_scheme_to_trust: None,
             access_ticket,
             active_open_slot,
         };
         let Some(open_question) = open_question else {
-            self.continue_open(uplink, viewer_open_job, loopback_ports);
+            self.continue_open(uplink, viewer_open_job, unforwarded_ports);
             return;
         };
         let is_question_posted = client.post_open_request_notification(
@@ -409,7 +451,7 @@ impl ViewerOpenRequests {
             open_on_viewer_request_id,
             WaitingViewerOpen {
                 viewer_open_job,
-                loopback_ports,
+                unforwarded_ports,
                 waiting_step: ViewerOpenWaitingStep::Asking {
                     trusted_url_scheme: open_question.trusted_url_scheme,
                 },
@@ -473,7 +515,7 @@ impl ViewerOpenRequests {
             self.continue_open(
                 uplink,
                 waiting_open.viewer_open_job,
-                waiting_open.loopback_ports,
+                waiting_open.unforwarded_ports,
             );
         }
     }
@@ -537,6 +579,41 @@ impl ViewerOpenRequests {
         self.queue_viewer_open_job(uplink, waiting_open.viewer_open_job);
     }
 
+    /// Drop the waiting request `open_on_viewer_request_id` and its question,
+    /// and send nothing: the program that made it ended. Nothing opens. A
+    /// request that does not wait changes nothing.
+    pub(super) fn withdraw_open_request(
+        &mut self,
+        client: &mut Client,
+        open_on_viewer_request_id: u64,
+    ) {
+        if self
+            .waiting_open_by_request_id
+            .remove(&open_on_viewer_request_id)
+            .is_some()
+        {
+            client.remove_open_request_notification(open_on_viewer_request_id);
+        }
+    }
+
+    /// Withdraw every request that `waiting_viewer_requests`, the requests
+    /// that wait in the session, does not name.
+    pub(super) fn withdraw_unlisted_open_requests(
+        &mut self,
+        client: &mut Client,
+        waiting_viewer_requests: &[ViewerRequest],
+    ) {
+        let held_request_ids: Vec<u64> = self.waiting_open_by_request_id.keys().copied().collect();
+        for open_on_viewer_request_id in held_request_ids {
+            let viewer_request = ViewerRequest::OpenOnViewer {
+                open_on_viewer_request_id,
+            };
+            if !waiting_viewer_requests.contains(&viewer_request) {
+                self.withdraw_open_request(client, open_on_viewer_request_id);
+            }
+        }
+    }
+
     /// Drop every waiting request, the question entry of each one that asks,
     /// the question about a clicked file, and every pending access ticket:
     /// their connection ended.
@@ -559,8 +636,9 @@ impl ViewerOpenRequests {
         }
     }
 
-    /// Forward `loopback_ports` first when there are any, then hand
-    /// `viewer_open_job` to an opener worker. A terminal with no server
+    /// Count the targets of `viewer_open_job` as opened now, forward
+    /// `unforwarded_ports` first when there are any, then hand the job to an
+    /// opener worker. A terminal with no server
     /// address, or whose forward worker cannot start, refuses the request
     /// with [`ViewerOpenRefusal::ForwardUnavailable`]. A request whose access
     /// ticket is no longer valid is refused with [`ViewerOpenRefusal::Denied`].
@@ -568,7 +646,7 @@ impl ViewerOpenRequests {
         &mut self,
         uplink: &mut Uplink,
         viewer_open_job: ViewerOpenJob,
-        loopback_ports: Vec<u16>,
+        unforwarded_ports: Vec<u16>,
     ) {
         if !viewer_open_job.access_ticket.is_valid() {
             send_viewer_open_refusal(
@@ -579,7 +657,8 @@ impl ViewerOpenRequests {
             );
             return;
         }
-        if loopback_ports.is_empty() {
+        self.note_recent_opens(viewer_open_job.targets.len(), Instant::now());
+        if unforwarded_ports.is_empty() {
             self.queue_viewer_open_job(uplink, viewer_open_job);
             return;
         }
@@ -603,14 +682,14 @@ impl ViewerOpenRequests {
         uplink.queue_forward_job(ForwardWorkerJob::StartOpenForwards {
             open_on_viewer_request_id,
             connection_index: viewer_open_job.connection_index,
-            ports: loopback_ports.clone(),
+            ports: unforwarded_ports.clone(),
             access_ticket: viewer_open_job.access_ticket.clone(),
         });
         self.waiting_open_by_request_id.insert(
             open_on_viewer_request_id,
             WaitingViewerOpen {
                 viewer_open_job,
-                loopback_ports,
+                unforwarded_ports,
                 waiting_step: ViewerOpenWaitingStep::Forwarding,
             },
         );

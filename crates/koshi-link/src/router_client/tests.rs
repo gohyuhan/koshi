@@ -280,8 +280,8 @@ fn a_follow_hands_over_every_change_until_the_router_hangs_up() {
     let router_thread = spawn_followed_router(
         runtime_directory.path(),
         vec![
-            RouterResult::SessionFolderChanged(build_test_folder_change("/a")),
-            RouterResult::SessionFolderChanged(build_test_folder_change("/b")),
+            RouterResult::SessionFolderChanged(Box::new(build_test_folder_change("/a"))),
+            RouterResult::SessionFolderChanged(Box::new(build_test_folder_change("/b"))),
         ],
         true,
     );
@@ -325,8 +325,8 @@ fn a_follow_puts_the_edits_sent_ahead_of_a_change_into_that_change_only() {
         vec![
             RouterResult::WaitingEditsPart(vec![build_test_waiting_edit(1)]),
             RouterResult::WaitingEditsPart(vec![build_test_waiting_edit(2)]),
-            RouterResult::SessionFolderChanged(whole_state.clone()),
-            RouterResult::SessionFolderChanged(whole_state.clone()),
+            RouterResult::SessionFolderChanged(Box::new(whole_state.clone())),
+            RouterResult::SessionFolderChanged(Box::new(whole_state.clone())),
         ],
         true,
     );
@@ -366,9 +366,9 @@ fn a_follow_ends_and_hangs_up_once_its_caller_takes_no_more_changes() {
     let runtime_directory = build_test_runtime_directory();
     let router_thread = spawn_followed_router(
         runtime_directory.path(),
-        vec![RouterResult::SessionFolderChanged(
+        vec![RouterResult::SessionFolderChanged(Box::new(
             build_test_folder_change("/a"),
-        )],
+        ))],
         false,
     );
 
@@ -423,9 +423,9 @@ fn a_closed_connection_ends_a_follow_that_waits_for_a_change() {
     let runtime_directory = build_test_runtime_directory();
     let router_thread = spawn_followed_router(
         runtime_directory.path(),
-        vec![RouterResult::SessionFolderChanged(
+        vec![RouterResult::SessionFolderChanged(Box::new(
             build_test_folder_change("/a"),
-        )],
+        ))],
         false,
     );
     let (closer_sender, closer_receiver) = std::sync::mpsc::channel();
@@ -781,7 +781,7 @@ fn a_refused_restart_reports_the_reason_the_router_gave() {
 /// A remote-status answer reporting `remote_connection_count`, with
 /// `0.0.0.0:7654` read from `/home/user/.config/koshi/koshi.kdl`, remote
 /// access on and listening, and a fixed fingerprint.
-fn build_remote_status_result(remote_connection_count: usize) -> RouterResult {
+fn build_remote_status_result(remote_connection_count: u32) -> RouterResult {
     RouterResult::RemoteStatus {
         remote_listen_address: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7654))),
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
@@ -1695,14 +1695,13 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
     let missing_program_path = program_directory.path().join("removed-koshi");
     let current_program_path = std::env::current_exe().expect("the test binary has a path");
     let this_version = env!("CARGO_PKG_VERSION");
-    let end_step = format_router_end_step(Some(std::process::id()));
     for (build_version, program_path, expected_hint) in [
         (
             "0.0.1",
             &other_program_path,
             format!(
                 "it runs koshi 0.0.1 from {}, a program file this koshi does not replace; use \
-                 that koshi for it, or {end_step}",
+                 that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1710,7 +1709,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &other_program_path,
             format!(
-                "it runs koshi {this_version} from {}; use that koshi for it, or {end_step}",
+                "it runs koshi {this_version} from {}; use that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1718,7 +1717,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &missing_program_path,
             format!(
-                "it runs koshi {this_version} from {}, which no longer exists; {end_step}",
+                "it runs koshi {this_version} from {}, which no longer exists; run: koshi restart-servers",
                 missing_program_path.display()
             ),
         ),
@@ -1764,7 +1763,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
 }
 
 #[test]
-fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_the_command_that_ends_it() {
+fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_restart_servers() {
     let runtime_directory = build_test_runtime_directory();
     let router_thread =
         spawn_fake_router(runtime_directory.path(), vec![build_unknown_kind_refusal()]);
@@ -1779,9 +1778,8 @@ fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_the_comm
             code: IpcErrorCode::UnsupportedKind,
             message: format!(
                 "{UNKNOWN_KIND_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot \
-                 restart into it; {}",
-                env!("CARGO_PKG_VERSION"),
-                format_router_end_step(Some(std::process::id()))
+                 restart into it; run: koshi restart-servers",
+                env!("CARGO_PKG_VERSION")
             ),
         })
     );
@@ -1820,14 +1818,14 @@ fn the_step_that_ends_a_router_names_a_command_that_ends_no_session() {
     assert_eq!(
         format_router_end_step(Some(5000)),
         format!(
-            "end the router with: {kill_command}; every session keeps running, and the next koshi \
-             command starts a router"
+            "end the router with: {kill_command}; every session keeps running, and a session or \
+             the next koshi command starts a router"
         )
     );
     assert_eq!(
         format_router_end_step(None),
-        "end the koshi router process; every session keeps running, and the next koshi command \
-         starts a router"
+        "end the koshi router process; every session keeps running, and a session or the next \
+         koshi command starts a router"
     );
 }
 

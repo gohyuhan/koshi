@@ -10,10 +10,11 @@ use tempfile::TempDir;
 use super::super::watch;
 use super::super::{create_call_server, serve_one_call, FileServiceCallServer};
 use super::*;
-use crate::file_service::tests::{connected_pair, path_names_of};
+use crate::file_service::tests::{connected_pair, path_names_of, read_answer_record};
+use crate::session_folder::write_log::compute_unix_nanoseconds;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceCall,
-    FileServiceRefusal, NotWritableReason,
+    write_file_service_record, FileServiceAnswer, FileServiceCall, FileServiceRefusal,
+    NotWritableReason,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
@@ -107,7 +108,7 @@ fn exchange_call_with_bytes(
             .expect("the range bytes write");
     }
     let _ = client_end.shutdown_write();
-    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    let answer = read_answer_record(&mut client_end).ok();
     server_thread.join().expect("the call thread ends");
     answer
 }
@@ -119,10 +120,11 @@ fn exchange_call(
     exchange_call_with_bytes(server, call, &[])
 }
 
-fn saved_answer(new_version: &str) -> Option<FileServiceAnswer> {
-    Some(FileServiceAnswer::Saved {
-        new_version: new_version.to_string(),
-    })
+/// The answer of a save after which the file `path_names` is as it is now.
+fn saved_answer(path_names: &[String]) -> Option<FileServiceAnswer> {
+    let (_, attributes) =
+        super::super::read_entry_attributes(path_names).expect("the attributes read");
+    Some(FileServiceAnswer::Saved { attributes })
 }
 
 fn refused_answer(refusal: FileServiceRefusal) -> Option<FileServiceAnswer> {
@@ -146,6 +148,7 @@ fn write_call(
                 byte_count: *byte_count,
             })
             .collect(),
+        entry_times: EntryTimes::default(),
     }
 }
 
@@ -162,6 +165,13 @@ fn version_of(path_names: &[String]) -> String {
         .file_version
 }
 
+fn identity_key_of(path_names: &[String]) -> String {
+    super::super::read_entry_attributes(path_names)
+        .expect("the attributes read")
+        .1
+        .entry_identity_key
+}
+
 #[test]
 fn a_write_saves_new_bytes_and_answers_the_new_version() {
     let test_server = create_write_test_server();
@@ -174,8 +184,7 @@ fn a_write_saves_new_bytes_and_answers_the_new_version() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -287,7 +296,7 @@ fn a_write_to_an_own_read_only_file_saves_the_bytes_and_keeps_the_file_read_only
         &write_call(&path_names, &base_version, 12, &[(0, 4), (10, 2)]),
         b"WXYZKL",
     );
-    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghijKL"
@@ -317,11 +326,7 @@ fn a_write_to_an_own_file_keeps_each_of_its_mode_bits() {
             &write_call(&path_names, &base_version, 10, &[(0, 4)]),
             b"WXYZ",
         );
-        assert_eq!(
-            answer,
-            saved_answer(&version_of(&path_names)),
-            "{unix_mode:o}"
-        );
+        assert_eq!(answer, saved_answer(&path_names), "{unix_mode:o}");
         let saved_mode = std::fs::metadata(&file_path)
             .expect("the metadata reads")
             .permissions()
@@ -412,7 +417,7 @@ fn a_failed_save_of_a_read_only_file_answers_its_new_version_and_the_next_save_a
         &write_call(&path_names, &undone_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    assert_eq!(second_answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(second_answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -469,7 +474,7 @@ fn two_saves_of_one_read_only_file_answer_saved_then_changed() {
     let (saved_writes, other_writes): (Vec<_>, Vec<_>) = write_threads
         .into_iter()
         .map(|write_thread| write_thread.join().expect("the write ends"))
-        .partition(|(answer, _)| *answer == saved_answer(&version_of(&path_names)));
+        .partition(|(answer, _)| *answer == saved_answer(&path_names));
     assert_eq!(saved_writes.len(), 1);
     assert_eq!(other_writes.len(), 1);
     assert_eq!(
@@ -506,8 +511,7 @@ fn a_save_keeps_the_file_identity_and_its_hard_links() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -542,8 +546,7 @@ fn a_write_in_a_read_only_folder_writes_in_place() {
     );
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))
         .expect("the folder mode restores");
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -562,8 +565,7 @@ fn two_writes_with_one_base_version_answer_saved_then_changed() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(first_answer, saved_answer(&expected_version));
+    assert_eq!(first_answer, saved_answer(&path_names));
     let second_answer = exchange_call_with_bytes(
         &test_server.server,
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
@@ -608,8 +610,7 @@ fn a_truncate_with_no_ranges_and_an_extend_with_a_gap_() {
         &write_call(&path_names, &base_version, 4, &[]),
         b"",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(std::fs::read(&file_path).expect("the file reads"), b"abcd");
     let extend_base = version_of(&path_names);
     let extend_answer = exchange_call_with_bytes(
@@ -617,8 +618,7 @@ fn a_truncate_with_no_ranges_and_an_extend_with_a_gap_() {
         &write_call(&path_names, &extend_base, 10, &[(8, 2)]),
         b"YZ",
     );
-    let expected_extend_version = version_of(&path_names);
-    assert_eq!(extend_answer, saved_answer(&expected_extend_version));
+    assert_eq!(extend_answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"abcd\0\0\0\0YZ"
@@ -714,8 +714,7 @@ fn a_saved_file_keeps_the_mode() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::metadata(&file_path)
             .expect("the metadata reads")
@@ -723,6 +722,20 @@ fn a_saved_file_keeps_the_mode() {
             & 0o7777,
         0o640
     );
+}
+
+/// The answer of a `CreateFolder` call that made `folder_path` on a server with
+/// no watches.
+fn unwatched_folder_answer(folder_path: &Path) -> Option<FileServiceAnswer> {
+    let (_, folder_attributes) =
+        super::super::read_entry_attributes(&path_names_of(folder_path, &[]))
+            .expect("the attributes read");
+    Some(FileServiceAnswer::FolderCreated {
+        folder: FolderWatchState {
+            folder_attributes,
+            change_watch_number: None,
+        },
+    })
 }
 
 fn attributes_answer(file_path: &Path) -> Option<FileServiceAnswer> {
@@ -758,7 +771,7 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
             unix_mode: 0o777,
         },
     );
-    assert_eq!(folder_answer, attributes_answer(&folder_path));
+    assert_eq!(folder_answer, unwatched_folder_answer(&folder_path));
     assert!(folder_path.is_dir());
 }
 
@@ -785,7 +798,7 @@ fn create_strips_special_permission_bits() {
             unix_mode: 0o1777,
         },
     );
-    assert_eq!(folder_answer, attributes_answer(&folder_path));
+    assert_eq!(folder_answer, unwatched_folder_answer(&folder_path));
     assert_eq!(
         std::fs::metadata(&file_path)
             .expect("the metadata reads")
@@ -919,7 +932,7 @@ fn delete_answers_deleted_and_a_non_empty_folder_answers_not_empty() {
         &test_server.server,
         &FileServiceCall::Delete {
             path_names: path_names.clone(),
-            deleted_version: version_of(&path_names),
+            deleted_version: Some(version_of(&path_names)),
         },
     );
     assert_eq!(answer, Some(FileServiceAnswer::Deleted));
@@ -932,7 +945,7 @@ fn delete_answers_deleted_and_a_non_empty_folder_answers_not_empty() {
         &test_server.server,
         &FileServiceCall::Delete {
             path_names: folder_names.clone(),
-            deleted_version: version_of(&folder_names),
+            deleted_version: Some(version_of(&folder_names)),
         },
     );
     assert_eq!(folder_answer, refused_answer(FileServiceRefusal::NotEmpty));
@@ -948,11 +961,69 @@ fn a_delete_with_the_wrong_version_answers_changed() {
         &test_server.server,
         &FileServiceCall::Delete {
             path_names: path_names.clone(),
-            deleted_version: "stale-version".to_string(),
+            deleted_version: Some("stale-version".to_string()),
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::Changed));
     assert!(file_path.exists());
+}
+
+#[test]
+fn a_delete_without_a_version_removes_an_empty_folder_and_refuses_a_file() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let folder_path = directory.path().join("folder");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    let file_path = make_file(directory.path(), "stood.txt", b"x");
+    let mut delete_answers = Vec::new();
+    for entry_path in [&folder_path, &file_path] {
+        delete_answers.push(exchange_call(
+            &test_server.server,
+            &FileServiceCall::Delete {
+                path_names: path_names_of(entry_path, &[]),
+                deleted_version: None,
+            },
+        ));
+    }
+    assert_eq!(
+        delete_answers,
+        [
+            Some(FileServiceAnswer::Deleted),
+            refused_answer(FileServiceRefusal::NotFolder)
+        ]
+    );
+    assert!(!folder_path.exists());
+    assert!(file_path.exists());
+}
+
+#[test]
+fn a_rename_takes_place_only_for_the_entry_that_its_identity_key_names() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let from_path = make_file(directory.path(), "from.txt", b"from");
+    let to_path = directory.path().join("to.txt");
+    let from_names = path_names_of(&from_path, &[]);
+    let mut to_names = path_names_of(directory.path(), &[]);
+    to_names.push("to.txt".to_string());
+    let rename_with_key = |identity_key: String| {
+        exchange_call(
+            &test_server.server,
+            &FileServiceCall::Rename {
+                from_path_names: from_names.clone(),
+                to_path_names: to_names.clone(),
+                replaced_version: None,
+                source_identity_key: Some(identity_key),
+            },
+        )
+    };
+    let identity_key = identity_key_of(&from_names);
+    assert_eq!(
+        rename_with_key("other-identity".to_string()),
+        refused_answer(FileServiceRefusal::Changed)
+    );
+    assert!(!to_path.exists());
+    assert_eq!(rename_with_key(identity_key), attributes_answer(&to_path));
+    assert!(!from_path.exists());
 }
 
 #[test]
@@ -969,6 +1040,7 @@ fn a_rename_collision_answers_exists_and_a_matching_replace_succeeds() {
             from_path_names: from_names.clone(),
             to_path_names: to_names.clone(),
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(collision_answer, refused_answer(FileServiceRefusal::Exists));
@@ -978,6 +1050,7 @@ fn a_rename_collision_answers_exists_and_a_matching_replace_succeeds() {
             from_path_names: from_names.clone(),
             to_path_names: to_names.clone(),
             replaced_version: Some("stale-version".to_string()),
+            source_identity_key: None,
         },
     );
     assert_eq!(mismatch_answer, refused_answer(FileServiceRefusal::Changed));
@@ -987,6 +1060,7 @@ fn a_rename_collision_answers_exists_and_a_matching_replace_succeeds() {
             from_path_names: from_names.clone(),
             to_path_names: to_names.clone(),
             replaced_version: Some(version_of(&to_names)),
+            source_identity_key: None,
         },
     );
     assert_eq!(replace_answer, attributes_answer(&to_path));
@@ -1018,32 +1092,65 @@ fn ask_for_mode(
 ) -> Option<FileServiceAnswer> {
     exchange_call(
         &test_server.server,
-        &FileServiceCall::SetUnixMode {
+        &FileServiceCall::SetAttributes {
             path_names: path_names_of(entry_path, &[]),
-            unix_mode,
+            unix_mode: Some(unix_mode),
+            entry_times: EntryTimes::default(),
         },
     )
 }
 
+fn ask_for_times(
+    test_server: &WriteTestServer,
+    entry_path: &Path,
+    entry_times: EntryTimes,
+) -> Option<FileServiceAnswer> {
+    exchange_call(
+        &test_server.server,
+        &FileServiceCall::SetAttributes {
+            path_names: path_names_of(entry_path, &[]),
+            unix_mode: None,
+            entry_times,
+        },
+    )
+}
+
+/// The access time and the modification time of `entry_path`, in nanoseconds
+/// since 1970. A link is not followed.
+fn read_entry_times(entry_path: &Path) -> (i64, i64) {
+    let metadata = std::fs::symlink_metadata(entry_path).expect("the metadata reads");
+    (
+        compute_unix_nanoseconds(metadata.accessed().expect("an access time")),
+        compute_unix_nanoseconds(metadata.modified().expect("a modification time")),
+    )
+}
+
+/// The entry times that hold the modification time `unix_nanoseconds` alone.
+fn modified_at(unix_nanoseconds: i64) -> EntryTimes {
+    EntryTimes {
+        accessed_time: None,
+        modified_time: Some(EntryTime::UnixNanoseconds(unix_nanoseconds)),
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn a_mode_change_keeps_the_execute_bits_that_the_viewer_does_not_see() {
+fn a_mode_change_gives_the_entry_exactly_the_asked_mode() {
     let test_server = create_write_test_server();
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "run.sh", b"exit 0");
     for (mode_before, requested_mode, mode_after) in [
         (0o644, 0o600, 0o600),
         (0o600, 0o644, 0o644),
-        (0o755, 0o644, 0o755),
-        (0o711, 0o600, 0o711),
-        (0o755, 0o600, 0o700),
-        (0o755, 0o444, 0o555),
+        (0o755, 0o644, 0o644),
+        (0o711, 0o600, 0o600),
+        (0o755, 0o444, 0o444),
         (0o644, 0o755, 0o755),
         (0o755, 0o000, 0o000),
     ] {
         set_mode(&file_path, mode_before);
         let answer = ask_for_mode(&test_server, &file_path, requested_mode);
-        let Some(FileServiceAnswer::UnixModeSet { attributes, .. }) = answer else {
+        let Some(FileServiceAnswer::AttributesSet { attributes, .. }) = answer else {
             panic!("{mode_before:o} with {requested_mode:o} answered {answer:?}");
         };
         assert_eq!(
@@ -1112,7 +1219,7 @@ fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_no
     std::thread::sleep(FILE_SYSTEM_CLOCK_TICK_WAIT);
     for (requested_mode, is_version_kept) in [(0o644, true), (0o600, false)] {
         let answer = ask_for_mode(&test_server, &file_path, requested_mode);
-        let Some(FileServiceAnswer::UnixModeSet {
+        let Some(FileServiceAnswer::AttributesSet {
             attributes,
             replaced_version,
         }) = answer
@@ -1122,6 +1229,139 @@ fn a_mode_change_names_the_version_it_replaced_and_a_mode_the_file_has_writes_no
         assert_eq!(replaced_version.as_ref(), Some(&first_version));
         assert_eq!(attributes.file_version, version_of(&path_names));
         assert_eq!(attributes.file_version == first_version, is_version_kept);
+    }
+}
+
+/// Give `entry_path` an access time and then several modification times, and
+/// check that it has exactly these times and stays the same entry.
+fn assert_takes_exact_times(test_server: &WriteTestServer, entry_path: &Path) {
+    let path_names = path_names_of(entry_path, &[]);
+    let accessed_time_unix_ns = 1_500_000_000_000_000_000;
+    ask_for_times(
+        test_server,
+        entry_path,
+        EntryTimes {
+            accessed_time: Some(EntryTime::UnixNanoseconds(accessed_time_unix_ns)),
+            modified_time: None,
+        },
+    );
+    for modified_time_unix_ns in [
+        -1_500_000_000,
+        0,
+        1_600_000_000_123_456_700,
+        2_208_988_800_000_000_000,
+    ] {
+        let version_before = version_of(&path_names);
+        let identity_key_before = identity_key_of(&path_names);
+        let answer = ask_for_times(test_server, entry_path, modified_at(modified_time_unix_ns));
+        let Some(FileServiceAnswer::AttributesSet {
+            attributes,
+            replaced_version,
+        }) = answer
+        else {
+            panic!("{modified_time_unix_ns} answered {answer:?}");
+        };
+        assert_eq!(attributes.modified_time_unix_ns, modified_time_unix_ns);
+        assert_eq!(attributes.file_version, version_of(&path_names));
+        assert_eq!(attributes.entry_identity_key, identity_key_before);
+        assert_eq!(replaced_version, Some(version_before));
+        assert_eq!(
+            read_entry_times(entry_path),
+            (accessed_time_unix_ns, modified_time_unix_ns)
+        );
+    }
+}
+
+#[test]
+fn a_time_change_gives_an_entry_exactly_the_asked_times() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    let folder_path = directory.path().join("folder");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    assert_takes_exact_times(&test_server, &folder_path);
+    assert_takes_exact_times(&test_server, &file_path);
+    assert_eq!(std::fs::read(&file_path).expect("the file reads"), b"a");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_time_change_of_a_link_leaves_the_times_of_its_target() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let target_path = make_file(directory.path(), "target.txt", b"target");
+    let link_path = directory.path().join("link");
+    std::os::unix::fs::symlink(&target_path, &link_path).expect("the link makes");
+    let target_times = read_entry_times(&target_path);
+    assert_takes_exact_times(&test_server, &link_path);
+    assert_eq!(read_entry_times(&target_path), target_times);
+}
+
+#[test]
+fn a_time_change_to_now_uses_the_clock_of_the_session_machine() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "a.txt", b"a");
+    ask_for_times(&test_server, &file_path, modified_at(0));
+    let clock_tick_ns = FILE_SYSTEM_CLOCK_TICK_WAIT.as_nanos() as i64;
+    let earliest_time = compute_unix_nanoseconds(std::time::SystemTime::now()) - clock_tick_ns;
+    ask_for_times(
+        &test_server,
+        &file_path,
+        EntryTimes {
+            accessed_time: None,
+            modified_time: Some(EntryTime::Now),
+        },
+    );
+    let latest_time = compute_unix_nanoseconds(std::time::SystemTime::now()) + clock_tick_ns;
+    let (_, modified_time_unix_ns) = read_entry_times(&file_path);
+    assert!((earliest_time..=latest_time).contains(&modified_time_unix_ns));
+}
+
+#[test]
+fn a_time_change_of_a_missing_name_answers_not_found() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    assert_eq!(
+        ask_for_times(
+            &test_server,
+            &directory.path().join("missing.txt"),
+            modified_at(0)
+        ),
+        refused_answer(FileServiceRefusal::NotFound)
+    );
+}
+
+#[test]
+fn a_save_gives_the_file_the_times_of_its_edit() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
+    let path_names = path_names_of(&file_path, &[]);
+    let identity_key = identity_key_of(&path_names);
+    let accessed_time_unix_ns = 1_500_000_000_000_000_000;
+    for (modified_time_unix_ns, written_bytes, saved_bytes) in [
+        (-1_500_000_000, b"WXYZ", b"WXYZefghij"),
+        (1_600_000_000_123_456_700, b"1234", b"1234efghij"),
+    ] {
+        let mut save_call = write_call(&path_names, &version_of(&path_names), 10, &[(0, 4)]);
+        if let FileServiceCall::WriteSessionFile { entry_times, .. } = &mut save_call {
+            *entry_times = EntryTimes {
+                accessed_time: Some(EntryTime::UnixNanoseconds(accessed_time_unix_ns)),
+                modified_time: Some(EntryTime::UnixNanoseconds(modified_time_unix_ns)),
+            };
+        }
+        let answer = exchange_call_with_bytes(&test_server.server, &save_call, written_bytes);
+        assert_eq!(
+            read_entry_times(&file_path),
+            (accessed_time_unix_ns, modified_time_unix_ns)
+        );
+        assert_eq!(answer, saved_answer(&path_names));
+        assert_eq!(identity_key_of(&path_names), identity_key);
+        assert_eq!(
+            std::fs::read(&file_path).expect("the file reads"),
+            saved_bytes
+        );
     }
 }
 
@@ -1140,7 +1380,8 @@ fn a_mode_change_to_the_mode_the_viewer_sees_keeps_the_mode_of_the_entry() {
     let mut entry_stat = make_entry_stat(&directory);
     for (entry_kind, unix_mode, account_unix_mode, requested_mode, changed_mode) in [
         (FileEntryKind::RegularFile, 0o644, 0o444, 0o444, 0o644),
-        (FileEntryKind::RegularFile, 0o755, 0o555, 0o444, 0o755),
+        (FileEntryKind::RegularFile, 0o755, 0o555, 0o555, 0o755),
+        (FileEntryKind::RegularFile, 0o755, 0o555, 0o444, 0o444),
         (FileEntryKind::RegularFile, 0o644, 0o444, 0o600, 0o600),
         (FileEntryKind::Directory, 0o755, 0o555, 0o555, 0o755),
         (FileEntryKind::Directory, 0o755, 0o555, 0o700, 0o700),
@@ -1270,7 +1511,7 @@ fn a_file_and_a_folder_that_their_owner_cannot_read_take_a_mode() {
         set_mode(entry_path, mode_before);
         let answer = ask_for_mode(&test_server, entry_path, requested_mode);
         assert!(
-            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            matches!(answer, Some(FileServiceAnswer::AttributesSet { .. })),
             "{mode_before:o} answered {answer:?}"
         );
         assert_eq!(read_unix_mode(entry_path), requested_mode);
@@ -1288,7 +1529,7 @@ fn a_mode_without_a_write_bit_makes_a_file_read_only_and_a_write_bit_ends_that()
     {
         let answer = ask_for_mode(&test_server, &file_path, requested_mode);
         assert!(
-            matches!(answer, Some(FileServiceAnswer::UnixModeSet { .. })),
+            matches!(answer, Some(FileServiceAnswer::AttributesSet { .. })),
             "{answer:?}"
         );
         let permissions = std::fs::metadata(&file_path)
@@ -1300,15 +1541,10 @@ fn a_mode_without_a_write_bit_makes_a_file_read_only_and_a_write_bit_ends_that()
 
 #[cfg(unix)]
 #[test]
-fn a_file_that_replaces_a_program_gets_its_execute_bits() {
+fn a_file_that_replaces_a_program_keeps_its_own_mode() {
     let test_server = create_write_test_server();
     let directory = TempDir::new().expect("the directory makes");
-    for (moved_mode, replaced_mode, mode_after) in [
-        (0o644, 0o755, 0o755),
-        (0o600, 0o755, 0o700),
-        (0o644, 0o644, 0o644),
-        (0o755, 0o644, 0o755),
-    ] {
+    for (moved_mode, replaced_mode) in [(0o644, 0o755), (0o600, 0o755), (0o755, 0o644)] {
         let from_path = make_file(directory.path(), "new.tmp", b"new");
         let to_path = make_file(directory.path(), "run.sh", b"old");
         set_mode(&from_path, moved_mode);
@@ -1320,12 +1556,13 @@ fn a_file_that_replaces_a_program_gets_its_execute_bits() {
                 from_path_names: path_names_of(&from_path, &[]),
                 to_path_names: to_names.clone(),
                 replaced_version: Some(version_of(&to_names)),
+                source_identity_key: None,
             },
         );
         assert_eq!(answer, attributes_answer(&to_path));
         assert_eq!(
             read_unix_mode(&to_path),
-            mode_after,
+            moved_mode,
             "{moved_mode:o} over {replaced_mode:o}"
         );
     }
@@ -1350,6 +1587,7 @@ fn a_rename_that_only_changes_case_succeeds() {
             from_path_names: from_names,
             to_path_names: to_names,
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(answer, attributes_answer(&to_path));
@@ -1519,6 +1757,7 @@ fn create_held_restore_fixture() -> HeldRestoreFixture {
                 }],
                 mode_change: None,
             },
+            SyncStrength::Durable,
         )
         .expect("the record writes");
     let replay_counts = write_journal.replay_write_journal();
@@ -1613,8 +1852,7 @@ fn a_failed_restore_holds_the_file_until_its_record_replays() {
         &write_call(&path_names, &restored_version, 10, &[(0, 4)]),
         b"QRST",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(second_answer, saved_answer(&expected_version));
+    assert_eq!(second_answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&fixture.file_path).expect("the file reads"),
         b"QRSTefghij"
@@ -1638,7 +1876,7 @@ fn a_second_record_for_the_same_file_does_not_replace_a_pending_restore() {
         &fixture.test_server.server,
         &FileServiceCall::Delete {
             path_names,
-            deleted_version: fixture.half_written_version,
+            deleted_version: Some(fixture.half_written_version),
         },
     );
     assert_eq!(
@@ -1665,6 +1903,7 @@ fn a_rename_refuses_a_pending_restore_at_either_name() {
             &FileServiceCall::Rename {
                 from_path_names: path_names_of(source_path, &[]),
                 replaced_version: Some(version_of(&destination_names)),
+                source_identity_key: None,
                 to_path_names: destination_names,
             },
         );
@@ -1687,7 +1926,7 @@ fn a_delete_of_a_held_file_answers_restore_pending() {
         &fixture.test_server.server,
         &FileServiceCall::Delete {
             path_names: path_names.clone(),
-            deleted_version: fixture.half_written_version.clone(),
+            deleted_version: Some(fixture.half_written_version.clone()),
         },
     );
     assert_eq!(
@@ -2017,6 +2256,8 @@ fn assert_close_keeps_the_saved_version(folder_path: &Path) {
             byte_count: 4,
         }],
         10,
+        EntryTimes::default(),
+        SyncStrength::Durable,
     )
     .expect("the ranges write");
     let saved_version = file_version_of_opened_file(&target_file).expect("the version reads");
@@ -2078,7 +2319,7 @@ fn virtual_disk_fat32_lists_saves_renames_and_deletes_and_refuses_a_case_only_re
         &write_call(&notes_names, &listed_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    assert_eq!(save_answer, saved_answer(&version_of(&notes_names)));
+    assert_eq!(save_answer, saved_answer(&notes_names));
     assert_eq!(
         std::fs::read(&notes_path).expect("the file reads"),
         b"WXYZefghij"
@@ -2090,6 +2331,7 @@ fn virtual_disk_fat32_lists_saves_renames_and_deletes_and_refuses_a_case_only_re
             from_path_names: path_names_of(&draft_path, &[]),
             to_path_names: path_names_of(&final_path, &[]),
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(rename_answer, attributes_answer(&final_path));
@@ -2100,6 +2342,7 @@ fn virtual_disk_fat32_lists_saves_renames_and_deletes_and_refuses_a_case_only_re
             from_path_names: path_names_of(&final_path, &[]),
             to_path_names: notes_names.clone(),
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(collision_answer, refused_answer(FileServiceRefusal::Exists));
@@ -2109,6 +2352,7 @@ fn virtual_disk_fat32_lists_saves_renames_and_deletes_and_refuses_a_case_only_re
             from_path_names: notes_names.clone(),
             to_path_names: path_names_of(&folder_path, &["NOTES.txt"]),
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(
@@ -2120,7 +2364,7 @@ fn virtual_disk_fat32_lists_saves_renames_and_deletes_and_refuses_a_case_only_re
         &test_server.server,
         &FileServiceCall::Delete {
             path_names: final_names.clone(),
-            deleted_version: version_of(&final_names),
+            deleted_version: Some(version_of(&final_names)),
         },
     );
     assert_eq!(delete_answer, Some(FileServiceAnswer::Deleted));
@@ -2204,8 +2448,7 @@ fn a_save_on_windows_keeps_the_identity_and_its_named_stream() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         find_entry_in_change_folder(&change_folder, &entry_name)
             .expect("the entry stats")
@@ -2261,8 +2504,7 @@ fn a_link_swapped_after_the_open_answers_changed_and_the_link_target_keeps_its_b
     std::os::unix::fs::symlink(&victim_path, &file_path).expect("the link takes the target place");
     drop(held_permit);
     let _ = client_end.shutdown_write();
-    let answer: FileServiceAnswer =
-        read_file_service_record(&mut client_end).expect("the answer reads");
+    let answer = read_answer_record(&mut client_end).expect("the answer reads");
     server_thread.join().expect("the call thread ends");
     assert_eq!(
         answer,
@@ -2329,8 +2571,7 @@ fn an_extended_attribute_survives_a_save() {
         &write_call(&path_names, &base_version, 10, &[(0, 4)]),
         b"WXYZ",
     );
-    let expected_version = version_of(&path_names);
-    assert_eq!(answer, saved_answer(&expected_version));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -2383,7 +2624,7 @@ fn a_path_with_a_parent_name_answers_invalid_name_and_changes_nothing() {
         &test_server.server,
         &FileServiceCall::Delete {
             path_names: parent_names.clone(),
-            deleted_version: version_of(&kept_names),
+            deleted_version: Some(version_of(&kept_names)),
         },
     );
     let rename_answer = exchange_call(
@@ -2392,6 +2633,7 @@ fn a_path_with_a_parent_name_answers_invalid_name_and_changes_nothing() {
             from_path_names: kept_names.clone(),
             to_path_names: parent_names,
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(
@@ -2443,7 +2685,7 @@ fn a_folder_with_write_and_search_but_no_read_permission_takes_a_create_and_a_sa
     std::fs::set_permissions(&folder_path, std::fs::Permissions::from_mode(0o755))
         .expect("the folder mode restores");
     assert_eq!(create_answer, attributes_answer(&created_path));
-    assert_eq!(save_answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(save_answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"
@@ -2496,8 +2738,14 @@ fn a_backup_holds_only_the_overwritten_old_bytes_and_puts_them_back() {
         .expect("the target opens");
     let staging_path = directory.path().join("notes.staging");
     std::fs::write(&staging_path, b"WX").expect("the staging file writes");
-    write_backup_into_staging_file(&mut target_file, &backed_up_ranges, &staging_path, 2)
-        .expect("the backup writes");
+    write_backup_into_staging_file(
+        &mut target_file,
+        &backed_up_ranges,
+        &staging_path,
+        2,
+        SyncStrength::Durable,
+    )
+    .expect("the backup writes");
     assert_eq!(
         std::fs::read(&staging_path).expect("the staging file reads"),
         b"WXefghghij"
@@ -2541,6 +2789,7 @@ fn create_staged_write<'call>(
             .sum(),
         old_file_length_bytes: 10,
         file_length_bytes: 10,
+        entry_times: EntryTimes::default(),
     }
 }
 
@@ -2643,6 +2892,7 @@ impl StagedCommitFixture {
             entry_stat: &self.entry_stat,
             base_version: &self.entry_stat.file_version,
             staged_write: &staged_write,
+            sync_strength: SyncStrength::Durable,
         });
     }
 }
@@ -2794,6 +3044,8 @@ fn a_rolled_back_commit_puts_the_old_bytes_back_and_answers_their_version() {
             &mut staging_file,
             staged_commit.staged_write.written_ranges,
             staged_commit.staged_write.file_length_bytes,
+            staged_commit.staged_write.entry_times,
+            staged_commit.sync_strength,
         )
         .expect("the ranges write");
         assert_eq!(
@@ -2898,7 +3150,7 @@ fn a_delete_whose_entry_changed_after_its_check_answers_changed_and_keeps_the_en
         delete_verified_entry(
             &change_target,
             &entry_stat.identity_key,
-            &entry_stat.file_version
+            Some(&entry_stat.file_version)
         ),
         Err(FileServiceRefusal::Changed)
     );
@@ -3127,6 +3379,7 @@ fn a_rename_onto_another_hard_link_of_the_same_file_answers_unsupported_and_keep
             from_path_names: path_names_of(&from_path, &[]),
             to_path_names: path_names_of(&to_path, &[]),
             replaced_version: None,
+            source_identity_key: None,
         },
     );
     assert_eq!(
@@ -3171,8 +3424,7 @@ fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_sav
         &write_call(&path_names, &base_version, 10, &[(4, 2)]),
         b"QR",
     );
-    let second_version = version_of(&path_names);
-    assert_eq!(second_answer, saved_answer(&second_version));
+    assert_eq!(second_answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"abcdQRghij"
@@ -3181,7 +3433,7 @@ fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_sav
         .write_all(b"YZ")
         .expect("the second half writes");
     let _ = first_client.shutdown_write();
-    let first_answer = read_file_service_record::<FileServiceAnswer>(&mut first_client).ok();
+    let first_answer = read_answer_record(&mut first_client).ok();
     first_server_thread
         .join()
         .expect("the first call thread ends");
@@ -3236,7 +3488,7 @@ fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_re
         &write_call(&path_names, "stale-base-version", 10, &[(0, 4)]),
     )
     .expect("the call record writes");
-    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    let answer = read_answer_record(&mut client_end).ok();
     assert_eq!(answer, refused_answer(FileServiceRefusal::Changed));
     served_receiver
         .recv_timeout(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_secs(10))
@@ -3256,7 +3508,7 @@ fn a_saved_write_leaves_no_staging_file_and_no_record() {
         &write_call(&path_names, &base_version, 12, &[(0, 4), (10, 2)]),
         b"WXYZKL",
     );
-    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghijKL"
@@ -3290,10 +3542,10 @@ fn range_bytes_that_come_later_than_the_call_record_limit_are_saved() {
         .write_all(b"WXYZ")
         .expect("the range bytes write");
     let _ = client_end.shutdown_write();
-    let answer = read_file_service_record::<FileServiceAnswer>(&mut client_end).ok();
+    let answer = read_answer_record(&mut client_end).ok();
     server_thread.join().expect("the call thread ends");
 
-    assert_eq!(answer, saved_answer(&version_of(&path_names)));
+    assert_eq!(answer, saved_answer(&path_names));
     assert_eq!(
         std::fs::read(&file_path).expect("the file reads"),
         b"WXYZefghij"

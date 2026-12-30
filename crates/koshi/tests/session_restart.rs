@@ -42,9 +42,10 @@ use koshi_core::process::SpawnSpec;
 use koshi_ipc::endpoint::{resolve_resume_file_path, EndpointFile};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::event::SessionEvent;
+use koshi_ipc::machine_uptime::MachineUptime;
 use koshi_ipc::protocol::{
-    ConnectionToken, IpcErrorCode, IpcErrorPayload, IpcRequest, IpcRequestKind, IpcResponse,
-    IpcResult, WireMouseAction,
+    ClientRequest, ConnectionToken, IpcErrorCode, IpcErrorPayload, IpcRequest, IpcRequestKind,
+    IpcResponse, IpcResult, WireMouseAction,
 };
 use koshi_ipc::router::{RouterResult, SessionSelector};
 use koshi_ipc::transport::{Connection, FrameWriter};
@@ -377,6 +378,7 @@ impl AttachedClientStream {
                 viewer_consent: koshi_ipc::protocol::ViewerConsent {
                     can_server_act_on_viewer: false,
                     should_auto_forward_ports: false,
+                    can_server_write_clipboard: true,
                     should_show_system_notifications: false,
                 },
             },
@@ -537,8 +539,9 @@ impl AttachedClientStream {
     /// Send one request up this client's own connection. The streaming half
     /// writes no response; the answer is whatever reaches the event stream.
     fn send_session_request(&self, request_id: u64, request_kind: IpcRequestKind) {
-        let ipc_request = IpcRequest {
+        let ipc_request = ClientRequest {
             request_id,
+            typed_at: MachineUptime::read(),
             request_kind,
         };
         self.request_writer
@@ -553,8 +556,9 @@ impl AttachedClientStream {
     /// while the session is replacing its image: it keeps sending until the
     /// socket under it goes.
     fn send_request_while_connection_open(&self, request_id: u64, request_kind: IpcRequestKind) {
-        let ipc_request = IpcRequest {
+        let ipc_request = ClientRequest {
             request_id,
+            typed_at: MachineUptime::read(),
             request_kind,
         };
         let _ = self
@@ -568,10 +572,17 @@ impl AttachedClientStream {
     /// hand back the first frame painted after the session answered the round.
     ///
     /// The session answers exactly one round per request, and the first frame
-    /// after that answer is the scrolled one.
-    fn scroll_pane_up(&self, pane_id: PaneId, scroll_line_count: usize) -> ReceivedPaintedFrame {
+    /// after that answer is the scrolled one. `scroll_request_id` is
+    /// higher than that of
+    /// every input this client sent before.
+    fn scroll_pane_up(
+        &self,
+        scroll_request_id: u64,
+        pane_id: PaneId,
+        scroll_line_count: usize,
+    ) -> ReceivedPaintedFrame {
         self.send_session_request(
-            11,
+            scroll_request_id,
             IpcRequestKind::Mouse(vec![WireMouseAction::Scroll {
                 pane_id,
                 is_scrolling_up: true,
@@ -581,7 +592,7 @@ impl AttachedClientStream {
         loop {
             match self.receive_next_event() {
                 Ok(SessionFrame::Event(SessionEvent::MouseAnswer { request_id, .. })) => {
-                    assert_eq!(request_id, 11);
+                    assert_eq!(request_id, scroll_request_id);
                     return self.receive_next_painted_frame();
                 }
                 Ok(_) => {}
@@ -855,14 +866,15 @@ fn a_restart_keeps_every_pane_its_child_its_screen_and_its_scrollback() {
     // The lines that scrolled off the top are still in scrollback: the view
     // moved to the oldest line it retains shows the first line each child ever
     // printed.
-    let left_scrollback_frame = attached_client_stream.scroll_pane_up(left_pane_id, usize::MAX);
+    let left_scrollback_frame = attached_client_stream.scroll_pane_up(11, left_pane_id, usize::MAX);
     assert_eq!(
         get_pane_rows(&left_scrollback_frame, left_pane_id)
             .first()
             .map(String::as_str),
         Some("left-1")
     );
-    let right_scrollback_frame = attached_client_stream.scroll_pane_up(right_pane_id, usize::MAX);
+    let right_scrollback_frame =
+        attached_client_stream.scroll_pane_up(12, right_pane_id, usize::MAX);
     assert_eq!(
         get_pane_rows(&right_scrollback_frame, right_pane_id)
             .first()

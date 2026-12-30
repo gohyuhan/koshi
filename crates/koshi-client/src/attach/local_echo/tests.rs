@@ -536,7 +536,10 @@ fn the_second_key_after_a_join_is_drawn_when_the_round_trip_answer_follows_the_f
     let drawn_characters =
         run_attachment_that_types_two_keys(LocalEchoMode::Auto, |request_id| Incoming::Frame {
             connection_index: INITIAL_CONNECTION_INDEX,
-            session_event_result: Ok(SessionEvent::RoundTripAnswer { request_id }),
+            session_event_result: Ok(SessionEvent::RoundTripAnswer {
+                request_id,
+                session_uptime: None,
+            }),
         });
 
     assert_eq!(drawn_characters, vec![(2, 'l'), (3, 's')]);
@@ -1386,12 +1389,18 @@ fn the_heartbeat_measures_while_no_measurement_waits() {
 }
 
 #[test]
-fn never_and_a_session_on_this_machine_keep_the_plain_ping() {
-    for (is_remote_session, local_echo_mode) in
-        [(true, LocalEchoMode::Never), (false, LocalEchoMode::Always)]
-    {
+fn only_a_session_on_another_machine_measures_the_round_trip_also_with_never() {
+    for local_echo_mode in [
+        LocalEchoMode::Never,
+        LocalEchoMode::Auto,
+        LocalEchoMode::Always,
+    ] {
         assert_eq!(
-            LocalEcho::new(is_remote_session, local_echo_mode).build_heartbeat_request(),
+            LocalEcho::new(true, local_echo_mode).build_heartbeat_request(),
+            IpcRequestKind::MeasureRoundTrip
+        );
+        assert_eq!(
+            LocalEcho::new(false, local_echo_mode).build_heartbeat_request(),
             IpcRequestKind::Ping
         );
     }

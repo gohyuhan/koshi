@@ -8,12 +8,15 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use koshi_daemon::session_folder::SessionFolderSignal;
 use koshi_daemon::session_folder::{SessionFolderError, ROOT_ENTRY_ID};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::file_service::FileEntryKind;
 use koshi_ipc::remote_tokens::TokenScope;
-use koshi_ipc::remote_wire::REMOTE_REFUSED;
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
+#[cfg(unix)]
+use koshi_ipc::session_folder::HiddenNames;
 
 use common::session_folder_desk::{
     lookup_subject_entry, make_subject_folder, path_names_of, sorted_entry_names,
@@ -232,7 +235,7 @@ fn router_gone_unheld_range_read_answers_unreachable_after_ten_seconds() {
 }
 
 #[test]
-fn router_gone_held_watched_attributes_are_not_served_as_current() {
+fn router_gone_held_attributes_answer_from_the_viewer() {
     let mut test_session = start_session_folder_test_session();
     let (subject_folder, _subject_name) = make_subject_folder(&test_session);
     write_file(&subject_folder.join("notes.txt"), b"hello notes");
@@ -245,22 +248,21 @@ fn router_gone_held_watched_attributes_are_not_served_as_current() {
         .lookup_entry(subject_entry_id, "notes.txt")
         .expect("the notes file looks up");
     test_session.end_router();
-    let wait_started = Instant::now();
-    loop {
-        let call_start = Instant::now();
-        let outcome = folder.read_entry_attributes(found_notes.entry_id);
-        if matches!(outcome, Err(SessionFolderError::Unreachable)) {
-            let elapsed = call_start.elapsed();
-            assert!(elapsed >= Duration::from_secs(10), "elapsed is {elapsed:?}");
-            assert!(elapsed < Duration::from_secs(13), "elapsed is {elapsed:?}");
-            break;
-        }
-        assert_eq!(outcome.unwrap(), found_notes.attributes);
-        assert!(
-            wait_started.elapsed() < Duration::from_secs(5),
-            "watch loss was never seen"
-        );
-    }
+    // The end of this call says that no connection stands.
+    let unheld_outcome = folder.lookup_entry(ROOT_ENTRY_ID, "anything.txt");
+    assert!(
+        matches!(unheld_outcome, Err(SessionFolderError::Unreachable)),
+        "{unheld_outcome:?}"
+    );
+    let call_start = Instant::now();
+    assert_eq!(
+        folder
+            .read_entry_attributes(found_notes.entry_id)
+            .expect("the held attributes answer"),
+        found_notes.attributes
+    );
+    let elapsed = call_start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "elapsed is {elapsed:?}");
     folder.close();
 }
 
@@ -292,7 +294,10 @@ fn revoked_grant_answers_grant_refused_without_another_dial() {
     let first_outcome = folder.lookup_entry(ROOT_ENTRY_ID, "unheld-name.txt");
     match first_outcome {
         Err(SessionFolderError::GrantRefused { message }) => {
-            assert_eq!(message, REMOTE_REFUSED);
+            assert!(
+                message.contains("the token expired, was revoked"),
+                "{message}"
+            );
         }
         other => panic!("the first outcome is {other:?}"),
     }
@@ -301,7 +306,10 @@ fn revoked_grant_answers_grant_refused_without_another_dial() {
     let second_elapsed = second_call_start.elapsed();
     match second_outcome {
         Err(SessionFolderError::GrantRefused { message }) => {
-            assert_eq!(message, REMOTE_REFUSED);
+            assert!(
+                message.contains("the token expired, was revoked"),
+                "{message}"
+            );
         }
         other => panic!("the second outcome is {other:?}"),
     }
@@ -461,5 +469,96 @@ fn unwatched_range_read_returns_only_the_new_version_across_cached_blocks() {
         )
         .expect("the second full read answers");
     assert_eq!(second_bytes, full_bytes);
+    folder.close();
+}
+
+/// Three names with a backslash stand in `proj` of the subject folder, and five
+/// in `more`.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_names_this_machine_cannot_show_is_named_once_to_an_attached_terminal() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _subject_name) = make_subject_folder(&test_session);
+    let further_folder_names: Vec<String> = (1..=19)
+        .map(|folder_number| format!("further-{folder_number}"))
+        .collect();
+    let counted_folder_names = [("proj", 3), ("more", 5)]
+        .into_iter()
+        .chain(further_folder_names.iter().map(|name| (name.as_str(), 1)));
+    for (folder_name, hidden_name_count) in counted_folder_names {
+        let folder_path = subject_folder.join(folder_name);
+        std::fs::create_dir(&folder_path).expect("the folder makes");
+        write_file(&folder_path.join("notes.txt"), b"hello notes");
+        for hidden_name_number in 1..=hidden_name_count {
+            write_file(
+                &folder_path.join(format!("a\\{hidden_name_number}")),
+                b"hidden",
+            );
+        }
+    }
+    let folder = test_session.open_session_folder();
+    let (signal_sender, signal_receiver) = std::sync::mpsc::channel();
+    folder.set_signal_listener(Arc::new(move |session_folder_signal| {
+        let _ = signal_sender.send(session_folder_signal);
+    }));
+    let subject_entry_id = lookup_subject_entry(&folder, &subject_folder);
+    let list_shown_names = |folder_name: &str| {
+        let folder_entry_id = folder
+            .lookup_entry(subject_entry_id, folder_name)
+            .expect("the folder looks up")
+            .entry_id;
+        sorted_entry_names(
+            &folder
+                .list_folder(folder_entry_id)
+                .expect("the folder lists"),
+        )
+    };
+    let list_hidden_names = || -> Vec<HiddenNames> {
+        signal_receiver
+            .try_iter()
+            .filter_map(|session_folder_signal| match session_folder_signal {
+                SessionFolderSignal::NamesHidden { hidden_names } => Some(hidden_names),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(list_shown_names("proj"), ["notes.txt"]);
+    assert_eq!(list_hidden_names(), []);
+
+    folder.set_attached_terminal_count(1, Instant::now());
+    for _ in 0..2 {
+        assert_eq!(list_shown_names("proj"), ["notes.txt"]);
+        assert_eq!(list_shown_names("more"), ["notes.txt"]);
+    }
+
+    let told_hidden_names = list_hidden_names();
+    assert_eq!(
+        told_hidden_names
+            .iter()
+            .map(|hidden_names| (
+                hidden_names.folder_path.clone(),
+                hidden_names.hidden_name_count,
+                hidden_names.first_hidden_names.len(),
+            ))
+            .collect::<Vec<_>>(),
+        [("proj", 3), ("more", 5)].map(|(folder_name, hidden_name_count)| (
+            format!(
+                "/{}",
+                path_names_of(&subject_folder.join(folder_name)).join("/")
+            ),
+            hidden_name_count,
+            3,
+        ))
+    );
+    let mut first_hidden_names = told_hidden_names[0].first_hidden_names.clone();
+    first_hidden_names.sort();
+    assert_eq!(first_hidden_names, ["a\\1", "a\\2", "a\\3"]);
+
+    for further_folder_name in &further_folder_names {
+        assert_eq!(list_shown_names(further_folder_name), ["notes.txt"]);
+    }
+    // The mount names 20 folders at most.
+    assert_eq!(list_hidden_names().len(), 18);
     folder.close();
 }

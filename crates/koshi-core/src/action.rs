@@ -386,6 +386,10 @@ pub enum ClientActionKind {
     /// Upload the image the clipboard of the viewer's machine holds, then
     /// paste its path on the session machine.
     UploadClipboardImage,
+    /// Send the Enter or the paste that the send-Enter question holds.
+    SendEnter,
+    /// Drop the Enter or the paste that the send-Enter question holds.
+    CancelEnter,
 }
 
 impl ClientActionKind {
@@ -412,14 +416,18 @@ impl ClientActionKind {
         )
     }
 
-    /// Whether this action answers the question of any kind the selected
-    /// notification card asks: `AcceptSelectedQuestion` and
-    /// `DeclineSelectedQuestion`.
+    /// Whether this action answers a question of any kind that koshi asks the
+    /// person: `AcceptSelectedQuestion` and `DeclineSelectedQuestion` for the
+    /// selected notification card, and `SendEnter` and `CancelEnter` for the
+    /// send-Enter question.
     #[must_use]
     pub fn is_question_answer_action(self) -> bool {
         matches!(
             self,
-            Self::AcceptSelectedQuestion | Self::DeclineSelectedQuestion
+            Self::AcceptSelectedQuestion
+                | Self::DeclineSelectedQuestion
+                | Self::SendEnter
+                | Self::CancelEnter
         )
     }
 }
@@ -1095,6 +1103,22 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::UploadClipboardImage),
         ),
         build_core_action_seed(
+            "send-enter",
+            "Send Enter",
+            "Send the Enter or the paste that the send-Enter question holds",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::SendEnter),
+        ),
+        build_core_action_seed(
+            "cancel-enter",
+            "Cancel Enter",
+            "Drop the Enter or the paste that the send-Enter question holds",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::CancelEnter),
+        ),
+        build_core_action_seed(
             "toggle-keybinding-hint-popup",
             "Toggle Keybinding Hint Popup",
             "Open the popup that lists every keybinding of this client, its current keys first, or close it when it is open",
@@ -1554,7 +1578,8 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             | "close-keybinding-hint-popup"
             | "upload-pasted-files"
             | "paste-pasted-text"
-            | "stop-file-upload" => HintTier::Essential,
+            | "stop-file-upload"
+            | "send-enter" => HintTier::Essential,
             _ if action_name.starts_with("confirm-") || action_name.starts_with("cancel-") => {
                 HintTier::Essential
             }

@@ -194,6 +194,62 @@ pub struct SessionOverview {
     pub clients: Vec<ClientDiscovery>,
 }
 
+/// Which koshi server one [`ServerVersionRow`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerKind {
+    /// The one router this machine runs.
+    Router,
+    /// One session's own server.
+    Session,
+}
+
+/// What asking one koshi server for its build produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerBuild {
+    /// The server answered and named this build.
+    Running {
+        /// The build it named, e.g. `0.2.0`.
+        version: String,
+    },
+    /// The server answered and is too old to name its build.
+    Unnamed,
+    /// Nothing is listening there.
+    NotRunning,
+    /// The server could not be asked.
+    Unreachable {
+        /// What went wrong, as the caller would have been told.
+        detail: String,
+    },
+}
+
+/// One `server-version` row: a koshi server, and what asking it produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerVersionRow {
+    /// Which server this row is about.
+    pub server_kind: ServerKind,
+    /// The session this row is about; absent on the router's row.
+    pub session_id: Option<SessionId>,
+    /// What asking it produced.
+    pub build: ServerBuild,
+}
+
+/// What `koshi server-version` gathered: one row per koshi server asked, and
+/// what was not asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerVersionReport {
+    /// The router's row first, then one row per session, in session id order.
+    pub server_version_rows: Vec<ServerVersionRow>,
+    /// How many sessions the shared directory holds past the listing limit.
+    /// They earn no row.
+    pub unlisted_session_count: usize,
+    /// How many paths the listings of sessions could not read. The sessions
+    /// under each one earn no row.
+    pub unread_path_count: usize,
+    /// One line for each server that did not answer and each part of the
+    /// listing that was not asked: `the router did not answer: …`.
+    pub gap_notes: Vec<String>,
+}
+
 /// Serializes `None` as none and `Some(working_directory_path)` as the path's lossy UTF-8
 /// string: bytes that are not valid UTF-8 become U+FFFD.
 fn serialize_path_lossy<S>(

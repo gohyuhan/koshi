@@ -79,8 +79,13 @@
 //! names → `resolve_session_selector`, which must name a session of this
 //! user's → `is_allowed_for_session` → open.
 //!
-//! This listener carries the three remote frames and then one session server's
-//! own bytes. No path from it reaches the router's control plane, so
+//! A [`Request`](koshi_ipc::remote_wire::RemoteClientFrame::Request) runs on the
+//! connection's own thread, over the sessions the admitted scope covers, and its
+//! answer names no other session. A restart of the router that is due waits
+//! until the request ends.
+//!
+//! This listener carries the remote frames and then one session server's own
+//! bytes. No path from it reaches the router's control plane, so
 //! `koshi invite` is unreachable over a remote connection. A client counts as
 //! remote when this listener accepted it: the router marks the Hello it sends
 //! the session server on that client's behalf, and puts the identity of the
@@ -119,10 +124,11 @@ use koshi_ipc::remote_invites::{CollectRefusal, InviteRedeemRequest, InviteRefus
 use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
-    format_version_refusal, ForwardCredential, ForwardReturn, RemoteClientFrame, RemoteServerFrame,
-    RemoteSessionRow, CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
-    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
-    RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    format_version_refusal, AccessTerm, ForwardCredential, ForwardReturn, RemoteClientFrame,
+    RemoteServerFrame, RemoteSessionListing, CONNECTION_LIMIT_MESSAGE,
+    CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
+    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
     SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
@@ -136,6 +142,7 @@ use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_runtime::executable_watch::ExecutableWatch;
 
 use crate::file_service::write::CommitPermit;
+use crate::remote_request::{run_remote_request, RemoteRequestCaller};
 use crate::router::{check_router_executable_file, RouterEvent};
 use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id};
 
@@ -186,7 +193,7 @@ pub(crate) enum AdmissionAsk {
         /// How far the admitting grant reaches.
         scope: TokenScope,
         /// Where the answer goes.
-        response_sender: Sender<Vec<RemoteSessionRow>>,
+        response_sender: Sender<RemoteSessionListing>,
     },
     /// Which session a selector names, when this connection still stands and
     /// the admitted scope covers it. A located session registers the
@@ -207,6 +214,14 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes: how to open the session, or why the frame
         /// is refused.
         response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
+    },
+    /// Start one [`RemoteClientFrame::Request`] of an admitted connection.
+    StartRequest {
+        /// The number this connection is registered under.
+        remote_connection_id: u64,
+        /// Where the answer goes: what the request needs to run, or why it is
+        /// refused.
+        response_sender: Sender<Result<RemoteRequestAdmission, LocateRefusal>>,
     },
     /// What a presented transfer ticket reaches. A ticket of a live attach
     /// registers this connection with the router as a transfer connection of
@@ -358,6 +373,16 @@ pub(crate) struct RemoteSessionOpening {
     pub(crate) transfer_place_wait: Option<Receiver<()>>,
 }
 
+/// What one [`RemoteClientFrame::Request`] needs to run.
+pub(crate) struct RemoteRequestAdmission {
+    /// The directory that holds the endpoint files of this user's sessions.
+    pub(crate) runtime_directory: PathBuf,
+    /// The caller, as the session-plane Hello names it.
+    pub(crate) remote_caller: RemoteCaller,
+    /// Keeps a due restart of the router waiting until it drops.
+    pub(crate) _restart_hold: CommitPermit,
+}
+
 /// What a presented transfer ticket reached.
 #[derive(Debug)]
 pub(crate) struct TransferAdmission {
@@ -365,6 +390,9 @@ pub(crate) struct TransferAdmission {
     pub(crate) remote_connection_id: u64,
     /// How to open the session of the attach that minted the ticket.
     pub(crate) remote_session_opening: RemoteSessionOpening,
+    /// How long the grant of that attach still works, or `None` for a grant
+    /// with no end.
+    pub(crate) access_term: Option<AccessTerm>,
     /// The `link_timeout_ms` of the attach that minted the ticket.
     pub(crate) link_timeout_ms: Option<u32>,
 }
@@ -441,15 +469,18 @@ impl AdmissionRefusal {
     }
 }
 
-/// Why the dispatcher refused a remote attach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the dispatcher refused a remote attach or a remote request.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocateRefusal {
-    /// The connection was dropped by a revoke, the selector names no session
-    /// of this user's, or the scope does not cover that session. The caller
-    /// gets [`REMOTE_REFUSED`].
-    NotReached,
-    /// The router has decided to restart into a new build and attaches
-    /// nothing until it has. The caller gets
+    /// A revoke dropped the connection. The caller gets [`REMOTE_REFUSED`].
+    ConnectionDropped,
+    /// The selector names no session of this user's, or the scope does not
+    /// cover that session. The caller gets a
+    /// [`RemoteServerFrame::SessionNotReached`] with the sessions its scope
+    /// covers.
+    SessionNotReached(RemoteSessionListing),
+    /// The router has decided to restart into a new build, and it attaches
+    /// nothing and runs no request until it has. The caller gets
     /// [`ROUTER_RESTARTING_MESSAGE`].
     RouterRestarting,
 }
@@ -466,6 +497,9 @@ pub(crate) struct RemoteConnectionAdmission {
     /// The number this connection is registered under, named again when it
     /// attaches and when it ends.
     pub remote_connection_id: u64,
+    /// How long the grant behind that secret still works, or `None` for a
+    /// grant with no end.
+    pub access_term: Option<AccessTerm>,
 }
 
 /// What a TLS port presents to the clients that connect to it.
@@ -1335,6 +1369,7 @@ fn serve_remote_connection(
         &mut writer,
         &RemoteServerFrame::Welcome {
             remote_protocol_version: agreed_remote_protocol_version,
+            access_term: admitted_connection.access_term,
         },
     )
     .is_err()
@@ -1448,6 +1483,7 @@ fn serve_transfer_hello(
     let TransferAdmission {
         remote_connection_id,
         remote_session_opening,
+        access_term,
         link_timeout_ms,
     } = transfer_admission;
     let RemoteSessionOpening {
@@ -1467,6 +1503,7 @@ fn serve_transfer_hello(
             &mut writer,
             &RemoteServerFrame::Welcome {
                 remote_protocol_version: agreed_remote_protocol_version,
+                access_term,
             },
         )
         .is_err()
@@ -2309,7 +2346,7 @@ fn process_admitted_remote_frames(
         let (session_selector, link_timeout_ms, locate_purpose) = match remote_client_frame {
             RemoteClientFrame::List => {
                 let admitted_token_scope = admitted_connection.scope.clone();
-                let Some(remote_session_rows) =
+                let Some(remote_session_listing) =
                     ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
                         AdmissionAsk::ListRows {
                             scope: admitted_token_scope,
@@ -2319,14 +2356,39 @@ fn process_admitted_remote_frames(
                 else {
                     return AdmittedFramesEnd::Ended;
                 };
-                if send_remote_frame(
-                    writer,
-                    &RemoteServerFrame::Sessions {
-                        session_rows: remote_session_rows,
-                    },
-                )
-                .is_err()
+                if send_remote_frame(writer, &RemoteServerFrame::Sessions(remote_session_listing))
+                    .is_err()
                 {
+                    return AdmittedFramesEnd::Ended;
+                }
+                continue;
+            }
+            RemoteClientFrame::Request(remote_request) => {
+                let remote_connection_id = admitted_connection.remote_connection_id;
+                let Some(request_admission) =
+                    ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+                        AdmissionAsk::StartRequest {
+                            remote_connection_id,
+                            response_sender,
+                        }
+                    })
+                else {
+                    return AdmittedFramesEnd::Ended;
+                };
+                let request_admission = match request_admission {
+                    Ok(request_admission) => request_admission,
+                    Err(locate_refusal) => {
+                        send_locate_refusal(writer, locate_refusal);
+                        return AdmittedFramesEnd::Refused;
+                    }
+                };
+                let request_caller = RemoteRequestCaller {
+                    runtime_directory: &request_admission.runtime_directory,
+                    token_scope: &admitted_connection.scope,
+                    remote_caller: &request_admission.remote_caller,
+                };
+                let request_answer = run_remote_request(&request_caller, *remote_request);
+                if send_remote_frame(writer, &request_answer).is_err() {
                     return AdmittedFramesEnd::Ended;
                 }
                 continue;
@@ -2381,20 +2443,34 @@ fn process_admitted_remote_frames(
             Ok(remote_session_opening) => {
                 AdmittedFramesEnd::SessionReached(remote_session_opening, link_timeout_ms)
             }
-            Err(LocateRefusal::NotReached) => {
-                send_refusal(writer);
-                AdmittedFramesEnd::Refused
-            }
-            Err(LocateRefusal::RouterRestarting) => {
-                send_refusal_message(
-                    writer,
-                    ROUTER_RESTARTING_MESSAGE,
-                    None,
-                    Instant::now() + REFUSAL_WINDOW_DURATION,
-                );
+            Err(locate_refusal) => {
+                send_locate_refusal(writer, locate_refusal);
                 AdmittedFramesEnd::Refused
             }
         };
+    }
+}
+
+/// Write the frame of `locate_refusal`: a `Refused` with [`REMOTE_REFUSED`]
+/// for [`LocateRefusal::ConnectionDropped`], a `SessionNotReached` for
+/// [`LocateRefusal::SessionNotReached`], and a `Refused` with
+/// [`ROUTER_RESTARTING_MESSAGE`] for [`LocateRefusal::RouterRestarting`].
+fn send_locate_refusal(writer: &mut (impl Write + Deadlined), locate_refusal: LocateRefusal) {
+    match locate_refusal {
+        LocateRefusal::ConnectionDropped => send_refusal(writer),
+        LocateRefusal::SessionNotReached(remote_session_listing) => {
+            writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
+            let _ = send_remote_frame(
+                writer,
+                &RemoteServerFrame::SessionNotReached(remote_session_listing),
+            );
+        }
+        LocateRefusal::RouterRestarting => send_refusal_message(
+            writer,
+            ROUTER_RESTARTING_MESSAGE,
+            None,
+            Instant::now() + REFUSAL_WINDOW_DURATION,
+        ),
     }
 }
 
@@ -2403,7 +2479,6 @@ fn process_admitted_remote_frames(
 /// caller's own version range in `session_protocol_versions` as
 /// `(minimum, maximum)`, and `remote_caller`.
 ///
-/// This is the only place a `remote_caller` is set.
 fn build_bridged_hello(
     connection_token: ConnectionToken,
     session_protocol_versions: (u32, u32),

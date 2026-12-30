@@ -48,7 +48,6 @@ use koshi_core::geometry::{Direction, Point, Rect, Size};
 use koshi_core::ids::{PaneId, TabId};
 use ratatui::layout::Rect as RatatuiRect;
 
-use crate::file_upload_card::{find_file_upload_card_layout, FileUploadCardButton};
 use crate::floating_chrome::{
     compute_floating_content_rect, compute_floating_pane_layout_origin,
     compute_floating_pane_strip, compute_floating_titlebar,
@@ -61,6 +60,7 @@ use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout, QuestionAnswer,
 };
+use crate::prompt_card::{find_prompt_card_layout, PromptCardButton};
 use crate::render::{
     compute_content_rect, compute_pane_area, find_region_area, is_placement_handle_shown,
     solve_tabline_layout, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
@@ -179,14 +179,14 @@ pub enum HitRegion {
     KeybindingHintPopupClose,
     /// A cell of the viewer's open keybinding hint popup off its close button.
     KeybindingHintPopup,
-    /// A button of the viewer's file upload card; clicking it runs the card
+    /// A button of the viewer's prompt card; clicking it runs the card
     /// action the button names.
-    FileUploadCardButton {
+    PromptCardButton {
         /// The button that was hit.
-        card_button: FileUploadCardButton,
+        card_button: PromptCardButton,
     },
-    /// A cell of the viewer's file upload card off its buttons.
-    FileUploadCard,
+    /// A cell of the viewer's prompt card off its buttons.
+    PromptCard,
     /// The close control ` ✕ ` on the top border of the viewer's toast;
     /// clicking it slides the toast out.
     NotificationToastClose,
@@ -223,8 +223,8 @@ pub enum HitRegion {
 /// Reads the frame in the renderer's own paint order so chrome wins over the
 /// pane content beneath it: the viewer's open keybinding hint popup
 /// ([`find_keybinding_hint_popup_layout`]) is tested first, then the committed
-/// tabline and statusline regions, then the viewer's file upload card
-/// ([`find_file_upload_card_layout`]), then the controls and the rest of the
+/// tabline and statusline regions, then the viewer's prompt card
+/// ([`find_prompt_card_layout`]), then the controls and the rest of the
 /// viewer's toast ([`find_drawn_notification_toast_layout`]), then the
 /// viewer's open
 /// floating pane tray ([`find_drawn_floating_pane_tray_layout`]), then the
@@ -288,15 +288,15 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
         }
     }
 
-    // The file upload card draws over the toast and the panes.
-    if let Some(file_upload_card) = frame_layout.viewer_chrome.file_upload_card {
+    // The prompt card draws over the toast and the panes.
+    if let Some(prompt_card) = frame_layout.viewer_chrome.prompt_card {
         let frame_pane_area = compute_frame_pane_area(frame_layout.clone(), viewport_area);
-        if let Some(card_layout) = find_file_upload_card_layout(file_upload_card, frame_pane_area) {
+        if let Some(card_layout) = find_prompt_card_layout(prompt_card, frame_pane_area) {
             if let Some(card_button) = card_layout.find_button_at(screen_point) {
-                return HitRegion::FileUploadCardButton { card_button };
+                return HitRegion::PromptCardButton { card_button };
             }
             if card_layout.card_rect.is_point_inside(screen_point) {
-                return HitRegion::FileUploadCard;
+                return HitRegion::PromptCard;
             }
         }
     }

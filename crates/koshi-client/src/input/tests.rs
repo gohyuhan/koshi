@@ -2303,15 +2303,16 @@ pub(crate) fn find_submitted_command(
         PlacementInputAction::FocusPane { .. }
         | PlacementInputAction::ConfirmPlacement { .. }
         | PlacementInputAction::FileUpload { .. }
+        | PlacementInputAction::AnswerSendEnterQuestion { .. }
         | PlacementInputAction::Consumed => None,
     }
 }
 
-/// The `FocusPane` that `client`'s key binding sends for `pane_id`.
-fn build_focus_pane_key_command(client: &Client, pane_id: PaneId) -> Command {
+/// The `FocusPane` that a key binding sends for `pane_id`.
+fn build_focus_pane_key_command(pane_id: PaneId) -> Command {
     Command::FocusPane(FocusPaneArgs {
         focus_target: FocusTarget::Pane(pane_id),
-        client_id: Some(client.get_client_id()),
+        client_id: None,
     })
 }
 
@@ -2511,7 +2512,7 @@ fn the_move_choosers_enter_moves_the_focused_pane_by_its_kind() {
     );
     assert_eq!(
         find_submitted_command(placement_input_action),
-        Some(build_focus_pane_key_command(&client, floating_slot_pane_id))
+        Some(build_focus_pane_key_command(floating_slot_pane_id))
     );
     assert_eq!(
         client.pane_move_mode,
@@ -2674,7 +2675,7 @@ fn begin_floating_pane_move_selects_the_focused_floating_pane() {
 
     assert_eq!(
         find_submitted_command(placement_input_action),
-        Some(build_focus_pane_key_command(&client, floating_slot_pane_id)),
+        Some(build_focus_pane_key_command(floating_slot_pane_id)),
         "the mode focuses the pane the frame focuses too"
     );
     assert_eq!(
@@ -2708,10 +2709,7 @@ fn begin_floating_pane_move_selects_the_front_floating_pane_and_focuses_it() {
 
     assert_eq!(
         find_submitted_command(placement_input_action),
-        Some(build_focus_pane_key_command(
-            &client,
-            front_floating_slot_pane_id
-        ))
+        Some(build_focus_pane_key_command(front_floating_slot_pane_id))
     );
     assert_eq!(
         find_selected_floating_pane_id(&client),
@@ -2736,10 +2734,7 @@ fn begin_floating_pane_move_passes_over_pinned_floating_panes() {
 
     assert_eq!(
         find_submitted_command(placement_input_action),
-        Some(build_focus_pane_key_command(
-            &client,
-            middle_floating_slot_pane_id
-        ))
+        Some(build_focus_pane_key_command(middle_floating_slot_pane_id))
     );
     assert_eq!(
         find_selected_floating_pane_id(&client),
@@ -3468,7 +3463,7 @@ fn tab_and_shift_tab_cycle_the_floating_panes_in_the_order_they_were_created() {
         );
         assert_eq!(
             find_submitted_command(placement_input_action),
-            Some(build_focus_pane_key_command(&client, expected_pane_id))
+            Some(build_focus_pane_key_command(expected_pane_id))
         );
         assert_eq!(
             find_selected_floating_pane_id(&client),
@@ -3480,10 +3475,7 @@ fn tab_and_shift_tab_cycle_the_floating_panes_in_the_order_they_were_created() {
         client.apply_client_action(ClientActionKind::SelectNextFloatingPane, Some(&mouse_frame));
     assert_eq!(
         find_submitted_command(placement_input_action),
-        Some(build_focus_pane_key_command(
-            &client,
-            first_floating_slot_pane_id
-        ))
+        Some(build_focus_pane_key_command(first_floating_slot_pane_id))
     );
     assert_eq!(
         find_selected_floating_pane_id(&client),
@@ -3518,7 +3510,7 @@ fn a_new_selection_focuses_its_pane_also_when_the_painted_frame_focuses_it() {
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
         assert_eq!(
             find_submitted_command(placement_input_action),
-            Some(build_focus_pane_key_command(&client, expected_pane_id)),
+            Some(build_focus_pane_key_command(expected_pane_id)),
             "{client_action_kind:?}"
         );
         assert_eq!(

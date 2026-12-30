@@ -14,7 +14,13 @@
 
 use std::io::Cursor;
 
-use koshi_core::ids::SessionId;
+use koshi_core::action::ActionReference;
+use koshi_core::command::{CliExitCode, SessionEndReport};
+use koshi_core::command_target::{
+    DetachTarget, SessionReference, SessionRequest, SessionTarget, TabReference,
+};
+use koshi_core::discovery::{ServerBuild, ServerKind, ServerVersionReport, ServerVersionRow};
+use koshi_core::ids::{PaneId, SessionId};
 
 use super::*;
 use crate::error::IpcError;
@@ -460,6 +466,57 @@ fn every_client_frame_travels_as_these_exact_bytes() {
             build_collect_invite_frame(Some("cd34")),
             r#"{"CollectInvite":{"minimum_remote_version":4,"maximum_remote_version":4,"previous_token_hash":"cd34"}}"#,
         ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::RunInSession {
+                session_target: SessionTarget {
+                    session_reference: Some(SessionReference::SessionName(
+                        "quiet-lake".to_string(),
+                    )),
+                    tab_reference: Some(TabReference::TabName("logs".to_string())),
+                    session_choice_flags: vec!["--session <name-or-id>".to_string()],
+                    ..SessionTarget::default()
+                },
+                source_client_id: None,
+                session_request: SessionRequest::ClientAction(
+                    ActionReference::from_core_action_name("toggle-notification-center")
+                        .expect("the action name is valid"),
+                ),
+            })),
+            r#"{"Request":{"RunInSession":{"session_target":{"session_reference":{"SessionName":"quiet-lake"},"pane_id":null,"tab_reference":{"TabName":"logs"},"client_id":null,"session_choice_flags":["--session <name-or-id>"]},"source_client_id":null,"session_request":{"ClientAction":"core:toggle-notification-center"}}}}"#,
+        ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::ListPaneListeningPorts {
+                session_reference: None,
+                pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            })),
+            r#"{"Request":{"ListPaneListeningPorts":{"session_reference":null,"pane_id":"00000000-0000-0000-0000-000000000001"}}}"#,
+        ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::DescribeSessions {
+                session_reference: Some(SessionReference::SessionId(SessionId::from_uuid(
+                    build_fixed_test_uuid(),
+                ))),
+            })),
+            r#"{"Request":{"DescribeSessions":{"session_reference":{"SessionId":"00000000-0000-0000-0000-000000000001"}}}}"#,
+        ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::Detach {
+                detach_target: DetachTarget::BareUuid(build_fixed_test_uuid()),
+            })),
+            r#"{"Request":{"Detach":{"detach_target":{"BareUuid":"00000000-0000-0000-0000-000000000001"}}}}"#,
+        ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::KillSession {
+                session_reference: None,
+            })),
+            r#"{"Request":{"KillSession":{"session_reference":null}}}"#,
+        ),
+        (
+            RemoteClientFrame::Request(Box::new(RemoteRequest::ListServerVersions {
+                session_reference: None,
+            })),
+            r#"{"Request":{"ListServerVersions":{"session_reference":null}}}"#,
+        ),
     ] {
         assert_eq!(
             serde_json::to_string(&frame).expect("a client frame encodes"),
@@ -480,8 +537,19 @@ fn every_server_frame_travels_as_these_exact_bytes() {
         (
             RemoteServerFrame::Welcome {
                 remote_protocol_version: 2,
+                access_term: None,
             },
-            r#"{"Welcome":{"remote_protocol_version":2}}"#,
+            r#"{"Welcome":{"remote_protocol_version":2,"access_term":null}}"#,
+        ),
+        (
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: 2,
+                access_term: Some(AccessTerm {
+                    time_left_ms: 3_600_000,
+                    lifetime_ms: 86_400_000,
+                }),
+            },
+            r#"{"Welcome":{"remote_protocol_version":2,"access_term":{"time_left_ms":3600000,"lifetime_ms":86400000}}}"#,
         ),
         (
             RemoteServerFrame::Refused {
@@ -516,19 +584,31 @@ fn every_server_frame_travels_as_these_exact_bytes() {
             r#"{"Refused":{"message":"this server speaks remote protocol versions 4 to 4 and your koshi speaks 2 to 2; install the same koshi version on both machines","server_remote_protocol_versions":[3,3]}}"#,
         ),
         (
-            RemoteServerFrame::Sessions {
+            RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![RemoteSessionRow {
                     session_id: SessionId::from_uuid(build_fixed_test_uuid()),
                     session_name: "quiet-lake".to_string(),
                 }],
-            },
-            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake"}]}}"#,
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }),
+            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake"}],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
         ),
         (
-            RemoteServerFrame::Sessions {
+            RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: Vec::new(),
-            },
-            r#"{"Sessions":{"session_rows":[]}}"#,
+                has_whole_machine_grant: true,
+                unanswered_session_count: 0,
+            }),
+            r#"{"Sessions":{"session_rows":[],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
+        ),
+        (
+            RemoteServerFrame::SessionNotReached(RemoteSessionListing {
+                session_rows: Vec::new(),
+                has_whole_machine_grant: false,
+                unanswered_session_count: 2,
+            }),
+            r#"{"SessionNotReached":{"session_rows":[],"has_whole_machine_grant":false,"unanswered_session_count":2}}"#,
         ),
         (
             RemoteServerFrame::ForwardAdmitted {
@@ -627,6 +707,67 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 collect_refusal: CollectRefusal::CodeNotMade,
             },
             r#"{"CollectRefused":{"collect_refusal":"CodeNotMade"}}"#,
+        ),
+        (
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: vec!["session s did not answer: timed out".to_string()],
+                request_result: Ok(Box::new(RemoteRequestAnswer::Sessions {
+                    session_overviews: Vec::new(),
+                    unasked_session_count: 1,
+                    unread_path_count: 0,
+                })),
+            },
+            r#"{"RequestAnswer":{"gap_notes":["session s did not answer: timed out"],"request_result":{"Ok":{"Sessions":{"session_overviews":[],"unasked_session_count":1,"unread_path_count":0}}}}}"#,
+        ),
+        (
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: Vec::new(),
+                request_result: Ok(Box::new(RemoteRequestAnswer::PaneListeningPorts {
+                    ports: vec![3000, 5173],
+                })),
+            },
+            r#"{"RequestAnswer":{"gap_notes":[],"request_result":{"Ok":{"PaneListeningPorts":{"ports":[3000,5173]}}}}}"#,
+        ),
+        (
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: Vec::new(),
+                request_result: Ok(Box::new(RemoteRequestAnswer::SessionEnded(
+                    SessionEndReport::Quit {
+                        stopped_process_count: 2,
+                    },
+                ))),
+            },
+            r#"{"RequestAnswer":{"gap_notes":[],"request_result":{"Ok":{"SessionEnded":{"Quit":{"stopped_process_count":2}}}}}}"#,
+        ),
+        (
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: Vec::new(),
+                request_result: Ok(Box::new(RemoteRequestAnswer::ServerVersions(
+                    ServerVersionReport {
+                        server_version_rows: vec![ServerVersionRow {
+                            server_kind: ServerKind::Router,
+                            session_id: None,
+                            build: ServerBuild::Running {
+                                version: "0.8.0".to_string(),
+                            },
+                        }],
+                        unlisted_session_count: 0,
+                        unread_path_count: 0,
+                        gap_notes: Vec::new(),
+                    },
+                ))),
+            },
+            r#"{"RequestAnswer":{"gap_notes":[],"request_result":{"Ok":{"ServerVersions":{"server_version_rows":[{"server_kind":"Router","session_id":null,"build":{"Running":{"version":"0.8.0"}}}],"unlisted_session_count":0,"unread_path_count":0,"gap_notes":[]}}}}}"#,
+        ),
+        (
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: Vec::new(),
+                request_result: Err(RemoteRequestFailure {
+                    exit_code: CliExitCode::SessionNotFound,
+                    message: "session ghost is not running".to_string(),
+                }),
+            },
+            r#"{"RequestAnswer":{"gap_notes":[],"request_result":{"Err":{"exit_code":"SessionNotFound","message":"session ghost is not running"}}}}"#,
         ),
     ] {
         assert_eq!(
@@ -758,13 +899,14 @@ fn a_hello_missing_its_secret_is_a_malformed_frame() {
 #[test]
 fn a_server_frame_or_row_carrying_an_unknown_field_still_decodes() {
     let welcome_frame = serde_json::from_str::<RemoteServerFrame>(
-        r#"{"Welcome":{"remote_protocol_version":2,"extra":1}}"#,
+        r#"{"Welcome":{"remote_protocol_version":2,"access_term":null,"extra":1}}"#,
     )
     .expect("an unknown field on a server frame is ignored");
     assert_eq!(
         welcome_frame,
         RemoteServerFrame::Welcome {
-            remote_protocol_version: 2
+            remote_protocol_version: 2,
+            access_term: None,
         }
     );
 

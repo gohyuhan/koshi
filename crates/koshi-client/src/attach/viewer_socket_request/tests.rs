@@ -20,6 +20,7 @@ use koshi_ipc::transport::{Connection, Listener};
 use koshi_ipc::viewer_socket_stream::{decode_viewer_socket_frame, ViewerSocketFrame};
 
 use super::*;
+use crate::attach::remote_server_list_save::post_remote_server_list_save_failure;
 use crate::attach::tests::{build_saved_remote_home, build_test_uplink, TestRemoteHome};
 use crate::attach::{
     UplinkFrame, ViewerSocketByteBudget, ViewerSocketStreamCancellation,
@@ -124,7 +125,7 @@ fn receive_viewer_socket_answer(
     let UplinkFrame::Request(request) = frame else {
         panic!("the viewer sent a binary frame before the answer");
     };
-    match request.request_kind {
+    match Arc::unwrap_or_clone(request).request_kind {
         IpcRequestKind::ViewerSocketAnswer {
             viewer_socket_request_id,
             is_accepted,
@@ -213,10 +214,11 @@ fn deliver_local_connect_and_share_save_finished(
                 );
                 has_connected = true;
             }
-            Incoming::ViewerSocketShareSaveFinished {
-                share_socket_save_failure_detail,
+            Incoming::RemoteServerListSaveFinished {
+                list_key: RemoteServerListKey::ShareSockets,
+                save_failure_detail,
             } => {
-                share_save_result = Some(share_socket_save_failure_detail);
+                share_save_result = Some(save_failure_detail);
             }
             _ => panic!("the local connect or share save emitted an unexpected event"),
         }
@@ -229,13 +231,14 @@ fn receive_share_save_finished(incoming_receiver: &Receiver<Incoming>) -> Option
     let incoming_event = incoming_receiver
         .recv_timeout(TEST_TIMEOUT)
         .expect("the share save finishes");
-    let Incoming::ViewerSocketShareSaveFinished {
-        share_socket_save_failure_detail,
+    let Incoming::RemoteServerListSaveFinished {
+        list_key: RemoteServerListKey::ShareSockets,
+        save_failure_detail,
     } = incoming_event
     else {
         panic!("the share save emitted an unexpected event");
     };
-    share_socket_save_failure_detail
+    save_failure_detail
 }
 
 /// Deliver incoming events until the local socket writer finished event is
@@ -312,6 +315,32 @@ fn a_request_without_a_local_socket_is_refused() {
     assert!(!receive_viewer_socket_answer(&frame_receiver, 11));
     assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
     assert!(viewer_socket_requests.active_by_request_id.is_empty());
+}
+
+#[test]
+fn a_server_that_may_not_act_on_this_machine_gets_no_socket_and_asks_nothing() {
+    let local_viewer_socket = TestLocalViewerSocket::bind();
+    let (mut uplink, frame_receiver) = build_capturing_uplink();
+    uplink.sent_viewer_consent.can_server_act_on_viewer = false;
+    let mut client = crate::tests::build_test_client();
+    let (incoming_sender, _incoming_receiver) = mpsc::sync_channel(16);
+    let mut viewer_socket_requests = ViewerSocketRequests::new(None, None, incoming_sender);
+
+    viewer_socket_requests.take_viewer_socket_request(
+        &mut uplink,
+        &mut client,
+        &build_unnamed_remote_home().home,
+        0,
+        13,
+        PaneId::new(),
+        local_viewer_socket.variable_name.clone(),
+    );
+
+    assert!(!receive_viewer_socket_answer(&frame_receiver, 13));
+    assert!(viewer_socket_requests.waiting_by_request_id.is_empty());
+    assert!(viewer_socket_requests
+        .pending_connect_by_request_id
+        .is_empty());
 }
 
 #[test]
@@ -399,6 +428,7 @@ fn a_listed_share_socket_relays_bytes_in_both_directions() {
 
     viewer_socket_requests.handle_session_socket_frame(
         &mut uplink,
+        &mut client,
         0,
         ViewerSocketFrame::Data {
             viewer_socket_request_id: 21,
@@ -419,6 +449,7 @@ fn a_listed_share_socket_relays_bytes_in_both_directions() {
 
     viewer_socket_requests.handle_session_socket_frame(
         &mut uplink,
+        &mut client,
         0,
         ViewerSocketFrame::End {
             viewer_socket_request_id: 21,
@@ -639,6 +670,7 @@ fn an_allow_once_answer_relays_without_persisting_and_asks_again() {
 
     viewer_socket_requests.handle_session_socket_frame(
         &mut uplink,
+        &mut client,
         0,
         ViewerSocketFrame::End {
             viewer_socket_request_id: 41,
@@ -885,6 +917,54 @@ fn a_stale_local_connect_result_leaves_a_newer_pending_connect() {
         1
     );
     assert!(frame_receiver.try_recv().is_err());
+}
+
+#[test]
+fn a_program_that_ends_takes_the_question_about_its_socket_away() {
+    let variable_name = format!(
+        "KVE{}",
+        NEXT_TEST_ENVIRONMENT_INDEX.fetch_add(1, Ordering::Relaxed)
+    );
+    std::env::set_var(&variable_name, "/tmp/koshi-viewer-socket-missing");
+    let (mut uplink, frame_receiver) = build_capturing_uplink();
+    uplink.sent_viewer_consent.can_server_act_on_viewer = true;
+    let mut client = crate::tests::build_test_client();
+    let (incoming_sender, _incoming_receiver) = mpsc::sync_channel(16);
+    let mut viewer_socket_requests = ViewerSocketRequests::new(None, None, incoming_sender);
+    viewer_socket_requests.take_viewer_socket_request(
+        &mut uplink,
+        &mut client,
+        &build_unnamed_remote_home().home,
+        0,
+        91,
+        PaneId::new(),
+        variable_name.clone(),
+    );
+    let count_questions = |client: &Client| {
+        client
+            .get_notification_history()
+            .list_merged_entries()
+            .count()
+    };
+    assert_eq!(count_questions(&client), 1);
+
+    for (connection_index, question_count) in [(1, 1), (0, 0)] {
+        viewer_socket_requests.handle_session_socket_frame(
+            &mut uplink,
+            &mut client,
+            connection_index,
+            ViewerSocketFrame::End {
+                viewer_socket_request_id: 91,
+            },
+        );
+        assert_eq!(count_questions(&client), question_count);
+        assert_eq!(
+            viewer_socket_requests.waiting_by_request_id.len(),
+            question_count
+        );
+    }
+    assert!(frame_receiver.try_recv().is_err());
+    std::env::remove_var(&variable_name);
 }
 
 #[test]
@@ -1204,11 +1284,17 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
             .recv_timeout(TEST_TIMEOUT)
             .expect("the failed save and refused connect report");
         match incoming_event {
-            Incoming::ViewerSocketShareSaveFinished {
-                share_socket_save_failure_detail: failure_detail,
+            Incoming::RemoteServerListSaveFinished {
+                list_key,
+                save_failure_detail,
             } => {
-                post_share_socket_save_failure(&mut client, failure_detail.as_deref());
-                share_socket_save_failure_detail = failure_detail;
+                assert_eq!(list_key, RemoteServerListKey::ShareSockets);
+                post_remote_server_list_save_failure(
+                    &mut client,
+                    list_key,
+                    save_failure_detail.as_deref(),
+                );
+                share_socket_save_failure_detail = save_failure_detail;
             }
             Incoming::ViewerSocketLocalConnectFinished {
                 connection_index,
@@ -1245,6 +1331,7 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
 #[test]
 fn a_session_end_drops_a_pending_local_socket_connect() {
     let (mut uplink, frame_receiver) = build_capturing_uplink();
+    let mut client = crate::tests::build_test_client();
     let (incoming_sender, _incoming_receiver) = mpsc::sync_channel(16);
     let mut viewer_socket_requests = ViewerSocketRequests::new(None, None, incoming_sender);
     viewer_socket_requests.pending_connect_by_request_id.insert(
@@ -1257,6 +1344,7 @@ fn a_session_end_drops_a_pending_local_socket_connect() {
 
     viewer_socket_requests.handle_session_socket_frame(
         &mut uplink,
+        &mut client,
         0,
         ViewerSocketFrame::End {
             viewer_socket_request_id: 231,
@@ -1274,6 +1362,7 @@ fn a_session_end_drops_a_pending_local_socket_connect() {
 
     viewer_socket_requests.handle_session_socket_frame(
         &mut uplink,
+        &mut client,
         1,
         ViewerSocketFrame::End {
             viewer_socket_request_id: 231,

@@ -25,7 +25,7 @@
 //! the new, never a half-written middle.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,8 @@ use crate::protocol::ConnectionToken;
 use crate::remote_state::{
     build_unreadable_remote_file_error, find_format_mismatch, write_remote_file,
 };
+use crate::remote_tokens::MAX_TOKEN_LIFETIME_DURATION;
+use crate::remote_wire::AccessTerm;
 
 /// The format number this build writes into every saved-server file, and the
 /// only one it reads back.
@@ -185,10 +187,43 @@ pub struct SavedServer {
     /// When a connection to this server last opened, or `None` when none has
     /// since it was saved.
     pub last_used_at: Option<SystemTime>,
+    /// When `connection_token` stops working, as the server said on the last
+    /// connection it admitted with it, or `None` when none has opened with it.
+    /// `None` leaves the file without this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_end: Option<AccessEnd>,
     /// The join whose answer has not arrived, or `None` when there is none.
     /// `None` leaves the file without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_join: Option<PendingJoin>,
+}
+
+/// When the access of this machine to one server ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessEnd {
+    /// The access has no end. A revoke can still end it.
+    Never,
+    /// The access ends at this time, on the clock of this machine.
+    At(SystemTime),
+}
+
+impl AccessEnd {
+    /// The end of the access that a server admitted at `admitted_at` with
+    /// `access_term`, `None` for a grant with no end. A term longer than
+    /// [`MAX_TOKEN_LIFETIME_DURATION`] counts as that long.
+    ///
+    /// Example: 3 600 000 milliseconds left at 12:00 end at 13:00.
+    #[must_use]
+    pub fn from_access_term(access_term: Option<AccessTerm>, admitted_at: SystemTime) -> AccessEnd {
+        match access_term {
+            None => AccessEnd::Never,
+            Some(access_term) => {
+                let time_left_duration = Duration::from_millis(access_term.time_left_ms)
+                    .min(MAX_TOKEN_LIFETIME_DURATION);
+                AccessEnd::At(admitted_at + time_left_duration)
+            }
+        }
+    }
 }
 
 /// The invite codes this machine used at one server and that the server has not
@@ -618,6 +653,7 @@ impl ServerStore {
                     certificate_fingerprint: Some(invite_code.certificate_fingerprint.clone()),
                     added_at: current_time,
                     last_used_at: None,
+                    access_end: None,
                     pending_join: Some(pending_join),
                 }
             }
@@ -768,6 +804,7 @@ impl ServerStore {
             admitted_server.connection_token = granted_token.clone();
             admitted_server.last_reached_address = Some(reached_address.clone());
             admitted_server.last_used_at = Some(granted_at);
+            admitted_server.access_end = None;
         }
         let mut server_addresses = merge_addresses(machine_addresses.iter());
         if is_reached_address_held && !server_addresses.contains(&reached_address) {
@@ -847,6 +884,19 @@ impl ServerStore {
         if let Some(saved_server) = reached_server {
             saved_server.last_used_at = Some(last_used_at);
             saved_server.last_reached_address = Some(last_reached_address.to_string());
+        }
+    }
+
+    /// Put `access_end` in every saved server that holds `connection_token`, the
+    /// secret that a server just admitted. A server that got another secret since
+    /// then keeps its own.
+    ///
+    /// The store is not written; the caller does that.
+    pub fn set_access_end(&mut self, connection_token: &ConnectionToken, access_end: AccessEnd) {
+        for saved_server in &mut self.saved_servers {
+            if saved_server.connection_token == *connection_token {
+                saved_server.access_end = Some(access_end);
+            }
         }
     }
 
