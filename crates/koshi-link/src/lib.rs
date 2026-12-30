@@ -36,7 +36,8 @@
 //!
 //! [`error`] is the failure both halves report, and the one a koshi program
 //! turns into an exit code. On Unix, `process` replaces the running koshi
-//! program with another program.
+//! program with another program. On macOS, `folder_watcher` reports the changes
+//! of single folders, and `stored_name` reads the name that a folder stores.
 
 pub mod config;
 pub mod config_watch;
@@ -48,6 +49,8 @@ pub mod error;
 /// The viewer side of a file service connection: dial it, make calls
 /// on it, open its watch stream, and close it.
 pub mod file_service_client;
+#[cfg(target_os = "macos")]
+pub mod folder_watcher;
 /// The viewer side of a forward connection: dial it, open streams on it,
 /// and return on it after a dropped link.
 pub mod forward_client;
@@ -64,6 +67,8 @@ pub mod router_ends;
 pub mod server_build;
 pub mod server_versions;
 pub mod session_end;
+#[cfg(target_os = "macos")]
+pub mod stored_name;
 pub mod talk;
 pub mod targeting;
 pub mod upload_sender;

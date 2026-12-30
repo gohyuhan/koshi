@@ -4,21 +4,17 @@
 //!
 //! The registry holds one system watcher for the whole router and one
 //! system watch per folder, whatever the number of connections that
-//! watch it. On macOS the system watch of a folder takes in everything below it,
-//! so a watch of a folder below it starts no new system event stream. The events
-//! of folders that nobody watches end in the callback of the system watcher.
-//! Each connection that watches a folder holds its own watch
-//! number for it. A listing of a folder, and a `ReadAttributes` of an entry in
+//! watch it. A system watch takes in the folder and the entries right in it, and
+//! nothing below a subfolder. Each connection that watches a folder holds its own
+//! watch number for it. A listing of a folder, and a `ReadAttributes` of an entry in
 //! it, install the folder's watch before they read the folder, so every change
 //! after the read reaches the watch stream. A change record can arrive before
 //! the `FolderListed` or `Attributes` answer that names its watch number.
 //!
-//! On macOS, the registry also follows single files, as
-//! `super::followed_files` states: the folder watch reports the bytes that a
-//! program writes only when the program closes the file.
+//! On macOS, [`koshi_link::folder_watcher`] holds the system watches. A listing
+//! follows every entry of its folder, and a `ReadAttributes` follows the one entry
+//! it names. A folder that the watcher cannot take gets no watch number.
 
-#[cfg(any(target_os = "macos", test))]
-use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
@@ -35,12 +31,12 @@ use koshi_ipc::file_service::{
 };
 use koshi_ipc::forward_stream::StreamSocket;
 #[cfg(target_os = "macos")]
-use notify::event::DataChange;
-use notify::event::{MetadataKind, ModifyKind, RenameMode};
-use notify::{Event, EventKind, RecursiveMode, WatchPathConfig, Watcher};
+use koshi_link::folder_watcher::{FolderWatchError, FolderWatcher, FollowedNames, OpenedEntries};
+use notify::event::{Flag, MetadataKind, ModifyKind, RenameMode};
+use notify::{Event, EventKind};
+#[cfg(not(target_os = "macos"))]
+use notify::{RecursiveMode, WatchPathConfig, Watcher};
 
-#[cfg(target_os = "macos")]
-use super::followed_files::{FollowReason, FollowedFiles};
 use super::write::CommitOverlap;
 use super::{resolve_entry_path, stat_entry, FileServiceCallServer};
 
@@ -61,23 +57,22 @@ pub(crate) const WINDOWS_WATCH_LIMIT: usize = 1024;
 /// How many folders one install batch of a listing opens and watches.
 pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize = 64;
 
-/// How the system watcher watches one folder. On macOS a watch takes in everything
-/// below the folder, on the same volume.
-const FOLDER_WATCH_MODE: RecursiveMode = if cfg!(target_os = "macos") {
-    RecursiveMode::Recursive
-} else {
-    RecursiveMode::NonRecursive
-};
+/// The soft open-file limit that a macOS router asks for: 32768.
+#[cfg(target_os = "macos")]
+const ROUTER_OPEN_FILE_LIMIT: u64 = 32_768;
 
-/// The names of each watched folder, by its watch path and its canonical watch
-/// path. A folder stands next to every folder below it.
+/// The most folders and entries that one macOS router watches: 16384. Each one
+/// takes one open file.
+#[cfg(target_os = "macos")]
+const MAX_FOLLOWED_COUNT: usize = 16_384;
+
+/// The names of each watched folder, by its watch path. A folder stands next to every folder below it.
 type FolderNamesByWatchPath = BTreeMap<PathBuf, Vec<String>>;
 
 /// One folder watch of the registry: one system watch and the watch
 /// number of each connection that watches the folder.
 struct FolderWatch {
     watch_path: PathBuf,
-    canonical_watch_path: Option<PathBuf>,
     listing_sequence: u64,
     watch_number_by_connection_number: HashMap<u64, u64>,
 }
@@ -87,15 +82,9 @@ struct WatchRegistryState {
     next_watch_number: u64,
     next_listing_sequence: u64,
     folder_watch_by_folder_names: HashMap<Vec<String>, FolderWatch>,
-    /// The callback of the system watcher reads it too. No call to the system
-    /// watcher runs while this lock is held.
-    folder_names_by_watch_path: Arc<Mutex<FolderNamesByWatchPath>>,
+    folder_names_by_watch_path: FolderNamesByWatchPath,
     folder_names_by_listing_sequence: BTreeMap<u64, Vec<String>>,
     change_queue_by_connection_number: HashMap<u64, Arc<ConnectionChangeQueue>>,
-    /// The watch paths whose folder watch ended while a folder below was watched.
-    /// Their system watches stay.
-    #[cfg(any(target_os = "macos", test))]
-    kept_system_watch_paths: BTreeSet<PathBuf>,
 }
 
 /// The one lock of the registry: the registry state and the system
@@ -103,21 +92,15 @@ struct WatchRegistryState {
 /// lock is held.
 struct LockedWatchRegistry {
     registry_state: WatchRegistryState,
+    #[cfg(not(target_os = "macos"))]
     system_watcher: Option<notify::RecommendedWatcher>,
     /// How many updates of the system watcher removed watches.
     #[cfg(test)]
     unwatch_update_count: usize,
-    /// The thread that ran the last callback of the system watcher. Each system
-    /// event stream has a thread of its own.
-    #[cfg(all(test, target_os = "macos"))]
-    last_event_thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
-    /// The last event for which [`is_rescan_of_watched_folder`] was true.
-    #[cfg(all(test, target_os = "macos"))]
-    last_rescan_event: Arc<Mutex<Option<Event>>>,
 }
 
 /// The router-wide registry of file service change watches. The
-/// notify callback only enqueues raw events. One drain thread
+/// system watcher's callback only enqueues raw events. One drain thread
 /// handles each event under the registry lock.
 pub(crate) struct FileServiceWatchRegistry {
     watch_limit: usize,
@@ -125,13 +108,13 @@ pub(crate) struct FileServiceWatchRegistry {
     locked_registry: Mutex<LockedWatchRegistry>,
     raw_event_sender: SyncSender<notify::Result<Event>>,
     has_raw_event_queue_overflowed: Arc<AtomicBool>,
-    /// The files that the registry follows one by one. Empty before the first
-    /// one, and `None` when following cannot start.
+    /// The system watcher. Empty before the first watch, and `None` when it cannot
+    /// start.
     #[cfg(target_os = "macos")]
-    followed_files: OnceLock<Option<FollowedFiles>>,
-    /// How many `update_paths` batches the registry ran.
+    folder_watcher: OnceLock<Option<FolderWatcher>>,
+    /// How many batches of system watches the registry installed.
     #[cfg(test)]
-    pub(crate) update_paths_call_count: std::sync::atomic::AtomicUsize,
+    pub(crate) system_watch_batch_count: std::sync::atomic::AtomicUsize,
 }
 
 /// One queued change of one connection.
@@ -321,18 +304,20 @@ struct WatchReservation {
     watch_path: PathBuf,
 }
 
+/// What the system watches of one install batch follow.
+#[cfg(target_os = "macos")]
+struct FollowedEntries {
+    followed_names: FollowedNames,
+    /// The open entries of each folder of the batch, in order. `None` for a folder
+    /// that cannot be watched.
+    opened_entries_by_index: Vec<Option<OpenedEntries>>,
+    listing_start_sequence: u64,
+}
+
 fn lock_registry(
     locked_registry: &Mutex<LockedWatchRegistry>,
 ) -> std::sync::MutexGuard<'_, LockedWatchRegistry> {
     locked_registry
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner())
-}
-
-fn lock_watch_paths(
-    folder_names_by_watch_path: &Mutex<FolderNamesByWatchPath>,
-) -> std::sync::MutexGuard<'_, FolderNamesByWatchPath> {
-    folder_names_by_watch_path
         .lock()
         .unwrap_or_else(|poison_error| poison_error.into_inner())
 }
@@ -356,48 +341,6 @@ fn is_path_end(event_kind: &EventKind) -> bool {
     )
 }
 
-/// Whether `event` says that changes of a watched folder can be lost. A rescan event
-/// with a path and no reason is about that path and everything below it. With a
-/// reason, such as dropped events, or with no path, it is about every folder.
-fn is_rescan_of_watched_folder(
-    folder_names_by_watch_path: &FolderNamesByWatchPath,
-    event: &Event,
-) -> bool {
-    event.need_rescan()
-        && (event.info().is_some()
-            || event.paths.is_empty()
-            || event.paths.iter().any(|event_path| {
-                list_watched_folders_in(folder_names_by_watch_path, event_path)
-                    .next()
-                    .is_some()
-            }))
-}
-
-/// Whether [`FileServiceWatchRegistry::handle_raw_event_locked`] does something for
-/// `event_result`: it is an error or a rescan of a watched folder, it is about a
-/// watched folder or an entry of one, or it ends the path of a folder that has a
-/// watched folder below it.
-#[cfg(any(target_os = "macos", test))]
-fn is_about_watched_folder(
-    folder_names_by_watch_path: &FolderNamesByWatchPath,
-    event_result: &notify::Result<Event>,
-) -> bool {
-    let Ok(event) = event_result else {
-        return true;
-    };
-    is_rescan_of_watched_folder(folder_names_by_watch_path, event)
-        || event.paths.iter().any(|event_path| {
-            folder_names_by_watch_path.contains_key(event_path)
-                || event_path
-                    .parent()
-                    .is_some_and(|parent_path| folder_names_by_watch_path.contains_key(parent_path))
-                || is_path_end(&event.kind)
-                    && list_watched_folders_in(folder_names_by_watch_path, event_path)
-                        .next()
-                        .is_some()
-        })
-}
-
 /// Enqueue one raw notify event for the drain thread. A full queue
 /// sets `has_raw_event_queue_overflowed`. This function takes no
 /// registry lock.
@@ -412,24 +355,6 @@ fn enqueue_raw_event(
             has_raw_event_queue_overflowed.store(true, Ordering::SeqCst);
         }
         Err(TrySendError::Disconnected(_unused_event)) => {}
-    }
-}
-
-/// [`enqueue_raw_event`] for an event for which [`is_about_watched_folder`] is true.
-/// Another event is dropped.
-#[cfg(any(target_os = "macos", test))]
-fn enqueue_watched_event(
-    folder_names_by_watch_path: &Mutex<FolderNamesByWatchPath>,
-    raw_event_sender: &SyncSender<notify::Result<Event>>,
-    has_raw_event_queue_overflowed: &AtomicBool,
-    event_result: notify::Result<Event>,
-) {
-    if is_about_watched_folder(&lock_watch_paths(folder_names_by_watch_path), &event_result) {
-        enqueue_raw_event(
-            raw_event_sender,
-            has_raw_event_queue_overflowed,
-            event_result,
-        );
     }
 }
 
@@ -456,10 +381,6 @@ fn run_raw_event_drain(
         );
         if registry.handle_raw_event_queue_overflow(&has_raw_event_queue_overflowed) {
             continue;
-        }
-        #[cfg(target_os = "macos")]
-        for raw_event in event_results.iter().flatten() {
-            registry.follow_changed_files(raw_event);
         }
         registry.handle_raw_events(event_results);
     }
@@ -506,26 +427,21 @@ pub(crate) fn create_watch_registry_with_limit(
                     next_watch_number: 1,
                     next_listing_sequence: 1,
                     folder_watch_by_folder_names: HashMap::new(),
-                    folder_names_by_watch_path: Arc::default(),
+                    folder_names_by_watch_path: BTreeMap::new(),
                     folder_names_by_listing_sequence: BTreeMap::new(),
                     change_queue_by_connection_number: HashMap::new(),
-                    #[cfg(any(target_os = "macos", test))]
-                    kept_system_watch_paths: BTreeSet::new(),
                 },
+                #[cfg(not(target_os = "macos"))]
                 system_watcher: None,
                 #[cfg(test)]
                 unwatch_update_count: 0,
-                #[cfg(all(test, target_os = "macos"))]
-                last_event_thread: Arc::default(),
-                #[cfg(all(test, target_os = "macos"))]
-                last_rescan_event: Arc::default(),
             }),
             raw_event_sender,
             has_raw_event_queue_overflowed,
             #[cfg(target_os = "macos")]
-            followed_files: OnceLock::new(),
+            folder_watcher: OnceLock::new(),
             #[cfg(test)]
-            update_paths_call_count: std::sync::atomic::AtomicUsize::new(0),
+            system_watch_batch_count: std::sync::atomic::AtomicUsize::new(0),
         }
     })
 }
@@ -553,15 +469,7 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut limits = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: the limit storage is writable and sized for the call.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
-            return 0;
-        }
-        return (limits.rlim_cur / 12) as usize;
+        return read_open_file_soft_limit() / 12;
     }
     #[cfg(windows)]
     {
@@ -573,7 +481,21 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
 }
 
-/// Raise the macOS soft open-file limit to min(10240, hard).
+/// The macOS soft open-file limit now. `0` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn read_open_file_soft_limit() -> usize {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the limit storage is writable and sized for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+        return 0;
+    }
+    usize::try_from(limits.rlim_cur).unwrap_or(usize::MAX)
+}
+
+/// Raise the macOS soft open-file limit to min([`ROUTER_OPEN_FILE_LIMIT`], hard).
 /// Answers the limit before the raise.
 #[cfg(target_os = "macos")]
 pub(crate) fn raise_open_file_soft_limit() -> Option<libc::rlimit> {
@@ -586,7 +508,7 @@ pub(crate) fn raise_open_file_soft_limit() -> Option<libc::rlimit> {
         return None;
     }
     let original_limit = current_limit;
-    let raised_cur = 10240u64.min(current_limit.rlim_max);
+    let raised_cur = ROUTER_OPEN_FILE_LIMIT.min(current_limit.rlim_max);
     if current_limit.rlim_cur < raised_cur {
         let raised_limit = libc::rlimit {
             rlim_cur: raised_cur,
@@ -766,12 +688,6 @@ fn is_same_folder(watch_path: &Path, folder_path_names: &[String], folder_file: 
     }
 }
 
-impl FolderWatch {
-    fn list_watch_paths(&self) -> impl Iterator<Item = &PathBuf> {
-        std::iter::once(&self.watch_path).chain(self.canonical_watch_path.iter())
-    }
-}
-
 impl WatchRegistryState {
     fn take_watch_number(&mut self) -> u64 {
         let watch_number = self.next_watch_number;
@@ -806,11 +722,8 @@ impl WatchRegistryState {
         let folder_watch = self
             .folder_watch_by_folder_names
             .remove(folder_path_names)?;
-        let mut folder_names_by_watch_path = lock_watch_paths(&self.folder_names_by_watch_path);
-        for watch_path in folder_watch.list_watch_paths() {
-            folder_names_by_watch_path.remove(watch_path);
-        }
-        drop(folder_names_by_watch_path);
+        self.folder_names_by_watch_path
+            .remove(&folder_watch.watch_path);
         self.folder_names_by_listing_sequence
             .remove(&folder_watch.listing_sequence);
         Some(RemovedFolderWatch {
@@ -821,31 +734,6 @@ impl WatchRegistryState {
                 .into_iter()
                 .collect(),
         })
-    }
-
-    /// Take the watch paths whose system watches end, after the folder watches at
-    /// `removed_watch_paths` were removed. The system watch of a folder stays while
-    /// a folder below it is watched: that folder gets its events from it. It ends
-    /// with the last of them.
-    #[cfg(any(target_os = "macos", test))]
-    fn take_ended_system_watches<'a>(
-        &mut self,
-        removed_watch_paths: impl Iterator<Item = &'a PathBuf> + Clone,
-    ) -> Vec<PathBuf> {
-        self.kept_system_watch_paths
-            .extend(removed_watch_paths.clone().cloned());
-        let folder_names_by_watch_path = lock_watch_paths(&self.folder_names_by_watch_path);
-        let mut ended_watch_paths = Vec::new();
-        for folder_path in removed_watch_paths.flat_map(|watch_path| watch_path.ancestors()) {
-            let is_ended = self.kept_system_watch_paths.contains(folder_path)
-                && list_watched_folders_in(&folder_names_by_watch_path, folder_path)
-                    .next()
-                    .is_none();
-            if is_ended {
-                ended_watch_paths.extend(self.kept_system_watch_paths.take(folder_path));
-            }
-        }
-        ended_watch_paths
     }
 
     /// Remove one connection's watch number from every folder watch.
@@ -934,97 +822,69 @@ impl FileServiceWatchRegistry {
         let removed_folder_watches = locked_registry
             .registry_state
             .remove_connection_watches(connection_number);
-        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
-        #[cfg(target_os = "macos")]
-        {
-            let has_folder_watch = !locked_registry
-                .registry_state
-                .folder_watch_by_folder_names
-                .is_empty();
-            drop(locked_registry);
-            if let (false, Some(Some(followed_files))) =
-                (has_folder_watch, self.followed_files.get())
-            {
-                followed_files.clear();
-            }
-        }
+        self.unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
-    /// The followed files, started at the first call. `None` when following
-    /// cannot start.
+    /// The system watcher, started at the first call. `None` when it cannot start.
     #[cfg(target_os = "macos")]
-    fn start_followed_files(&self) -> Option<&FollowedFiles> {
-        self.followed_files
+    fn start_folder_watcher(&self) -> Option<&FolderWatcher> {
+        self.folder_watcher
             .get_or_init(|| {
                 let event_sender = self.raw_event_sender.clone();
                 let has_queue_overflowed = Arc::clone(&self.has_raw_event_queue_overflowed);
-                let start_result = FollowedFiles::start(self.watch_limit, move |file_path| {
-                    let change_event =
-                        Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
-                            .add_path(file_path);
-                    enqueue_raw_event(&event_sender, &has_queue_overflowed, Ok(change_event));
+                let maximum_followed_count =
+                    MAX_FOLLOWED_COUNT.min(read_open_file_soft_limit() / 2);
+                let start_result = FolderWatcher::start(maximum_followed_count, move |event| {
+                    enqueue_raw_event(&event_sender, &has_queue_overflowed, Ok(event));
                 });
                 if let Err(start_error) = &start_result {
-                    tracing::warn!(%start_error, "files that programs hold open are not followed");
+                    tracing::warn!(%start_error, "the file service system watcher cannot start");
                 }
                 start_result.ok()
             })
             .as_ref()
     }
 
-    /// Follow the file at `path_names`, whose bytes a viewer reads. A file in a
-    /// folder with no watch is not followed.
+    /// Open the entries that the watches of `folders` follow. `entry_names` names
+    /// them, or is `None` for every entry. The caller holds no registry lock.
     #[cfg(target_os = "macos")]
-    pub(crate) fn follow_read_file(&self, path_names: &[String]) {
-        let Some((entry_name, folder_path_names)) = path_names.split_last() else {
-            return;
+    fn open_followed_entries(
+        &self,
+        folders: &[(Vec<String>, &File)],
+        is_trusted_by_index: &[bool],
+        entry_names: Option<&[String]>,
+        listing_start_sequence: u64,
+    ) -> FollowedEntries {
+        let followed_names = match entry_names {
+            Some(entry_names) => FollowedNames::Named(entry_names.iter().map(Into::into).collect()),
+            None => FollowedNames::Every,
         };
-        let is_folder_watched = self
-            .lock_registry()
-            .registry_state
-            .folder_watch_by_folder_names
-            .contains_key(folder_path_names);
-        if !is_folder_watched {
-            return;
-        }
-        if let Some(followed_files) = self.start_followed_files() {
-            let file_path = build_watch_path(folder_path_names).join(entry_name);
-            followed_files.follow(&file_path, FollowReason::Read);
-        }
-    }
-
-    /// Follow each file of a watched folder that `raw_event` says got a name or new
-    /// bytes. Call this before the change is queued: the attributes that its
-    /// record carries are then newer than the start of the following.
-    #[cfg(target_os = "macos")]
-    fn follow_changed_files(&self, raw_event: &Event) {
-        let is_new_name_or_content = matches!(
-            map_notify_event_kind(&raw_event.kind),
-            Some(
-                EntryChangeKind::Created
-                    | EntryChangeKind::Renamed
-                    | EntryChangeKind::ContentChanged
-            )
-        );
-        if !is_new_name_or_content {
-            return;
-        }
-        for event_path in &raw_event.paths {
-            let is_folder_watched = event_path.parent().is_some_and(|folder_path| {
-                lock_watch_paths(
-                    &self
-                        .lock_registry()
-                        .registry_state
-                        .folder_names_by_watch_path,
-                )
-                .contains_key(folder_path)
-            });
-            if !is_folder_watched {
-                continue;
-            }
-            if let Some(followed_files) = self.start_followed_files() {
-                followed_files.follow(event_path, FollowReason::Changed);
-            }
+        let folder_watcher = if self.watch_limit == 0 {
+            None
+        } else {
+            self.start_folder_watcher()
+        };
+        let opened_entries_by_index = folders
+            .iter()
+            .zip(is_trusted_by_index)
+            .map(|((folder_path_names, _folder_file), is_trusted)| {
+                let folder_watcher = folder_watcher.filter(|_| *is_trusted)?;
+                let watch_path = build_watch_path(folder_path_names);
+                if folder_watcher.is_following(&watch_path, &followed_names) {
+                    return Some(OpenedEntries::default());
+                }
+                folder_watcher
+                    .open_entries(&watch_path, &followed_names)
+                    .inspect_err(|open_error| {
+                        tracing::debug!(%open_error, "a folder gets no change watch");
+                    })
+                    .ok()
+            })
+            .collect();
+        FollowedEntries {
+            followed_names,
+            opened_entries_by_index,
+            listing_start_sequence,
         }
     }
 
@@ -1041,7 +901,7 @@ impl FileServiceWatchRegistry {
             queue_state.queued_changes.clear();
             queue_state.held_watch_numbers.clear();
         }
-        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
+        self.unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
     /// Queue `WatchEnded` to every connection that watched one of the
@@ -1102,13 +962,18 @@ impl FileServiceWatchRegistry {
     /// connection of `server`. Each folder comes with its open handle.
     /// Answers one watch number, or `None`, per folder in order.
     ///
+    /// `entry_names` are the entries of each folder that the answer tells about, or
+    /// `None` for every entry. On macOS the changes of these entries alone are
+    /// certain to be reported.
+    ///
     /// A folder gets `None` when no watch stream stands, the connection
     /// has ended, the file system is not trusted, the limit is 0, the
     /// limit is full of folders the same listing watches, the system
     /// watch fails, or the watched path is not the open folder. At a
     /// full limit, the folder watch listed longest ago before this
     /// listing ends, and every connection that held it gets
-    /// `WatchEnded`.
+    /// `WatchEnded`. On macOS the entries that the watches follow have a limit
+    /// too.
     ///
     /// The registry state and the system watcher stand under one lock.
     /// The connection check, every reservation, the system watch
@@ -1117,6 +982,7 @@ impl FileServiceWatchRegistry {
         self: &Arc<Self>,
         server: &FileServiceCallServer,
         folders: &[(Vec<String>, &File)],
+        entry_names: Option<&[String]>,
         listing_start_sequence: u64,
     ) -> Vec<Option<u64>> {
         let mut watch_numbers: Vec<Option<u64>> = vec![None; folders.len()];
@@ -1138,9 +1004,17 @@ impl FileServiceWatchRegistry {
                 is_file_system_trusted(folder_file, folder_path_names)
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        let mut followed_entries = self.open_followed_entries(
+            folders,
+            &is_trusted_by_index,
+            entry_names,
+            listing_start_sequence,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = entry_names;
         let mut locked_registry = self.lock_registry();
         let mut reservations: Vec<WatchReservation> = Vec::new();
-        let mut evicted_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         for (result_index, (folder_path_names, _folder_file)) in folders.iter().enumerate() {
             if !is_trusted_by_index[result_index] {
                 continue;
@@ -1150,6 +1024,21 @@ impl FileServiceWatchRegistry {
                 .folder_watch_by_folder_names
                 .contains_key(folder_path_names)
             {
+                #[cfg(target_os = "macos")]
+                {
+                    locked_registry
+                        .registry_state
+                        .refresh_listing_sequence(folder_path_names);
+                    let is_followed = self.watch_system_folder_locked(
+                        &mut locked_registry,
+                        &build_watch_path(folder_path_names),
+                        &mut followed_entries,
+                        result_index,
+                    );
+                    if !is_followed {
+                        continue;
+                    }
+                }
                 watch_numbers[result_index] = Self::subscribe_connection_locked(
                     &mut locked_registry.registry_state,
                     folder_path_names,
@@ -1173,19 +1062,10 @@ impl FileServiceWatchRegistry {
                 .folder_watch_by_folder_names
                 .len()
                 >= self.watch_limit
+                && !self
+                    .evict_oldest_folder_watch_locked(&mut locked_registry, listing_start_sequence)
             {
-                let Some(victim_folder_names) = locked_registry
-                    .registry_state
-                    .find_eviction_victim(listing_start_sequence)
-                else {
-                    continue;
-                };
-                if let Some(evicted_folder_watch) = locked_registry
-                    .registry_state
-                    .remove_folder_watch(&victim_folder_names)
-                {
-                    evicted_folder_watches.push(evicted_folder_watch);
-                }
+                continue;
             }
             let watch_number = locked_registry.registry_state.take_watch_number();
             let listing_sequence = locked_registry.registry_state.take_listing_sequence();
@@ -1197,7 +1077,6 @@ impl FileServiceWatchRegistry {
                     folder_path_names.clone(),
                     FolderWatch {
                         watch_path: watch_path.clone(),
-                        canonical_watch_path: None,
                         listing_sequence,
                         watch_number_by_connection_number: HashMap::from([(
                             connection_number,
@@ -1209,6 +1088,10 @@ impl FileServiceWatchRegistry {
                 .registry_state
                 .folder_names_by_listing_sequence
                 .insert(listing_sequence, folder_path_names.clone());
+            locked_registry
+                .registry_state
+                .folder_names_by_watch_path
+                .insert(watch_path.clone(), folder_path_names.clone());
             watch_numbers[result_index] = Some(watch_number);
             reservations.push(WatchReservation {
                 result_index,
@@ -1216,12 +1099,23 @@ impl FileServiceWatchRegistry {
                 watch_path,
             });
         }
-        unwatch_removed_folders(&mut locked_registry, &evicted_folder_watches);
-        Self::queue_watch_ended_locked(&locked_registry.registry_state, &evicted_folder_watches);
         if !reservations.is_empty() {
-            self.install_reservations_locked(
+            #[cfg(test)]
+            self.system_watch_batch_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            let is_failed_by_position = self.place_system_watches_locked(
                 &mut locked_registry,
                 &reservations,
+                &mut followed_entries,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let is_failed_by_position =
+                self.place_system_watches_locked(&mut locked_registry, &reservations);
+            self.settle_reservations_locked(
+                &mut locked_registry,
+                &reservations,
+                is_failed_by_position,
                 folders,
                 &mut watch_numbers,
             );
@@ -1229,80 +1123,151 @@ impl FileServiceWatchRegistry {
         watch_numbers
     }
 
-    /// Run the system watcher update for the reserved folders, check
-    /// each watched path against its open folder, then keep or drop
-    /// each folder watch. The caller holds the registry lock.
-    fn install_reservations_locked(
-        self: &Arc<Self>,
+    /// End the folder watch listed longest ago before `listing_start_sequence`, and
+    /// queue `WatchEnded` to every connection that held it. Answers `false` when no
+    /// such watch stands. The caller holds the registry lock.
+    fn evict_oldest_folder_watch_locked(
+        &self,
         locked_registry: &mut LockedWatchRegistry,
-        reservations: &[WatchReservation],
-        folders: &[(Vec<String>, &File)],
-        watch_numbers: &mut [Option<u64>],
-    ) {
-        // The callback of the system watcher drops the events of paths that are not
-        // here, so the paths come before the system watches.
-        for reservation in reservations {
-            let canonical_watch_path = std::fs::canonicalize(&reservation.watch_path)
-                .ok()
-                .filter(|canonical_path| canonical_path != &reservation.watch_path);
-            let registry_state = &mut locked_registry.registry_state;
-            let Some(folder_watch) = registry_state
-                .folder_watch_by_folder_names
-                .get_mut(&reservation.folder_path_names)
-            else {
-                continue;
-            };
-            folder_watch.canonical_watch_path = canonical_watch_path;
-            let mut folder_names_by_watch_path =
-                lock_watch_paths(&registry_state.folder_names_by_watch_path);
-            for watch_path in folder_watch.list_watch_paths() {
-                folder_names_by_watch_path
-                    .insert(watch_path.clone(), reservation.folder_path_names.clone());
+        listing_start_sequence: u64,
+    ) -> bool {
+        let registry_state = &mut locked_registry.registry_state;
+        let Some(evicted_folder_watch) = registry_state
+            .find_eviction_victim(listing_start_sequence)
+            .and_then(|victim_folder_names| {
+                registry_state.remove_folder_watch(&victim_folder_names)
+            })
+        else {
+            return false;
+        };
+        let evicted_folder_watches = [evicted_folder_watch];
+        self.unwatch_removed_folders(locked_registry, &evicted_folder_watches);
+        Self::queue_watch_ended_locked(&locked_registry.registry_state, &evicted_folder_watches);
+        true
+    }
+
+    /// Watch the folder at `watch_path`, the folder `folder_index` of the batch
+    /// `followed_entries`, and follow its entries. While the system watcher has no
+    /// room, end the folder watch listed longest ago before the listing. Answers
+    /// whether the folder is watched. The caller holds the registry lock.
+    #[cfg(target_os = "macos")]
+    fn watch_system_folder_locked(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        watch_path: &Path,
+        followed_entries: &mut FollowedEntries,
+        folder_index: usize,
+    ) -> bool {
+        let Some(folder_watcher) = self.start_folder_watcher() else {
+            return false;
+        };
+        let Some(opened_entries) = &mut followed_entries.opened_entries_by_index[folder_index]
+        else {
+            return false;
+        };
+        loop {
+            let watch_result =
+                folder_watcher.watch(watch_path, &followed_entries.followed_names, opened_entries);
+            match watch_result {
+                Ok(()) => return true,
+                Err(FolderWatchError::NoRoom)
+                    if self.evict_oldest_folder_watch_locked(
+                        locked_registry,
+                        followed_entries.listing_start_sequence,
+                    ) => {}
+                Err(watch_error) => {
+                    tracing::debug!(%watch_error, "a folder gets no change watch");
+                    return false;
+                }
             }
         }
+    }
+
+    /// Place the system watch of each reserved folder. Answers which ones failed, by
+    /// reservation. The caller holds the registry lock.
+    #[cfg(target_os = "macos")]
+    fn place_system_watches_locked(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        reservations: &[WatchReservation],
+        followed_entries: &mut FollowedEntries,
+    ) -> Vec<bool> {
+        reservations
+            .iter()
+            .map(|reservation| {
+                !self.watch_system_folder_locked(
+                    locked_registry,
+                    &reservation.watch_path,
+                    followed_entries,
+                    reservation.result_index,
+                )
+            })
+            .collect()
+    }
+
+    /// Place the system watch of each reserved folder with one update of the system
+    /// watcher. Answers which ones failed, by reservation. The caller holds the
+    /// registry lock.
+    #[cfg(not(target_os = "macos"))]
+    fn place_system_watches_locked(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        reservations: &[WatchReservation],
+    ) -> Vec<bool> {
         let mut is_failed_by_position = vec![true; reservations.len()];
-        if ensure_system_watcher(
+        if !ensure_system_watcher(
             locked_registry,
             &self.raw_event_sender,
             &self.has_raw_event_queue_overflowed,
         ) {
-            let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
-                return;
-            };
-            let watcher_operations: Vec<notify::PathOp> = reservations
+            return is_failed_by_position;
+        }
+        let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
+            return is_failed_by_position;
+        };
+        let watcher_operations: Vec<notify::PathOp> = reservations
+            .iter()
+            .enumerate()
+            .map(|(reservation_position, reservation)| {
+                notify::PathOp::Watch(
+                    reservation.watch_path.clone(),
+                    WatchPathConfig::new(RecursiveMode::NonRecursive)
+                        .with_user_data(reservation_position as u64)
+                        .with_dereference_symlinks(false),
+                )
+            })
+            .collect();
+        is_failed_by_position.fill(false);
+        if let Err(batch_error) = system_watcher.update_paths(watcher_operations) {
+            let failed_operations = batch_error
+                .origin
                 .iter()
-                .enumerate()
-                .map(|(reservation_position, reservation)| {
-                    notify::PathOp::Watch(
-                        reservation.watch_path.clone(),
-                        WatchPathConfig::new(FOLDER_WATCH_MODE)
-                            .with_user_data(reservation_position as u64)
-                            .with_dereference_symlinks(false),
-                    )
-                })
-                .collect();
-            #[cfg(test)]
-            self.update_paths_call_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            is_failed_by_position.fill(false);
-            if let Err(batch_error) = system_watcher.update_paths(watcher_operations) {
-                let failed_operations = batch_error
-                    .origin
-                    .iter()
-                    .chain(batch_error.remaining.iter());
-                for failed_operation in failed_operations {
-                    if let notify::PathOp::Watch(_watch_path, watch_config) = failed_operation {
-                        if let Some(reservation_position) = watch_config.user_data() {
-                            if let Some(is_failed) =
-                                is_failed_by_position.get_mut(reservation_position as usize)
-                            {
-                                *is_failed = true;
-                            }
+                .chain(batch_error.remaining.iter());
+            for failed_operation in failed_operations {
+                if let notify::PathOp::Watch(_watch_path, watch_config) = failed_operation {
+                    if let Some(reservation_position) = watch_config.user_data() {
+                        if let Some(is_failed) =
+                            is_failed_by_position.get_mut(reservation_position as usize)
+                        {
+                            *is_failed = true;
                         }
                     }
                 }
             }
         }
+        is_failed_by_position
+    }
+
+    /// Check each watched path against its open folder, then keep or drop each
+    /// reserved folder watch. The caller holds the registry lock.
+    fn settle_reservations_locked(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        reservations: &[WatchReservation],
+        mut is_failed_by_position: Vec<bool>,
+        folders: &[(Vec<String>, &File)],
+        watch_numbers: &mut [Option<u64>],
+    ) {
         for (reservation_position, reservation) in reservations.iter().enumerate() {
             if is_failed_by_position[reservation_position] {
                 continue;
@@ -1335,7 +1300,7 @@ impl FileServiceWatchRegistry {
                 watch_numbers[reservation.result_index] = None;
             }
         }
-        unwatch_removed_folders(locked_registry, &dropped_folder_watches);
+        self.unwatch_removed_folders(locked_registry, &dropped_folder_watches);
     }
 
     /// Remove this connection's watch number on one folder, and queue
@@ -1399,7 +1364,7 @@ impl FileServiceWatchRegistry {
             .registry_state
             .remove_folder_watch(folder_path_names)
         {
-            unwatch_removed_folders(&mut locked_registry, &[removed_folder_watch]);
+            self.unwatch_removed_folders(&mut locked_registry, &[removed_folder_watch]);
         }
     }
 
@@ -1429,15 +1394,13 @@ impl FileServiceWatchRegistry {
         watch_path: &Path,
         build_change: impl Fn(u64, Vec<String>) -> QueuedChange,
     ) {
-        let found_folder_path_names = lock_watch_paths(&registry_state.folder_names_by_watch_path)
-            .get(watch_path)
-            .cloned();
-        let Some(folder_path_names) = found_folder_path_names else {
+        let Some(folder_path_names) = registry_state.folder_names_by_watch_path.get(watch_path)
+        else {
             return;
         };
         let Some(folder_watch) = registry_state
             .folder_watch_by_folder_names
-            .get(&folder_path_names)
+            .get(folder_path_names)
         else {
             return;
         };
@@ -1462,12 +1425,11 @@ impl FileServiceWatchRegistry {
                 event_result,
             ));
         }
-        unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
+        self.unwatch_removed_folders(&mut locked_registry, &removed_folder_watches);
     }
 
-    /// Handle one drained raw event. An error, or a rescan event for which
-    /// [`is_rescan_of_watched_folder`] is true, marks every queue lost. Another
-    /// rescan event is a content change of its path. An event on path P
+    /// Handle one drained raw event. An error
+    /// or a rescan event marks every queue lost. An event on path P
     /// is an `EntryChanged` on the watch of parent(P), when one
     /// stands. A content or attribute event on a watched folder itself is a
     /// `FolderChanged` on its own watch. A remove or a rename of a folder then ends
@@ -1479,26 +1441,14 @@ impl FileServiceWatchRegistry {
     ) -> Vec<RemovedFolderWatch> {
         let mut removed_folder_watches: Vec<RemovedFolderWatch> = Vec::new();
         let event = match event_result {
-            Ok(event)
-                if !is_rescan_of_watched_folder(
-                    &lock_watch_paths(&registry_state.folder_names_by_watch_path),
-                    &event,
-                ) =>
-            {
-                event
-            }
+            Ok(event) if event.flag() != Some(Flag::Rescan) => event,
             _ => {
                 Self::mark_every_connection_lost_locked(registry_state);
                 return removed_folder_watches;
             }
         };
-        let change_kind = if event.need_rescan() {
-            Some(EntryChangeKind::ContentChanged)
-        } else {
-            map_notify_event_kind(&event.kind)
-        };
         for event_path in &event.paths {
-            if let Some(change_kind) = change_kind {
+            if let Some(change_kind) = map_notify_event_kind(&event.kind) {
                 if let (Some(parent_path), Some(entry_name)) = (
                     event_path.parent(),
                     event_path
@@ -1531,12 +1481,10 @@ impl FileServiceWatchRegistry {
                 }
             }
             if is_path_end(&event.kind) {
-                let ended_folder_names: Vec<Vec<String>> = list_watched_folders_in(
-                    &lock_watch_paths(&registry_state.folder_names_by_watch_path),
-                    event_path,
-                )
-                .cloned()
-                .collect();
+                let ended_folder_names: Vec<Vec<String>> =
+                    list_watched_folders_in(&registry_state.folder_names_by_watch_path, event_path)
+                        .cloned()
+                        .collect();
                 removed_folder_watches.extend(ended_folder_names.iter().filter_map(
                     |folder_path_names| registry_state.remove_folder_watch(folder_path_names),
                 ));
@@ -1545,47 +1493,67 @@ impl FileServiceWatchRegistry {
         Self::queue_watch_ended_locked(registry_state, &removed_folder_watches);
         removed_folder_watches
     }
-}
 
-/// Drop the system watch of each folder of `removed_folder_watches` with one
-/// update of the system watcher, and one more update after each path that has no
-/// system watch. On macOS, [`WatchRegistryState::take_ended_system_watches`] says
-/// which system watches go. The caller holds the registry lock.
-fn unwatch_removed_folders(
-    locked_registry: &mut LockedWatchRegistry,
-    removed_folder_watches: &[RemovedFolderWatch],
-) {
-    let removed_watch_paths = removed_folder_watches
-        .iter()
-        .map(|removed_folder_watch| &removed_folder_watch.watch_path);
+    /// Drop the system watch of each folder of `removed_folder_watches`. The caller
+    /// holds the registry lock.
     #[cfg(target_os = "macos")]
-    let removed_watch_paths = locked_registry
-        .registry_state
-        .take_ended_system_watches(removed_watch_paths)
-        .into_iter();
-    #[cfg(not(target_os = "macos"))]
-    let removed_watch_paths = removed_watch_paths.cloned();
-    let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
-        return;
-    };
-    let mut watcher_operations: Vec<notify::PathOp> =
-        removed_watch_paths.map(notify::PathOp::Unwatch).collect();
-    while !watcher_operations.is_empty() {
+    fn unwatch_removed_folders(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        removed_folder_watches: &[RemovedFolderWatch],
+    ) {
+        let Some(Some(folder_watcher)) = self.folder_watcher.get() else {
+            return;
+        };
+        if removed_folder_watches.is_empty() {
+            return;
+        }
         #[cfg(test)]
         {
             locked_registry.unwatch_update_count += 1;
         }
-        watcher_operations = match system_watcher.update_paths(watcher_operations) {
-            Ok(()) => Vec::new(),
-            Err(update_error) => update_error.remaining,
+        #[cfg(not(test))]
+        let _ = locked_registry;
+        for removed_folder_watch in removed_folder_watches {
+            folder_watcher.unwatch(&removed_folder_watch.watch_path);
+        }
+    }
+
+    /// Drop the system watch of each folder of `removed_folder_watches` with one
+    /// update of the system watcher, and one more update after each path that has no
+    /// system watch. The caller holds the registry lock.
+    #[cfg(not(target_os = "macos"))]
+    fn unwatch_removed_folders(
+        &self,
+        locked_registry: &mut LockedWatchRegistry,
+        removed_folder_watches: &[RemovedFolderWatch],
+    ) {
+        let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
+            return;
         };
+        let mut watcher_operations: Vec<notify::PathOp> = removed_folder_watches
+            .iter()
+            .map(|removed_folder_watch| {
+                notify::PathOp::Unwatch(removed_folder_watch.watch_path.clone())
+            })
+            .collect();
+        while !watcher_operations.is_empty() {
+            #[cfg(test)]
+            {
+                locked_registry.unwatch_update_count += 1;
+            }
+            watcher_operations = match system_watcher.update_paths(watcher_operations) {
+                Ok(()) => Vec::new(),
+                Err(update_error) => update_error.remaining,
+            };
+        }
     }
 }
 
 /// Make the system watcher at the first install. The callback only
-/// enqueues raw events. On macOS it drops the events for which
-/// [`is_about_watched_folder`] is false. Answers whether a watcher stands. The
-/// caller holds the registry lock.
+/// enqueues raw events. Answers whether a watcher stands. The caller holds the
+/// registry lock.
+#[cfg(not(target_os = "macos"))]
 fn ensure_system_watcher(
     locked_registry: &mut LockedWatchRegistry,
     raw_event_sender: &SyncSender<notify::Result<Event>>,
@@ -1596,35 +1564,7 @@ fn ensure_system_watcher(
     }
     let callback_sender = raw_event_sender.clone();
     let has_callback_queue_overflowed = Arc::clone(has_raw_event_queue_overflowed);
-    #[cfg(target_os = "macos")]
-    let folder_names_by_watch_path =
-        Arc::clone(&locked_registry.registry_state.folder_names_by_watch_path);
-    #[cfg(all(test, target_os = "macos"))]
-    let last_event_thread = Arc::clone(&locked_registry.last_event_thread);
-    #[cfg(all(test, target_os = "macos"))]
-    let last_rescan_event = Arc::clone(&locked_registry.last_rescan_event);
     match notify::recommended_watcher(move |event_result: notify::Result<Event>| {
-        #[cfg(all(test, target_os = "macos"))]
-        {
-            *last_event_thread.lock().expect("the event thread lock") =
-                Some(std::thread::current().id());
-            if let Ok(event) = &event_result {
-                if is_rescan_of_watched_folder(
-                    &lock_watch_paths(&folder_names_by_watch_path),
-                    event,
-                ) {
-                    *last_rescan_event.lock().expect("the rescan event lock") = Some(event.clone());
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        enqueue_watched_event(
-            &folder_names_by_watch_path,
-            &callback_sender,
-            &has_callback_queue_overflowed,
-            event_result,
-        );
-        #[cfg(not(target_os = "macos"))]
         enqueue_raw_event(
             &callback_sender,
             &has_callback_queue_overflowed,

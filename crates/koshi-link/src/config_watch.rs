@@ -5,7 +5,9 @@
 //! thread places a watch on each file that [`WatchedConfigFiles`] lists when
 //! it exists, and on the nearest folder at or above its parent that exists.
 //! On Windows, `notify` places a watch on a file on the file's folder, and
-//! reports the events of that file alone.
+//! reports the events of that file alone. On macOS, a watch follows the file by
+//! its name in its folder, and the folder by its name in the folder above it.
+//! No watch takes in what is below a subfolder.
 //!
 //! An event counts when it is not an access, and one of its paths is a listed
 //! file or a folder above one. An event with no path, and an error the watch
@@ -22,6 +24,8 @@
 //! starts.
 
 use std::collections::BTreeSet;
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +34,12 @@ use std::thread;
 use std::time::Duration;
 
 use notify::event::{MetadataKind, ModifyKind};
-use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
+use notify::{Event, EventKind};
+#[cfg(not(target_os = "macos"))]
+use notify::{PathOp, Watcher};
+
+#[cfg(target_os = "macos")]
+use crate::folder_watcher::{FolderWatcher, FollowedNames, OpenedEntries, OTHER_NAMES_CHANGED};
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +47,13 @@ mod tests;
 /// How long the watch thread waits with no event that counts before it reads
 /// the files.
 pub const CONFIG_CHANGE_SETTLE_DURATION: Duration = Duration::from_millis(100);
+
+/// The watches that the watch thread placed. Dropping it removes them.
+#[cfg(target_os = "macos")]
+type PlacedWatches = FolderWatcher;
+/// The watches that the watch thread placed. Dropping it removes them.
+#[cfg(not(target_os = "macos"))]
+type PlacedWatches = notify::RecommendedWatcher;
 
 /// The config files one process reads, and what it does with a new reading of
 /// them.
@@ -220,7 +236,7 @@ fn run_config_watch(
 fn place_watches_and_reload(
     watched_config_files: &mut impl WatchedConfigFiles,
     watched_file_paths: &mut Vec<PathBuf>,
-    placed_watches: &mut Option<RecommendedWatcher>,
+    placed_watches: &mut Option<PlacedWatches>,
     watch_signal: &Arc<WatchSignal>,
 ) -> bool {
     loop {
@@ -308,13 +324,13 @@ fn resolve_real_path(config_file_path: &Path) -> Option<PathBuf> {
 
 /// A new watcher that notes its events in `watch_signal`, with one watch on
 /// the [`find_watch_target`] of each of `watched_file_paths`, and one text per
-/// watch that could not be placed. On macOS the watches share one event stream,
-/// which starts once for all of them. The watcher is `None` when it could not be
+/// watch that could not be placed. The watcher is `None` when it could not be
 /// made.
+#[cfg(not(target_os = "macos"))]
 fn place_watches(
     watched_file_paths: &[PathBuf],
     watch_signal: &Arc<WatchSignal>,
-) -> (Option<RecommendedWatcher>, Vec<String>) {
+) -> (Option<PlacedWatches>, Vec<String>) {
     let watcher_watch_signal = Arc::clone(watch_signal);
     let watcher_result = notify::recommended_watcher(move |event_result| {
         watcher_watch_signal.note_event_result(&event_result);
@@ -358,10 +374,84 @@ fn place_watches(
     (Some(watcher), watch_failure_texts)
 }
 
+/// A new watcher that notes its events in `watch_signal`, with the watches that
+/// [`list_followed_names`] gives for each of the [`list_counted_paths`] of
+/// `watched_file_paths`, and one text per watch that could not be placed. The
+/// watcher is `None` when it could not be made.
+#[cfg(target_os = "macos")]
+fn place_watches(
+    watched_file_paths: &[PathBuf],
+    watch_signal: &Arc<WatchSignal>,
+) -> (Option<PlacedWatches>, Vec<String>) {
+    let watcher_watch_signal = Arc::clone(watch_signal);
+    let watcher_result = FolderWatcher::start(usize::MAX, move |event| {
+        if event.kind != OTHER_NAMES_CHANGED {
+            watcher_watch_signal.note_event_result(&Ok(event));
+        }
+    });
+    let folder_watcher = match watcher_result {
+        Ok(folder_watcher) => folder_watcher,
+        Err(watcher_error) => {
+            return (
+                None,
+                vec![format!(
+                    "could not watch the config files for changes: {watcher_error}"
+                )],
+            );
+        }
+    };
+    let followed_names: BTreeSet<(PathBuf, OsString)> = list_counted_paths(watched_file_paths)
+        .iter()
+        .flat_map(|counted_path| list_followed_names(counted_path))
+        .collect();
+    let mut watch_failure_texts = Vec::new();
+    for (folder_path, entry_name) in followed_names {
+        let watch_result = folder_watcher.watch(
+            &folder_path,
+            &FollowedNames::Named(BTreeSet::from([entry_name.clone()])),
+            &mut OpenedEntries::default(),
+        );
+        if let Err(watch_error) = watch_result {
+            watch_failure_texts.push(format!(
+                "could not watch {} for changes: {watch_error}",
+                folder_path.join(entry_name).display()
+            ));
+        }
+    }
+    (Some(folder_watcher), watch_failure_texts)
+}
+
+/// The names to follow for `config_file_path`, each with its folder: the next name
+/// of the path in the nearest folder at or above its parent that exists, and,
+/// when that folder is the file's own parent, the name of that folder in the
+/// folder above it. Empty when no folder at or above its parent exists. Example:
+/// `koshi.kdl` in `/home/user/.config/koshi`, and `koshi` in
+/// `/home/user/.config`.
+#[cfg(target_os = "macos")]
+fn list_followed_names(config_file_path: &Path) -> Vec<(PathBuf, OsString)> {
+    let mut followed_names = Vec::new();
+    // The path of a name, and the folder that holds the name.
+    let mut named_paths = config_file_path
+        .ancestors()
+        .filter_map(|named_path| Some((named_path.parent()?, named_path.file_name()?)));
+    let nearest_name = named_paths.find(|(folder_path, _)| folder_path.is_dir());
+    if let Some((folder_path, entry_name)) = nearest_name {
+        followed_names.push((folder_path.to_path_buf(), entry_name.to_os_string()));
+        // The folder above the config folder reports a move or a delete of it.
+        if config_file_path.parent() == Some(folder_path) {
+            followed_names.extend(named_paths.next().map(|(folder_path, entry_name)| {
+                (folder_path.to_path_buf(), entry_name.to_os_string())
+            }));
+        }
+    }
+    followed_names
+}
+
 /// Where the watches for `config_file_path` go: the file when it exists, the
 /// nearest folder at or above its parent that exists, and, when that folder is
 /// the file's own parent, the folder above it, in that order. Empty when no
 /// folder at or above its parent exists.
+#[cfg(not(target_os = "macos"))]
 fn list_watch_targets(config_file_path: &Path) -> Vec<PathBuf> {
     let mut watch_targets = Vec::new();
     if config_file_path.is_file() {

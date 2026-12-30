@@ -31,7 +31,6 @@ use koshi_ipc::file_service::{
 };
 
 #[cfg(target_os = "macos")]
-mod followed_files;
 #[cfg(target_os = "macos")]
 mod macos_entry_attributes;
 pub(crate) mod watch;
@@ -700,93 +699,19 @@ fn check_stored_name_unix(
     use std::os::fd::AsRawFd;
     let entry_name_c_string =
         c_string_for_entry_name(requested_name).ok_or(FileServiceRefusal::InvalidName)?;
-    let attribute_list = libc::attrlist {
-        bitmapcount: 5,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_NAME,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    let mut attribute_buffer = vec![0u8; 4096];
-    // SAFETY: `parent_folder` is an open folder handle. The name bytes
-    // end at the string's NUL. `attribute_list` asks for one attribute,
-    // the entry name. `attribute_buffer` is writable storage of the
-    // size given. `FSOPT_NOFOLLOW` names the entry itself.
-    let list_result = unsafe {
-        libc::getattrlistat(
-            parent_folder.as_raw_fd(),
-            entry_name_c_string.as_ptr(),
-            std::ptr::addr_of!(attribute_list).cast_mut().cast(),
-            attribute_buffer.as_mut_ptr().cast(),
-            attribute_buffer.len(),
-            libc::FSOPT_NOFOLLOW as libc::c_ulong,
-        )
-    };
-    if list_result < 0 {
-        let list_error = io::Error::last_os_error();
-        return Err(match list_error.kind() {
-            io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
-            _ => FileServiceRefusal::IoError {
-                error_detail: list_error.to_string(),
-            },
-        });
-    }
-    let stored_name_bytes = stored_name_bytes_from_reply(&attribute_buffer)?;
-    if stored_name_bytes == requested_name.as_bytes() {
+    let stored_name =
+        koshi_link::stored_name::read_stored_name(parent_folder.as_raw_fd(), &entry_name_c_string)
+            .map_err(|read_error| match read_error.kind() {
+                io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
+                _ => FileServiceRefusal::IoError {
+                    error_detail: read_error.to_string(),
+                },
+            })?;
+    if stored_name == *requested_name {
         Ok(())
     } else {
         Err(FileServiceRefusal::NotFound)
     }
-}
-
-/// The stored name bytes of one `getattrlist` reply that asked for
-/// `ATTR_CMN_NAME` alone. The reply opens with a length word. The one
-/// attrreference follows it, and its data offset counts from the
-/// attrreference. The name must lie inside the reply length.
-///
-/// # Errors
-/// [`FileServiceRefusal::IoError`] on a malformed reply.
-#[cfg(target_os = "macos")]
-fn stored_name_bytes_from_reply(attribute_buffer: &[u8]) -> Result<Vec<u8>, FileServiceRefusal> {
-    fn malformed_reply() -> FileServiceRefusal {
-        FileServiceRefusal::IoError {
-            error_detail: "the name attribute reply is malformed".to_string(),
-        }
-    }
-    let reply_length_bytes = attribute_buffer.get(0..4).ok_or_else(malformed_reply)?;
-    let reply_length_word: [u8; 4] = reply_length_bytes
-        .try_into()
-        .map_err(|_| malformed_reply())?;
-    let reply_length = u32::from_ne_bytes(reply_length_word) as usize;
-    if reply_length < 12 || reply_length > attribute_buffer.len() {
-        return Err(malformed_reply());
-    }
-    let name_offset_bytes = attribute_buffer.get(4..8).ok_or_else(malformed_reply)?;
-    let name_offset_word: [u8; 4] = name_offset_bytes
-        .try_into()
-        .map_err(|_| malformed_reply())?;
-    let name_data_offset = i32::from_ne_bytes(name_offset_word);
-    let name_length_bytes = attribute_buffer.get(8..12).ok_or_else(malformed_reply)?;
-    let name_length_word: [u8; 4] = name_length_bytes
-        .try_into()
-        .map_err(|_| malformed_reply())?;
-    let name_data_length = u32::from_ne_bytes(name_length_word) as usize;
-    if name_data_offset < 0 {
-        return Err(malformed_reply());
-    }
-    let name_start_byte_index = 4usize.saturating_add(name_data_offset as usize);
-    let name_end_byte_index = name_start_byte_index.saturating_add(name_data_length);
-    if name_end_byte_index > reply_length {
-        return Err(malformed_reply());
-    }
-    let mut stored_name_bytes =
-        attribute_buffer[name_start_byte_index..name_end_byte_index].to_vec();
-    if stored_name_bytes.last() == Some(&0) {
-        stored_name_bytes.pop();
-    }
-    Ok(stored_name_bytes)
 }
 
 /// Check the stored name without following links. If the alternate
@@ -2320,6 +2245,7 @@ fn watch_created_folder(
         .add_folder_watches(
             server,
             &[(folder_path_names.clone(), &folder_file)],
+            None,
             watch_registry.take_listing_start_sequence(),
         )
         .first()
@@ -2344,7 +2270,7 @@ fn watch_created_folder(
     }
 }
 
-/// Answer one `ReadAttributes` call. The call watches the entry's folder for
+/// Answer one `ReadAttributes` call. The call watches the entry in its folder for
 /// the connection, reads the folder's own attributes, then reads the entry. A
 /// root is its own folder.
 ///
@@ -2356,11 +2282,13 @@ fn answer_read_attributes_call(
     path_names: &[String],
 ) -> Result<FileServiceAnswer, FileServiceRefusal> {
     let (folder_path_names, folder_file) = open_parent_folder(path_names)?;
+    let entry_names = &path_names[folder_path_names.len()..];
     let watch_registry = &server.watch_registry;
     let change_watch_number = watch_registry
         .add_folder_watches(
             server,
             &[(folder_path_names, &folder_file)],
+            Some(entry_names),
             watch_registry.take_listing_start_sequence(),
         )
         .first()
@@ -2893,6 +2821,7 @@ fn serve_list_folder_call(
         .add_folder_watches(
             server,
             &[(folder_path_names.clone(), &folder_file)],
+            None,
             listing_start_sequence,
         )
         .first()
@@ -2946,7 +2875,7 @@ fn serve_list_folder_call(
                 .iter()
                 .map(|(stored_names, subfolder_file)| (stored_names.clone(), subfolder_file))
                 .collect();
-            watch_registry.add_folder_watches(server, &batch_folders, listing_start_sequence)
+            watch_registry.add_folder_watches(server, &batch_folders, None, listing_start_sequence)
         };
         for ((stored_names, subfolder_file), subfolder_watch_number) in
             opened_folders.into_iter().zip(batch_watch_numbers)
@@ -3222,8 +3151,6 @@ fn serve_read_range_call(
     let Some(entry_name) = &resolved.entry_name else {
         return RangeServeOutcome::Refused(FileServiceRefusal::NotRegularFile);
     };
-    #[cfg(target_os = "macos")]
-    server.watch_registry.follow_read_file(path_names);
     let (mut opened_file, opened_metadata) = match open_verified_regular_file_at(
         &resolved.parent_folder,
         entry_name,

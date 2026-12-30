@@ -1,12 +1,9 @@
 //! Tests for the config watch: which events count, and the reads a real
 //! watch makes for writes, creations and renames of the files it watches.
 
-use std::ffi::OsStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, RemoveKind};
-
-use notify::RecursiveMode;
 
 use super::*;
 
@@ -54,35 +51,6 @@ fn start_recorded_watch(
         "the watch reads the files once when it starts"
     );
     (config_file_watch, read_receiver)
-}
-
-/// Place a watch of its own on `folder_path`, write the file
-/// `.change-marker` in it, and return once that watch reports the file. A
-/// macOS watch numbers every change in the order it happened, and a watch
-/// placed after this returns reports no change made before the marker.
-fn wait_until_changes_so_far_are_numbered(folder_path: &Path) {
-    let (event_sender, event_receiver) = mpsc::channel();
-    let mut marker_watcher = notify::recommended_watcher(move |event_result| {
-        let _ = event_sender.send(event_result);
-    })
-    .expect("the marker watcher is made");
-    marker_watcher
-        .watch(folder_path, RecursiveMode::NonRecursive)
-        .expect("the marker watch is placed");
-    fs::write(folder_path.join(".change-marker"), "marker").expect("the marker is written");
-    loop {
-        let marker_event = event_receiver
-            .recv_timeout(READ_WAIT_LIMIT)
-            .expect("the marker watch reports an event")
-            .expect("the marker watch reports no error");
-        if marker_event
-            .paths
-            .iter()
-            .any(|event_path| event_path.file_name() == Some(OsStr::new(".change-marker")))
-        {
-            return;
-        }
-    }
 }
 
 /// Wait out the settle time of the start read, so a write that follows is
@@ -191,6 +159,55 @@ fn a_stopped_signal_ends_each_wait_also_while_an_event_is_marked() {
     assert!(!watch_signal.wait_for_counted_event());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_watch_follows_the_next_name_of_the_path_in_the_nearest_folder_that_exists() {
+    let config_directory = tempfile::tempdir().expect("a temporary folder");
+    let config_folder_path = config_directory.path();
+    let parent_path = config_folder_path
+        .parent()
+        .expect("the temporary folder has a parent");
+    let config_folder_name = config_folder_path
+        .file_name()
+        .expect("the temporary folder has a name");
+
+    assert_eq!(
+        list_followed_names(&config_folder_path.join("koshi.kdl")),
+        [
+            (config_folder_path.to_path_buf(), "koshi.kdl".into()),
+            (parent_path.to_path_buf(), config_folder_name.to_os_string()),
+        ]
+    );
+    assert_eq!(
+        list_followed_names(&config_folder_path.join("themes").join("nord.kdl")),
+        [(config_folder_path.to_path_buf(), "themes".into())]
+    );
+    assert_eq!(
+        list_followed_names(Path::new("/koshi.kdl")),
+        [(PathBuf::from("/"), "koshi.kdl".into())]
+    );
+    assert_eq!(list_followed_names(Path::new("koshi.kdl")), []);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_to_the_file_behind_a_linked_config_file_is_read() {
+    let config_directory = tempfile::tempdir().expect("a temporary folder");
+    let real_directory = tempfile::tempdir().expect("a temporary folder");
+    let real_file_path = real_directory.path().join("shared.kdl");
+    fs::write(&real_file_path, "pane {}\n").expect("the file is written");
+    let config_file_path = config_directory.path().join("koshi.kdl");
+    std::os::unix::fs::symlink(&real_file_path, &config_file_path).expect("the link is made");
+    let (_config_file_watch, read_receiver) =
+        start_recorded_watch(move || vec![config_file_path.clone()]);
+    wait_past_settle();
+
+    fs::write(&real_file_path, "pane { min-columns 20; }\n").expect("the file is written");
+
+    assert_eq!(read_receiver.recv_timeout(READ_WAIT_LIMIT), Ok(Vec::new()));
+}
+
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_watch_goes_on_the_file_and_the_nearest_folder_above_it_that_exists() {
     let config_directory = tempfile::tempdir().expect("a temporary folder");
@@ -234,7 +251,6 @@ fn a_config_folder_moved_away_and_recreated_is_read_again() {
     fs::create_dir(&config_folder_path).expect("the config folder is made");
     let config_file_path = config_folder_path.join("koshi.kdl");
     fs::write(&config_file_path, "pane {}\n").expect("the file is written");
-    wait_until_changes_so_far_are_numbered(config_directory.path());
     let listed_file_path = config_file_path.clone();
     let (_config_file_watch, read_receiver) =
         start_recorded_watch(move || vec![listed_file_path.clone()]);
@@ -329,7 +345,6 @@ fn writes_to_the_log_and_upload_folders_read_no_file() {
     let uploads_directory = config_directory.path().join("uploads");
     fs::create_dir(&logs_directory).expect("the log folder is made");
     fs::create_dir(&uploads_directory).expect("the upload folder is made");
-    wait_until_changes_so_far_are_numbered(config_directory.path());
     let listed_file_path = config_file_path.clone();
     let (_config_file_watch, read_receiver) =
         start_recorded_watch(move || vec![listed_file_path.clone()]);
@@ -339,11 +354,13 @@ fn writes_to_the_log_and_upload_folders_read_no_file() {
     fs::write(uploads_directory.join("report.pdf"), "bytes").expect("the upload is written");
     fs::write(logs_directory.join("koshi-log-router.log"), "line\nline\n")
         .expect("the log is written");
+    fs::write(config_directory.path().join("koshi.kdl.swp"), "swap")
+        .expect("the neighbor is written");
 
     assert_eq!(
         read_receiver.recv_timeout(QUIET_WINDOW),
         Err(RecvTimeoutError::Timeout),
-        "a write to the log or upload folder reads no file"
+        "a write to the log or upload folder or to a neighbor reads no file"
     );
     fs::write(&config_file_path, "pane {}\n").expect("the file is written");
     assert_eq!(
