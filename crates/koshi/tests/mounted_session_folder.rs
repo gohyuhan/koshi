@@ -249,6 +249,33 @@ fn an_app_reads_lists_and_saves_in_the_mounted_folder_and_sees_what_desk_changes
 
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_tool_that_walks_the_folder_lists_a_link_to_a_parent_folder_and_ends() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    std::os::unix::fs::symlink("..", subject_folder.join("up")).expect("the link is made");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    let walk = std::process::Command::new("/usr/bin/find")
+        .arg(&mounted_folder)
+        .args(["-type", "l"])
+        .output()
+        .expect("find runs");
+
+    assert!(walk.status.success(), "{walk:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&walk.stdout),
+        format!("{}\n", mounted_folder.join("up").display())
+    );
+    assert_eq!(
+        std::fs::read_link(mounted_folder.join("up")).expect("the link reads"),
+        Path::new("..")
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
 fn a_program_of_desk_does_not_run_from_the_mounted_folder() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -260,6 +287,22 @@ fn a_program_of_desk_does_not_run_from_the_mounted_folder() {
         .expect("the program is made executable");
     let laptop = Laptop::start(&test_session);
     laptop.assert_folder_opens();
+    if cfg!(target_os = "linux") {
+        let mount_table =
+            std::fs::read_to_string("/proc/self/mounts").expect("the mount table reads");
+        let mount_line = mount_table
+            .lines()
+            .find(|line| {
+                line.split(' ').nth(1).map(Path::new) == Some(laptop.get_mount_path().as_ref())
+            })
+            .expect("the folder stands in the mount table");
+        assert_eq!(
+            mount_line.split(' ').nth(2),
+            Some("fuse.koshi"),
+            "{mount_line}"
+        );
+        assert!(!mount_line.contains("allow_other"), "{mount_line}");
+    }
     let mounted_program = laptop.resolve_mounted_path(&desk_program);
     assert_eq!(
         std::fs::read(&mounted_program).expect("the program reads"),
@@ -394,6 +437,47 @@ fn a_terminal_that_follows_a_closed_folder_does_not_hold_back_a_router_restart()
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     assert!(follow_thread.join().expect("the follow ends"));
+}
+
+/// A measurement: the time one read of an app waits when the viewer's router
+/// restarts right before it. Run it on a release build with `--nocapture`.
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn the_time_a_read_waits_across_a_router_restart() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    for run in 1..=3 {
+        write_file(
+            &subject_folder.join(format!("notes-{run}.txt")),
+            b"hello notes",
+        );
+    }
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    for run in 1..=3 {
+        let mounted_file =
+            laptop.resolve_mounted_path(&subject_folder.join(format!("notes-{run}.txt")));
+        let restart_started_at = Instant::now();
+        assert_eq!(
+            send_router_request(
+                &mut connect_to_router(&laptop.runtime_directory),
+                RouterRequestKind::Restart,
+            ),
+            RouterResult::Restarting
+        );
+
+        assert_eq!(
+            std::fs::read(&mounted_file).expect("the file reads"),
+            b"hello notes"
+        );
+
+        eprintln!(
+            "read across a router restart, run {run}: {:?}",
+            restart_started_at.elapsed()
+        );
+        // The next restart is asked of the router that this one started.
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 #[test]

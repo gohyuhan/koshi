@@ -384,6 +384,38 @@ fn a_connection_of_another_account_closes_and_opens_no_stream() {
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
 }
 
+/// The client closes before the loop accepts it. No process of this machine
+/// holds the peer of the accepted socket.
+#[test]
+fn a_connection_whose_owner_cannot_be_read_opens_no_stream() {
+    let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    drop(TcpStream::connect(listen_address).expect("connect the client that closes"));
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let snapshot_engine = viewer_engine.clone();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: snapshot_engine.clone(),
+                forward_id: Some(1),
+            })
+        },
+        accept_source,
+        &signal,
+    );
+
+    // The loop accepts in order. This client is read after the closed one.
+    let _own_client = TcpStream::connect(listen_address).expect("connect as this account");
+    wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
+    assert_eq!(snapshot_count.load(Ordering::SeqCst), 1);
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
 /// Accept one client on a loop whose `snapshot` never lets it open,
 /// stop the signal while the loop waits, and check that the loop ends
 /// and the client's connection closes.

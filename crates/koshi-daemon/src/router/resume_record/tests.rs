@@ -19,6 +19,21 @@ fn empty_body_with_session_folder() -> RouterResumeBody {
 }
 
 #[test]
+fn a_resume_record_that_cannot_be_read_is_rejected_and_deleted() {
+    let test_directory = tempfile::tempdir().expect("a test folder");
+    let record_path = test_directory.path().join(ROUTER_RESUME_FILE_NAME);
+    std::fs::write(&record_path, b"{\"reader_process_id\":").expect("the cut record is written");
+
+    let resume_read = read_router_resume_record(&record_path);
+
+    assert!(matches!(
+        resume_read.outcome,
+        RouterResumeReadOutcome::Rejected
+    ));
+    assert!(!record_path.exists());
+}
+
+#[test]
 fn session_folder_descriptor_round_trips_through_json() {
     let body = empty_body_with_session_folder();
     let body_bytes = serde_json::to_vec(&body).expect("the body encodes");

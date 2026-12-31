@@ -562,3 +562,170 @@ fn a_folder_with_names_this_machine_cannot_show_is_named_once_to_an_attached_ter
     assert_eq!(list_hidden_names().len(), 18);
     folder.close();
 }
+
+/// Measurements on a release build over a link with a round trip of 180 ms.
+/// Run with `cargo test --release -p koshi --test session_folder_reads --
+/// --ignored --nocapture`.
+mod measurements {
+    use std::sync::mpsc;
+
+    use koshi_daemon::session_folder::SessionFolder;
+    use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
+
+    use common::link_relay::start_link_relay;
+    use common::session_folder_desk::lookup_subject_entry_in;
+
+    use super::*;
+
+    const ONE_WAY_DELAY: Duration = Duration::from_millis(90);
+    const TEN_MEBIBYTES: u64 = 10 << 20;
+    const ONE_GIBIBYTE: u64 = 1 << 30;
+    /// The bytes one read of an app asks for.
+    const READ_BYTE_COUNT: u64 = 128 * 1024;
+
+    /// A desk file of `byte_count` bytes in which no two blocks are equal.
+    fn write_desk_file(file_path: &std::path::Path, byte_count: u64) {
+        use std::io::Write;
+        let mut desk_file =
+            std::io::BufWriter::new(std::fs::File::create(file_path).expect("the file makes"));
+        for block_number in 0..byte_count / 1024 {
+            let mut block = [0x41_u8; 1024];
+            block[..8].copy_from_slice(&block_number.to_le_bytes());
+            desk_file.write_all(&block).expect("the block writes");
+        }
+    }
+
+    /// Open the file and read it whole, as an app does.
+    fn time_open(folder: &SessionFolder, entry_id: u64, byte_count: u64) -> Duration {
+        let started_at = Instant::now();
+        folder.open_file(entry_id, true).expect("the file opens");
+        let mut read_bytes = Vec::new();
+        let mut offset = 0;
+        while offset < byte_count {
+            read_bytes.clear();
+            folder
+                .read_file_range(entry_id, offset, READ_BYTE_COUNT, &mut read_bytes)
+                .expect("the range reads");
+            offset += read_bytes.len() as u64;
+        }
+        started_at.elapsed()
+    }
+
+    fn print_times(setup: &str, mut times: Vec<Duration>) {
+        times.sort_unstable();
+        eprintln!(
+            "{setup}: median {:?}, worst {:?}, {} samples",
+            times[times.len() / 2],
+            times[times.len() - 1],
+            times.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn file_times_over_a_slow_link() {
+        let test_session = start_session_folder_test_session();
+        let (subject_folder, _) = make_subject_folder(&test_session);
+        write_desk_file(&subject_folder.join("ten.bin"), TEN_MEBIBYTES);
+        write_desk_file(&subject_folder.join("large.bin"), ONE_GIBIBYTE);
+        let group_count = 12;
+        for group_number in 0..group_count * 3 {
+            let listed_folder = subject_folder.join(format!("group-{group_number}/listed"));
+            std::fs::create_dir_all(&listed_folder).expect("the folders make");
+            write_file(&listed_folder.join("one.txt"), b"one");
+        }
+        let link_relay = start_link_relay(test_session.listener_address, ONE_WAY_DELAY);
+        let saved_desk = SavedServer {
+            server_addresses: ServerAddresses::from_single_address(
+                link_relay.relay_address.to_string(),
+            ),
+            ..test_session.build_saved_desk()
+        };
+
+        let mut uncached_open_times = Vec::new();
+        let mut cached_open_times = Vec::new();
+        let mut first_read_times = Vec::new();
+        let mut save_times = Vec::new();
+        for run in 0..3 {
+            let state_directory = tempfile::tempdir().expect("the viewer state folder");
+            let folder = std::sync::Arc::new(
+                SessionFolder::open(state_directory.path(), &saved_desk).expect("the folder opens"),
+            );
+            let (signal_sender, signal_receiver) = mpsc::channel();
+            folder.set_signal_listener(std::sync::Arc::new(move |session_folder_signal| {
+                let _ = signal_sender.send(session_folder_signal);
+            }));
+            let subject_entry_id = lookup_subject_entry_in(&folder, &subject_folder);
+            let find_entry = |name: &str| {
+                folder
+                    .lookup_entry(subject_entry_id, name)
+                    .expect("the file looks up")
+                    .entry_id
+            };
+            let ten_entry_id = find_entry("ten.bin");
+            uncached_open_times.push(time_open(&folder, ten_entry_id, TEN_MEBIBYTES));
+            cached_open_times.push(time_open(&folder, ten_entry_id, TEN_MEBIBYTES));
+
+            // Listings 2.1 s apart, each of a folder under its own parent.
+            // No listing brings the next one with it.
+            let group_entry_ids: Vec<u64> = (run * group_count..(run + 1) * group_count)
+                .map(|group_number| find_entry(&format!("group-{group_number}")))
+                .collect();
+            let time_listing = |group_entry_id: u64| {
+                std::thread::sleep(Duration::from_millis(2100));
+                let started_at = Instant::now();
+                let listed_entry_id = folder
+                    .lookup_entry(group_entry_id, "listed")
+                    .expect("the folder looks up")
+                    .entry_id;
+                folder
+                    .list_folder(listed_entry_id)
+                    .expect("the folder lists");
+                started_at.elapsed()
+            };
+            let (idle_ids, busy_ids) = group_entry_ids.split_at(6);
+            print_times(
+                &format!("run {}, listing with no read", run + 1),
+                idle_ids
+                    .iter()
+                    .map(|entry_id| time_listing(*entry_id))
+                    .collect(),
+            );
+            let large_entry_id = find_entry("large.bin");
+            let reading_folder = std::sync::Arc::clone(&folder);
+            let read_thread = std::thread::spawn(move || {
+                time_open(&reading_folder, large_entry_id, ONE_GIBIBYTE)
+            });
+            let mut busy_listing_times = Vec::new();
+            for entry_id in busy_ids {
+                if read_thread.is_finished() {
+                    break;
+                }
+                busy_listing_times.push(time_listing(*entry_id));
+            }
+            print_times(
+                &format!("run {}, listing while 1 GiB is read", run + 1),
+                busy_listing_times,
+            );
+            first_read_times.push(read_thread.join().expect("the read ends"));
+
+            let started_at = Instant::now();
+            folder
+                .write_file_range(large_entry_id, ONE_GIBIBYTE / 2, &[run as u8; 4096])
+                .expect("the block writes");
+            folder.sync_file(large_entry_id).expect("the file syncs");
+            while !matches!(
+                signal_receiver
+                    .recv_timeout(WAIT_DURATION)
+                    .expect("desk saves the edit"),
+                SessionFolderSignal::EditSaved { .. }
+            ) {}
+            save_times.push(started_at.elapsed());
+            folder.close();
+        }
+        print_times("10 MiB open, not cached", uncached_open_times);
+        print_times("10 MiB open, cached", cached_open_times);
+        print_times("1 GiB first read", first_read_times);
+        print_times("1 GiB save with one changed block", save_times);
+    }
+}

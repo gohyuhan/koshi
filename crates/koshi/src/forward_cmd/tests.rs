@@ -361,6 +361,18 @@ fn listing_rows_name_state_and_the_open_mark() {
 }
 
 #[test]
+fn sharing_the_ssh_agent_with_no_saved_server_is_refused() {
+    let refusal =
+        run_forward_command(&[], &[], None, None, Some(&ForwardCommand::SshAgent)).unwrap_err();
+
+    assert!(matches!(
+        refusal,
+        CliError::InvalidArgs { detail }
+            if detail == "koshi forward ssh-agent runs on the viewer with --remote <server>"
+    ));
+}
+
+#[test]
 fn closing_an_unknown_forward_id_fails_and_closing_every_forward_of_none_does_not() {
     assert_eq!(
         report_closed_forwards(Some(7), &[])

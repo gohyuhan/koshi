@@ -298,6 +298,56 @@ fn starting_listeners_binds_a_private_socket_and_stopping_removes_it() {
     assert!(!PathBuf::from(&socket_address).exists());
 }
 
+/// The test needs root, the one account that starts a program as `nobody`.
+/// Without it the test prints that it is skipped and returns.
+#[cfg(unix)]
+#[test]
+fn a_viewer_socket_connection_of_another_account_closes_and_reaches_no_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `geteuid` reads this process's own identity and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: connecting as another account needs root");
+        return;
+    }
+    // SAFETY: the name is a valid C string. `getpwnam` answers null or a record
+    // that stays valid until the next call from this thread.
+    let Some(nobody_account) = (unsafe { libc::getpwnam(c"nobody".as_ptr()).as_ref() }) else {
+        eprintln!("skipped: this machine has no nobody account");
+        return;
+    };
+    let runtime_directory = create_runtime_directory();
+    let session_id = SessionId::new();
+    let socket_address =
+        compute_viewer_socket_address(runtime_directory.path(), session_id, "SSH_AUTH_SOCK");
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec!["SSH_AUTH_SOCK".to_string()];
+    let (inbox_sender, inbox_receiver) = mpsc::channel();
+    runtime.start_viewer_socket_listeners(runtime_directory.path(), session_id, inbox_sender);
+    // Open the way to the socket. Only the peer check refuses `nobody`.
+    for (path, mode) in [
+        (runtime_directory.path().to_path_buf(), 0o755),
+        (PathBuf::from(&socket_address), 0o666),
+    ] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("open the path to every account");
+    }
+
+    let other_account_status = std::process::Command::new("/usr/bin/nc")
+        .args(["-w", "5", "-U", &socket_address])
+        .stdin(std::process::Stdio::null())
+        .gid(nobody_account.pw_gid)
+        .uid(nobody_account.pw_uid)
+        .current_dir("/")
+        .status()
+        .expect("the program runs as nobody");
+
+    assert!(other_account_status.success());
+    assert!(inbox_receiver.recv_timeout(Duration::from_secs(1)).is_err());
+    runtime.stop_viewer_socket_listeners();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_too_long_socket_path_leaves_the_variable_unbound() {
@@ -760,6 +810,51 @@ fn a_stale_accepted_connection_is_left_untaken_after_a_listener_restart() {
         .read_to_end(&mut peer_bytes)
         .expect("the dropped stale connection reaches the peer as an end");
     assert!(peer_bytes.is_empty());
+    runtime.stop_viewer_socket_listeners();
+}
+
+#[test]
+fn a_program_outside_every_pane_reaches_the_socket_of_this_machine() {
+    use std::sync::Mutex;
+
+    let runtime_directory = create_runtime_directory();
+    let variable_name = "KOSHI_OUTSIDE_PANE_SOCKET";
+    let original_address = compute_viewer_socket_address(
+        runtime_directory.path(),
+        SessionId::new(),
+        "KOSHI_ORIGINAL_SOCKET",
+    );
+    let original_listener = Listener::bind(&original_address).expect("bind the original socket");
+    let accept_thread = std::thread::spawn(move || original_listener.accept().expect("accept"));
+    let mut runtime = build_runtime();
+    runtime.config.viewer_socket_variables = vec![variable_name.to_string()];
+    let (inbox_sender, _inbox_receiver) = mpsc::channel();
+    runtime.start_viewer_socket_listeners(runtime_directory.path(), SessionId::new(), inbox_sender);
+    runtime
+        .viewer_sockets
+        .original_socket_by_variable
+        .insert(variable_name.to_string(), Some(original_address));
+    let (server_connection, program_connection) = connect_test_socket_pair();
+
+    // No pane holds a process with this id.
+    runtime.handle_viewer_socket_accepted(
+        runtime.viewer_sockets.listener_generation,
+        variable_name.to_string(),
+        None,
+        Arc::new(Mutex::new(Some(server_connection))),
+    );
+
+    let original_connection = accept_thread.join().expect("accept the program");
+    let (_program_reader, mut program_writer) = program_connection.split_raw();
+    let (mut original_reader, _original_writer) = original_connection.split_raw();
+    program_writer
+        .write_all(b"agent request")
+        .expect("the program writes");
+    let mut received_bytes = [0u8; 13];
+    original_reader
+        .read_exact(&mut received_bytes)
+        .expect("the socket of this machine reads");
+    assert_eq!(&received_bytes, b"agent request");
     runtime.stop_viewer_socket_listeners();
 }
 

@@ -3284,6 +3284,31 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
         Some(&alice_client_id),
         "alternate-screen scroll leaves the operator unchanged"
     );
+
+    server.handle_key_inputs(
+        alice_client_id,
+        &[build_key_input_for_chord(build_key_chord(
+            BindingModifierFlags::NONE,
+            'y',
+        ))],
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id)
+    );
+    server.forward_mouse_to_pane_with_input_sequence(
+        bob_client_id,
+        pane_id,
+        MouseKind::Scroll(ScrollDirection::Up),
+        BindingModifierFlags::NONE,
+        Point { column: 0, row: 0 },
+        None,
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id),
+        "a wheel tick over a pane leaves its last typist unchanged"
+    );
 }
 
 #[test]

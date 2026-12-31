@@ -145,6 +145,9 @@ fn a_program_of_this_account_gets_no_answer_and_the_socket_file_goes_with_the_se
 
     let mut client_stream = UnixStream::connect(&socket_path).expect("the program connects");
     let _ = client_stream.write_all(&build_null_call_record(1));
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the read timeout is set");
     let mut reply_bytes = Vec::new();
     let _ = client_stream.read_to_end(&mut reply_bytes);
     assert_eq!(reply_bytes, Vec::<u8>::new());
