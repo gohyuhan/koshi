@@ -5631,15 +5631,21 @@ fn upload_parses_local_paths() {
 
 #[test]
 fn folder_mounts_a_server_and_close_unmounts_it() {
-    for (argument_values, should_close) in [
-        (vec!["koshi", "folder", "desk"], false),
-        (vec!["koshi", "folder", "desk", "--close"], true),
+    for (argument_values, should_close, keep_directory) in [
+        (vec!["koshi", "folder", "desk"], false, None),
+        (vec!["koshi", "folder", "desk", "--close"], true, None),
+        (
+            vec!["koshi", "folder", "desk", "--keep", "kept"],
+            false,
+            Some(PathBuf::from("kept")),
+        ),
     ] {
         assert_eq!(
             parse_cli_command(&argument_values),
             CliCommand::Folder {
                 server_reference: "desk".to_string(),
                 should_close,
+                keep_directory,
             }
         );
     }

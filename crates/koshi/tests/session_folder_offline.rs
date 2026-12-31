@@ -18,7 +18,9 @@ use koshi_ipc::file_service::{
 };
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
-use koshi_ipc::session_folder::{WaitingEditAnswer, WaitingEditOutcome, WaitingEditState};
+use koshi_ipc::session_folder::{
+    SentWaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditState,
+};
 
 use common::link_relay::{start_link_relay, LinkRelay};
 use common::session_folder_desk::{
@@ -1423,5 +1425,418 @@ fn a_name_that_another_file_has_is_refused_while_the_link_is_down() {
         "{create_result:?}"
     );
     assert_eq!(desk.list_waiting_states(), []);
+    desk.folder.close();
+}
+
+/// Close the folder of `desk` and open its state folder again, as a router does
+/// after a restart of the machine.
+fn restart_folder(desk: &mut OfflineDesk) {
+    desk.folder.close();
+    let (folder, signal_receiver) = open_folder(&desk.test_session);
+    desk.folder = folder;
+    desk.signal_receiver = signal_receiver;
+    desk.subject_entry_id = lookup_subject_entry(&desk.folder, &desk.subject_folder);
+}
+
+#[test]
+fn after_a_restart_with_no_link_each_waiting_edit_and_read_file_opens() {
+    let mut desk = OfflineDesk::open_with(&[("unread.bin", &UNREAD_BYTES)], Duration::ZERO);
+    desk.link_relay.take_link_down();
+    desk.append("notes.md", b"!");
+    desk.create("new.md", b"new");
+
+    restart_folder(&mut desk);
+
+    assert_eq!(desk.list_names(), ["new.md", "notes.md", "other.md"]);
+    assert!(
+        desk.folder
+            .list_folder(desk.subject_entry_id)
+            .expect("the folder lists")
+            .is_partial
+    );
+    assert_eq!(desk.read_shown("notes.md"), b"0123456789!");
+    assert_eq!(desk.read_shown("new.md"), b"new");
+    assert_eq!(desk.read_shown("other.md"), b"other");
+    for unheld_name in ["unread.bin", "never.md"] {
+        let lookup_result = desk.folder.lookup_entry(desk.subject_entry_id, unheld_name);
+        assert!(
+            matches!(lookup_result, Err(SessionFolderError::Unreachable)),
+            "{unheld_name}: {lookup_result:?}"
+        );
+    }
+    desk.folder.close();
+}
+
+#[test]
+fn send_all_sends_each_unchanged_file_and_keeps_the_question_of_each_changed_one() {
+    const FILE_COUNT: usize = 30;
+    const CHANGED_FILE_COUNT: usize = 3;
+    let file_names: Vec<String> = (0..FILE_COUNT)
+        .map(|file_number| format!("file-{file_number:02}.md"))
+        .collect();
+    let unread_files: Vec<(&str, &[u8])> = file_names
+        .iter()
+        .map(|file_name| (file_name.as_str(), DESK_BYTES))
+        .collect();
+    let mut desk = OfflineDesk::open_with(&unread_files, Duration::ZERO);
+    for file_name in &file_names {
+        assert_eq!(desk.read_shown(file_name), DESK_BYTES);
+    }
+    desk.link_relay.take_link_down();
+    for file_name in &file_names {
+        desk.append(file_name, b"!");
+    }
+    for file_name in &file_names[..CHANGED_FILE_COUNT] {
+        write_file(&desk.subject_folder.join(file_name), b"another person");
+    }
+    restart_folder(&mut desk);
+    let waiting_edits = build_waiting_edits(desk.folder.list_outbox_entries(), "laptop");
+    let sent_edits: Vec<SentWaitingEdit> = waiting_edits
+        .iter()
+        .map(|waiting_edit| SentWaitingEdit {
+            entry_number: waiting_edit.entry_number,
+            edit_revision: waiting_edit.edit_revision,
+        })
+        .collect();
+    assert_eq!(sent_edits.len(), FILE_COUNT);
+    desk.link_relay.bring_link_up();
+
+    for _ in 0..2 {
+        let send_result = desk.folder.send_waiting_edits(&sent_edits);
+        assert!(
+            matches!(send_result, Ok(WaitingEditOutcome::Applied)),
+            "{send_result:?}"
+        );
+    }
+
+    let expected_states: Vec<(&str, OutboxEntryState)> = file_names[..CHANGED_FILE_COUNT]
+        .iter()
+        .map(|file_name| (file_name.as_str(), OutboxEntryState::ChangedOnDesk))
+        .collect();
+    desk.wait_for_states(&expected_states);
+    for (file_number, file_name) in file_names.iter().enumerate() {
+        let expected_bytes: &[u8] = if file_number < CHANGED_FILE_COUNT {
+            b"another person"
+        } else {
+            b"0123456789!"
+        };
+        assert_eq!(
+            std::fs::read(desk.subject_folder.join(file_name)).expect("desk reads the file"),
+            expected_bytes,
+            "{file_name}"
+        );
+    }
+    let ended_answer = desk.folder.answer_waiting_edit(
+        waiting_edits[CHANGED_FILE_COUNT].entry_number,
+        &waiting_edits[CHANGED_FILE_COUNT].path_names,
+        waiting_edits[CHANGED_FILE_COUNT].edit_revision,
+        &WaitingEditAnswer::Discard,
+        "laptop",
+    );
+    assert!(
+        matches!(ended_answer, Ok(WaitingEditOutcome::AnsweredElsewhere)),
+        "{ended_answer:?}"
+    );
+    let stale_answer = desk.folder.answer_waiting_edit(
+        waiting_edits[0].entry_number,
+        &waiting_edits[0].path_names,
+        waiting_edits[0].edit_revision,
+        &WaitingEditAnswer::Discard,
+        "laptop",
+    );
+    assert!(
+        matches!(stale_answer, Err(SessionFolderError::EditChanged)),
+        "{stale_answer:?}"
+    );
+    desk.wait_for_states(&expected_states);
+    desk.folder.close();
+}
+
+#[test]
+fn a_second_answer_after_send_changes_nothing_and_says_so() {
+    let mut desk = OfflineDesk::open();
+    desk.link_relay.take_link_down();
+    desk.append("notes.md", b"!");
+    restart_folder(&mut desk);
+    let waiting_edit = build_waiting_edits(desk.folder.list_outbox_entries(), "laptop").remove(0);
+    let answer = |waiting_edit_answer| {
+        desk.folder.answer_waiting_edit(
+            waiting_edit.entry_number,
+            &waiting_edit.path_names,
+            waiting_edit.edit_revision,
+            &waiting_edit_answer,
+            "laptop",
+        )
+    };
+
+    assert!(matches!(
+        answer(WaitingEditAnswer::Send),
+        Ok(WaitingEditOutcome::Applied)
+    ));
+    for second_answer in [WaitingEditAnswer::Send, WaitingEditAnswer::Discard] {
+        let answer_result = answer(second_answer);
+        assert!(
+            matches!(answer_result, Ok(WaitingEditOutcome::AnsweredElsewhere)),
+            "{answer_result:?}"
+        );
+    }
+    assert_eq!(
+        desk.list_waiting_states(),
+        [("notes.md".to_string(), OutboxEntryState::WaitingToSend)]
+    );
+    desk.reconnect_and_send_all();
+    desk.assert_desk_holds(&[("notes.md", b"0123456789!"), ("other.md", b"other")]);
+    desk.folder.close();
+}
+
+#[test]
+fn the_copies_of_waiting_files_hold_the_whole_edit_and_every_edit_keeps_waiting() {
+    let desk = OfflineDesk::open();
+    desk.link_relay.take_link_down();
+    desk.append("notes.md", b"!");
+    desk.create("new.md", b"new");
+    desk.folder.close();
+    let copies_folder = tempfile::tempdir().expect("the temp folder makes");
+
+    let folder = desk.test_session.open_to_keep_copies();
+    let mut copied_files: Vec<(String, Vec<u8>)> = folder
+        .keep_waiting_copies(copies_folder.path())
+        .into_iter()
+        .map(|kept_copy| {
+            let kept_path = kept_copy.copy_result.expect("the copy is made");
+            (
+                kept_path
+                    .file_name()
+                    .expect("a file name")
+                    .to_string_lossy()
+                    .into_owned(),
+                std::fs::read(&kept_path).expect("the copy reads"),
+            )
+        })
+        .collect();
+    copied_files.sort();
+
+    assert_eq!(
+        copied_files,
+        [
+            ("new.md".to_string(), b"new".to_vec()),
+            ("notes.md".to_string(), b"0123456789!".to_vec()),
+        ]
+    );
+    assert_eq!(folder.list_outbox_entries().len(), 2);
+    folder.close();
+}
+
+/// The content of a file of two blocks of the read cache and one byte.
+static TWO_BLOCK_BYTES: [u8; 2 * 256 * 1024 + 1] = [b't'; 2 * 256 * 1024 + 1];
+
+#[test]
+fn after_a_restart_with_no_link_a_block_that_the_viewer_holds_none_of_is_an_error() {
+    let mut desk = OfflineDesk::open_with(&[("long.bin", &TWO_BLOCK_BYTES)], Duration::ZERO);
+    assert_eq!(desk.read_shown("long.bin"), [b't'; 1000]);
+    desk.link_relay.take_link_down();
+
+    restart_folder(&mut desk);
+
+    assert_eq!(desk.read_shown("long.bin"), [b't'; 1000]);
+    let mut read_bytes = Vec::new();
+    let read_result =
+        desk.folder
+            .read_file_range(desk.lookup("long.bin"), 2 * 256 * 1024, 1, &mut read_bytes);
+    assert!(
+        matches!(read_result, Err(SessionFolderError::Unreachable)),
+        "{read_result:?}"
+    );
+    assert_eq!(read_bytes, Vec::<u8>::new());
+    desk.folder.close();
+}
+
+#[test]
+fn after_a_restart_with_no_link_a_folder_that_the_viewer_holds_nothing_of_never_lists_as_empty() {
+    let mut desk = OfflineDesk::open();
+    std::fs::create_dir(desk.subject_folder.join("closed")).expect("the folder is made");
+    write_file(&desk.subject_folder.join("closed/unread.md"), b"unread");
+    restart_folder(&mut desk);
+    let closed_entry_id = desk.lookup("closed");
+    desk.link_relay.take_link_down();
+    desk.folder.close();
+    let (folder, _signal_receiver) = open_folder(&desk.test_session);
+    desk.folder = folder;
+
+    let listing_result = desk.folder.list_folder(closed_entry_id);
+
+    assert!(
+        matches!(listing_result, Err(SessionFolderError::Unreachable)),
+        "{listing_result:?}"
+    );
+    desk.folder.close();
+}
+
+#[test]
+fn send_all_sends_no_deletion_and_no_edit_that_changed_since_the_count() {
+    let mut desk = OfflineDesk::open();
+    desk.link_relay.take_link_down();
+    desk.append("notes.md", b"!");
+    desk.create("new.md", b"new");
+    desk.folder
+        .delete_entry(desk.lookup("other.md"), None)
+        .expect("the deletion waits");
+    restart_folder(&mut desk);
+    let waiting_edits = build_waiting_edits(desk.folder.list_outbox_entries(), "laptop");
+    let sent_edits: Vec<SentWaitingEdit> = waiting_edits
+        .iter()
+        .map(|waiting_edit| SentWaitingEdit {
+            entry_number: waiting_edit.entry_number,
+            edit_revision: waiting_edit.edit_revision
+                + u64::from(
+                    waiting_edit
+                        .path_names
+                        .last()
+                        .is_some_and(|name| name == "new.md"),
+                ),
+        })
+        .collect();
+    desk.link_relay.bring_link_up();
+
+    let send_result = desk.folder.send_waiting_edits(&sent_edits);
+
+    assert!(
+        matches!(send_result, Ok(WaitingEditOutcome::Applied)),
+        "{send_result:?}"
+    );
+    let wait_start = Instant::now();
+    while desk.folder.list_outbox_entries().len() > 2 && wait_start.elapsed() < WAIT_DURATION {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let left_edits: Vec<(Vec<String>, WaitingEditState)> =
+        build_waiting_edits(desk.folder.list_outbox_entries(), "laptop")
+            .into_iter()
+            .map(|waiting_edit| (waiting_edit.path_names, waiting_edit.edit_state))
+            .collect();
+    assert_eq!(
+        left_edits,
+        [
+            (
+                path_names_of(&desk.subject_folder.join("new.md")),
+                WaitingEditState::NeedsChoice
+            ),
+            (
+                path_names_of(&desk.subject_folder.join("other.md")),
+                WaitingEditState::DeletionNeedsChoice
+            ),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(desk.subject_folder.join("notes.md")).expect("desk holds the file"),
+        b"0123456789!"
+    );
+    assert_eq!(
+        std::fs::read(desk.subject_folder.join("other.md")).expect("desk holds the file"),
+        b"other"
+    );
+    assert!(!desk.subject_folder.join("new.md").exists());
+    desk.folder.close();
+}
+
+#[test]
+fn after_a_restart_with_no_link_a_folder_with_only_a_waiting_deletion_never_lists_as_empty() {
+    let mut desk = OfflineDesk::open();
+    desk.link_relay.take_link_down();
+    for file_name in ["notes.md", "other.md"] {
+        desk.folder
+            .delete_entry(desk.lookup(file_name), None)
+            .expect("the deletion waits");
+    }
+    let subject_entry_id = desk.subject_entry_id;
+    desk.folder.close();
+    let (folder, _signal_receiver) = open_folder(&desk.test_session);
+    desk.folder = folder;
+
+    let listing_result = desk.folder.list_folder(subject_entry_id);
+
+    assert!(
+        matches!(listing_result, Err(SessionFolderError::Unreachable)),
+        "{listing_result:?}"
+    );
+    desk.folder.close();
+}
+
+#[test]
+fn a_copy_that_fails_after_its_first_bytes_leaves_no_file_in_the_folder() {
+    let desk = OfflineDesk::open_with(&[("long.bin", &TWO_BLOCK_BYTES)], Duration::ZERO);
+    assert_eq!(desk.read_shown("long.bin"), [b't'; 1000]);
+    desk.link_relay.take_link_down();
+    desk.folder
+        .write_file_range(desk.lookup("long.bin"), 0, b"new")
+        .expect("the file is written");
+    desk.folder
+        .sync_file(desk.lookup("long.bin"))
+        .expect("the file is saved");
+    desk.folder.close();
+    let copies_folder = tempfile::tempdir().expect("the temp folder makes");
+
+    let folder = desk.test_session.open_to_keep_copies();
+    let kept_copies = folder.keep_waiting_copies(copies_folder.path());
+
+    assert_eq!(kept_copies.len(), 1);
+    assert!(kept_copies[0].copy_result.is_err(), "{kept_copies:?}");
+    assert_eq!(
+        std::fs::read_dir(copies_folder.path())
+            .expect("the folder lists")
+            .count(),
+        0
+    );
+    assert_eq!(folder.list_outbox_entries().len(), 1);
+    folder.close();
+}
+
+#[test]
+fn a_stop_between_any_two_marks_of_send_all_loses_nothing_and_the_next_open_asks_again() {
+    let file_names = ["notes.md", "other.md", "third.md"];
+    let mut desk = OfflineDesk::open_with(&[("third.md", b"third")], Duration::ZERO);
+    assert_eq!(desk.read_shown("third.md"), b"third");
+    desk.link_relay.take_link_down();
+    for file_name in file_names {
+        desk.append(file_name, b"!");
+    }
+    restart_folder(&mut desk);
+    let asked_states: Vec<(String, OutboxEntryState)> = file_names
+        .map(|file_name| (file_name.to_string(), OutboxEntryState::NeedsChoice))
+        .to_vec();
+    let build_sent_edits = |desk: &OfflineDesk| -> Vec<SentWaitingEdit> {
+        build_waiting_edits(desk.folder.list_outbox_entries(), "laptop")
+            .iter()
+            .map(|waiting_edit| SentWaitingEdit {
+                entry_number: waiting_edit.entry_number,
+                edit_revision: waiting_edit.edit_revision,
+            })
+            .collect()
+    };
+
+    for marked_count in 0..=file_names.len() {
+        let sent_edits = build_sent_edits(&desk);
+        let send_result = desk.folder.send_waiting_edits(&sent_edits[..marked_count]);
+        assert!(
+            matches!(send_result, Ok(WaitingEditOutcome::Applied)),
+            "{send_result:?}"
+        );
+
+        restart_folder(&mut desk);
+
+        assert_eq!(desk.list_waiting_states(), asked_states, "{marked_count}");
+    }
+
+    desk.link_relay.bring_link_up();
+    let send_result = desk.folder.send_waiting_edits(&build_sent_edits(&desk));
+    assert!(
+        matches!(send_result, Ok(WaitingEditOutcome::Applied)),
+        "{send_result:?}"
+    );
+    desk.wait_for_states(&[]);
+    desk.assert_desk_holds(&[
+        ("notes.md", b"0123456789!"),
+        ("other.md", b"other!"),
+        ("third.md", b"third!"),
+    ]);
     desk.folder.close();
 }

@@ -1259,29 +1259,37 @@ fn an_answer_that_the_state_does_not_offer_changes_nothing() {
 }
 
 #[test]
-fn an_answer_that_names_another_edit_or_file_finds_no_entry() {
+fn an_answer_that_names_another_edit_or_file_changes_nothing() {
     let edited_folder = EditedFolder::build_changed(true);
     let WaitingEdit {
         entry_number,
         edit_revision,
         ..
     } = edited_folder.get_waiting_edit();
-    for (answered_number, answered_path_names) in [
-        (entry_number + 1, edited_folder.path_names.clone()),
-        (entry_number, vec!["other.txt".to_string()]),
-    ] {
-        let answer_result = edited_folder.folder.answer_waiting_edit(
+    let answer = |answered_number, answered_path_names: &[String]| {
+        edited_folder.folder.answer_waiting_edit(
             answered_number,
-            &answered_path_names,
+            answered_path_names,
             edit_revision,
             &WaitingEditAnswer::Discard,
             "laptop",
-        );
-        assert!(
-            matches!(answer_result, Err(SessionFolderError::OutboxEntryNotFound)),
-            "{answer_result:?}"
-        );
-    }
+        )
+    };
+
+    let ended_answer = answer(entry_number + 1, &edited_folder.path_names);
+    assert!(
+        matches!(ended_answer, Ok(WaitingEditOutcome::AnsweredElsewhere)),
+        "{ended_answer:?}"
+    );
+    let other_file_answer = answer(entry_number, &["other.txt".to_string()]);
+    assert!(
+        matches!(
+            other_file_answer,
+            Err(SessionFolderError::OutboxEntryNotFound)
+        ),
+        "{other_file_answer:?}"
+    );
+
     edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
     edited_folder.folder.close();
 }

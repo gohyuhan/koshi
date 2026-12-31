@@ -26,9 +26,9 @@ use common::session_folder_desk::{
     make_subject_folder, start_session_folder_test_session, write_file, SessionFolderTestSession,
 };
 use common::{
-    build_short_test_directory, connect_to_router, resolve_runtime_directory_under_home,
-    send_router_request, start_router_process, write_saved_server_store, write_test_config,
-    RunningRouter, WAIT_DURATION,
+    build_koshi_command_at, build_short_test_directory, connect_to_router,
+    resolve_runtime_directory_under_home, send_router_request, start_router_process,
+    write_saved_server_store, write_test_config, RunningRouter, WAIT_DURATION,
 };
 
 /// A viewer machine whose router saved the test desk as `desk`.
@@ -79,6 +79,15 @@ impl Laptop {
                 mount_path: self.get_mount_path()
             }
         );
+    }
+
+    /// Run `koshi folder desk --keep <keep_directory>` on this machine.
+    fn run_keep_command(&self, keep_directory: &Path) -> std::process::Output {
+        build_koshi_command_at(Path::new(env!("CARGO_BIN_EXE_koshi")), &self.home_directory)
+            .args(["folder", "desk", "--keep"])
+            .arg(keep_directory)
+            .output()
+            .expect("koshi runs")
     }
 
     /// `desk_path`, a path on desk, as an app of this machine names it.
@@ -1453,6 +1462,18 @@ fn save_in_place(file_path: &Path, content_bytes: &[u8]) {
     std::fs::write(file_path, content_bytes).expect("the file is saved");
 }
 
+/// Give the mounted file `file_path` the content `content_bytes` in place, and
+/// wait until the folder holds it.
+fn save_and_sync(file_path: &Path, content_bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::File::create(file_path)
+        .and_then(|mut saved_file| {
+            saved_file.write_all(content_bytes)?;
+            saved_file.sync_all()
+        })
+        .expect("the file is saved");
+}
+
 /// One way a program changes `notes.md` in the mounted folder, the name it
 /// leaves the change in on desk, and the bytes of that name. `None` for a name
 /// that desk no longer has.
@@ -1668,7 +1689,13 @@ fn no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages() {
                 .ok()
                 .map(|_| list_entry_names(&mounted_folder))
         });
+        // `before` has the same bytes in each outage, so the time of the file
+        // alone shows that the folder has the file that desk has now.
         for entry_name in &desk_names {
+            wait_for_value(
+                &read_modified_time(&subject_folder.join(entry_name)),
+                || read_modified_time(&mounted_folder.join(entry_name)),
+            );
             std::fs::read(mounted_folder.join(entry_name)).expect("the file reads");
         }
 
@@ -1706,5 +1733,155 @@ fn no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages() {
         if outage_number % 20 == 0 {
             eprintln!("outage {outage_number} gave no input/output error");
         }
+    }
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_new_router_opens_the_folder_of_a_saved_file_that_waits_with_desk_away() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("notes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let mut laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(&subject_folder.join("notes.md"));
+    assert_eq!(
+        std::fs::read(&mounted_file).expect("the file reads"),
+        b"notes"
+    );
+    link_relay.take_link_down();
+    save_and_sync(&mounted_file, b"saved with desk away");
+
+    laptop.replace_killed_router();
+
+    wait_for_value(&Some(b"saved with desk away".to_vec()), || {
+        std::fs::read(&mounted_file).ok()
+    });
+}
+
+/// The names of `folder_path` are refused when the folder opens.
+fn assert_folder_does_not_open(folder_path: &Path) {
+    let open_error = std::fs::read_dir(folder_path).expect_err("the folder does not open");
+    assert_eq!(open_error.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_folder_of_a_new_router_with_desk_away_is_never_taken_for_a_whole_folder() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    for file_name in ["held.md", "unread.md"] {
+        write_file(&subject_folder.join(file_name), &[b'x'; 300 * 1024]);
+    }
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let mut laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    let held_file = mounted_folder.join("held.md");
+    std::fs::read(&held_file).expect("the file reads");
+    link_relay.take_link_down();
+    save_and_sync(&held_file, b"saved with desk away");
+    laptop.replace_killed_router();
+    wait_for_value(&Some(b"saved with desk away".to_vec()), || {
+        std::fs::read(&held_file).ok()
+    });
+    let copy_folder = tempfile::tempdir().expect("the temp folder makes");
+    write_file(
+        &copy_folder.path().join("unread.md"),
+        b"the only other copy",
+    );
+
+    if cfg!(target_os = "macos") {
+        assert_folder_does_not_open(&mounted_folder);
+    } else {
+        let listed: Vec<Option<i32>> = std::fs::read_dir(&mounted_folder)
+            .expect("the folder opens")
+            .map(|folder_entry| {
+                folder_entry
+                    .err()
+                    .and_then(|read_error| read_error.raw_os_error())
+            })
+            .collect();
+        assert_eq!(listed, [None, Some(libc::EHOSTDOWN)]);
+    }
+    let mut source_path = mounted_folder.into_os_string();
+    source_path.push("/");
+    let rsync_status = Command::new("rsync")
+        .args(["-a", "--delete"])
+        .arg(&source_path)
+        .arg(copy_folder.path())
+        .status()
+        .expect("rsync runs");
+
+    assert!(!rsync_status.success());
+    assert_eq!(
+        std::fs::read(copy_folder.path().join("unread.md")).expect("the copy stays"),
+        b"the only other copy"
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn after_a_grant_ends_the_folder_command_names_the_copy_command_and_that_command_copies_the_edit() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("no\u{1b}tes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(&subject_folder.join("no\u{1b}tes.md"));
+    assert_eq!(
+        std::fs::read(&mounted_file).expect("the file reads"),
+        b"notes"
+    );
+    link_relay.take_link_down();
+    save_and_sync(&mounted_file, b"saved with desk away");
+    assert_eq!(
+        send_router_request(
+            &mut test_session.router_connection,
+            RouterRequestKind::RevokeToken {
+                identity: "viewer".to_string(),
+                scope: None,
+            },
+        ),
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+    link_relay.bring_link_up();
+    wait_for_value(&false, || std::fs::read(&mounted_file).is_ok());
+
+    let RouterResult::Error(open_refusal) = laptop.open_folder() else {
+        panic!("a folder of an ended grant does not open");
+    };
+    assert!(
+        open_refusal.message.ends_with(
+            ". 1 waiting edits stay on this machine; `koshi folder desk --keep <folder>` saves \
+             copies"
+        ),
+        "{}",
+        open_refusal.message
+    );
+
+    let keep_folder = tempfile::tempdir().expect("the temp folder makes");
+    let keep_path = std::fs::canonicalize(keep_folder.path()).expect("the temp folder reads");
+    for _ in 0..2 {
+        let keep_output = laptop.run_keep_command(&keep_path);
+        assert!(keep_output.status.success(), "{keep_output:?}");
+        let printed_path = String::from_utf8(keep_output.stdout).expect("the path is UTF-8");
+        assert!(
+            printed_path.contains("notes") && !printed_path.contains('\u{1b}'),
+            "{printed_path:?}"
+        );
+    }
+    let kept_names = list_entry_names(&keep_path);
+    assert_eq!(kept_names.len(), 2, "{kept_names:?}");
+    for kept_name in kept_names {
+        assert_eq!(
+            std::fs::read(keep_path.join(kept_name)).expect("the copy reads"),
+            b"saved with desk away"
+        );
     }
 }

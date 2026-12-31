@@ -158,12 +158,13 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// it starts the session with the environment of the router.
 ///
 /// Version 4 adds the session folder requests: `OpenSessionFolder`,
-/// `CloseSessionFolder`, `FollowSessionFolder` and `AnswerWaitingEdit`, with
-/// their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,
+/// `CloseSessionFolder`, `FollowSessionFolder`, `AnswerWaitingEdit` and
+/// `SendWaitingEdits`, with their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,
 /// `WaitingEditsPart` and `WaitingEditAnswered` answers. A
 /// `FollowSessionFolder` gets one `SessionFolderChanged` at once and one per
 /// change. A change with more waiting edits than one answer takes has
-/// `WaitingEditsPart` answers before it.
+/// `WaitingEditsPart` answers before it. `SendWaitingEdits` is answered with
+/// `WaitingEditAnswered`.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A

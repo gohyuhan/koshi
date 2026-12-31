@@ -516,23 +516,20 @@ impl Spool {
         Ok(true)
     }
 
-    /// Finish every spooled path in path order. A failed snapshot or
-    /// callback leaves that spool on disk.
+    /// Finish, in path order, each spooled path that `should_finish` takes. A
+    /// failed snapshot or callback leaves that spool on disk.
     pub(crate) fn drain<Finish, FinishError>(
         &self,
+        mut should_finish: impl FnMut(&[String]) -> bool,
         mut finish: Finish,
     ) -> Result<(), SpoolFinishError<FinishError>>
     where
         Finish: FnMut(FinishedWrite) -> Result<(), FinishError>,
     {
-        let path_names_list: Vec<Vec<String>> = self
-            .files_by_path
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        for path_names in path_names_list {
+        for path_names in self.list_paths_under(&[]) {
+            if !should_finish(&path_names) {
+                continue;
+            }
             let _path_guard = self.path_guard(&path_names);
             self.finish_path(&path_names, &mut finish)?;
         }

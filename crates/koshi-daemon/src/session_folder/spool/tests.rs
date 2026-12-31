@@ -399,10 +399,13 @@ fn spool_survives_reopen_and_clear_removes_files() {
     assert_eq!(&read_bytes, b"hello");
     let mut finished_writes = Vec::new();
     spool
-        .drain(|finished_write| {
-            finished_writes.push(finished_write);
-            Ok::<(), ()>(())
-        })
+        .drain(
+            |_| true,
+            |finished_write| {
+                finished_writes.push(finished_write);
+                Ok::<(), ()>(())
+            },
+        )
         .expect("the drain finishes");
     assert_eq!(finished_writes.len(), 1);
     assert_eq!(

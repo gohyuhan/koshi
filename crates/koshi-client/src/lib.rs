@@ -650,6 +650,9 @@ pub struct Client {
     /// attach loop last took them, oldest first: the entry number of the edit
     /// and the choice.
     queued_waiting_edit_answers: Vec<(u64, WaitingEditChoice)>,
+    /// The answer to the question about every saved file that waits, given
+    /// since the last take: `Some(true)` for `Send all`.
+    queued_waiting_summary_answer: Option<bool>,
     /// The answer to the question whether the server of this attachment may
     /// act on this machine, given since the attach loop last took it.
     answered_can_server_act_on_viewer: Option<bool>,
@@ -733,6 +736,7 @@ impl Client {
             queued_clipboard_read_answers: Vec::new(),
             queued_forward_start_answers: Vec::new(),
             queued_waiting_edit_answers: Vec::new(),
+            queued_waiting_summary_answer: None,
             answered_can_server_act_on_viewer: None,
             reported_is_terminal_focused: None,
             is_output_terminal: false,

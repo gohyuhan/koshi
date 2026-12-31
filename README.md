@@ -492,7 +492,7 @@ run `koshi join --invite` on the device and paste the code.
 | `koshi forward open <PORT\|URL\|PANE_ID> [--remote <SERVER>]` | Forward one port of the server to the same port of your machine |
 | `koshi forward list` and `koshi forward close <FORWARD_ID>\|--all` | List the forwards, or end them. Both take `--remote` |
 | `koshi forward ssh-agent --remote <SERVER>` | Share your ssh agent with the panes of that server while the command runs |
-| `koshi folder <SERVER> [--close]` | Show the files of a saved server under `~/koshi/<SERVER>`, or unmount them |
+| `koshi folder <SERVER> [--close\|--keep <FOLDER>]` | Show the files of a saved server under `~/koshi/<SERVER>`, unmount them, or copy the waiting edits into `<FOLDER>` |
 | `koshi open <PATH or URL>...` | In a pane: open files, folders and links on the machine you sit at |
 | `koshi paste` | In a pane: print the clipboard text of the machine you sit at |
 | `koshi download <PATH>... [--remote <SERVER>] [--to <FOLDER>] [--replace]` | In a pane: offer files to your terminal. With `--remote`: copy files of that server here |

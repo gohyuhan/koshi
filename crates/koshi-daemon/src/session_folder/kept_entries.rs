@@ -1673,6 +1673,15 @@ impl KeptEntries {
             .map(|link_target| link_target.target_names.clone())
     }
 
+    /// The last attributes that desk gave of the entry at `path`, which names
+    /// no root.
+    pub(crate) fn find_attributes(&self, path: &[String]) -> Option<FileServiceAttributes> {
+        match self.plan_last_known_attributes(path) {
+            KeptEntryPlan::Answered(attributes) => Some(attributes),
+            _ => None,
+        }
+    }
+
     pub(crate) fn remove_entry(&mut self, path: &[String]) {
         self.record_change(path);
         self.set_changed_entry(path, KeptEntryState::Absent);

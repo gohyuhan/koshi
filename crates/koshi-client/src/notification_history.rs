@@ -1426,6 +1426,105 @@ impl NotificationHistory {
         });
     }
 
+    /// Whether an entry asks about the waiting edit `entry_number`.
+    #[must_use]
+    pub(crate) fn has_waiting_edit_entry(&self, entry_number: u64) -> bool {
+        self.list_merged_entries().any(|merged_entry| {
+            find_subject_waiting_edit_number(merged_entry) == Some(entry_number)
+        })
+    }
+
+    /// Post `text` as the question about every saved file that waits, in the
+    /// place of the one that stands. A standing question with that text stays as
+    /// it is, and a selected one stays selected. With `should_show_toasts`, the
+    /// first post queues a toast preview while the center is closed.
+    ///
+    /// Returns whether the question stands, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
+    pub(crate) fn post_waiting_summary_entry(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> bool {
+        let standing_entry = self
+            .find_waiting_summary_entry()
+            .map(|summary_entry| (summary_entry.notification_id, summary_entry.text.clone()));
+        let mut is_selected = false;
+        if let Some((standing_id, standing_text)) = &standing_entry {
+            if standing_text == text {
+                return true;
+            }
+            is_selected = self.notification_center.is_some_and(|center_state| {
+                center_state.selected_notification_id == Some(*standing_id)
+            });
+            self.dismiss_merged_entry(*standing_id);
+        }
+        let is_posted = self.post_question_entry(
+            text,
+            NotificationSubject::WaitingEditSummary,
+            created_at,
+            should_show_toasts && standing_entry.is_none(),
+        );
+        if is_selected {
+            let posted_id = self
+                .find_waiting_summary_entry()
+                .map(|summary_entry| summary_entry.notification_id);
+            self.set_selected_notification_id(posted_id);
+        }
+        is_posted
+    }
+
+    /// The entry that asks about every saved file that waits.
+    fn find_waiting_summary_entry(&self) -> Option<&NotificationEntry> {
+        self.list_merged_entries().find(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::WaitingEditSummary)
+        })
+    }
+
+    /// Remove the entry that asks about every saved file that waits, as
+    /// [`dismiss_answered_waiting_entry`](Self::dismiss_answered_waiting_entry)
+    /// states. Does nothing when no entry asks it.
+    pub(crate) fn remove_waiting_summary_entry(&mut self) {
+        if let Some(summary_id) = self
+            .find_waiting_summary_entry()
+            .map(|summary_entry| summary_entry.notification_id)
+        {
+            self.dismiss_answered_waiting_entry(summary_id);
+        }
+    }
+
+    /// Remove the entry `notification_id`, a question about waiting edits that
+    /// the person answered. When it was selected, the next card is selected if
+    /// it asks about waiting edits too, or asks nothing.
+    pub(crate) fn dismiss_answered_waiting_entry(&mut self, notification_id: NotificationId) {
+        let Some(merged_entry_index) = self.find_merged_entry_index(notification_id) else {
+            return;
+        };
+        let is_selected = self.notification_center.is_some_and(|center_state| {
+            center_state.selected_notification_id == Some(notification_id)
+        });
+        self.remove_merged_entry_at(merged_entry_index, true);
+        self.notification_toast.remove_previews(notification_id);
+        if !is_selected {
+            return;
+        }
+        let is_other_question_selected = self
+            .notification_center
+            .and_then(|center_state| center_state.selected_notification_id)
+            .and_then(|selected_id| self.find_entry_question_kind(selected_id))
+            .is_some_and(|question_kind| {
+                !matches!(
+                    question_kind,
+                    QuestionKind::WaitingEdit(_) | QuestionKind::WaitingEditSummary
+                )
+            });
+        if is_other_question_selected {
+            self.set_selected_notification_id(None);
+        }
+    }
+
     /// The waiting edit the entry `notification_id` asks about, or `None` for
     /// an entry the history does not hold and an entry about anything else.
     #[must_use]
@@ -1951,7 +2050,8 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1970,7 +2070,8 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1989,7 +2090,8 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -2007,7 +2109,8 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -2026,7 +2129,8 @@ fn find_subject_forward_start_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -2042,7 +2146,8 @@ fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> O
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
-        | NotificationSubject::RemoteActionRequest => None,
+        | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 

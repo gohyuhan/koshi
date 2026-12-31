@@ -352,9 +352,15 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::Folder {
         server_reference,
         should_close,
+        keep_directory,
     }) = &cli.command
     {
-        return folder_cmd::run_folder_command(server_reference, *should_close);
+        return match keep_directory {
+            Some(keep_directory) => {
+                folder_cmd::run_keep_copies_command(server_reference, keep_directory)
+            }
+            None => folder_cmd::run_folder_command(server_reference, *should_close),
+        };
     }
 
     if let Some(CliCommand::Open { targets, client_id }) = &cli.command {

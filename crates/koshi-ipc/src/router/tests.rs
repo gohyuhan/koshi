@@ -763,6 +763,10 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             path_names: Vec::new(),
             waiting_edit_answer: crate::session_folder::WaitingEditAnswer::Send,
         },
+        RouterRequestKind::SendWaitingEdits {
+            server_reference: String::new(),
+            sent_edits: Vec::new(),
+        },
     ];
     let results = [
         (

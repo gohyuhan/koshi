@@ -81,6 +81,16 @@ impl TestFollow {
         }
     }
 
+    /// Ask about each saved file on a card of its own, as after the answer
+    /// `Look at each`.
+    fn look_at_each(&mut self) {
+        self.uplink
+            .session_folder_follow
+            .as_mut()
+            .expect("the follow stands")
+            .is_looking_at_each = true;
+    }
+
     /// Hand `session_folder_change` to the attach loop's side.
     fn take_change(&mut self, session_folder_change: SessionFolderChange) {
         self.uplink.handle_session_folder_report(
@@ -793,7 +803,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal. Your edit waits in the session folder's outbox.",
+                "desk no longer accepts this terminal. Your edit waits in the session folder's outbox. To save a copy, run `koshi folder desk --keep <folder>`.",
             ),
         ),
         (
@@ -802,7 +812,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal. Your 3 edits wait in the session folder's outbox.",
+                "desk no longer accepts this terminal. Your 3 edits wait in the session folder's outbox. To save copies, run `koshi folder desk --keep <folder>`.",
             ),
         ),
     ] {
@@ -1375,6 +1385,7 @@ fn list_warning_texts(client: &Client) -> Vec<String> {
 #[test]
 fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     for _ in 0..2 {
         test_follow.take_change(build_test_change(build_asking_edits(257)));
         test_follow
@@ -1418,6 +1429,7 @@ fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
 #[test]
 fn questions_without_a_place_are_tried_again_only_after_the_history_changes() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     test_follow.take_change(build_test_change(build_asking_edits(256)));
     test_follow
         .uplink
@@ -1462,6 +1474,7 @@ fn questions_without_a_place_are_tried_again_only_after_the_history_changes() {
 #[test]
 fn a_question_that_comes_back_to_a_full_terminal_waits_for_a_place() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     test_follow.take_change(build_test_change(build_asking_edits(256)));
     test_follow.client.remove_waiting_edit_notification(0);
     test_follow
@@ -1507,5 +1520,316 @@ fn an_edit_whose_file_moved_is_asked_about_under_its_new_name() {
             "summary.pdf has an edit that desk does not have. Send it, discard it, or show it first."
                 .to_string()
         )]
+    );
+}
+
+/// A change with one edit of each entry number of `entry_numbers`, each in the
+/// state `NeedsChoice`.
+fn build_saved_change(entry_numbers: std::ops::RangeInclusive<u64>) -> SessionFolderChange {
+    build_test_change(
+        entry_numbers
+            .map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice))
+            .collect(),
+    )
+}
+
+/// The text of the entry about all the saved files.
+fn build_summary_text(saved_file_count: u64) -> String {
+    format!("{saved_file_count} saved files are not on desk yet.")
+}
+
+/// The texts of the entries of `client` about all the saved files.
+fn list_summary_texts(client: &Client) -> Vec<String> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::WaitingEditSummary)
+        })
+        .map(|merged_entry| merged_entry.text.clone())
+        .collect()
+}
+
+#[test]
+fn several_saved_files_are_asked_about_on_one_card_with_their_count() {
+    for saved_file_count in [2, 30, 255, 300] {
+        let mut test_follow = TestFollow::build();
+
+        test_follow.take_change(build_saved_change(1..=saved_file_count));
+
+        assert_eq!(
+            list_summary_texts(&test_follow.client),
+            [build_summary_text(saved_file_count)],
+            "{saved_file_count}"
+        );
+        assert_eq!(list_waiting_questions(&test_follow.client), []);
+    }
+}
+
+#[test]
+fn one_saved_file_is_asked_about_on_its_own_card() {
+    let mut test_follow = TestFollow::build();
+
+    test_follow.take_change(build_saved_change(7..=7));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [(7, WaitingEditQuestion::SendEdit)]
+    );
+}
+
+#[test]
+fn a_file_that_needs_another_answer_keeps_its_own_card_beside_the_count() {
+    let mut test_follow = TestFollow::build();
+    let mut waiting_edits: Vec<WaitingEdit> = (1..=27)
+        .map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice))
+        .collect();
+    waiting_edits
+        .extend((28..=29).map(|entry_number| build_test_edit(entry_number, build_changed_state())));
+    waiting_edits.push(build_test_edit(30, WaitingEditState::DeletionNeedsChoice));
+
+    test_follow.take_change(build_test_change(waiting_edits));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(27)]
+    );
+    let asked_entry_numbers: Vec<u64> = list_waiting_questions(&test_follow.client)
+        .into_iter()
+        .map(|(entry_number, _)| entry_number)
+        .collect();
+    assert_eq!(asked_entry_numbers, [28, 29, 30]);
+}
+
+#[test]
+fn accepting_the_card_about_all_files_sends_one_request_that_names_each_edit() {
+    let mut test_follow = TestFollow::build();
+    let request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::Applied,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(1..=30));
+
+    test_follow.answer_newest_question(true);
+
+    assert_eq!(
+        request_receiver
+            .recv_timeout(REPORT_WAIT_LIMIT)
+            .expect("the router gets the request"),
+        RouterRequestKind::SendWaitingEdits {
+            server_reference: "desk".to_string(),
+            sent_edits: (1..=30)
+                .map(|entry_number| SentWaitingEdit {
+                    entry_number,
+                    edit_revision: 1,
+                })
+                .collect(),
+        }
+    );
+    test_follow.take_ended_answer();
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(list_waiting_questions(&test_follow.client), []);
+    assert_eq!(list_posted_entries(&test_follow.client), []);
+}
+
+#[test]
+fn a_send_of_all_files_that_fails_asks_about_them_again() {
+    let mut test_follow = TestFollow::build();
+    let _request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![build_refusal("the folder is closing")],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(1..=2));
+
+    test_follow.answer_newest_question(true);
+    test_follow.take_ended_answer();
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
+    );
+    assert_eq!(
+        list_posted_entries(&test_follow.client)[0],
+        (
+            NotificationSeverity::Warning,
+            "the folder is closing".to_string()
+        )
+    );
+}
+
+#[test]
+fn declining_the_card_about_all_files_asks_about_each_one_and_sends_nothing() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=3));
+
+    test_follow.answer_newest_question(false);
+    test_follow.take_change(build_saved_change(1..=3));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [
+            (1, WaitingEditQuestion::SendEdit),
+            (2, WaitingEditQuestion::SendEdit),
+            (3, WaitingEditQuestion::SendEdit),
+        ]
+    );
+}
+
+#[test]
+fn the_count_follows_the_files_that_still_wait() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=4));
+
+    test_follow.take_change(build_saved_change(3..=4));
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
+    );
+
+    test_follow.take_change(build_saved_change(4..=4));
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [(4, WaitingEditQuestion::SendEdit)]
+    );
+
+    test_follow.take_change(build_test_change(Vec::new()));
+    assert_eq!(list_posted_entries(&test_follow.client), []);
+}
+
+#[test]
+fn an_answer_that_another_terminal_gave_first_is_reported_and_is_no_failure() {
+    let mut test_follow = TestFollow::build();
+    let _request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::AnsweredElsewhere,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(7..=7));
+
+    test_follow.answer_newest_question(true);
+    test_follow.take_ended_answer();
+
+    assert_eq!(
+        list_posted_entries(&test_follow.client)[0],
+        (
+            NotificationSeverity::Info,
+            "Another terminal answered the question about report.pdf.".to_string()
+        )
+    );
+}
+
+#[test]
+fn the_card_about_all_files_stays_through_a_clear_and_its_undo() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=3));
+    test_follow
+        .client
+        .notification_history
+        .open_notification_center(true);
+
+    for client_action in [
+        ClientActionKind::ClearNotifications,
+        ClientActionKind::UndoNotificationClear,
+    ] {
+        test_follow.client.apply_client_action(client_action, None);
+
+        assert_eq!(
+            list_summary_texts(&test_follow.client),
+            [build_summary_text(3)],
+            "{client_action:?}"
+        );
+    }
+}
+
+#[test]
+fn a_center_that_opened_for_the_card_about_all_files_closes_at_send_all_only() {
+    for (is_sending_all, is_center_open) in [(true, false), (false, true)] {
+        let mut test_follow = TestFollow::build();
+        let _request_receiver = spawn_test_router(
+            test_follow.runtime_directory.path(),
+            vec![RouterScript {
+                answer_results: vec![RouterResult::WaitingEditAnswered(
+                    WaitingEditOutcome::Applied,
+                )],
+                should_hang_up: false,
+            }],
+        );
+        test_follow.take_change(build_saved_change(1..=3));
+
+        test_follow.answer_newest_question(is_sending_all);
+
+        assert_eq!(
+            test_follow
+                .client
+                .notification_history
+                .is_notification_center_open(),
+            is_center_open,
+            "{is_sending_all}"
+        );
+    }
+}
+
+#[test]
+fn the_card_about_all_files_waits_for_a_place_in_a_full_terminal_and_is_told_once() {
+    let mut test_follow = TestFollow::build();
+    let deletions: Vec<WaitingEdit> = (100..355)
+        .map(|entry_number| build_test_edit(entry_number, WaitingEditState::DeletionNeedsChoice))
+        .collect();
+    test_follow.take_change(build_test_change(deletions.clone()));
+    let mut waiting_edits = deletions;
+    waiting_edits.extend(
+        (1..=2).map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice)),
+    );
+
+    test_follow.take_change(build_test_change(waiting_edits.clone()));
+    test_follow.take_change(build_test_change(waiting_edits));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_warning_texts(&test_follow.client),
+        [
+            "2 saved files are not on desk yet, and koshi could not ask you: 255 questions wait \
+          in this terminal"
+        ]
+    );
+
+    test_follow.client.remove_waiting_edit_notification(100);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
     );
 }

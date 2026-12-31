@@ -923,6 +923,10 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             path_names: Vec::new(),
             waiting_edit_answer: crate::session_folder::WaitingEditAnswer::Send,
         },
+        RouterRequestKind::SendWaitingEdits {
+            server_reference: String::new(),
+            sent_edits: Vec::new(),
+        },
     ]
 }
 

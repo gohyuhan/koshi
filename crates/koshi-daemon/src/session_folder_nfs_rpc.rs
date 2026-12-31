@@ -1075,7 +1075,13 @@ fn handle_nfs_call(
                     return Some(writer.into_bytes());
                 }
             };
+            // A partial listing is answered as the error alone.
             let listing = match folder.list_folder(folder_entry_id) {
+                Ok(listing) if listing.is_partial => {
+                    writer.write_u32(MACOS_EHOSTDOWN);
+                    writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
+                    return Some(writer.into_bytes());
+                }
                 Ok(listing) => listing,
                 Err(folder_error) => {
                     writer.write_u32(session_folder_error_status(&folder_error));

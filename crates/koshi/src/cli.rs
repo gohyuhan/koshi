@@ -998,6 +998,10 @@ pub enum CliCommand {
         /// Unmount the folder instead of mounting it.
         #[arg(long = "close")]
         should_close: bool,
+        /// Save a copy of each file that waits for the server into FOLDER,
+        /// while the folder is not mounted. The files keep waiting.
+        #[arg(long = "keep", value_name = "FOLDER", conflicts_with = "should_close")]
+        keep_directory: Option<PathBuf>,
     },
     /// Open files, folders, and URLs on the receiving terminal of the pane's
     /// session.

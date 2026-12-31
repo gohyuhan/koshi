@@ -20,7 +20,7 @@
 //! room. An eviction that finds such a block holds it apart, and later
 //! evictions do not look at it again until an edit goes or changes its base.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -47,11 +47,20 @@ pub(crate) const MAX_RANGE_CACHE_BYTE_COUNT: u64 = 1024 * 1024 * 1024;
 
 /// One block's identity: path, version, and block index within the
 /// file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CacheBlockKey {
     path_names: Vec<String>,
     file_version: String,
     block_index: u64,
+}
+
+/// What a folder shows of the file of a cached version while the server is not
+/// reachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldFileAttributes {
+    pub file_length_bytes: u64,
+    pub unix_mode: u32,
+    pub modified_time_unix_ns: i64,
 }
 
 /// One cached block file and its use stamp.
@@ -60,6 +69,8 @@ struct CachedBlockFile {
     file_name: String,
     byte_count: u64,
     last_use_stamp: u64,
+    /// The attributes of the file at the block's version, where known.
+    file_attributes: Option<HeldFileAttributes>,
 }
 
 /// The cache index: every block file by key, the bytes they hold,
@@ -67,7 +78,7 @@ struct CachedBlockFile {
 /// the key map. Each block stands in one of the two.
 #[derive(Default)]
 struct CacheIndex {
-    block_by_key: HashMap<CacheBlockKey, CachedBlockFile>,
+    block_by_key: BTreeMap<CacheBlockKey, CachedBlockFile>,
     /// The keys of the blocks that an eviction looks at, by use stamp,
     /// smallest stamp first.
     block_key_by_stamp: BTreeMap<u64, CacheBlockKey>,
@@ -155,6 +166,22 @@ impl CacheIndex {
     }
 }
 
+/// Every block of a file at `folder_path_names` or under it, in path order.
+fn list_blocks_under<'index>(
+    index: &'index CacheIndex,
+    folder_path_names: &'index [String],
+) -> impl Iterator<Item = (&'index CacheBlockKey, &'index CachedBlockFile)> {
+    let first_key = CacheBlockKey {
+        path_names: folder_path_names.to_vec(),
+        file_version: String::new(),
+        block_index: 0,
+    };
+    index
+        .block_by_key
+        .range(first_key..)
+        .take_while(move |(block_key, _)| block_key.path_names.starts_with(folder_path_names))
+}
+
 /// The trailer after the bytes of every block file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CacheBlockTrailer {
@@ -162,16 +189,31 @@ struct CacheBlockTrailer {
     file_version: String,
     block_index: u64,
     byte_count: u64,
+    file_attributes: Option<HeldFileAttributes>,
 }
 
 impl CacheBlockTrailer {
-    fn from_block_key(block_key: &CacheBlockKey, byte_count: u64) -> CacheBlockTrailer {
+    fn from_block_key(
+        block_key: &CacheBlockKey,
+        byte_count: u64,
+        file_attributes: Option<HeldFileAttributes>,
+    ) -> CacheBlockTrailer {
         CacheBlockTrailer {
             path_names: block_key.path_names.clone(),
             file_version: block_key.file_version.clone(),
             block_index: block_key.block_index,
             byte_count,
+            file_attributes,
         }
+    }
+
+    /// Whether the trailer is the one of `byte_count` bytes of the block
+    /// `block_key`.
+    fn is_of_block(&self, block_key: &CacheBlockKey, byte_count: u64) -> bool {
+        self.path_names == block_key.path_names
+            && self.file_version == block_key.file_version
+            && self.block_index == block_key.block_index
+            && self.byte_count == byte_count
     }
 
     /// The bytes that stand after the block's bytes: the trailer, then its
@@ -277,17 +319,20 @@ impl RangeCache {
                 file_version: trailer.file_version,
                 block_index: trailer.block_index,
             };
-            scanned_blocks.insert((modified_time, file_name), (block_key, byte_count));
+            scanned_blocks.insert(
+                (modified_time, file_name),
+                (block_key, byte_count, trailer.file_attributes),
+            );
             scanned_bytes += byte_count;
             while scanned_bytes > maximum_byte_count {
-                let ((_, oldest), (_, cost)) = scanned_blocks
+                let ((_, oldest), (_, cost, _)) = scanned_blocks
                     .pop_first()
                     .expect("over budget with at least one file");
                 std::fs::remove_file(cache_folder_path.join(oldest))?;
                 scanned_bytes -= cost;
             }
         }
-        for ((_, file_name), (block_key, byte_count)) in scanned_blocks {
+        for ((_, file_name), (block_key, byte_count, file_attributes)) in scanned_blocks {
             if let Some(duplicate) = index.remove_block(&block_key) {
                 std::fs::remove_file(cache_folder_path.join(duplicate.file_name))?;
             }
@@ -299,6 +344,7 @@ impl RangeCache {
                     file_name,
                     byte_count,
                     last_use_stamp: use_stamp,
+                    file_attributes,
                 },
             );
         }
@@ -359,7 +405,7 @@ impl RangeCache {
             self.delete_unreadable_block(&block_key, &cached_block_file.file_name);
             return None;
         };
-        if trailer != CacheBlockTrailer::from_block_key(&block_key, expected_byte_count) {
+        if !trailer.is_of_block(&block_key, expected_byte_count) {
             tracing::warn!(
                 "the range cache file {} does not match its key; it is deleted",
                 cached_block_file.file_name
@@ -422,13 +468,47 @@ impl RangeCache {
     /// `file_version` of the file `path_names`, in no order.
     pub(crate) fn list_block_indexes(&self, path_names: &[String], file_version: &str) -> Vec<u64> {
         let index = lock(&self.index);
-        index
-            .block_by_key
-            .keys()
-            .filter(|block_key| {
-                block_key.file_version == file_version && block_key.path_names == path_names
+        list_blocks_under(&index, path_names)
+            .take_while(|(block_key, _)| block_key.path_names == path_names)
+            .filter(|(block_key, _)| block_key.file_version == file_version)
+            .map(|(block_key, _)| block_key.block_index)
+            .collect()
+    }
+
+    /// Each file version at `folder_path_names` or under it that the cache
+    /// holds a block of and knows the attributes of: its path, its version and
+    /// its attributes. A file with blocks of two versions gives the one used
+    /// last.
+    pub(super) fn list_held_files(
+        &self,
+        folder_path_names: &[String],
+    ) -> Vec<(Vec<String>, String, HeldFileAttributes)> {
+        let index = lock(&self.index);
+        let mut newest_by_path: BTreeMap<&Vec<String>, (u64, &String, HeldFileAttributes)> =
+            BTreeMap::new();
+        for (block_key, block_file) in list_blocks_under(&index, folder_path_names) {
+            let Some(file_attributes) = block_file.file_attributes else {
+                continue;
+            };
+            let is_newer = newest_by_path
+                .get(&block_key.path_names)
+                .is_none_or(|(use_stamp, ..)| *use_stamp < block_file.last_use_stamp);
+            if is_newer {
+                newest_by_path.insert(
+                    &block_key.path_names,
+                    (
+                        block_file.last_use_stamp,
+                        &block_key.file_version,
+                        file_attributes,
+                    ),
+                );
+            }
+        }
+        newest_by_path
+            .into_iter()
+            .map(|(path_names, (_, file_version, file_attributes))| {
+                (path_names.clone(), file_version.clone(), file_attributes)
             })
-            .map(|block_key| block_key.block_index)
             .collect()
     }
 
@@ -483,12 +563,14 @@ impl RangeCache {
     ///
     /// # Errors
     /// The `io` error of writing the block file.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn put_block(
         &self,
         path_names: &[String],
         file_version: &str,
         block_index: u64,
         block_bytes: &[u8],
+        file_attributes: Option<HeldFileAttributes>,
         read_base_change_count: impl Fn() -> u64,
         is_edit_base: impl Fn(&[String], &str) -> bool,
     ) -> io::Result<()> {
@@ -500,7 +582,11 @@ impl RangeCache {
             file_version: file_version.to_string(),
             block_index,
         };
-        let trailer = CacheBlockTrailer::from_block_key(&block_key, block_bytes.len() as u64);
+        let trailer = CacheBlockTrailer::from_block_key(
+            &block_key,
+            block_bytes.len() as u64,
+            file_attributes,
+        );
         let Some(trailer_bytes) = trailer.serialize_with_length()? else {
             return Ok(());
         };
@@ -530,7 +616,13 @@ impl RangeCache {
             new_file.write_all(block_bytes)?;
             new_file.write_all(&trailer_bytes)
         })();
-        self.finish_reserved_block(block_key, file_name, stored_byte_count, write_result)
+        self.finish_reserved_block(
+            block_key,
+            file_name,
+            stored_byte_count,
+            file_attributes,
+            write_result,
+        )
     }
 
     /// Move the block `block_index` of `old_version` to `new_version`, where it
@@ -546,6 +638,7 @@ impl RangeCache {
         old_version: &DeskFileVersion<'_>,
         new_version: &DeskFileVersion<'_>,
         block_index: u64,
+        file_attributes: Option<HeldFileAttributes>,
         read_base_change_count: impl Fn() -> u64,
         is_edit_base: impl Fn(&[String], &str) -> bool,
     ) -> io::Result<()> {
@@ -561,7 +654,8 @@ impl RangeCache {
         };
         self.space_changed.notify_all();
         let block_byte_count = old_version.compute_block_byte_count(block_index);
-        let new_trailer = CacheBlockTrailer::from_block_key(&new_block_key, block_byte_count);
+        let new_trailer =
+            CacheBlockTrailer::from_block_key(&new_block_key, block_byte_count, file_attributes);
         let Some(trailer_bytes) = new_trailer.serialize_with_length()? else {
             self.unlink_block_file(&moved_block.file_name);
             return Ok(());
@@ -582,8 +676,9 @@ impl RangeCache {
                 .read(true)
                 .write(true)
                 .open(self.cache_folder_path.join(&moved_block.file_name))?;
-            let old_trailer = CacheBlockTrailer::from_block_key(&old_block_key, block_byte_count);
-            if read_block_file_trailer(&mut block_file) != Some(old_trailer) {
+            let is_old_block = read_block_file_trailer(&mut block_file)
+                .is_some_and(|trailer| trailer.is_of_block(&old_block_key, block_byte_count));
+            if !is_old_block {
                 return Err(io::Error::other("the block file does not match its key"));
             }
             block_file.set_len(block_byte_count)?;
@@ -594,6 +689,7 @@ impl RangeCache {
             new_block_key,
             moved_block.file_name,
             stored_byte_count,
+            file_attributes,
             write_result,
         )
     }
@@ -654,6 +750,7 @@ impl RangeCache {
         block_key: CacheBlockKey,
         file_name: String,
         stored_byte_count: u64,
+        file_attributes: Option<HeldFileAttributes>,
         write_result: io::Result<()>,
     ) -> io::Result<()> {
         let unneeded_file_name = {
@@ -669,6 +766,7 @@ impl RangeCache {
                         file_name,
                         byte_count: stored_byte_count,
                         last_use_stamp: use_stamp,
+                        file_attributes,
                     },
                 );
                 replaced_block.map(|replaced_block| replaced_block.file_name)

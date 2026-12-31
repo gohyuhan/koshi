@@ -1976,7 +1976,7 @@ fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
                 WaitingEditChoice::Show,
             ],
             vec![" Send", " Discard", " Show"],
-            vec![" Send", " Drop", " Show"],
+            vec![" Send", " Discard", " Show"],
         ),
         (
             WaitingEditQuestion::SendDeletion,
@@ -1999,7 +1999,7 @@ fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
                 " Overwrite desk",
                 " Discard mine",
             ],
-            vec![" Both", " Mine", " Drop"],
+            vec![" Both", " Mine", " Discard"],
         ),
         (
             WaitingEditQuestion::RestoreDeletedFile,
@@ -2013,7 +2013,7 @@ fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
                 " Discard mine",
                 " Keep it on this machine",
             ],
-            vec![" Create", " Drop", " Keep"],
+            vec![" Send", " Discard", " Keep"],
         ),
         (
             WaitingEditQuestion::KeepRefusedEdit,
@@ -2023,13 +2023,13 @@ fn list_waiting_edit_questions() -> Vec<WaitingEditQuestionCase> {
                 WaitingEditChoice::Show,
             ],
             vec![" Keep it on this machine", " Discard", " Show"],
-            vec![" Keep", " Drop", " Show"],
+            vec![" Keep", " Discard", " Show"],
         ),
         (
             WaitingEditQuestion::KeepUnreadableEdit,
             vec![WaitingEditChoice::Leave, WaitingEditChoice::Discard],
             vec![" Keep", " Discard"],
-            vec![" Keep", " Drop"],
+            vec![" Keep", " Discard"],
         ),
     ]
 }
@@ -2142,11 +2142,11 @@ fn the_waiting_edit_answers_fit_a_card_of_the_center_s_narrowest_body() {
         vec![
             (
                 QuestionAnswer::WaitingEdit(WaitingEditChoice::CreateAgain),
-                60..66
+                59..63
             ),
             (
                 QuestionAnswer::WaitingEdit(WaitingEditChoice::Discard),
-                67..71
+                64..71
             ),
             (
                 QuestionAnswer::WaitingEdit(WaitingEditChoice::KeepOnViewer),

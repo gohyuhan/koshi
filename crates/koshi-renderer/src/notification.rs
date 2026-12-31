@@ -175,6 +175,10 @@ pub enum QuestionAnswer {
     DenyRemoteActions,
     /// An answer to a waiting edit of the session folder.
     WaitingEdit(WaitingEditChoice),
+    /// ` Send all`: send every saved file that waits for an answer.
+    SendAllWaitingEdits,
+    /// ` Look at each` or ` Look`: ask about each saved file on its own card.
+    LookAtEachWaitingEdit,
 }
 
 /// One answer to a waiting edit of a session folder.
@@ -182,7 +186,7 @@ pub enum QuestionAnswer {
 pub enum WaitingEditChoice {
     /// ` Send`: send the edit to the server.
     Send,
-    /// ` Discard`, ` Discard mine` or ` Drop`: delete the edit.
+    /// ` Discard` or ` Discard mine`: delete the edit.
     Discard,
     /// ` Show`: show the edit's details, and ask again.
     Show,
@@ -192,7 +196,7 @@ pub enum WaitingEditChoice {
     /// ` Save mine as <file>` or ` Both`: save the edit beside the server's
     /// file.
     SaveCopy,
-    /// ` Create it again` or ` Create`: create the server's file with the
+    /// ` Create it again` or ` Send`: create the server's file with the
     /// edit.
     CreateAgain,
     /// ` Keep it on this machine` or ` Keep`: save the edit in the download
@@ -207,15 +211,15 @@ pub enum WaitingEditChoice {
 
 impl WaitingEditChoice {
     /// The compact text of the choice's control, one blank column first. The
-    /// texts of one question fit in 17 columns.
+    /// texts of one question fit in 18 columns.
     fn get_compact_control_text(self) -> &'static str {
         match self {
             WaitingEditChoice::Send => " Send",
-            WaitingEditChoice::Discard => " Drop",
+            WaitingEditChoice::Discard => " Discard",
             WaitingEditChoice::Show => " Show",
             WaitingEditChoice::Overwrite => " Mine",
             WaitingEditChoice::SaveCopy => " Both",
-            WaitingEditChoice::CreateAgain => " Create",
+            WaitingEditChoice::CreateAgain => " Send",
             WaitingEditChoice::KeepOnViewer
             | WaitingEditChoice::KeepFile
             | WaitingEditChoice::Leave => " Keep",
@@ -246,6 +250,8 @@ impl QuestionAnswer {
             QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
                 waiting_edit_choice.get_compact_control_text()
             }
+            QuestionAnswer::SendAllWaitingEdits => " Send all",
+            QuestionAnswer::LookAtEachWaitingEdit => " Look",
         }
     }
 }
@@ -276,6 +282,8 @@ pub enum QuestionKind {
     RemoteActions,
     /// What becomes of an edit that waits in the session folder.
     WaitingEdit(WaitingEditQuestion),
+    /// Whether to send every saved file that waits, or to look at each one.
+    WaitingEditSummary,
 }
 
 impl QuestionKind {
@@ -320,6 +328,7 @@ impl QuestionKind {
                 QuestionKind::WaitingEdit(waiting_edit_question),
                 QuestionAnswer::WaitingEdit(waiting_edit_choice),
             ) => format_full_waiting_edit_choice_text(waiting_edit_question, waiting_edit_choice),
+            (_, QuestionAnswer::LookAtEachWaitingEdit) => Cow::Borrowed(" Look at each"),
             _ => Cow::Borrowed(question_answer.get_control_text()),
         }
     }
@@ -348,7 +357,8 @@ impl QuestionKind {
     /// `ForwardStartOrRememberTarget`.
     /// `RemoteActions` offers `AllowRemoteActions` and `DenyRemoteActions`.
     /// `WaitingEdit` offers the choices that
-    /// `list_waiting_edit_answers` gives. The first answer never loses a file
+    /// `list_waiting_edit_answers` gives, and `WaitingEditSummary` offers
+    /// `SendAllWaitingEdits` and `LookAtEachWaitingEdit`. The first answer never loses a file
     /// or an edit.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
@@ -383,6 +393,10 @@ impl QuestionKind {
             QuestionKind::WaitingEdit(waiting_edit_question) => {
                 list_waiting_edit_answers(waiting_edit_question)
             }
+            QuestionKind::WaitingEditSummary => &[
+                QuestionAnswer::SendAllWaitingEdits,
+                QuestionAnswer::LookAtEachWaitingEdit,
+            ],
         }
     }
 
@@ -417,7 +431,8 @@ impl QuestionKind {
     /// starts at and the text, left to right, for controls that sit side by
     /// side and end right before `controls_end_column` on the top border of
     /// a box whose left corner is at `box_start_column`. No item when the
-    /// first control would start before the corner and one `─`. A `Download`
+    /// first control would start before the corner and one `─`, or before the
+    /// corner for a `WaitingEdit`. A `Download`
     /// in a box at `57`, ending before column `76`, gives `SaveDownload` at
     /// `63` and `DenyDownload` at `68`.
     pub(crate) fn list_answer_controls(
@@ -425,8 +440,14 @@ impl QuestionKind {
         box_start_column: u16,
         controls_end_column: u16,
     ) -> Vec<(QuestionAnswer, u16, Cow<'static, str>)> {
-        let available_column_count =
-            controls_end_column.saturating_sub(box_start_column.saturating_add(2));
+        // The corner and one `─`; a waiting edit's words may start right after
+        // the corner.
+        let leading_border_column_count = match self {
+            QuestionKind::WaitingEdit(_) => 1,
+            _ => 2,
+        };
+        let available_column_count = controls_end_column
+            .saturating_sub(box_start_column.saturating_add(leading_border_column_count));
         let labels: Vec<_> = self
             .list_answers()
             .iter()
@@ -445,7 +466,7 @@ impl QuestionKind {
         let first_start_column = controls_end_column.checked_sub(controls_column_count);
         let is_visible = matches!(
             first_start_column,
-            Some(first_start_column) if first_start_column >= box_start_column + 2
+            Some(first_start_column) if first_start_column >= box_start_column + leading_border_column_count
         );
         if !is_visible {
             return Vec::new();
@@ -1209,7 +1230,8 @@ impl NotificationCenterEntry {
             | NotificationSubject::ClipboardReadRequest { .. }
             | NotificationSubject::ForwardStartRequest { .. }
             | NotificationSubject::RemoteActionRequest
-            | NotificationSubject::WaitingEdit { .. } => {
+            | NotificationSubject::WaitingEdit { .. }
+            | NotificationSubject::WaitingEditSummary => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -2084,8 +2106,9 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 /// `ForwardStartOrRememberTarget` for a forward whose target can be remembered,
 /// `ForwardStart` for every other forward,
 /// `RemoteActions` for the question whether the server may act on this
-/// machine, `WaitingEdit` for a waiting edit of the session folder, and `None`
-/// for an entry that asks nothing.
+/// machine, `WaitingEdit` for a waiting edit of the session folder,
+/// `WaitingEditSummary` for the saved files that wait, and `None` for an entry
+/// that asks nothing.
 #[must_use]
 pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<QuestionKind> {
     match notification_subject {
@@ -2117,6 +2140,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
             waiting_edit_question,
             ..
         } => Some(QuestionKind::WaitingEdit(waiting_edit_question.clone())),
+        NotificationSubject::WaitingEditSummary => Some(QuestionKind::WaitingEditSummary),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }
@@ -2194,7 +2218,7 @@ fn format_full_waiting_edit_choice_text(
 /// top border of a question's card that spans `body_rect`'s columns, left
 /// to right: the words sit one blank column apart, and the last one ends
 /// before a blank column, the last `─` and the corner. No item for a card
-/// whose first word would start before the corner and one `─`
+/// whose first word would start too near the corner
 /// ([`QuestionKind::list_answer_controls`]), whose top border draws no
 /// word.
 ///

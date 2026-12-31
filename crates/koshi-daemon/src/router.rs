@@ -164,8 +164,6 @@ use koshi_ipc::router::{
     ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use koshi_ipc::session_folder::WaitingEditAnswer;
 use koshi_ipc::tls;
 use koshi_ipc::transport::{self, Connection, ConnectionCloser, Listener};
 use koshi_ipc::validate::{reclaim_stale_socket, validate_socket_address};
@@ -2242,6 +2240,11 @@ pub fn run_router(
             carried_session_folders,
             &router_events_sender,
         );
+        restored_session_folder_service.open_folders_with_waiting_edits(
+            data_directory,
+            config_directory,
+            &router_events_sender,
+        );
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = carried_session_folders;
@@ -4029,55 +4032,13 @@ fn serve_router_request(
                     }
                     Ok(crate::session_folder_service::FolderOpenPlan::Start(
                         prepared_folder_mount,
-                    )) => {
-                        let mount_key = prepared_folder_mount.mount_key.clone();
-                        let is_already_opening = remote_state
-                            .session_folder_service
-                            .has_open_in_progress(&mount_key);
-                        remote_state
-                            .session_folder_service
-                            .add_open_waiter(&mount_key, response_sender);
-                        if is_already_opening {
-                            return;
-                        }
-                        let events_sender = router_events_sender.clone();
-                        let worker_data_directory = data_directory;
-                        let worker_config_directory = config_directory.map(Path::to_path_buf);
-                        let worker_mount_key = mount_key.clone();
-                        let spawn_result = std::thread::Builder::new()
-                            .name("koshi-session-folder-open".to_string())
-                            .spawn(move || {
-                                let outcome = crate::session_folder_service::open_prepared_folder(
-                                    &worker_data_directory,
-                                    worker_config_directory.as_deref(),
-                                    *prepared_folder_mount,
-                                    &events_sender,
-                                );
-                                let event = RouterEvent::SessionFolderOpened {
-                                    mount_key: worker_mount_key,
-                                    outcome,
-                                };
-                                if let Err(std::sync::mpsc::SendError(
-                                    RouterEvent::SessionFolderOpened {
-                                        outcome: Ok(mut mounted_folder),
-                                        ..
-                                    },
-                                )) = events_sender.send(event)
-                                {
-                                    let _ = mounted_folder.unmount_with_system_command(true);
-                                }
-                            });
-                        if let Err(thread_start_error) = spawn_result {
-                            let (open_waiters, _) = remote_state
-                                .session_folder_service
-                                .take_folder_waiters(&mount_key);
-                            for response_sender in open_waiters {
-                                let _ = response_sender.send(build_refused_result(format!(
-                                    "the router could not start a thread to open the folder: {thread_start_error}"
-                                )));
-                            }
-                        }
-                    }
+                    )) => remote_state.session_folder_service.start_folder_open(
+                        &data_directory,
+                        config_directory,
+                        prepared_folder_mount,
+                        router_events_sender,
+                        response_sender,
+                    ),
                     Err(refusal_message) => {
                         let _ = response_sender.send(build_refused_result(refusal_message));
                     }
@@ -4140,15 +4101,24 @@ fn serve_router_request(
             waiting_edit_answer,
         } => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            start_waiting_edit_answer(
-                remote_state,
-                server_reference,
-                entry_number,
-                edit_revision,
-                path_names,
-                waiting_edit_answer,
-                response_sender,
-            );
+            {
+                let answered_server_reference = server_reference.clone();
+                start_waiting_edit_answer(
+                    remote_state,
+                    server_reference,
+                    move |session_folder| {
+                        crate::session_folder_service::apply_waiting_edit_answer(
+                            session_folder,
+                            &answered_server_reference,
+                            entry_number,
+                            &path_names,
+                            edit_revision,
+                            &waiting_edit_answer,
+                        )
+                    },
+                    response_sender,
+                );
+            }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = (
@@ -4163,22 +4133,44 @@ fn serve_router_request(
             }
             return;
         }
+        RouterRequestKind::SendWaitingEdits {
+            server_reference,
+            sent_edits,
+        } => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            start_waiting_edit_answer(
+                remote_state,
+                server_reference,
+                move |session_folder| {
+                    crate::session_folder_service::send_waiting_edits(session_folder, &sent_edits)
+                },
+                response_sender,
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (server_reference, sent_edits);
+                let _ = response_sender
+                    .send(build_refused_result(NO_SESSION_FOLDER_MESSAGE.to_string()));
+            }
+            return;
+        }
     };
     let _ = response_sender.send(router_result);
 }
 
-/// Apply `waiting_edit_answer` to the edit `entry_number` of the file
-/// `path_names` at `edit_revision` in the session folder of
-/// `server_reference`, on a thread of its own, and send the outcome to
-/// `response_sender`. A folder that is not mounted is refused with no thread.
+/// Apply `apply_answer`, a person's answer to the waiting edits of the session
+/// folder of `server_reference`, on a thread of its own, and send the outcome
+/// to `response_sender`. A folder that is not mounted is refused with no
+/// thread.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn start_waiting_edit_answer(
     remote_state: &RemoteState,
     server_reference: String,
-    entry_number: u64,
-    edit_revision: u64,
-    path_names: Vec<String>,
-    waiting_edit_answer: WaitingEditAnswer,
+    apply_answer: impl FnOnce(
+            &crate::session_folder::SessionFolder,
+        ) -> Result<koshi_ipc::session_folder::WaitingEditOutcome, String>
+        + Send
+        + 'static,
     response_sender: Sender<RouterResult>,
 ) {
     let folder_result = match &remote_state.data_directory {
@@ -4198,15 +4190,7 @@ fn start_waiting_edit_answer(
     let spawn_result = std::thread::Builder::new()
         .name("koshi-waiting-edit-answer".to_string())
         .spawn(move || {
-            let answer_result = crate::session_folder_service::apply_waiting_edit_answer(
-                &session_folder,
-                &server_reference,
-                entry_number,
-                &path_names,
-                edit_revision,
-                &waiting_edit_answer,
-            );
-            let _ = response_sender.send(match answer_result {
+            let _ = response_sender.send(match apply_answer(&session_folder) {
                 Ok(waiting_edit_outcome) => RouterResult::WaitingEditAnswered(waiting_edit_outcome),
                 Err(refusal_message) => build_refused_result(refusal_message),
             });
@@ -8108,7 +8092,7 @@ fn terminate_child_process(child_process: &mut Child) {
 ///
 /// Every refusal of a request the router read takes this code except a session
 /// it does not have, which goes through [`build_session_not_found_result`].
-fn build_refused_result(refusal_message: String) -> RouterResult {
+pub(crate) fn build_refused_result(refusal_message: String) -> RouterResult {
     RouterResult::Error(IpcErrorPayload {
         code: IpcErrorCode::RequestFailed,
         message: refusal_message,

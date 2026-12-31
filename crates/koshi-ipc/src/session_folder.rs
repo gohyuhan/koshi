@@ -13,6 +13,8 @@
 //!
 //! A person's answer to a waiting edit goes out as one
 //! [`AnswerWaitingEdit`](crate::router::RouterRequestKind::AnswerWaitingEdit).
+//! One answer that sends several edits goes out as one
+//! [`SendWaitingEdits`](crate::router::RouterRequestKind::SendWaitingEdits).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -232,6 +234,16 @@ pub enum WaitingEditState {
     },
 }
 
+/// One edit of a
+/// [`SendWaitingEdits`](crate::router::RouterRequestKind::SendWaitingEdits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentWaitingEdit {
+    /// The number of the edit's outbox entry.
+    pub entry_number: u64,
+    /// The `edit_revision` of the [`WaitingEdit`] that the person saw.
+    pub edit_revision: u64,
+}
+
 /// A person's answer to a waiting edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaitingEditAnswer {
@@ -267,6 +279,8 @@ pub enum WaitingEditAnswer {
 pub enum WaitingEditOutcome {
     /// The edit waits to be sent, or is deleted.
     Applied,
+    /// Another answer ended the question, or holds the edit. Nothing changed.
+    AnsweredElsewhere,
     /// The details [`Show`](WaitingEditAnswer::Show) asked for.
     Shown(ShownEdit),
     /// The file [`KeepOnViewer`](WaitingEditAnswer::KeepOnViewer) saved on this

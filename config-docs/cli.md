@@ -1336,7 +1336,7 @@ exits 0.
 | `koshi forward list [--remote <SERVER>]` | List the forwards |
 | `koshi forward close <FORWARD_ID>\|--all [--remote <SERVER>]` | End one forward, or all of them |
 | `koshi forward ssh-agent --remote <SERVER>` | Share this terminal's ssh agent with panes on the saved server while the command runs |
-| `koshi folder <SERVER> [--close]` | Show the files of a saved server under `~/koshi/<SERVER>`, or unmount them |
+| `koshi folder <SERVER> [--close\|--keep <FOLDER>]` | Show the files of a saved server under `~/koshi/<SERVER>`, unmount them, or copy the waiting edits into `<FOLDER>` |
 | `koshi open <PATH or URL>... [--client <CLIENT_ID>]` | In a pane: open files, folders and links on the terminal that last typed there |
 | `koshi paste` | In a pane: print the clipboard text of the terminal that last typed there |
 
@@ -2565,6 +2565,21 @@ a card that asks what to do:
 | the edit that your machine kept does not read | `Keep`, `Discard` |
 | you deleted the file on your machine, and koshi stopped before the server deleted it | `Keep the file`, `Send the deletion` |
 
+If 2 or more files wait with the first question, one card asks about all of
+them: `30 saved files are not on desk yet.`
+
+- `Send all`, or `y`, sends each of them. A file that changed or went on the
+  server is not overwritten, and gets its own card. An edit that was saved again
+  after the card counted it stays, and gets a new card.
+- `Look at each`, or `n`, shows one card per file.
+
+No answer discards more than one edit. A deletion always has its own card.
+If two terminals answer, the first answer counts, and the other one reads
+`Another terminal answered the question about <file>.`.
+
+A card too narrow for the full words shows `Look`, `Mine`, `Both`, `Send` or
+`Keep`.
+
 `Keep it on this machine` saves your whole version in the download folder, as a
 file that only your account can read.
 `Show` names the parts that you changed, and the card comes back. `Keep`
@@ -2577,6 +2592,14 @@ While an app has unsaved changes in the file, every answer except `Send`,
 the app, then answer again. If the app saves the file again before you answer, a
 new card asks about the newer save, and an answer to the older card changes
 nothing.
+
+If the server ends your access, no card can send the waiting edits.
+`koshi folder <server> --keep <folder>` copies each of them into `<folder>` and
+prints the paths. The edits keep waiting. The notification that your access
+ended names this command, and so does the error of `koshi folder <server>`. A
+file takes its name in `<folder>` only when it is whole. A stopped command can
+leave a file whose name starts with `.koshi-partial-`. Run it while the folder of that server
+is not mounted. While it is mounted, open the files under `~/koshi/<server>`.
 
 Some apps save a new file and rename it over the old one. While the server is
 connected, the rename waits until the server has the new file.
@@ -2609,6 +2632,29 @@ your train enters a tunnel. `notes.md` still opens, lists and saves at once.
 5. If you deleted a file that changed on the server, the file stays there and
    shows in the folder again. A message says so: `desk kept notes.md, which you
    deleted: it changed there`.
+
+The same holds after a restart of your machine with no network. The router of
+your machine mounts, when it starts, the folder of each server that has a
+waiting edit. The router starts with the first `koshi` command that needs it,
+and at login after `koshi autostart on`. The folder then shows the names that
+your machine holds bytes or a waiting edit for, and such a list is not the whole
+folder:
+
+- On Linux, a list shows those names and then fails with `Host is down`.
+  Example: `ls` prints the names and the error, and `rsync --delete` from the
+  folder deletes nothing.
+- On macOS, a folder that your machine holds no whole list of does not open:
+  `Permission denied`. A file that your machine holds opens by its path. So
+  does a path that an editor or the terminal remembers. Browsing to it does not
+  work until the server is back.
+
+A folder that your machine holds nothing of never shows as empty.
+
+On macOS, a link that stops with no error can be found only by the first read
+that needs the server. That one read of a folder with no whole list fails with
+`Host is down`. The programs of macOS, such as `/usr/bin/rsync`, take a failed
+read for the end of the folder. Do not mirror the session folder with
+`rsync --delete` on macOS.
 
 These fail with `Host is down` until the server is back: the bytes of a file that
 your machine never read, a new folder, a new link, and the rename or the deletion

@@ -40,7 +40,7 @@ use crate::handshake::{GateWords, VersionGate};
 use crate::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use crate::remote_tokens::{TokenEntry, TokenScope};
 use crate::session_folder::{
-    SessionFolderChange, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
+    SentWaitingEdit, SessionFolderChange, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
 };
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
@@ -394,6 +394,14 @@ pub enum RouterRequestKind {
         /// The answer.
         waiting_edit_answer: WaitingEditAnswer,
     },
+    /// Send each listed edit of the session folder of one saved server that
+    /// still asks whether to send a saved file.
+    SendWaitingEdits {
+        /// The saved server, by name or address.
+        server_reference: String,
+        /// The edits that the person saw.
+        sent_edits: Vec<SentWaitingEdit>,
+    },
 }
 
 impl RouterRequestKind {
@@ -432,6 +440,7 @@ impl RouterRequestKind {
             RouterRequestKind::CloseSessionFolder { .. } => "CloseSessionFolder",
             RouterRequestKind::FollowSessionFolder { .. } => "FollowSessionFolder",
             RouterRequestKind::AnswerWaitingEdit { .. } => "AnswerWaitingEdit",
+            RouterRequestKind::SendWaitingEdits { .. } => "SendWaitingEdits",
         }
     }
 }
@@ -873,6 +882,7 @@ impl WireVariants for RouterRequestKind {
         "CloseSessionFolder",
         "FollowSessionFolder",
         "AnswerWaitingEdit",
+        "SendWaitingEdits",
     ];
 }
 

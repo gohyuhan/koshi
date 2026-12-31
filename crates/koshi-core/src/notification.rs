@@ -135,6 +135,9 @@ pub enum NotificationSubject {
         /// What the entry asks.
         waiting_edit_question: WaitingEditQuestion,
     },
+    /// Every saved file that waits for the answer whether to send it, on this
+    /// viewer's server. Only a viewer's own queue holds it.
+    WaitingEditSummary,
 }
 
 /// What an entry about a waiting edit of a session folder asks.
@@ -239,7 +242,8 @@ impl NotificationEntry {
                 | NotificationSubject::ClipboardReadRequest { .. }
                 | NotificationSubject::ForwardStartRequest { .. }
                 | NotificationSubject::RemoteActionRequest
-                | NotificationSubject::WaitingEdit { .. },
+                | NotificationSubject::WaitingEdit { .. }
+                | NotificationSubject::WaitingEditSummary,
             )
             | None => None,
         }

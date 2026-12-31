@@ -558,6 +558,15 @@ fn read_entry_metadata(entry_descriptor: &OwnedFd) -> io::Result<fs::Metadata> {
     fs::File::from(entry_descriptor.try_clone()?).metadata()
 }
 
+/// The names that one open directory answers.
+#[derive(Clone)]
+struct DirectoryReply {
+    /// `.`, `..` and each entry of the folder.
+    entries: Vec<DirectoryReplyEntry>,
+    /// Whether the folder can hold names beside `entries`.
+    is_partial: bool,
+}
+
 #[derive(Clone)]
 struct DirectoryReplyEntry {
     entry_id: u64,
@@ -633,7 +642,7 @@ struct OpenFileHandle {
 struct SessionFolderFileSystem {
     folder: Arc<SessionFolder>,
     change_replay: Arc<ChangeReplay>,
-    directory_entries_by_handle: Mutex<HashMap<u64, Vec<DirectoryReplyEntry>>>,
+    directory_entries_by_handle: Mutex<HashMap<u64, DirectoryReply>>,
     next_directory_handle: AtomicU64,
     file_handles_by_id: Mutex<HashMap<u64, OpenFileHandle>>,
     next_file_handle: AtomicU64,
@@ -1093,10 +1102,7 @@ impl SessionFolderFileSystem {
             })
     }
 
-    fn build_directory_reply_entries(
-        &self,
-        folder_entry_id: u64,
-    ) -> Result<Vec<DirectoryReplyEntry>, Errno> {
+    fn build_directory_reply_entries(&self, folder_entry_id: u64) -> Result<DirectoryReply, Errno> {
         let listing = self
             .folder
             .list_folder(folder_entry_id)
@@ -1130,6 +1136,7 @@ impl SessionFolderFileSystem {
                 entry_name: "..".to_string(),
             },
         ];
+        let is_partial = listing.is_partial;
         for (folder_entry, entry_id) in listing.entries.into_iter().zip(entry_ids) {
             let entry_kind = match folder_entry.attributes.entry_kind {
                 FileEntryKind::RegularFile => FileType::RegularFile,
@@ -1145,14 +1152,24 @@ impl SessionFolderFileSystem {
                 entry_name: folder_entry.entry_name,
             });
         }
-        Ok(entries)
+        Ok(DirectoryReply {
+            entries,
+            is_partial,
+        })
     }
 
+    /// Answer one `readdir` from `offset`. A read after the last name of a
+    /// partial listing gives `EHOSTDOWN`.
     fn reply_directory_entries(
-        entries: &[DirectoryReplyEntry],
+        directory_reply: &DirectoryReply,
         offset: u64,
-        reply: &mut ReplyDirectory,
+        mut reply: ReplyDirectory,
     ) {
+        let entries = &directory_reply.entries;
+        if directory_reply.is_partial && offset >= entries.len() as u64 {
+            reply.error(Errno::from_i32(libc::EHOSTDOWN));
+            return;
+        }
         for (entry_index, directory_entry) in entries.iter().enumerate() {
             if (entry_index as u64) < offset {
                 continue;
@@ -1166,6 +1183,7 @@ impl SessionFolderFileSystem {
                 break;
             }
         }
+        reply.ok();
     }
 }
 
@@ -1969,17 +1987,13 @@ impl Filesystem for SharedFileSystem {
             .cloned();
         match cached_entries {
             Some(entries) => {
-                SessionFolderFileSystem::reply_directory_entries(&entries, offset, &mut reply);
-                reply.ok();
+                SessionFolderFileSystem::reply_directory_entries(&entries, offset, reply);
             }
             None => self.run_request(
                 move |file_system| file_system.build_directory_reply_entries(ino.0),
                 move |_, list_result| match list_result {
                     Ok(entries) => {
-                        SessionFolderFileSystem::reply_directory_entries(
-                            &entries, offset, &mut reply,
-                        );
-                        reply.ok();
+                        SessionFolderFileSystem::reply_directory_entries(&entries, offset, reply);
                     }
                     Err(errno) => reply.error(errno),
                 },

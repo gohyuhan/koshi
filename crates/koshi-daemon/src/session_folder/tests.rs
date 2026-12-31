@@ -1082,14 +1082,17 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
     folder
         .shared
         .spool
-        .drain(|finished_write| {
-            folder
-                .shared
-                .outbox
-                .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
-                .map(|_| ())
-                .map_err(|_| ())
-        })
+        .drain(
+            |_| true,
+            |finished_write| {
+                folder
+                    .shared
+                    .outbox
+                    .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+                    .map(|_| ())
+                    .map_err(|_| ())
+            },
+        )
         .map_err(|_| ())
         .expect("the spool drains");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
@@ -2852,7 +2855,7 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
 
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
-    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    wait_for_settled_renames(&folder);
     let attributes = folder
         .read_entry_attributes(source_id)
         .expect("the moved attributes read");
@@ -3012,6 +3015,14 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
     let unreachable_server = make_saved_server(Some(fake_desk.certificate_fingerprint.clone()));
     let resumed = SessionFolder::open_resumed(state_directory.path(), &unreachable_server)
         .expect("the folder resumes");
+    let held_names: Vec<String> = resumed
+        .list_folder(ROOT_ENTRY_ID)
+        .expect("the folder lists with desk away")
+        .entries
+        .into_iter()
+        .map(|entry| entry.entry_name)
+        .collect();
+    assert_eq!(held_names, ["destination.txt", "source.txt"]);
     resumed.unmount().expect("the unmount finishes");
     assert!(pending_rename_path.exists());
     assert!(resumed.shared.state_folder_path.join("spool").exists());
@@ -3019,7 +3030,7 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
 
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder reopens");
-    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    wait_for_settled_renames(&folder);
     let entries = folder.list_outbox_entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path_names, destination_path);
@@ -3247,14 +3258,17 @@ fn store_outbox_edit(
     folder
         .shared
         .spool
-        .drain(|finished_write| {
-            folder
-                .shared
-                .outbox
-                .merge_finished_write(finished_write, outbox_state.clone())
-                .map(|_| ())
-                .map_err(|_| ())
-        })
+        .drain(
+            |_| true,
+            |finished_write| {
+                folder
+                    .shared
+                    .outbox
+                    .merge_finished_write(finished_write, outbox_state.clone())
+                    .map(|_| ())
+                    .map_err(|_| ())
+            },
+        )
         .map_err(|_| ())
         .expect("the spool drains");
 }
@@ -4375,6 +4389,15 @@ fn a_rename_forgets_the_failed_send_of_an_earlier_rename_once_desk_answers() {
     folder.close();
 }
 
+/// Wait until the outbox sender of `folder` settled every rename.
+fn wait_for_settled_renames(folder: &SessionFolder) {
+    let wait_start = Instant::now();
+    while folder.shared.running_changes.has_change(|_| true) && wait_start.elapsed() < LONG_HOLD {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!folder.shared.running_changes.has_change(|_| true));
+}
+
 /// A folder of `fake_desk` whose sender takes no edit.
 fn open_folder_without_sender(state_directory: &Path, fake_desk: &FakeDeskServer) -> SessionFolder {
     let folder = SessionFolder::open(state_directory, &make_fake_desk_saved_server(fake_desk))
@@ -4398,7 +4421,15 @@ fn store_first_block(
     folder
         .shared
         .range_cache
-        .put_block(path_names, file_version, 0, block_bytes, || 0, |_, _| false)
+        .put_block(
+            path_names,
+            file_version,
+            0,
+            block_bytes,
+            None,
+            || 0,
+            |_, _| false,
+        )
         .expect("the block stores");
 }
 
@@ -4662,6 +4693,7 @@ fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
                     "version-1",
                     block_index,
                     &vec![b'b'; block_byte_count],
+                    None,
                     || 0,
                     |_, _| false,
                 )
@@ -4688,14 +4720,17 @@ fn moved_blocks_hold_the_saved_bytes_at_the_new_length_of_the_file() {
             )
             .expect("the truncate lands");
         spool
-            .drain(|finished_write| {
-                folder
-                    .shared
-                    .outbox
-                    .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
-                    .map(|_| ())
-                    .map_err(|_| ())
-            })
+            .drain(
+                |_| true,
+                |finished_write| {
+                    folder
+                        .shared
+                        .outbox
+                        .merge_finished_write(finished_write, OutboxEntryState::WaitingToSend)
+                        .map(|_| ())
+                        .map_err(|_| ())
+                },
+            )
             .map_err(|_| ())
             .expect("the spool drains");
         let snapshot = folder
@@ -5828,7 +5863,7 @@ fn a_rename_without_an_answer_is_settled_with_no_request() {
 }
 
 #[test]
-fn an_open_settles_every_pending_rename() {
+fn the_sender_settles_every_pending_rename_after_an_open() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk_with_files(&["moved.txt", "stays.txt"]);
     let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
@@ -5866,7 +5901,12 @@ fn an_open_settles_every_pending_rename() {
     folder.close();
     drop(folder);
 
-    let reopened = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let reopened = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder reopens");
+    wait_for_settled_renames(&reopened);
 
     assert_eq!(
         entry_ids.map(|entry_id| {

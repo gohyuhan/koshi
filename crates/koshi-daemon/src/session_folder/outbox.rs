@@ -1662,8 +1662,9 @@ impl Outbox {
         Ok(true)
     }
 
-    /// Mark one entry waiting to send. The entry must be `NeedsChoice`
-    /// or `Refused` with a reason that can succeed when sent again.
+    /// Mark one entry waiting to send, and give it the next revision. The entry
+    /// must be `NeedsChoice` or `Refused` with a reason that can succeed when
+    /// sent again.
     pub(crate) fn mark_entry_waiting_to_send(&self, entry_number: u64) -> Result<(), OutboxError> {
         let _mutation_guard = self
             .mutation_lock
@@ -1689,6 +1690,8 @@ impl Outbox {
         write_meta_file(&outbox_entry.meta_file_path, &updated_meta)?;
         *meta = updated_meta;
         drop(meta);
+        // An answer to the question the entry asked names no entry from here on.
+        outbox_entry.revision.fetch_add(1, Ordering::SeqCst);
         self.report_changed_entries(&[outbox_entry]);
         sync_directory(&self.folder_path, SyncStrength::Durable)?;
         Ok(())

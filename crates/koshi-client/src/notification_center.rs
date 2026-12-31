@@ -842,6 +842,14 @@ impl Client {
                 self.answer_waiting_edit_entry(notification_id, waiting_edit_choice);
                 return;
             }
+            QuestionAnswer::SendAllWaitingEdits => {
+                self.answer_waiting_summary_entry(notification_id, true);
+                return;
+            }
+            QuestionAnswer::LookAtEachWaitingEdit => {
+                self.answer_waiting_summary_entry(notification_id, false);
+                return;
+            }
         };
         let Some(open_on_viewer_request_id) = self
             .notification_history
@@ -899,7 +907,65 @@ impl Client {
         };
         self.queued_waiting_edit_answers
             .push((entry_number, waiting_edit_choice));
-        self.remove_answered_question(notification_id);
+        self.notification_history
+            .dismiss_answered_waiting_entry(notification_id);
+        self.close_notification_center_without_questions();
+    }
+
+    /// Queue the answer to the question about every saved file that waits, when
+    /// the entry `notification_id` asks it: `is_sending_all` for `Send all`,
+    /// which removes the entry, and `Look at each` otherwise, whose entry goes
+    /// once each file has its own.
+    fn answer_waiting_summary_entry(
+        &mut self,
+        notification_id: NotificationId,
+        is_sending_all: bool,
+    ) {
+        if self
+            .notification_history
+            .find_entry_question_kind(notification_id)
+            != Some(QuestionKind::WaitingEditSummary)
+        {
+            return;
+        }
+        self.queued_waiting_summary_answer = Some(is_sending_all);
+        if is_sending_all {
+            self.notification_history
+                .dismiss_answered_waiting_entry(notification_id);
+            self.close_notification_center_without_questions();
+        }
+    }
+
+    /// Take the answer to the question about every saved file that waits:
+    /// `Some(true)` for `Send all`, `Some(false)` for `Look at each`, and `None`
+    /// when no answer was given since the last take.
+    pub(crate) fn take_waiting_summary_answer(&mut self) -> Option<bool> {
+        self.queued_waiting_summary_answer.take()
+    }
+
+    /// Post `text`, arriving at `created_at`, as the question about every saved
+    /// file that waits
+    /// ([`NotificationHistory::post_waiting_summary_entry`](crate::notification_history::NotificationHistory::post_waiting_summary_entry)).
+    #[must_use]
+    pub(crate) fn post_waiting_summary_notification(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+    ) -> bool {
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history
+            .post_waiting_summary_entry(text, created_at, should_show_toasts)
+    }
+
+    /// Whether an entry asks about the waiting edit `entry_number`.
+    pub(crate) fn has_waiting_edit_notification(&self, entry_number: u64) -> bool {
+        self.notification_history
+            .has_waiting_edit_entry(entry_number)
+    }
+
+    /// Remove the entry that asks about every saved file that waits.
+    pub(crate) fn remove_waiting_summary_notification(&mut self) {
+        self.notification_history.remove_waiting_summary_entry();
     }
 
     fn answer_clipboard_read_entry(
