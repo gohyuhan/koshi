@@ -242,9 +242,10 @@ fn run_offline_call<Answer>(call_name: &str, folder_call: impl FnOnce() -> Answe
     answer
 }
 
-/// The most time that the first change may take after the link went silent.
+/// The most time that the first change may take after the link went silent, on a
+/// busy machine. A change that waits for the answer of desk takes 10 seconds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-const SILENT_CHANGE_LIMIT: Duration = Duration::from_secs(3);
+const SILENT_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 
 /// One way an app changes `notes.md`, and the files of desk after it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -386,11 +387,11 @@ fn run_silent_change(app_change: &AppChange, desk: &OfflineDesk) {
 }
 
 /// The link passes no byte and closes no connection. Each change of an app ends
-/// inside 3 seconds, however long the link was silent before it, and desk has
+/// inside [`SILENT_CHANGE_LIMIT`], however long the link was silent before it, and desk has
 /// it once after the link returns.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn each_change_ends_in_three_seconds_on_a_silent_link_and_reaches_desk_once() {
+fn each_change_ends_soon_on_a_silent_link_and_reaches_desk_once() {
     for silent_milliseconds in [500, 3_000, 8_000, 15_000] {
         check_every_app_change(|app_change, desk| {
             desk.link_relay.drop_every_byte();

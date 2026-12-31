@@ -1326,7 +1326,7 @@ fn a_windows_viewer_asks_nothing_about_a_hidden_name() {
     assert_eq!(entries[0].0, NotificationSeverity::Warning);
     assert!(entries[0]
         .1
-        .ends_with("koshi download /home/user/run.sh in the pane brings a copy"));
+        .ends_with("run `koshi download /home/user/run.sh` in the pane."));
 }
 
 /// A session cannot number a request as a clicked target is numbered.

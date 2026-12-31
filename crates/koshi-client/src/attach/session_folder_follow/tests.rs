@@ -1818,8 +1818,8 @@ fn the_card_about_all_files_waits_for_a_place_in_a_full_terminal_and_is_told_onc
     assert_eq!(
         list_warning_texts(&test_follow.client),
         [
-            "2 saved files are not on desk yet, and koshi could not ask you: 255 questions wait \
-          in this terminal"
+            "2 saved files are not on desk yet. koshi could not ask you, because 255 questions \
+             wait in this terminal."
         ]
     );
 

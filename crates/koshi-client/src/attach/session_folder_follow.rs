@@ -601,7 +601,7 @@ impl SessionFolderFollow {
         let posted_at = SystemTime::now();
         let is_asked = client.post_waiting_summary_notification(&summary_text, posted_at);
         if !is_asked && !self.is_summary_unasked {
-            client.post_unasked_question(summary_text.trim_end_matches('.'), posted_at);
+            client.post_unasked_question(&summary_text, posted_at);
         }
         self.is_summary_unasked = !is_asked;
         if !is_asked {

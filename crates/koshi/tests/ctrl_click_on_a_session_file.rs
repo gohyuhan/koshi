@@ -30,7 +30,7 @@ use common::{
 /// The start of the warning about the clicked file, as the first row of text of
 /// its toast shows it.
 const CLICKED_FILE_WARNING_START: &str = if cfg!(windows) {
-    "this Windows"
+    "This Windows"
 } else {
     "Could not open"
 };

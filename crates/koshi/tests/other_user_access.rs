@@ -631,7 +631,7 @@ fn the_allow_other_users_flag_is_refused_on_windows() {
     assert_eq!(
         String::from_utf8_lossy(&refused_output.stderr).trim_end(),
         "koshi: invalid arguments: --allow-other-users works on macOS and Linux only; \
-         on Windows only you reach your sessions"
+         on Windows only you reach your sessions."
     );
     assert_eq!(String::from_utf8_lossy(&refused_output.stdout), "");
     assert_eq!(
