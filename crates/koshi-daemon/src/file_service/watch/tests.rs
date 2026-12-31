@@ -672,8 +672,7 @@ fn deleted_folders_end_their_watches_with_one_update_for_the_events_that_wait() 
 #[test]
 fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_relisted_numbers() {
     const FLOOD_FILE_COUNT: usize = 2 * MAX_QUEUED_CHANGE_COUNT;
-    #[cfg(target_os = "macos")]
-    raise_open_file_soft_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let directory = TempDir::new().expect("the directory makes");
     let folder_names = path_names_of(directory.path(), &[]);
     let server = create_watch_test_server(128);

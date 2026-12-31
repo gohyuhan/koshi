@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use koshi_host::open_file_limit::raise_open_file_limit;
+
 use super::frame::{
     build_forward_data_frame_head, decode_forward_data_frame, ForwardConnectEnd,
     ForwardControlFrame, ForwardDataFrame, ForwardDirection, ForwardListenEnd,
@@ -798,7 +800,8 @@ impl ForwardStreamEngine {
         Self::new_with_stream_service(role, StreamService::FileServiceCalls(call_stream_handler))
     }
 
-    /// An engine with no link and the given stream service.
+    /// An engine with no link and the given stream service. It raises the open
+    /// file limit of this process ([`raise_open_file_limit`]).
     ///
     /// # Errors
     /// The OS failure of creating the engine's wake pair, such as a
@@ -807,6 +810,7 @@ impl ForwardStreamEngine {
         role: ForwardStreamRole,
         stream_service: StreamService,
     ) -> io::Result<ForwardStreamEngine> {
+        raise_open_file_limit(None);
         let (wake_read_end, wake_write_end) = create_wake_socket_pair()?;
         Ok(ForwardStreamEngine {
             shared_table: Arc::new(SharedStreamTableState {

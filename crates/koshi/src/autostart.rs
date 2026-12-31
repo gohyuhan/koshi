@@ -179,8 +179,10 @@ pub fn run_autostarted_program(
                 koshi_daemon::autostart::AutostartOutcome::StartProgramAgain => {
                     let exec_error = match koshi_host::program_path::resolve_program_path() {
                         Ok(program_path) => koshi_link::process::exec_and_keep_ignoring_sigpipe(
-                            std::process::Command::new(program_path)
-                                .args(std::env::args_os().skip(1)),
+                            koshi_host::open_file_limit::restore_open_file_limit_in_child(
+                                &mut std::process::Command::new(program_path),
+                            )
+                            .args(std::env::args_os().skip(1)),
                         ),
                         Err(path_error) => path_error,
                     };

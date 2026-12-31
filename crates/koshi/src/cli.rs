@@ -1189,7 +1189,7 @@ pub enum CliCommand {
         )]
         registration_file: Option<PathBuf>,
         /// The soft open-file limit the router held before it raised
-        /// its own, handed over by an exec restart on macOS.
+        /// its own, handed over by an exec restart.
         #[arg(long = "original-soft-nofile", value_name = "LIMIT")]
         original_soft_open_file_limit: Option<u64>,
     },

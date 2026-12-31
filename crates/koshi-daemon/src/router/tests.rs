@@ -7588,48 +7588,6 @@ pub(super) fn build_loopback_connection_pair() -> (TcpStream, TcpStream) {
     (caller_stream, served_stream)
 }
 
-/// Raise the Unix soft file-descriptor limit to the hard limit, once per test
-/// process.
-#[cfg(unix)]
-fn raise_router_test_file_descriptor_limit() {
-    static FILE_DESCRIPTOR_LIMIT_INITIALIZER: std::sync::Once = std::sync::Once::new();
-
-    FILE_DESCRIPTOR_LIMIT_INITIALIZER.call_once(|| {
-        let mut resource_limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `getrlimit` writes one `rlimit` to `resource_limit`, which
-        // lives for the call.
-        let getrlimit_result = unsafe {
-            libc::getrlimit(
-                libc::RLIMIT_NOFILE,
-                &mut resource_limit as *mut libc::rlimit,
-            )
-        };
-        assert_eq!(
-            getrlimit_result, 0,
-            "read the router test file-descriptor limit"
-        );
-
-        if resource_limit.rlim_cur < resource_limit.rlim_max {
-            resource_limit.rlim_cur = resource_limit.rlim_max;
-            // SAFETY: `setrlimit` reads one `rlimit` from `resource_limit`, which
-            // lives for the call.
-            let setrlimit_result = unsafe {
-                libc::setrlimit(libc::RLIMIT_NOFILE, &resource_limit as *const libc::rlimit)
-            };
-            assert_eq!(
-                setrlimit_result, 0,
-                "raise the router test file-descriptor limit"
-            );
-        }
-    });
-}
-
-#[cfg(not(unix))]
-fn raise_router_test_file_descriptor_limit() {}
-
 #[test]
 fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     // A revoke ends every connection its grant admitted: one that attached to a
@@ -8866,7 +8824,7 @@ fn a_machine_with_no_token_store_admits_no_remote_connection() {
 #[test]
 fn a_full_list_of_admitted_connections_admits_nothing_more() {
     // One valid secret, admitted MAX_LIVE_REMOTE_CONNECTION_COUNT times, then refused.
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
@@ -8925,7 +8883,7 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
 #[test]
 fn a_connection_that_ends_makes_room_for_the_next_one() {
     // A `RemoveConnection` question drops a registration and frees its place.
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
@@ -11230,7 +11188,7 @@ fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
 
 #[test]
 fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
     let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
     let mut held_caller_streams = Vec::new();
@@ -11256,7 +11214,7 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
 
 #[test]
 fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(runtime_directory.path());
     let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
@@ -13525,39 +13483,6 @@ fn check_dispatch_exit_with_running_commit(expected_exit: RouterExit) {
     );
     drop(held_permit);
     assert_eq!(join_dispatch_loop_thread(loop_thread), expected_exit);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn a_child_process_gets_the_original_soft_open_file_limit_back() {
-    let mut limits_before = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    let getrlimit_result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits_before) };
-    assert_eq!(getrlimit_result, 0);
-    let original_soft_limit = limits_before.rlim_cur;
-    let raised_soft_limit = original_soft_limit + 1;
-    if raised_soft_limit > limits_before.rlim_max {
-        return;
-    }
-    let raised_limits = libc::rlimit {
-        rlim_cur: raised_soft_limit,
-        rlim_max: limits_before.rlim_max,
-    };
-    // SAFETY: the raised limit stays at or below the hard limit.
-    let raise_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised_limits) };
-    assert_eq!(raise_result, 0);
-    let mut ulimit_command = std::process::Command::new("/bin/sh");
-    ulimit_command.args(["-c", "ulimit -n"]);
-    configure_child_open_file_limit(&mut ulimit_command, Some(original_soft_limit));
-    let ulimit_output = ulimit_command.output().expect("the ulimit command runs");
-    // SAFETY: the restored limit matches the limit held before the raise.
-    let restore_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits_before) };
-    assert_eq!(restore_result, 0);
-    let reported_limit_text = String::from_utf8(ulimit_output.stdout).expect("the output is text");
-    assert_eq!(reported_limit_text.trim(), original_soft_limit.to_string());
 }
 
 #[cfg(target_os = "linux")]

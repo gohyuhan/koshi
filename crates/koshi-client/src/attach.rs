@@ -10659,7 +10659,7 @@ fn build_attach_command(
     rejoin_claim: Option<&RejoinClaim>,
 ) -> std::process::Command {
     let mut attach_command = std::process::Command::new(client_executable_path);
-    attach_command
+    koshi_host::open_file_limit::restore_open_file_limit_in_child(&mut attach_command)
         .arg("join")
         .env_remove(REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME);
     if let Home::Remote {

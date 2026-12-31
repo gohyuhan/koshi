@@ -219,7 +219,7 @@ fn run_opener_command(
 ) -> Result<(), SystemViewerOpenError> {
     use std::process::Stdio;
 
-    let status = opener_command
+    let status = crate::open_file_limit::restore_open_file_limit_in_child(opener_command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

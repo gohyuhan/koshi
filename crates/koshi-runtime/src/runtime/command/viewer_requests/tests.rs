@@ -1363,7 +1363,7 @@ fn a_loopback_url_from_another_machine_names_no_file_of_this_one() {
 fn a_network_path_names_no_session_file() {
     let network_path = PathBuf::from("\\\\server\\share\\a.txt");
     assert!(network_path.is_absolute());
-    assert_eq!(find_real_file_path(&network_path), None);
+    assert_eq!(find_real_path(&network_path), None);
 }
 
 /// Request a viewer open of `https://example.com` and then a clipboard read,

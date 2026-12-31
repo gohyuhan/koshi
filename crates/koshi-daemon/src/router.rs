@@ -1988,8 +1988,7 @@ pub fn run_router(
     config_migration_error: Option<&CliError>,
     original_soft_open_file_limit: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = original_soft_open_file_limit;
+    koshi_host::open_file_limit::raise_open_file_limit(original_soft_open_file_limit);
     let _ = initialize_tracing(koshi_link::config::build_logging_parameters(
         app_config_layer.as_ref(),
         LogFileOwner::Router,
@@ -2263,11 +2262,7 @@ pub fn run_router(
         invite_run_clock: InviteRunClock::from_router_start(Instant::now()),
         forward_registry,
         forward_records,
-        file_service_watch_registry: {
-            #[cfg(target_os = "macos")]
-            remember_original_soft_open_file_limit(original_soft_open_file_limit);
-            crate::file_service::watch::create_watch_registry()
-        },
+        file_service_watch_registry: crate::file_service::watch::create_watch_registry(),
         file_service_write_context: crate::file_service::write::create_write_context(
             write_journal,
             router_events_sender.clone(),
@@ -2634,8 +2629,7 @@ fn restart_by_exec(executable_path: &Path, runtime_directory: &Path) -> std::io:
         .arg(ROUTER_SUBCOMMAND)
         .arg(RUNTIME_DIRECTORY_FLAG)
         .arg(runtime_directory);
-    #[cfg(target_os = "macos")]
-    if let Some(original_soft_limit) = original_soft_open_file_limit_value() {
+    if let Some(original_soft_limit) = koshi_host::open_file_limit::get_original_open_file_limit() {
         restart_command
             .arg("--original-soft-nofile")
             .arg(original_soft_limit.to_string());
@@ -2654,11 +2648,6 @@ fn hand_over_router_to_next_process(
     runtime_directory: &Path,
 ) -> std::io::Result<std::process::Child> {
     let mut next_router_command = std::process::Command::new(executable_path);
-    #[cfg(target_os = "macos")]
-    let next_router_original_limit = original_soft_open_file_limit_value();
-    #[cfg(not(target_os = "macos"))]
-    let next_router_original_limit = None;
-    configure_child_open_file_limit(&mut next_router_command, next_router_original_limit);
     koshi_host::detached_process::configure_detached_process(&mut next_router_command)
         .arg(ROUTER_SUBCOMMAND)
         .arg(RUNTIME_DIRECTORY_FLAG)
@@ -7896,74 +7885,6 @@ fn delete_orphan_resume_files(runtime_directory: &Path) {
     }
 }
 
-/// The soft open-file limit this router held before it raised its own
-/// on macOS, restored into every child process it starts.
-#[cfg(target_os = "macos")]
-static ORIGINAL_SOFT_OPEN_FILE_LIMIT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-
-/// Remember the soft open-file limit from before the raise. A value
-/// an exec restart handed over stands in place of the raise read.
-#[cfg(target_os = "macos")]
-fn remember_original_soft_open_file_limit(handed_over_limit: Option<u64>) {
-    let original_limit = match handed_over_limit {
-        Some(handed_over_limit) => {
-            let _raised_limit = crate::file_service::watch::raise_open_file_soft_limit();
-            Some(handed_over_limit)
-        }
-        None => {
-            crate::file_service::watch::raise_open_file_soft_limit().map(|limits| limits.rlim_cur)
-        }
-    };
-    *ORIGINAL_SOFT_OPEN_FILE_LIMIT
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner()) = original_limit;
-}
-
-/// The remembered soft open-file limit from before the raise.
-#[cfg(target_os = "macos")]
-fn original_soft_open_file_limit_value() -> Option<u64> {
-    *ORIGINAL_SOFT_OPEN_FILE_LIMIT
-        .lock()
-        .unwrap_or_else(|poison_error| poison_error.into_inner())
-}
-
-/// Restore the remembered soft open-file limit in a child process
-/// about to spawn, through a `pre_exec` hook. On every other
-/// platform the command stands unchanged.
-fn configure_child_open_file_limit(
-    command: &mut std::process::Command,
-    original_soft_limit: Option<u64>,
-) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(original_soft_limit) = original_soft_limit {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: the hook runs in the child between fork and exec.
-            // It reads only its captured value and calls setrlimit.
-            unsafe {
-                command.pre_exec(move || {
-                    let mut limits = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    limits.rlim_cur = original_soft_limit;
-                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (command, original_soft_limit);
-    }
-}
-
 /// Build the command that starts one session server: its identity on the
 /// command line, its output piped back for the ready report, the directory its
 /// first shell opens in, and its environment. Its standard input reads nothing.
@@ -8002,12 +7923,7 @@ fn build_session_server_command(
     if let Some(working_directory) = working_directory {
         session_server_command.current_dir(working_directory);
     }
-    #[cfg(target_os = "macos")]
-    let session_server_original_limit = original_soft_open_file_limit_value();
-    #[cfg(not(target_os = "macos"))]
-    let session_server_original_limit = None;
-    configure_child_open_file_limit(&mut session_server_command, session_server_original_limit);
-    session_server_command
+    koshi_host::open_file_limit::restore_open_file_limit_in_child(&mut session_server_command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

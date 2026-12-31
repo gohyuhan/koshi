@@ -60,10 +60,6 @@ pub(crate) const WINDOWS_WATCH_LIMIT: usize = 1024;
 pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize =
     if cfg!(target_os = "macos") { 1 } else { 64 };
 
-/// The soft open-file limit that a macOS router asks for: 32768.
-#[cfg(target_os = "macos")]
-const ROUTER_OPEN_FILE_LIMIT: u64 = 32_768;
-
 /// The most folders and entries that one macOS router watches, or opens to watch:
 /// 16384. Each one takes one open file.
 #[cfg(target_os = "macos")]
@@ -528,7 +524,7 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
     #[cfg(target_os = "macos")]
     {
-        return read_open_file_soft_limit() / 12;
+        return read_open_file_count_limit() / 12;
     }
     #[cfg(windows)]
     {
@@ -540,45 +536,12 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
 }
 
-/// The macOS soft open-file limit now. `0` when it cannot be read.
+/// The open file limit of this process now. `0` when it cannot be read.
 #[cfg(target_os = "macos")]
-fn read_open_file_soft_limit() -> usize {
-    let mut limits = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
-        return 0;
-    }
-    usize::try_from(limits.rlim_cur).unwrap_or(usize::MAX)
-}
-
-/// Raise the macOS soft open-file limit to min([`ROUTER_OPEN_FILE_LIMIT`], hard).
-/// Answers the limit before the raise.
-#[cfg(target_os = "macos")]
-pub(crate) fn raise_open_file_soft_limit() -> Option<libc::rlimit> {
-    let mut current_limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current_limit) } != 0 {
-        return None;
-    }
-    let original_limit = current_limit;
-    let raised_cur = ROUTER_OPEN_FILE_LIMIT.min(current_limit.rlim_max);
-    if current_limit.rlim_cur < raised_cur {
-        let raised_limit = libc::rlimit {
-            rlim_cur: raised_cur,
-            rlim_max: current_limit.rlim_max,
-        };
-        // SAFETY: the raised limit stays at or below the hard limit.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised_limit) } != 0 {
-            return Some(original_limit);
-        }
-    }
-    Some(original_limit)
+fn read_open_file_count_limit() -> usize {
+    koshi_host::open_file_limit::read_open_file_limit().map_or(0, |open_file_limit| {
+        usize::try_from(open_file_limit).unwrap_or(usize::MAX)
+    })
 }
 
 /// The Linux file system magic of ext2, ext3 and ext4.
@@ -891,7 +854,7 @@ impl FileServiceWatchRegistry {
             .get_or_init(|| {
                 let raw_event_queue = Arc::clone(&self.raw_event_queue);
                 let maximum_followed_count =
-                    MAX_FOLLOWED_COUNT.min(read_open_file_soft_limit() / 2);
+                    MAX_FOLLOWED_COUNT.min(read_open_file_count_limit() / 2);
                 let start_result = FolderWatcher::start(maximum_followed_count, move |event| {
                     raw_event_queue.push_event(Ok(event));
                 });
