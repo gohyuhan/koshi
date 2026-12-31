@@ -2837,6 +2837,63 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
     folder.close();
 }
 
+/// The sender thread asks a desk that does not answer about a pending rename
+/// while the folder unmounts.
+#[test]
+fn unmount_while_a_rename_settles_keeps_the_pending_rename() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder opens");
+    let pending_rename_path = folder.shared.find_pending_rename_path(1);
+    let entry_id = folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+        .expect("the source id assigns");
+    folder.close();
+    drop(folder);
+    let pending_rename = PendingRename {
+        entry_id,
+        new_parent_entry_id: ROOT_ENTRY_ID,
+        new_entry_name: "destination.txt".to_string(),
+        from_path_names: vec!["source.txt".to_string()],
+        to_path_names: vec!["destination.txt".to_string()],
+        replaced_entry_id: None,
+        source_attributes: make_file_attributes("version-1", 4, "source-identity"),
+        replaced_spool_file_numbers: Vec::new(),
+        replaced_outbox_entry_numbers: Vec::new(),
+    };
+    write_pending_rename(&pending_rename_path, &pending_rename).expect("the pending rename writes");
+
+    let folder = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder resumes");
+    // A thread that holds the rename stands in for the sender thread.
+    folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
+    folder.shared.wake_outbox_sender();
+    let sender_handle = lock(&folder.shared.sender_thread_handle)
+        .take()
+        .expect("the sender thread runs");
+    sender_handle.join().expect("the sender thread ends");
+    let (change_ticket, claimed_rename) = folder
+        .shared
+        .take_unsettled_rename(0)
+        .expect("the rename is unsettled");
+    let shared = Arc::clone(&folder.shared);
+    let settling_handle = std::thread::spawn(move || {
+        while !shared.is_closed.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        change_ticket.leave_unsettled(claimed_rename);
+    });
+    *lock(&folder.shared.sender_thread_handle) = Some(settling_handle);
+
+    folder.unmount().expect("the unmount finishes");
+
+    assert!(pending_rename_path.exists());
+    assert!(folder.shared.ids_file_path.exists());
+}
+
 #[test]
 fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");

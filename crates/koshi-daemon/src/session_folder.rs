@@ -4743,13 +4743,14 @@ impl SessionFolder {
         if lease.is_none() {
             return Ok(());
         }
+        // A background thread that settles a rename leaves it settled or
+        // unsettled before it ends.
+        self.finish_stopping_handles();
         if self.shared.running_changes.has_unsettled_rename() {
-            self.finish_stopping_handles();
             lease.take();
             return Ok(());
         }
         self.shared.flush_spool_into_outbox()?;
-        self.finish_stopping_handles();
         let removal_result = self.shared.remove_mounted_state();
         lease.take();
         removal_result
