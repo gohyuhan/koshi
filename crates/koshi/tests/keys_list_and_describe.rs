@@ -128,7 +128,7 @@ locked  <C-q>  core:quit                          defaults
             .to_string(),
             standard_error: format!(
                 "koshi: keybinding file {} ignored: line 2, column 15: No closing '}}' for child \
-                 block\n",
+                 block.\n",
                 keybinding_file_path.display()
             ),
             exit_code: Some(0),

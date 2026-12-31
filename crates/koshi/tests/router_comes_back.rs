@@ -207,7 +207,9 @@ fn after_the_third_end_the_next_command_starts_the_router() {
     assert!(router_row.contains(
         "fail     no router runs beside 1 running session, so no other machine can connect"
     ));
-    assert!(router_row.trim_end().ends_with("run `koshi list-sessions`"));
+    assert!(router_row
+        .trim_end()
+        .ends_with("run `koshi list-sessions`."));
 
     let listing_output = run_koshi_under_home(test_home_directory.path(), &["list-sessions"]);
     assert_eq!(listing_output.exit_code, Some(0));

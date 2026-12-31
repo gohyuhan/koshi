@@ -198,7 +198,7 @@ fn remote_edit_asks_again_for_each_answer_it_cannot_take_and_never_prints_a_secr
     );
 
     let malformed_address_line =
-        "koshi: invalid arguments: an address is host:port, such as laptop.local:7654\n";
+        "koshi: invalid arguments: an address is host:port, such as laptop.local:7654.\n";
     let addresses_question = format!("addresses, separated by commas [{server_address}]: ");
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stderr),
@@ -206,11 +206,11 @@ fn remote_edit_asks_again_for_each_answer_it_cannot_take_and_never_prints_a_secr
             "name [work]: koshi: invalid arguments: a saved name must not be 64 hex characters, \
              the shape of a secret. Pick a plain name.\n\
              name [work]: {addresses_question}{malformed_address_line}\
-             {addresses_question}koshi: invalid arguments: the address 127.0.0.1:1 is given twice\n\
+             {addresses_question}koshi: invalid arguments: the address 127.0.0.1:1 is given twice.\n\
              {addresses_question}{malformed_address_line}\
              {addresses_question}{malformed_address_line}\
              {addresses_question}koshi: invalid arguments: a server holds at most 16 addresses, \
-             and 17 were given\n\
+             and 17 were given.\n\
              {addresses_question}"
         )
     );

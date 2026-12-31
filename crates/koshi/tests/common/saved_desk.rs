@@ -25,6 +25,10 @@ pub const OPEN_CENTER_KEY: &str = "\x1bn";
 /// The label on the last row of the open notification center.
 pub const CLEAR_ALL_LABEL: &str = "Clear all";
 
+/// The right end of the center's top border, and the end of its screen row. A
+/// center that still slides in does not draw it.
+pub const CENTER_RIGHT_CORNER: &str = "✕ ╮\n";
+
 /// A session on a server that this home saved as `desk`. The fields drop in
 /// this order: the session, the router, the home.
 pub struct SavedDesk {

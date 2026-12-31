@@ -221,7 +221,7 @@ fn update_release_install(
 ///
 /// # Errors
 /// [`CliError::Runtime`] reading `not every running koshi server now runs
-/// koshi 0.5.0; see the lines above` when any server did not come back on
+/// koshi 0.5.0. The lines above say which` when any server did not come back on
 /// `APP_VERSION`.
 pub fn run_restart_servers_command() -> Result<(), CliError> {
     if restart_servers_into_version(APP_VERSION, RestartScope::EveryServer) {
@@ -1220,8 +1220,8 @@ fn restart_sessions_into_version(
 ///   or Ctrl+C on Windows, through
 ///   [`ignore_terminal_signals`](process_tree::ignore_terminal_signals). Each
 ///   session ends as [`end_session`] ends it, with every process started under
-///   it, and prints `<session id> ran koshi 0.2.0; koshi ended it and the
-///   programs in its panes`. A session that is already gone prints `<session
+///   it, and prints `<session id> ran koshi 0.2.0, so koshi ended it and
+///   the programs in its panes.`. A session that is already gone prints `<session
 ///   id> ran koshi 0.2.0 and no longer runs`. A session that cannot be ended
 ///   prints `koshi: <session id> could not be ended: <failure>` on standard
 ///   error. The session that `KOSHI_SESSION_ID` names, as
@@ -1401,11 +1401,11 @@ pub fn count_previous_release_servers(
 /// `session_count` sessions that run from `previous_release_runtime_directory`,
 /// a runtime directory of koshi 0.1.0 and 0.2.0, and `None` for `0`.
 ///
-/// Example: `1` and `/home/user/.local/share/koshi/run` give `1 session that
+/// Example: `1` and `/home/user/.local/share/koshi/run` give ``1 session that
 /// an older koshi started runs from /home/user/.local/share/koshi/run, which
-/// this koshi does not list; run koshi restart-servers to move it or end it`.
-/// `2` gives `2 sessions that an older koshi started run from ..., which this
-/// koshi does not list; run koshi restart-servers to move them or end them`.
+/// this koshi does not list. Run `koshi restart-servers` to move it or end it``.
+/// `2` gives ``2 sessions that an older koshi started run from ..., which this
+/// koshi does not list. Run `koshi restart-servers` to move them or end them``.
 #[must_use]
 pub fn format_previous_release_session_note(
     previous_release_runtime_directory: &Path,
@@ -1428,9 +1428,9 @@ pub fn format_previous_release_session_note(
 /// `previous_release_runtime_directory`, and `None` for `0`.
 ///
 /// Example: `1` and `/home/user/.local/share/koshi/run` give `1 koshi 0.1.0
-/// window runs from /home/user/.local/share/koshi/run; this koshi cannot talk
+/// window runs from /home/user/.local/share/koshi/run. This koshi cannot talk
 /// to it, and it ends when its terminal closes`. `2` gives `2 koshi 0.1.0
-/// windows run from ...; this koshi cannot talk to them, and each one ends
+/// windows run from .... This koshi cannot talk to them, and each one ends
 /// when its terminal closes`.
 #[must_use]
 pub fn format_koshi_0_1_0_window_note(

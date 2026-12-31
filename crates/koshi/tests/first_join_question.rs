@@ -10,7 +10,9 @@ mod common;
 
 use koshi_ipc::remote_tokens::TokenScope;
 
-use common::saved_desk::{wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY};
+use common::saved_desk::{
+    wait_for_screen, SavedDesk, CENTER_RIGHT_CORNER, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
+};
 use common::terminal_client::TerminalKoshiCommand;
 
 /// The start of the question on the client's screen, as the first row of text
@@ -67,7 +69,9 @@ fn answer_first_join(answer_key: &str, expected_block_text: &str) {
     wait_for_screen(
         &first_client,
         "showed the question in the center",
-        |screen_text| screen_text.contains(CLEAR_ALL_LABEL) && is_question_on_screen(screen_text),
+        |screen_text| {
+            screen_text.contains(CENTER_RIGHT_CORNER) && is_question_on_screen(screen_text)
+        },
     );
     first_client.type_text(answer_key);
 

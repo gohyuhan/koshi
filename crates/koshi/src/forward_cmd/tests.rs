@@ -368,7 +368,7 @@ fn sharing_the_ssh_agent_with_no_saved_server_is_refused() {
     assert!(matches!(
         refusal,
         CliError::InvalidArgs { detail }
-            if detail == "koshi forward ssh-agent runs on the viewer with --remote <server>"
+            if detail == "`koshi forward ssh-agent` runs on the viewer with `--remote <server>`"
     ));
 }
 

@@ -19,7 +19,8 @@ use koshi_ipc::remote_tokens::TokenScope;
 use koshi_test_support::tcp_port::find_unassigned_port;
 
 use common::saved_desk::{
-    format_screen, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
+    format_screen, wait_for_screen, SavedDesk, CENTER_RIGHT_CORNER, CLEAR_ALL_LABEL,
+    OPEN_CENTER_KEY,
 };
 use common::terminal_client::TerminalKoshiCommand;
 use common::{start_echo_server, write_test_config, POLL_INTERVAL_DURATION, WAIT_DURATION};
@@ -102,7 +103,7 @@ fn ask_for_forward(terminal_client: &mut TerminalKoshiCommand, router_port: u16,
         terminal_client,
         "showed the question in the center",
         |screen_text| {
-            screen_text.contains(CLEAR_ALL_LABEL) && screen_text.contains(QUESTION_ANSWERS)
+            screen_text.contains(CENTER_RIGHT_CORNER) && screen_text.contains(QUESTION_ANSWERS)
         },
     );
 }
@@ -317,7 +318,7 @@ fn a_port_in_use_on_this_machine_forwards_from_a_next_port_that_the_link_opens_w
     wait_for_screen(
         &terminal_client,
         "showed the question in the center",
-        |screen_text| screen_text.contains(CLEAR_ALL_LABEL),
+        |screen_text| screen_text.contains(CENTER_RIGHT_CORNER),
     );
     terminal_client.type_text("y");
 

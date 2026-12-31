@@ -328,6 +328,6 @@ fn a_ctrl_c_during_an_upload_prints_what_the_server_holds_and_ends_with_code_130
     assert_eq!(child_result.status.code(), Some(130));
     assert_eq!(
         String::from_utf8(child_result.stderr).expect("UTF-8 standard error"),
-        "koshi: stopped uploading shot.png after 1.0 MB of 2.1 MB. Run it again to start over\n"
+        "koshi: stopped uploading shot.png after 1.0 MB of 2.1 MB. Run it again to start over.\n"
     );
 }

@@ -5354,8 +5354,8 @@ fn move_tab_with_several_clients_names_the_tab_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one\n  several clients are attached; \
-         pass --tab <name-or-id>"
+        "target matched more than one\n  several clients are attached. \
+         Pass --tab <name-or-id>"
     );
 }
 
@@ -5374,8 +5374,8 @@ fn lock_with_several_clients_names_the_client_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one\n  several clients are attached; \
-         pass --client <client-id>"
+        "target matched more than one\n  several clients are attached. \
+         Pass --client <client-id>"
     );
 }
 
@@ -5391,7 +5391,7 @@ fn a_bare_new_pane_with_several_clients_names_every_flag_that_picks_its_target()
     assert_eq!(
         help.as_deref(),
         Some(
-            "several clients are attached; pass --pane <pane-id> or --tab <name-or-id> or \
+            "several clients are attached. Pass --pane <pane-id> or --tab <name-or-id> or \
              --client <client-id>"
         )
     );
@@ -5408,7 +5408,7 @@ fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() 
 
     assert_eq!(
         help.as_deref(),
-        Some("several clients are attached; pass --client <client-id>")
+        Some("several clients are attached. Pass --client <client-id>")
     );
 }
 

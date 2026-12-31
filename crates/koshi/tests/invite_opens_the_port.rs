@@ -240,7 +240,7 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
     };
     let other_file_line = format!(
         "koshi: the running router reads {}, not {}, and only the router's file sets the remote \
-         port\n",
+         port.\n",
         router_config_file_path.display(),
         command_config_file_path.display()
     );

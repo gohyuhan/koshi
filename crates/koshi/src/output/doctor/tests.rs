@@ -42,9 +42,9 @@ fn the_table_pads_every_column_and_prints_a_dash_for_a_row_with_no_help() {
 
     assert_eq!(
         rendered_output,
-        "check     verdict  reason                   help\n\
-         config    ok       1 config file validated  -\n\
-         terminal  warn     TERM is not set          set TERM before running koshi\n"
+        "check     verdict  reason                    help\n\
+         config    ok       1 config file validated.  -\n\
+         terminal  warn     TERM is not set.          set TERM before running koshi.\n"
     );
 }
 
@@ -58,15 +58,15 @@ fn the_json_form_is_one_object_per_row() {
            {\n    \
              \"check_name\": \"config\",\n    \
              \"verdict\": \"ok\",\n    \
-             \"reason\": \"1 config file validated\",\n    \
+             \"reason\": \"1 config file validated.\",\n    \
              \"help\": null,\n    \
              \"detail\": null\n  \
            },\n  \
            {\n    \
              \"check_name\": \"terminal\",\n    \
              \"verdict\": \"warn\",\n    \
-             \"reason\": \"TERM is not set\",\n    \
-             \"help\": \"set TERM before running koshi\",\n    \
+             \"reason\": \"TERM is not set.\",\n    \
+             \"help\": \"set TERM before running koshi.\",\n    \
              \"detail\": null\n  \
            }\n\
          ]\n"
@@ -102,8 +102,8 @@ fn the_table_leaves_the_full_text_out() {
 
     assert_eq!(
         rendered_output,
-        "check   verdict  reason                                    help\n\
-         router  fail     a router is listening and did not answer  end every koshi process on this machine and start one again\n"
+        "check   verdict  reason                                     help\n\
+         router  fail     a router is listening and did not answer.  end every koshi process on this machine and start one again.\n"
     );
 }
 
@@ -117,8 +117,8 @@ fn the_json_form_carries_the_full_text() {
            {\n    \
              \"check_name\": \"router\",\n    \
              \"verdict\": \"fail\",\n    \
-             \"reason\": \"a router is listening and did not answer\",\n    \
-             \"help\": \"end every koshi process on this machine and start one again\",\n    \
+             \"reason\": \"a router is listening and did not answer.\",\n    \
+             \"help\": \"end every koshi process on this machine and start one again.\",\n    \
              \"detail\": \"this router has no request kind named RemoteStatus, and the running router is an older koshi that does not report its build\"\n  \
            }\n\
          ]\n"
@@ -139,7 +139,7 @@ fn a_failed_row_renders_the_fail_verdict() {
 
     assert_eq!(
         rendered_output,
-        "check  verdict  reason                                                        help\n\
-         shell  fail     a new pane would run /bin/nope, which is not on this machine  set SHELL to a shell that exists\n"
+        "check  verdict  reason                                                         help\n\
+         shell  fail     a new pane would run /bin/nope, which is not on this machine.  set SHELL to a shell that exists.\n"
     );
 }

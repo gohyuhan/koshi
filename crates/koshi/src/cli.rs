@@ -2393,10 +2393,10 @@ impl CliCommand {
     /// none.
     ///
     /// `koshi move-tab --index 2` with two clients gives `several clients are
-    /// attached; pass --tab <name-or-id>`, and `koshi lock` gives `several
-    /// clients are attached; pass --client <client-id>`. With no client, the
+    /// attached. Pass --tab <name-or-id>`, and `koshi lock` gives `several
+    /// clients are attached. Pass --client <client-id>`. With no client, the
     /// first gives `pass --tab <name-or-id>`, and the second gives `the command
-    /// acts on an attached terminal; attach one first`.
+    /// acts on an attached terminal. Attach one first`.
     #[must_use]
     pub fn format_command_rejection_help(
         command: &CliCommand,

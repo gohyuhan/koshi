@@ -708,7 +708,7 @@ fn a_copy_with_no_operator_and_two_attached_clients_and_no_real_tool_exits_one_w
     assert_eq!(stand_in_output.status.code(), Some(1));
     assert_eq!(
         stand_in_output.stderr,
-        b"koshi: xclip: several terminals are attached and no operator is recorded\n"
+        b"koshi: xclip: several terminals are attached and no operator is recorded.\n"
     );
 }
 

@@ -1490,7 +1490,7 @@ fn check_autostart(doctor_context: &DoctorContext) -> DoctorOutcome {
 ///
 /// 14 finished folders of 312 MB, 2 unfinished folders of 12 MB, and
 /// `upload-cleanup-days 30` give the reason `14 folders, 312 MB; each is
-/// deleted 30 days after it arrived; 2 unfinished (12 MB), each deleted 1 day
+/// deleted 30 days after it arrived. 2 unfinished (12 MB), each deleted 1 day
 /// after it started unless an upload is sending to it`.
 fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
     let Some(upload_folders) = &doctor_context.upload_folders else {

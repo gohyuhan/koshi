@@ -485,7 +485,7 @@ fn restart_servers_leaves_a_session_of_koshi_0_2_0_running_without_a_yes() {
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stderr),
         format!(
-            "{}koshi: {session_id} keeps running koshi 0.2.0, and so do its panes. Run `koshi restart-servers` again to end it.\nkoshi: not every running koshi server now runs koshi {BUILD_VERSION}; see the lines above.\n",
+            "{}koshi: {session_id} keeps running koshi 0.2.0, and so do its panes. Run `koshi restart-servers` again to end it.\nkoshi: not every running koshi server now runs koshi {BUILD_VERSION}. The lines above say which.\n",
             format_end_question(&[session_id])
         )
     );
@@ -553,7 +553,7 @@ fn restart_servers_in_a_pane_of_a_session_of_koshi_0_2_0_ends_that_session_after
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stdout),
         format!(
-            "{second_listed_session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n{first_listed_session_id} ran koshi 0.2.0; koshi ended it and the programs in its panes\n"
+            "{second_listed_session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n{first_listed_session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n"
         )
     );
     assert_eq!(
@@ -645,7 +645,7 @@ fn a_session_in_the_runtime_directory_of_koshi_0_2_0_is_named_by_list_sessions_a
     assert_eq!(
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
-            "koshi: 1 session that an older koshi started runs from {}, which this koshi does not list. Run `koshi restart-servers` to move it or end it\n",
+            "koshi: 1 session that an older koshi started runs from {}, which this koshi does not list. Run `koshi restart-servers` to move it or end it.\n",
             previous_release_runtime_directory.display()
         )
     );
@@ -711,7 +711,7 @@ fn an_open_koshi_0_1_0_window_in_the_runtime_directory_of_koshi_0_1_0_is_named_b
     assert_eq!(
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
-            "koshi: 1 koshi 0.1.0 window runs from {}. This koshi cannot talk to it, and it ends when its terminal closes\n",
+            "koshi: 1 koshi 0.1.0 window runs from {}. This koshi cannot talk to it, and it ends when its terminal closes.\n",
             previous_release_runtime_directory.display()
         )
     );

@@ -1458,7 +1458,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; {} \
+                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}. {} \
                  names the remote listen address 0.0.0.0:7654, and the running router listens on \
                  the remote listen address 127.0.0.1:7654",
                 "a".repeat(64),
@@ -1532,7 +1532,7 @@ fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_anothe
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "{serving_reason}; {} names no remote listen address, and the running router \
+                "{serving_reason}. {} names no remote listen address, and the running router \
                  listens on the remote listen address 127.0.0.1:7654; {other_router_file_fact}",
                 build_router_config_file_path().display()
             ),
@@ -2620,7 +2620,7 @@ fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     assert_eq!(
         check_uploads(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "1 folder, 312 B. each is deleted 30 days after it arrived; 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
+            "1 folder, 312 B; each is deleted 30 days after it arrived. 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
                 .to_string()
         )
     );
@@ -2629,7 +2629,7 @@ fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     assert_eq!(
         check_uploads(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "1 folder, 312 B. each is kept until you delete it; 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
+            "1 folder, 312 B; each is kept until you delete it. 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
                 .to_string()
         )
     );
