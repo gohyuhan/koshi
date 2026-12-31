@@ -515,6 +515,11 @@ pub enum IpcRequestKind {
         /// server records on the client. Absent, the server sizes the
         /// client as its viewport minus two rows.
         pane_area: Option<PaneArea>,
+        /// Whether the caller can move its view over a pane that is larger
+        /// than its content rect. The PTY of a pane takes the smallest content
+        /// rect of the clients that draw it and send `false`; while every
+        /// client that draws it sends `true`, the smallest of those.
+        can_pan_panes: bool,
         /// The native image protocols the caller's terminal proved it can
         /// receive. Left off the wire when it proved none; absent, it reads as
         /// none.
@@ -605,6 +610,10 @@ pub enum IpcRequestKind {
         /// The pane region the client draws the tab's panes in at the new
         /// size; `None` replaces any earlier report.
         pane_area: Option<PaneArea>,
+        /// Whether the client can move its view over a pane that is larger
+        /// than its content rect, as [`Attach`](Self::Attach) states. It
+        /// replaces the client's earlier value.
+        can_pan_panes: bool,
         /// The cell dimensions measured for this resized viewport, or `None`
         /// to clear the client's previous measurement until a reply arrives.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1533,6 +1533,7 @@ fn serve_connection(
                 resume_client_id,
                 resume_token,
                 pane_area,
+                can_pan_panes,
                 graphics_capabilities,
                 cell_size,
                 link_timeout_ms,
@@ -1558,6 +1559,7 @@ fn serve_connection(
                         resume_token,
                         viewport_size,
                         pane_area,
+                        can_pan_panes,
                         cell_size,
                         supports_native_images: graphics_capabilities.has_native_image_protocol(),
                         attached_at: SystemTime::now(),
@@ -2681,11 +2683,13 @@ fn stream_events(
             IpcRequestKind::Resize {
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
             } => RuntimeEvent::Resize {
                 client_id,
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
             },
             IpcRequestKind::Paste {

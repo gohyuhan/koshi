@@ -540,6 +540,7 @@ fn an_attach_paces_its_client_at_the_frame_rate_the_attach_names() {
             row_count: 24,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
         supports_native_images: true,
         attached_at: SystemTime::UNIX_EPOCH,
@@ -636,6 +637,7 @@ fn after_each_pass_every_clients_last_frame_is_its_current_frame() {
                         row_count: 20 + (random_state >> 48) as u16 % 10,
                     },
                     None,
+                    false,
                     None,
                 );
             }
@@ -1404,6 +1406,7 @@ fn build_resize_event(client_id: ClientId, column_count: u16, row_count: u16) ->
             row_count,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
     }
 }
@@ -1510,6 +1513,7 @@ fn a_resize_then_another_event_then_a_resize_applies_both_resizes_in_order() {
             row_count: 30,
         },
         None,
+        false,
         None,
     );
     expected_pane_sizes.push(first_resize_server.pty_size_by_pane_id[&first_resize_pane_id]);
@@ -1553,6 +1557,7 @@ fn the_resize_runs_of_two_clients_in_one_batch_each_apply_their_last_size() {
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     expected_pane_sizes.push(reference_server.pty_size_by_pane_id[&reference_pane_id]);
@@ -2413,6 +2418,7 @@ fn attach_client_naming_painted_input_view(
             row_count: 24,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
         supports_native_images: true,
         attached_at: SystemTime::UNIX_EPOCH,
@@ -3942,6 +3948,7 @@ fn an_attach_from_a_viewer_in_a_local_input_mode_is_listed_as_typing_in_no_pane(
             None,
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,

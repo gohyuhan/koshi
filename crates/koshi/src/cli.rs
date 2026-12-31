@@ -568,7 +568,8 @@ pub enum CliCommand {
     /// of a floating pane of 2 or more panes into a floating pane of its own,
     /// at the top-left cell and the size where the client draws it, each axis
     /// cut to 90% of the smallest pane area that an attached client draws
-    /// floating panes in. A pane of a floating pane takes the titlebar strip
+    /// floating panes in; a client that can pan counts only while every
+    /// attached client can. A pane of a floating pane takes the titlebar strip
     /// row above it too.
     UndockPane {
         /// Pane to float; defaults to the pane this command runs in, else the

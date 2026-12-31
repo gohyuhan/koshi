@@ -1417,6 +1417,7 @@ fn a_click_from_a_starving_sole_viewer_forwards_nothing() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
     let mut viewer = build_viewer(client_id);
@@ -3939,6 +3940,7 @@ fn a_floating_pane_border_drag_from_a_client_too_short_to_draw_it_answers_no_cel
             column_count: 80,
             row_count: 4,
         })),
+        false,
         None,
     );
     assert_eq!(
@@ -3996,6 +3998,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_answers_the_cells_it_shrank_though_its
             column_count: 50,
             row_count: 22,
         })),
+        false,
         None,
     );
     assert_eq!(
@@ -4064,6 +4067,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_shrinks_only_as_far_as_its_right_borde
             column_count: 50,
             row_count: 22,
         })),
+        false,
         None,
     );
     let mut viewer = build_viewer(client_id);
@@ -4154,6 +4158,7 @@ fn a_floating_pane_border_drag_from_a_too_short_client_answers_the_cells_a_talle
             column_count: 80,
             row_count: 4,
         })),
+        false,
         None,
     );
 
@@ -4511,6 +4516,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             None,
             viewport_size,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -4539,6 +4545,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             Some(first_attachment.resume_token.clone()),
             viewport_size,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,

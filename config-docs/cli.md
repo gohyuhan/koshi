@@ -1032,14 +1032,17 @@ tab shows `Terminal too small — enlarge window` in place of every pane.
   of the pane area such as `60%`. Each needs the other. Without them the pane
   takes 60% of each axis. A percent and the cut count the smallest pane area
   of the clients that show the floating pane, and of every attached client
-  while none shows it. Each axis is cut to 90% of that pane area, rounded
-  down: `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A
-  client with a pane area smaller than `5x5` does not count. Example: a
-  `120x42` terminal shows a `60%` floating pane and an `80x24` terminal
-  holds it minimized: the floating pane is `72x24`. Once the `80x24`
-  terminal shows it too, it is `48x13`, and it fits inside both. The size counts the whole box: the titlebar strip on its top
-  row, then the pane with its border and its title in the top border. A
-  `40x12` box gives the program `38x9` cells.
+  while none shows it. A client that can move its view counts only while each of
+  those clients can
+  ([Pane sizes with several terminals](#pane-sizes-with-several-terminals)).
+  Each axis is cut to 90% of that pane area, rounded down:
+  `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A client with
+  a pane area smaller than `5x5` does not count. Example: a `120x42` terminal
+  shows a `60%` floating pane and an `80x24` terminal holds it minimized: the
+  floating pane is `72x24`. Once the `80x24` terminal shows it too, it is
+  `48x13`, and it fits inside both. The size counts the whole box: the titlebar
+  strip on its top row, then the pane with its border and its title in the top
+  border. A `40x12` box gives the program `38x9` cells.
 - `--x` and `--y` set its top-left cell, counted from the top-left corner of
   the pane area. Each needs the other.
 - `--pinned` pins it on the client that shows it.
@@ -2986,6 +2989,16 @@ terminal that shows the pane gives it: the per-axis minimum of those sizes. A
 bigger terminal draws the rest of the pane in the theme's letterbox color. A
 pane fullscreen on a big terminal still runs at the size a smaller terminal
 shows it tiled.
+
+A client that can move its view over a pane, such as an app on a phone, does
+not shrink a pane for the other clients. Its size counts only while every
+client that shows the pane can move its view. The same rule gives the size of a
+floating pane and of a new split. A terminal that runs `koshi` cannot move its
+view.
+
+Example: `vim` runs at `178x48` in a `180x50` pane area. A phone with a `48x40`
+pane area opens the same tab. `vim` stays at `178x48`, and the phone shows a
+part of it. When the terminal detaches, `vim` takes `46x38`.
 
 A resize moves a border by the same share of the split on every terminal. The
 share does not depend on the terminal that sends the resize.

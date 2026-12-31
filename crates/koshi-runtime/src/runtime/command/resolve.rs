@@ -1608,7 +1608,8 @@ impl Server {
     /// - a growth of an axis at the floating cap, 90% of the shared floating
     ///   viewport rounding down ([`compute_floating_pane_size_cap`]):
     ///   [`RejectReason::InvalidState`] `<pane> already spans 90% of the
-    ///   smallest attached pane area on that axis`;
+    ///   smallest attached pane area on that axis` (the pane area of the clients
+    ///   that count, [`SmallestViewerSize`](koshi_session::client::SmallestViewerSize));
     /// - a growth of an axis below the floating cap whose moved edge already
     ///   reaches the acting client's pane area edge:
     ///   [`RejectReason::InvalidState`] `<pane> already reaches the <side>

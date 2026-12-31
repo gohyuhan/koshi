@@ -109,6 +109,7 @@ pub(crate) fn create_session_with_attached_client(
         client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         tab_id,
         None,
         true,

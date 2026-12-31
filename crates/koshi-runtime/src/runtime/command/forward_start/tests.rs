@@ -67,6 +67,7 @@ fn build_runtime_with_remote_client(
         remote_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,

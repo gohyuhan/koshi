@@ -2541,6 +2541,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             resume_client_id: Some(client_id),
             resume_token: Some(ConnectionToken::from_secret(PREVIOUS_RESUME_TOKEN)),
             pane_area: Some(compute_core_pane_area(get_terminal_viewport_size())),
+            can_pan_panes: false,
             graphics_capabilities: koshi_ipc::protocol::GraphicsCapabilities {
                 supports_kitty: true,
                 supports_iterm: false,
@@ -7488,6 +7489,7 @@ fn a_terminal_resize_moves_the_viewers_own_size_and_tells_the_session() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: Some(measured_cell_size),
         },
         Instant::now(),
@@ -7514,6 +7516,7 @@ fn a_terminal_resize_moves_the_viewers_own_size_and_tells_the_session() {
             request_kind: IpcRequestKind::Resize {
                 viewport_size: resized_viewport_size,
                 pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
         }
@@ -7542,6 +7545,7 @@ fn a_terminal_resize_reports_its_measured_cell_size() {
                     row_count: 40,
                 },
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
             build_input_read_stamp(Instant::now()),
@@ -12976,6 +12980,7 @@ fn keys_resizes_and_stale_frames_while_redialing_send_nothing_and_a_hangup_ends_
                 row_count: 40,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         Instant::now(),
@@ -14712,6 +14717,7 @@ fn incoming_batch_leaves_events_past_the_per_pass_limit_queued() {
                     row_count: 30,
                 },
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
             Instant::now(),
@@ -14746,6 +14752,7 @@ fn incoming_batch_leaves_events_past_the_per_pass_limit_queued() {
             client_id: actual_client_id,
             viewport_size,
             pane_area,
+            can_pan_panes: false,
             cell_size,
         }] => {
             assert_eq!(*actual_client_id, client_id);
@@ -14787,6 +14794,7 @@ fn incoming_queue_stops_producers_at_its_fixed_capacity() {
                 row_count: 30,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         Instant::now(),
@@ -14800,6 +14808,7 @@ fn incoming_queue_stops_producers_at_its_fixed_capacity() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }] = terminal_input.runtime_events.as_slice()
     else {
@@ -14855,6 +14864,7 @@ fn terminal_input_queue_stops_the_reader_at_its_fixed_capacity() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         }],
         read_stamp: build_input_read_stamp(read_at),
@@ -14871,6 +14881,7 @@ fn terminal_input_queue_stops_the_reader_at_its_fixed_capacity() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }] = rejected_runtime_events.as_slice()
     else {
@@ -14973,6 +14984,7 @@ fn a_new_connection_is_told_the_size_the_terminal_is_now() {
     let IpcRequestKind::Resize {
         viewport_size,
         pane_area,
+        can_pan_panes,
         cell_size,
     } = request.request_kind
     else {
@@ -14989,6 +15001,7 @@ fn a_new_connection_is_told_the_size_the_terminal_is_now() {
         "this client reports the pane area left by the built-in rows"
     );
     assert_eq!(cell_size, None);
+    assert!(!can_pan_panes, "a terminal client pans no pane");
     assert_eq!(
         request_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty),
@@ -17668,6 +17681,7 @@ fn a_pass_leaves_an_expired_deadline_alone_while_a_key_read_before_it_is_on_its_
                 client_id,
                 viewport_size: resized_viewport_size,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
             resize_read_at,
@@ -17680,6 +17694,7 @@ fn a_pass_leaves_an_expired_deadline_alone_while_a_key_read_before_it_is_on_its_
         Ok(IpcRequestKind::Resize {
             viewport_size: resized_viewport_size,
             pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+            can_pan_panes: false,
             cell_size: None,
         })
     );
@@ -18128,6 +18143,7 @@ fn a_tab_hover_that_lasted_its_delay_when_an_event_was_read_previews_its_tab() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         hover_started_at + crate::PLACEMENT_TAB_HOVER_DELAY_DURATION,
@@ -18142,6 +18158,7 @@ fn a_tab_hover_that_lasted_its_delay_when_an_event_was_read_previews_its_tab() {
         vec![IpcRequestKind::Resize {
             viewport_size: resized_viewport_size,
             pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+            can_pan_panes: false,
             cell_size: None,
         }]
     );

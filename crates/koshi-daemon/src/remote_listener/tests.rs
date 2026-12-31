@@ -4047,6 +4047,7 @@ mod bridge_round_trip {
                     resume_client_id: None,
                     resume_token: None,
                     pane_area: None,
+                    can_pan_panes: false,
                     graphics_capabilities,
                     cell_size: None,
                     link_timeout_ms,

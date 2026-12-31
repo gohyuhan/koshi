@@ -1599,6 +1599,7 @@ fn build_resize_runtime_event(client_id: ClientId, window_size: WindowSize) -> R
         client_id,
         viewport_size,
         pane_area: Some(crate::compute_core_pane_area(viewport_size)),
+        can_pan_panes: false,
         cell_size: compute_pixel_cell_size(window_size),
     }
 }

@@ -79,6 +79,7 @@ use koshi_pty::backend::state::{PtyBackend, UNOBSERVED_EXIT};
 use koshi_pty::resize::{compute_pty_size, resize_for_layout_change};
 use koshi_session::client::{
     compute_floating_pane_size_cap, place_floating_pane, Client, ClientOrigin, FloatingPaneView,
+    SmallestViewerSize,
 };
 use koshi_session::error::FloatingSetError;
 use koshi_session::session::{
@@ -155,6 +156,11 @@ pub(crate) fn generate_tab_name(session: &Session) -> String {
             .any(|tab| tab.get_tab_name() == candidate_tab_name)
     })
 }
+
+/// One viewer of a tab or of a floating pane: whether it can pan, and each
+/// pane's content rect as it draws it, `None` for a pane it draws no content
+/// for.
+type ViewerContentRects = (bool, Vec<(PaneId, Option<Rect>)>);
 
 /// The PTY size for a tab's sole root pane filling `tab_size`: solve the
 /// single-pane layout, take the root's content rect, and clamp it to a PTY size.
@@ -1049,9 +1055,8 @@ impl Server {
     }
 
     /// Handle [`Command::DetachAll`]: remove every client attached to the
-    /// acting session, one [`Server::handle_client_detach`] each, and report
-    /// the events they emitted together. A session with no attached client
-    /// emits nothing.
+    /// acting session ([`Server::detach_every_client`]), and report the events
+    /// that emitted. A session with no attached client emits nothing.
     ///
     /// Validation refuses the command, and no client is detached, while a
     /// client of the session came across a restart and has not attached again:
@@ -1068,10 +1073,8 @@ impl Server {
             .map(|client| client.get_client_id())
             .collect();
 
-        let mut emitted_events = Vec::new();
-        for client_id in client_ids {
-            emitted_events.extend(self.handle_client_detach(client_id));
-        }
+        let session_id = session.session_id;
+        let emitted_events = self.detach_every_client(session_id, &client_ids);
         Ok(self.commit_events(command_id, emitted_events))
     }
 
@@ -1083,11 +1086,13 @@ impl Server {
     /// **A pane's PTY has exactly one size, but its viewers may disagree about
     /// its rect** — zoom is per-client, so client A can have pane X filling the
     /// tab while client B has it tiled in a corner. The size handed to X's child
-    /// is the **smallest** rect among the clients who actually draw X. Each
-    /// viewer draws the tab with its own solve ([`Session::compute_client_solve`]):
-    /// a tiled viewer opens in each stack the member its focus history picks,
-    /// and a zoomed viewer solves its zoom at its own pane area. A viewer that
-    /// draws X as a stack header only does not count toward X's size.
+    /// is the **smallest** rect among the clients who actually draw X and count
+    /// ([`SmallestViewerSize`]): a client that can pan counts only while every
+    /// client that draws X can. Each viewer draws the tab with its own solve
+    /// ([`Session::compute_client_solve`]): a tiled viewer opens in each stack
+    /// the member its focus history picks, and a zoomed viewer solves its zoom
+    /// at its own pane area. A viewer that draws X as a stack header only does
+    /// not count toward X's size.
     ///
     /// A client zoomed on some *other* pane draws X not at all, so it is not
     /// one of the viewers this minimum is taken over, and its area does not
@@ -1100,57 +1105,50 @@ impl Server {
     /// first drawing viewer placed it at, and every consumer here reads the size
     /// alone ([`compute_pty_size`]).
     fn compute_tab_content_rects(session: &Session, tab_id: TabId) -> Vec<(PaneId, Option<Rect>)> {
-        let per_viewer_content_rects: Vec<Vec<(PaneId, Option<Rect>)>> = session
+        let per_viewer_content_rects: Vec<ViewerContentRects> = session
             .clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
             .filter_map(|client| {
                 session
                     .compute_client_solve(client, tab_id)
-                    .map(|client_solve| list_content_rects(&client_solve))
+                    .map(|client_solve| (client.can_pan_panes(), list_content_rects(&client_solve)))
             })
             .collect();
         Self::merge_smallest_content_rects(&per_viewer_content_rects)
     }
 
     /// Each pane of the first viewer's content rects in
-    /// `per_viewer_content_rects`, in that viewer's order, with its smallest
-    /// content rect across every viewer that draws content for it: the
-    /// per-axis minimum of their sizes, at the origin of the first one. `None`
-    /// for a pane no viewer draws content for. Empty when
-    /// `per_viewer_content_rects` is empty.
+    /// `per_viewer_content_rects`, in that viewer's order, with the size of its
+    /// content rect over the viewers that draw content for it and count
+    /// ([`SmallestViewerSize`]), at the origin `(0, 0)`. `None` for a pane no
+    /// viewer draws content for. Empty when `per_viewer_content_rects` is
+    /// empty.
     ///
     /// Viewers `[(a, 80x20), (b, None)]` and `[(b, 30x10), (a, 60x24)]` give
-    /// `[(a, 60x20), (b, 30x10)]`.
+    /// `[(a, 60x20), (b, 30x10)]`. The same two viewers, the second one able to
+    /// pan, give `[(a, 80x20), (b, 30x10)]`.
     fn merge_smallest_content_rects(
-        per_viewer_content_rects: &[Vec<(PaneId, Option<Rect>)>],
+        per_viewer_content_rects: &[ViewerContentRects],
     ) -> Vec<(PaneId, Option<Rect>)> {
         // No viewer gives an empty list.
-        let Some(first_viewer_content_rects) = per_viewer_content_rects.first() else {
+        let Some((_, first_viewer_content_rects)) = per_viewer_content_rects.first() else {
             return Vec::new();
         };
 
-        // Keys each pane's smallest content rect by its pane id, in any order
+        // Keys each pane's smallest content size by its pane id, in any order
         // of the panes in each viewer's list.
-        let mut smallest_content_rect_by_pane_id: HashMap<PaneId, Option<Rect>> =
+        let mut smallest_content_size_by_pane_id: HashMap<PaneId, SmallestViewerSize> =
             HashMap::with_capacity(first_viewer_content_rects.len());
-        for viewer_content_rects in per_viewer_content_rects {
+        for (can_pan_panes, viewer_content_rects) in per_viewer_content_rects {
             for &(pane_id, content_rect) in viewer_content_rects {
-                let smallest_content_rect = smallest_content_rect_by_pane_id
-                    .entry(pane_id)
-                    .or_insert(None);
-                let Some(rect) = content_rect else {
-                    // A viewer that draws no content for the pane leaves the
-                    // pane's entry as it is.
-                    continue;
-                };
-                *smallest_content_rect = match *smallest_content_rect {
-                    Some(current_rect) => Some(Rect::from_origin_and_size(
-                        current_rect.origin,
-                        current_rect.size.compute_minimum_axes(rect.size),
-                    )),
-                    None => Some(rect),
-                };
+                // A viewer that draws no content for the pane adds nothing.
+                if let Some(rect) = content_rect {
+                    smallest_content_size_by_pane_id
+                        .entry(pane_id)
+                        .or_default()
+                        .add_viewer(*can_pan_panes, rect.size);
+                }
             }
         }
 
@@ -1158,12 +1156,12 @@ impl Server {
         first_viewer_content_rects
             .iter()
             .map(|&(pane_id, _)| {
+                let smallest_content_size = smallest_content_size_by_pane_id
+                    .get(&pane_id)
+                    .and_then(|smallest_content_size| smallest_content_size.get_size());
                 (
                     pane_id,
-                    smallest_content_rect_by_pane_id
-                        .get(&pane_id)
-                        .copied()
-                        .flatten(),
+                    smallest_content_size.map(Rect::from_size_at_origin),
                 )
             })
             .collect()
@@ -1293,8 +1291,10 @@ impl Server {
     /// with `logs` expanded at `46x9` → `logs` takes `46x9`, and `vim` keeps
     /// its PTY size. While no client with a floating viewport shows the
     /// floating pane, every client with a floating viewport counts, each by
-    /// its own solve. With no attached client that has a floating viewport,
-    /// each pane takes its content rect in the floating pane's own solve
+    /// its own solve. A client that can pan counts only while every client
+    /// that draws the pane can ([`SmallestViewerSize`]). With no attached
+    /// client that has a floating viewport, each pane takes its content rect in
+    /// the floating pane's own solve
     /// ([`FloatingPane::get_layout_solve`](koshi_session::session::state::FloatingPane::get_layout_solve)).
     /// A pane suppressed in every such solve keeps its PTY size. A `40x12`
     /// floating pane of one pane gives `38x9`. A pane undocked while no client
@@ -1333,7 +1333,7 @@ impl Server {
                 let is_shown_by_floating_viewer = floating_viewers
                     .iter()
                     .any(|client| client.is_floating_pane_shown(floating_pane_id));
-                let per_viewer_content_rects: Vec<Vec<(PaneId, Option<Rect>)>> = floating_viewers
+                let per_viewer_content_rects: Vec<ViewerContentRects> = floating_viewers
                     .iter()
                     .filter(|client| {
                         !is_shown_by_floating_viewer
@@ -1342,7 +1342,9 @@ impl Server {
                     .filter_map(|client| {
                         session
                             .compute_client_floating_pane_solve(client, floating_pane_id)
-                            .map(list_content_rects)
+                            .map(|client_solve| {
+                                (client.can_pan_panes(), list_content_rects(client_solve))
+                            })
                     })
                     .collect();
                 if per_viewer_content_rects.is_empty() {

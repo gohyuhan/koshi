@@ -109,6 +109,9 @@ pub struct Surface {
 /// - The `Discovery` answer carries `started_by` in its session and
 ///   `session_start`: the grant that started the session from another
 ///   machine, and the record of that start. 6 has no such fields.
+/// - The `Attach` and `Resize` requests carry `can_pan_panes`: whether the
+///   client can move its view over a pane larger than its content rect. A
+///   request without the field fails to decode. 6 has no such field.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -475,14 +478,15 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// or older comes back with an empty table, and every cell of it comes back in
 /// no link. Format 7 also holds each pane's last typist on the body, as
 /// `last_typist_client_id_by_pane_id`, and each pane's last operator, as
-/// `last_operator_by_pane_id`; a body of format 6 or older takes
-/// empty maps. Format 7 also stores the `last_taken_request_id` of each client
-/// and each saved view, the last input the session took; one of format 6 or older
-/// takes `0`. Format 7 also stores the `last_pane_area` of each session, the size
-/// a new pane takes while no client is attached; one of format 6 or older takes
-/// `80x22`. Format 7 also stores the `session_start` of each session, the id and
-/// grant of a start from another machine; one of format 6 or older takes
-/// `null`. Format 7 also stores each pane state's
+/// `last_operator_by_pane_id`; a body of format 6 or older takes empty maps.
+/// Format 7 also stores the `last_taken_request_id` of each client and each
+/// saved view, the last input the session took; one of format 6 or older takes
+/// `0`. Format 7 also stores the `can_pan_panes` of each client; one of format
+/// 6 or older takes `false`. Format 7 also stores the `last_pane_area` of each
+/// session, the size a new pane takes while no client is attached; one of
+/// format 6 or older takes `80x22`. Format 7 also stores the `session_start` of
+/// each session, the id and grant of a start from another machine; one of
+/// format 6 or older takes `null`. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
 /// back with a closed request, an empty body and no overflow. The

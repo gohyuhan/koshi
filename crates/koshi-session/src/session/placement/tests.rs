@@ -3085,6 +3085,41 @@ fn tab_size_after_clients_move_counts_arriving_clients_and_staying_viewers_only(
         None,
         "no client views the tab after the move"
     );
+
+    // The smallest client can pan: it counts only while the clients that stay
+    // can all pan.
+    session
+        .clients
+        .get_client_mut_by_id(landing_viewer_client_id)
+        .expect("the client is attached")
+        .update_can_pan_panes(true);
+    assert_eq!(
+        compute_tab_size_after_clients_move(
+            &session,
+            tab_id,
+            Some(landing_tab_id),
+            &[arriving_client_id],
+            &[leaving_client_id],
+        ),
+        Some(Size {
+            column_count: 90,
+            row_count: 20,
+        })
+    );
+    assert_eq!(
+        compute_tab_size_after_clients_move(
+            &session,
+            landing_tab_id,
+            None,
+            &[],
+            &[arriving_client_id],
+        ),
+        Some(Size {
+            column_count: 60,
+            row_count: 10,
+        }),
+        "a client that pans sizes the tab it views alone"
+    );
 }
 
 #[test]

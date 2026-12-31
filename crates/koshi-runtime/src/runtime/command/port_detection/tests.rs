@@ -94,6 +94,7 @@ fn attach_client_with_attach_answer_hold(
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,

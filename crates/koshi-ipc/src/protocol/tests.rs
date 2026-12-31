@@ -311,6 +311,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -335,6 +336,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
                 row_count: 40,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         IpcRequestKind::CellSize {
@@ -1206,6 +1208,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -1243,7 +1246,7 @@ fn the_attach_wire_shape_belongs_to_this_protocol_version() {
                         "input_pane_moved_by_others_count": 4,
                         "dropped_input_request_count": 2
                     },
-                    "is_viewer_local_input_mode_on": false,
+                    "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                     "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
@@ -1348,6 +1351,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities {
                 supports_kitty: true,
                 supports_iterm: false,
@@ -1382,7 +1386,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                     "graphics_capabilities": { "supports_kitty": true, "supports_iterm": false, "supports_sixel": false },
                     "placement_preview_target": null,
                     "painted_input_view": null,
-                    "is_viewer_local_input_mode_on": false,
+                    "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                     "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
@@ -1399,7 +1403,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 "resume_token": null,
                 "pane_area": null,
                 "painted_input_view": null,
-                "is_viewer_local_input_mode_on": false,
+                "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                 "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
             }
         }
@@ -1417,6 +1421,7 @@ fn attach_reports_positive_kitty_support_and_defaults_an_absent_report_to_false(
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: crate::protocol::GraphicsCapabilities {
                     supports_kitty: false,
                     supports_iterm: false,
@@ -1710,6 +1715,7 @@ fn attach_request_round_trips() {
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -1743,6 +1749,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: Some(cell_size),
             link_timeout_ms: None,
@@ -1766,6 +1773,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
                 row_count: 40,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: Some(cell_size),
         },
     };
@@ -1779,7 +1787,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
     );
     assert_eq!(
         serde_json::from_str::<IpcRequest>(
-            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
+            r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"can_pan_panes":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
         )
         .expect("an attach naming only its viewport decodes"),
         IpcRequest {
@@ -1789,6 +1797,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -1802,9 +1811,9 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
     );
     assert_eq!(
         serde_json::from_str::<IpcRequest>(
-            r#"{"request_id":6,"request_kind":{"Resize":{"viewport_size":{"column_count":120,"row_count":40}}}}"#,
+            r#"{"request_id":6,"request_kind":{"Resize":{"viewport_size":{"column_count":120,"row_count":40},"can_pan_panes":false}}}"#,
         )
-        .expect("a resize naming only its viewport decodes"),
+        .expect("a resize naming only its viewport and its pan claim decodes"),
         IpcRequest {
             request_id: 6,
             request_kind: IpcRequestKind::Resize {
@@ -1813,6 +1822,7 @@ fn attach_and_resize_keep_cell_measurements_and_default_omitted_optional_fields(
                     row_count: 40,
                 },
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
         }
@@ -1831,6 +1841,7 @@ fn an_attach_request_naming_a_client_to_come_back_as_round_trips() {
             resume_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -1862,6 +1873,7 @@ fn an_attach_request_carrying_a_resume_token_keeps_the_secret_whole() {
             resume_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
             resume_token: Some(build_test_connection_token()),
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -1897,7 +1909,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
     // An attach written with `resume_client_id` and without `resume_token` decodes with
     // `resume_token: None`.
     let decoded_wire_message: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"can_pan_panes":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"resume_client_id":"00000000-0000-0000-0000-000000000001"}}}"#,
     )
     .expect("an attach without the resume token field decodes");
 
@@ -1913,6 +1925,7 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
                 resume_client_id: Some(ClientId::from_uuid(build_fixed_test_uuid())),
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -1934,13 +1947,13 @@ fn an_attach_request_written_without_a_resume_token_beside_a_resume_decodes_as_n
 #[test]
 fn an_attach_naming_no_frame_rate_is_refused() {
     let decode_attempt: Result<IpcRequest, _> = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24}}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"can_pan_panes":false}}}"#,
     );
 
     let decode_error = decode_attempt.expect_err("an attach with no frame rate decoded");
     assert_eq!(
         decode_error.to_string(),
-        "missing field `max_frames_per_second` at line 1 column 93"
+        "missing field `max_frames_per_second` at line 1 column 115"
     );
 }
 
@@ -1972,6 +1985,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                 column_count: 100,
                 row_count: 30,
             })),
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -2001,7 +2015,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "pane_area": { "Reported": { "column_count": 100, "row_count": 30 } },
                     "placement_preview_target": null,
                     "painted_input_view": null,
-                    "is_viewer_local_input_mode_on": false,
+                    "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                     "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
@@ -2022,6 +2036,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
             resume_client_id: None,
             resume_token: None,
             pane_area: Some(PaneArea::Starving),
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -2051,7 +2066,7 @@ fn an_attach_request_reporting_a_pane_area_round_trips() {
                     "pane_area": "Starving",
                     "placement_preview_target": null,
                     "painted_input_view": null,
-                    "is_viewer_local_input_mode_on": false,
+                    "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                     "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false}
                 }
             }
@@ -2220,7 +2235,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
     // An `origin` inside the `Attach` payload is ignored. The decoded request
     // holds the viewport size and nothing of it.
     let attach_request_with_origin: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"can_pan_panes":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"origin":"Remote"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
@@ -2236,6 +2251,7 @@ fn an_attach_naming_where_it_connected_from_carries_none_of_it() {
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -2259,12 +2275,12 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
     // A field inside the `Attach` payload that this build does not have is
     // ignored. The decoded request holds the viewport size and nothing of it.
     let attach_request_with_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"tier":"admin"}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"can_pan_panes":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false},"tier":"admin"}}}"#,
     )
     .expect("an attach carrying an extra field still decodes");
 
     let attach_request_without_tier: IpcRequest = serde_json::from_str(
-        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
+        r#"{"request_id":4,"request_kind":{"Attach":{"viewport_size":{"column_count":80,"row_count":24},"max_frames_per_second":60,"painted_input_view":null,"is_viewer_local_input_mode_on":false,"can_pan_panes":false,"viewer_consent":{"can_server_act_on_viewer":false,"should_auto_forward_ports":false, "can_server_write_clipboard": true,"should_show_system_notifications":false}}}}"#,
     )
     .expect("the same attach without the extra field decodes");
 
@@ -2278,6 +2294,7 @@ fn an_attach_naming_its_own_authority_carries_none_of_it() {
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -2357,12 +2374,27 @@ fn a_keyboard_or_paste_request_without_its_painted_count_is_refused() {
 }
 
 #[test]
+fn an_attach_or_a_resize_without_its_pan_claim_is_refused() {
+    let viewport_size = json!({ "column_count": 80, "row_count": 24 });
+    for request_json in [
+        json!({ "Attach": { "viewport_size": viewport_size } }),
+        json!({ "Resize": { "viewport_size": viewport_size } }),
+    ] {
+        let decode_error = serde_json::from_value::<IpcRequestKind>(request_json)
+            .expect_err("a request without its pan claim decoded instead of failing");
+
+        assert_eq!(decode_error.to_string(), "missing field `can_pan_panes`");
+    }
+}
+
+#[test]
 fn an_attach_without_its_painted_input_view_is_refused() {
     let attach_json = json!({
         "Attach": {
             "viewport_size": { "column_count": 80, "row_count": 24 },
             "max_frames_per_second": 60,
-            "placement_preview_target": null
+            "placement_preview_target": null,
+            "can_pan_panes": false
         }
     });
 
@@ -2382,7 +2414,8 @@ fn an_attach_without_its_viewer_local_input_mode_is_refused() {
             "viewport_size": { "column_count": 80, "row_count": 24 },
             "max_frames_per_second": 60,
             "placement_preview_target": null,
-            "painted_input_view": null
+            "painted_input_view": null,
+            "can_pan_panes": false
         }
     });
 
@@ -2441,6 +2474,7 @@ fn resize_request_round_trips() {
                 row_count: 40,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
     };
@@ -2458,6 +2492,7 @@ fn a_resize_request_reporting_a_starving_pane_area_round_trips() {
                 row_count: 2,
             },
             pane_area: Some(PaneArea::Starving),
+            can_pan_panes: false,
             cell_size: None,
         },
     };
@@ -2468,7 +2503,7 @@ fn a_resize_request_reporting_a_starving_pane_area_round_trips() {
         json!({
             "request_id": 6,
             "request_kind": {
-                "Resize": { "viewport_size": { "column_count": 2, "row_count": 2 }, "pane_area": "Starving" }
+                "Resize": { "viewport_size": { "column_count": 2, "row_count": 2 }, "pane_area": "Starving", "can_pan_panes": false }
             }
         })
     );
@@ -2701,6 +2736,7 @@ fn attach_carries_a_link_timeout_only_when_it_has_one() {
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms,
@@ -3277,6 +3313,7 @@ fn an_attach_request_carries_a_viewer_consent_and_refuses_its_absence() {
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: crate::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,

@@ -212,6 +212,7 @@ impl Server {
         resume_token: Option<ConnectionToken>,
         viewport_size: Size,
         pane_area: Option<PaneArea>,
+        can_pan_panes: bool,
         cell_size: Option<PixelCellSize>,
         supports_native_images: bool,
         attached_at: SystemTime,
@@ -275,11 +276,12 @@ impl Server {
                     .map(|(pane_id, _)| *pane_id)
                     .collect();
                 self.save_client_view(previous_client_id, attached_at);
+                // The attach below reflows the tab and the floating panes
+                // once, with the new client counted.
                 self.remove_client_record(
                     previous_client_id,
                     is_listed_as_peer,
                     is_listed_as_peer.then_some(PresenceChange::Disconnected),
-                    &mut emitted_events,
                 );
             }
         }
@@ -334,6 +336,7 @@ impl Server {
             client_id,
             viewport_size,
             pane_area,
+            can_pan_panes,
             active_tab_id,
             cell_size,
             supports_native_images,
@@ -349,12 +352,6 @@ impl Server {
         }
         if let Some(saved_view) = saved_view {
             self.move_returned_client_offers(saved_view.client_id, client_id);
-            emitted_events.extend(self.restore_saved_view(
-                session_id,
-                client_id,
-                active_tab_id,
-                &saved_view,
-            ));
         }
         for taken_over_pane_id in taken_over_typist_pane_ids {
             self.last_typist_client_id_by_pane_id
@@ -460,8 +457,8 @@ impl Server {
         }
     }
 
-    /// Put `saved_view` back on `client_id` in `session_id`, then reconcile the
-    /// PTY sizes of `active_tab_id`.
+    /// Put `saved_view` back on `client_id` in `session_id`. It solves
+    /// nothing and resizes nothing: the caller reflows after it.
     ///
     /// Applies the focus history of each tab first, oldest pane first, so the
     /// saved newest pane ends up focused and the panes the attach focused come
@@ -488,39 +485,27 @@ impl Server {
     /// scroll offset past the lines its pane still retains is cut down to that
     /// count — an offset of 500 onto a pane retaining 120 lines restores 120,
     /// and onto a pane whose scrollback was erased restores 0, the live
-    /// bottom. A restored zoom changes the size the tab's panes solve to, so
-    /// the tab reflows and one [`Event::PtyResized`] is returned for each pane
-    /// whose PTY size changed.
+    /// bottom.
     ///
-    /// A restore that moves the client's input off the pane the attach put it
-    /// on returns one [`Event::PaneFocused`] naming the pane that takes the
-    /// input after the restore ([`build_pane_focused_event`]), with
-    /// `tab_id: None` for a floating pane. The events of the tab's solve
-    /// ([`Self::reflow_tab_if_viewed`]) and its [`Event::PtyResized`] events
-    /// follow it. A client that cannot draw floating panes minimizes, in that
-    /// solve, every floating pane the restored view shows. The session's
-    /// floating panes then reflow ([`Self::reflow_floating_panes`]), with this
-    /// client counted for each floating pane the restored view shows, and one
-    /// [`Event::PtyResized`] follows for each pane whose PTY size changed.
-    ///
-    /// Returns no event when the session or the client is gone.
+    /// A restore that moves the client's input off the pane it was on appends
+    /// one [`Event::PaneFocused`] naming the pane that takes the input after
+    /// the restore ([`build_pane_focused_event`]), with `tab_id: None` for a
+    /// floating pane. A session or a client that is gone changes nothing.
     fn restore_saved_view(
         &mut self,
         session_id: SessionId,
         client_id: ClientId,
-        active_tab_id: TabId,
         saved_view: &SavedView,
-    ) -> Vec<Event> {
-        let pty_backend = Arc::clone(self.get_pty_backend());
-        let mut emitted_events = Vec::new();
+        emitted_events: &mut Vec<Event>,
+    ) {
         let Some(session) = self.session_by_id.get_mut(&session_id) else {
-            return emitted_events;
+            return;
         };
         let floating_set = &session.floating_set;
         let tab_by_id = &session.tabs;
         let pane_registry = &session.panes;
         let Some(client) = session.clients.get_client_mut_by_id(client_id) else {
-            return emitted_events;
+            return;
         };
         let previous_focused_pane_id = client.get_active_focused_pane_id();
         let is_pane_in_tab_layout = |tab_id: TabId, pane_id: PaneId| {
@@ -559,18 +544,7 @@ impl Server {
             &saved_view.shown_floating_pane_ids,
             floating_set,
         );
-        let pane_focused_event = build_pane_focused_event(client, previous_focused_pane_id);
-        emitted_events.extend(pane_focused_event);
-
-        self.reflow_tab_if_viewed(
-            pty_backend.as_ref(),
-            session_id,
-            active_tab_id,
-            &mut emitted_events,
-        );
-        self.reflow_floating_panes(pty_backend.as_ref(), session_id, &mut emitted_events);
-
-        emitted_events
+        emitted_events.extend(build_pane_focused_event(client, previous_focused_pane_id));
     }
 
     /// Attach a client to `session_id` viewing `active_tab_id`, then reconcile the
@@ -578,6 +552,10 @@ impl Server {
     /// peer list is marked changed
     /// ([`Session::mark_client_presence_changed`]): the next frame of every
     /// other client of the session lists it.
+    ///
+    /// With a `saved_view`, the rest of that view goes back on the client
+    /// (`Self::restore_saved_view`) before any tab reflows: each pane of the
+    /// tab is resized at most once.
     ///
     /// An id that `session_id` already holds is a re-attach: its view updates in place, keeping its per-tab
     /// focus, zoom, scrollback offsets, selections, floating view, lock mode,
@@ -643,6 +621,7 @@ impl Server {
         client_id: ClientId,
         viewport_size: Size,
         pane_area: Option<PaneArea>,
+        can_pan_panes: bool,
         active_tab_id: TabId,
         cell_size: Option<PixelCellSize>,
         supports_native_images: bool,
@@ -679,6 +658,7 @@ impl Server {
             let previous_tab_id = client.get_active_tab_id();
             client.update_viewport_size(viewport_size);
             client.update_pane_area(pane_area);
+            client.update_can_pan_panes(can_pan_panes);
             client.update_active_tab_id(active_tab_id);
             client.update_cell_size(cell_size);
             client.update_native_image_support(supports_native_images);
@@ -725,6 +705,7 @@ impl Server {
                 label,
                 color_index,
             );
+            client.update_can_pan_panes(can_pan_panes);
             client.update_cell_size(cell_size);
             client.update_native_image_support(supports_native_images);
             // A profile carrying `lock` hands its starting mode to the first
@@ -764,6 +745,9 @@ impl Server {
         // A client with no focus in the tab it now views lands on that tab's
         // landing pane. A client that already focused a pane here keeps it.
         tab_ops::land_focus(session, client_id, active_tab_id, &mut emitted_events);
+        if let Some(saved_view) = saved_view {
+            self.restore_saved_view(session_id, client_id, saved_view, &mut emitted_events);
+        }
 
         // Reflow the tab the client now views, plus — on a same-session move —
         // the one it left.
@@ -801,15 +785,18 @@ impl Server {
     /// the view of every client viewing it, and a floating pane solved again
     /// marks the view of every client of the session.
     ///
-    /// `pane_area` and `cell_size` replace the client's reports, `None`
-    /// included. A resize reporting [`PaneArea::Starving`] from the tab's only
-    /// viewer resizes no PTY of that tab; that client's next frame carries
-    /// every pane suppressed.
+    /// `pane_area`, `can_pan_panes` and `cell_size` replace the client's
+    /// reports, `None` included. A changed `can_pan_panes` changes which
+    /// clients size a pane ([`koshi_session::client::SmallestViewerSize`]). A
+    /// resize reporting [`PaneArea::Starving`] from the tab's only viewer
+    /// resizes no PTY of that tab; that client's next frame carries every pane
+    /// suppressed.
     pub fn handle_client_resize(
         &mut self,
         client_id: ClientId,
         viewport_size: Size,
         pane_area: Option<PaneArea>,
+        can_pan_panes: bool,
         cell_size: Option<PixelCellSize>,
     ) -> Vec<Event> {
         let pty_backend = Arc::clone(self.get_pty_backend());
@@ -835,6 +822,7 @@ impl Server {
         };
         client.update_viewport_size(viewport_size);
         client.update_pane_area(pane_area);
+        client.update_can_pan_panes(can_pan_panes);
         client.update_cell_size(cell_size);
 
         let mut emitted_events = Vec::new();
@@ -1013,21 +1001,77 @@ impl Server {
             return Vec::new();
         }
 
-        let mut emitted_events = Vec::new();
-        let session_id_of_removed_client =
-            self.remove_client_record(client_id, true, Some(departure), &mut emitted_events);
-        let is_session_left_without_client = session_id_of_removed_client
-            .and_then(|session_id| self.session_by_id.get(&session_id))
-            .is_some_and(|session| !session.clients.has_clients());
+        let Some((session_id, left_tab_id)) =
+            self.remove_client_record(client_id, true, Some(departure))
+        else {
+            return Vec::new();
+        };
+        let emitted_events = self.reflow_left_tabs(&[(session_id, left_tab_id)]);
+        self.end_session_with_no_client(session_id);
+        emitted_events
+    }
 
-        // `auto-close-session` ends the session when its last client leaves.
-        // Each pane's child is asked to stop and given the graceful window
-        // before it is killed; a stop request that cannot be delivered goes
-        // straight to the kill.
-        if is_session_left_without_client && self.config.should_auto_close_session {
+    /// Detach every client of `client_ids`, the attached clients of the session
+    /// `session_id`, as [`handle_client_detach`](Self::handle_client_detach)
+    /// detaches one. Every tab keeps its pane sizes: no client views one. The
+    /// session's floating panes reflow once, after the last client is removed.
+    pub(super) fn detach_every_client(
+        &mut self,
+        session_id: SessionId,
+        client_ids: &[ClientId],
+    ) -> Vec<Event> {
+        let mut left_tabs = Vec::new();
+        for client_id in client_ids {
+            left_tabs.extend(self.remove_client_record(
+                *client_id,
+                true,
+                Some(PresenceChange::Left),
+            ));
+        }
+        let emitted_events = self.reflow_left_tabs(&left_tabs);
+        self.end_session_with_no_client(session_id);
+        emitted_events
+    }
+
+    /// Request a graceful quit when `auto-close-session` is on and the session
+    /// `session_id` holds no client. Each pane's child is asked to stop and given
+    /// the graceful window before it is killed; a stop request that cannot be
+    /// delivered goes straight to the kill.
+    fn end_session_with_no_client(&mut self, session_id: SessionId) {
+        let has_no_client = self
+            .session_by_id
+            .get(&session_id)
+            .is_some_and(|session| !session.clients.has_clients());
+        if has_no_client && self.config.should_auto_close_session {
             self.request_graceful_quit();
         }
+    }
 
+    /// Reflow each tab of `left_tabs` that a client still views, then the
+    /// floating panes of each session named there. Each entry is a tab that a
+    /// removed client viewed, with its session; a repeated entry reflows once.
+    ///
+    /// Returns one [`Event::PtyResized`] per pane whose PTY size changed.
+    fn reflow_left_tabs(&mut self, left_tabs: &[(SessionId, TabId)]) -> Vec<Event> {
+        let pty_backend = Arc::clone(self.get_pty_backend());
+        let mut emitted_events = Vec::new();
+        let mut reflowed_tabs = HashSet::new();
+        for (session_id, tab_id) in left_tabs {
+            if reflowed_tabs.insert(*tab_id) {
+                self.reflow_tab_if_viewed(
+                    pty_backend.as_ref(),
+                    *session_id,
+                    *tab_id,
+                    &mut emitted_events,
+                );
+            }
+        }
+        let mut reflowed_sessions = HashSet::new();
+        for (session_id, _) in left_tabs {
+            if reflowed_sessions.insert(*session_id) {
+                self.reflow_floating_panes(pty_backend.as_ref(), *session_id, &mut emitted_events);
+            }
+        }
         emitted_events
     }
 
@@ -1051,14 +1095,9 @@ impl Server {
         if self.client_ids_awaiting_reconnect.contains(&client_id) {
             return Vec::new();
         }
-        let mut emitted_events = Vec::new();
-        self.remove_client_record(
-            client_id,
-            true,
-            Some(PresenceChange::Disconnected),
-            &mut emitted_events,
-        );
-        emitted_events
+        let left_tab =
+            self.remove_client_record(client_id, true, Some(PresenceChange::Disconnected));
+        self.reflow_left_tabs(left_tab.as_slice())
     }
 
     /// Set what the server may do on the machine of the terminal `client_id`
@@ -1092,11 +1131,8 @@ impl Server {
     /// drop the transfer ticket and grant filed for it, answer every viewer action
     /// request that waits for it
     /// ([`answer_departed_client_actions`](Self::answer_departed_client_actions)),
-    /// then remove its record and reflow the tab it was viewing and the
-    /// session's floating panes, as
-    /// [`handle_client_detach`](Self::handle_client_detach) states. Pushes one
-    /// [`Event::PtyResized`] per reflowed pane onto `emitted_events`. Requests
-    /// no quit.
+    /// then remove its record. Resizes no pane and requests no quit: the caller
+    /// reflows the tab that the client viewed ([`Self::reflow_left_tabs`]).
     ///
     /// `is_listed_as_peer` is `true` for a client whose entry other clients'
     /// frames list: its entry is marked gone
@@ -1121,7 +1157,8 @@ impl Server {
     /// only when [`build_presence_notice`] gives one for the client records
     /// the session still holds. The removed client gets none of it.
     ///
-    /// The id of the session that held the client, once its record is removed.
+    /// The session that held the client and the tab the client viewed, once its
+    /// record is removed.
     /// `None` for a client no session holds, which changes nothing but the
     /// release and the answers.
     fn remove_client_record(
@@ -1129,8 +1166,7 @@ impl Server {
         client_id: ClientId,
         is_listed_as_peer: bool,
         departure: Option<PresenceChange>,
-        emitted_events: &mut Vec<Event>,
-    ) -> Option<SessionId> {
+    ) -> Option<(SessionId, TabId)> {
         let is_port_detection_eligible_before_change =
             self.is_client_eligible_for_port_detection(client_id);
         self.release_client_mouse_buttons(client_id);
@@ -1149,8 +1185,6 @@ impl Server {
         // A detach for a client no session holds is dropped.
         let session = self.get_session_for_client_mut(client_id)?;
         let session_id = session.session_id;
-        // Removing the client returns its record; its `active_tab_id` is the tab
-        // whose tab size may now grow.
         let removed_client = session
             .detach_client(client_id)
             .expect("the session found for the client holds it");
@@ -1162,17 +1196,6 @@ impl Server {
         if is_port_detection_eligible_before_change {
             self.note_port_detection_eligible_client_lost();
         }
-
-        // Reflow the tab the client left, if any other client still views it; a
-        // tab whose last viewer just left has no tab size and keeps its sizes.
-        let pty_backend = Arc::clone(self.get_pty_backend());
-        self.reflow_tab_if_viewed(
-            pty_backend.as_ref(),
-            session_id,
-            active_tab_id,
-            emitted_events,
-        );
-        self.reflow_floating_panes(pty_backend.as_ref(), session_id, emitted_events);
 
         let is_arrival_announced = removed_client.get_unannounced_arrival().is_none();
         let departure_notice =
@@ -1203,7 +1226,7 @@ impl Server {
             );
         }
 
-        Some(session_id)
+        Some((session_id, active_tab_id))
     }
 
     /// Detach every client whose record came across an image swap and has not
@@ -1215,19 +1238,19 @@ impl Server {
     /// `unclaimed_client_deadline` as the detach time: either token takes the
     /// view back within 24 hours. A client carried with neither hash files
     /// nothing. Each one's record is then removed as
-    /// [`handle_client_detach`](Self::handle_client_detach) removes one, and its
-    /// tab and the session's floating panes reflow. Each removal of a client
-    /// whose arrival the session announced posts the leave notice
-    /// [`PresenceChange::Disconnected`], `bob (2) disconnected`, against the
-    /// client records the session holds then: a client of the set not yet
-    /// removed still counts. No quit is requested: a session these removals
-    /// leave with no client keeps running, with `auto-close-session` on or off.
-    /// A client that attached again is no longer in the set: in the usual case no client is removed and no event
+    /// [`handle_client_detach`](Self::handle_client_detach) removes one. After the
+    /// last removal, each tab that they viewed and the session's floating panes
+    /// reflow once. Each removal of a client whose arrival the session
+    /// announced posts the leave notice [`PresenceChange::Disconnected`],
+    /// `bob (2) disconnected`, against the client records the session holds
+    /// then: a client of the set not yet removed still counts. No quit is
+    /// requested: a session these removals leave with no client keeps running,
+    /// with `auto-close-session` on or off. A client that attached again is no
+    /// longer in the set: in the usual case no client is removed and no event
     /// is emitted. The removals of the host account's clients run first, then
-    /// the others, each group in client-id order, and the events they emit
-    /// arrive in that order. Example: `host` and remote `bob` both did not come
-    /// back, and nobody else is attached: `host (1) disconnected`, then
-    /// `bob (2) disconnected`.
+    /// the others, each group in client-id order. Example: `host` and remote
+    /// `bob` both did not come back, and nobody else is attached:
+    /// `host (1) disconnected`, then `bob (2) disconnected`.
     ///
     /// `unclaimed_client_deadline` is when the grace window closed, supplied by the producer;
     /// the handler never reads the clock to decide anything.
@@ -1257,18 +1280,17 @@ impl Server {
                 .as_millis(),
             "detaching the clients that did not attach again after the restart"
         );
-        let mut emitted_events = Vec::new();
+        let mut left_tabs = Vec::new();
         for client_id in unclaimed_client_ids {
             self.client_ids_awaiting_reconnect.remove(&client_id);
             self.save_client_view(client_id, unclaimed_client_deadline);
-            self.remove_client_record(
+            left_tabs.extend(self.remove_client_record(
                 client_id,
                 false,
                 Some(PresenceChange::Disconnected),
-                &mut emitted_events,
-            );
+            ));
         }
-        emitted_events
+        self.reflow_left_tabs(&left_tabs)
     }
 
     /// Handle [`Command::ToggleLockMode`]: flip the target client between

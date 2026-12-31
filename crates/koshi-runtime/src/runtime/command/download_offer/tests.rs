@@ -1213,6 +1213,7 @@ fn attach_laptop_again(
                 row_count: 24,
             },
             None,
+            false,
             None,
             true,
             attached_at,

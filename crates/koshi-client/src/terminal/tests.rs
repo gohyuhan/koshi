@@ -3568,6 +3568,7 @@ fn host_resize_and_paste_events_keep_their_exact_values() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }) = resize_runtime_event
     else {
@@ -5253,6 +5254,7 @@ fn seeded_frames_that_draw_their_changed_rows_write_the_bytes_of_frames_that_dra
                         client_id,
                         viewport_size,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     });
                     client.set_viewport_size(viewport_size);
@@ -5753,6 +5755,7 @@ impl EmulatedOuterTerminal {
             client_id,
             viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         });
         client.set_viewport_size(viewport_size);
@@ -6332,6 +6335,7 @@ fn a_host_resize_of_one_client_redraws_its_images_and_writes_no_image_to_another
         kitty_client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         sixel_client_frame.client_snapshot.active_tab_id,
         Some(build_one_pixel_cell_size()),
         true,

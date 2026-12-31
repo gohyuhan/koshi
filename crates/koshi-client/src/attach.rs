@@ -8232,6 +8232,7 @@ fn report_terminal_size_with_cell_size(
     uplink.send_request(IpcRequestKind::Resize {
         viewport_size,
         pane_area: Some(compute_core_pane_area(viewport_size)),
+        can_pan_panes: false,
         cell_size: current_cell_size,
     });
     if needs_cell_size_query {
@@ -8602,6 +8603,7 @@ fn build_attach_prepare_request(
             resume_client_id,
             resume_token: resume_token.cloned(),
             pane_area: Some(compute_core_pane_area(viewport_size)),
+            can_pan_panes: false,
             graphics_capabilities: attach_settings
                 .graphics_support
                 .build_graphics_capabilities(),
@@ -9466,6 +9468,7 @@ fn process_runtime_input_with_cell_size(
             uplink.send_request(IpcRequestKind::Resize {
                 viewport_size,
                 pane_area: Some(pane_area),
+                can_pan_panes: false,
                 cell_size,
             });
             if needs_cell_size_query {

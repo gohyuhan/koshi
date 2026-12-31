@@ -2956,8 +2956,12 @@ impl Server {
     /// contributes. A tab whose viewers all contribute nothing falls back to
     /// [`Session::get_tab_size`].
     ///
+    /// Of the contributing clients, the ones that count for a size
+    /// ([`SmallestViewerSize`]) give the split its size.
+    ///
     /// `candidate_layout_tree` is the post-split tree fit is judged against. It
-    /// must fit every contributing viewer's area. Fails
+    /// must fit the area of every client that counts and of the
+    /// `focus_client_id` client. Fails
     /// [`RejectReason::MinimumSize`] when it does not. A bystander client is never
     /// switched to satisfy a command that named none.
     fn resolve_new_pane_tab_size(
@@ -3014,21 +3018,36 @@ impl Server {
             )
         };
 
+        // Each viewer of `viewer_areas` whose area cannot hold the split, of
+        // the viewers that count for the size ([`SmallestViewerSize`]) and the
+        // designated client.
+        let list_failing_viewers = |viewer_areas: &[(&Client, Size)]| {
+            let smallest_viewer_size: SmallestViewerSize = viewer_areas
+                .iter()
+                .map(|&(client, viewer_area)| (client.can_pan_panes(), viewer_area))
+                .collect();
+            viewer_areas
+                .iter()
+                .filter(|&&(client, viewer_area)| {
+                    (smallest_viewer_size.is_counted(client.can_pan_panes())
+                        || Some(client.get_client_id()) == focus_client_id)
+                        && !can_fit_candidate_layout(viewer_area)
+                })
+                .map(|&(client, viewer_area)| (client.get_client_id(), Some(viewer_area)))
+                .collect::<Vec<(ClientId, Option<Size>)>>()
+        };
+
         // With a designated client, every tiled viewer draws the new pane and
         // that client's zoom drops. With none, every viewer's zoom drops.
         let is_every_viewer_unzoomed = focus_client_id.is_none();
-        let mut viewer_areas: Vec<(ClientId, Size)> = session
+        let mut viewer_areas: Vec<(&Client, Size)> = session
             .clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
             .filter(|client| {
                 is_every_viewer_unzoomed || client.get_layout_mode(tab_id) == LayoutMode::Tiled
             })
-            .filter_map(|client| {
-                client
-                    .get_pane_area()
-                    .map(|pane_area| (client.get_client_id(), pane_area))
-            })
+            .filter_map(|client| client.get_pane_area().map(|pane_area| (client, pane_area)))
             .collect();
 
         if let Some(client_id) = focus_client_id {
@@ -3036,9 +3055,9 @@ impl Server {
             if let Some(designated_area) = designated_client.get_pane_area() {
                 if !viewer_areas
                     .iter()
-                    .any(|(viewer_client_id, _)| *viewer_client_id == client_id)
+                    .any(|(viewer, _)| viewer.get_client_id() == client_id)
                 {
-                    viewer_areas.push((client_id, designated_area));
+                    viewer_areas.push((designated_client, designated_area));
                 }
             }
         }
@@ -3049,18 +3068,17 @@ impl Server {
             // tab nobody can size still has no room.
             if let Some(tab_size) = session.get_tab_size(tab_id) {
                 if !can_fit_candidate_layout(tab_size) {
-                    let failing_viewers: Vec<(ClientId, Option<Size>)> = session
+                    let tab_viewer_areas: Vec<(&Client, Size)> = session
                         .clients
                         .list_attached_clients()
                         .filter(|client| client.get_active_tab_id() == tab_id)
                         .filter_map(|client| {
-                            client
-                                .get_pane_area()
-                                .filter(|viewer_area| !can_fit_candidate_layout(*viewer_area))
-                                .map(|viewer_area| (client.get_client_id(), Some(viewer_area)))
+                            client.get_pane_area().map(|pane_area| (client, pane_area))
                         })
                         .collect();
-                    return Err(build_no_room_rejection(&failing_viewers));
+                    return Err(build_no_room_rejection(&list_failing_viewers(
+                        &tab_viewer_areas,
+                    )));
                 }
                 return Ok((tab_size, focus_client_id));
             }
@@ -3106,19 +3124,15 @@ impl Server {
             return Ok((sole_client_area, Some(sole_client.get_client_id())));
         }
 
-        let failing_viewers: Vec<(ClientId, Option<Size>)> = viewer_areas
-            .iter()
-            .copied()
-            .filter(|&(_, viewer_area)| !can_fit_candidate_layout(viewer_area))
-            .map(|(client_id, viewer_area)| (client_id, Some(viewer_area)))
-            .collect();
+        let failing_viewers = list_failing_viewers(&viewer_areas);
         if !failing_viewers.is_empty() {
             return Err(build_no_room_rejection(&failing_viewers));
         }
         let layout_area_size = viewer_areas
             .iter()
-            .map(|&(_, viewer_area)| viewer_area)
-            .reduce(Size::compute_minimum_axes)
+            .map(|&(client, viewer_area)| (client.can_pan_panes(), viewer_area))
+            .collect::<SmallestViewerSize>()
+            .get_size()
             .expect("the viewers are not empty");
         Ok((layout_area_size, focus_client_id))
     }

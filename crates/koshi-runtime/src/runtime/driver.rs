@@ -499,10 +499,16 @@ impl Server {
                 client_id,
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
             } => {
-                let resize_events =
-                    self.handle_client_resize(client_id, viewport_size, pane_area, cell_size);
+                let resize_events = self.handle_client_resize(
+                    client_id,
+                    viewport_size,
+                    pane_area,
+                    can_pan_panes,
+                    cell_size,
+                );
                 self.publish_events(&resize_events);
             }
             RuntimeEvent::CellSize {
@@ -597,6 +603,7 @@ impl Server {
                 resume_token,
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
                 supports_native_images,
                 attached_at,
@@ -618,6 +625,7 @@ impl Server {
                     resume_token,
                     viewport_size,
                     pane_area,
+                    can_pan_panes,
                     cell_size,
                     supports_native_images,
                     attached_at,

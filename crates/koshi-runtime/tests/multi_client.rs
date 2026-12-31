@@ -2114,6 +2114,7 @@ fn each_client_follows_its_own_terminal_as_it_resizes() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: GROWN_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })
@@ -2127,6 +2128,7 @@ fn each_client_follows_its_own_terminal_as_it_resizes() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: PAST_THE_LARGE_CLIENT_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })

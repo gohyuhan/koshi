@@ -1577,6 +1577,7 @@ fn a_key_from_a_starving_sole_viewer_writes_nothing() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
 
@@ -1611,6 +1612,7 @@ fn a_key_writes_nothing_when_the_focused_pane_is_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     assert!(
@@ -1653,6 +1655,7 @@ fn a_key_reaches_the_pane_again_once_it_is_no_longer_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1675,6 +1678,7 @@ fn a_key_reaches_the_pane_again_once_it_is_no_longer_suppressed() {
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1736,6 +1740,7 @@ fn a_key_reaches_the_focused_floating_pane_only_while_its_client_has_room_to_dra
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1828,6 +1833,7 @@ fn a_key_reaches_no_pane_while_every_tiled_pane_is_suppressed_after_a_floating_p
             row_count: 7,
         },
         None,
+        false,
         None,
     );
 
@@ -2229,6 +2235,7 @@ fn a_key_reaches_the_stack_member_the_clients_history_opens_after_a_close_in_a_t
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     let close_command_envelope = CommandEnvelope::from_parts(
@@ -2259,6 +2266,7 @@ fn a_key_reaches_the_stack_member_the_clients_history_opens_after_a_close_in_a_t
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -2809,6 +2817,7 @@ fn a_host_paste_writes_nothing_when_the_focused_pane_is_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     assert!(

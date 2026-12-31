@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::{
         compute_default_pane_area_size, compute_floating_pane_size_cap, place_floating_pane,
-        Client, ClientRegistry,
+        Client, ClientRegistry, SmallestViewerSize,
     },
     error::{FloatingSetError, InvalidTransition, SessionConsistencyError},
     session::cascade::{hand_off_suppressed_floating_focus, hand_off_suppressed_focus},
@@ -1231,16 +1231,19 @@ impl Session {
     /// Every attached client whose [`Client::get_active_tab_id`] is `tab_id`
     /// contributes its [`Client::get_pane_area`]; a viewer that reports
     /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving)
-    /// contributes nothing. Returns `None` when no viewer of `tab_id`
-    /// contributes a size. The result does not depend on which client (if any)
-    /// issued the command, nor on the order the viewers attached.
+    /// contributes nothing. A contributing viewer that can pan counts only
+    /// while each contributing viewer can ([`SmallestViewerSize`]). Returns
+    /// `None` when no viewer of `tab_id` contributes a size. The result does
+    /// not depend on which client (if any) issued the command, nor on the order
+    /// the viewers attached.
     #[must_use]
     pub fn get_tab_size(&self, tab_id: TabId) -> Option<Size> {
         self.clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
-            .filter_map(Client::get_pane_area)
-            .reduce(Size::compute_minimum_axes)
+            .filter_map(|client| Some((client.can_pan_panes(), client.get_pane_area()?)))
+            .collect::<SmallestViewerSize>()
+            .get_size()
     }
 
     /// The pane sizing every tab of this session is solved with.
@@ -1680,7 +1683,8 @@ impl Session {
 
     /// The pane region to size the session's floating panes against: every
     /// attached client's floating viewport, whichever tab that client views,
-    /// reduced to the per-axis minimum.
+    /// reduced to the per-axis minimum. A client that can pan counts only
+    /// while each of those clients can ([`SmallestViewerSize`]).
     ///
     /// Each attached client contributes its [`Client::get_floating_viewport`];
     /// a client that reports
@@ -1699,8 +1703,9 @@ impl Session {
     /// ([`Client::get_floating_viewport`]) of the attached clients that show it
     /// ([`Client::is_floating_pane_shown`]). While no client with a floating
     /// viewport shows it, every attached client counts
-    /// ([`Session::get_shared_floating_viewport`]). `None` when no attached
-    /// client has a floating viewport.
+    /// ([`Session::get_shared_floating_viewport`]). Of those clients, one that
+    /// can pan counts only while each of them can ([`SmallestViewerSize`]).
+    /// `None` when no attached client has a floating viewport.
     ///
     /// A `120x40` client that shows the floating pane and an `80x22` client
     /// that holds it minimized → `120x40`. Once the `80x22` client shows it
@@ -2249,14 +2254,16 @@ impl Session {
 
 /// The per-axis minimum of the floating viewports
 /// ([`Client::get_floating_viewport`]) of every client attached in
-/// `client_registry`, whichever tab each one views. `None` when no attached
+/// `client_registry`, whichever tab each one views, over the ones that count
+/// ([`SmallestViewerSize`]). `None` when no attached
 /// client has a floating viewport. A `120x40` client and an `80x22` client →
 /// `80x22`; a third client with a `4x40` pane area keeps `80x22`.
 fn find_shared_floating_viewport(client_registry: &ClientRegistry) -> Option<Size> {
     client_registry
         .list_attached_clients()
-        .filter_map(Client::get_floating_viewport)
-        .reduce(Size::compute_minimum_axes)
+        .filter_map(|client| Some((client.can_pan_panes(), client.get_floating_viewport()?)))
+        .collect::<SmallestViewerSize>()
+        .get_size()
 }
 
 /// The floating viewport of the floating pane `floating_pane_id` among the
@@ -2264,7 +2271,8 @@ fn find_shared_floating_viewport(client_registry: &ClientRegistry) -> Option<Siz
 /// floating viewports of the clients that show it
 /// ([`Client::is_floating_pane_shown`]), else
 /// [`find_shared_floating_viewport`] while no client with a floating
-/// viewport shows it.
+/// viewport shows it. Of the clients that show it, one that can pan counts
+/// only while each of them can ([`SmallestViewerSize`]).
 fn find_floating_pane_viewport(
     client_registry: &ClientRegistry,
     floating_pane_id: FloatingPaneId,
@@ -2272,8 +2280,9 @@ fn find_floating_pane_viewport(
     client_registry
         .list_attached_clients()
         .filter(|client| client.is_floating_pane_shown(floating_pane_id))
-        .filter_map(Client::get_floating_viewport)
-        .reduce(Size::compute_minimum_axes)
+        .filter_map(|client| Some((client.can_pan_panes(), client.get_floating_viewport()?)))
+        .collect::<SmallestViewerSize>()
+        .get_size()
         .or_else(|| find_shared_floating_viewport(client_registry))
 }
 

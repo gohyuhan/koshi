@@ -135,6 +135,7 @@ fn build_pane_grid_server(grid_side_pane_count: u16) -> (Server, ClientId, Vec<P
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,

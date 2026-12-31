@@ -436,8 +436,9 @@ it:
 - The pane keeps its id, its program and its scrollback. It keeps its top-left
   cell and its size. Each axis is cut to 90% of the smallest pane area of the
   attached clients, rounded down. A client with a pane area smaller than `5x5`
-  does not count. A collapsed stack member keeps the top-left cell and the
-  size it opens into in its stack: in an `80x22` tab that holds only the
+  does not count. A client that can move its view over a pane counts only while
+  every attached client can. A collapsed stack member keeps the top-left cell
+  and the size it opens into in its stack: in an `80x22` tab that holds only the
   stack `[vim, htop]` with `vim` open, `htop` floats at `(0, 1)` with the size
   `72x19`.
 - The other panes of its tab fill the space it leaves. If the pane was the

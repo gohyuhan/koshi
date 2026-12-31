@@ -263,7 +263,7 @@ fn nothing_in_the_request_can_raise_the_clients_authority() {
                                 "viewport_size": { "column_count": 80, "row_count": 24 },
                                 "max_frames_per_second": 60,
                                 "painted_input_view": null,
-                                "is_viewer_local_input_mode_on": false,
+                                "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                                 "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false},
                                 "tier": "admin"
                             }
@@ -1119,6 +1119,7 @@ fn an_attached_client_types_into_its_pane_and_resizes_the_tab_it_views() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: RESIZED_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })

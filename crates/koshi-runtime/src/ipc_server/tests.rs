@@ -1452,6 +1452,7 @@ fn build_attach_request(
             resume_client_id,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms,
@@ -1532,6 +1533,7 @@ fn attach_test_client_with_graphics(
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities,
                 cell_size: None,
                 link_timeout_ms: None,
@@ -1598,6 +1600,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: Some(measured_cell_size),
                 link_timeout_ms: None,
@@ -1652,6 +1655,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
             request_kind: IpcRequestKind::Resize {
                 viewport_size: CLIENT_VIEWPORT_SIZE,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
         })
@@ -1743,6 +1747,7 @@ fn a_resize_over_the_viewport_cell_limit_is_dropped_and_the_next_resize_crosses(
                 request_kind: IpcRequestKind::Resize {
                     viewport_size,
                     pane_area: None,
+                    can_pan_panes: false,
                     cell_size: None,
                 },
             })
@@ -4046,6 +4051,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
             request_kind: IpcRequestKind::Resize {
                 viewport_size: resized_viewport_size,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
         })
@@ -4054,11 +4060,13 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         client_id: resize_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes,
         cell_size,
     } = received_runtime_events.recv().expect("resize event")
     else {
         panic!("expected Resize");
     };
+    assert!(!can_pan_panes);
     assert_eq!(resize_client_id, client_id);
     assert_eq!(viewport_size, resized_viewport_size);
     assert_eq!(pane_area, None);
@@ -8315,6 +8323,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: Some(link_timeout_ms),
@@ -8375,6 +8384,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -8461,6 +8471,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -8618,6 +8629,7 @@ fn a_local_attach_that_names_a_client_to_come_back_as_reports_it_returning_until
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: CLIENT_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })

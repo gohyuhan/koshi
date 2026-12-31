@@ -2068,6 +2068,7 @@ fn a_client_resized_to_a_pane_area_narrower_than_five_columns_gets_no_floating_s
             column_count: 3,
             row_count: 38,
         })),
+        false,
         None,
     );
     let render_snapshot = server.build_snapshot(client_id).expect("snapshot");

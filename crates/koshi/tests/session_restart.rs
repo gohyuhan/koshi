@@ -368,6 +368,7 @@ impl AttachedClientStream {
                 resume_client_id,
                 resume_token,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: koshi_ipc::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
