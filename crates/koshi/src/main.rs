@@ -248,6 +248,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         session_reference,
         grant_expiry,
         tailscale_device_word,
+        should_draw_qr,
         should_cancel,
         should_list,
         revoked_identity,
@@ -288,6 +289,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             invited_identity.as_deref(),
             session_reference.as_ref(),
             *grant_expiry,
+            *should_draw_qr,
             in_session_context.as_ref(),
             config_directory.as_deref(),
         );

@@ -102,11 +102,26 @@ pub fn start_terminal_koshi_command(
     arguments: &[&str],
     environment_variables: &[(&str, &OsStr)],
 ) -> TerminalKoshiCommand {
+    start_sized_terminal_koshi_command(
+        home_directory,
+        arguments,
+        environment_variables,
+        TERMINAL_SIZE,
+    )
+}
+
+/// [`start_terminal_koshi_command`] on a pseudo terminal of `terminal_size`.
+pub fn start_sized_terminal_koshi_command(
+    home_directory: &Path,
+    arguments: &[&str],
+    environment_variables: &[(&str, &OsStr)],
+    terminal_size: PtySize,
+) -> TerminalKoshiCommand {
     let mut leader_descriptor: libc::c_int = -1;
     let mut follower_descriptor: libc::c_int = -1;
     let mut terminal_window_size = libc::winsize {
-        ws_row: TERMINAL_SIZE.row_count,
-        ws_col: TERMINAL_SIZE.column_count,
+        ws_row: terminal_size.row_count,
+        ws_col: terminal_size.column_count,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };

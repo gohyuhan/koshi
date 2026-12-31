@@ -14,18 +14,20 @@
 //! is made.
 //!
 //! The code goes to standard output, and every other line to standard error:
-//! `koshi invite | pbcopy` copies the code alone.
+//! `koshi invite | pbcopy` copies the code alone. `koshi invite --qr` also draws
+//! the code as a QR code on standard error.
 //!
 //! `koshi invite --tailscale` makes an invite for one Tailscale device and prints
 //! no code: the device collects the invite over the network. The router finds the
 //! device before the port opens, and the port must be open on a Tailscale address
 //! of this machine.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use koshi_core::geometry::Size;
 use koshi_core::text::{format_counted_noun, is_shareable_host_name, sanitize_reported_text};
 use koshi_ipc::invite_addresses::{list_invite_addresses, ListedInviteAddresses};
 use koshi_ipc::invite_code::InviteCode;
@@ -37,7 +39,7 @@ use koshi_link::in_session::InSessionContext;
 use koshi_link::{ipc_client, router_client};
 
 use crate::cli::{Expiry, OutputFormat};
-use crate::output::{self, ConnectTarget, RemoteReady};
+use crate::output::{self, ConnectTarget, ErrorScreen, RemoteReady};
 use crate::{prompt, remote_access};
 use koshi_core::command_target::SessionReference;
 
@@ -57,7 +59,9 @@ struct PreparedInvite {
 ///
 /// `invited_identity` names the grant the invite turns into; `None` takes the
 /// name of the device. `session_reference` narrows the grant to one session.
-/// `grant_expiry` counts from the use of the invite. `in_session_context` is the
+/// `grant_expiry` counts from the use of the invite. `should_draw_qr` also draws
+/// the code as a QR code on standard error, below every other line
+/// ([`output::render_invite_qr_code`]). `in_session_context` is the
 /// pane this koshi runs in, or `None` outside every pane. `config_directory` holds
 /// the `koshi.kdl` this koshi reads, or `None` when there is none.
 ///
@@ -71,6 +75,7 @@ pub fn run_create_invite(
     invited_identity: Option<&str>,
     session_reference: Option<&SessionReference>,
     grant_expiry: Expiry,
+    should_draw_qr: bool,
     in_session_context: Option<&InSessionContext>,
     config_directory: Option<&Path>,
 ) -> Result<(), CliError> {
@@ -105,7 +110,88 @@ pub fn run_create_invite(
         "{}",
         output::render_invite_steps(session_reference, grant_expiry)
     );
+    if should_draw_qr {
+        print_qr_code(&prepared_invite.invite_code_text);
+    }
     Ok(())
+}
+
+/// Print on standard error what [`output::render_invite_qr_code`] gives for
+/// `invite_code_text` and the terminal that standard error writes to.
+#[cfg(unix)]
+fn print_qr_code(invite_code_text: &str) {
+    let error_screen = if !io::stderr().is_terminal() {
+        ErrorScreen::NotATerminal
+    } else {
+        match rustix::termios::tcgetwinsize(io::stderr()) {
+            Ok(window_size) if window_size.ws_col > 0 && window_size.ws_row > 0 => {
+                ErrorScreen::Sized(Size {
+                    column_count: window_size.ws_col,
+                    row_count: window_size.ws_row,
+                })
+            }
+            _ => ErrorScreen::Undrawable,
+        }
+    };
+    eprint!(
+        "{}",
+        output::render_invite_qr_code(invite_code_text, error_screen)
+    );
+}
+
+/// Print on standard error what [`output::render_invite_qr_code`] gives for
+/// `invite_code_text` and the console that standard error writes to. The
+/// console reads color sequences while the drawing is written, and gets its
+/// mode back after it. A console that gives no size or takes no color sequences
+/// is [`ErrorScreen::Undrawable`].
+#[cfg(windows)]
+fn print_qr_code(invite_code_text: &str) {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, SetConsoleMode,
+        CONSOLE_SCREEN_BUFFER_INFO, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        STD_ERROR_HANDLE,
+    };
+
+    // SAFETY: `GetStdHandle` reads no memory of this process.
+    let error_handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let mut console_mode = 0;
+    // SAFETY: `console_mode` is a writable `u32`. A handle that is no console
+    // fails the call.
+    let has_console_mode = unsafe { GetConsoleMode(error_handle, &mut console_mode) } != 0;
+    let is_color_console = has_console_mode
+        // SAFETY: the call reads no memory of this process.
+        && unsafe {
+            SetConsoleMode(
+                error_handle,
+                console_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            )
+        } != 0;
+    let mut screen_buffer_info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: `screen_buffer_info` is a writable `CONSOLE_SCREEN_BUFFER_INFO`.
+    let has_window =
+        unsafe { GetConsoleScreenBufferInfo(error_handle, &mut screen_buffer_info) } != 0;
+    let window = screen_buffer_info.srWindow;
+    let error_screen = if !io::stderr().is_terminal() {
+        ErrorScreen::NotATerminal
+    } else if is_color_console && has_window {
+        ErrorScreen::Sized(Size {
+            column_count: u16::try_from(i32::from(window.Right) - i32::from(window.Left) + 1)
+                .unwrap_or(0),
+            row_count: u16::try_from(i32::from(window.Bottom) - i32::from(window.Top) + 1)
+                .unwrap_or(0),
+        })
+    } else {
+        ErrorScreen::Undrawable
+    };
+    eprint!(
+        "{}",
+        output::render_invite_qr_code(invite_code_text, error_screen)
+    );
+    if is_color_console {
+        // SAFETY: the call reads no memory of this process. A console that
+        // refuses its own earlier mode keeps reading color sequences.
+        unsafe { SetConsoleMode(error_handle, console_mode) };
+    }
 }
 
 /// Make one invite for the Tailscale device `device_word` names, and print what to

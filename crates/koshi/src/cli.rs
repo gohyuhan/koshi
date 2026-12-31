@@ -901,6 +901,18 @@ pub enum CliCommand {
             value_parser = clap::builder::NonEmptyStringValueParser::new()
         )]
         tailscale_device_word: Option<String>,
+        /// Also draw the code as a QR code on standard error, for the camera of
+        /// a phone. The terminal must be large enough to hold the whole drawing.
+        #[arg(
+            long = "qr",
+            conflicts_with_all = [
+                "tailscale_device_word",
+                "should_cancel",
+                "should_list",
+                "revoked_identity"
+            ]
+        )]
+        should_draw_qr: bool,
         /// Cancel every invite that no device has used, and make none.
         #[arg(
             long = "cancel",

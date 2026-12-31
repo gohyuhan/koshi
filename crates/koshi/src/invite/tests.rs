@@ -30,6 +30,7 @@ fn build_bare_invite() -> CliCommand {
         invited_identity: None,
         session_reference: None,
         grant_expiry: Expiry::After(Duration::from_secs(86_400)),
+        should_draw_qr: false,
         should_cancel: false,
         should_list: false,
         revoked_identity: None,
@@ -153,6 +154,7 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             invited_identity: None,
             session_reference: None,
             grant_expiry: default_expiry,
+            should_draw_qr: false,
             should_cancel: true,
             should_list: false,
             revoked_identity: None,
@@ -174,6 +176,7 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             invited_identity: None,
             session_reference: work_session.clone(),
             grant_expiry: default_expiry,
+            should_draw_qr: false,
             should_cancel: false,
             should_list: true,
             revoked_identity: None,
@@ -187,6 +190,7 @@ fn a_cancel_a_listing_and_a_revoke_parse_with_what_each_one_takes() {
             invited_identity: None,
             session_reference: work_session,
             grant_expiry: default_expiry,
+            should_draw_qr: false,
             should_cancel: false,
             should_list: false,
             revoked_identity: Some("laptop".to_string()),
@@ -214,6 +218,7 @@ fn an_invite_for_a_tailscale_device_takes_a_name_a_session_and_an_expiry() {
             invited_identity: Some("bob".to_string()),
             session_reference: Some(SessionReference::SessionName("work".to_string())),
             grant_expiry: Expiry::Never,
+            should_draw_qr: false,
             should_cancel: false,
             should_list: false,
             revoked_identity: None,
@@ -298,6 +303,22 @@ fn arguments_that_do_not_go_together_and_a_blank_name_are_usage_errors() {
         ),
         (
             vec!["koshi", "invite", "--revoke", "alice", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--qr", "--tailscale", "laptop"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--qr", "--cancel"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--qr", "--list"],
+            clap::error::ErrorKind::ArgumentConflict,
+        ),
+        (
+            vec!["koshi", "invite", "--qr", "--revoke", "alice"],
             clap::error::ErrorKind::ArgumentConflict,
         ),
         (
@@ -830,5 +851,141 @@ fn the_lines_of_a_tailscale_invite_name_the_device_the_command_and_the_access() 
          It reaches session work only.\n\
          The device then keeps access until `koshi invite --revoke` stops it. `koshi invite \
          --list` names it.\n"
+    );
+}
+
+/// The text of a code that `koshi invite` makes for a machine named
+/// `host_name` with `invite_addresses`.
+fn build_invite_code_text(host_name: &str, invite_addresses: Vec<InviteAddress>) -> String {
+    InviteCode {
+        certificate_fingerprint: "ab".repeat(32),
+        invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
+        port: 7654,
+        host_name: Some(host_name.to_string()),
+        invite_addresses,
+    }
+    .format_invite_code()
+    .expect("an invented code writes")
+}
+
+/// The longest code `koshi invite` makes: a host name of 253 bytes, 15 IPv6
+/// addresses and the `.local` name of 253 bytes.
+fn build_longest_invite_code_text() -> String {
+    let host_label = "h".repeat(247);
+    let mut invite_addresses: Vec<InviteAddress> = (1..=15)
+        .map(|address_number| build_ip_address(&format!("2001:db8::{address_number:x}")))
+        .collect();
+    invite_addresses.push(InviteAddress::HostName(format!("{host_label}.local")));
+    build_invite_code_text(&format!("{host_label}.local"), invite_addresses)
+}
+
+/// The text a QR reader finds in `drawing`, read from its cells: each cell is
+/// two modules, one above the other, dark where the cell draws its half. Each
+/// module is 4 by 4 pixels, black or white.
+fn decode_qr_drawing(drawing: &str) -> String {
+    let module_rows: Vec<Vec<bool>> = drawing
+        .lines()
+        .flat_map(|drawing_line| {
+            let cells = drawing_line
+                .strip_prefix("\x1b[38;5;16;48;5;231m")
+                .and_then(|cells| cells.strip_suffix("\x1b[0m"))
+                .expect("each line is black on white and resets the colors");
+            [['\u{2580}', '\u{2588}'], ['\u{2584}', '\u{2588}']].map(|dark_cells| {
+                cells
+                    .chars()
+                    .map(|cell| dark_cells.contains(&cell))
+                    .collect()
+            })
+        })
+        .collect();
+    let mut prepared_image = rqrr::PreparedImage::prepare_from_greyscale(
+        module_rows[0].len() * 4,
+        module_rows.len() * 4,
+        |column, row| {
+            if module_rows[row / 4][column / 4] {
+                0
+            } else {
+                255
+            }
+        },
+    );
+    let grids = prepared_image.detect_grids();
+    assert_eq!(grids.len(), 1, "the reader finds one QR code");
+    grids[0].decode().expect("the QR code decodes").1
+}
+
+#[test]
+fn the_drawn_qr_code_of_a_code_with_1_address_and_with_16_reads_back_as_the_code() {
+    for (invite_code_text, expected_text_length, expected_screen_size) in [
+        (
+            build_invite_code_text("desk", vec![build_ip_address("192.0.2.20")]),
+            123,
+            Size {
+                column_count: 49,
+                row_count: 26,
+            },
+        ),
+        (
+            build_longest_invite_code_text(),
+            1129,
+            Size {
+                column_count: 121,
+                row_count: 62,
+            },
+        ),
+    ] {
+        assert_eq!(invite_code_text.len(), expected_text_length);
+
+        let drawing = output::render_invite_qr_code(
+            &invite_code_text,
+            ErrorScreen::Sized(expected_screen_size),
+        );
+
+        assert_eq!(decode_qr_drawing(&drawing), invite_code_text);
+        // The drawing fills every column the size names, and leaves one row
+        // for the cursor. 27 bytes of each line set and reset the colors.
+        assert_eq!(
+            drawing.lines().count(),
+            usize::from(expected_screen_size.row_count) - 1
+        );
+        for drawing_line in drawing.lines() {
+            assert_eq!(
+                drawing_line.chars().count() - "\x1b[38;5;16;48;5;231m\x1b[0m".len(),
+                usize::from(expected_screen_size.column_count)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_terminal_one_column_or_one_row_too_small_gets_no_part_of_the_qr_code() {
+    let invite_code_text = build_invite_code_text("desk", vec![build_ip_address("192.0.2.20")]);
+    for (column_count, row_count) in [(48, 26), (49, 25)] {
+        assert_eq!(
+            output::render_invite_qr_code(
+                &invite_code_text,
+                ErrorScreen::Sized(Size {
+                    column_count,
+                    row_count,
+                }),
+            ),
+            format!(
+                "no QR code: it needs a terminal of 49x26, and this one is \
+                 {column_count}x{row_count}. The code above still works.\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn standard_error_that_shows_no_drawing_gets_one_line() {
+    let invite_code_text = build_invite_code_text("desk", vec![build_ip_address("192.0.2.20")]);
+    assert_eq!(
+        output::render_invite_qr_code(&invite_code_text, ErrorScreen::NotATerminal),
+        "no QR code: standard error is not a terminal.\n"
+    );
+    assert_eq!(
+        output::render_invite_qr_code(&invite_code_text, ErrorScreen::Undrawable),
+        "no QR code: koshi cannot draw one on this terminal.\n"
     );
 }

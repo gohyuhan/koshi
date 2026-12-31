@@ -1306,7 +1306,7 @@ exits 0.
 
 | Command | Result |
 |---|---|
-| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
+| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>] [--qr]` | Print one code that lets one device in |
 | `koshi invite [NAME] --tailscale <DEVICE> [--session <SESSION>] [--expires <DURATION>]` | Let one device of your tailnet in, with no code |
 | `koshi invite --cancel` | Cancel every invite that no device has used |
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
@@ -1354,6 +1354,24 @@ For a device of your own, add `--expires never`: its access then has no end.
 
 The code is one long word on standard output. Every other line is on standard
 error, so `koshi invite | pbcopy` copies the code alone.
+
+With `--qr`, koshi also draws the code as a QR code on standard error, below
+the other lines. The camera of a phone reads it. The QR code holds the exact
+text of the code and lets a device in as the code does. Show it to that device
+only.
+
+- The drawing is black on white by the 256-color indexes 16 and 231. The theme
+  of the terminal does not change it. koshi keeps these colors when `NO_COLOR`
+  is set. A camera needs dark modules on a light background. A terminal that
+  shows 16 colors only can draw it in other colors.
+- The drawing needs one column for each module and one row for two modules.
+  A code for one address needs a terminal of 49x26. The longest code needs
+  121x62.
+- If the terminal is smaller, koshi draws no part of the QR code, and one line
+  names the size it needs, such as `no QR code: it needs a terminal of 49x26,
+  and this one is 80x24. The code above still works.`
+- If standard error is not a terminal, koshi draws no QR code, and one line says
+  so.
 
 The code holds the addresses of this machine, the port, the certificate
 fingerprint, this machine's host name and a one-time secret. The one-time secret

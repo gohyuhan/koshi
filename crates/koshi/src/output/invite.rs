@@ -1,9 +1,12 @@
 //! Renderers for the `koshi invite` answers: the lines around a code, the lines of
-//! an invite for a Tailscale device, and the line a cancel prints.
+//! an invite for a Tailscale device, the line a cancel prints, and the QR code of
+//! `koshi invite --qr`.
 
+use koshi_core::geometry::Size;
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
 use koshi_ipc::remote_invites::INVITE_LIFETIME_DURATION;
 use koshi_ipc::router::{InvitedTailscaleDevice, DEFAULT_REMOTE_LISTEN_PORT};
+use qrcodegen::{QrCode, QrCodeEcc};
 
 use super::ConnectTarget;
 use crate::cli::{format_duration_argument, Expiry};
@@ -149,4 +152,88 @@ pub fn render_cancelled_invites(cancelled_invite_count: usize) -> String {
             format_counted_noun(cancelled_invite_count, "invite", "invites")
         ),
     }
+}
+
+/// The empty modules on each side of a QR code.
+const QR_QUIET_ZONE_MODULE_COUNT: i32 = 4;
+
+/// Starts each line of a QR code: black (256-color index `16`) on white
+/// (index `231`).
+const QR_LINE_COLORS: &str = "\x1b[38;5;16;48;5;231m";
+
+/// What standard error shows a drawing on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorScreen {
+    /// Standard error is a file or a pipe.
+    NotATerminal,
+    /// A terminal that gives no size, or that takes no color sequences.
+    Undrawable,
+    /// A terminal with this many columns and rows.
+    Sized(Size),
+}
+
+/// What `koshi invite --qr` writes to standard error for `invite_code_text`: the
+/// QR code, or one line that says why none is drawn.
+///
+/// The QR code holds `invite_code_text` as it is, at error correction level L or
+/// higher in the smallest version that holds it. Each line of the drawing is
+/// black on white by 256-color index, holds two rows of modules as half blocks,
+/// and ends with the colors reset. A quiet zone of 4 modules surrounds the code.
+/// A code of 41 modules draws as 49 columns by 25 rows.
+///
+/// The drawing is whole or not there: `error_screen` needs the columns of the
+/// drawing, and one row more than the drawing for the cursor below it.
+///
+/// # Panics
+/// When `invite_code_text` is longer than a QR code holds, 2953 bytes.
+#[must_use]
+pub fn render_invite_qr_code(invite_code_text: &str, error_screen: ErrorScreen) -> String {
+    let screen_size = match error_screen {
+        ErrorScreen::NotATerminal => {
+            return "no QR code: standard error is not a terminal.\n".to_string()
+        }
+        ErrorScreen::Undrawable => {
+            return "no QR code: koshi cannot draw one on this terminal.\n".to_string()
+        }
+        ErrorScreen::Sized(screen_size) => screen_size,
+    };
+    // A code that `koshi invite` makes is 1129 bytes at most.
+    let qr_code = QrCode::encode_text(invite_code_text, QrCodeEcc::Low)
+        .expect("an invite code fits in a QR code");
+    let first_module = -QR_QUIET_ZONE_MODULE_COUNT;
+    let end_module = qr_code.size() + QR_QUIET_ZONE_MODULE_COUNT;
+    // A QR code has 177 modules a side at most.
+    let needed_size = Size {
+        column_count: (end_module - first_module) as u16,
+        row_count: ((end_module - first_module + 1) / 2 + 1) as u16,
+    };
+    if screen_size.column_count < needed_size.column_count
+        || screen_size.row_count < needed_size.row_count
+    {
+        return format!(
+            "no QR code: it needs a terminal of {}x{}, and this one is {}x{}. The code above \
+             still works.\n",
+            needed_size.column_count,
+            needed_size.row_count,
+            screen_size.column_count,
+            screen_size.row_count
+        );
+    }
+    let mut drawing = String::new();
+    for top_module_row in (first_module..end_module).step_by(2) {
+        drawing.push_str(QR_LINE_COLORS);
+        for module_column in first_module..end_module {
+            // `get_module` gives `false`, a light module, outside the code.
+            let is_top_dark = qr_code.get_module(module_column, top_module_row);
+            let is_bottom_dark = qr_code.get_module(module_column, top_module_row + 1);
+            drawing.push(match (is_top_dark, is_bottom_dark) {
+                (false, false) => ' ',
+                (true, false) => '\u{2580}',
+                (false, true) => '\u{2584}',
+                (true, true) => '\u{2588}',
+            });
+        }
+        drawing.push_str("\x1b[0m\n");
+    }
+    drawing
 }

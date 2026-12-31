@@ -21,6 +21,7 @@ koshi-paths.workspace = true
 koshi-pty.workspace = true
 koshi-runtime.workspace = true
 koshi-storage.workspace = true
+qrcodegen = "1.8.0"
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +34,7 @@ zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 signal-hook.workspace = true
 
 [target."cfg(windows)".dev-dependencies]
@@ -46,6 +48,7 @@ koshi-terminal.workspace = true
 koshi-test-support.workspace = true
 notify = "9.0.0"
 rcgen.workspace = true
+rqrr = { version = "0.11.0", default-features = false }
 rustls.workspace = true
 uuid.workspace = true
 
