@@ -23,6 +23,31 @@ fn create_test_unlinked_file(directory: &Path, file_name: &str) -> UnlinkedFile 
 }
 
 #[test]
+fn a_thread_that_leaves_the_shared_descriptors_closes_them_for_itself_alone() {
+    let directory = tempfile::tempdir().expect("the test folder makes");
+    let shared_file = fs::File::create(directory.path().join("shared")).expect("the file opens");
+    let shared_descriptor = shared_file.as_raw_fd();
+    let own_file_path = directory.path().join("own");
+
+    std::thread::spawn(move || {
+        leave_shared_descriptors().expect("the thread leaves the descriptors");
+        // SAFETY: F_GETFD takes no pointer.
+        let flags = unsafe { libc::fcntl(shared_descriptor, libc::F_GETFD) };
+        assert_eq!(flags, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+        fs::write(own_file_path, b"own").expect("the thread opens files of its own");
+    })
+    .join()
+    .expect("the thread ends");
+
+    shared_file.set_len(3).expect("the file stays open here");
+    assert_eq!(
+        fs::read(directory.path().join("own")).expect("the file reads"),
+        b"own"
+    );
+}
+
+#[test]
 fn unlinked_file_sparse_write_read_and_truncate_stay_disk_backed() {
     let directory = tempfile::tempdir().expect("the test folder makes");
     let unlinked_file = create_test_unlinked_file(directory.path(), "unlinked-1");

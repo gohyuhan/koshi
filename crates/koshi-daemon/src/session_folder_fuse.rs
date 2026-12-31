@@ -1,9 +1,12 @@
 //! The Linux FUSE file system over one `SessionFolder`.
 //!
-//! One thread repeats each change of the session machine on the mount, and the
-//! system raises its change events for those calls. The file system knows that
-//! thread by the thread id of a request, answers it from what the folder shows
-//! and sends nothing to the session machine.
+//! One thread, the replay thread, repeats each change of the session machine on
+//! the mount, and the system raises its change events for those calls. The file
+//! system knows that thread by the thread id of a request, answers it from what
+//! the folder shows and sends nothing to the session machine. The replay thread
+//! holds no descriptor of the process
+//! ([`leave_shared_descriptors`]): a process that is killed during such a call
+//! closes the FUSE descriptor, and the system then ends the call.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -14,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -339,13 +342,12 @@ pub fn mount_session_folder(
     let notifier = session.notifier();
     let background = session.spawn().map_err(SessionFolderMountError::Mount)?;
     session_folder.note_mounted(std::time::Instant::now());
+    let replay_thread = ReplayThread::start(mount_path.clone(), change_replay)
+        .map_err(SessionFolderMountError::Mount)?;
     let watch_folder = Arc::clone(&session_folder);
-    let watch_mount_path = mount_path.clone();
     let watch_thread = std::thread::Builder::new()
         .name("koshi-session-folder-watch".to_string())
-        .spawn(move || {
-            run_watch_loop(&watch_folder, &watch_mount_path, &change_replay, &notifier);
-        })
+        .spawn(move || run_watch_loop(&watch_folder, replay_thread, &notifier))
         .map_err(SessionFolderMountError::Mount)?;
     Ok(MountedSessionFolder {
         mount_path,
@@ -357,7 +359,7 @@ pub fn mount_session_folder(
     })
 }
 
-/// What the thread of [`run_watch_loop`] does now.
+/// What the replay thread does now.
 #[derive(Default)]
 struct ChangeReplay {
     /// The id of the thread, as a FUSE request names it. `0` before it starts.
@@ -391,10 +393,10 @@ impl ChangeReplay {
     /// Run `replay_call` with `replayed_entry` standing until it ends.
     fn run_with_entry(
         &self,
-        replayed_entry: ReplayedEntry,
+        replayed_entry: Option<ReplayedEntry>,
         replay_call: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        *self.lock_replayed_entry() = Some(replayed_entry);
+        *self.lock_replayed_entry() = replayed_entry;
         let call_result = replay_call();
         *self.lock_replayed_entry() = None;
         call_result
@@ -407,25 +409,157 @@ impl ChangeReplay {
     }
 }
 
+/// A change for the replay thread, and the entry that it makes or removes.
+type ReplayOrder = (SessionMachineChange, Option<ReplayedEntry>);
+
+/// The replay thread of one mounted folder.
+struct ReplayThread {
+    order_sender: mpsc::Sender<ReplayOrder>,
+    result_receiver: mpsc::Receiver<io::Result<()>>,
+    join_handle: std::thread::JoinHandle<()>,
+}
+
+impl ReplayThread {
+    /// Start the replay thread of the folder at `mount_path`.
+    ///
+    /// # Errors
+    /// The error of the thread start.
+    fn start(mount_path: PathBuf, change_replay: Arc<ChangeReplay>) -> io::Result<ReplayThread> {
+        let (order_sender, order_receiver) = mpsc::channel::<ReplayOrder>();
+        let (result_sender, result_receiver) = mpsc::channel();
+        let join_handle = std::thread::Builder::new()
+            .name("koshi-session-folder-replay".to_string())
+            .spawn(move || {
+                let leave_result = leave_shared_descriptors();
+                // SAFETY: gettid has no preconditions. A thread id is above 0.
+                let thread_id = unsafe { libc::gettid() } as u32;
+                change_replay.thread_id.store(thread_id, Ordering::SeqCst);
+                if result_sender.send(leave_result).is_err() {
+                    return;
+                }
+                for (change, replayed_entry) in order_receiver {
+                    let replay_result =
+                        replay_change(&mount_path, &change_replay, &change, replayed_entry);
+                    if result_sender.send(replay_result).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        let replay_thread = ReplayThread {
+            order_sender,
+            result_receiver,
+            join_handle,
+        };
+        replay_thread.wait_for_result()?;
+        Ok(replay_thread)
+    }
+
+    /// Repeat `change` on the mount, and wait for the end of its calls.
+    ///
+    /// # Errors
+    /// The errors of [`replay_change`].
+    fn replay(
+        &self,
+        change: SessionMachineChange,
+        replayed_entry: Option<ReplayedEntry>,
+    ) -> io::Result<()> {
+        self.order_sender
+            .send((change, replayed_entry))
+            .map_err(io::Error::other)?;
+        self.wait_for_result()
+    }
+
+    fn wait_for_result(&self) -> io::Result<()> {
+        self.result_receiver.recv().map_err(io::Error::other)?
+    }
+
+    /// End the thread, and wait for its end.
+    fn join(self) {
+        drop(self.order_sender);
+        let _ = self.join_handle.join();
+    }
+}
+
+/// Give this thread a descriptor table of its own, and close every descriptor
+/// above 2 in it. The other threads keep each descriptor open.
+///
+/// # Errors
+/// The error of the system call or of the read of `/proc/thread-self/fd`.
+fn leave_shared_descriptors() -> io::Result<()> {
+    // SAFETY: the call takes no pointer.
+    check_call(unsafe { libc::unshare(libc::CLONE_FILES) })?;
+    let mut descriptors: Vec<libc::c_int> = Vec::new();
+    for descriptor_entry in fs::read_dir("/proc/thread-self/fd")? {
+        let descriptor_name = descriptor_entry?.file_name();
+        if let Some(Ok(descriptor)) = descriptor_name.to_str().map(str::parse) {
+            descriptors.push(descriptor);
+        }
+    }
+    for descriptor in descriptors {
+        if descriptor > 2 {
+            // SAFETY: the table belongs to this thread alone, and no value of
+            // this thread owns one of its descriptors.
+            unsafe { libc::close(descriptor) };
+        }
+    }
+    Ok(())
+}
+
 /// Repeat each change that `folder` gives on the mount, in their order, until
 /// the folder closes. A change whose calls fail raises no event.
-fn run_watch_loop(
-    folder: &SessionFolder,
-    mount_path: &Path,
-    change_replay: &ChangeReplay,
-    notifier: &Notifier,
-) {
-    // SAFETY: gettid has no preconditions. A thread id is above 0.
-    let thread_id = unsafe { libc::gettid() } as u32;
-    change_replay.thread_id.store(thread_id, Ordering::SeqCst);
+fn run_watch_loop(folder: &SessionFolder, replay_thread: ReplayThread, notifier: &Notifier) {
     while let Some(change) = folder.wait_for_next_change() {
         if let Some(entry_id) = folder.known_entry_id_for_path(&change.path_names) {
             let _ = notifier.inval_inode(INodeNo(entry_id), 0, 0);
         }
-        if let Err(replay_error) = replay_change(folder, mount_path, change_replay, &change) {
+        let replay_result = build_replayed_entry(folder, &change)
+            .and_then(|replayed_entry| replay_thread.replay(change, replayed_entry));
+        if let Err(replay_error) = replay_result {
             tracing::debug!(%replay_error, "a change on the session machine raised no change event");
         }
     }
+    replay_thread.join();
+}
+
+/// The entry that the replay of `change` makes or removes, or `None` for a
+/// change of an entry that stays.
+///
+/// # Errors
+/// An error for a folder with no id, and for a removed entry that gets none.
+fn build_replayed_entry(
+    folder: &SessionFolder,
+    change: &SessionMachineChange,
+) -> io::Result<Option<ReplayedEntry>> {
+    let last_attributes = match &change.change_kind {
+        SessionMachineChangeKind::Created { .. } => None,
+        SessionMachineChangeKind::Removed { last_attributes } => Some(last_attributes),
+        SessionMachineChangeKind::ContentChanged | SessionMachineChangeKind::AttributesChanged => {
+            return Ok(None);
+        }
+    };
+    let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
+    let parent_entry_id = folder
+        .known_entry_id_for_path(folder_path_names)
+        .ok_or_else(|| io::Error::other("the folder of the changed entry has no id"))?;
+    let shown_entry = match last_attributes {
+        None => None,
+        Some(attributes) => {
+            let entry_id = *folder
+                .assign_listed_entry_ids(parent_entry_id, &[entry_name.to_string()])
+                .map_err(io::Error::other)?
+                .first()
+                .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
+            Some(FoundEntry {
+                entry_id,
+                attributes: attributes.clone(),
+            })
+        }
+    };
+    Ok(Some(ReplayedEntry {
+        parent_entry_id,
+        entry_name: entry_name.to_string(),
+        shown_entry,
+    }))
 }
 
 /// Repeat `change` on the mount:
@@ -436,24 +570,21 @@ fn run_watch_loop(
 ///   when the entry is no regular file or does not open for writing.
 /// - New attributes: set the entry to the times it has.
 /// - A removed entry: delete it.
+///
+/// `replayed_entry` is the entry that [`build_replayed_entry`] gives for
+/// `change`. The function opens files on the mount alone: it runs on the replay
+/// thread, which has none of the descriptors of the process.
 fn replay_change(
-    folder: &SessionFolder,
     mount_path: &Path,
     change_replay: &ChangeReplay,
     change: &SessionMachineChange,
+    replayed_entry: Option<ReplayedEntry>,
 ) -> io::Result<()> {
     let (folder_path_names, entry_name) = split_replay_path(&change.path_names);
     let folder_descriptor = open_replay_folder(mount_path, folder_path_names)?;
-    let build_replayed_entry = |shown_entry| -> io::Result<ReplayedEntry> {
-        Ok(ReplayedEntry {
-            parent_entry_id: read_entry_metadata(&folder_descriptor)?.ino(),
-            entry_name: entry_name.to_string(),
-            shown_entry,
-        })
-    };
     match &change.change_kind {
         SessionMachineChangeKind::Created { entry_kind } => {
-            let create_result = change_replay.run_with_entry(build_replayed_entry(None)?, || {
+            let create_result = change_replay.run_with_entry(replayed_entry, || {
                 create_entry(&folder_descriptor, entry_name, *entry_kind)
             });
             if create_result.is_ok() {
@@ -472,16 +603,6 @@ fn replay_change(
             set_present_times(&folder_descriptor, entry_name)
         }
         SessionMachineChangeKind::Removed { last_attributes } => {
-            let mut replayed_entry = build_replayed_entry(None)?;
-            let entry_id = *folder
-                .assign_listed_entry_ids(replayed_entry.parent_entry_id, &[entry_name.to_string()])
-                .map_err(io::Error::other)?
-                .first()
-                .ok_or_else(|| io::Error::other("the removed entry got no id"))?;
-            replayed_entry.shown_entry = Some(FoundEntry {
-                entry_id,
-                attributes: last_attributes.clone(),
-            });
             let is_folder = last_attributes.entry_kind == FileEntryKind::Directory;
             change_replay.run_with_entry(replayed_entry, || {
                 remove_replay_entry(&folder_descriptor, entry_name, is_folder)
@@ -552,10 +673,6 @@ fn set_present_times(folder_descriptor: &OwnedFd, entry_name: &str) -> io::Resul
             libc::AT_SYMLINK_NOFOLLOW,
         )
     })
-}
-
-fn read_entry_metadata(entry_descriptor: &OwnedFd) -> io::Result<fs::Metadata> {
-    fs::File::from(entry_descriptor.try_clone()?).metadata()
 }
 
 /// The names that one open directory answers.
