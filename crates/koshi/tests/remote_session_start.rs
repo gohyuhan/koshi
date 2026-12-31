@@ -263,7 +263,10 @@ fn a_join_of_a_machine_with_no_session_starts_one_on_yes_alone() {
     let desk = Desk::start(TokenScope::HostWide, Duration::ZERO);
     let question = "desk runs no session. Start one? [Y/n] ";
 
-    for refusing_input in ["n\r", "\u{4}"] {
+    // Ctrl+Z ends the input of a Windows console, and Ctrl+D ends it elsewhere.
+    let end_of_input = if cfg!(windows) { "\u{1a}" } else { "\u{4}" };
+
+    for refusing_input in ["n\r", end_of_input] {
         let mut terminal_join = desk.start_terminal(&["join", "--remote", "desk"]);
         terminal_join.wait_for_terminal_text(question);
         terminal_join.type_text(refusing_input);
