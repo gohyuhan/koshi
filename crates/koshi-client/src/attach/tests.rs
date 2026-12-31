@@ -365,13 +365,14 @@ fn build_test_session_row(session_name: &str) -> SessionRow {
         session_name: String::from(session_name),
         server_name_or_address: None,
         owner_user_id: None,
+        started_by: None,
     }
 }
 
 #[test]
 fn no_running_session_leaves_nothing_to_attach_to() {
     let selection_error =
-        parse_session_selection(&[], "").expect_err("an empty listing has no session");
+        parse_session_selection(0, "").expect_err("an empty listing has no session");
     assert_eq!(selection_error.to_string(), "no koshi session is running");
     assert_eq!(
         CliExitCode::from(&selection_error),
@@ -381,7 +382,7 @@ fn no_running_session_leaves_nothing_to_attach_to() {
 
 #[test]
 fn one_row_settles_without_reading_a_line() {
-    let session_rows = vec![build_test_session_row("solo")];
+    let session_rows = [build_test_session_row("solo")];
     assert_eq!(
         select_session_index(&session_rows).expect("one row needs no picking"),
         0
@@ -417,27 +418,28 @@ fn only_a_single_local_row_settles_without_asking() {
 fn a_single_row_still_needs_its_number_typed_when_picking() {
     // `select_session` sends a lone remote row through `parse_session_selection`:
     // an empty line refuses instead of settling on the row.
-    let session_rows = vec![build_test_session_row("solo")];
-    parse_session_selection(&session_rows, "").expect_err("an empty line names no row");
+    let session_rows = [build_test_session_row("solo")];
+    parse_session_selection(session_rows.len(), "").expect_err("an empty line names no row");
     assert_eq!(
-        parse_session_selection(&session_rows, "1").expect("1 is in range"),
+        parse_session_selection(session_rows.len(), "1").expect("1 is in range"),
         0
     );
 }
 
 #[test]
 fn the_typed_number_picks_that_row() {
-    let session_rows = vec![
+    let session_rows = [
         build_test_session_row("a"),
         build_test_session_row("b"),
         build_test_session_row("c"),
     ];
     assert_eq!(
-        parse_session_selection(&session_rows, "2").expect("2 is in range"),
+        parse_session_selection(session_rows.len(), "2").expect("2 is in range"),
         1
     );
     assert_eq!(
-        parse_session_selection(&session_rows, "2\n").expect("the read line keeps its newline"),
+        parse_session_selection(session_rows.len(), "2\n")
+            .expect("the read line keeps its newline"),
         1
     );
 }
@@ -446,27 +448,29 @@ fn the_typed_number_picks_that_row() {
 fn two_rows_carrying_one_session_id_are_told_apart_by_their_place() {
     // Two rows, one session id: the answer is the place, not the id.
     let shared_session_id = SessionId::new();
-    let session_rows = vec![
+    let session_rows = [
         SessionRow {
             session_id: shared_session_id,
             session_name: String::from("web"),
             server_name_or_address: Some(String::from("desk")),
             owner_user_id: None,
+            started_by: None,
         },
         SessionRow {
             session_id: shared_session_id,
             session_name: String::from("web"),
             server_name_or_address: Some(String::from("desk-ip")),
             owner_user_id: None,
+            started_by: None,
         },
     ];
 
     assert_eq!(
-        parse_session_selection(&session_rows, "1").expect("1 is in range"),
+        parse_session_selection(session_rows.len(), "1").expect("1 is in range"),
         0
     );
     assert_eq!(
-        parse_session_selection(&session_rows, "2").expect("2 is in range"),
+        parse_session_selection(session_rows.len(), "2").expect("2 is in range"),
         1,
         "the second row is reachable even though it shares the first row's id"
     );
@@ -474,13 +478,13 @@ fn two_rows_carrying_one_session_id_are_told_apart_by_their_place() {
 
 #[test]
 fn a_line_that_is_not_a_listed_number_is_refused() {
-    let session_rows = vec![
+    let session_rows = [
         build_test_session_row("a"),
         build_test_session_row("b"),
         build_test_session_row("c"),
     ];
     for typed_input in ["0", "4", "x"] {
-        let selection_error = parse_session_selection(&session_rows, typed_input)
+        let selection_error = parse_session_selection(session_rows.len(), typed_input)
             .expect_err("the line names no listed row");
         assert_eq!(
             selection_error.to_string(),
@@ -3309,6 +3313,7 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
         30_000,
         &[],
         false,
+        None,
     )
     .expect("the second dial presents the session's own token");
 
@@ -3365,6 +3370,7 @@ fn a_first_join_whose_connection_ends_after_its_commit_reports_the_lost_connecti
         30_000,
         &[],
         false,
+        None,
     )
     .map(|joined_session| joined_session.attach_answer.client_id)
     .expect_err("the session closes the connection with no answer");
@@ -4161,6 +4167,7 @@ fn a_first_dial_with_a_claim_names_the_client_and_presents_its_token() {
         30_000,
         &[],
         false,
+        None,
     )
     .expect("the session accepts the attach");
 
@@ -15218,8 +15225,8 @@ fn a_session_id_reads_as_an_id_and_every_other_value_as_a_display_name() {
 
 #[test]
 fn a_number_too_large_to_parse_is_refused_like_any_other_line() {
-    let session_rows = vec![build_test_session_row("a")];
-    let selection_error = parse_session_selection(&session_rows, "99999999999999999999999999")
+    let session_rows = [build_test_session_row("a")];
+    let selection_error = parse_session_selection(session_rows.len(), "99999999999999999999999999")
         .expect_err("a number past the end of `usize` names no listed row");
 
     assert_eq!(
@@ -15235,10 +15242,11 @@ fn a_number_too_large_to_parse_is_refused_like_any_other_line() {
 
 #[test]
 fn spaces_around_the_typed_number_still_pick_that_row() {
-    let session_rows = vec![build_test_session_row("a"), build_test_session_row("b")];
+    let session_rows = [build_test_session_row("a"), build_test_session_row("b")];
 
     assert_eq!(
-        parse_session_selection(&session_rows, "  2  \n").expect("the trimmed line names row 2"),
+        parse_session_selection(session_rows.len(), "  2  \n")
+            .expect("the trimmed line names row 2"),
         1
     );
 }
@@ -22051,5 +22059,18 @@ fn a_lost_link_tells_the_forward_worker() {
     assert_eq!(
         forward_job_receiver.try_recv().map(|_| ()),
         Err(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
+fn a_bare_join_with_no_session_names_the_start_of_each_server_that_can_start_one() {
+    assert_eq!(
+        build_no_local_session_error(&[]).to_string(),
+        "no koshi session is running"
+    );
+    assert_eq!(
+        build_no_local_session_error(&["desk".to_string(), "studio".to_string()]).to_string(),
+        "no koshi session is running; to start one on a saved server, run `koshi --remote desk` \
+         or `koshi --remote studio`"
     );
 }

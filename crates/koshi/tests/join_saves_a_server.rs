@@ -167,7 +167,7 @@ fn build_joined_output(server_name: &str) -> KoshiRunOutput {
     KoshiRunOutput {
         standard_output: format!(
             "Saved {server_name}. Run `koshi join --remote {server_name}` to open its \
-             sessions.\n"
+             sessions, or `koshi --headless --remote {server_name}` to start one.\n"
         ),
         standard_error: String::new(),
         exit_code: Some(0),
@@ -805,7 +805,8 @@ fn a_second_machine_of_one_name_gets_a_number_and_a_line_says_so() {
     assert_eq!(
         join_output.standard_output,
         "Another saved server is named desk, so this one is desk-2.\n\
-         Saved desk-2. Run `koshi join --remote desk-2` to open its sessions.\n"
+         Saved desk-2. Run `koshi join --remote desk-2` to open its sessions, or `koshi \
+         --headless --remote desk-2` to start one.\n"
     );
     let saved_servers = load_saved_servers(joining_home.path());
     assert_eq!(saved_servers.len(), 2);
@@ -871,7 +872,7 @@ fn records_of_one_machine_become_one_and_a_line_names_each_of_them() {
         join_output.standard_output,
         format!(
             "{MERGING_LINES}Saved desk-tailnet. Run `koshi join --remote desk-tailnet` to open \
-             its sessions.\n"
+             its sessions, or `koshi --headless --remote desk-tailnet` to start one.\n"
         )
     );
     assert_eq!(
@@ -1004,16 +1005,23 @@ fn a_code_pasted_in_a_terminal_in_two_parts_is_not_shown_and_opens_the_session()
 }
 
 #[test]
-fn a_join_in_a_terminal_of_a_machine_with_no_session_ends_well_and_says_what_to_run() {
-    let (_serving_machine, invite_code) = ServingMachine::start_with_invite();
+fn a_join_of_a_machine_with_no_session_asks_to_start_one_and_no_starts_none() {
+    let (serving_machine, invite_code) = ServingMachine::start_with_invite();
     let joining_home = build_short_test_directory();
 
     let mut terminal_join = start_terminal_join(joining_home.path());
     terminal_join.type_text(&format!("{}\r", format_code(&invite_code)));
     terminal_join.wait_for_terminal_text("Saved desk. Opening its sessions.");
-    terminal_join.wait_for_terminal_text("desk runs no session; run `koshi` on desk to start one,");
+    terminal_join.wait_for_terminal_text("desk runs no session. Start one? [Y/n] ");
+    terminal_join.type_text("n\r");
 
     assert_eq!(terminal_join.wait_for_exit().code(), Some(0));
+    let runtime_directory =
+        resolve_runtime_directory_under_home(serving_machine.home_directory.path());
+    assert_eq!(
+        koshi_link::ipc_client::list_advertised_sessions(&runtime_directory),
+        Ok(Vec::new())
+    );
     assert_eq!(
         load_saved_server(joining_home.path())
             .server_name

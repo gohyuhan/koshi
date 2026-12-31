@@ -128,10 +128,12 @@ fn build_empty_session_overview() -> SessionOverview {
             created_at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 
@@ -205,6 +207,7 @@ fn build_populated_test_session_overview() -> SessionOverview {
             created_at: event_timestamp,
             attached_client_ids: vec![client_id],
             pane_count: 1,
+            started_by: None,
         },
         tabs: vec![TabDiscovery {
             tab_id,
@@ -251,6 +254,7 @@ fn build_populated_test_session_overview() -> SessionOverview {
             pane_area: None,
             terminal_focus: TerminalFocus::Unreported,
         }],
+        session_start: None,
     }
 }
 
@@ -867,7 +871,8 @@ fn the_overview_wire_shape_belongs_to_this_protocol_version() {
                 "session_name": "quiet-lake",
                 "created_at": { "secs_since_epoch": 1_700_000_000, "nanos_since_epoch": 0 },
                 "attached_client_ids": ["00000000-0000-0000-0000-000000000001"],
-                "pane_count": 1
+                "pane_count": 1,
+                "started_by": null
             },
             "tabs": [{
                 "tab_id": "00000000-0000-0000-0000-000000000001",
@@ -910,7 +915,8 @@ fn the_overview_wire_shape_belongs_to_this_protocol_version() {
                 "origin": { "Local": { "is_same_user": true } },
                 "pane_area": null,
                 "terminal_focus": "Unreported"
-            }]
+            }],
+            "session_start": null
         })
     );
 }

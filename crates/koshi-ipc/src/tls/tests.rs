@@ -718,6 +718,7 @@ fn build_remote_session_row() -> RemoteSessionRow {
     RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     }
 }
 

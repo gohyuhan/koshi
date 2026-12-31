@@ -364,6 +364,7 @@ Full config reference: [config-docs/](config-docs/README.md). Ready-made themes:
 | `koshi --profile <NAME>` | Start with `profile/<NAME>.kdl` |
 | `koshi --headless` | Start a session with nothing attached, print its id, and return to the shell |
 | `koshi --headless --allow-other-users` | The same, and let this machine's other users reach the session (macOS and Linux) |
+| `koshi --remote <SERVER>` | Start a session on a saved server and open it; with `--headless`, start it and print its id |
 
 ### Sessions and discovery
 

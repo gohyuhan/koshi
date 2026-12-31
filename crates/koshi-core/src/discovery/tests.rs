@@ -21,6 +21,7 @@ fn build_session_discovery(created_at: SystemTime) -> SessionDiscovery {
         created_at,
         attached_client_ids: Vec::new(),
         pane_count: 0,
+        started_by: None,
     }
 }
 
@@ -351,6 +352,7 @@ fn session_overview_round_trips_through_json() {
         clients: vec![build_client_discovery(ClientOrigin::Local {
             is_same_user: false,
         })],
+        session_start: None,
     };
 
     let session_overview_json = serde_json::to_string(&session_overview).expect("serializes");
@@ -367,6 +369,7 @@ fn an_empty_session_overview_round_trips_through_json() {
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     };
 
     let session_overview_json = serde_json::to_string(&session_overview).expect("serializes");

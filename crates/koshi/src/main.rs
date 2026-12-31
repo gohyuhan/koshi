@@ -1,5 +1,6 @@
 //! The `koshi` binary entrypoint.
 
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
@@ -28,6 +29,7 @@ use koshi_config::conflict::KeymapVerdict;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::command::{CliExitCode, Command, CommandResult, DetachArgs};
 use koshi_core::command_target::{DetachTarget, SessionRequest, TabReference};
+use koshi_daemon::login_environment;
 use koshi_daemon::pty_supervisor;
 use koshi_daemon::router;
 use koshi_daemon::session_server::{self, ResumeSupport};
@@ -119,6 +121,14 @@ fn parse_cli_arguments() -> Cli {
 /// the only running session. `--remote` names another machine and picks the
 /// target from that machine's sessions instead, by the same rules.
 fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
+    // Read by the router from a login shell: nothing else runs first.
+    if let Some(CliCommand::PrintEnvironment) = &cli.command {
+        return login_environment::write_environment(&mut io::stdout().lock(), std::env::vars_os())
+            .map_err(|write_error| CliError::Runtime {
+                detail: format!("the environment could not be written: {write_error}"),
+            });
+    }
+
     // `koshi.kdl` is read here once for every command. A service command
     // migrates the config files first, and its `koshi.kdl` and the profile a
     // seeded session opens come from the text that migration read or wrote. A
@@ -146,20 +156,20 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     config::apply_beta_gate(loaded_app_config.find_app_config_layer().cloned());
 
     // `--remote` runs with every command [`CliCommand::can_run_on_server`]
-    // accepts. Every other verb, `--headless`, and a bare
-    // `koshi --remote <server>` are refused.
+    // accepts, and with no command, which starts a session on that machine.
+    // Every other verb is refused.
     if cli.remote_server_reference.is_some()
         && !cli
             .command
             .as_ref()
-            .is_some_and(CliCommand::can_run_on_server)
+            .is_none_or(CliCommand::can_run_on_server)
     {
         let detail = if matches!(cli.command, Some(CliCommand::Doctor { .. })) {
             "`koshi doctor` checks the machine it runs on; to check another machine, run it there"
         } else {
             "--remote works with `join`, the `list-*` commands, `inspect`, `detach`, \
-             `kill-session`, `server-version`, `download`, `upload`, `forward`, and the action \
-             verbs, such as `koshi join --remote <server>`"
+             `kill-session`, `server-version`, `download`, `upload`, `forward`, the action \
+             verbs, and alone to start a session, such as `koshi --remote <server>`"
         };
         return Err(CliError::InvalidArgs {
             detail: detail.to_string(),
@@ -184,6 +194,15 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                 ),
             });
         }
+    }
+
+    // Only the server decides which accounts of it reach a session.
+    if cli.remote_server_reference.is_some() && cli.should_allow_other_users {
+        return Err(CliError::InvalidArgs {
+            detail: "--allow-other-users does not work with --remote: only the other machine \
+                     decides which of its accounts reach a session"
+                .to_string(),
+        });
     }
 
     // `--allow-other-users` is refused on Windows, where only the user who
@@ -429,8 +448,15 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         resume_state_path,
         supervisor_token,
         supervisor_pid,
+        should_read_start_details,
     }) = &cli.command
     {
+        let start_details = should_read_start_details
+            .then(session_server::read_start_details)
+            .transpose()
+            .map_err(|read_error| CliError::Runtime {
+                detail: format!("the start details could not be read: {read_error}"),
+            })?;
         // This process becomes one session's server: the router started it
         // and gave it the identity to seed the session under, or the image it
         // replaces started it and gave it the state to come up from.
@@ -450,6 +476,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             supervisor_token.as_ref(),
             *supervisor_pid,
             config_migration_error.as_ref(),
+            start_details,
         )
         .map_err(|runtime_error| {
             tracing::error!(%runtime_error, "the session server ends");
@@ -604,6 +631,19 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         };
         print!("{}", output::render_session_end_report(&session_end_report));
         return Ok(());
+    }
+
+    // `koshi --remote <server>`, with `--headless` or without, starts a session
+    // on that machine.
+    if cli.command.is_none() {
+        if let Some(server_reference) = &cli.remote_server_reference {
+            return join::run_start_with_remote(
+                server_reference,
+                cli.profile_name.as_deref(),
+                cli.is_headless,
+                loaded_app_config,
+            );
+        }
     }
 
     if cli.is_headless {
@@ -924,11 +964,7 @@ fn run_discovery(
             .session_rows
             .into_iter()
             .map(|remote_session_row| {
-                SessionRow::from_session(
-                    remote_session_row.session_id,
-                    &remote_session_row.session_name,
-                    Some(server_label.clone()),
-                )
+                SessionRow::from_remote_row(&remote_session_row, server_label.clone())
             })
             .collect();
         print!("{}", output::render_sessions(&session_rows, *output_format));
@@ -978,13 +1014,10 @@ fn run_discovery(
             let mut session_rows = discovery::build_session_rows(&discovered_sessions);
             session_rows.extend(
                 remote_client::list_saved_server_session_rows()
+                    .session_rows
                     .into_iter()
                     .map(|(server_label, remote_session_row)| {
-                        SessionRow::from_session(
-                            remote_session_row.session_id,
-                            &remote_session_row.session_name,
-                            Some(server_label),
-                        )
+                        SessionRow::from_remote_row(&remote_session_row, server_label)
                     }),
             );
             output::render_sessions(&session_rows, *output_format)

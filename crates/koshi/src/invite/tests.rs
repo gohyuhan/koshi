@@ -615,12 +615,13 @@ fn a_router_that_refuses_the_invite_is_quoted_and_no_code_is_made() {
 #[test]
 fn the_lines_around_a_code_name_the_machine_the_session_and_the_end_of_the_access() {
     assert_eq!(
-        output::render_invite_warning(Some("desk")),
-        "Anyone with this code can run anything you can on desk.\n"
+        output::render_invite_warning(Some("desk"), None),
+        "Anyone with this code can run anything you can on desk, also when no session runs there.\n"
     );
     assert_eq!(
-        output::render_invite_warning(None),
-        "Anyone with this code can run anything you can on this machine.\n"
+        output::render_invite_warning(None, None),
+        "Anyone with this code can run anything you can on this machine, also when no session runs \
+         there.\n"
     );
     assert_eq!(
         output::render_invite_steps(None, Expiry::Never),
@@ -805,7 +806,7 @@ fn the_lines_of_a_tailscale_invite_name_the_device_the_command_and_the_access() 
             Expiry::After(Duration::from_secs(86_400)),
         ),
         "This invite is for laptop, a device of bob@example.com. It can run anything you can on \
-         desk.\n\
+         desk, also when no session runs there.\n\
          On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with \
          `koshi invite --cancel`.\n\
          The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi \

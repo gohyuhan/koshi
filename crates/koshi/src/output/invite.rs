@@ -10,13 +10,28 @@ use crate::cli::{format_duration_argument, Expiry};
 use koshi_core::command_target::SessionReference;
 
 /// The line above the code: what its holder can do on the machine named
-/// `host_name`, or on `this machine` for `None`.
+/// `host_name`, or on `this machine` for `None`. An invite for the whole
+/// machine, with no `session_reference`, adds `, also when no session runs
+/// there`.
 #[must_use]
-pub fn render_invite_warning(host_name: Option<&str>) -> String {
+pub fn render_invite_warning(
+    host_name: Option<&str>,
+    session_reference: Option<&SessionReference>,
+) -> String {
     format!(
-        "Anyone with this code can run anything you can on {}.\n",
-        host_name.unwrap_or("this machine")
+        "Anyone with this code can run anything you can on {}{}.\n",
+        host_name.unwrap_or("this machine"),
+        format_reach_note(session_reference)
     )
+}
+
+/// What an invite adds to its reach line: nothing for one session, and that the
+/// holder can also start a session for the whole machine.
+fn format_reach_note(session_reference: Option<&SessionReference>) -> &'static str {
+    match session_reference {
+        Some(_) => "",
+        None => ", also when no session runs there",
+    }
 }
 
 /// The lines below the code: what to do with it, how long it works, which
@@ -53,7 +68,7 @@ pub fn render_invite_steps(
 /// and [`Expiry::After`] 24 hours render:
 ///
 /// ```text
-/// This invite is for laptop, a device of bob@example.com. It can run anything you can on desk.
+/// This invite is for laptop, a device of bob@example.com. It can run anything you can on desk, also when no session runs there.
 /// On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with `koshi invite --cancel`.
 /// The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
 /// For a device of your own, add `--expires never`: its access then has no end.
@@ -83,9 +98,10 @@ pub fn render_tailscale_invite(
     };
     format!(
         "This invite is for {device_name}{owner_note}. It can run anything you can on \
-         {machine_name}.\n\
+         {machine_name}{}.\n\
          On {device_name}, run `koshi join --remote {server_reference}` within {} minutes. Cancel \
          the invite with `koshi invite --cancel`.\n{}",
+        format_reach_note(session_reference),
         INVITE_LIFETIME_DURATION.as_secs() / 60,
         render_access_lines(session_reference, grant_expiry)
     )

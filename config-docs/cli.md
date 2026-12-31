@@ -14,6 +14,8 @@ from standard input.
 | `koshi` | Open one session, tab, and shell pane |
 | `koshi --profile <NAME>` | Open `profile/<NAME>.kdl` |
 | `koshi --headless` | Open a session with no terminal attached, print its id, and return to the shell |
+| `koshi --remote <SERVER>` | Start a session on a saved server and open it |
+| `koshi --headless --remote <SERVER>` | Start a session on a saved server, attach nothing, and print its id |
 | `koshi --headless --allow-other-users` | Open that session so the other users of this machine may reach it (macOS and Linux only) |
 | `koshi update` | Check for and install the latest release |
 | `koshi restart-servers` | Restart the router and every running session into the koshi program on disk; every pane keeps running |
@@ -414,6 +416,65 @@ the other users of this machine for its whole life, whatever `koshi.kdl` says.
 It works on macOS and Linux only. On Windows koshi refuses it with exit code 2
 and `koshi: invalid arguments: --allow-other-users works on macOS and Linux
 only; on Windows only you reach your sessions`, and starts no session.
+`--allow-other-users` with `--remote` is refused with exit code 2.
+
+### Starting a session on another machine
+
+A device whose invite reaches every session starts a session on the server, also
+when no session runs there. The server needs no terminal and no person.
+
+```text
+koshi --remote desk                      # start a session on desk and open it
+koshi --headless --remote desk           # print [SESSION ID]: session-<uuid>
+koshi --remote desk --profile web        # open desk's profile/web.kdl
+```
+
+`desk` is found as `koshi join --remote desk` finds it. `koshi --remote desk`
+needs a terminal. Without one, it sends nothing and names
+`koshi --headless --remote desk`. `--profile` reads the profile of the server,
+with the name rule and the fallback of a session started there.
+
+The session starts in the home folder of the account that runs the server. If
+that folder cannot be opened, the start is refused and names the folder.
+
+On macOS and Linux, the session has the environment of a login of that account.
+koshi runs the account's login shell once for each start and waits 5 seconds at
+most. If the shell gives no environment, the session has the environment of the
+server's router, and a notification in the session names the shell. On Windows
+the session reads the environment from the registry. No variable of your machine
+goes to the server. Example: `SSH_AUTH_SOCK` comes from the server's login shell
+alone.
+
+`koshi join --remote desk` and `koshi join --invite` start a session in two
+cases:
+
+- `desk` runs no session. The command asks `desk runs no session. Start one?
+  [Y/n]`. Enter means yes. `n` and the end of input start nothing. Without a
+  terminal, it asks nothing and names `koshi --headless --remote desk`.
+- You pick the last row, `new session on desk`, of the numbered list. The list
+  shows when `desk` runs two sessions or more. With one session, the command
+  opens it.
+
+A join that names a session starts nothing. If a session of `desk` does not
+answer, the command does not say that `desk` runs none, and does not ask. A bare
+`koshi join` that finds no session names `koshi --remote <server>` for each
+server that answered.
+
+If the connection drops before the answer, koshi connects again and sends the
+same start. The server starts one session for it. If the server stays away, the
+command exits 4, says that the session can have started, and names
+`koshi join --remote desk`. A session that started and ended before the second
+try is started again.
+
+The start continues when the connection drops. A session that is ready stays
+when the invite is revoked or ends. A revoke ends a start that is not ready. A
+device whose invite reaches one session gets `this machine can open one session
+on desk and cannot start one`.
+
+The `started_by` column of `koshi list-sessions` and `koshi inspect session`
+names the device that started a session from another machine. It is `-` for a
+session started on that machine. Devices with a one-session invite, and other
+users of the machine, see `-`.
 
 ## Configuration
 
@@ -665,7 +726,8 @@ pane-…  top    -      -         floating-pane-01a…  session-…  work       
 `owner` column names the user id of another user whose folder of the shared
 directory advertises the session, such as `1001`, and `-` for every other
 session. `--format json` carries the same value as `owner_user_id`, and `null`
-for every other session. A bare
+for every other session. Its `started_by` column names the device that started
+the session from another machine, and `-` for every other session. A bare
 `koshi list-sessions` sweeps every saved server and appends what answered;
 `koshi list-sessions --remote <server>` lists that one server's sessions alone.
 A server whose connection failed, and a server that did not answer in time,
@@ -1268,7 +1330,7 @@ Example: `desk` holds the sessions, and `laptop` connects to it.
 
 ```text
 koshi invite
-Anyone with this code can run anything you can on desk.
+Anyone with this code can run anything you can on desk, also when no session runs there.
 koshi-invite/1:Pw3…
 On the other machine, run `koshi join --invite` and paste this code.
 It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
@@ -1339,7 +1401,7 @@ for one device by its name. Nobody copies a code:
 
 ```text
 koshi invite --tailscale laptop
-This invite is for laptop, a device of bob@example.com. It can run anything you can on desk.
+This invite is for laptop, a device of bob@example.com. It can run anything you can on desk, also when no session runs there.
 On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with `koshi invite --cancel`.
 The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
 For a device of your own, add `--expires never`: its access then has no end.
@@ -1939,8 +2001,9 @@ A machine that runs koshi 0.3.0 or 0.4.0 cannot read what this koshi answers, an
 refuses the saved secret in its own words. A new secret does not help. Update koshi
 on that machine.
 
-`--remote` never creates a session. These commands take it:
+These commands take `--remote`:
 
+- bare `koshi` and `koshi --headless`, which start a session;
 - `join`, `download`, `upload` and `forward`;
 - the listings `list-sessions`, `list-tabs`, `list-panes`, `list-clients` and
   `inspect`;
@@ -1948,11 +2011,10 @@ on that machine.
 - the action verbs: the verbs that open, close, resize, focus, and type into
   panes and tabs, and the lock verbs.
 
-Bare `koshi --remote work` names nothing to run, and every other verb, such as
-`koshi invite --remote work`, is refused:
+Every other verb, such as `koshi invite --remote work`, is refused:
 
 ```text
-koshi: invalid arguments: --remote works with `join`, the `list-*` commands, `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, `forward`, and the action verbs, such as `koshi join --remote <server>`
+koshi: invalid arguments: --remote works with `join`, the `list-*` commands, `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, `forward`, the action verbs, and alone to start a session, such as `koshi --remote <server>`
 ```
 
 `koshi doctor` checks the machine it runs on, and the refusal says so:
@@ -2337,8 +2399,7 @@ Both `--remote` verbs need a token that reaches every session of the server.
 A token for one session is refused:
 `this token reaches one session; koshi download --remote needs a token for
 the whole machine`. A server that runs no session is refused with exit code 3:
-`` desk runs no session; run `koshi` on desk to start one, then `koshi join
---remote desk` here to open it ``.
+`` desk runs no session; `koshi --remote desk` starts one ``.
 
 If the connection drops, the verb prints `koshi download: the connection to
 the session ended; dialing again` on standard error, and connects again in the

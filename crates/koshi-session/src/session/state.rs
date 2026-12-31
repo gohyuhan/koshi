@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
 
+use koshi_core::session_start::SessionStartRecord;
 use koshi_core::{
     attention::{Attention, HeldPane},
     constant::{
@@ -839,6 +840,9 @@ pub struct Session {
     /// one the session started at. While no client is attached, a new pane is
     /// sized against it. `80x22` until the session's first pane sets it.
     pub last_pane_area: Size,
+    /// The start of this session from another machine, or `None` for a
+    /// session started on this machine. The resume file carries it.
+    pub session_start: Option<SessionStartRecord>,
     /// The session's notification queue, owned by
     /// [`NotificationQueueOwner::Session`] naming `session_id`. Every client
     /// attached to the session shows its entries. The resume file carries it,
@@ -885,6 +889,7 @@ impl Session {
             should_start_locked: false,
             starting_tab_id: None,
             last_pane_area: DEFAULT_LAST_PANE_AREA,
+            session_start: None,
             notification_queue: NotificationQueue::from_owner(NotificationQueueOwner::Session(
                 session_id,
             )),

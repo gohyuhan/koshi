@@ -371,6 +371,7 @@ fn a_session_picked_from_a_bare_join_is_dialled_with_the_secret_its_server_holds
             build_listing_answer_frames(vec![RemoteSessionRow {
                 session_id,
                 session_name: "quiet-lake".to_string(),
+                started_by: None,
             }]),
             vec![
                 RemoteServerFrame::Welcome {

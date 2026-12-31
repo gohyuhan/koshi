@@ -4384,3 +4384,44 @@ fn removing_session_tools_drops_the_viewer_folder_and_the_legacy_link() {
     assert!(std::fs::symlink_metadata(&viewer_directory).is_err());
     assert!(std::fs::symlink_metadata(&legacy_directory).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn start_details_give_the_session_its_start_and_name_a_login_shell_that_gave_no_environment() {
+    let (mut session_server, _, _) = build_test_server();
+    seed_test_session(&mut session_server);
+    let session_id = *session_server
+        .list_sessions()
+        .keys()
+        .next()
+        .expect("the session is seeded");
+    let session_start = koshi_core::session_start::SessionStartRecord {
+        session_start_id: koshi_ipc::remote_wire::generate_session_start_id(),
+        granted_identity: "ada".to_string(),
+        grant_token_hash: "a".repeat(64),
+    };
+
+    apply_start_details(
+        &mut session_server,
+        session_id,
+        SessionServerStartDetails {
+            session_start: Some(session_start.clone()),
+            unread_login_shell: Some("/bin/zsh".to_string()),
+        },
+    );
+
+    assert_eq!(
+        session_server.list_sessions()[&session_id].session_start,
+        Some(session_start)
+    );
+    assert_eq!(
+        list_session_notifications(&session_server, session_id),
+        [(
+            NotificationSeverity::Warning,
+            "the login shell /bin/zsh gave no environment within 5 seconds, so this session has \
+             the environment of the router"
+                .to_string(),
+            1
+        )]
+    );
+}

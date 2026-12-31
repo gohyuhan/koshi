@@ -84,7 +84,8 @@ fn a_remote_flag_after_an_invite_is_refused_before_anything_is_asked() {
             stderr.trim_end(),
             "koshi: invalid arguments: --remote works with `join`, the `list-*` commands, \
              `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, \
-             `forward`, and the action verbs, such as `koshi join --remote <server>`",
+             `forward`, the action verbs, and alone to start a session, such as `koshi --remote \
+             <server>`",
             "the refusal names what to type instead"
         );
         assert!(

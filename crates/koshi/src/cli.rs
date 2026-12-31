@@ -58,7 +58,7 @@ use koshi_link::error::CliError;
 )]
 pub struct Cli {
     /// Create a session, print its id, and return to the shell with nothing
-    /// attached.
+    /// attached. With `--remote`, create it on that machine.
     #[arg(long = "headless")]
     pub is_headless: bool,
 
@@ -69,12 +69,14 @@ pub struct Cli {
     pub should_allow_other_users: bool,
 
     /// Launch with a named profile: read `profile/<name>.kdl` from the config
-    /// directory and open its tabs and panes instead of a single shell.
+    /// directory and open its tabs and panes instead of a single shell. With
+    /// `--remote`, the profile is read on that machine.
     #[arg(long = "profile", value_name = "NAME")]
     pub profile_name: Option<String>,
 
     /// Run this invocation against the machine SERVER names — the name it was
-    /// saved under, or the `host:port` it listens on — instead of this one.
+    /// saved under, or the `host:port` it listens on — instead of this one. With
+    /// no command, start a session there.
     #[arg(
         long = "remote",
         global = true,
@@ -1197,6 +1199,10 @@ pub enum CliCommand {
         /// resume run.
         #[arg(long, value_name = "PID")]
         supervisor_pid: Option<u32>,
+        /// Read one line of start details from standard input before the
+        /// session starts.
+        #[arg(long = "start-details-stdin")]
+        should_read_start_details: bool,
     },
     /// Run the process holding one session's panes.
     #[command(hide = true)]
@@ -1215,6 +1221,11 @@ pub enum CliCommand {
     /// Print which resume-file formats this build takes back, as one JSON line.
     #[command(hide = true)]
     ResumeSupport,
+    /// Write this process's environment to standard output between two marker
+    /// entries. A login shell runs it for a session that another machine
+    /// starts.
+    #[command(hide = true)]
+    PrintEnvironment,
 }
 
 /// Local config operations.
@@ -1607,7 +1618,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => false,
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => false,
         }
     }
 
@@ -1636,7 +1648,7 @@ impl CliCommand {
     /// dumps), `update`,
     /// `restart-servers`, `version`, `server-version`, `invite`, `remote`, and the
     /// hidden `serve-router`, `start-router`, `serve-session`,
-    /// `serve-pty-supervisor` and `resume-support`.
+    /// `serve-pty-supervisor`, `resume-support` and `print-environment`.
     #[must_use]
     pub fn build_action_command(
         &self,
@@ -2024,7 +2036,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => return None,
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => return None,
         };
         let action_reference = ActionReference::from_core_action_name(action_name)
             .expect("CLI action names are constants satisfying the action-name grammar");
@@ -2280,7 +2293,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => &[],
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => &[],
         }
     }
 

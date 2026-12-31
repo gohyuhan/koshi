@@ -136,10 +136,12 @@ fn list_sessions_lists_each_session_a_saved_server_answers_with_beside_its_name(
         RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: "quiet-lake".to_string(),
+            started_by: None,
         },
         RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: "bright-fern".to_string(),
+            started_by: None,
         },
     ];
     let (answering_server_address, answering_server_certificate_fingerprint) =
@@ -187,6 +189,7 @@ fn list_sessions_reaches_a_saved_server_at_its_second_address_and_starts_there_n
     let remote_session_row = RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     };
     let (answering_server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
         RemoteServerFrame::Welcome {
@@ -294,6 +297,7 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
     let remote_session_row = RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     };
     let (answering_server_address, answering_server_certificate_fingerprint) =
         spawn_stand_in_remote_server(vec![

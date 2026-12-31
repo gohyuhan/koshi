@@ -34,6 +34,7 @@ use koshi_ipc::endpoint::{
     EndpointFile,
 };
 use koshi_ipc::error::IpcError;
+use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::validate::reclaim_stale_socket;
 
 use crate::error::CliError;
@@ -55,11 +56,14 @@ pub struct SessionRow {
     /// this session, for a session another local user started. `None` for a
     /// session of this user's and for a session on a saved server.
     pub owner_user_id: Option<u32>,
+    /// The name of the grant that started the session from another machine.
+    /// `None` for every other session, and for a row whose caller is not told.
+    pub started_by: Option<String>,
 }
 
 impl SessionRow {
-    /// One row for `session_id`, naming `server_name_or_address` and no owner,
-    /// with `session_name` filtered by [`sanitize_reported_text`].
+    /// One row for `session_id`, naming `server_name_or_address`, no owner and
+    /// no `started_by`, with `session_name` filtered by [`sanitize_reported_text`].
     ///
     /// `SessionRow::from_session(id, "web\u{7f}srv", None).session_name` is
     /// `"websrv"`.
@@ -74,6 +78,28 @@ impl SessionRow {
             session_name: sanitize_reported_text(session_name),
             server_name_or_address,
             owner_user_id: None,
+            started_by: None,
+        }
+    }
+
+    /// The row of `remote_session_row`, a session on the saved server
+    /// `server_name_or_address`, with its texts filtered by
+    /// [`sanitize_reported_text`].
+    #[must_use]
+    pub fn from_remote_row(
+        remote_session_row: &RemoteSessionRow,
+        server_name_or_address: String,
+    ) -> Self {
+        SessionRow {
+            started_by: remote_session_row
+                .started_by
+                .as_deref()
+                .map(sanitize_reported_text),
+            ..SessionRow::from_session(
+                remote_session_row.session_id,
+                &remote_session_row.session_name,
+                Some(server_name_or_address),
+            )
         }
     }
 }
@@ -852,6 +878,7 @@ pub fn build_session_rows(discovered_sessions: &Discovered) -> Vec<SessionRow> {
             let session_id = session_overview.session.session_id;
             SessionRow {
                 owner_user_id: discovered_sessions.find_owner_user_id(session_id),
+                started_by: session_overview.session.started_by.clone(),
                 ..SessionRow::from_session(session_id, &session_overview.session.session_name, None)
             }
         })
@@ -965,6 +992,11 @@ pub fn build_client_rows(session_overviews: &[SessionOverview]) -> Vec<ClientRow
 pub fn filter_session_overview_text(session_overview: &mut SessionOverview) {
     session_overview.session.session_name =
         sanitize_reported_text(&session_overview.session.session_name);
+    session_overview.session.started_by = session_overview
+        .session
+        .started_by
+        .as_deref()
+        .map(sanitize_reported_text);
     for tab_discovery in &mut session_overview.tabs {
         tab_discovery.tab_name = sanitize_reported_text(&tab_discovery.tab_name);
     }

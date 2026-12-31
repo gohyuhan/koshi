@@ -62,6 +62,7 @@ fn build_test_session_discovery() -> SessionDiscovery {
         created_at: build_fixed_test_time(),
         attached_client_ids: vec![ClientId::from_uuid(build_fixed_test_uuid())],
         pane_count: 3,
+        started_by: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn build_test_session_row() -> SessionRow {
         session_name: "quiet-lake".to_string(),
         server_name_or_address: None,
         owner_user_id: None,
+        started_by: None,
     }
 }
 
@@ -174,7 +176,8 @@ fn session_json_schema_is_stable() {
   "attached_client_ids": [
     "client-00000000-0000-0000-0000-000000000001"
   ],
-  "pane_count": 3
+  "pane_count": 3,
+  "started_by": null
 }
 "#;
     assert_eq!(
@@ -190,7 +193,8 @@ fn session_list_json_is_an_array_of_id_name_server_and_owner() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": null,
-    "owner_user_id": null
+    "owner_user_id": null,
+    "started_by": null
   }
 ]
 "#;
@@ -209,7 +213,8 @@ fn session_list_json_names_the_server_of_a_remote_row() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": "desk",
-    "owner_user_id": null
+    "owner_user_id": null,
+    "started_by": null
   }
 ]
 "#;
@@ -228,7 +233,8 @@ fn session_list_json_names_the_owner_of_another_users_session() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": null,
-    "owner_user_id": 1001
+    "owner_user_id": 1001,
+    "started_by": null
   }
 ]
 "#;
@@ -566,10 +572,10 @@ fn session_table_marks_where_each_session_runs_and_whose_it_is() {
     let mut foreign_session_row = build_test_session_row();
     foreign_session_row.owner_user_id = Some(1001);
     let expected_text = "\
-id                                            name        server  owner
-session-00000000-0000-0000-0000-000000000001  quiet-lake  local   -
-session-00000000-0000-0000-0000-000000000001  quiet-lake  desk    -
-session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001
+id                                            name        server  owner  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  local   -      -
+session-00000000-0000-0000-0000-000000000001  quiet-lake  desk    -      -
+session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001   -
 ";
     assert_eq!(
         render_sessions(
@@ -588,7 +594,7 @@ session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001
 fn empty_list_table_is_just_the_header() {
     assert_eq!(
         render_sessions(&[], OutputFormat::Table),
-        "id  name  server  owner\n"
+        "id  name  server  owner  started_by\n"
     );
 }
 
@@ -1927,6 +1933,7 @@ name: quiet-lake
 created_at: 1970-01-01T00:20:34Z
 clients: 1
 panes: 3
+started_by: -
 ";
     assert_eq!(
         render_session(&build_test_session_discovery(), OutputFormat::Table),
@@ -2014,6 +2021,7 @@ fn build_test_session_overview() -> SessionOverview {
         tabs: vec![build_test_tab_discovery()],
         panes: vec![build_test_pane_discovery()],
         clients: vec![build_test_client_discovery()],
+        session_start: None,
     }
 }
 
@@ -2118,8 +2126,8 @@ fn dump_state_table_prints_one_named_table_per_record_kind() {
     // Each section is its own table, and a blank line closes it.
     let expected_text = "\
 sessions
-id                                            name        created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3
+id                                            name        created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
@@ -2144,7 +2152,7 @@ client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-0000
 fn dump_state_table_with_no_sessions_prints_four_empty_tables() {
     let expected_text = "\
 sessions
-id  name  created_at  clients  panes
+id  name  created_at  clients  panes  started_by
 
 tabs
 id  session  name  index  active_pane  panes
@@ -2172,8 +2180,8 @@ fn dump_state_table_prints_a_hidden_argument_as_it_was_given() {
     assert_eq!(
         render_dump_state(&[hidden_session_overview], OutputFormat::Table),
         r#"sessions
-id                                            name        created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3
+id                                            name        created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
@@ -2207,9 +2215,9 @@ fn dump_state_table_spans_every_session_given() {
             OutputFormat::Table,
         ),
         r#"sessions
-id                                            name             created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake       1970-01-01T00:20:34Z  1        3
-session-00000000-0000-0000-0000-000000000001  wandering-heron  1970-01-01T00:20:34Z  1        3
+id                                            name             created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake       1970-01-01T00:20:34Z  1        3      -
+session-00000000-0000-0000-0000-000000000001  wandering-heron  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
@@ -2244,7 +2252,8 @@ fn dump_state_json_is_an_array_of_whole_overviews() {
                 "session_name": "quiet-lake",
                 "created_at": "1970-01-01T00:20:34Z",
                 "attached_client_ids": ["client-00000000-0000-0000-0000-000000000001"],
-                "pane_count": 3
+                "pane_count": 3,
+              "started_by": null
             },
             "tabs": [{
                 "tab_id": "tab-00000000-0000-0000-0000-000000000001",

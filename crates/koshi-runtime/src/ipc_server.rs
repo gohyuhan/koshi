@@ -78,6 +78,7 @@ use koshi_core::constant::{
     compute_heartbeat_interval, HIGHEST_MAX_FRAMES_PER_SECOND, LOWEST_MAX_FRAMES_PER_SECOND,
     MAX_VIEWPORT_CELL_COUNT, MIN_LINK_TIMEOUT_MS,
 };
+use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::{ClientId, SessionId};
 use koshi_ipc::endpoint::{
     compute_socket_address, delete_socket_file, EndpointFile, ServerProgramFile,
@@ -1008,6 +1009,27 @@ fn run_accept_loop(
     );
 }
 
+/// Clear what a caller of `client_origin` does not see of the start of the
+/// session in `session_overview`. A program of the account that runs the
+/// session keeps both fields. A device whose grant reaches the whole machine
+/// keeps `started_by` alone. Every other caller gets neither.
+fn clear_session_start_unseen_by(
+    session_overview: &mut SessionOverview,
+    client_origin: ClientOrigin,
+) {
+    if client_origin == (ClientOrigin::Local { is_same_user: true }) {
+        return;
+    }
+    session_overview.session_start = None;
+    if client_origin
+        != (ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        })
+    {
+        session_overview.session.started_by = None;
+    }
+}
+
 /// Serve one connection until its peer hangs up or a fault closes it.
 ///
 /// [`plane::read_next_request`] makes every decision that is the same on every
@@ -1884,6 +1906,8 @@ fn serve_connection(
                 let Some(Some(session_overview)) = dispatch_response else {
                     return;
                 };
+                let mut session_overview = session_overview;
+                clear_session_start_unseen_by(&mut session_overview, handshake.get_client_origin());
                 IpcResponse {
                     request_id,
                     answer_result: IpcResult::Overview(session_overview),

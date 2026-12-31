@@ -995,6 +995,7 @@ pub fn build_session_overview(
             created_at: SystemTime::UNIX_EPOCH,
             attached_client_ids: client_ids.to_vec(),
             pane_count: pane_records.len(),
+            started_by: None,
         },
         tabs: tab_records
             .iter()
@@ -1047,6 +1048,7 @@ pub fn build_session_overview(
                 terminal_focus: TerminalFocus::Unreported,
             })
             .collect(),
+        session_start: None,
     }
 }
 

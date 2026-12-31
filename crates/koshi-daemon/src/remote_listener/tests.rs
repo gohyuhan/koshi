@@ -1021,6 +1021,7 @@ fn one_admitted_connection_lists_and_then_attaches() {
                     session_rows: vec![RemoteSessionRow {
                         session_id,
                         session_name: "S-quiet-lake".to_string(),
+                        started_by: None,
                     }],
                     ..build_empty_session_listing()
                 });
@@ -1084,6 +1085,7 @@ fn one_admitted_connection_lists_and_then_attaches() {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             }],
             has_whole_machine_grant: true,
             unanswered_session_count: 0
@@ -1332,6 +1334,7 @@ fn an_attach_that_reaches_no_session_is_answered_with_the_sessions_the_scope_cov
         session_rows: vec![RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: "S-quiet-lake".to_string(),
+            started_by: None,
         }],
         ..build_empty_session_listing()
     };
@@ -1718,6 +1721,9 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::StartSession { start_waiter, .. } => {
+                        let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
                     AdmissionAsk::Admit {
                         response_sender, ..
                     } => {
@@ -2269,6 +2275,9 @@ mod admission_answers {
             while let Ok(RouterEvent::Admission(admission_ask)) = dispatcher_events_receiver.recv()
             {
                 match admission_ask {
+                    AdmissionAsk::StartSession { start_waiter, .. } => {
+                        let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
                     AdmissionAsk::StartRequest {
                         response_sender, ..
                     } => {
@@ -3745,6 +3754,9 @@ mod bridge_round_trip {
                     continue;
                 };
                 match admission_ask {
+                    AdmissionAsk::StartSession { start_waiter, .. } => {
+                        let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
                     AdmissionAsk::Admit {
                         response_sender, ..
                     } => {

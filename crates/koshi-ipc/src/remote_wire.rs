@@ -116,6 +116,7 @@ use koshi_core::command::{CliExitCode, CommandResult, SessionEndReport};
 use koshi_core::command_target::{DetachTarget, SessionReference, SessionRequest, SessionTarget};
 use koshi_core::discovery::{ServerVersionReport, SessionOverview};
 use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_core::session_start::SessionStartId;
 
 use crate::error::IpcError;
 use crate::invite_code::InviteCode;
@@ -452,6 +453,19 @@ pub enum RemoteRequest {
         /// The session to ask, or `None` for the router and every session.
         session_reference: Option<SessionReference>,
     },
+    /// Start a session, or give the one that an earlier request with the same
+    /// `session_start_id` and the same grant started. A grant of one session
+    /// is refused.
+    StartSession {
+        /// The id the viewer made for this start.
+        session_start_id: SessionStartId,
+        /// The `--profile` name the session opens, read on the server.
+        profile: Option<String>,
+        /// Whether this request is sent again after an answer that did not
+        /// arrive. Such a request starts no session while a session of the
+        /// server does not answer.
+        is_sent_again: bool,
+    },
 }
 
 /// What the server answers to one [`RemoteRequest`] that ran.
@@ -478,6 +492,43 @@ pub enum RemoteRequestAnswer {
     SessionEnded(SessionEndReport),
     /// The builds of a `ListServerVersions`.
     ServerVersions(ServerVersionReport),
+    /// The session of a `StartSession`.
+    SessionStarted(StartedSession),
+    /// Why a `StartSession` started no session.
+    SessionNotStarted(SessionStartRefusal),
+}
+
+/// A new id for one start of a session: a random UUID.
+///
+/// # Panics
+/// When the system gives no random bytes.
+#[must_use]
+pub fn generate_session_start_id() -> SessionStartId {
+    let mut random_bytes = [0u8; 16];
+    getrandom::fill(&mut random_bytes)
+        .expect("every supported platform provides the system random source");
+    SessionStartId(uuid::Builder::from_random_bytes(random_bytes).into_uuid())
+}
+
+/// The session a `StartSession` started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedSession {
+    /// The session's stable id.
+    pub session_id: SessionId,
+    /// The session's generated display name.
+    pub session_name: String,
+}
+
+/// Why a server started no session for a `StartSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStartRefusal {
+    /// The grant of the caller reaches one session.
+    OneSessionGrant,
+    /// The session did not start. The text says why.
+    NotStarted {
+        /// The reason, as the server words it.
+        reason: String,
+    },
 }
 
 impl RemoteRequest {
@@ -490,7 +541,8 @@ impl RemoteRequest {
             | RemoteRequest::ListServerVersions { .. } => true,
             RemoteRequest::RunInSession { .. }
             | RemoteRequest::Detach { .. }
-            | RemoteRequest::KillSession { .. } => false,
+            | RemoteRequest::KillSession { .. }
+            | RemoteRequest::StartSession { .. } => false,
         }
     }
 }
@@ -505,6 +557,8 @@ impl RemoteRequestAnswer {
             RemoteRequestAnswer::Sessions { .. } => "Sessions",
             RemoteRequestAnswer::SessionEnded(_) => "SessionEnded",
             RemoteRequestAnswer::ServerVersions(_) => "ServerVersions",
+            RemoteRequestAnswer::SessionStarted(_) => "SessionStarted",
+            RemoteRequestAnswer::SessionNotStarted(_) => "SessionNotStarted",
         }
     }
 }
@@ -1007,14 +1061,19 @@ pub struct AccessTerm {
 /// One session as a remote client may see it.
 ///
 /// A field this build does not know is ignored. A server that adds one still
-/// decodes here. Both fields below are required: a misspelled name is the
-/// missing-field error for the name it displaced.
+/// decodes here. The id and the name are required: a misspelled name is the
+/// missing-field error for the name it displaced. An absent `started_by` reads
+/// as `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSessionRow {
     /// The session's stable id.
     pub session_id: SessionId,
     /// The session's generated display name.
     pub session_name: String,
+    /// The name of the grant that started the session from another machine.
+    /// `None` for a session started on the server, and for every caller whose
+    /// grant reaches one session.
+    pub started_by: Option<String>,
 }
 
 #[cfg(test)]

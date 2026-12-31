@@ -223,6 +223,9 @@ struct SessionListingRow {
     /// The user id whose folder of the shared directory advertises the
     /// session, such as `1001`, or `None`.
     owner_user_id: Option<u32>,
+    /// The name of the grant that started the session from another machine,
+    /// or `None`.
+    started_by: Option<String>,
 }
 
 /// One `list-tabs` row, as both formats print it.
@@ -319,6 +322,9 @@ struct SessionReport {
     attached_client_ids: Vec<String>,
     /// How many panes the session holds.
     pane_count: usize,
+    /// The name of the grant that started the session from another machine,
+    /// or `None`.
+    started_by: Option<String>,
 }
 
 /// One tab as `inspect tab` and `debug dump-state` print it.
@@ -434,6 +440,7 @@ fn build_session_listing_row(session_row: &SessionRow) -> SessionListingRow {
         session_name: session_row.session_name.clone(),
         server_name_or_address: session_row.server_name_or_address.clone(),
         owner_user_id: session_row.owner_user_id,
+        started_by: session_row.started_by.clone(),
     }
 }
 
@@ -509,6 +516,7 @@ fn build_session_report(session_discovery: &SessionDiscovery) -> SessionReport {
             .map(ToString::to_string)
             .collect(),
         pane_count: session_discovery.pane_count,
+        started_by: session_discovery.started_by.clone(),
     }
 }
 
@@ -576,7 +584,7 @@ fn build_client_report(client_discovery: &ClientDiscovery) -> ClientReport {
 }
 
 /// Column headers for `list-sessions`, matching [`format_session_row_cells`].
-const SESSION_ROW_HEADERS: &[&str] = &["id", "name", "server", "owner"];
+const SESSION_ROW_HEADERS: &[&str] = &["id", "name", "server", "owner", "started_by"];
 
 /// Column headers for `list-tabs`, matching [`format_tab_row_cells`].
 const TAB_ROW_HEADERS: &[&str] = &["id", "name", "session", "session_name"];
@@ -598,7 +606,7 @@ const PANE_ROW_HEADERS: &[&str] = &[
 const CLIENT_ROW_HEADERS: &[&str] = &["id", "number", "label", "session", "session_name"];
 
 /// Field names for an `inspect session`, matching [`render_session_fields`] order.
-const SESSION_HEADERS: &[&str] = &["id", "name", "created_at", "clients", "panes"];
+const SESSION_HEADERS: &[&str] = &["id", "name", "created_at", "clients", "panes", "started_by"];
 
 /// Field names for an `inspect tab`, matching [`render_tab_fields`] order.
 const TAB_HEADERS: &[&str] = &["id", "session", "name", "index", "active_pane", "panes"];
@@ -638,7 +646,9 @@ const CLIENT_HEADERS: &[&str] = &[
 /// The `server` cell is `local` for a session on this machine, else the saved
 /// server the session runs on. The `owner` cell is the user id of another
 /// user whose folder of the shared directory advertises the session, such as
-/// `1001`, and `-` for every other session.
+/// `1001`, and `-` for every other session. The `started_by` cell is the name
+/// of the grant that started the session from another machine, and `-` for
+/// every other session.
 fn format_session_row_cells(session: &SessionListingRow) -> Vec<String> {
     vec![
         session.session_id.clone(),
@@ -648,6 +658,7 @@ fn format_session_row_cells(session: &SessionListingRow) -> Vec<String> {
             .clone()
             .unwrap_or_else(|| String::from("local")),
         format_optional_cell(session.owner_user_id.as_ref()),
+        format_optional_cell(session.started_by.as_ref()),
     ]
 }
 
@@ -725,6 +736,7 @@ fn render_session_fields(session_report: &SessionReport) -> Vec<String> {
         session_report.created_at.clone(),
         session_report.attached_client_ids.len().to_string(),
         session_report.pane_count.to_string(),
+        format_optional_cell(session_report.started_by.as_ref()),
     ]
 }
 

@@ -79,7 +79,7 @@ fn render_single_session_listing(session_id: SessionId, owner_user_id: Option<u3
         None => "-".to_string(),
     };
     format!(
-        "{:session_id_column_width$}  {:session_name_column_width$}  server  owner\n{session_id_text}  {SESSION_SERVER_NAME:session_name_column_width$}  local   {owner_text}\n",
+        "{:session_id_column_width$}  {:session_name_column_width$}  server  owner  started_by\n{session_id_text}  {SESSION_SERVER_NAME:session_name_column_width$}  local   {owner_text:5}  -\n",
         "id",
         "name",
         session_id_column_width = session_id_text.len(),
@@ -366,7 +366,7 @@ fn another_local_user_finds_nothing_while_the_switch_is_off() {
     );
     assert_eq!(
         String::from_utf8_lossy(&list_output.stdout),
-        "id  name  server  owner\n"
+        "id  name  server  owner  started_by\n"
     );
 
     let kill_output = run_koshi_command(

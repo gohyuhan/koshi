@@ -91,7 +91,7 @@ pub fn run_create_invite(
     )?;
     eprint!(
         "{}",
-        output::render_invite_warning(prepared_invite.host_name.as_deref())
+        output::render_invite_warning(prepared_invite.host_name.as_deref(), session_reference)
     );
     let mut code_writer = io::stdout();
     writeln!(code_writer, "{}", prepared_invite.invite_code_text)

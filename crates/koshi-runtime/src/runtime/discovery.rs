@@ -79,10 +79,15 @@ impl Server {
                     .map(|client| client.client_id)
                     .collect(),
                 pane_count: session.panes.count_pane_records(),
+                started_by: session
+                    .session_start
+                    .as_ref()
+                    .map(|session_start| session_start.granted_identity.clone()),
             },
             tabs: tab_discoveries,
             panes: pane_discoveries,
             clients: client_discoveries,
+            session_start: session.session_start.clone(),
         })
     }
 }

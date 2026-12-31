@@ -1917,10 +1917,12 @@ fn build_named_session_overview(session_name: &str, session_id: SessionId) -> Se
             created_at: UNIX_EPOCH,
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 

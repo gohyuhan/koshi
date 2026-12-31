@@ -21,6 +21,10 @@
 //! finding a running koshi, talking to it — is [`koshi_link`], below this
 //! crate. What they serve on their sockets is [`koshi_ipc`].
 
+/// The environment of a login on this machine, and the program that writes its
+/// own environment for it.
+pub mod login_environment;
+
 /// The signal mask a serving thread runs under, and listing and reaping the
 /// children of this process, on Unix.
 #[cfg(unix)]

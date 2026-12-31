@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use koshi_core::compat::CONTROL_PROTOCOL;
 use koshi_core::ids::SessionId;
+use koshi_core::session_start::SessionStartRecord;
 use koshi_host::program_path::resolve_program_path;
 use serde::{Deserialize, Serialize};
 
@@ -631,6 +632,18 @@ pub struct SessionServerReady {
     /// The control-socket address the session server bound: a socket-file
     /// path on Unix, a bare pipe name on Windows.
     pub socket_address: String,
+}
+
+/// The one JSON line the router writes to the standard input of a session
+/// server it starts for a command from another machine, or whose login shell
+/// gave no environment. The session server reads it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionServerStartDetails {
+    /// The start from another machine, or `None` for a start on this machine.
+    pub session_start: Option<SessionStartRecord>,
+    /// The login shell that gave no environment, when the session runs on the
+    /// router's own environment for that reason.
+    pub unread_login_shell: Option<String>,
 }
 
 /// What the control-plane protocol's gate calls itself, and the versions it

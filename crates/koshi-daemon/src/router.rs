@@ -107,9 +107,11 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
@@ -126,6 +128,7 @@ use koshi_core::client::sanitize_client_label;
 use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::SessionId;
 use koshi_core::naming::{generate_name, NameKind};
+use koshi_core::session_start::{SessionStartId, SessionStartRecord};
 use koshi_core::text::sanitize_reported_text;
 use koshi_host::address_watch::{is_address_usable, AddressNotice};
 use koshi_host::tailscale_status::{read_tailscale_status, TailscaleStatus, TailscaleStatusError};
@@ -149,16 +152,16 @@ use koshi_ipc::remote_tokens::{
     resolve_token_store_path, AdmittedGrant, GrantPeriod, TokenScope, TokenStore,
 };
 use koshi_ipc::remote_wire::{
-    ForwardCredential, ForwardReturn, RemoteSessionListing, RemoteSessionRow,
-    MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    ForwardCredential, ForwardReturn, RemoteSessionListing, RemoteSessionRow, SessionStartRefusal,
+    StartedSession, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
     resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
     RemoteListenSetting, RemotePort, RemotePortClosedReason, RouterConfigFile, RouterHandshake,
     RouterRequestKind, RouterResponse, RouterResult, SessionAddress, SessionSelector,
-    SessionServerReady, DEFAULT_REMOTE_LISTEN_PORT, ROUTER_PROTOCOL_VERSION,
-    ROUTER_RESTARTING_MESSAGE,
+    SessionServerReady, SessionServerStartDetails, DEFAULT_REMOTE_LISTEN_PORT,
+    ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -187,6 +190,8 @@ use crate::forward_service::{
     ForwardRecordVisibility,
 };
 #[cfg(unix)]
+use crate::login_environment::{find_login_account, read_login_environment};
+#[cfg(unix)]
 use crate::process;
 use crate::remote_listener::{
     self, AdmissionAsk, AdmissionLimits, AdmissionRefusal, BoundRemoteListener,
@@ -196,7 +201,9 @@ use crate::remote_listener::{
 };
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
-use crate::session_server::{ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND};
+use crate::session_server::{
+    ALLOW_OTHER_USERS_FLAG, SESSION_SERVER_SUBCOMMAND, START_DETAILS_STDIN_FLAG,
+};
 use crate::tailscale_invite::find_invited_device;
 use crate::upload_cleanup::UploadCleaner;
 
@@ -228,6 +235,10 @@ const ROUTER_IDLE_TIMEOUT_DURATION: Duration = Duration::from_secs(30);
 /// How long a newly started session server has to report the address it
 /// bound. A slower start is treated as a failed start.
 const SESSION_SERVER_READY_TIMEOUT_DURATION: Duration = Duration::from_secs(10);
+
+/// How long the login shell of the account has to give the environment of a
+/// session started from another machine.
+pub(crate) const LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION: Duration = Duration::from_secs(5);
 
 /// How long a session has to describe itself, counted from the moment it is
 /// asked, and how long a lookup or a remote attach waits for the descriptions
@@ -315,6 +326,10 @@ struct SessionRecord {
     /// when it takes that report. A session with none is probed every
     /// [`SESSION_LIVENESS_CHECK_INTERVAL_DURATION`].
     has_exit_watcher: bool,
+    /// The start of the session from another machine, as the session
+    /// describes it. `None` for a session started on this machine, and for one
+    /// another local user started.
+    session_start: Option<SessionStartRecord>,
 }
 
 /// What the dispatcher holds about sessions: the list, the connections to
@@ -341,6 +356,9 @@ struct RouterSessions {
     waiting_attach_lookups: Vec<WaitingAttachLookup>,
     /// The remote attaches waiting for a description, in arrival order.
     waiting_remote_locates: Vec<WaitingRemoteLocate>,
+    /// The starts from another machine that are not yet creations, in arrival
+    /// order.
+    preparing_remote_starts: Vec<PreparingRemoteStart>,
     /// The session creations waiting to start their session server, in
     /// arrival order.
     queued_session_creations: Vec<QueuedSessionCreation>,
@@ -372,6 +390,7 @@ impl RouterSessions {
             unanswered_reason_by_session_id: BTreeMap::new(),
             waiting_attach_lookups: Vec::new(),
             waiting_remote_locates: Vec::new(),
+            preparing_remote_starts: Vec::new(),
             queued_session_creations: Vec::new(),
             starting_session_servers: Vec::new(),
             is_restart_pending: false,
@@ -382,11 +401,12 @@ impl RouterSessions {
         }
     }
 
-    /// Whether a request waits: an attach lookup, a remote attach, a queued
-    /// creation, or a starting session server.
+    /// Whether a request waits: an attach lookup, a remote attach, a remote
+    /// start, a queued creation, or a starting session server.
     fn has_waiting_request(&self) -> bool {
         !self.waiting_attach_lookups.is_empty()
             || !self.waiting_remote_locates.is_empty()
+            || !self.preparing_remote_starts.is_empty()
             || !self.queued_session_creations.is_empty()
             || !self.starting_session_servers.is_empty()
     }
@@ -473,6 +493,127 @@ struct WaitingRemoteLocate {
     response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
 }
 
+/// Where the answer to one request for a session start of another machine
+/// goes.
+pub(crate) type StartWaiter = Sender<Result<RemoteStartOutcome, LocateRefusal>>;
+
+/// The session a remote start gave, or why it gave none.
+pub(crate) type RemoteStartOutcome = Result<StartedSession, SessionStartRefusal>;
+
+/// The environment a new session server starts with.
+enum SessionEnvironment {
+    /// The router's own.
+    Router,
+    /// The router's own, for a login shell that gave none. The session says so
+    /// in a notification.
+    #[cfg(unix)]
+    LoginShellUnread {
+        /// The login shell that gave none.
+        login_shell: PathBuf,
+    },
+    /// These variables and no others.
+    #[cfg(unix)]
+    Variables(Vec<(OsString, OsString)>),
+}
+
+/// Who a session creation answers.
+enum SessionRequester {
+    /// A program on this machine.
+    LocalProgram(Sender<RouterResult>),
+    /// The requests of one device on another machine with one start id.
+    RemoteDevice {
+        /// What the session keeps about the start.
+        session_start: SessionStartRecord,
+        /// Where each request's answer goes.
+        start_waiters: Vec<StartWaiter>,
+    },
+}
+
+impl SessionRequester {
+    /// The start record of a creation another machine asked for.
+    fn find_session_start(&self) -> Option<&SessionStartRecord> {
+        match self {
+            SessionRequester::LocalProgram(_) => None,
+            SessionRequester::RemoteDevice { session_start, .. } => Some(session_start),
+        }
+    }
+
+    /// Tell every waiter that no session started, for `refusal_message`.
+    fn refuse(self, refusal_message: String) {
+        match self {
+            SessionRequester::LocalProgram(response_sender) => {
+                let _ = response_sender.send(build_refused_result(refusal_message));
+            }
+            SessionRequester::RemoteDevice { start_waiters, .. } => answer_start_waiters(
+                start_waiters,
+                Ok(Err(SessionStartRefusal::NotStarted {
+                    reason: refusal_message,
+                })),
+            ),
+        }
+    }
+
+    /// Tell every waiter where the new session is.
+    fn answer_created(self, session_address: SessionAddress) {
+        match self {
+            SessionRequester::LocalProgram(response_sender) => {
+                let _ = response_sender.send(RouterResult::Created(session_address));
+            }
+            SessionRequester::RemoteDevice {
+                session_start,
+                start_waiters,
+            } => {
+                tracing::info!(
+                    session_name = session_address.session_name,
+                    granted_identity = session_start.granted_identity,
+                    "a session started for another machine"
+                );
+                answer_start_waiters(
+                    start_waiters,
+                    Ok(Ok(StartedSession {
+                        session_id: session_address.session_id,
+                        session_name: session_address.session_name,
+                    })),
+                );
+            }
+        }
+    }
+}
+
+/// Send `start_answer` to each of `start_waiters`. A waiter whose connection
+/// ended gets nothing.
+fn answer_start_waiters(
+    start_waiters: Vec<StartWaiter>,
+    start_answer: Result<RemoteStartOutcome, LocateRefusal>,
+) {
+    for start_waiter in start_waiters {
+        let _ = start_waiter.send(start_answer.clone());
+    }
+}
+
+/// A start from another machine that is not yet a session creation. It waits
+/// for the descriptions of sessions first, when the request is sent again, then
+/// for the thread that reads the home folder and the environment.
+struct PreparingRemoteStart {
+    /// What the session keeps about the start.
+    session_start: SessionStartRecord,
+    /// The `--profile` name the session opens.
+    profile: Option<String>,
+    /// Where each request's answer goes.
+    start_waiters: Vec<StartWaiter>,
+    /// The sessions asked to describe themselves for this start, and when the
+    /// wait for them ends. `None` once the preparation thread runs.
+    awaited_descriptions: Option<(BTreeSet<SessionId>, Instant)>,
+}
+
+/// What the preparation thread of a remote start read.
+pub(crate) struct SessionStartPreparation {
+    /// The home folder of the account, which the session starts in.
+    home_directory: PathBuf,
+    /// The environment the session starts with.
+    environment: SessionEnvironment,
+}
+
 /// A session creation waiting to start its session server. It starts its
 /// session server once no description asked less than
 /// [`SESSION_DISCOVERY_TIMEOUT_DURATION`] ago is unanswered.
@@ -483,8 +624,10 @@ struct QueuedSessionCreation {
     working_directory: Option<PathBuf>,
     /// `Some(true)` starts the session under [`ALLOW_OTHER_USERS_FLAG`].
     is_other_user_access_allowed: Option<bool>,
+    /// The environment the session server starts with.
+    environment: SessionEnvironment,
     /// Where the answer goes.
-    response_sender: Sender<RouterResult>,
+    session_requester: SessionRequester,
 }
 
 /// A session server this router started that has not reported its socket.
@@ -502,7 +645,7 @@ struct StartingSessionServer {
     /// report.
     is_ready_report_sent: Arc<AtomicBool>,
     /// Where the answer to its creation goes.
-    response_sender: Sender<RouterResult>,
+    session_requester: SessionRequester,
 }
 
 impl StartingSessionServer {
@@ -699,6 +842,13 @@ impl fmt::Display for UnansweredSessionReason {
 
 /// One thing for the dispatcher to do.
 pub(crate) enum RouterEvent {
+    /// The preparation thread of the remote start with this id and grant
+    /// read what a session starts with, or why it cannot start.
+    RemoteStartPrepared {
+        session_start_id: SessionStartId,
+        grant_token_hash: String,
+        preparation: Result<SessionStartPreparation, String>,
+    },
     /// A request read off a connection, with the channel its answer goes back
     /// on.
     Request {
@@ -962,6 +1112,9 @@ struct RemoteState {
     /// The remote connections this machine has admitted, whether they have
     /// attached to a session or not. Never longer than [`MAX_LIVE_REMOTE_CONNECTION_COUNT`].
     admitted_remote_connections: Vec<AdmittedRemoteConnection>,
+    /// The token hashes of the grants that a revoke or a replacement ended since
+    /// the dispatcher last ended their remote starts.
+    ended_grant_token_hashes: Vec<String>,
     /// The number the next admitted connection is registered under.
     next_remote_connection_id: u64,
     /// The warning written when the list is full.
@@ -996,6 +1149,8 @@ impl RemoteState {
     /// Called on a revoke and on a grant that replaces a standing one. An
     /// expiry calls nothing.
     fn close_connections_for_token_hashes(&mut self, token_hashes: &[String]) {
+        self.ended_grant_token_hashes
+            .extend_from_slice(token_hashes);
         self.forward_registry
             .end_away_connections_for_token_hashes(token_hashes);
         self.forward_records.end_records_of_grants(token_hashes);
@@ -2094,6 +2249,7 @@ pub fn run_router(
     let _ = carried_session_folders;
 
     let mut remote_state = RemoteState {
+        ended_grant_token_hashes: Vec::new(),
         remote_port_state: RemotePortState::Off {
             named_address: startup_server_config.remote_listen_address,
         },
@@ -3429,6 +3585,16 @@ fn serve_router_event(
     router_event: RouterEvent,
 ) {
     match router_event {
+        RouterEvent::RemoteStartPrepared {
+            session_start_id,
+            grant_token_hash,
+            preparation,
+        } => finish_remote_start_preparation(
+            router_sessions,
+            session_start_id,
+            &grant_token_hash,
+            preparation,
+        ),
         RouterEvent::Request {
             request_kind,
             shared_sessions_base_directory,
@@ -3760,7 +3926,8 @@ fn serve_router_request(
                     profile,
                     working_directory,
                     is_other_user_access_allowed,
-                    response_sender,
+                    environment: SessionEnvironment::Router,
+                    session_requester: SessionRequester::LocalProgram(response_sender),
                 });
             return;
         }
@@ -4143,6 +4310,24 @@ fn serve_remote_admission(
                     response_sender,
                 });
         }
+        AdmissionAsk::StartSession {
+            remote_connection_id,
+            session_start_id,
+            profile,
+            is_sent_again,
+            start_waiter,
+        } => take_remote_start(
+            runtime_directory,
+            token_store_path,
+            router_sessions,
+            remote_state,
+            router_events_sender,
+            remote_connection_id,
+            session_start_id,
+            profile,
+            is_sent_again,
+            start_waiter,
+        ),
         AdmissionAsk::StartRequest {
             remote_connection_id,
             response_sender,
@@ -4357,6 +4542,11 @@ fn list_remote_session_rows(
         .map(|(session_id, session_record)| RemoteSessionRow {
             session_id: *session_id,
             session_name: session_record.session_name.clone(),
+            started_by: session_record
+                .session_start
+                .as_ref()
+                .filter(|_| *scope == TokenScope::HostWide)
+                .map(|session_start| session_start.granted_identity.clone()),
         })
         .collect();
     remote_session_rows.sort_by(|left_row, right_row| {
@@ -4627,6 +4817,407 @@ fn start_remote_request(
         remote_caller: remote_connection.build_remote_caller(None),
         _restart_hold: restart_hold,
     })
+}
+
+/// Take one request to start a session for the connection
+/// `remote_connection_id`.
+///
+/// The grant of the connection is read from the token store now: the request is
+/// refused while a restart is due, for a connection the router no longer
+/// holds, a store that cannot be read, a grant that no longer stands, and a
+/// grant of one session. A start that the same grant already asked for with
+/// `session_start_id` answers with that session, or adds `start_waiter` to it.
+/// Any other start asks for the home folder and the environment of the
+/// account. A request that `is_sent_again` first asks every session this
+/// router does not list to describe itself.
+#[allow(clippy::too_many_arguments)]
+fn take_remote_start(
+    runtime_directory: &Path,
+    token_store_path: Option<&Path>,
+    router_sessions: &mut RouterSessions,
+    remote_state: &RemoteState,
+    router_events_sender: &Sender<RouterEvent>,
+    remote_connection_id: u64,
+    session_start_id: SessionStartId,
+    profile: Option<String>,
+    is_sent_again: bool,
+    start_waiter: StartWaiter,
+) {
+    let session_start = match check_remote_start_grant(
+        token_store_path,
+        router_sessions.is_restart_pending,
+        remote_state,
+        remote_connection_id,
+        session_start_id,
+    ) {
+        Ok(Ok(session_start)) => session_start,
+        Ok(Err(start_refusal)) => {
+            let _ = start_waiter.send(Ok(Err(start_refusal)));
+            return;
+        }
+        Err(locate_refusal) => {
+            let _ = start_waiter.send(Err(locate_refusal));
+            return;
+        }
+    };
+    if let Some(started_session) =
+        find_started_session(&router_sessions.session_registry, &session_start)
+    {
+        let _ = start_waiter.send(Ok(Ok(started_session)));
+        return;
+    }
+    if let Some(start_waiters) = find_pending_start_waiters(router_sessions, &session_start) {
+        start_waiters.push(start_waiter);
+        return;
+    }
+    let awaited_session_ids = if is_sent_again {
+        start_unlisted_session_descriptions(
+            runtime_directory,
+            router_sessions,
+            router_events_sender,
+            list_own_sessions_or_none(runtime_directory),
+            ForeignSessionListing::default(),
+        )
+    } else {
+        BTreeSet::new()
+    };
+    router_sessions
+        .preparing_remote_starts
+        .push(PreparingRemoteStart {
+            session_start,
+            profile,
+            start_waiters: vec![start_waiter],
+            awaited_descriptions: Some((
+                awaited_session_ids,
+                Instant::now() + SESSION_DISCOVERY_TIMEOUT_DURATION,
+            )),
+        });
+}
+
+/// The start record for the connection `remote_connection_id`, when its grant
+/// stands, has not ended, and reaches the whole machine now.
+fn check_remote_start_grant(
+    token_store_path: Option<&Path>,
+    is_restart_pending: bool,
+    remote_state: &RemoteState,
+    remote_connection_id: u64,
+    session_start_id: SessionStartId,
+) -> Result<Result<SessionStartRecord, SessionStartRefusal>, LocateRefusal> {
+    if is_restart_pending {
+        return Err(LocateRefusal::RouterRestarting);
+    }
+    let remote_connection = remote_state
+        .admitted_remote_connections
+        .iter()
+        .find(|remote_connection| remote_connection.remote_connection_id == remote_connection_id)
+        .ok_or(LocateRefusal::ConnectionDropped)?;
+    let token_store = require_token_store_path(token_store_path)
+        .and_then(load_token_store)
+        .map_err(|refusal_result| {
+            tracing::warn!(
+                ?refusal_result,
+                "a grant could not be checked for a session start"
+            );
+            LocateRefusal::GrantNotChecked
+        })?;
+    let admitted_grant = token_store
+        .find_token_grant_by_hash(&remote_connection.token_hash, SystemTime::now())
+        .ok_or(LocateRefusal::ConnectionDropped)?;
+    if admitted_grant.token_scope != TokenScope::HostWide {
+        return Ok(Err(SessionStartRefusal::OneSessionGrant));
+    }
+    Ok(Ok(SessionStartRecord {
+        session_start_id,
+        granted_identity: remote_connection.granted_identity.clone(),
+        grant_token_hash: remote_connection.token_hash.clone(),
+    }))
+}
+
+/// Whether `known_start` is the start `session_start` asks for: the same id,
+/// asked for by the same grant.
+fn is_same_start(known_start: &SessionStartRecord, session_start: &SessionStartRecord) -> bool {
+    known_start.session_start_id == session_start.session_start_id
+        && known_start.grant_token_hash == session_start.grant_token_hash
+}
+
+/// The listed session that `session_start` already started.
+fn find_started_session(
+    session_registry: &SessionRegistry,
+    session_start: &SessionStartRecord,
+) -> Option<StartedSession> {
+    session_registry
+        .iter()
+        .find(|(_, session_record)| {
+            session_record
+                .session_start
+                .as_ref()
+                .is_some_and(|known_start| is_same_start(known_start, session_start))
+        })
+        .map(|(session_id, session_record)| StartedSession {
+            session_id: *session_id,
+            session_name: session_record.session_name.clone(),
+        })
+}
+
+/// The waiters of the start that `session_start` asks for while it is not yet
+/// a session: preparing, queued, or starting.
+fn find_pending_start_waiters<'sessions>(
+    router_sessions: &'sessions mut RouterSessions,
+    session_start: &SessionStartRecord,
+) -> Option<&'sessions mut Vec<StartWaiter>> {
+    let preparing_waiters = router_sessions
+        .preparing_remote_starts
+        .iter_mut()
+        .filter(|preparing_start| is_same_start(&preparing_start.session_start, session_start))
+        .map(|preparing_start| &mut preparing_start.start_waiters);
+    let creation_waiters = router_sessions
+        .queued_session_creations
+        .iter_mut()
+        .map(|queued_creation| &mut queued_creation.session_requester)
+        .chain(
+            router_sessions
+                .starting_session_servers
+                .iter_mut()
+                .map(|starting_server| &mut starting_server.session_requester),
+        )
+        .filter_map(|session_requester| match session_requester {
+            SessionRequester::RemoteDevice {
+                session_start: known_start,
+                start_waiters,
+            } if is_same_start(known_start, session_start) => Some(start_waiters),
+            _ => None,
+        });
+    preparing_waiters.chain(creation_waiters).next()
+}
+
+/// Move every remote start on at `now`. A start whose descriptions are all
+/// answered or past their deadline answers with the session it already
+/// started, refuses when a session of this machine did not answer, and
+/// otherwise starts the thread that reads its home folder and environment.
+fn advance_remote_starts(
+    router_sessions: &mut RouterSessions,
+    router_events_sender: &Sender<RouterEvent>,
+    now: Instant,
+) {
+    for mut preparing_start in std::mem::take(&mut router_sessions.preparing_remote_starts) {
+        let Some((awaited_session_ids, answer_deadline)) = &preparing_start.awaited_descriptions
+        else {
+            router_sessions
+                .preparing_remote_starts
+                .push(preparing_start);
+            continue;
+        };
+        if find_description_wait_end(router_sessions, awaited_session_ids, *answer_deadline, now)
+            .is_some()
+        {
+            router_sessions
+                .preparing_remote_starts
+                .push(preparing_start);
+            continue;
+        }
+        if let Some(started_session) = find_started_session(
+            &router_sessions.session_registry,
+            &preparing_start.session_start,
+        ) {
+            answer_start_waiters(preparing_start.start_waiters, Ok(Ok(started_session)));
+            continue;
+        }
+        if awaited_session_ids.iter().any(|session_id| {
+            find_unanswered_session_reason(router_sessions, *session_id).is_some()
+        }) {
+            answer_start_waiters(
+                preparing_start.start_waiters,
+                Ok(Err(SessionStartRefusal::NotStarted {
+                    reason: "a session on this machine does not answer, so koshi cannot tell \
+                             whether it is the one this request started; try again in a moment"
+                        .to_string(),
+                })),
+            );
+            continue;
+        }
+        preparing_start.awaited_descriptions = None;
+        let prepared_events_sender = router_events_sender.clone();
+        let session_start_id = preparing_start.session_start.session_start_id;
+        let grant_token_hash = preparing_start.session_start.grant_token_hash.clone();
+        let preparation_thread = std::thread::Builder::new()
+            .name("koshi-router-session-start".to_string())
+            .spawn(move || {
+                let preparation = prepare_session_start(std::env::home_dir());
+                let _ = prepared_events_sender.send(RouterEvent::RemoteStartPrepared {
+                    session_start_id,
+                    grant_token_hash,
+                    preparation,
+                });
+            });
+        match preparation_thread {
+            Ok(_) => router_sessions
+                .preparing_remote_starts
+                .push(preparing_start),
+            Err(thread_error) => answer_start_waiters(
+                preparing_start.start_waiters,
+                Ok(Err(SessionStartRefusal::NotStarted {
+                    reason: format!("the session could not be prepared: {thread_error}"),
+                })),
+            ),
+        }
+    }
+}
+
+/// Read what a session started for another machine begins with: the home folder
+/// of the account and, on macOS and Linux, the environment of a login.
+///
+/// Blocks for up to [`LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION`].
+///
+/// # Errors
+/// A sentence naming the home folder that cannot be opened, or the account that
+/// has none.
+fn prepare_session_start(
+    home_directory: Option<PathBuf>,
+) -> Result<SessionStartPreparation, String> {
+    let home_directory =
+        home_directory.ok_or_else(|| "this account has no home folder".to_string())?;
+    std::fs::read_dir(&home_directory).map_err(|open_error| {
+        format!(
+            "the home folder {} cannot be opened: {open_error}",
+            home_directory.display()
+        )
+    })?;
+    #[cfg(unix)]
+    let environment = read_session_environment(&home_directory);
+    #[cfg(not(unix))]
+    let environment = SessionEnvironment::Router;
+    Ok(SessionStartPreparation {
+        home_directory,
+        environment,
+    })
+}
+
+/// The environment of a login in `home_directory`, or the router's own when
+/// the login shell gives none.
+#[cfg(unix)]
+fn read_session_environment(home_directory: &Path) -> SessionEnvironment {
+    let Some(login_account) = find_login_account() else {
+        return SessionEnvironment::LoginShellUnread {
+            login_shell: PathBuf::from("/bin/sh"),
+        };
+    };
+    let login_environment = koshi_host::program_path::resolve_program_path()
+        .ok()
+        .and_then(|program_path| {
+            read_login_environment(
+                &login_account,
+                home_directory,
+                &program_path,
+                std::env::vars_os(),
+                LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION,
+            )
+        });
+    match login_environment {
+        Some(variables) => SessionEnvironment::Variables(variables),
+        None => {
+            tracing::warn!(
+                login_shell = %login_account.login_shell.display(),
+                "the login shell gave no environment"
+            );
+            SessionEnvironment::LoginShellUnread {
+                login_shell: login_account.login_shell,
+            }
+        }
+    }
+}
+
+/// Queue the session creation of the remote start that `preparation` belongs
+/// to, or refuse it. A start that a revoke ended meanwhile is gone, and
+/// `preparation` changes nothing.
+fn finish_remote_start_preparation(
+    router_sessions: &mut RouterSessions,
+    session_start_id: SessionStartId,
+    grant_token_hash: &str,
+    preparation: Result<SessionStartPreparation, String>,
+) {
+    let Some(preparing_index) =
+        router_sessions
+            .preparing_remote_starts
+            .iter()
+            .position(|preparing_start| {
+                preparing_start.session_start.session_start_id == session_start_id
+                    && preparing_start.session_start.grant_token_hash == grant_token_hash
+            })
+    else {
+        return;
+    };
+    let preparing_start = router_sessions
+        .preparing_remote_starts
+        .remove(preparing_index);
+    let session_requester = SessionRequester::RemoteDevice {
+        session_start: preparing_start.session_start,
+        start_waiters: preparing_start.start_waiters,
+    };
+    match preparation {
+        Ok(preparation) => router_sessions
+            .queued_session_creations
+            .push(QueuedSessionCreation {
+                profile: preparing_start.profile,
+                working_directory: Some(preparation.home_directory),
+                is_other_user_access_allowed: None,
+                environment: preparation.environment,
+                session_requester,
+            }),
+        Err(refusal_message) => session_requester.refuse(refusal_message),
+    }
+}
+
+/// End every remote start that is not ready and was asked for by a grant whose
+/// secret hashes to one of `ended_token_hashes`. A session server that is
+/// starting is killed. A session that is ready keeps running.
+fn end_remote_starts_of_grants(
+    runtime_directory: &Path,
+    router_sessions: &mut RouterSessions,
+    ended_token_hashes: &[String],
+) {
+    let is_ended = |session_start: &SessionStartRecord| {
+        ended_token_hashes.contains(&session_start.grant_token_hash)
+    };
+    let is_ended_requester = |session_requester: &SessionRequester| {
+        session_requester.find_session_start().is_some_and(is_ended)
+    };
+    for preparing_start in std::mem::take(&mut router_sessions.preparing_remote_starts) {
+        if is_ended(&preparing_start.session_start) {
+            answer_start_waiters(
+                preparing_start.start_waiters,
+                Err(LocateRefusal::ConnectionDropped),
+            );
+        } else {
+            router_sessions
+                .preparing_remote_starts
+                .push(preparing_start);
+        }
+    }
+    for queued_creation in std::mem::take(&mut router_sessions.queued_session_creations) {
+        if is_ended_requester(&queued_creation.session_requester) {
+            queued_creation
+                .session_requester
+                .refuse("the access that asked for this session ended".to_string());
+        } else {
+            router_sessions
+                .queued_session_creations
+                .push(queued_creation);
+        }
+    }
+    for starting_server in std::mem::take(&mut router_sessions.starting_session_servers) {
+        if is_ended_requester(&starting_server.session_requester) {
+            refuse_starting_session_server(
+                runtime_directory,
+                &mut router_sessions.session_registry,
+                starting_server,
+                "the access that asked for this session ended".to_string(),
+            );
+        } else {
+            router_sessions
+                .starting_session_servers
+                .push(starting_server);
+        }
+    }
 }
 
 /// A permit that keeps a due restart waiting until it drops, or `None` when a
@@ -5332,6 +5923,11 @@ fn advance_waiting_requests(
     router_events_sender: &Sender<RouterEvent>,
     now: Instant,
 ) {
+    if !remote_state.ended_grant_token_hashes.is_empty() {
+        let ended_token_hashes = std::mem::take(&mut remote_state.ended_grant_token_hashes);
+        end_remote_starts_of_grants(runtime_directory, router_sessions, &ended_token_hashes);
+    }
+    advance_remote_starts(router_sessions, router_events_sender, now);
     for attach_lookup in std::mem::take(&mut router_sessions.waiting_attach_lookups) {
         if let Some(waiting_attach_lookup) = advance_attach_lookup(
             runtime_directory,
@@ -5401,6 +5997,13 @@ fn find_next_waiting_request_wake_at(
                     now,
                 )
             });
+    let remote_start_wake_ats = router_sessions
+        .preparing_remote_starts
+        .iter()
+        .filter_map(|preparing_start| preparing_start.awaited_descriptions.as_ref())
+        .filter_map(|(awaited_session_ids, answer_deadline)| {
+            find_description_wait_end(router_sessions, awaited_session_ids, *answer_deadline, now)
+        });
     let ready_due_ats = router_sessions
         .starting_session_servers
         .iter()
@@ -5412,6 +6015,7 @@ fn find_next_waiting_request_wake_at(
     };
     attach_lookup_wake_ats
         .chain(remote_locate_wake_ats)
+        .chain(remote_start_wake_ats)
         .chain(ready_due_ats)
         .chain(queued_creation_wake_at)
         .min()
@@ -5499,33 +6103,68 @@ fn start_session_server(
     let session_name = generate_name(NameKind::Session, |candidate_session_name| {
         is_session_name_taken(router_sessions, candidate_session_name)
     });
-    let refuse_creation = |refusal_message: String| {
-        let _ = queued_session_creation
-            .response_sender
-            .send(build_refused_result(refusal_message));
+    let QueuedSessionCreation {
+        profile,
+        working_directory,
+        is_other_user_access_allowed,
+        environment,
+        session_requester,
+    } = queued_session_creation;
+    let start_details = SessionServerStartDetails {
+        session_start: session_requester.find_session_start().cloned(),
+        unread_login_shell: match &environment {
+            #[cfg(unix)]
+            SessionEnvironment::LoginShellUnread { login_shell } => {
+                Some(login_shell.display().to_string())
+            }
+            _ => None,
+        },
     };
+    let has_start_details =
+        start_details.session_start.is_some() || start_details.unread_login_shell.is_some();
 
     let session_server_process = build_session_server_command(
         runtime_directory,
         session_id,
         &session_name,
-        queued_session_creation.profile.as_deref(),
-        queued_session_creation.working_directory.as_deref(),
-        queued_session_creation.is_other_user_access_allowed,
+        profile.as_deref(),
+        working_directory.as_deref(),
+        is_other_user_access_allowed,
+        environment,
     )
-    .and_then(|mut session_server_command| session_server_command.spawn());
+    .and_then(|mut session_server_command| {
+        if has_start_details {
+            session_server_command
+                .arg(START_DETAILS_STDIN_FLAG)
+                .stdin(Stdio::piped());
+        }
+        session_server_command.spawn()
+    });
     let mut child_process = match session_server_process {
         Ok(child_process) => child_process,
         Err(session_start_error) => {
-            refuse_creation(format!(
+            session_requester.refuse(format!(
                 "the session could not be started: {session_start_error}"
             ));
             return None;
         }
     };
+    if let Some(mut session_server_stdin) = child_process.stdin.take() {
+        let details_written = serde_json::to_string(&start_details)
+            .map_err(std::io::Error::from)
+            .and_then(|details_line| writeln!(session_server_stdin, "{details_line}"));
+        if let Err(details_write_error) = details_written {
+            terminate_child_process(&mut child_process);
+            session_requester.refuse(format!(
+                "the session server could not be told about the start: {details_write_error}"
+            ));
+            return None;
+        }
+    }
     let Some(session_server_stdout) = child_process.stdout.take() else {
         terminate_child_process(&mut child_process);
-        refuse_creation("the session server started without a readable output".to_string());
+        session_requester
+            .refuse("the session server started without a readable output".to_string());
         return None;
     };
     let ready_events_sender = router_events_sender.clone();
@@ -5543,7 +6182,7 @@ fn start_session_server(
         });
     if let Err(ready_report_reader_error) = ready_report_reader_thread {
         terminate_child_process(&mut child_process);
-        refuse_creation(format!(
+        session_requester.refuse(format!(
             "the session could not be watched for startup: {ready_report_reader_error}"
         ));
         return None;
@@ -5554,7 +6193,7 @@ fn start_session_server(
         child_process,
         ready_deadline: Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
         is_ready_report_sent,
-        response_sender: queued_session_creation.response_sender,
+        session_requester,
     })
 }
 
@@ -5615,16 +6254,20 @@ fn finish_session_creation(
             socket_address: ready_report.socket_address.clone(),
             process_id,
             has_exit_watcher,
+            session_start: starting_session_server
+                .session_requester
+                .find_session_start()
+                .cloned(),
         },
     );
-    let _ = starting_session_server
-        .response_sender
-        .send(RouterResult::Created(SessionAddress {
+    starting_session_server
+        .session_requester
+        .answer_created(SessionAddress {
             session_id,
             session_name: starting_session_server.session_name,
             socket_address: ready_report.socket_address,
             process_id,
-        }));
+        });
 }
 
 /// Kill a starting session server, remove the files it advertised through
@@ -5649,9 +6292,9 @@ fn refuse_starting_session_server(
         starting_session_server.session_id,
         advertised_endpoint_file.as_ref(),
     );
-    let _ = starting_session_server
-        .response_sender
-        .send(build_refused_result(refusal_message));
+    starting_session_server
+        .session_requester
+        .refuse(refusal_message);
 }
 
 /// Take one attach lookup: ask every advertised session the list does not
@@ -6716,6 +7359,7 @@ fn apply_session_description(
                         socket_address: socket_address.clone(),
                         process_id: 0,
                         has_exit_watcher: false,
+                        session_start: None,
                     },
                 );
                 return;
@@ -6739,6 +7383,7 @@ fn apply_session_description(
                         socket_address: current_endpoint_file.socket_address,
                         process_id: current_endpoint_file.process_id,
                         has_exit_watcher,
+                        session_start: session_overview.session_start,
                     },
                 );
                 return;
@@ -7318,8 +7963,8 @@ fn configure_child_open_file_limit(
 }
 
 /// Build the command that starts one session server: its identity on the
-/// command line, its output piped back for the ready report, and the
-/// directory its first shell opens in.
+/// command line, its output piped back for the ready report, the directory its
+/// first shell opens in, and its environment. Its standard input reads nothing.
 ///
 /// `is_other_user_access_allowed` `Some(true)` adds [`ALLOW_OTHER_USERS_FLAG`]; any other
 /// value leaves the session to its own `koshi.kdl`.
@@ -7333,9 +7978,16 @@ fn build_session_server_command(
     profile: Option<&str>,
     working_directory: Option<&Path>,
     is_other_user_access_allowed: Option<bool>,
+    environment: SessionEnvironment,
 ) -> std::io::Result<std::process::Command> {
     let mut session_server_command =
         std::process::Command::new(koshi_host::program_path::resolve_program_path()?);
+    #[cfg(unix)]
+    if let SessionEnvironment::Variables(variables) = environment {
+        session_server_command.env_clear().envs(variables);
+    }
+    #[cfg(not(unix))]
+    let _ = environment;
     session_server_command
         .arg(SESSION_SERVER_SUBCOMMAND)
         .arg(session_id.to_string())
@@ -7343,7 +7995,7 @@ fn build_session_server_command(
         .arg(RUNTIME_DIRECTORY_FLAG)
         .arg(runtime_directory);
     if let Some(profile) = profile {
-        session_server_command.arg(PROFILE_FLAG).arg(profile);
+        session_server_command.arg(format!("{PROFILE_FLAG}={profile}"));
     }
     if is_other_user_access_allowed == Some(true) {
         session_server_command.arg(ALLOW_OTHER_USERS_FLAG);

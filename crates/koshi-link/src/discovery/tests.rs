@@ -161,6 +161,7 @@ fn build_session_overview(
             created_at: SystemTime::UNIX_EPOCH,
             attached_client_ids: Vec::new(),
             pane_count: pane_discoveries.len(),
+            started_by: None,
         },
         tabs: tab_discoveries,
         panes: pane_discoveries,
@@ -181,6 +182,7 @@ fn build_session_overview(
             pane_area: None,
             terminal_focus: TerminalFocus::Unreported,
         }],
+        session_start: None,
     }
 }
 
@@ -206,12 +208,14 @@ fn session_rows_are_one_row_per_session_carrying_the_owner_of_another_users_sess
                 session_name: "quiet-lake".to_string(),
                 server_name_or_address: None,
                 owner_user_id: None,
+                started_by: None,
             },
             SessionRow {
                 session_id: session_overviews[1].session.session_id,
                 session_name: "amber-fox".to_string(),
                 server_name_or_address: None,
                 owner_user_id: Some(1001),
+                started_by: None,
             },
         ]
     );
@@ -1140,12 +1144,14 @@ fn two_running_sessions_merge_into_one_listing() {
                 session_name: "amber-fox".to_string(),
                 server_name_or_address: None,
                 owner_user_id: None,
+                started_by: None,
             },
             SessionRow {
                 session_id: quiet_session_id,
                 session_name: "quiet-lake".to_string(),
                 server_name_or_address: None,
                 owner_user_id: None,
+                started_by: None,
             },
         ]
     );

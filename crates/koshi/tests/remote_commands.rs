@@ -336,7 +336,8 @@ fn a_join_of_a_session_that_does_not_run_names_the_sessions_that_do() {
 
     let mut terminal_join = desk.join("ghost");
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session ghost; running sessions: {}",
+        "koshi: desk runs no session ghost; running sessions: {}; `koshi --remote desk` starts a new \
+         one",
         session_names.join(", ")
     ));
     assert_eq!(
@@ -349,8 +350,8 @@ fn a_join_of_a_session_that_does_not_run_names_the_sessions_that_do() {
     desk.end_session(1);
     let mut terminal_join = desk.join(&ended_session_id.to_string());
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session {ended_session_id}, and no other session; run `koshi` on \
-         desk to start one, then `koshi join --remote desk` here to open it"
+        "koshi: desk runs no session {ended_session_id}, and no other session; `koshi \
+         --remote desk` starts one"
     ));
     assert_eq!(
         terminal_join.wait_for_exit().code(),
@@ -394,7 +395,7 @@ fn a_terminal_whose_session_ends_while_the_link_is_down_says_so_and_exits_well()
 
     terminal_join.wait_for_terminal_text(&format!(
         "the session ended while the link was down\r\n  desk runs no session {session_id}, and no \
-         other session; run `koshi` on desk to start one"
+         other session; `koshi --remote desk` starts one"
     ));
     assert_eq!(terminal_join.wait_for_exit().code(), Some(0));
 }

@@ -1318,6 +1318,15 @@ pub fn spawn_stand_in_remote_server(answer_frames: Vec<RemoteServerFrame>) -> (S
 pub fn spawn_scripted_remote_server(
     answer_frames_by_connection: impl Iterator<Item = Vec<RemoteServerFrame>> + Send + 'static,
 ) -> (String, String) {
+    spawn_recording_remote_server(answer_frames_by_connection, std::sync::mpsc::channel().0)
+}
+
+/// [`spawn_scripted_remote_server`], and each client frame it reads goes to
+/// `client_frames_sender`.
+pub fn spawn_recording_remote_server(
+    answer_frames_by_connection: impl Iterator<Item = Vec<RemoteServerFrame>> + Send + 'static,
+    client_frames_sender: std::sync::mpsc::Sender<RemoteClientFrame>,
+) -> (String, String) {
     let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
         .expect("the test certificate is generated");
     let certificate_der_bytes = generated_certificate.cert.der().to_vec();
@@ -1345,7 +1354,12 @@ pub fn spawn_scripted_remote_server(
             let Ok((socket, _)) = server_listener.accept() else {
                 return;
             };
-            serve_stand_in_connection(socket, &server_config, &answer_frames);
+            serve_stand_in_connection(
+                socket,
+                &server_config,
+                &answer_frames,
+                &client_frames_sender,
+            );
         }
     });
     (server_address, certificate_fingerprint)
@@ -1360,6 +1374,7 @@ fn serve_stand_in_connection(
     mut socket: TcpStream,
     server_config: &Arc<ServerConfig>,
     answer_frames: &[RemoteServerFrame],
+    client_frames_sender: &std::sync::mpsc::Sender<RemoteClientFrame>,
 ) {
     let mut tls_connection = rustls::Connection::Server(
         ServerConnection::new(Arc::clone(server_config)).expect("the TLS server side starts"),
@@ -1374,9 +1389,12 @@ fn serve_stand_in_connection(
     let (mut frame_reader, mut frame_writer) =
         build_frame_halves(Box::new(tls_reader), Box::new(tls_writer));
     for answer_frame in answer_frames {
-        if frame_reader.recv::<RemoteClientFrame>().is_err()
-            || frame_writer.send(answer_frame).is_err()
-        {
+        let Ok(client_frame) = frame_reader.recv::<RemoteClientFrame>() else {
+            return;
+        };
+        // A test that reads no frames holds no receiver.
+        let _ = client_frames_sender.send(client_frame);
+        if frame_writer.send(answer_frame).is_err() {
             return;
         }
     }

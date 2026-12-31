@@ -1262,10 +1262,12 @@ fn build_session_overview_with_clients(
                 .map(|client_record| client_record.client_id)
                 .collect(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: client_records,
+        session_start: None,
     }
 }
 

@@ -149,6 +149,21 @@ pub enum CliError {
         /// Why no answer came.
         detail: String,
     },
+    /// The link to the server was lost after a request to start a session left
+    /// it, and the server did not answer again. The server may run the session.
+    #[error(
+        "IPC unavailable: the link was lost after the request to start a session left, so \
+         {server_label} can have started it ({detail}); `koshi join --remote {join_arguments}` \
+         opens it"
+    )]
+    RemoteStartUnanswered {
+        /// The saved name of the server, else its first address.
+        server_label: String,
+        /// The server as `--remote` takes it.
+        join_arguments: String,
+        /// Why no answer came.
+        detail: String,
+    },
     /// A runtime or action error surfaced while executing.
     #[error("{detail}")]
     Runtime { detail: String },
@@ -216,6 +231,7 @@ impl From<&CliError> for CliExitCode {
             | CliError::SessionAnswerTimedOut
             | CliError::RouterAnswerTimedOut
             | CliError::RemoteRequestUnanswered { .. }
+            | CliError::RemoteStartUnanswered { .. }
             | CliError::CommittedRequestUnanswered { .. } => CliExitCode::IpcUnavailable,
             CliError::SessionNotFound { .. }
             | CliError::UnknownSession { .. }

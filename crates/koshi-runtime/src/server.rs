@@ -32,6 +32,7 @@ use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, SubscriberId, TabId};
 use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_core::process::{ExitStatus, KillPolicy, PtySize};
+use koshi_core::session_start::SessionStartRecord;
 use koshi_ipc::protocol::{PaintedInputView, ViewerConsent};
 use koshi_layout::solver::{PaneSizing, MIN_PANE_SIZE};
 use koshi_observability::logging::event_log::log_event;
@@ -1816,6 +1817,14 @@ impl Server {
     /// withdraws its endpoint file with the rest of teardown.
     pub fn attach_ipc_server(&mut self, ipc_server: IpcServer) {
         self.ipc_server = Some(ipc_server);
+    }
+
+    /// Record that a command from another machine started the session
+    /// `session_id`. A server that holds no such session records nothing.
+    pub fn set_session_start(&mut self, session_id: SessionId, session_start: SessionStartRecord) {
+        if let Some(session) = self.session_by_id.get_mut(&session_id) {
+            session.session_start = Some(session_start);
+        }
     }
 
     /// Attach the sender end of this server's runtime inbox, which

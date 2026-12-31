@@ -106,6 +106,9 @@ pub struct Surface {
 ///   `last_placement_command_id`, the last pane placement that named the tab.
 ///   6 has no such field.
 /// - 7 has no `PanePlacementCommitted` event.
+/// - The `Discovery` answer carries `started_by` in its session and
+///   `session_start`: the grant that started the session from another
+///   machine, and the record of that start. 6 has no such fields.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -216,6 +219,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// In 4, `Welcome` carries `access_term`: how long the grant that admitted the
 /// connection still works and how long it works in all, or no value for a grant
 /// with no end.
+///
+/// In 4, a `Request` starts a session with `StartSession`, answered with
+/// `SessionStarted` or `SessionNotStarted`, and each session row carries
+/// `started_by`: the name of the grant that started the session from another
+/// machine, for a grant that reaches the whole machine.
 ///
 /// The following frames are in 4 and not in 3:
 ///
@@ -467,7 +475,9 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// and each saved view, the last input the session took; one of format 6 or older
 /// takes `0`. Format 7 also stores the `last_pane_area` of each session, the size
 /// a new pane takes while no client is attached; one of format 6 or older takes
-/// `80x22`. Format 7 also stores each pane state's
+/// `80x22`. Format 7 also stores the `session_start` of each session, the id and
+/// grant of a start from another machine; one of format 6 or older takes
+/// `null`. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
 /// back with a closed request, an empty body and no overflow. The

@@ -588,11 +588,12 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 session_rows: vec![RemoteSessionRow {
                     session_id: SessionId::from_uuid(build_fixed_test_uuid()),
                     session_name: "quiet-lake".to_string(),
+                    started_by: None,
                 }],
                 has_whole_machine_grant: true,
                 unanswered_session_count: 0,
             }),
-            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake"}],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
+            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake","started_by":null}],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
         ),
         (
             RemoteServerFrame::Sessions(RemoteSessionListing {
@@ -919,6 +920,7 @@ fn a_server_frame_or_row_carrying_an_unknown_field_still_decodes() {
         RemoteSessionRow {
             session_id: SessionId::from_uuid(build_fixed_test_uuid()),
             session_name: "quiet-lake".to_string(),
+            started_by: None,
         }
     );
 

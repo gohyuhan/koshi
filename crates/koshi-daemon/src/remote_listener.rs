@@ -109,6 +109,7 @@ use serde::Deserialize;
 
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
+use koshi_core::session_start::SessionStartId;
 use koshi_host::tailscale_status::read_tailscale_status;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
 use koshi_ipc::forward_listen::{StoppableTcpListener, TcpAcceptStop};
@@ -125,10 +126,10 @@ use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, AccessTerm, ForwardCredential, ForwardReturn, RemoteClientFrame,
-    RemoteServerFrame, RemoteSessionListing, CONNECTION_LIMIT_MESSAGE,
-    CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
-    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
-    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    RemoteRequest, RemoteRequestAnswer, RemoteServerFrame, RemoteSessionListing,
+    CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
+    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION,
+    RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
     SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
@@ -143,7 +144,7 @@ use koshi_runtime::executable_watch::ExecutableWatch;
 
 use crate::file_service::write::CommitPermit;
 use crate::remote_request::{run_remote_request, RemoteRequestCaller};
-use crate::router::{check_router_executable_file, RouterEvent};
+use crate::router::{check_router_executable_file, RouterEvent, StartWaiter};
 use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id};
 
 /// How long the connection's thread spends on the TLS handshake, on reading
@@ -214,6 +215,21 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes: how to open the session, or why the frame
         /// is refused.
         response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
+    },
+    /// Start a session for one [`RemoteRequest::StartSession`] of an admitted
+    /// connection.
+    StartSession {
+        /// The number this connection is registered under.
+        remote_connection_id: u64,
+        /// The id the viewer made for this start.
+        session_start_id: SessionStartId,
+        /// The `--profile` name the session opens.
+        profile: Option<String>,
+        /// Whether the request is sent again.
+        is_sent_again: bool,
+        /// Where the answer goes: the session, why none started, or why the
+        /// frame is refused.
+        start_waiter: StartWaiter,
     },
     /// Start one [`RemoteClientFrame::Request`] of an admitted connection.
     StartRequest {
@@ -474,6 +490,9 @@ impl AdmissionRefusal {
 pub(crate) enum LocateRefusal {
     /// A revoke dropped the connection. The caller gets [`REMOTE_REFUSED`].
     ConnectionDropped,
+    /// The token store could not be read, so the grant of the caller could not
+    /// be checked. The caller gets [`CONNECTION_NOT_SERVED_MESSAGE`].
+    GrantNotChecked,
     /// The selector names no session of this user's, or the scope does not
     /// cover that session. The caller gets a
     /// [`RemoteServerFrame::SessionNotReached`] with the sessions its scope
@@ -2363,6 +2382,48 @@ fn process_admitted_remote_frames(
                 }
                 continue;
             }
+            RemoteClientFrame::Request(remote_request)
+                if matches!(*remote_request, RemoteRequest::StartSession { .. }) =>
+            {
+                let RemoteRequest::StartSession {
+                    session_start_id,
+                    profile,
+                    is_sent_again,
+                } = *remote_request
+                else {
+                    unreachable!("the arm guard matched a StartSession");
+                };
+                let remote_connection_id = admitted_connection.remote_connection_id;
+                let Some(start_answer) =
+                    ask_router_dispatcher(dispatcher_events_sender, |start_waiter| {
+                        AdmissionAsk::StartSession {
+                            remote_connection_id,
+                            session_start_id,
+                            profile,
+                            is_sent_again,
+                            start_waiter,
+                        }
+                    })
+                else {
+                    return AdmittedFramesEnd::Ended;
+                };
+                let request_answer = match start_answer {
+                    Ok(Ok(started_session)) => RemoteRequestAnswer::SessionStarted(started_session),
+                    Ok(Err(start_refusal)) => RemoteRequestAnswer::SessionNotStarted(start_refusal),
+                    Err(locate_refusal) => {
+                        send_locate_refusal(writer, locate_refusal);
+                        return AdmittedFramesEnd::Refused;
+                    }
+                };
+                let answer_frame = RemoteServerFrame::RequestAnswer {
+                    gap_notes: Vec::new(),
+                    request_result: Ok(Box::new(request_answer)),
+                };
+                if send_remote_frame(writer, &answer_frame).is_err() {
+                    return AdmittedFramesEnd::Ended;
+                }
+                continue;
+            }
             RemoteClientFrame::Request(remote_request) => {
                 let remote_connection_id = admitted_connection.remote_connection_id;
                 let Some(request_admission) =
@@ -2458,6 +2519,12 @@ fn process_admitted_remote_frames(
 fn send_locate_refusal(writer: &mut (impl Write + Deadlined), locate_refusal: LocateRefusal) {
     match locate_refusal {
         LocateRefusal::ConnectionDropped => send_refusal(writer),
+        LocateRefusal::GrantNotChecked => send_refusal_message(
+            writer,
+            CONNECTION_NOT_SERVED_MESSAGE,
+            None,
+            Instant::now() + REFUSAL_WINDOW_DURATION,
+        ),
         LocateRefusal::SessionNotReached(remote_session_listing) => {
             writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
             let _ = send_remote_frame(

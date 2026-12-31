@@ -998,6 +998,7 @@ fn listed_rows_arrive_exactly_as_the_server_sent_them() {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "dev\x1b[2K".to_string(),
+                started_by: None,
             }],
             has_whole_machine_grant: true,
             unanswered_session_count: 0,
@@ -1009,6 +1010,7 @@ fn listed_rows_arrive_exactly_as_the_server_sent_them() {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "dev\x1b[2K".to_string(),
+                started_by: None,
             }],
             ..build_empty_session_listing()
         }
@@ -1022,6 +1024,7 @@ fn a_listing_keeps_the_order_the_server_holds_its_sessions_in() {
         .map(|session_name| RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: session_name.to_string(),
+            started_by: None,
         })
         .collect();
     let mut remote_link =
@@ -1631,6 +1634,7 @@ fn build_named_session_rows(session_names: &[&str]) -> Vec<RemoteSessionRow> {
         .map(|session_name| RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: (*session_name).to_string(),
+            started_by: None,
         })
         .collect()
 }
@@ -1648,12 +1652,13 @@ fn an_attach_to_a_session_that_does_not_run_names_the_server_and_its_sessions() 
                 ]),
                 ..build_empty_session_listing()
             },
-            "desk runs no session quiet-lake; running sessions: amber-fox, blue[2K-owl, red",
+            "desk runs no session quiet-lake; running sessions: amber-fox, blue[2K-owl, red; `koshi \
+             --remote desk` starts a new one",
         ),
         (
             build_empty_session_listing(),
-            "desk runs no session quiet-lake, and no other session; run `koshi` on desk to start \
-             one, then `koshi join --remote desk` here to open it",
+            "desk runs no session quiet-lake, and no other session; `koshi --remote desk` starts \
+             one",
         ),
         (
             RemoteSessionListing {
@@ -1705,8 +1710,7 @@ fn a_server_with_no_session_names_the_next_command() {
     for (remote_session_listing, expected_message) in [
         (
             build_empty_session_listing(),
-            "desk runs no session; run `koshi` on desk to start one, then `koshi join --remote \
-             desk` here to open it",
+            "desk runs no session; `koshi --remote desk` starts one",
         ),
         (
             RemoteSessionListing {

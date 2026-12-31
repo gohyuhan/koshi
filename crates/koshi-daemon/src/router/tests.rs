@@ -99,6 +99,7 @@ fn build_session_registry(session_entries: &[(SessionId, &str)]) -> SessionRegis
                     socket_address: compute_socket_address(Path::new("/nowhere"), *session_id),
                     process_id: 4242,
                     has_exit_watcher: true,
+                    session_start: None,
                 },
             )
         })
@@ -134,7 +135,7 @@ fn the_name_walk_rejects_a_name_a_starting_session_server_holds() {
             child_process: spawn_running_child("sleep 30"),
             ready_deadline: Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     assert!(is_session_name_taken(&router_sessions, "S-quiet-lake"));
@@ -269,6 +270,7 @@ fn build_foreign_session_record(session_id: SessionId, session_name: &str) -> Se
         socket_address: build_foreign_socket_address(session_id),
         process_id: 0,
         has_exit_watcher: false,
+        session_start: None,
     }
 }
 
@@ -1403,10 +1405,12 @@ fn build_test_session_overview(
             created_at: session_created_at,
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 
@@ -1540,6 +1544,7 @@ fn the_startup_registers_a_session_another_local_user_started() {
                 socket_address: foreign_socket_address,
                 process_id: 0,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
     );
@@ -1724,6 +1729,7 @@ pub(super) fn build_no_remote_state() -> RemoteState {
         next_address_watch_number: 0,
         admission_limits: AdmissionLimits::new(),
         data_directory: None,
+        ended_grant_token_hashes: Vec::new(),
         admitted_remote_connections: Vec::new(),
         forward_registry: ForwardConnectionRegistry::default(),
         forward_records: ForwardRecordRegistry::default(),
@@ -2427,6 +2433,7 @@ fn a_lookup_for_a_session_that_answers_hands_back_where_it_listens() {
                 socket_address,
                 process_id: 4242,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )]),
         "a session that answered stays in the list"
@@ -2482,6 +2489,7 @@ fn a_lookup_registers_a_session_the_list_did_not_hold() {
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "no watcher takes a process id no running process holds"
@@ -2747,6 +2755,7 @@ fn a_session_still_being_described_is_not_asked_again_until_its_answer_is_applie
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -2868,6 +2877,7 @@ fn a_gone_answer_after_the_endpoint_file_was_rewritten_asks_the_session_again() 
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -3230,6 +3240,7 @@ fn build_unwatched_session_record(socket_address: String) -> SessionRecord {
         socket_address,
         process_id: 4242,
         has_exit_watcher: false,
+        session_start: None,
     }
 }
 
@@ -4143,6 +4154,7 @@ fn a_reported_exit_for_a_session_that_still_listens_keeps_it_listed_and_unwatche
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "the record takes the process id the endpoint file names"
@@ -4199,6 +4211,7 @@ fn a_reported_exit_probes_the_address_the_endpoint_file_names_now() {
                 socket_address: served_socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4453,6 +4466,7 @@ fn a_remote_row_request_answers_at_once_and_lists_a_session_once_its_answer_arri
             session_rows: vec![RemoteSessionRow {
                 session_id: unlisted_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             }],
             has_whole_machine_grant: true,
             unanswered_session_count: 0,
@@ -4511,6 +4525,7 @@ fn a_late_answer_that_reaches_the_dispatcher_registers_the_session() {
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4792,6 +4807,7 @@ fn a_late_answer_from_a_session_another_local_user_started_registers_it() {
                 socket_address: foreign_socket_address,
                 process_id: 0,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4970,7 +4986,7 @@ fn the_description_scan_skips_a_session_a_starting_session_server_holds() {
             child_process: spawn_running_child("sleep 30"),
             ready_deadline: Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     let surveyed_session_ids = start_unlisted_session_descriptions(
@@ -5244,7 +5260,8 @@ fn a_session_creation_waits_while_a_description_asked_less_than_5_seconds_ago_is
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     advance_session_creations(
@@ -5283,7 +5300,8 @@ fn a_session_creation_does_not_wait_for_a_description_asked_5_seconds_ago() {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
     let now = Instant::now();
 
@@ -5321,7 +5339,8 @@ fn a_session_server_that_prints_no_ready_line_is_refused_and_leaves_nothing_behi
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
     let (router_events_sender, router_events_receiver) = mpsc::channel();
 
@@ -5372,7 +5391,7 @@ fn build_starting_session_server(
             child_process: spawn_running_child("sleep 30"),
             ready_deadline,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         },
         response_receiver,
     )
@@ -5467,6 +5486,7 @@ fn a_ready_report_registers_the_session_and_answers_its_creation() {
                 socket_address,
                 process_id: child_process_id,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )])
     );
@@ -5549,7 +5569,8 @@ fn a_due_restart_keeps_every_waiting_request_and_its_starting_session_server() {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender: creation_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(creation_sender),
         });
     let (starting_session_server, starting_receiver) = build_starting_session_server(
         starting_session_id,
@@ -5901,6 +5922,7 @@ fn the_session_server_starts_in_the_directory_the_request_named() {
         None,
         Some(working_directory.path()),
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5930,6 +5952,7 @@ fn a_create_that_asked_for_no_other_users_starts_the_session_without_the_flag() 
         None,
         None,
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5958,6 +5981,7 @@ fn a_create_that_asked_for_the_other_users_starts_the_session_under_the_flag() {
         Some("dev"),
         None,
         Some(true),
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5969,8 +5993,7 @@ fn a_create_that_asked_for_the_other_users_starts_the_session_under_the_flag() {
             "S-quiet-lake".to_string(),
             "--runtime-dir".to_string(),
             runtime_directory.path().to_string_lossy().into_owned(),
-            "--profile".to_string(),
-            "dev".to_string(),
+            "--profile=dev".to_string(),
             "--allow-other-users".to_string(),
         ]
     );
@@ -5990,6 +6013,7 @@ fn a_create_that_refused_the_other_users_starts_the_session_without_the_flag() {
         None,
         None,
         Some(false),
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -6028,6 +6052,7 @@ fn a_create_that_names_no_directory_leaves_the_child_where_the_router_is() {
         None,
         None,
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -6360,6 +6385,7 @@ fn a_session_described_with_an_inherited_process_reports_its_exit() {
                 socket_address,
                 process_id: session_process_id,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )]),
         "a session whose process is an adopted child is watched"
@@ -6437,6 +6463,7 @@ fn a_session_described_with_a_process_no_thread_waits_on_has_no_exit_watcher() {
                 socket_address,
                 process_id: session_process.id(),
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "a session whose process no thread waits on is not watched"
@@ -7650,6 +7677,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             next_address_watch_number: 0,
             admission_limits: AdmissionLimits::new(),
             data_directory: Some(held_data_directory),
+            ended_grant_token_hashes: Vec::new(),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -7840,10 +7868,12 @@ fn an_attach_that_reaches_no_session_names_the_sessions_the_scope_reaches() {
     let reached_row = RemoteSessionRow {
         session_id: reached_session_id,
         session_name: "S-quiet-lake".to_string(),
+        started_by: None,
     };
     let other_row = RemoteSessionRow {
         session_id: other_session_id,
         session_name: "S-loud-river".to_string(),
+        started_by: None,
     };
     let unknown_name = || SessionSelector::SessionName("nosuch".to_string());
 
@@ -7996,6 +8026,7 @@ fn a_secret_on_one_session_is_shown_that_session_and_no_other() {
         vec![RemoteSessionRow {
             session_id: reached_session_id,
             session_name: "S-quiet-lake".to_string(),
+            started_by: None,
         }]
     );
     assert_eq!(
@@ -8009,10 +8040,12 @@ fn a_secret_on_one_session_is_shown_that_session_and_no_other() {
             RemoteSessionRow {
                 session_id: other_session_id,
                 session_name: "S-loud-river".to_string(),
+                started_by: None,
             },
             RemoteSessionRow {
                 session_id: reached_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
         ],
         "a host-wide grant is shown every session, in name order"
@@ -8041,10 +8074,12 @@ fn two_sessions_carrying_one_name_are_listed_in_id_order() {
             RemoteSessionRow {
                 session_id: first_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
             RemoteSessionRow {
                 session_id: second_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
         ]
     );
@@ -8167,6 +8202,7 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
             socket_address: compute_socket_address(Path::new("/nowhere"), foreign_session_id),
             process_id: 0,
             has_exit_watcher: false,
+            session_start: None,
         },
     );
     let locate_session = |session_selector: &SessionSelector| {
@@ -8183,6 +8219,7 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
         vec![RemoteSessionRow {
             session_id: own_session_id,
             session_name: "S-quiet-lake".to_string(),
+            started_by: None,
         }],
         "a host-wide grant is shown the session this router started and no other"
     );
@@ -8355,6 +8392,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             next_address_watch_number: 0,
             admission_limits: AdmissionLimits::new(),
             data_directory: Some(held_data_directory),
+            ended_grant_token_hashes: Vec::new(),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -13724,4 +13762,433 @@ fn a_follow_sends_the_edits_that_do_not_fit_one_frame_first_and_ends_when_its_co
     ));
     drop(change_sender);
     follow_thread.join().expect("the follow ends");
+}
+
+/// The sessions and the remote state of a router that admitted connection 7 on
+/// a grant of `token_scope`, with its token store. The connection's other end is
+/// held open.
+struct StartScene {
+    runtime_directory: tempfile::TempDir,
+    token_store_path: PathBuf,
+    router_sessions: RouterSessions,
+    remote_state: RemoteState,
+    token_hash: String,
+    _caller_stream: TcpStream,
+}
+
+impl StartScene {
+    fn new(token_scope: TokenScope, expires_at: Option<SystemTime>) -> StartScene {
+        let runtime_directory = build_test_runtime_directory();
+        let token_store_path = resolve_token_store_path(runtime_directory.path());
+        let mut token_store = TokenStore::new();
+        let connection_token = add_test_grant(
+            &mut token_store,
+            "ada",
+            token_scope,
+            SystemTime::now() - Duration::from_secs(60),
+            expires_at,
+        );
+        token_store
+            .write_token_store_to_path(&token_store_path)
+            .expect("the token store is written");
+        let token_hash = hash_connection_token(&connection_token);
+        let mut remote_state = build_no_remote_state();
+        let (caller_stream, served_stream) = build_loopback_connection_pair();
+        remote_state
+            .admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: token_hash.clone(),
+                tcp_stream: served_stream,
+                remote_connection_id: 7,
+                granted_identity: "ada".to_string(),
+                has_whole_machine_grant: true,
+                grant_period: GrantPeriod {
+                    issued_at: SystemTime::UNIX_EPOCH,
+                    expires_at: None,
+                },
+                connection_role: RemoteConnectionRole::Admitted,
+            });
+        StartScene {
+            runtime_directory,
+            token_store_path,
+            router_sessions: RouterSessions::from_session_registry(SessionRegistry::new()),
+            remote_state,
+            token_hash,
+            _caller_stream: caller_stream,
+        }
+    }
+
+    /// Ask for the start `session_start_id` as connection
+    /// `remote_connection_id`, and hand back where its answer arrives.
+    fn take_start(
+        &mut self,
+        remote_connection_id: u64,
+        session_start_id: SessionStartId,
+    ) -> Receiver<Result<RemoteStartOutcome, LocateRefusal>> {
+        let (start_waiter, start_answers) = mpsc::channel();
+        take_remote_start(
+            self.runtime_directory.path(),
+            Some(&self.token_store_path),
+            &mut self.router_sessions,
+            &self.remote_state,
+            &build_unread_router_events_sender(),
+            remote_connection_id,
+            session_start_id,
+            None,
+            false,
+            start_waiter,
+        );
+        start_answers
+    }
+
+    fn build_session_start(&self, session_start_id: SessionStartId) -> SessionStartRecord {
+        SessionStartRecord {
+            session_start_id,
+            granted_identity: "ada".to_string(),
+            grant_token_hash: self.token_hash.clone(),
+        }
+    }
+}
+
+fn build_session_start_id(number: u128) -> SessionStartId {
+    serde_json::from_str(&format!("\"00000000-0000-0000-0000-{number:012}\"")).expect("a UUID text")
+}
+
+#[test]
+fn a_start_is_taken_from_a_grant_that_reaches_the_whole_machine_alone() {
+    let ended_at = SystemTime::now() - Duration::from_secs(1);
+    let mut whole_machine = StartScene::new(TokenScope::HostWide, None);
+    let start_answers = whole_machine.take_start(7, build_session_start_id(1));
+    assert_eq!(start_answers.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        whole_machine.router_sessions.preparing_remote_starts.len(),
+        1
+    );
+    assert_eq!(
+        whole_machine.router_sessions.preparing_remote_starts[0].session_start,
+        whole_machine.build_session_start(build_session_start_id(1))
+    );
+
+    for (mut scene, remote_connection_id, expected_answer) in [
+        (
+            StartScene::new(TokenScope::Session(SessionId::new()), None),
+            7,
+            Ok(Err(SessionStartRefusal::OneSessionGrant)),
+        ),
+        (
+            StartScene::new(TokenScope::HostWide, Some(ended_at)),
+            7,
+            Err(LocateRefusal::ConnectionDropped),
+        ),
+        (
+            StartScene::new(TokenScope::HostWide, None),
+            8,
+            Err(LocateRefusal::ConnectionDropped),
+        ),
+    ] {
+        let start_answers = scene.take_start(remote_connection_id, build_session_start_id(1));
+        assert_eq!(start_answers.try_recv(), Ok(expected_answer));
+        assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+    }
+}
+
+#[test]
+fn a_start_is_refused_when_the_grant_cannot_be_checked_or_a_restart_is_due() {
+    let mut unreadable_store = StartScene::new(TokenScope::HostWide, None);
+    std::fs::write(&unreadable_store.token_store_path, b"not a token store")
+        .expect("the store is overwritten");
+    assert_eq!(
+        unreadable_store
+            .take_start(7, build_session_start_id(1))
+            .try_recv(),
+        Ok(Err(LocateRefusal::GrantNotChecked))
+    );
+
+    let mut restarting = StartScene::new(TokenScope::HostWide, None);
+    restarting.router_sessions.is_restart_pending = true;
+    assert_eq!(
+        restarting
+            .take_start(7, build_session_start_id(1))
+            .try_recv(),
+        Ok(Err(LocateRefusal::RouterRestarting))
+    );
+}
+
+#[test]
+fn a_start_sent_again_joins_the_one_under_way_and_answers_with_the_session_it_made() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let session_start_id = build_session_start_id(1);
+    let _first_answers = scene.take_start(7, session_start_id);
+    let _second_answers = scene.take_start(7, session_start_id);
+    let _other_answers = scene.take_start(7, build_session_start_id(2));
+    assert_eq!(
+        scene
+            .router_sessions
+            .preparing_remote_starts
+            .iter()
+            .map(|preparing_start| preparing_start.start_waiters.len())
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+
+    let mut started = StartScene::new(TokenScope::HostWide, None);
+    let session_id = SessionId::new();
+    started.router_sessions.session_registry =
+        build_session_registry(&[(session_id, "S-quiet-lake")]);
+    let session_start = started.build_session_start(session_start_id);
+    started
+        .router_sessions
+        .session_registry
+        .get_mut(&session_id)
+        .expect("the session is listed")
+        .session_start = Some(session_start);
+    assert_eq!(
+        started.take_start(7, session_start_id).try_recv(),
+        Ok(Ok(Ok(StartedSession {
+            session_id,
+            session_name: "S-quiet-lake".to_string(),
+        })))
+    );
+
+    // The same id under another grant is another start.
+    let mut other_grant = StartScene::new(TokenScope::HostWide, None);
+    other_grant.router_sessions.session_registry =
+        std::mem::take(&mut started.router_sessions.session_registry);
+    assert_eq!(
+        other_grant.take_start(7, session_start_id).try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    assert_eq!(other_grant.router_sessions.preparing_remote_starts.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_revoke_ends_every_start_of_the_grant_that_is_not_ready_and_no_other() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let preparing_answers = scene.take_start(7, build_session_start_id(1));
+    let mut other_session_start = scene.build_session_start(build_session_start_id(2));
+    other_session_start.grant_token_hash = "c".repeat(64);
+    let build_requester = |session_start: SessionStartRecord| {
+        let (start_waiter, start_answers) = mpsc::channel();
+        (
+            SessionRequester::RemoteDevice {
+                session_start,
+                start_waiters: vec![start_waiter],
+            },
+            start_answers,
+        )
+    };
+    let (queued_requester, queued_answers) =
+        build_requester(scene.build_session_start(build_session_start_id(3)));
+    let (other_requester, other_answers) = build_requester(other_session_start);
+    for session_requester in [queued_requester, other_requester] {
+        scene
+            .router_sessions
+            .queued_session_creations
+            .push(QueuedSessionCreation {
+                profile: None,
+                working_directory: None,
+                is_other_user_access_allowed: None,
+                environment: SessionEnvironment::Router,
+                session_requester,
+            });
+    }
+    let (starting_requester, starting_answers) =
+        build_requester(scene.build_session_start(build_session_start_id(4)));
+    let (mut starting_server, _local_receiver) = build_starting_session_server(
+        SessionId::new(),
+        Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
+    );
+    starting_server.session_requester = starting_requester;
+    let child_process_id = starting_server.child_process.id();
+    scene
+        .router_sessions
+        .starting_session_servers
+        .push(starting_server);
+
+    let token_hash = scene.token_hash.clone();
+    scene
+        .remote_state
+        .close_connections_for_token_hashes(&[token_hash]);
+    assert_eq!(
+        scene.remote_state.ended_grant_token_hashes,
+        [scene.token_hash.clone()]
+    );
+    // A description not yet answered holds the other grant's creation queued.
+    let now = Instant::now();
+    insert_description_in_flight(&mut scene.router_sessions, SessionId::new(), now);
+    advance_waiting_requests(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &mut scene.remote_state,
+        &build_unread_router_events_sender(),
+        now,
+    );
+
+    let ended_refusal = Ok(Ok(Err(SessionStartRefusal::NotStarted {
+        reason: "the access that asked for this session ended".to_string(),
+    })));
+    assert_eq!(
+        preparing_answers.try_recv(),
+        Ok(Err(LocateRefusal::ConnectionDropped))
+    );
+    assert_eq!(queued_answers.try_recv(), ended_refusal);
+    assert_eq!(starting_answers.try_recv(), ended_refusal);
+    assert_eq!(other_answers.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+    assert_eq!(scene.router_sessions.queued_session_creations.len(), 1);
+    assert_eq!(scene.router_sessions.starting_session_servers.len(), 0);
+    assert!(is_process_collected(child_process_id));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remote_start_whose_session_is_not_ready_in_time_is_refused_and_killed() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let (start_waiter, start_answers) = mpsc::channel();
+    let (mut starting_server, _local_receiver) =
+        build_starting_session_server(SessionId::new(), Instant::now());
+    starting_server.session_requester = SessionRequester::RemoteDevice {
+        session_start: scene.build_session_start(build_session_start_id(1)),
+        start_waiters: vec![start_waiter],
+    };
+    let child_process_id = starting_server.child_process.id();
+    scene
+        .router_sessions
+        .starting_session_servers
+        .push(starting_server);
+
+    advance_session_creations(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        Instant::now(),
+    );
+
+    assert_eq!(
+        start_answers.try_recv(),
+        Ok(Ok(Err(SessionStartRefusal::NotStarted {
+            reason: "the session did not report a bound socket".to_string(),
+        })))
+    );
+    assert_eq!(scene.router_sessions.starting_session_servers.len(), 0);
+    assert!(is_process_collected(child_process_id));
+}
+
+#[test]
+fn a_start_sent_again_is_refused_while_a_session_does_not_answer() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let silent_session_id = SessionId::new();
+    let asked_at = compute_expired_asked_at();
+    insert_description_in_flight(&mut scene.router_sessions, silent_session_id, asked_at);
+    let (start_waiter, start_answers) = mpsc::channel();
+    let session_start = scene.build_session_start(build_session_start_id(1));
+    scene
+        .router_sessions
+        .preparing_remote_starts
+        .push(PreparingRemoteStart {
+            session_start,
+            profile: None,
+            start_waiters: vec![start_waiter],
+            awaited_descriptions: Some((BTreeSet::from([silent_session_id]), asked_at)),
+        });
+
+    advance_remote_starts(
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        Instant::now(),
+    );
+
+    assert_eq!(
+        start_answers.try_recv(),
+        Ok(Ok(Err(SessionStartRefusal::NotStarted {
+            reason: "a session on this machine does not answer, so koshi cannot tell whether it \
+                     is the one this request started; try again in a moment"
+                .to_string(),
+        })))
+    );
+    assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+}
+
+#[test]
+fn a_start_with_no_home_folder_to_open_is_refused_naming_it() {
+    assert_eq!(
+        prepare_session_start(None).err(),
+        Some("this account has no home folder".to_string())
+    );
+
+    let parent_directory = build_test_runtime_directory();
+    let missing_home = parent_directory.path().join("gone");
+    let refusal_message = prepare_session_start(Some(missing_home.clone()))
+        .err()
+        .expect("a missing folder is refused");
+    assert_eq!(
+        refusal_message.split(": ").next(),
+        Some(
+            format!(
+                "the home folder {} cannot be opened",
+                missing_home.display()
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn a_remote_listing_names_who_started_a_session_to_a_whole_machine_grant_alone() {
+    let session_id = SessionId::new();
+    let mut session_registry = build_session_registry(&[(session_id, "S-quiet-lake")]);
+    session_registry
+        .get_mut(&session_id)
+        .expect("the session is listed")
+        .session_start = Some(SessionStartRecord {
+        session_start_id: build_session_start_id(1),
+        granted_identity: "ada".to_string(),
+        grant_token_hash: "a".repeat(64),
+    });
+
+    for (token_scope, started_by) in [
+        (TokenScope::HostWide, Some("ada".to_string())),
+        (TokenScope::Session(session_id), None),
+    ] {
+        assert_eq!(
+            list_remote_session_rows(&session_registry, &token_scope),
+            [RemoteSessionRow {
+                session_id,
+                session_name: "S-quiet-lake".to_string(),
+                started_by,
+            }],
+            "{token_scope:?}"
+        );
+    }
+}
+
+#[test]
+fn a_start_sent_again_after_a_router_restart_answers_with_the_session_that_describes_it() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let session_id = SessionId::new();
+    let socket_address = compute_socket_address(scene.runtime_directory.path(), session_id);
+    write_test_endpoint_file(scene.runtime_directory.path(), session_id, &socket_address);
+    let described_endpoint_file =
+        read_current_endpoint_file(scene.runtime_directory.path(), session_id);
+    let mut session_overview = build_test_session_overview(session_id, "S-quiet-lake", UNIX_EPOCH);
+    session_overview.session_start = Some(scene.build_session_start(build_session_start_id(1)));
+
+    apply_session_description(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        session_id,
+        &DescribedSessionOrigin::ThisUser,
+        described_endpoint_file.as_ref(),
+        Ok(session_overview),
+    );
+
+    assert_eq!(
+        scene.take_start(7, build_session_start_id(1)).try_recv(),
+        Ok(Ok(Ok(StartedSession {
+            session_id,
+            session_name: "S-quiet-lake".to_string(),
+        })))
+    );
 }

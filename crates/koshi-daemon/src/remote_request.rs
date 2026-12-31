@@ -82,6 +82,9 @@ impl RemoteRequestCaller<'_> {
             discovered_sessions
         };
         match remote_request {
+            RemoteRequest::StartSession { .. } => {
+                unreachable!("a start is answered by the router's dispatcher")
+            }
             RemoteRequest::RunInSession {
                 session_target,
                 source_client_id,

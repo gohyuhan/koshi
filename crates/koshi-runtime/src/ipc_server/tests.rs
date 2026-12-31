@@ -3303,10 +3303,12 @@ fn build_overview_named(session_name: &str) -> SessionOverview {
             created_at: SystemTime::UNIX_EPOCH,
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 
@@ -10163,4 +10165,52 @@ fn a_caller_that_closes_its_connection_before_the_answer_is_reported_as_left() {
     drop(caller);
     ipc_server.shutdown();
     delete_test_directory(&runtime_directory);
+}
+
+#[test]
+fn what_a_caller_sees_of_a_session_start_follows_where_it_calls_from() {
+    let mut session_overview = build_overview_named("quiet-lake");
+    session_overview.session.started_by = Some("ada".to_string());
+    session_overview.session_start = Some(koshi_core::session_start::SessionStartRecord {
+        session_start_id: koshi_ipc::remote_wire::generate_session_start_id(),
+        granted_identity: "ada".to_string(),
+        grant_token_hash: "a".repeat(64),
+    });
+
+    for (client_origin, keeps_started_by, keeps_session_start) in [
+        (ClientOrigin::Local { is_same_user: true }, true, true),
+        (
+            ClientOrigin::Local {
+                is_same_user: false,
+            },
+            false,
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+            true,
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            false,
+            false,
+        ),
+    ] {
+        let mut seen_overview = session_overview.clone();
+        clear_session_start_unseen_by(&mut seen_overview, client_origin);
+
+        let mut expected_overview = session_overview.clone();
+        if !keeps_started_by {
+            expected_overview.session.started_by = None;
+        }
+        if !keeps_session_start {
+            expected_overview.session_start = None;
+        }
+        assert_eq!(seen_overview, expected_overview, "{client_origin:?}");
+    }
 }

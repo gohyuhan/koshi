@@ -1076,6 +1076,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "pin-pane",
         "place-pane",
         "previous-tab",
+        "print-environment",
         "remote",
         "resize-pane",
         "restart-servers",
@@ -1166,6 +1167,7 @@ fn serve_session_parses_its_two_positionals_and_every_flag() {
             resume_state_path: None,
             supervisor_token: None,
             supervisor_pid: None,
+            should_read_start_details: false,
         }
     );
     assert_eq!(
@@ -1195,6 +1197,7 @@ fn serve_session_parses_its_two_positionals_and_every_flag() {
             resume_state_path: Some(PathBuf::from("image.bin")),
             supervisor_token: Some(ConnectionToken::from_secret("secret")),
             supervisor_pid: Some(4321),
+            should_read_start_details: false,
         }
     );
 }
@@ -1238,6 +1241,7 @@ fn serve_session_supervisor_pid_takes_the_u32_range_and_nothing_past_it() {
             resume_state_path: None,
             supervisor_token: None,
             supervisor_pid: Some(u32::MAX),
+            should_read_start_details: false,
         }
     );
     assert_eq!(
@@ -1395,7 +1399,8 @@ fn the_help_hides_the_self_run_subcommands_and_attach() {
             "start-router",
             "serve-session",
             "serve-pty-supervisor",
-            "resume-support"
+            "resume-support",
+            "print-environment"
         ]
     );
 }
@@ -1509,7 +1514,8 @@ fn resize_pane_help_renders_its_about_usage_and_flags() {
          place; defaults to the issuing client, else the session's only attached one\n\n      \
          --remote <SERVER>\n          \
          Run this invocation against the machine SERVER names — the name it was saved under, \
-         or the `host:port` it listens on — instead of this one\n\n  \
+         or the `host:port` it listens on — instead of this one. With no command, start a \
+         session there\n\n  \
          -h, --help\n          Print help (see a summary with '-h')\n"
     );
 }

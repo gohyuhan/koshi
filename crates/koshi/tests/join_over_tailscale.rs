@@ -204,8 +204,10 @@ impl Laptop {
 /// What a join that saved `desk` prints with no terminal.
 fn build_joined_output() -> KoshiRunOutput {
     KoshiRunOutput {
-        standard_output: "Saved desk. Run `koshi join --remote desk` to open its sessions.\n"
-            .to_string(),
+        standard_output:
+            "Saved desk. Run `koshi join --remote desk` to open its sessions, or `koshi \
+                          --headless --remote desk` to start one.\n"
+                .to_string(),
         standard_error: String::new(),
         exit_code: Some(0),
     }
@@ -214,10 +216,7 @@ fn build_joined_output() -> KoshiRunOutput {
 /// The failure of a command for the server `server_label`, which runs no
 /// session.
 fn format_no_session_text(server_label: &str) -> String {
-    format!(
-        "{server_label} runs no session; run `koshi` on {server_label} to start one, then `koshi \
-         join --remote {server_label}` here to open it"
-    )
+    format!("{server_label} runs no session; `koshi --headless --remote {server_label}` starts one")
 }
 
 /// What a command that failed with `error_text` prints.

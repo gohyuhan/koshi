@@ -3929,6 +3929,7 @@ pub fn attach_selected_session(
         config_directory.as_deref(),
         loaded_app_config,
         rejoin_claim_reading,
+        None,
     )
 }
 
@@ -3973,6 +3974,48 @@ pub fn return_to_remote_session(
         koshi_paths::resolve_config_directory().as_deref(),
         loaded_app_config,
         Ok(Some(rejoin_claim)),
+        None,
+    )
+}
+
+/// How a join of a session on a saved server ended.
+#[derive(Debug)]
+pub enum RemoteJoinEnd {
+    /// The terminal joined a session and left it.
+    Left,
+    /// The person picked the row for a new session in the numbered list. It
+    /// holds the config the join was given, for the attachment to the new
+    /// session.
+    NewSessionPicked(LoadedAppConfig),
+    /// The server runs no session and this machine can start one. It holds the
+    /// config the join was given.
+    NoSessionRuns(LoadedAppConfig),
+}
+
+/// Join the session `session_id` that `saved_server` just started, over
+/// `remote_link`, the connection that asked for the start. The attachment after
+/// a restart or a dropped link dials its own connection.
+///
+/// # Errors
+/// What ends the attachment.
+pub fn attach_started_session(
+    remote_link: RemoteLink,
+    saved_server: SavedServer,
+    session_id: SessionId,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    attach_home(
+        Home::Remote {
+            saved_server_handle: SavedServerHandle::from_user_store(
+                saved_server.server_addresses.clone(),
+                saved_server.certificate_fingerprint.clone(),
+            )?,
+        },
+        SessionSelector::SessionId(session_id),
+        koshi_paths::resolve_config_directory().as_deref(),
+        loaded_app_config,
+        Ok(None),
+        Some((remote_link, saved_server)),
     )
 }
 
@@ -3983,9 +4026,11 @@ pub fn return_to_remote_session(
 /// `selector` is a `session-<uuid>` id, a bare UUID, or a session display name,
 /// and the server resolves it against the sessions this machine's secret
 /// reaches. `None` lists those sessions instead: one is taken straight away,
-/// and more than one is printed as a numbered list to answer on stdin.
+/// and more than one is printed as a numbered list to answer on stdin, with a
+/// last row for a new session when this machine can start one.
 /// `server_reference` names the server in that list. Nothing here creates a
-/// session.
+/// session: a pick of the new row and a server that runs none are
+/// [`RemoteJoinEnd`] values.
 ///
 /// `loaded_app_config` is the `koshi.kdl` the caller read at this process's
 /// start. The first attachment runs on it. `rejoin_claim_reading` is what
@@ -3994,7 +4039,8 @@ pub fn return_to_remote_session(
 ///
 /// # Errors
 /// What [`remote_client::build_no_session_error`] gives when the server runs no
-/// session that this secret reaches, and what ends the attachment.
+/// session that this secret reaches, and this machine cannot start one or a
+/// session there did not answer. What ends the attachment.
 pub fn attach_remote_session(
     mut server_connection: RemoteLink,
     saved_server: SavedServer,
@@ -4002,13 +4048,20 @@ pub fn attach_remote_session(
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
     rejoin_claim_reading: Result<Option<RejoinClaim>, CliError>,
-) -> Result<(), CliError> {
+) -> Result<RemoteJoinEnd, CliError> {
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
-        None => select_remote_session(
-            server_reference,
-            &remote_client::list_remote_sessions(&mut server_connection)?,
-        )?,
+        None => {
+            let remote_session_listing =
+                remote_client::list_remote_sessions(&mut server_connection)?;
+            match select_remote_session(server_reference, &remote_session_listing)? {
+                RemotePick::Session(session_selector) => session_selector,
+                RemotePick::NewSession => {
+                    return Ok(RemoteJoinEnd::NewSessionPicked(loaded_app_config))
+                }
+                RemotePick::NoneRuns => return Ok(RemoteJoinEnd::NoSessionRuns(loaded_app_config)),
+            }
+        }
     };
     // The attachment dials its own connection, so this one is finished with.
     drop(server_connection);
@@ -4023,7 +4076,9 @@ pub fn attach_remote_session(
         koshi_paths::resolve_config_directory().as_deref(),
         loaded_app_config,
         rejoin_claim_reading,
-    )
+        None,
+    )?;
+    Ok(RemoteJoinEnd::Left)
 }
 
 /// Connect to `saved_server`, for a listing of its sessions, as [`remote_client::connect_saved_server`] states. A progress line
@@ -4045,8 +4100,8 @@ pub fn connect_for_listing(
 
 /// Join a session on `joined_server`, a saved server that just let this machine
 /// in, in this terminal, as [`attach_remote_session`] does with `selector`.
-/// Returns once the terminal has left the
-/// session.
+/// Returns once the terminal has left the session, and with no session joined
+/// as that function does.
 ///
 /// A `selector` goes to the server with no listing before it. With `None`, the
 /// sessions are listed first.
@@ -4058,7 +4113,7 @@ pub fn attach_joined_server(
     joined_server: SavedServer,
     selector: Option<&str>,
     loaded_app_config: LoadedAppConfig,
-) -> Result<(), CliError> {
+) -> Result<RemoteJoinEnd, CliError> {
     let session_selector = match selector {
         Some(selector) => build_session_selector(selector),
         None => {
@@ -4066,10 +4121,16 @@ pub fn attach_joined_server(
             let remote_session_listing =
                 remote_client::list_remote_sessions(&mut server_connection)?;
             drop(server_connection);
-            select_remote_session(
+            match select_remote_session(
                 &remote_client::format_saved_server_label(&joined_server),
                 &remote_session_listing,
-            )?
+            )? {
+                RemotePick::Session(session_selector) => session_selector,
+                RemotePick::NewSession => {
+                    return Ok(RemoteJoinEnd::NewSessionPicked(loaded_app_config))
+                }
+                RemotePick::NoneRuns => return Ok(RemoteJoinEnd::NoSessionRuns(loaded_app_config)),
+            }
         }
     };
     attach_home(
@@ -4083,7 +4144,9 @@ pub fn attach_joined_server(
         koshi_paths::resolve_config_directory().as_deref(),
         loaded_app_config,
         Ok(None),
-    )
+        None,
+    )?;
+    Ok(RemoteJoinEnd::Left)
 }
 
 /// Join the session a bare `koshi join` picks, from this user's own sessions
@@ -4105,24 +4168,28 @@ fn attach_selected_session_from_listing(
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
-    let reachable_session_rows = remote_client::list_saved_server_session_rows();
+    let saved_server_sessions = remote_client::list_saved_server_session_rows();
+    let reachable_session_rows = &saved_server_sessions.session_rows;
     let remote_session_rows = reachable_session_rows
         .iter()
         .map(|(server_label, remote_session_row)| {
-            SessionRow::from_session(
-                remote_session_row.session_id,
-                &remote_session_row.session_name,
-                Some(server_label.clone()),
-            )
+            SessionRow::from_remote_row(remote_session_row, server_label.clone())
         })
         .collect();
     let shared_sessions_base_directory =
         resolve_shared_sessions_base_directory_for_layer(loaded_app_config.find_app_config_layer());
-    let (server_label, selected_session_row) = match select_session(
+    let session_selection = select_session(
         &runtime_directory,
         shared_sessions_base_directory.as_deref(),
         remote_session_rows,
-    )? {
+    )
+    .map_err(|selection_error| match selection_error {
+        CliError::NoSessions => {
+            build_no_local_session_error(&saved_server_sessions.startable_server_labels)
+        }
+        selection_error => selection_error,
+    })?;
+    let (server_label, selected_session_row) = match session_selection {
         SessionSelection::Local(selector) => {
             let (session_id, owner_user_id) = resolve_local_session_target(
                 &runtime_directory,
@@ -4138,6 +4205,7 @@ fn attach_selected_session_from_listing(
                 config_directory,
                 loaded_app_config,
                 Ok(None),
+                None,
             );
         }
         SessionSelection::Remote(remote_session_index) => {
@@ -4156,14 +4224,53 @@ fn attach_selected_session_from_listing(
         config_directory,
         loaded_app_config,
         Ok(None),
+        None,
     )
+}
+
+/// What a person picked from the sessions of a server.
+enum RemotePick {
+    /// This session.
+    Session(SessionSelector),
+    /// A new session on that server.
+    NewSession,
+    /// The server runs none and this machine can start one.
+    NoneRuns,
+}
+
+/// The failure of a bare `koshi join` that found no session: it names
+/// `koshi --remote <server>` for each server that can start one, and is
+/// [`CliError::NoSessions`] when none can.
+fn build_no_local_session_error(startable_server_labels: &[String]) -> CliError {
+    if startable_server_labels.is_empty() {
+        return CliError::NoSessions;
+    }
+    let start_commands: Vec<String> = startable_server_labels
+        .iter()
+        .map(|server_label| {
+            format!(
+                "`koshi --remote {}`",
+                remote_client::format_join_arguments(server_label, None)
+            )
+        })
+        .collect();
+    CliError::RemoteSessionNotRunning {
+        detail: format!(
+            "{}; to start one on a saved server, run {}",
+            CliError::NoSessions,
+            start_commands.join(" or ")
+        ),
+    }
 }
 
 /// The session a `koshi join --remote <server>` with no session named joins,
 /// picked from the sessions that server's secret reaches.
 ///
 /// One row is the answer on its own; more than one is printed and the number
-/// typed on stdin picks the row. This runs before the terminal enters raw mode,
+/// typed on stdin picks the row, with a last row `new session on <server>`
+/// when the secret reaches the whole machine. No row gives
+/// [`RemotePick::NoneRuns`] for such a secret when every session answered. This
+/// runs before the terminal enters raw mode,
 /// so the prompt is a plain stdin read.
 ///
 /// # Errors
@@ -4172,8 +4279,13 @@ fn attach_selected_session_from_listing(
 fn select_remote_session(
     server_label: &str,
     remote_session_listing: &RemoteSessionListing,
-) -> Result<SessionSelector, CliError> {
+) -> Result<RemotePick, CliError> {
     if remote_session_listing.session_rows.is_empty() {
+        if remote_session_listing.has_whole_machine_grant
+            && remote_session_listing.unanswered_session_count == 0
+        {
+            return Ok(RemotePick::NoneRuns);
+        }
         return Err(remote_client::build_no_session_error(
             server_label,
             None,
@@ -4197,10 +4309,22 @@ fn select_remote_session(
             )
         })
         .collect();
+    if listed_session_rows.len() > 1 && remote_session_listing.has_whole_machine_grant {
+        let new_session_row = format!("new session on {server_label}");
+        let selection_line =
+            prompt_for_session_selection(&listed_session_rows, Some(&new_session_row))?;
+        let selected_row_index =
+            parse_session_selection(listed_session_rows.len() + 1, &selection_line)?;
+        return Ok(listed_session_rows
+            .get(selected_row_index)
+            .map_or(RemotePick::NewSession, |session_row| {
+                RemotePick::Session(SessionSelector::SessionId(session_row.session_id))
+            }));
+    }
     let selected_session_row_index = select_session_index(&listed_session_rows)?;
-    Ok(SessionSelector::SessionId(
+    Ok(RemotePick::Session(SessionSelector::SessionId(
         listed_session_rows[selected_session_row_index].session_id,
-    ))
+    )))
 }
 
 /// Ask the session this CLI runs inside to move its own client to another
@@ -4272,6 +4396,7 @@ pub(crate) fn attach_session(
         config_directory,
         loaded_app_config,
         Ok(None),
+        None,
     )
 }
 
@@ -4317,12 +4442,16 @@ pub(crate) fn initialize_session_log(
 /// The first attachment asks for the client `rejoin_claim_reading` names.
 /// Every attachment after the first asks for none. An `Err` logs one warning
 /// that carries the error, and the first attachment asks for no client.
+///
+/// `opened_connection` is a connection to the server of `home` that the first
+/// attachment dials with in place of a new one.
 fn attach_home(
     mut home: Home,
     session_selector: SessionSelector,
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
     rejoin_claim_reading: Result<Option<RejoinClaim>, CliError>,
+    mut opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<(), CliError> {
     if let SessionSelector::SessionId(session_id) = session_selector {
         initialize_session_log(loaded_app_config.find_app_config_layer(), session_id);
@@ -4360,6 +4489,7 @@ fn attach_home(
             client_executable_watch.as_ref(),
             config_directory,
             attachment_app_config,
+            opened_connection.take(),
         );
         end_process_after_termination_signal();
         let Some((next_session_id, next_owner_user_id)) = attach_result? else {
@@ -4416,6 +4546,7 @@ fn attach_once(
     client_executable_watch: Option<&ExecutableWatch>,
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
+    opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
     let viewer_config_reading = read_viewer_config_files(config_directory, loaded_app_config, None);
     let client_config = koshi_link::config::resolve_client_config(
@@ -4445,6 +4576,7 @@ fn attach_once(
         client_config.remote_link_timeout_ms,
         &client_config.remote_servers,
         client_config.notifications.should_show_system_notifications,
+        opened_connection,
     )?;
     let client_id = joined_session.attach_answer.client_id;
     initialize_session_log(
@@ -5744,6 +5876,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 remote_link_timeout_ms,
                                 is_superseded,
                                 None,
+                                None,
                             ),
                             client_id,
                             redial_resume_token.as_ref(),
@@ -6147,6 +6280,10 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
 /// runs, and the line is erased once `dial_session` returns
 /// ([`ProgressLine`]).
 ///
+/// `opened_connection` is a connection to the server of `home` that is already
+/// admitted. The join runs over it. If it cannot be reached before the
+/// `Commit` of the join, a new connection is dialed.
+///
 /// With `rejoin_claim`, the Attach names its client id and presents its resume
 /// token, on this machine and on a server alike. The session hands that
 /// client back when it still holds the record, no attach has claimed the
@@ -6168,6 +6305,7 @@ fn dial_session(
     remote_link_timeout_ms: u32,
     remote_servers: &[RemoteServerConfig],
     should_show_system_notifications: bool,
+    mut opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<JoinedSession, CliError> {
     let resume_client_id = rejoin_claim.map(|rejoin_claim| rejoin_claim.client_id);
     let resume_token = rejoin_claim.map(|rejoin_claim| &rejoin_claim.resume_token);
@@ -6236,7 +6374,7 @@ fn dial_session(
             saved_server_handle,
         } => {
             let mut dial_progress_line = ProgressLine::from_stderr();
-            let dial_connection = || {
+            let mut dial_over = |connection: Option<(RemoteLink, SavedServer)>| {
                 dial_remote(
                     saved_server_handle,
                     session_selector,
@@ -6252,7 +6390,23 @@ fn dial_session(
                     remote_link_timeout_ms,
                     &AtomicBool::new(false),
                     Some(&mut dial_progress_line),
+                    connection,
                 )
+            };
+            // A join over the opened connection that fails before its `Commit`
+            // left dials a new connection.
+            let dial_connection = || {
+                let Some(connection) = opened_connection.take() else {
+                    return dial_over(None);
+                };
+                match dial_over(Some(connection)) {
+                    Err(DialError::Unreachable(dial_failure))
+                        if !matches!(dial_failure, CliError::CommittedRequestUnanswered { .. }) =>
+                    {
+                        dial_over(None)
+                    }
+                    dial_result => dial_result,
+                }
             };
             let dial_result = match rejoin_claim {
                 Some(_) => dial_after_relaunch(RESTART_WINDOW_DURATION, dial_connection),
@@ -6512,6 +6666,9 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// [`SavedServerAtAddressError`]
 /// that [`SavedServerHandle::refresh_saved_server`] gives when the store holds no
 /// such server or cannot be read, and nothing is dialled.
+///
+/// `opened_connection` is a connection the server already admitted: the join
+/// runs over it, and no connection is opened.
 /// [`DialError::Unreachable`] when the connection could not be opened.
 /// [`DialError::Refused`] when the saved record holds no certificate
 /// fingerprint, the certificate the server presents is not the expected one,
@@ -6533,16 +6690,27 @@ fn dial_remote(
     remote_link_timeout_ms: u32,
     is_superseded: &AtomicBool,
     mut dial_progress_line: Option<&mut ProgressLine>,
+    opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<JoinedSession, DialError> {
-    let stored_saved_server = saved_server_handle
-        .refresh_saved_server()
-        .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
-    let (remote_link, saved_server) = remote_client::connect_saved_server(
-        &stored_saved_server,
-        Some(remote_client::JOIN_TIMEOUT_DURATION),
-        None,
-        dial_progress_line.as_deref_mut(),
-    )?;
+    let (remote_link, saved_server) = match opened_connection {
+        Some((mut remote_link, saved_server)) => {
+            let join_deadline = Some(Instant::now() + remote_client::JOIN_TIMEOUT_DURATION);
+            remote_link.frame_reader.set_deadline(join_deadline);
+            remote_link.frame_writer.set_deadline(join_deadline);
+            (remote_link, saved_server)
+        }
+        None => {
+            let stored_saved_server = saved_server_handle
+                .refresh_saved_server()
+                .map_err(|lookup_error| DialError::Refused(lookup_error.into()))?;
+            remote_client::connect_saved_server(
+                &stored_saved_server,
+                Some(remote_client::JOIN_TIMEOUT_DURATION),
+                None,
+                dial_progress_line.as_deref_mut(),
+            )?
+        }
+    };
     let server_access = ServerAccess {
         server_label: remote_client::format_saved_server_label(&saved_server),
         access_term: remote_link.access_term,
@@ -6935,6 +7103,7 @@ fn reconnect_after_restart(
                     should_show_system_notifications,
                     remote_link_timeout_ms,
                     is_superseded,
+                    None,
                     None,
                 )
             },
@@ -8007,7 +8176,10 @@ fn select_session(
         if is_single_local_session_selection(session_rows.len(), local_row_count) {
             0
         } else {
-            parse_session_selection(&session_rows, &prompt_for_session_selection(&session_rows)?)?
+            parse_session_selection(
+                session_rows.len(),
+                &prompt_for_session_selection(&session_rows, None)?,
+            )?
         };
     let selected_session_row = &session_rows[selected_row_index];
     Ok(match selected_row_index.checked_sub(local_row_count) {
@@ -8053,8 +8225,8 @@ fn select_session_index(session_rows: &[SessionRow]) -> Result<usize, CliError> 
         [] => Err(CliError::NoSessions),
         [_] => Ok(0),
         many_session_rows => parse_session_selection(
-            many_session_rows,
-            &prompt_for_session_selection(many_session_rows)?,
+            many_session_rows.len(),
+            &prompt_for_session_selection(many_session_rows, None)?,
         ),
     }
 }
@@ -8066,7 +8238,10 @@ fn select_session_index(session_rows: &[SessionRow]) -> Result<usize, CliError> 
 /// row.
 ///
 /// A line that cannot be read names the number that was expected.
-fn prompt_for_session_selection(session_rows: &[SessionRow]) -> Result<String, CliError> {
+fn prompt_for_session_selection(
+    session_rows: &[SessionRow],
+    new_session_row: Option<&str>,
+) -> Result<String, CliError> {
     for (row_number, session_row) in session_rows.iter().enumerate() {
         match &session_row.server_name_or_address {
             Some(server_name_or_address) => {
@@ -8085,9 +8260,13 @@ fn prompt_for_session_selection(session_rows: &[SessionRow]) -> Result<String, C
             ),
         }
     }
-    let session_selection_range = match session_rows.len() {
+    if let Some(new_session_row) = new_session_row {
+        println!("{}) {new_session_row}", session_rows.len() + 1);
+    }
+    let row_count = session_rows.len() + usize::from(new_session_row.is_some());
+    let session_selection_range = match row_count {
         1 => String::from("1"),
-        session_row_count => format!("1-{session_row_count}"),
+        row_count => format!("1-{row_count}"),
     };
     print!("attach to which session? [{session_selection_range}] ");
     let _ = io::stdout().flush();
@@ -8096,24 +8275,24 @@ fn prompt_for_session_selection(session_rows: &[SessionRow]) -> Result<String, C
         .read_line(&mut session_selection_line)
         .map_err(|input_read_error| CliError::InvalidArgs {
             detail: format!(
-                "expected a session number 1 to {}, and stdin could not be read: {input_read_error}",
-                session_rows.len()
+                "expected a session number 1 to {row_count}, and stdin could not be read: \
+                 {input_read_error}"
             ),
         })?;
     Ok(session_selection_line)
 }
 
-/// Where in `session_rows` a listing settles: the place the number on
+/// Where in a listing of `row_count` rows it settles: the place the number on
 /// `session_selection_line` names.
 ///
-/// Empty `session_rows` is [`CliError::NoSessions`]; a number outside
-/// `1..=session_rows.len()`, and a line that is not a number, are
+/// A `row_count` of 0 is [`CliError::NoSessions`]; a number outside
+/// `1..=row_count`, and a line that is not a number, are
 /// [`CliError::InvalidArgs`] naming the range.
 fn parse_session_selection(
-    session_rows: &[SessionRow],
+    row_count: usize,
     session_selection_line: &str,
 ) -> Result<usize, CliError> {
-    if session_rows.is_empty() {
+    if row_count == 0 {
         return Err(CliError::NoSessions);
     }
     let trimmed_session_selection = session_selection_line.trim();
@@ -8122,13 +8301,12 @@ fn parse_session_selection(
         .ok()
         .and_then(|session_number| {
             let session_index = session_number.checked_sub(1)?;
-            (session_index < session_rows.len()).then_some(session_index)
+            (session_index < row_count).then_some(session_index)
         })
         .ok_or_else(|| CliError::InvalidArgs {
             detail: format!(
                 "`{trimmed_session_selection}` is not one of the listed sessions; \
-                 expected a number 1 to {}",
-                session_rows.len()
+                 expected a number 1 to {row_count}"
             ),
         })
 }

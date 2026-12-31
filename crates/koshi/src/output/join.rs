@@ -7,6 +7,8 @@ use koshi_link::remote_client::format_join_arguments;
 pub enum JoinNextStep<'argument> {
     /// The command opens the sessions of the server itself.
     Opening,
+    /// The command starts a session on the server itself.
+    Starting,
     /// The person opens them with `koshi join`.
     Attach {
         /// The session the person named, or `None` when they named none.
@@ -51,14 +53,22 @@ pub fn render_joined_server(
     };
     let next_step = match join_next_step {
         JoinNextStep::Opening => "Opening its sessions.".to_string(),
-        JoinNextStep::Attach { session_argument } => format!(
-            "Run `koshi join --remote {}` to open {}.",
-            format_join_arguments(server_label, session_argument),
-            match session_argument {
-                Some(_) => "that session",
-                None => "its sessions",
-            }
+        JoinNextStep::Starting => "Starting a session on it.".to_string(),
+        JoinNextStep::Attach {
+            session_argument: Some(session_argument),
+        } => format!(
+            "Run `koshi join --remote {}` to open that session.",
+            format_join_arguments(server_label, Some(session_argument))
         ),
+        JoinNextStep::Attach {
+            session_argument: None,
+        } => {
+            let server_argument = format_join_arguments(server_label, None);
+            format!(
+                "Run `koshi join --remote {server_argument}` to open its sessions, or `koshi \
+                 --headless --remote {server_argument}` to start one."
+            )
+        }
     };
     format!("{held_name_line}Saved {server_label}. {next_step}\n")
 }

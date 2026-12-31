@@ -545,8 +545,7 @@ fn download_remote_from_a_server_that_lists_no_session_is_refused_naming_the_ser
 
     assert_eq!(
         String::from_utf8_lossy(&download_output.stderr),
-        "koshi: desk runs no session; run `koshi` on desk to start one, then `koshi join --remote desk` \
-         here to open it\n"
+        "koshi: desk runs no session; `koshi --remote desk` starts one\n"
     );
     assert_eq!(String::from_utf8_lossy(&download_output.stdout), "");
     assert_eq!(

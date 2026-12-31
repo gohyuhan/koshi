@@ -328,7 +328,7 @@ fn a_code_lets_one_device_in_until_a_revoke_also_across_a_restart() {
         invite_output.standard_error,
         format!(
             "{}{}",
-            koshi::output::render_invite_warning(invite_code.host_name.as_deref()),
+            koshi::output::render_invite_warning(invite_code.host_name.as_deref(), None),
             koshi::output::render_invite_steps(None, Expiry::After(Duration::from_secs(86_400)))
         )
     );
@@ -523,7 +523,7 @@ fn a_tailscale_device_collects_its_invite_and_gets_in_also_across_a_restart() {
         KoshiRunOutput {
             standard_output: format!(
                 "This invite is for laptop, a device of bob@example.com. It can run anything you \
-                 can on {machine_name}.\n\
+                 can on {machine_name}, also when no session runs there.\n\
                  On laptop, run `koshi join --remote desk:{port}` within 10 minutes. Cancel the \
                  invite with `koshi invite --cancel`.\n\
                  The device then keeps access until `koshi invite --revoke` stops it. `koshi \

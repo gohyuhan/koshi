@@ -24,6 +24,7 @@ use crate::geometry::{PaneArea, Size};
 use crate::ids::{ClientId, LayoutAreaId, PaneId, SessionId, TabId};
 use crate::lock::LockMode;
 use crate::program_status::{BlockedKind, ProgramStatusState};
+use crate::session_start::SessionStartRecord;
 
 /// One session, as `inspect session` reports it and `list-sessions` rows
 /// are drawn from.
@@ -40,6 +41,10 @@ pub struct SessionDiscovery {
     /// Number of panes the session holds: the panes of its tabs and its
     /// floating panes.
     pub pane_count: usize,
+    /// The name of the grant that started the session from another machine.
+    /// `None` for a session started on this machine, and for a caller that
+    /// does not reach the whole machine or is another account of it.
+    pub started_by: Option<String>,
 }
 
 /// One tab, as `inspect tab` reports it and `list-tabs` rows are drawn
@@ -192,6 +197,10 @@ pub struct SessionOverview {
     pub panes: Vec<PaneDiscovery>,
     /// The clients currently attached to the session.
     pub clients: Vec<ClientDiscovery>,
+    /// The start of the session from another machine. `None` for a session
+    /// started on this machine, and for every caller other than the account
+    /// that runs the session.
+    pub session_start: Option<SessionStartRecord>,
 }
 
 /// Which koshi server one [`ServerVersionRow`] is about.
