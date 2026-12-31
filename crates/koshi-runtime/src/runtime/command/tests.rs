@@ -10559,8 +10559,11 @@ fn move_pane_swaps_the_focused_pane_with_its_directional_neighbor_and_announces_
         vec![split_pane_id, root_pane_id]
     );
     assert_eq!(
-        session.tabs[&tab_id].get_last_placement_command_id(),
-        Some(command_id)
+        session.tabs[&tab_id].get_last_pane_placement(),
+        Some(&koshi_core::event::LastPanePlacement {
+            command_id,
+            source_pane_ids: vec![split_pane_id],
+        })
     );
 }
 
@@ -11370,12 +11373,17 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
     );
     for tab_id in [source_tab_id, destination_tab_id] {
         if let Some(tab) = runtime.session_by_id[&session_id].tabs.get(&tab_id) {
-            assert_eq!(tab.get_last_placement_command_id(), Some(command_id));
+            assert_eq!(
+                tab.get_last_pane_placement()
+                    .map(|last_pane_placement| last_pane_placement.command_id),
+                Some(command_id)
+            );
         }
     }
     assert_eq!(
         runtime.session_by_id[&session_id].tabs[&destination_tab_id]
-            .get_last_placement_command_id(),
+            .get_last_pane_placement()
+            .map(|last_pane_placement| last_pane_placement.command_id),
         Some(command_id)
     );
 }
@@ -31256,7 +31264,9 @@ fn an_undock_naming_no_pane_floats_the_issuing_pane_or_the_focused_pane() {
         vec![LayoutNode::Pane(split_pane_id)]
     );
     assert_eq!(
-        runtime.session_by_id[&session_id].tabs[&tab_id].get_last_placement_command_id(),
+        runtime.session_by_id[&session_id].tabs[&tab_id]
+            .get_last_pane_placement()
+            .map(|last_pane_placement| last_pane_placement.command_id),
         Some(undock_command_id),
         "the refused undock leaves the tab naming the undock that ran"
     );
@@ -32438,7 +32448,8 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
         );
         assert_eq!(
             runtime.session_by_id[&session_id].tabs[&expected_tab_id]
-                .get_last_placement_command_id(),
+                .get_last_pane_placement()
+                .map(|last_pane_placement| last_pane_placement.command_id),
             Some(command_id)
         );
     }

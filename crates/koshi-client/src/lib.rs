@@ -27,6 +27,7 @@ pub mod input;
 
 mod keybinding_hint_popup;
 
+mod motion;
 pub mod mouse;
 
 mod notification_center;

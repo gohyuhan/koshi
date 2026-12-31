@@ -46,8 +46,9 @@ use koshi_core::{
     constant::GRACEFUL_TIMEOUT_DURATION,
     event::{
         Event, FloatingPaneLayoutChanged, FloatingPaneMoved, FloatingPanePinChanged,
-        InputModeChanged, LayoutChanged, MouseSelectChanged, PanePlacementCommitted,
-        PaneProcessExited, PtyResized, RejectReason, SelectionChanged, TabFocused,
+        InputModeChanged, LastPanePlacement, LayoutChanged, MouseSelectChanged,
+        PanePlacementCommitted, PaneProcessExited, PtyResized, RejectReason, SelectionChanged,
+        TabFocused,
     },
     geometry::{
         Direction, FloatingPaneDimension, FloatingPanePosition, FloatingPaneSize, PaneArea,
@@ -739,9 +740,9 @@ impl Server {
         self.commit_events_with_floating_reflow(command_id, None, emitted_events)
     }
 
-    /// Set the command id of each [`Event::PanePlacementCommitted`] in
-    /// `emitted_events` as the last placement
-    /// ([`Tab::set_last_placement_command_id`](koshi_session::session::state::Tab::set_last_placement_command_id))
+    /// Set each [`Event::PanePlacementCommitted`] in `emitted_events` as the
+    /// last placement
+    /// ([`Tab::set_last_pane_placement`](koshi_session::session::state::Tab::set_last_pane_placement))
     /// of its source tab and of its destination tab. A tab that no session
     /// holds, such as a source tab the placement closed, takes none.
     fn record_tab_placements(&mut self, emitted_events: &[Event]) {
@@ -761,7 +762,10 @@ impl Server {
                     .values_mut()
                     .find_map(|session| session.tabs.get_mut(&tab_id))
                 {
-                    tab.set_last_placement_command_id(pane_placement_committed.command_id);
+                    tab.set_last_pane_placement(LastPanePlacement {
+                        command_id: pane_placement_committed.command_id,
+                        source_pane_ids: pane_placement_committed.source_pane_ids.clone(),
+                    });
                 }
             }
         }

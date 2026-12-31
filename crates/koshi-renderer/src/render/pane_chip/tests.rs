@@ -262,11 +262,13 @@ fn show_blank_grid_with_cursor(render_snapshot: &mut RenderSnapshot, pane_id: Pa
     pane_snapshot.cursor_snapshot.is_visible = true;
 }
 
-/// Bob's marker at buffer cell (13, 7) on the active tab's tiled layout.
-fn build_bob_left_marker() -> PeerCursorMarker {
+/// Bob's marker at buffer cell (13, 7) over the pane `left_pane_id` of the
+/// tiled layout.
+fn build_bob_left_marker(left_pane_id: PaneId) -> PeerCursorMarker {
     PeerCursorMarker {
         frame_layer: FrameLayer::ActiveTab,
         position: Position { x: 13, y: 7 },
+        pane_id: left_pane_id,
         color_index: BOB_COLOR_INDEX,
         client_color: Theme::default().compute_client_color(BOB_COLOR_INDEX),
     }
@@ -997,7 +999,7 @@ fn state_8_a_peer_in_a_pane_with_a_hidden_cursor_draws_the_chip_and_no_marker() 
     show_blank_grid_with_cursor(&mut render_snapshot, left_pane_id);
     assert_eq!(
         list_core_active_tab_markers(&render_snapshot),
-        vec![build_bob_left_marker()]
+        vec![build_bob_left_marker(left_pane_id)]
     );
 
     get_pane_snapshot_mut(&mut render_snapshot, left_pane_id)

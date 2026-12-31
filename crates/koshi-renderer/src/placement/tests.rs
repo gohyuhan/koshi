@@ -58,7 +58,7 @@ fn build_test_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
-            last_placement_command_id: None,
+            last_pane_placement: None,
         },
     }
 }
@@ -134,7 +134,7 @@ fn build_expected_placed_preview(
                         0,
                     )
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
         },
         placed_tab_layout: PlacedTabLayout {

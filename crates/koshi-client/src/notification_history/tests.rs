@@ -2531,7 +2531,7 @@ fn a_pane_that_stops_waiting_or_closes_withdraws_its_toast_and_keeps_its_entry()
     let newest_entry = get_newest_entry(&notification_history);
     assert_eq!(
         find_shown_toast_content(&notification_history),
-        Some((NotificationToastContent::Entry(&newest_entry), 500))
+        Some((NotificationToastContent::Entry(&newest_entry), 875))
     );
     notification_history.advance_notification_clocks(
         start + Duration::from_millis(2500),
@@ -2609,7 +2609,7 @@ fn a_pane_that_waits_again_while_its_toast_withdraws_turns_the_toast_back_unless
         assert_eq!(newest_entry.repeat_count, 2);
         assert_eq!(
             find_shown_toast_content(&notification_history),
-            (!is_pane_drawn).then_some((NotificationToastContent::Entry(&newest_entry), 500)),
+            (!is_pane_drawn).then_some((NotificationToastContent::Entry(&newest_entry), 875)),
             "the frame draws the pane: {is_pane_drawn}"
         );
         assert_eq!(

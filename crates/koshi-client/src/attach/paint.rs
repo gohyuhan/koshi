@@ -219,7 +219,7 @@ fn build_tab_snapshot(frame_tab: &FrameTab) -> TabSnapshot {
         tab_id: frame_tab.tab_id,
         tab_name: sanitize_reported_text(&frame_tab.tab_name),
         layout_area: build_layout_area_snapshot(&frame_tab.layout_area),
-        last_placement_command_id: frame_tab.last_placement_command_id,
+        last_pane_placement: frame_tab.last_pane_placement.clone(),
     }
 }
 

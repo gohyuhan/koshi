@@ -4701,7 +4701,7 @@ fn build_test_placement_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
-            last_placement_command_id: None,
+            last_pane_placement: None,
         },
     }
 }
@@ -4766,7 +4766,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
-        last_placement_command_id: None,
+        last_pane_placement: None,
     };
     let collapsed_header_rect = build_rect(
         40,

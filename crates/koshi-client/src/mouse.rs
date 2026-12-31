@@ -364,6 +364,7 @@ impl Client {
         let is_pane_placement_visible = self.is_pane_placement_visible();
         let active_input_mode = self.get_active_input_mode();
         ViewerChrome {
+            raised_pane_ids: Vec::new(),
             hovered_pane_id: if is_pane_placement_visible {
                 None
             } else {

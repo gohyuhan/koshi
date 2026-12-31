@@ -1247,12 +1247,14 @@ fn the_toast_clock_slides_the_toast_in_and_names_its_next_wakeup() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
-            hidden_per_mille: 500,
+            hidden_per_mille: 125,
         })
     );
     assert_eq!(
         client.compute_next_notification_wakeup(compute_instant_after_milliseconds(start, 520)),
-        Some(Duration::from_millis(30))
+        Some(compute_frame_interval(
+            koshi_core::constant::DEFAULT_MAX_FRAMES_PER_SECOND
+        ))
     );
 }
 

@@ -194,6 +194,7 @@ use ratatui::layout::Rect as RatatuiRect;
 
 use crate::floating_pane_tray::FloatingPaneTrayAnchor;
 use crate::input::{InputReadStamp, KeyOutcome, RequestedClientActionFit};
+use crate::motion::{self, SLIDE_DURATION};
 use crate::mouse::MouseAction;
 use crate::PlacementInputAction;
 use crate::{compute_core_pane_area, Client, LinkStatus};
@@ -243,8 +244,8 @@ use koshi_renderer::notification::has_notification_toast_room;
 use koshi_renderer::placement::PlacementPreviewError;
 use koshi_renderer::snapshot::{
     CommittedRegions, CursorStyle, FloatingPaneSlot, MouseFrame, PanePlacementMessage,
-    PanePlacementPresentation, PaneSnapshot, PlacementPreview, Reconnecting, RenderSnapshot,
-    TabSnapshot, ViewerChrome,
+    PanePlacementPresentation, PaneSnapshot, PlacementPreview, PlacementSource, Reconnecting,
+    RenderSnapshot, TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::{solve_painted_client_chip_groups, PaintedClientChipGroups};
 use koshi_runtime::executable_watch::ExecutableWatch;
@@ -441,10 +442,6 @@ pub(crate) struct ViewerPaint {
     pub(crate) prompt_card_text: Option<String>,
 }
 
-/// How long one slide of the tiled panes, a floating pane, or the notification
-/// center runs: 160 ms.
-pub(crate) const PLACEMENT_ANIMATION_DURATION: Duration = Duration::from_millis(160);
-
 /// What one paint draws for a placement preview: the preview, and the tab it
 /// shows at the paint's time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +460,9 @@ struct LayoutAnimation {
     from_tab_snapshot: TabSnapshot,
     /// The tab this slide reaches.
     to_tab_snapshot: TabSnapshot,
+    /// The panes this slide moves over the others
+    /// ([`ViewerChrome::raised_pane_ids`]).
+    raised_pane_ids: Vec<PaneId>,
     /// The monotonic time at which this slide began.
     started_at: Instant,
 }
@@ -477,6 +477,9 @@ struct FloatingPaneSlideAnimation {
     floating_pane_id: FloatingPaneId,
     /// The box the slide starts from, counted from the pane-area origin.
     from_outer_rect: CoreRect,
+    /// The box the slide reaches: the box the frame draws the pane in, counted
+    /// from the pane-area origin.
+    to_outer_rect: CoreRect,
     /// The monotonic time at which this slide began.
     started_at: Instant,
 }
@@ -507,25 +510,12 @@ impl FloatingPaneMinimizeAnimation {
     /// `(16, 4)` `48x13` to `(72, 0)` `1x1` draws at `(44, 2)` `25x7` at
     /// progress `0.5`.
     fn compute_outer_rect(&self, current_time: Instant) -> CoreRect {
-        terminal::interpolate_rect(
+        motion::interpolate_rect(
             self.from_outer_rect,
             self.to_outer_rect,
-            compute_placement_animation_progress(self.started_at, current_time),
+            motion::compute_motion_progress(self.started_at, SLIDE_DURATION, current_time),
         )
     }
-}
-
-/// Return the bounded ease-out progress at `current_time` of a placement
-/// animation that began at `started_at`: `0.0` at the start, `1.0` after
-/// `PLACEMENT_ANIMATION_DURATION`.
-pub(crate) fn compute_placement_animation_progress(
-    started_at: Instant,
-    current_time: Instant,
-) -> f32 {
-    let elapsed_duration = current_time.saturating_duration_since(started_at);
-    let linear_progress =
-        (elapsed_duration.as_secs_f32() / PLACEMENT_ANIMATION_DURATION.as_secs_f32()).min(1.0);
-    1.0 - (1.0 - linear_progress).powi(3)
 }
 
 /// Return whether a layout slide can run from `from_tab_snapshot` to
@@ -612,7 +602,9 @@ fn update_painted_pointer_hover(
         client.get_theme(),
     );
     client.update_pointer_hover_for_frame(frame_layout, &mouse_client_chip_groups);
+    let raised_pane_ids = std::mem::take(&mut viewer_paint.chrome.raised_pane_ids);
     viewer_paint.chrome = client.build_viewer_chrome(displayed_active_tab_id, committed_regions);
+    viewer_paint.chrome.raised_pane_ids = raised_pane_ids;
     if is_mouse_frame_displayed {
         return PointerHoverClientChipGroups {
             mouse_frame_client_chip_groups: mouse_client_chip_groups.clone(),
@@ -1161,6 +1153,7 @@ impl<B: Backend> Screen<B> {
             snapshot,
             &committed_regions,
         );
+        frame_paint.chrome.raised_pane_ids = self.list_raised_pane_ids();
         let is_mouse_frame_displayed =
             placement_display.is_some() || displayed_render_snapshot.is_none();
         let pointer_hover_chip_groups = update_painted_pointer_hover(
@@ -1377,6 +1370,7 @@ impl<B: Backend> Screen<B> {
             snapshot,
             &self.committed_regions,
         );
+        viewer_paint.chrome.raised_pane_ids = self.list_raised_pane_ids();
         let is_slide_tab_shown = placement_display.is_some()
             || self.shown_tab_snapshot.as_ref()
                 == Some(
@@ -1491,14 +1485,19 @@ impl<B: Backend> Screen<B> {
     /// heads to (the running slide's end, else `shown_tab_snapshot`) ends the
     /// running slide. A new slide starts when this paint or the last one shows
     /// a preview, or when the target names another last placement
-    /// (`TabSnapshot::last_placement_command_id`) than the tab the screen
+    /// (`TabSnapshot::last_pane_placement`) than the tab the screen
     /// heads to. It starts from `shown_tab_snapshot`, else from the preview's
     /// displayed tab, the first that passes `can_slide_between_tab_snapshots`
     /// with the target. A target with the same tab id and layout area keeps the
     /// running slide.
     ///
+    /// A new slide raises the panes it moves over the others: with a preview
+    /// shown by this paint or the last one, that preview's source panes; with a
+    /// new last placement, that placement's source panes
+    /// (`LastPanePlacement::source_pane_ids`).
+    ///
     /// No slide runs with reduced motion on, and a slide ends once
-    /// `PLACEMENT_ANIMATION_DURATION` has passed. Example: the confirmed frame
+    /// [`SLIDE_DURATION`] has passed. Example: the confirmed frame
     /// of a swap has the slots that the preview drew, and no pane moves.
     fn update_layout_animation(
         &mut self,
@@ -1547,11 +1546,53 @@ impl<B: Backend> Screen<B> {
         } else if is_target_moved {
             let is_preview_change =
                 held_placement_preview.is_some() || self.shown_placement_display.is_some();
-            let is_new_placement = target_tab_snapshot.last_placement_command_id.is_some()
-                && heading_tab_snapshot.is_some_and(|heading_tab_snapshot| {
-                    heading_tab_snapshot.last_placement_command_id
-                        != target_tab_snapshot.last_placement_command_id
-                });
+            let new_pane_placement =
+                target_tab_snapshot
+                    .last_pane_placement
+                    .as_ref()
+                    .filter(|last_pane_placement| {
+                        heading_tab_snapshot.is_some_and(|heading_tab_snapshot| {
+                            heading_tab_snapshot.last_pane_placement.as_ref()
+                                != Some(last_pane_placement)
+                        })
+                    });
+            let previewed_placement_snapshot = held_placement_preview
+                .map(|(placement_preview, _)| placement_preview)
+                .or_else(|| {
+                    self.shown_placement_display
+                        .as_ref()
+                        .map(|placement_display| &placement_display.placement_preview)
+                })
+                .and_then(|placement_preview| placement_preview.find_placement_snapshot());
+            let mut raised_pane_ids = Vec::new();
+            if let Some(placement_snapshot) = previewed_placement_snapshot {
+                raised_pane_ids.push(placement_snapshot.source_pane_id);
+                // A floating pane that docks whole brings every pane the
+                // previewed tab does not hold.
+                if placement_snapshot.source == PlacementSource::Floating {
+                    if let Some(base_tab_snapshot) =
+                        placement_snapshot.find_displayed_tab_snapshot()
+                    {
+                        let base_pane_slots =
+                            &base_tab_snapshot.tab_snapshot.layout_area.pane_slots;
+                        raised_pane_ids.extend(
+                            target_tab_snapshot
+                                .layout_area
+                                .pane_slots
+                                .iter()
+                                .map(|pane_slot| pane_slot.pane_id)
+                                .filter(|pane_id| {
+                                    base_pane_slots
+                                        .iter()
+                                        .all(|base_slot| base_slot.pane_id != *pane_id)
+                                }),
+                        );
+                    }
+                }
+            }
+            if let Some(last_pane_placement) = new_pane_placement {
+                raised_pane_ids.extend_from_slice(&last_pane_placement.source_pane_ids);
+            }
             let preview_tab_snapshot =
                 held_placement_preview.map(|(_, preview_tab_snapshot)| preview_tab_snapshot);
             self.layout_animation = [self.shown_tab_snapshot.as_ref(), preview_tab_snapshot]
@@ -1561,12 +1602,13 @@ impl<B: Backend> Screen<B> {
                     can_slide_between_tab_snapshots(from_tab_snapshot, target_tab_snapshot)
                 })
                 .filter(|from_tab_snapshot| {
-                    (is_preview_change || is_new_placement)
+                    (is_preview_change || new_pane_placement.is_some())
                         && from_tab_snapshot.layout_area != target_tab_snapshot.layout_area
                 })
                 .map(|from_tab_snapshot| LayoutAnimation {
                     from_tab_snapshot: from_tab_snapshot.clone(),
                     to_tab_snapshot: target_tab_snapshot.clone(),
+                    raised_pane_ids,
                     started_at: current_time,
                 });
         } else if let Some(layout_animation) = self.layout_animation.as_mut() {
@@ -1575,8 +1617,11 @@ impl<B: Backend> Screen<B> {
                 .clone_from(target_tab_snapshot);
         }
         let animated_tab_snapshot = self.layout_animation.as_ref().and_then(|layout_animation| {
-            let progress =
-                compute_placement_animation_progress(layout_animation.started_at, current_time);
+            let progress = motion::compute_motion_progress(
+                layout_animation.started_at,
+                SLIDE_DURATION,
+                current_time,
+            );
             (progress < 1.0).then(|| {
                 terminal::interpolate_tab_snapshot(
                     &layout_animation.from_tab_snapshot,
@@ -1602,6 +1647,16 @@ impl<B: Backend> Screen<B> {
             }
             None => (None, animated_tab_snapshot),
         }
+    }
+
+    /// The panes the running slide of the tiled panes draws over the others,
+    /// or none while no slide runs.
+    fn list_raised_pane_ids(&self) -> Vec<PaneId> {
+        self.layout_animation
+            .as_ref()
+            .map_or_else(Vec::new, |layout_animation| {
+                layout_animation.raised_pane_ids.clone()
+            })
     }
 
     /// Start one slide at `current_time` for each pane that the pending frame
@@ -1635,6 +1690,7 @@ impl<B: Backend> Screen<B> {
                     .push(FloatingPaneSlideAnimation {
                         floating_pane_id,
                         from_outer_rect,
+                        to_outer_rect: floating_pane_slot.outer_rect,
                         started_at: current_time,
                     });
             }
@@ -1704,6 +1760,7 @@ impl<B: Backend> Screen<B> {
                 .push(FloatingPaneSlideAnimation {
                     floating_pane_id,
                     from_outer_rect,
+                    to_outer_rect: floating_pane_slot.outer_rect,
                     started_at: current_time,
                 });
         }
@@ -1803,7 +1860,7 @@ impl<B: Backend> Screen<B> {
     ///
     /// The frame is the pending frame, else the last drawn frame. Every slide
     /// ends, and the result is empty, when `is_placement_shown` is `true` or
-    /// reduced motion is on. A slide ends once `PLACEMENT_ANIMATION_DURATION`
+    /// reduced motion is on. A slide ends once `SLIDE_DURATION`
     /// has passed. A slide after an undock or a restore also ends when the
     /// frame draws its pane in no floating slot, and draws its pane between
     /// its start box and the frame's floating box. A minimize slide also ends
@@ -1813,11 +1870,14 @@ impl<B: Backend> Screen<B> {
     /// draws its floating pane's layout area scaled to the box it draws at
     /// ([`FloatingPaneSlot::build_resized_slot`]).
     ///
+    /// A slide whose target box changes, the frame's floating box or the tray
+    /// anchor, starts again toward the new box from the box the screen shows.
+    ///
     /// A pane drawn at `(0, 0)` `40x22` that floats to `(16, 4)` `48x13` draws
     /// at `(8, 2)` `44x17` at progress `0.5`.
     fn update_floating_pane_animations(
         &mut self,
-        client: &Client,
+        client: &mut Client,
         is_placement_shown: bool,
         current_time: Instant,
     ) -> Vec<FloatingPaneSlot> {
@@ -1834,13 +1894,27 @@ impl<B: Backend> Screen<B> {
             return Vec::new();
         }
         let session_snapshot = &snapshot.session_snapshot;
+        let minimize_tray_anchor = if self.floating_pane_minimize_animations.is_empty() {
+            None
+        } else {
+            let open_floating_pane_tray_layout =
+                client.update_floating_pane_tray(snapshot, &self.committed_regions);
+            client.find_floating_pane_tray_anchor(
+                snapshot,
+                &self.committed_regions,
+                open_floating_pane_tray_layout,
+            )
+        };
+        let shown_animated_floating_pane_slots = &self.shown_animated_floating_pane_slots;
+        let find_shown_outer_rect = |floating_pane_id: FloatingPaneId| {
+            shown_animated_floating_pane_slots
+                .iter()
+                .find(|shown_slot| shown_slot.floating_pane_id == floating_pane_id)
+                .map(|shown_slot| shown_slot.outer_rect)
+        };
         let mut animated_floating_pane_slots = Vec::new();
         self.floating_pane_slide_animations
-            .retain(|floating_pane_slide_animation| {
-                let progress = compute_placement_animation_progress(
-                    floating_pane_slide_animation.started_at,
-                    current_time,
-                );
+            .retain_mut(|floating_pane_slide_animation| {
                 let floating_pane_slot =
                     session_snapshot
                         .floating_pane_slots
@@ -1849,12 +1923,27 @@ impl<B: Backend> Screen<B> {
                             floating_pane_slot.floating_pane_id
                                 == floating_pane_slide_animation.floating_pane_id
                         });
-                let floating_pane_slot = match floating_pane_slot {
-                    Some(floating_pane_slot) if progress < 1.0 => floating_pane_slot,
-                    _ => return false,
+                let Some(floating_pane_slot) = floating_pane_slot else {
+                    return false;
                 };
+                if floating_pane_slide_animation.to_outer_rect != floating_pane_slot.outer_rect {
+                    let floating_pane_id = floating_pane_slide_animation.floating_pane_id;
+                    if let Some(shown_outer_rect) = find_shown_outer_rect(floating_pane_id) {
+                        floating_pane_slide_animation.from_outer_rect = shown_outer_rect;
+                        floating_pane_slide_animation.started_at = current_time;
+                    }
+                    floating_pane_slide_animation.to_outer_rect = floating_pane_slot.outer_rect;
+                }
+                let progress = motion::compute_motion_progress(
+                    floating_pane_slide_animation.started_at,
+                    SLIDE_DURATION,
+                    current_time,
+                );
+                if progress >= 1.0 {
+                    return false;
+                }
                 animated_floating_pane_slots.push(floating_pane_slot.build_resized_slot(
-                    terminal::interpolate_rect(
+                    motion::interpolate_rect(
                         floating_pane_slide_animation.from_outer_rect,
                         floating_pane_slot.outer_rect,
                         progress,
@@ -1863,12 +1952,24 @@ impl<B: Backend> Screen<B> {
                 true
             });
         self.floating_pane_minimize_animations
-            .retain(|minimize_animation| {
-                let is_minimized = session_snapshot.is_floating_pane_minimized(
-                    minimize_animation.floating_pane_slot.floating_pane_id,
-                );
-                let progress = compute_placement_animation_progress(
+            .retain_mut(|minimize_animation| {
+                let floating_pane_id = minimize_animation.floating_pane_slot.floating_pane_id;
+                let is_minimized = session_snapshot.is_floating_pane_minimized(floating_pane_id);
+                let tray_anchor_rect = minimize_tray_anchor.as_ref().and_then(|tray_anchor| {
+                    tray_anchor.find_anchor_rect(session_snapshot, floating_pane_id)
+                });
+                if let Some(tray_anchor_rect) = tray_anchor_rect {
+                    if tray_anchor_rect != minimize_animation.to_outer_rect {
+                        if let Some(shown_outer_rect) = find_shown_outer_rect(floating_pane_id) {
+                            minimize_animation.from_outer_rect = shown_outer_rect;
+                            minimize_animation.started_at = current_time;
+                        }
+                        minimize_animation.to_outer_rect = tray_anchor_rect;
+                    }
+                }
+                let progress = motion::compute_motion_progress(
                     minimize_animation.started_at,
+                    SLIDE_DURATION,
                     current_time,
                 );
                 if !is_minimized || progress >= 1.0 {
@@ -1924,9 +2025,12 @@ impl<B: Backend> Screen<B> {
                     .map(|minimize_animation| minimize_animation.started_at),
             )
             .min()?;
-        let animation_remaining = PLACEMENT_ANIMATION_DURATION
-            .saturating_sub(current_time.saturating_duration_since(animation_started_at));
-        Some(animation_remaining.min(frame_interval))
+        Some(motion::compute_next_motion_wakeup(
+            animation_started_at,
+            SLIDE_DURATION,
+            current_time,
+            frame_interval,
+        ))
     }
 
     /// Update the pixel dimensions used to scale native image output.

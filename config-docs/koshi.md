@@ -247,7 +247,8 @@ notification whatever these keys say (see the notification center in
 
 A toast slides in from the side edge of its corner in 1 s, stays in place for
 `toast-duration-ms`, then slides out in 1 s. When more notifications wait,
-each of the three parts takes 0.5 s. With `reduced-motion #true`, the toast
+each of the three parts takes 0.5 s. A part that slides and has more than 0.5 s
+left then ends in 0.5 s. With `reduced-motion #true`, the toast
 appears and goes in one frame, and it stays in place as long.
 
 With `attention-bell #true`, a toast about a program that reports `blocked`
@@ -1504,6 +1505,13 @@ places slides to its new place on this screen in 160 ms, and a pane that this
 viewer undocks slides from its tiled place to its floating place in 160 ms. A
 pane that this viewer places stays where the preview drew it. A cancelled or
 refused placement slides the panes back.
+
+A slide moves each edge of a pane, so a border keeps its width and two panes
+that touch at both ends touch all the way. While two panes cross, the pane that
+the placement moved is on top. Every motion starts fast and slows to its end,
+and it is drawn once per [`max-frames-per-second`](#max-frames-per-second)
+interval. If the target changes during a motion, the motion goes on from where
+it stands.
 `#true` shows the selected destination and confirmation state without moving
 the preview through intermediate rectangles, and draws another viewer's
 accepted placement and an undocked pane at their final places at once. It

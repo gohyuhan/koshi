@@ -12,12 +12,12 @@ use koshi_core::{
         FLOATING_TITLEBAR_STRIP_ROW_COUNT, MAX_FLOATING_PANES_PER_SESSION,
         MAX_TAB_FOCUS_MRU_ENTRY_COUNT,
     },
-    event::Event,
+    event::{Event, LastPanePlacement},
     geometry::{
         compute_percent_cell_count, FloatingPaneDimension, FloatingPanePosition, FloatingPaneSize,
         PixelCellSize, Rect, RequiredSize, Size,
     },
-    ids::{ClientId, CommandId, FloatingPaneId, LayoutAreaId, PaneId, SessionId, TabId},
+    ids::{ClientId, FloatingPaneId, LayoutAreaId, PaneId, SessionId, TabId},
     notification::{NotificationQueue, NotificationQueueOwner},
     process::PtySize,
 };
@@ -181,11 +181,11 @@ pub struct Tab {
     /// duplicate. Capped at [`MAX_TAB_FOCUS_MRU_ENTRY_COUNT`]. The first pane
     /// is this tab's most-recently-focused pane.
     focus_mru: Vec<PaneId>,
-    /// The id of the last committed pane placement that named this tab as its
-    /// source or its destination, or `None` for a tab that no placement has
-    /// named. Serialization skips the id, and a restored tab holds `None`.
+    /// The last committed pane placement that named this tab as its source or
+    /// its destination, or `None` for a tab that no placement has named.
+    /// Serialization skips it, and a restored tab holds `None`.
     #[serde(skip)]
-    last_placement_command_id: Option<CommandId>,
+    last_pane_placement: Option<LastPanePlacement>,
 }
 
 impl Tab {
@@ -203,7 +203,7 @@ impl Tab {
             tab_index,
             layout_tree,
             focus_mru: Vec::new(),
-            last_placement_command_id: None,
+            last_pane_placement: None,
         }
     }
 
@@ -232,17 +232,17 @@ impl Tab {
         &self.layout_tree
     }
 
-    /// The id of the last committed pane placement that named this tab, or
-    /// `None` when no placement has named it.
+    /// The last committed pane placement that named this tab, or `None` when
+    /// no placement has named it.
     #[must_use]
-    pub fn get_last_placement_command_id(&self) -> Option<CommandId> {
-        self.last_placement_command_id
+    pub fn get_last_pane_placement(&self) -> Option<&LastPanePlacement> {
+        self.last_pane_placement.as_ref()
     }
 
-    /// Record `command_id` as the last committed pane placement that named
-    /// this tab.
-    pub fn set_last_placement_command_id(&mut self, command_id: CommandId) {
-        self.last_placement_command_id = Some(command_id);
+    /// Record `last_pane_placement` as the last committed pane placement that
+    /// named this tab.
+    pub fn set_last_pane_placement(&mut self, last_pane_placement: LastPanePlacement) {
+        self.last_pane_placement = Some(last_pane_placement);
     }
 
     /// Set this tab's display position. Returns whether the position

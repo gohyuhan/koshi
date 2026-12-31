@@ -51,7 +51,7 @@ use koshi_core::command::{
     TiledPlacementTarget, VisualCommand,
 };
 use koshi_core::constant::{DEFAULT_MAX_FRAMES_PER_SECOND, MIN_LINK_TIMEOUT_MS};
-use koshi_core::event::{HeldCommandRejection, RejectReason};
+use koshi_core::event::{HeldCommandRejection, LastPanePlacement, RejectReason};
 use koshi_core::geometry::{Direction, PaneArea, Point, Rect, SplitDirection};
 use koshi_core::ids::{ClientId, PaneId, TabId};
 use koshi_core::key::{
@@ -292,7 +292,7 @@ fn build_test_painted_frame_with_lock_mode(lock_mode: LockMode) -> PaintedFrame 
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tab_snapshots: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -8216,7 +8216,7 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -8633,6 +8633,7 @@ fn a_failed_paint_keeps_the_placement_confirmation_waiting_for_its_frame() {
     let command_id = CommandId::new();
     crate::tests::record_pending_placement_command(&mut client, command_id);
     next_frame.client_snapshot.last_applied_placement_command_id = Some(command_id);
+    next_frame.session_snapshot.session_name = "renamed".to_string();
     screen.paint_driver.backend.should_fail_draw = true;
 
     assert_eq!(
@@ -15302,7 +15303,7 @@ fn build_swapped_pane_frames(
     committed_frame
         .session_snapshot
         .active_tab_snapshot
-        .last_placement_command_id = Some(CommandId::new());
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     (initial_frame, committed_frame)
 }
 
@@ -15359,7 +15360,7 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
     assert_eq!(
         screen.shown_tab_snapshot,
         Some(TabSnapshot {
-            last_placement_command_id: committed_tab_snapshot.last_placement_command_id,
+            last_pane_placement: committed_tab_snapshot.last_pane_placement.clone(),
             ..initial_tab_snapshot
         }),
         "the slide starts from the rects already on screen"
@@ -15413,7 +15414,7 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
         "80 ms into 160 ms the ease-out has covered 0.875 of each 41-column move"
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             end_time,
@@ -15456,7 +15457,7 @@ fn a_committed_frame_with_no_new_placement_draws_the_new_rects_at_once() {
     committed_snapshot
         .session_snapshot
         .active_tab_snapshot
-        .last_placement_command_id = None;
+        .last_pane_placement = None;
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
@@ -15716,7 +15717,7 @@ fn a_placement_whose_frame_keeps_every_rect_starts_no_slide() {
     unchanged_snapshot
         .session_snapshot
         .active_tab_snapshot
-        .last_placement_command_id = Some(CommandId::new());
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     screen.pending_snapshot = Some(unchanged_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15725,10 +15726,13 @@ fn a_placement_whose_frame_keeps_every_rect_starts_no_slide() {
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
         Some(&TabSnapshot {
-            last_placement_command_id: screen.last_snapshot.as_ref().and_then(|snapshot| snapshot
-                .session_snapshot
-                .active_tab_snapshot
-                .last_placement_command_id),
+            last_pane_placement: screen.last_snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .last_pane_placement
+                    .clone()
+            }),
             ..initial_tab_snapshot
         })
     );
@@ -16021,6 +16025,13 @@ fn a_new_preview_animation_starts_from_the_last_visible_layout() {
         .outer_rect
         .origin
         .column = 12;
+    // The content stands one cell inside the moved box.
+    shown_tab_snapshot.tab_snapshot.layout_area.pane_slots[0]
+        .content_rect
+        .as_mut()
+        .expect("the first pane shows content")
+        .origin
+        .column = 13;
     screen.shown_tab_snapshot = Some(shown_tab_snapshot.tab_snapshot.clone());
 
     let displayed_layout = screen.update_layout_animation(&mut client, started_at);
@@ -16040,6 +16051,7 @@ fn a_new_preview_animation_starts_from_the_last_visible_layout() {
         Some(LayoutAnimation {
             from_tab_snapshot: shown_tab_snapshot.tab_snapshot,
             to_tab_snapshot: base_tab_snapshot.tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
             started_at,
         })
     );
@@ -16117,6 +16129,7 @@ fn a_session_frame_with_no_preview_drops_the_placement_preview_before_painting()
         Some(LayoutAnimation {
             from_tab_snapshot: initial_tab_snapshot,
             to_tab_snapshot: committed_tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
             started_at,
         }),
         "the panes slide from the preview to the committed tab"
@@ -16175,7 +16188,7 @@ fn a_frame_with_no_preview_slides_from_the_preview_to_its_tab_while_the_placemen
     screen
         .refresh_at(&mut client, Some(active_tab_id), started_at)
         .expect("the swap target paints");
-    let frame_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let frame_time = started_at + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), frame_time)
         .expect("the swap target settles");
@@ -16196,7 +16209,7 @@ fn a_frame_with_no_preview_slides_from_the_preview_to_its_tab_while_the_placemen
         "the panes slide to the frame's tab"
     );
 
-    let settled_time = frame_time + PLACEMENT_ANIMATION_DURATION;
+    let settled_time = frame_time + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), settled_time)
         .expect("the frame without the preview paints");
@@ -16365,7 +16378,7 @@ fn confirm_placement_from_preview(
 
     let mut confirmed_snapshot = initial_snapshot;
     confirmed_snapshot.session_snapshot.active_tab_snapshot = TabSnapshot {
-        last_placement_command_id: Some(command_id),
+        last_pane_placement: Some(build_last_pane_placement(command_id)),
         ..placed_tab_snapshot.clone()
     };
     confirmed_snapshot
@@ -16465,7 +16478,9 @@ fn a_confirmed_placement_another_person_changed_slides_from_the_screen_to_the_ne
         started_at,
     );
     let active_tab_id = placed_tab_snapshot.tab_id;
-    let frame_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    // The preview swapped the moved pane into the second slot.
+    let source_pane_id = placed_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    let frame_time = started_at + SLIDE_DURATION;
     screen.refresh_at(&mut client, Some(active_tab_id), frame_time);
     // Another person moves the panes back before the confirmed frame arrives.
     let tab_snapshot = &mut confirmed_snapshot.session_snapshot.active_tab_snapshot;
@@ -16473,7 +16488,7 @@ fn a_confirmed_placement_another_person_changed_slides_from_the_screen_to_the_ne
     let second_rect = tab_snapshot.layout_area.pane_slots[1].outer_rect;
     tab_snapshot.layout_area.pane_slots[0].outer_rect = second_rect;
     tab_snapshot.layout_area.pane_slots[1].outer_rect = first_rect;
-    tab_snapshot.last_placement_command_id = Some(CommandId::new());
+    tab_snapshot.last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     let changed_tab_snapshot = tab_snapshot.clone();
 
     screen.pending_snapshot = Some(confirmed_snapshot);
@@ -16486,6 +16501,7 @@ fn a_confirmed_placement_another_person_changed_slides_from_the_screen_to_the_ne
         Some(LayoutAnimation {
             from_tab_snapshot: placed_tab_snapshot,
             to_tab_snapshot: changed_tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
             started_at: frame_time,
         })
     );
@@ -16505,6 +16521,8 @@ fn a_refused_or_cancelled_placement_slides_back_to_the_frames_tab() {
             started_at,
         );
         let active_tab_id = placed_tab_snapshot.tab_id;
+        // The preview swapped the moved pane into the second slot.
+        let source_pane_id = placed_tab_snapshot.layout_area.pane_slots[1].pane_id;
         let frame_tab_snapshot = screen
             .last_snapshot
             .as_ref()
@@ -16512,7 +16530,7 @@ fn a_refused_or_cancelled_placement_slides_back_to_the_frames_tab() {
             .session_snapshot
             .active_tab_snapshot
             .clone();
-        let settled_time = started_at + PLACEMENT_ANIMATION_DURATION;
+        let settled_time = started_at + SLIDE_DURATION;
         screen.refresh_at(&mut client, Some(active_tab_id), settled_time);
 
         let command_id = client
@@ -16535,6 +16553,7 @@ fn a_refused_or_cancelled_placement_slides_back_to_the_frames_tab() {
             Some(LayoutAnimation {
                 from_tab_snapshot: placed_tab_snapshot,
                 to_tab_snapshot: frame_tab_snapshot,
+                raised_pane_ids: vec![source_pane_id],
                 started_at: settled_time,
             }),
             "is_refused: {is_refused}"
@@ -16666,7 +16685,7 @@ fn assert_confirmed_frame_moves_no_pane(
         .expect("pane placement mode is on")
         .placement_target = Some(placement_target);
     screen.refresh_at(client, Some(active_tab_id), started_at);
-    let settled_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let settled_time = started_at + SLIDE_DURATION;
     screen.refresh_at(client, Some(active_tab_id), settled_time);
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
@@ -16681,7 +16700,7 @@ fn assert_confirmed_frame_moves_no_pane(
         .expect("pane placement mode is on")
         .pending_placement_command_id = Some(command_id);
     let confirmed_tab_snapshot = TabSnapshot {
-        last_placement_command_id: Some(command_id),
+        last_pane_placement: Some(build_last_pane_placement(command_id)),
         ..placed_tab_snapshot
     };
     let mut confirmed_snapshot = initial_snapshot;
@@ -16707,13 +16726,13 @@ fn a_frame_whose_tab_names_no_placement_starts_no_slide_from_a_tab_that_named_on
     let (_, initial_tab_snapshot, mut committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     screen.shown_tab_snapshot = Some(TabSnapshot {
-        last_placement_command_id: Some(CommandId::new()),
+        last_pane_placement: Some(build_last_pane_placement(CommandId::new())),
         ..initial_tab_snapshot
     });
     committed_snapshot
         .session_snapshot
         .active_tab_snapshot
-        .last_placement_command_id = None;
+        .last_pane_placement = None;
     screen.pending_snapshot = Some(committed_snapshot);
 
     screen
@@ -18372,7 +18391,7 @@ fn build_undocked_pane_frames(
     undocked_frame
         .session_snapshot
         .active_tab_snapshot
-        .last_placement_command_id = Some(CommandId::new());
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     (initial_frame, undocked_frame)
 }
 
@@ -18459,7 +18478,7 @@ fn an_undocked_pane_slides_from_its_tiled_box_to_its_floating_box() {
         "80 ms into 160 ms the ease-out has covered 0.875 of the way"
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), end_time)
         .expect("the slide's last repaint draws the floating box");
@@ -19530,11 +19549,11 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
             65,
             1,
             7,
-            3
+            2
         )]
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), end_time)
         .expect("the slide's last repaint draws no pane");
@@ -19623,7 +19642,7 @@ fn a_restored_pane_slides_out_of_the_cell_under_the_closed_trays_button() {
             23,
             4,
             42,
-            12
+            11
         )]
     );
 }
@@ -19676,7 +19695,7 @@ fn a_restore_during_a_minimize_slides_back_from_where_the_minimize_reached() {
             65,
             1,
             7,
-            3
+            2
         )]
     );
 }
@@ -20418,8 +20437,8 @@ fn a_press_on_the_tray_button_while_the_center_is_open_closes_the_center_and_ope
 
 /// The toast of the frame `screen` last drew, and the notification revision
 /// that frame drew.
-fn find_shown_toast_paint(
-    screen: &Screen<TestBackend>,
+fn find_shown_toast_paint<B: Backend>(
+    screen: &Screen<B>,
 ) -> Option<(Option<NotificationToast>, u64)> {
     screen.shown_viewer_paint.as_ref().map(|viewer_paint| {
         (
@@ -20464,7 +20483,7 @@ fn a_refresh_advances_the_toast_clock_and_draws_each_step() {
     assert_eq!(first_paint, Some((build_one_row_toast(1000), revision)));
     assert_eq!(
         find_shown_toast_paint(&screen),
-        Some((build_one_row_toast(500), revision))
+        Some((build_one_row_toast(125), revision))
     );
 }
 
@@ -20593,7 +20612,7 @@ fn the_toast_clock_stops_while_no_pane_has_room() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20633,7 +20652,7 @@ fn the_toast_clock_stops_while_the_viewport_has_no_cell() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20673,7 +20692,7 @@ fn the_toast_clock_stops_while_the_viewport_differs_from_the_shown_frames() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20737,7 +20756,7 @@ fn the_toast_clock_stops_while_no_frame_shows() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -22072,5 +22091,242 @@ fn a_bare_join_with_no_session_names_the_start_of_each_server_that_can_start_one
         build_no_local_session_error(&["desk".to_string(), "studio".to_string()]).to_string(),
         "no koshi session is running; to start one on a saved server, run `koshi --remote desk` \
          or `koshi --remote studio`"
+    );
+}
+
+/// A tab's last pane placement, committed by `command_id`, that names no pane.
+fn build_last_pane_placement(command_id: CommandId) -> LastPanePlacement {
+    LastPanePlacement {
+        command_id,
+        source_pane_ids: Vec::new(),
+    }
+}
+
+/// A screen whose every frame byte goes to the returned recorder.
+fn build_recorded_screen() -> (
+    Screen<terminal::TerminalOutputBackend>,
+    crate::terminal::tests::FrameWriteRecorder,
+) {
+    let frame_write_recorder = crate::terminal::tests::FrameWriteRecorder::default();
+    let frame_output =
+        terminal::TerminalOutput::from_terminal_sink(Box::new(frame_write_recorder.clone()));
+    let screen = Screen::with_graphics_support(
+        terminal::PaintDriver::from_backend(
+            terminal::TerminalOutputBackend::from_terminal_output(&frame_output),
+            TEST_VIEWPORT_SIZE,
+        ),
+        frame_output,
+        TEST_VIEWPORT_SIZE,
+        terminal::GraphicsSupport::Unsupported,
+        None,
+        Arc::new(|| {}),
+    );
+    (screen, frame_write_recorder)
+}
+
+#[test]
+fn a_toast_step_that_draws_the_shown_cells_writes_no_byte() {
+    let (mut screen, frame_write_recorder) = build_recorded_screen();
+    let mut client = build_test_client();
+    let painted_frame = build_test_painted_frame();
+    let active_tab_id = painted_frame.client_snapshot.active_tab_id;
+    screen
+        .draw_painted_frame(&mut client, Box::new(painted_frame))
+        .expect("paint");
+    post_one_row_notification(&mut client);
+    let started_at = Instant::now();
+    screen.refresh_at(&mut client, Some(active_tab_id), started_at);
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + Duration::from_millis(600),
+    );
+    frame_write_recorder.take_frame_writes();
+    let shown_toast_paint = find_shown_toast_paint(&screen);
+
+    // Two milliseconds on, the toast stands another thousandth along and in
+    // the same column.
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + Duration::from_millis(602),
+    );
+
+    assert_ne!(find_shown_toast_paint(&screen), shown_toast_paint);
+    assert_eq!(
+        frame_write_recorder.take_frame_writes(),
+        Vec::<Vec<u8>>::new()
+    );
+}
+
+#[test]
+fn a_slide_draws_the_panes_its_placement_moved_over_the_others() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let moved_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(LastPanePlacement {
+        command_id: CommandId::new(),
+        source_pane_ids: vec![moved_pane_id],
+    });
+    let find_raised_pane_ids = |screen: &Screen<TestBackend>| {
+        screen
+            .shown_viewer_paint
+            .as_ref()
+            .expect("a frame is shown")
+            .chrome
+            .raised_pane_ids
+            .clone()
+    };
+
+    commit_test_snapshot(&mut client, &mut screen, &committed_snapshot, started_at);
+    assert_eq!(find_raised_pane_ids(&screen), [moved_pane_id]);
+    screen
+        .refresh_at(
+            &mut client,
+            Some(active_tab_id),
+            started_at + SLIDE_DURATION,
+        )
+        .expect("the last step paints");
+    assert_eq!(find_raised_pane_ids(&screen), Vec::<PaneId>::new());
+}
+
+#[test]
+fn a_target_that_changes_each_frame_slides_from_what_the_screen_shows() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, initial_tab_snapshot, committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let mut initial_snapshot = committed_snapshot.clone();
+    initial_snapshot.session_snapshot.active_tab_snapshot = initial_tab_snapshot;
+
+    for frame_index in 0..12_u32 {
+        let mut next_snapshot = if frame_index % 2 == 0 {
+            committed_snapshot.clone()
+        } else {
+            initial_snapshot.clone()
+        };
+        next_snapshot
+            .session_snapshot
+            .active_tab_snapshot
+            .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+        let shown_tab_snapshot = screen.shown_tab_snapshot.clone().expect("a drawn tab");
+        let frame_time = started_at + Duration::from_millis(10) * frame_index;
+
+        commit_test_snapshot(&mut client, &mut screen, &next_snapshot, frame_time);
+
+        let drawn_tab_snapshot = screen.shown_tab_snapshot.as_ref().expect("a drawn tab");
+        assert_eq!(
+            drawn_tab_snapshot.layout_area, shown_tab_snapshot.layout_area,
+            "frame {frame_index} draws no jump"
+        );
+    }
+}
+
+#[test]
+fn a_floating_slide_whose_pane_moves_goes_on_from_where_it_stands() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let floating_slot_pane_id = PaneId::new();
+    let (shown_snapshot, minimized_snapshot) =
+        build_minimized_pane_snapshots(floating_slot_pane_id);
+    let started_at = Instant::now();
+    commit_test_snapshot(&mut client, &mut screen, &minimized_snapshot, started_at);
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, started_at);
+    let halfway_time = started_at + Duration::from_millis(80);
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, halfway_time);
+    let drawn_slots = screen.shown_animated_floating_pane_slots.clone();
+    let mut moved_snapshot = shown_snapshot.clone();
+    moved_snapshot.session_snapshot.floating_pane_slots[0]
+        .outer_rect
+        .origin
+        .column = 2;
+
+    commit_test_snapshot(&mut client, &mut screen, &moved_snapshot, halfway_time);
+
+    assert_eq!(screen.shown_animated_floating_pane_slots, drawn_slots);
+    assert_eq!(
+        screen.floating_pane_slide_animations[0].started_at,
+        halfway_time
+    );
+}
+
+#[test]
+fn a_minimize_slide_whose_tray_opens_goes_on_to_the_tile_from_where_it_stands() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let floating_slot_pane_id = PaneId::new();
+    let (shown_snapshot, minimized_snapshot) =
+        build_minimized_pane_snapshots(floating_slot_pane_id);
+    let started_at = Instant::now();
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, started_at);
+    let minimized_mouse_frame =
+        commit_test_snapshot(&mut client, &mut screen, &minimized_snapshot, started_at);
+    let active_tab_id = minimized_snapshot.client_snapshot.active_tab_id;
+    let halfway_time = started_at + Duration::from_millis(80);
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), halfway_time)
+        .expect("the slide draws");
+    let drawn_slots = screen.shown_animated_floating_pane_slots.clone();
+    client.apply_client_action(
+        ClientActionKind::ToggleFloatingPaneTray,
+        Some(&minimized_mouse_frame),
+    );
+
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), halfway_time)
+        .expect("the open tray draws");
+
+    assert_eq!(screen.shown_animated_floating_pane_slots, drawn_slots);
+    // Tile 0 sits at pane-area (7, 3) 10x3.
+    assert_eq!(
+        screen.floating_pane_minimize_animations[0].to_outer_rect,
+        koshi_test_support::fixtures::build_cell_rect(7, 3, 10, 3)
+    );
+}
+
+#[test]
+fn a_slide_wakes_once_per_frame_interval_at_each_frame_rate_and_not_after_it_ends() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, _, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    assert_eq!(
+        screen.compute_next_placement_animation_wakeup_at(started_at, Duration::from_millis(1)),
+        None,
+        "no motion runs"
+    );
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+    commit_test_snapshot(&mut client, &mut screen, &committed_snapshot, started_at);
+
+    for frame_rate in [10, 30, 60, 120] {
+        let frame_interval = compute_frame_interval(frame_rate);
+        assert_eq!(
+            screen.compute_next_placement_animation_wakeup_at(started_at, frame_interval),
+            Some(frame_interval.min(SLIDE_DURATION)),
+            "{frame_rate} frames per second"
+        );
+    }
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + SLIDE_DURATION,
+    );
+    assert_eq!(
+        screen.compute_next_placement_animation_wakeup_at(
+            started_at + SLIDE_DURATION,
+            Duration::from_millis(1)
+        ),
+        None
     );
 }

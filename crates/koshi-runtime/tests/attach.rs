@@ -1291,7 +1291,9 @@ fn an_accepted_pane_swap_delivers_its_frame_without_a_resize() {
                         .painted_frame
                         .session_snapshot
                         .active_tab_snapshot
-                        .last_placement_command_id,
+                        .last_pane_placement
+                        .as_ref()
+                        .map(|last_pane_placement| last_pane_placement.command_id),
                     Some(placement_command_id),
                     "each viewer's committed tab names the placement"
                 );
@@ -1452,7 +1454,9 @@ fn a_pane_swap_confirmed_before_another_viewers_new_pane_is_rejected_to_its_view
                             .painted_frame
                             .session_snapshot
                             .active_tab_snapshot
-                            .last_placement_command_id
+                            .last_pane_placement
+                            .as_ref()
+                            .map(|last_pane_placement| last_pane_placement.command_id)
                             == Some(placement_command_id)
                 )),
                 "the session commits nothing for the stale swap"

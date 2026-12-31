@@ -69,7 +69,7 @@ fn build_tabline_frame(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tabs_metadata,
             floating_pane_slots: Vec::new(),

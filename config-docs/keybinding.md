@@ -789,7 +789,8 @@ one client removes nothing from another.
 
 A toast slides in from the side of its corner, stays, and slides out again:
 1 s in, 3 s in place, and 1 s out. When more notifications wait, each part
-takes 0.5 s. At most 3 notifications wait for a toast. Each further one joins
+takes 0.5 s. A slide with more than 0.5 s left then ends in 0.5 s. At most
+3 notifications wait for a toast. Each further one joins
 one last toast that counts them: `36 more notifications in the center`. Once
 that toast shows, it counts no new notification: a notification that arrives
 then waits for a toast of its own after it. A click on the toast's ` ✕ `

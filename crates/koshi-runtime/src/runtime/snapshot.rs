@@ -98,7 +98,7 @@ impl Server {
                 layout_mode,
                 session.get_pane_sizing().gap_cell_count,
             ),
-            last_placement_command_id: tab.get_last_placement_command_id(),
+            last_pane_placement: tab.get_last_pane_placement().cloned(),
         };
 
         let unmarked_pane_id = if client.get_terminal_focus() == TerminalFocus::Unreported {

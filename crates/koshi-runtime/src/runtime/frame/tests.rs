@@ -212,7 +212,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tabs_metadata: vec![
                 TabMetadata {
@@ -353,7 +353,7 @@ fn a_placement_preview_travels_field_for_field() {
             LayoutMode::Tiled,
             pane_sizing.gap_cell_count,
         ),
-        last_placement_command_id: None,
+        last_pane_placement: None,
     };
     let insertion_tab_sizes = PlacementTabSizes {
         destination_tab_size: Some(tab_size),

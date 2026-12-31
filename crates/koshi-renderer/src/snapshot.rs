@@ -39,8 +39,8 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{
-    HeldCommandRejection, PaneAttentionCleared, PaneAttentionRaised, PaneRemoved, RejectReason,
-    SubscriberLagged,
+    HeldCommandRejection, LastPanePlacement, PaneAttentionCleared, PaneAttentionRaised,
+    PaneRemoved, RejectReason, SubscriberLagged,
 };
 use koshi_core::geometry::{Point, Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
@@ -544,6 +544,10 @@ pub struct DownloadOfferDelivery {
 /// when it paints one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewerChrome {
+    /// The tiled panes drawn over every other tiled pane, or empty. A raised
+    /// pane covers the border, the content, the images, the cursor markers and
+    /// the hardware cursor of a tiled pane that is not raised.
+    pub raised_pane_ids: Vec<PaneId>,
     /// The pane the viewer's pointer is over, or `None` over koshi's own chrome.
     /// The renderer draws an unfocused pane under the pointer in the hover color
     /// outside pane placement mode; the focused pane keeps its focus color.
@@ -1413,9 +1417,9 @@ pub struct TabSnapshot {
     /// While every pane is suppressed, the renderer fills the whole frame
     /// with the "terminal too small" overlay.
     pub layout_area: LayoutAreaSnapshot,
-    /// The id of the last committed pane placement that named this tab, or
-    /// `None` for a tab that no placement has named.
-    pub last_placement_command_id: Option<CommandId>,
+    /// The last committed pane placement that named this tab, or `None` for a
+    /// tab that no placement has named.
+    pub last_pane_placement: Option<LastPanePlacement>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a

@@ -365,9 +365,10 @@ impl PlacementSnapshot {
                     LayoutMode::Tiled,
                     self.pane_sizing.gap_cell_count,
                 ),
-                last_placement_command_id: displayed_tab_snapshot
+                last_pane_placement: displayed_tab_snapshot
                     .tab_snapshot
-                    .last_placement_command_id,
+                    .last_pane_placement
+                    .clone(),
             },
         };
         PlacedPreview {

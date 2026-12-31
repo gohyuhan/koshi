@@ -24,6 +24,7 @@ use ratatui::widgets::Widget;
 
 use crate::attach::ViewerPaint;
 use crate::input::{InputReadClock, InputReadStamp};
+use crate::motion::interpolate_rect;
 use crate::{is_focused_pane_floating, Client};
 use koshi_config::conflict::{ConflictReport, ConflictSeverity};
 use koshi_core::command::{PanePlacementAnchor, TiledPlacementTarget};
@@ -427,19 +428,23 @@ fn is_point_on_rect_border(column_index: u16, row_index: u16, pane_rect: Rect) -
 /// Interpolate the tab a viewer draws while its panes slide from
 /// `from_tab_snapshot` to `to_tab_snapshot`.
 ///
-/// A pane with a content rect in both tabs moves from its `from_tab_snapshot`
-/// rects to its `to_tab_snapshot` rects. Every other pane keeps its
-/// `to_tab_snapshot` slot, and a pane only in `from_tab_snapshot` is not drawn.
+/// A pane with a content rect in both tabs moves each edge of its box from its
+/// `from_tab_snapshot` place to its `to_tab_snapshot` place
+/// ([`interpolate_rect`]). Its content rect stands as far inside the moving
+/// box as its `to_tab_snapshot` content rect stands inside its
+/// `to_tab_snapshot` box. Every other pane keeps its `to_tab_snapshot` slot,
+/// and a pane only in `from_tab_snapshot` is not drawn.
+///
 /// Stack headers come from `from_tab_snapshot` while `progress` is below `0.5`,
-/// then from `to_tab_snapshot`. `progress` is clamped to `0.0..=1.0`. A pane at
-/// columns `0..40` in `from_tab_snapshot` and `40..80` in `to_tab_snapshot`
-/// sits at columns `20..60` at progress `0.5`.
+/// then from `to_tab_snapshot`. A header that both tabs hold moves like a pane
+/// box. `progress` is clamped to `0.0..=1.0`. A pane at columns `0..40` in
+/// `from_tab_snapshot` and `40..80` in `to_tab_snapshot` sits at columns
+/// `20..60` at progress `0.5`.
 pub(crate) fn interpolate_tab_snapshot(
     from_tab_snapshot: &TabSnapshot,
     to_tab_snapshot: &TabSnapshot,
     progress: f32,
 ) -> TabSnapshot {
-    let progress = progress.clamp(0.0, 1.0);
     let mut animated_tab_snapshot = to_tab_snapshot.clone();
     for pane_slot in &mut animated_tab_snapshot.layout_area.pane_slots {
         let Some(to_content_rect) = pane_slot.content_rect else {
@@ -453,15 +458,15 @@ pub(crate) fn interpolate_tab_snapshot(
         else {
             continue;
         };
-        let Some(from_content_rect) = from_pane_slot.content_rect else {
+        if from_pane_slot.content_rect.is_none() {
             continue;
-        };
-        pane_slot.outer_rect =
-            interpolate_rect(from_pane_slot.outer_rect, pane_slot.outer_rect, progress);
-        pane_slot.content_rect = Some(interpolate_rect(
-            from_content_rect,
+        }
+        let to_outer_rect = pane_slot.outer_rect;
+        pane_slot.outer_rect = interpolate_rect(from_pane_slot.outer_rect, to_outer_rect, progress);
+        pane_slot.content_rect = Some(place_content_rect(
+            pane_slot.outer_rect,
+            to_outer_rect,
             to_content_rect,
-            progress,
         ));
     }
     if progress < 0.5 {
@@ -470,42 +475,62 @@ pub(crate) fn interpolate_tab_snapshot(
             .stack_headers
             .clone_from(&from_tab_snapshot.layout_area.stack_headers);
     }
+    for stack_header in &mut animated_tab_snapshot.layout_area.stack_headers {
+        let find_header_rect = |tab_snapshot: &TabSnapshot| {
+            tab_snapshot
+                .layout_area
+                .stack_headers
+                .iter()
+                .find(|other_header| other_header.pane_id == stack_header.pane_id)
+                .map(|other_header| other_header.header_rect)
+        };
+        if let (Some(from_header_rect), Some(to_header_rect)) = (
+            find_header_rect(from_tab_snapshot),
+            find_header_rect(to_tab_snapshot),
+        ) {
+            stack_header.header_rect = interpolate_rect(from_header_rect, to_header_rect, progress);
+        }
+    }
     animated_tab_snapshot
 }
 
-/// Interpolate a rectangle drawn in both frames: origin and size each move
-/// `progress` of the way from `from_rect` to `to_rect`.
-pub(crate) fn interpolate_rect(from_rect: CoreRect, to_rect: CoreRect, progress: f32) -> CoreRect {
+/// The content rect of a pane box drawn at `outer_rect`, as far inside each
+/// of its edges as `to_content_rect` is inside the edges of `to_outer_rect`.
+/// A box with no room for that has a content rect of no cells.
+fn place_content_rect(
+    outer_rect: CoreRect,
+    to_outer_rect: CoreRect,
+    to_content_rect: CoreRect,
+) -> CoreRect {
+    let left_cell_count = to_content_rect
+        .origin
+        .column
+        .saturating_sub(to_outer_rect.origin.column);
+    let top_cell_count = to_content_rect
+        .origin
+        .row
+        .saturating_sub(to_outer_rect.origin.row);
+    let column_cell_count = to_outer_rect
+        .size
+        .column_count
+        .saturating_sub(to_content_rect.size.column_count);
+    let row_cell_count = to_outer_rect
+        .size
+        .row_count
+        .saturating_sub(to_content_rect.size.row_count);
     CoreRect::from_origin_and_size(
-        interpolate_point(from_rect.origin, to_rect.origin, progress),
-        interpolate_size(from_rect.size, to_rect.size, progress),
+        Point {
+            column: outer_rect.origin.column.saturating_add(left_cell_count),
+            row: outer_rect.origin.row.saturating_add(top_cell_count),
+        },
+        Size {
+            column_count: outer_rect
+                .size
+                .column_count
+                .saturating_sub(column_cell_count),
+            row_count: outer_rect.size.row_count.saturating_sub(row_cell_count),
+        },
     )
-}
-
-fn interpolate_point(from_point: Point, to_point: Point, progress: f32) -> Point {
-    Point {
-        column: interpolate_coordinate(from_point.column, to_point.column, progress),
-        row: interpolate_coordinate(from_point.row, to_point.row, progress),
-    }
-}
-
-fn interpolate_size(from_size: Size, to_size: Size, progress: f32) -> Size {
-    Size {
-        column_count: interpolate_coordinate(
-            from_size.column_count,
-            to_size.column_count,
-            progress,
-        ),
-        row_count: interpolate_coordinate(from_size.row_count, to_size.row_count, progress),
-    }
-}
-
-fn interpolate_coordinate(from_coordinate: u16, to_coordinate: u16, progress: f32) -> u16 {
-    let from_coordinate = f32::from(from_coordinate);
-    let to_coordinate = f32::from(to_coordinate);
-    (from_coordinate + (to_coordinate - from_coordinate) * progress)
-        .round()
-        .clamp(0.0, f32::from(u16::MAX)) as u16
 }
 
 /// Project a core cell rectangle into one ratatui screen rectangle.

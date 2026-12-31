@@ -39,7 +39,7 @@ fn build_test_tab_snapshot(tab_id: TabId, pane_id: PaneId) -> PanePlacementTabSn
                 is_every_pane_suppressed: false,
                 gap_cell_count: 0,
             },
-            last_placement_command_id: None,
+            last_pane_placement: None,
         },
     }
 }

@@ -630,8 +630,11 @@ fn compute_row_cell_range(row_index: usize, row_width: usize) -> Range<usize> {
 /// What the terminal shows, as far as a [`PaintDriver`] knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShownScreen {
-    /// The cells of the last frame the driver drew.
-    DrawnFrame,
+    /// The cells of the last frame the driver drew, and its cursor.
+    DrawnFrame {
+        /// Where the last frame showed the cursor, or `None` when it hid it.
+        cursor_position: Option<Position>,
+    },
     /// Blank cells, after the caller erased the screen or before the first
     /// frame.
     Cleared,
@@ -711,6 +714,9 @@ impl<B: Backend> PaintDriver<B> {
     /// 3. `hide_cursor`, or `show_cursor` then `set_cursor_position`.
     /// 4. `flush`.
     ///
+    /// A frame with no changed cell and the cursor of the last drawn frame
+    /// makes no backend call, and writes no byte.
+    ///
     /// Both write the same bytes when every row outside `changed_rows` equals
     /// the shown row, and no cell of the shown or the new frame is wider than
     /// the columns from it to the end of its row. Example: a frame that changes
@@ -730,7 +736,7 @@ impl<B: Backend> PaintDriver<B> {
     ) -> Result<(), B::Error> {
         let frame_area = Rect::new(0, 0, terminal_size.column_count, terminal_size.row_count);
         let listed_rows = changed_rows.filter(|changed_rows| {
-            self.shown_screen == ShownScreen::DrawnFrame
+            matches!(self.shown_screen, ShownScreen::DrawnFrame { .. })
                 && frame_area == self.shown_buffer.area
                 && changed_rows
                     .windows(2)
@@ -746,6 +752,7 @@ impl<B: Backend> PaintDriver<B> {
                 self.shown_screen = ShownScreen::Unknown;
                 return Err(backend_error);
             }
+            self.shown_screen = ShownScreen::DrawnFrame { cursor_position };
             let row_width = usize::from(frame_area.width);
             for listed_row in listed_rows {
                 let row_cells = compute_row_cell_range(usize::from(*listed_row), row_width);
@@ -762,14 +769,14 @@ impl<B: Backend> PaintDriver<B> {
             return Err(backend_error);
         }
         std::mem::swap(&mut self.shown_buffer, &mut self.next_buffer);
-        self.shown_screen = ShownScreen::DrawnFrame;
+        self.shown_screen = ShownScreen::DrawnFrame { cursor_position };
         Ok(())
     }
 
     /// The cells the terminal shows, or `None` unless they are those of the last
     /// frame this driver drew.
     pub(crate) fn get_shown_buffer(&self) -> Option<&Buffer> {
-        (self.shown_screen == ShownScreen::DrawnFrame).then_some(&self.shown_buffer)
+        matches!(self.shown_screen, ShownScreen::DrawnFrame { .. }).then_some(&self.shown_buffer)
     }
 
     /// Return whether the next frame of `terminal_size` that draws every row
@@ -803,11 +810,18 @@ impl<B: Backend> PaintDriver<B> {
             self.shown_buffer.resize(frame_area);
             self.shown_buffer.reset();
         }
-        self.backend.draw(add_uncertain_width_repairs(
+        let mut changed_cells = add_uncertain_width_repairs(
             self.shown_buffer.diff_iter(&self.next_buffer),
             &self.shown_buffer,
             &self.next_buffer,
-        ))?;
+        )
+        .peekable();
+        if changed_cells.peek().is_none()
+            && self.shown_screen == (ShownScreen::DrawnFrame { cursor_position })
+        {
+            return Ok(());
+        }
+        self.backend.draw(changed_cells)?;
         self.write_cursor_and_flush(cursor_position)
     }
 
@@ -852,6 +866,12 @@ impl<B: Backend> PaintDriver<B> {
                 changed_cell,
             )
         });
+        let mut changed_cells = changed_cells.peekable();
+        if changed_cells.peek().is_none()
+            && self.shown_screen == (ShownScreen::DrawnFrame { cursor_position })
+        {
+            return Ok(());
+        }
         self.backend.draw(changed_cells)?;
         self.write_cursor_and_flush(cursor_position)
     }

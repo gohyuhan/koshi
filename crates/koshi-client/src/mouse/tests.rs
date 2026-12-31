@@ -152,7 +152,7 @@ pub(crate) fn build_mouse_frame(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -327,7 +327,7 @@ fn build_cross_tab_mouse_placement_snapshot(
                 is_every_pane_suppressed: frame_tab_snapshot.layout_area.is_every_pane_suppressed,
                 gap_cell_count: frame_tab_snapshot.layout_area.gap_cell_count,
             },
-            last_placement_command_id: None,
+            last_pane_placement: None,
         },
     };
     placement_snapshot.destination_tab_id = destination_tab_id;

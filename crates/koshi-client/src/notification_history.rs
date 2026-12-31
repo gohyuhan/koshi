@@ -59,7 +59,9 @@ use koshi_renderer::notification::{
 };
 use koshi_renderer::snapshot::NotificationCenter;
 
-use crate::attach::{compute_placement_animation_progress, PLACEMENT_ANIMATION_DURATION};
+use crate::motion::{
+    compute_motion_progress, compute_next_motion_wakeup, interpolate_coordinate, SLIDE_DURATION,
+};
 use crate::notification_toast::{NotificationToastQueue, ToastPreview, ToastTiming};
 
 /// The most entries one viewer's history holds: 256. The next entry evicts the
@@ -97,7 +99,7 @@ pub(crate) struct NotificationCenterState {
 
 /// Where the center's slide in or out stands.
 ///
-/// A slide runs [`PLACEMENT_ANIMATION_DURATION`] with an ease-out, from
+/// A slide runs [`SLIDE_DURATION`] with an ease-out, from
 /// `start_hidden_per_mille` to `0` while the center opens and to `1000`
 /// while it closes. It starts at the first advance of the clock after it was
 /// asked for.
@@ -606,8 +608,7 @@ impl NotificationHistory {
     /// `current_time`.
     ///
     /// The slide starts at its first advance and eases out over
-    /// [`PLACEMENT_ANIMATION_DURATION`]
-    /// ([`compute_placement_animation_progress`]). With
+    /// [`SLIDE_DURATION`] ([`compute_motion_progress`]). With
     /// `toast_timing.should_reduce_motion`, it ends at once. A center whose
     /// slide out ends goes.
     ///
@@ -676,11 +677,11 @@ impl NotificationHistory {
             end_hidden_per_mille
         } else {
             let started_at = *slide.started_at.get_or_insert(current_time);
-            let progress = compute_placement_animation_progress(started_at, current_time);
-            let start_hidden_per_mille = f32::from(slide.start_hidden_per_mille);
-            (start_hidden_per_mille
-                + (f32::from(end_hidden_per_mille) - start_hidden_per_mille) * progress)
-                .round() as u16
+            interpolate_coordinate(
+                slide.start_hidden_per_mille,
+                end_hidden_per_mille,
+                compute_motion_progress(started_at, SLIDE_DURATION, current_time),
+            )
         };
         if slide.hidden_per_mille != hidden_per_mille {
             slide.hidden_per_mille = hidden_per_mille;
@@ -694,7 +695,7 @@ impl NotificationHistory {
     }
 
     /// How long from `current_time` until the toast's clock or the center's
-    /// slide next has something to move: the toast's next step
+    /// slide next has something to move: the toast's next draw
     /// ([`NotificationToastQueue::find_next_wakeup`]), and while the center
     /// slides, the shorter of `frame_interval` and the time its slide has
     /// left. A slide that has not started wakes at once. `None` while neither
@@ -706,9 +707,9 @@ impl NotificationHistory {
         toast_timing: ToastTiming,
         frame_interval: Duration,
     ) -> Option<Duration> {
-        let toast_wakeup = self
-            .notification_toast
-            .find_next_wakeup(current_time, toast_timing);
+        let toast_wakeup =
+            self.notification_toast
+                .find_next_wakeup(current_time, toast_timing, frame_interval);
         let center_wakeup = self.notification_center.and_then(|center_state| {
             let slide = center_state.slide;
             if slide.hidden_per_mille == slide.get_end_hidden_per_mille() && !slide.is_closing {
@@ -717,9 +718,12 @@ impl NotificationHistory {
             let Some(started_at) = slide.started_at else {
                 return Some(Duration::ZERO);
             };
-            let slide_remaining = PLACEMENT_ANIMATION_DURATION
-                .saturating_sub(current_time.saturating_duration_since(started_at));
-            Some(slide_remaining.min(frame_interval))
+            Some(compute_next_motion_wakeup(
+                started_at,
+                SLIDE_DURATION,
+                current_time,
+                frame_interval,
+            ))
         });
         match (toast_wakeup, center_wakeup) {
             (Some(toast_wakeup), Some(center_wakeup)) => Some(toast_wakeup.min(center_wakeup)),

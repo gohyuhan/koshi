@@ -36,6 +36,7 @@
 //! measures at another width gets that width as its forced width: a cell that
 //! holds `U+17D8` takes 1 column, not the 3 that ratatui measures.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -308,6 +309,35 @@ impl<'a> FrameGeometry<'a> {
             }
             _ => &[],
         }
+    }
+
+    /// The buffer cells of the box of each visible tiled pane that
+    /// [`ViewerChrome::raised_pane_ids`] names, in pane slot order.
+    pub(crate) fn list_raised_pane_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
+        let layout_origin = self.get_layout_origin();
+        self.render_snapshot
+            .session_snapshot
+            .active_tab_snapshot
+            .layout_area
+            .pane_slots
+            .iter()
+            .filter(|pane_slot| {
+                pane_slot.is_visible
+                    && self
+                        .viewer_chrome
+                        .raised_pane_ids
+                        .contains(&pane_slot.pane_id)
+            })
+            .map(move |pane_slot| place_cell_rect(pane_slot.outer_rect, layout_origin))
+    }
+
+    /// Whether a raised tiled pane covers a cell of `area`, which the tiled
+    /// pane `pane_id` draws in. `false` for a raised pane.
+    pub(crate) fn is_under_raised_pane(&self, pane_id: PaneId, area: RatatuiRect) -> bool {
+        !self.viewer_chrome.raised_pane_ids.contains(&pane_id)
+            && self
+                .list_raised_pane_areas()
+                .any(|raised_area| raised_area.intersects(area))
     }
 
     /// The buffer cell where the tiled layout's `(0, 0)` cell lands: the
@@ -779,8 +809,30 @@ pub fn render_frame(
     let effective_layout_rect = frame_geometry.effective_layout_rect;
     let layout_origin = frame_geometry.get_layout_origin();
     let placed_floating_panes = &frame_geometry.placed_floating_panes;
+    // With a raised pane, the other panes draw first and the raised ones over
+    // them.
+    let is_raised = |pane_id: &PaneId| viewer_chrome.raised_pane_ids.contains(pane_id);
+    let (lower_layout_area, raised_layout_area) = if active_layout_area
+        .pane_slots
+        .iter()
+        .any(|pane_slot| is_raised(&pane_slot.pane_id))
+    {
+        let build_part = |is_raised_part: bool| {
+            let mut layout_area = active_layout_area.clone();
+            layout_area
+                .pane_slots
+                .retain(|pane_slot| is_raised(&pane_slot.pane_id) == is_raised_part);
+            layout_area
+                .stack_headers
+                .retain(|stack_header| is_raised(&stack_header.pane_id) == is_raised_part);
+            layout_area
+        };
+        (Cow::Owned(build_part(false)), Some(build_part(true)))
+    } else {
+        (Cow::Borrowed(active_layout_area), None)
+    };
     let placed_active_layout_area = PlacedLayoutArea {
-        layout_area: active_layout_area,
+        layout_area: &lower_layout_area,
         layout_area_surface: LayoutAreaSurface::ActiveTab,
         layout_origin,
         content_clip_area: screen_buffer.area,
@@ -817,13 +869,6 @@ pub fn render_frame(
         drawn_rows,
         screen_buffer,
     );
-    let placeholder_rects = compute_image_placeholder_rects(
-        frame_geometry,
-        image_render_mode,
-        unavailable_image_keys,
-        placement_presentation,
-    );
-    draw_image_placeholders(&placeholder_rects, screen_buffer);
     draw_stack_headers(
         render_snapshot,
         placed_active_layout_area,
@@ -833,6 +878,65 @@ pub fn render_frame(
         drawn_rows,
         screen_buffer,
     );
+    if let Some(raised_layout_area) = &raised_layout_area {
+        for raised_area in frame_geometry.list_raised_pane_areas() {
+            clear_overlay_area(raised_area, drawn_rows, screen_buffer);
+        }
+        let placed_raised_layout_area = PlacedLayoutArea {
+            layout_area: raised_layout_area,
+            ..placed_active_layout_area
+        };
+        draw_panes(
+            render_snapshot,
+            placed_raised_layout_area,
+            viewer_chrome,
+            placement_target,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+        draw_pane_contents(
+            render_snapshot,
+            placed_raised_layout_area,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+        for (_, content_area) in
+            list_visible_layout_area_panes(render_snapshot, raised_layout_area, layout_origin)
+        {
+            if frame_geometry
+                .list_placement_hover_tint_areas(FrameLayer::ActiveTab)
+                .contains(&content_area)
+            {
+                draw_placement_hover_tint(content_area, drawn_rows, screen_buffer);
+            }
+        }
+        let raised_markers: Vec<PeerCursorMarker> = frame_geometry
+            .peer_cursor_markers
+            .list_layer_markers(FrameLayer::ActiveTab)
+            .iter()
+            .filter(|peer_cursor_marker| is_raised(&peer_cursor_marker.pane_id))
+            .copied()
+            .collect();
+        draw_peer_cursor_markers(&raised_markers, drawn_rows, screen_buffer);
+        draw_stack_headers(
+            render_snapshot,
+            placed_raised_layout_area,
+            viewer_chrome,
+            placement_target,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+    }
+    let placeholder_rects = compute_image_placeholder_rects(
+        frame_geometry,
+        image_render_mode,
+        unavailable_image_keys,
+        placement_presentation,
+    );
+    draw_image_placeholders(&placeholder_rects, screen_buffer);
     if let Some(placement_presentation) = placement_presentation {
         draw_pane_placement_presentation(
             render_snapshot,
@@ -1327,6 +1431,11 @@ pub fn get_cursor_position(frame_geometry: &FrameGeometry<'_>) -> Option<Positio
         || covering_floating_panes
             .iter()
             .any(|placed_floating_pane| placed_floating_pane.outer_area.contains(cursor_position))
+        || (focused_floating_pane.is_none()
+            && frame_geometry.is_under_raised_pane(
+                focused_pane_id,
+                RatatuiRect::new(cursor_position.x, cursor_position.y, 1, 1),
+            ))
         || frame_geometry
             .list_overlay_areas()
             .any(|overlay_area| overlay_area.contains(cursor_position))

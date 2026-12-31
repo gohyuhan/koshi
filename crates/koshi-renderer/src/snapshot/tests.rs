@@ -103,7 +103,7 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
-        last_placement_command_id: None,
+        last_pane_placement: None,
     };
 
     let session_snapshot = SessionSnapshot {
@@ -693,6 +693,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
     assert_eq!(
         ViewerChrome::default(),
         ViewerChrome {
+            raised_pane_ids: Vec::new(),
             hovered_pane_id: None,
             tooltip_hover: None,
             placement_handle_hover: None,

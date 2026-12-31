@@ -168,23 +168,26 @@ fn list_core_changed_screen_rows(
     )
 }
 
-/// Bob's marker at `position` on the active tab's tiled layout.
-fn build_bob_marker(position: Position) -> PeerCursorMarker {
+/// Bob's marker at `position` over the pane `pane_id` of the tiled layout.
+fn build_bob_marker(pane_id: PaneId, position: Position) -> PeerCursorMarker {
     PeerCursorMarker {
         frame_layer: FrameLayer::ActiveTab,
         position,
+        pane_id,
         color_index: BOB_COLOR_INDEX,
         client_color: Theme::default().compute_client_color(BOB_COLOR_INDEX),
     }
 }
 
-/// Bob's marker at `position` on the first floating pane this viewer draws.
-fn build_bob_floating_pane_marker(position: Position) -> PeerCursorMarker {
+/// Bob's marker at `position` over the pane `pane_id` of the first floating
+/// pane this viewer draws.
+fn build_bob_floating_pane_marker(pane_id: PaneId, position: Position) -> PeerCursorMarker {
     PeerCursorMarker {
         frame_layer: FrameLayer::FloatingPane {
             floating_pane_index: 0,
         },
         position,
+        pane_id,
         color_index: BOB_COLOR_INDEX,
         client_color: Theme::default().compute_client_color(BOB_COLOR_INDEX),
     }
@@ -250,11 +253,11 @@ fn push_floating_pane_slot(
 
 #[test]
 fn a_peer_typing_in_another_pane_marks_its_cursor_cell_in_the_peers_colors() {
-    let (render_snapshot, _, _) = build_two_pane_frame();
+    let (render_snapshot, left_pane_id, _) = build_two_pane_frame();
 
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(BOB_MARKER_POSITION)]
+        vec![build_bob_marker(left_pane_id, BOB_MARKER_POSITION)]
     );
     let render_buffer = render_core_frame(&render_snapshot, ViewerChrome::default());
     assert_eq!(
@@ -303,12 +306,12 @@ fn a_view_scrolled_back_moves_the_marker_down_by_the_offset_and_past_the_last_ro
     set_view_row_offset(&mut render_snapshot, 3);
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(Position { x: 13, y: 10 })]
+        vec![build_bob_marker(left_pane_id, Position { x: 13, y: 10 })]
     );
     set_view_row_offset(&mut render_snapshot, 18);
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(Position { x: 13, y: 25 })]
+        vec![build_bob_marker(left_pane_id, Position { x: 13, y: 25 })]
     );
     set_view_row_offset(&mut render_snapshot, 19);
     assert_eq!(
@@ -339,7 +342,7 @@ fn a_peer_on_the_alternate_screen_marks_the_unshifted_cell() {
 
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(BOB_MARKER_POSITION)]
+        vec![build_bob_marker(left_pane_id, BOB_MARKER_POSITION)]
     );
 }
 
@@ -353,7 +356,7 @@ fn two_peers_on_one_cell_draw_one_marker_in_the_colors_of_the_lower_index() {
 
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(BOB_MARKER_POSITION)]
+        vec![build_bob_marker(left_pane_id, BOB_MARKER_POSITION)]
     );
     assert_eq!(
         get_cell_colors(
@@ -421,7 +424,7 @@ fn a_cursor_on_the_second_cell_of_a_wide_character_marks_its_first_cell() {
 
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(Position { x: 12, y: 7 })]
+        vec![build_bob_marker(left_pane_id, Position { x: 12, y: 7 })]
     );
 }
 
@@ -434,7 +437,7 @@ fn a_cursor_past_a_shrunk_content_area_marks_the_last_row() {
 
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_marker(Position { x: 13, y: 25 })]
+        vec![build_bob_marker(left_pane_id, Position { x: 13, y: 25 })]
     );
 }
 
@@ -496,7 +499,10 @@ fn a_peer_typing_in_a_shown_floating_pane_marks_the_cell_where_this_viewer_place
     let float_marker_position = Position { x: 14, y: 10 };
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_floating_pane_marker(float_marker_position)]
+        vec![build_bob_floating_pane_marker(
+            float_pane_id,
+            float_marker_position
+        )]
     );
     assert_eq!(
         get_cell_colors(
@@ -536,7 +542,7 @@ fn each_layer_lists_only_the_markers_on_its_own_panes() {
 
     assert_eq!(
         peer_cursor_markers.list_layer_markers(FrameLayer::ActiveTab),
-        [build_bob_marker(BOB_MARKER_POSITION)]
+        [build_bob_marker(left_pane_id, BOB_MARKER_POSITION)]
     );
     assert_eq!(
         peer_cursor_markers.list_layer_markers(FrameLayer::FloatingPane {
@@ -547,6 +553,7 @@ fn each_layer_lists_only_the_markers_on_its_own_panes() {
                 floating_pane_index: 0,
             },
             position: Position { x: 14, y: 10 },
+            pane_id: float_pane_id,
             color_index: 2,
             client_color: Theme::default().compute_client_color(2),
         }]
@@ -572,7 +579,10 @@ fn a_floating_pane_cursor_below_the_pane_area_draws_no_marker() {
         vec![build_peer_snapshot(BOB_COLOR_INDEX, Some(float_pane_id))];
     assert_eq!(
         list_core_peer_cursor_markers(&render_snapshot, ViewerChrome::default()),
-        vec![build_bob_floating_pane_marker(Position { x: 44, y: 25 })]
+        vec![build_bob_floating_pane_marker(
+            float_pane_id,
+            Position { x: 44, y: 25 }
+        )]
     );
 
     get_pane_snapshot_mut(&mut render_snapshot, float_pane_id)

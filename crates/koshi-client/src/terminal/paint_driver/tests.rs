@@ -655,20 +655,34 @@ fn after_a_failed_frame_the_next_frame_clears_the_screen_and_draws_every_cell() 
     paint_driver
         .draw_frame(terminal_size, None, render_second_frame)
         .expect("the unchanged frame draws");
-    let unchanged_frame_sink = RecordingSink::default();
-    let mut unchanged_frame_backend = CrosstermBackend::new(unchanged_frame_sink.clone());
-    unchanged_frame_backend
-        .draw(std::iter::empty())
-        .expect("an empty draw writes");
-    unchanged_frame_backend
-        .show_cursor()
-        .expect("the cursor shows");
-    unchanged_frame_backend
-        .set_cursor_position(Position { x: 3, y: 3 })
-        .expect("the cursor moves");
-    let unchanged_frame_bytes = unchanged_frame_sink.take_recorded_bytes();
-    assert!(unchanged_frame_bytes.ends_with(b"\x1b[?25h\x1b[4;4H"));
-    assert_eq!(driver_sink.take_recorded_bytes(), unchanged_frame_bytes);
+    assert_eq!(driver_sink.take_recorded_bytes(), b"");
+}
+
+#[test]
+fn a_frame_with_the_shown_cells_and_cursor_writes_no_byte() {
+    let terminal_size = build_terminal_size(20, 4);
+    let driver_sink = RecordingSink::default();
+    let mut paint_driver = PaintDriver::from_backend(
+        SizedCrosstermBackend::from_sink(driver_sink.clone(), terminal_size),
+        terminal_size,
+    );
+    let mut draw_frame = |changed_rows: Option<&[u16]>, cursor_position: Option<Position>| {
+        paint_driver
+            .draw_frame(terminal_size, changed_rows, |frame_buffer, _drawn_rows| {
+                frame_buffer[(0, 0)].set_symbol("o");
+                cursor_position
+            })
+            .expect("the frame draws");
+        driver_sink.take_recorded_bytes()
+    };
+    let cursor_at = |column| Some(Position { x: column, y: 0 });
+
+    assert_ne!(draw_frame(None, cursor_at(1)), b"", "the first frame");
+    assert_eq!(draw_frame(None, cursor_at(1)), b"", "the same whole frame");
+    assert_eq!(draw_frame(Some(&[0]), cursor_at(1)), b"", "the same row");
+    assert_ne!(draw_frame(None, cursor_at(2)), b"", "a moved cursor");
+    assert_ne!(draw_frame(Some(&[0]), None), b"", "a hidden cursor");
+    assert_eq!(draw_frame(Some(&[]), None), b"", "no changed row");
 }
 
 #[test]
@@ -944,6 +958,8 @@ fn a_frame_draws_every_row_unless_the_shown_frame_and_a_sorted_row_list_inside_i
         "a resized frame"
     );
     paint_driver.backend.is_draw_failing = true;
+    // A frame with a cell that differs from the shown one reaches the backend.
+    paint_driver.shown_buffer[(1, 1)].set_symbol("j");
     assert_eq!(
         draw_listed_frame(&mut paint_driver, resized_terminal_size, &[1]),
         (false, Some(vec![1])),

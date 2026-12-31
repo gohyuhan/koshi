@@ -263,7 +263,7 @@ fn build_wire_tab(tab_snapshot: &TabSnapshot) -> FrameTab {
         tab_id: tab_snapshot.tab_id,
         tab_name: tab_snapshot.tab_name.clone(),
         layout_area: build_wire_layout_area(&tab_snapshot.layout_area),
-        last_placement_command_id: tab_snapshot.last_placement_command_id,
+        last_pane_placement: tab_snapshot.last_pane_placement.clone(),
     }
 }
 

@@ -485,7 +485,7 @@ fn build_placement_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
-            last_placement_command_id: tab.get_last_placement_command_id(),
+            last_pane_placement: tab.get_last_pane_placement().cloned(),
         },
     }
 }

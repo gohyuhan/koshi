@@ -103,8 +103,8 @@ pub struct Surface {
 ///   `input_refusal_count`, and the `AcceptInputAfterRefusal` request answers a
 ///   refusal. A frame of 6 has no such fields, and 6 has no such request.
 /// - Each tab of a frame and of a placement preview carries
-///   `last_placement_command_id`, the last pane placement that named the tab.
-///   6 has no such field.
+///   `last_pane_placement`: the command id and the source panes of the last
+///   pane placement that named the tab. 6 has no such field.
 /// - 7 has no `PanePlacementCommitted` event.
 /// - The `Discovery` answer carries `started_by` in its session and
 ///   `session_start`: the grant that started the session from another

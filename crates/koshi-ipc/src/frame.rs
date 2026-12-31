@@ -20,6 +20,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use koshi_core::client::ClientOrigin;
+use koshi_core::event::LastPanePlacement;
 use koshi_core::geometry::{Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
 use koshi_core::lock::LockMode;
@@ -203,9 +204,9 @@ pub struct FrameTab {
     /// pane area draws this layout at its top-left and letterboxes the
     /// remaining cells.
     pub layout_area: FrameLayoutArea,
-    /// The id of the last committed pane placement that named this tab, or
-    /// `None` for a tab that no placement has named.
-    pub last_placement_command_id: Option<CommandId>,
+    /// The last committed pane placement that named this tab, or `None` for a
+    /// tab that no placement has named.
+    pub last_pane_placement: Option<LastPanePlacement>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a

@@ -244,7 +244,7 @@ fn build_one_pane_placement_tab_snapshot(
                 is_every_pane_suppressed: false,
                 gap_cell_count: 0,
             },
-            last_placement_command_id: None,
+            last_pane_placement: None,
         },
     }
 }
@@ -1600,7 +1600,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: None,
+                last_pane_placement: None,
             },
             tabs_metadata: Vec::new(),
             floating_pane_slots: Vec::new(),

@@ -99,7 +99,10 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
-                last_placement_command_id: Some(CommandId::from_uuid(Uuid::from_u128(12))),
+                last_pane_placement: Some(LastPanePlacement {
+                    command_id: CommandId::from_uuid(Uuid::from_u128(12)),
+                    source_pane_ids: vec![PaneId::from_uuid(Uuid::from_u128(13))],
+                }),
             },
             tab_snapshots: vec![FrameTabMetadata {
                 tab_id,
@@ -557,7 +560,10 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                         "is_every_pane_suppressed": false,
                         "gap_cell_count": 0
                     },
-                    "last_placement_command_id": "00000000-0000-0000-0000-00000000000c"
+                    "last_pane_placement": {
+                        "command_id": "00000000-0000-0000-0000-00000000000c",
+                        "source_pane_ids": ["00000000-0000-0000-0000-00000000000d"]
+                    }
                 },
                 "tab_snapshots": [{
                     "tab_id": "00000000-0000-0000-0000-000000000002",

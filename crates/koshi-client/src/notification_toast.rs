@@ -12,20 +12,25 @@
 //! | stay     | `toast-duration-ms`   | 0.5 s           |
 //! | withdraw | 1 s                   | 0.5 s           |
 //!
-//! A phase reads its length each time the clock advances. A preview that
-//! starts to wait ends the shown phase 0.5 s after the phase started, but not
-//! before the clock first advances with that preview waiting, and not after
-//! the phase's full length. A phase whose waiting previews all go runs its
-//! full length from the same start. A phase that ended never runs again. With
-//! reduced motion, appear and withdraw take no time and stay keeps its length.
+//! The stay reads its length each time the clock advances. A preview that
+//! starts to wait ends the stay 0.5 s after the stay started, but not before
+//! the clock first advances with that preview waiting, and not after its full
+//! length. A stay whose waiting previews all go runs its full length from the
+//! same start.
+//!
+//! An appear or a withdraw takes its length when it starts and eases out
+//! ([`compute_motion_progress`]). A preview that starts to wait while more
+//! than 0.5 s of it is left ends it in 0.5 s, from where the toast stands.
+//! A phase that ended never runs again. With reduced motion, appear and
+//! withdraw take no time and stay keeps its length.
 //!
 //! Example: with `toast-duration-ms 60000`, a toast stays from 1 s, and 3
 //! entries arrive at 50 s. The stay ends at 50 s, the toast withdraws until
 //! 50.5 s, and each of the 3 entries then shows in turn.
 //!
-//! The clock steps every 50 ms. The slide moves the toast by whole thousandths
-//! of its width: 1 s of appear at 300 ms leaves `700` thousandths past the
-//! edge.
+//! A sliding toast is drawn once per frame interval. The slide moves the toast
+//! by whole thousandths of its width: 1 s of appear at 500 ms leaves `125`
+//! thousandths past the edge.
 //!
 //! Example: 40 entries in one second show the first entry, keep the next 3
 //! waiting, and count the other 36 in one summary that shows last. A summary
@@ -38,12 +43,11 @@ use std::time::{Duration, Instant};
 use koshi_core::ids::PaneId;
 use koshi_core::notification::{NotificationEntry, NotificationId, NotificationSeverity};
 
+use crate::motion::{compute_motion_progress, compute_next_motion_wakeup, interpolate_coordinate};
+
 /// The most entry previews that wait behind the shown preview: 3. An entry
 /// that arrives while 3 wait joins the summary.
 const MAX_WAITING_TOAST_COUNT: usize = 3;
-
-/// The step of the toast's clock: 50 ms.
-const TOAST_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How long appear and withdraw run while no preview waits: 1 s.
 const NORMAL_SLIDE_DURATION: Duration = Duration::from_secs(1);
@@ -54,6 +58,22 @@ const BACKLOG_PHASE_DURATION: Duration = Duration::from_millis(500);
 /// The thousandths of a toast's width past its side edge while it is fully
 /// out of view: 1000.
 const FULLY_HIDDEN_PER_MILLE: u16 = 1000;
+
+impl ToastPhase {
+    /// This slide from `start_hidden_per_mille`. The stay is unchanged.
+    fn build_from(self, start_hidden_per_mille: u16) -> Self {
+        match self {
+            ToastPhase::Appear { .. } => ToastPhase::Appear {
+                start_hidden_per_mille,
+            },
+            ToastPhase::Stay => ToastPhase::Stay,
+            ToastPhase::Withdraw { withdraw_speed, .. } => ToastPhase::Withdraw {
+                start_hidden_per_mille,
+                withdraw_speed,
+            },
+        }
+    }
+}
 
 /// What one preview shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +128,9 @@ struct ShownToast {
     /// When the phase started, or `None` before the clock first advanced
     /// with this preview shown.
     phase_started_at: Option<Instant>,
+    /// How long the running appear or withdraw takes, or `None` during the
+    /// stay and before the clock first advanced with this slide.
+    slide_duration: Option<Duration>,
     /// The thousandths of the toast's width past its side edge when the clock
     /// last advanced, from `0` to `1000`.
     hidden_per_mille: u16,
@@ -126,6 +149,7 @@ impl ShownToast {
                 start_hidden_per_mille: FULLY_HIDDEN_PER_MILLE,
             },
             phase_started_at: None,
+            slide_duration: None,
             hidden_per_mille: FULLY_HIDDEN_PER_MILLE,
             withdraw_request: None,
         }
@@ -197,6 +221,7 @@ impl NotificationToastQueue {
                         start_hidden_per_mille: shown_toast.hidden_per_mille,
                     },
                     phase_started_at: None,
+                    slide_duration: None,
                     hidden_per_mille: shown_toast.hidden_per_mille,
                     withdraw_request: None,
                 };
@@ -418,16 +443,15 @@ impl NotificationToastQueue {
     /// the clock has not yet advanced with starts its appear phase at
     /// `current_time`, unless its entry is about a pane that `is_pane_drawn`
     /// names: that preview goes before it shows, and the next preview takes
-    /// its turn. A requested withdraw starts at `current_time`, from the
-    /// slide position at `current_time`; a toast still fully past its edge
-    /// ends there. Each phase that ended by `current_time` gives way to the
-    /// next one at its own end ([`compute_phase_ended_at`]), and a withdraw
+    /// its turn. A requested withdraw starts at `current_time`, from where
+    /// the last advance left the toast; a toast still fully past its edge ends
+    /// there. Each phase that ended by `current_time` gives way to the
+    /// next one at its own end, and a withdraw
     /// that ended shows the next preview, the waiting entries first, then the
     /// waiting summary. The next preview starts its appear phase at
     /// `current_time`, so a clock that advances late runs no part of a preview
     /// that was never drawn. A preview that waits at `current_time`, and that the
     /// clock has not seen waiting before, counts as seen at `current_time`.
-    /// The slide position reads the time in the phase in whole 50 ms steps.
     ///
     /// Returns whether the preview on screen changed: a new preview shows, or
     /// no preview shows anymore.
@@ -473,43 +497,59 @@ impl NotificationToastQueue {
                 is_preview_changed = true;
                 continue;
             }
-            let phase_started_at = *shown_toast.phase_started_at.get_or_insert(current_time);
-            let phase_ended_at = compute_phase_ended_at(
-                shown_toast.phase,
-                phase_started_at,
-                toast_timing,
-                waiting_preview_seen_at,
-            );
-            let phase_duration = phase_ended_at.saturating_duration_since(phase_started_at);
             if let Some(withdraw_speed) = shown_toast.withdraw_request.take() {
-                let start_hidden_per_mille = compute_hidden_per_mille(
-                    shown_toast.phase,
-                    current_time.saturating_duration_since(phase_started_at),
-                    phase_duration,
-                );
-                if start_hidden_per_mille == FULLY_HIDDEN_PER_MILLE {
+                if shown_toast.hidden_per_mille == FULLY_HIDDEN_PER_MILLE {
                     self.show_next_preview();
                     is_preview_changed = true;
                     continue;
                 }
                 shown_toast.phase = ToastPhase::Withdraw {
-                    start_hidden_per_mille,
+                    start_hidden_per_mille: shown_toast.hidden_per_mille,
                     withdraw_speed,
                 };
                 shown_toast.phase_started_at = Some(current_time);
+                shown_toast.slide_duration = None;
                 continue;
             }
+            let mut phase_started_at = *shown_toast.phase_started_at.get_or_insert(current_time);
+            let phase_ended_at = if shown_toast.phase == ToastPhase::Stay {
+                compute_stay_ended_at(phase_started_at, toast_timing, waiting_preview_seen_at)
+            } else {
+                let has_waiting_preview = waiting_preview_seen_at.is_some();
+                let mut slide_duration = *shown_toast.slide_duration.get_or_insert_with(|| {
+                    compute_phase_duration(shown_toast.phase, toast_timing, has_waiting_preview)
+                });
+                if toast_timing.should_reduce_motion {
+                    slide_duration = Duration::ZERO;
+                } else if has_waiting_preview
+                    && phase_started_at + slide_duration > current_time + BACKLOG_PHASE_DURATION
+                {
+                    // A preview that starts waiting shortens the rest of the
+                    // slide, which goes on from where it stands.
+                    shown_toast.phase = shown_toast.phase.build_from(shown_toast.hidden_per_mille);
+                    shown_toast.phase_started_at = Some(current_time);
+                    shown_toast.slide_duration = Some(BACKLOG_PHASE_DURATION);
+                    phase_started_at = current_time;
+                    slide_duration = BACKLOG_PHASE_DURATION;
+                }
+                phase_started_at + slide_duration
+            };
             if current_time < phase_ended_at {
                 shown_toast.hidden_per_mille = compute_hidden_per_mille(
                     shown_toast.phase,
-                    current_time.saturating_duration_since(phase_started_at),
-                    phase_duration,
+                    phase_started_at,
+                    phase_ended_at.saturating_duration_since(phase_started_at),
+                    current_time,
                 );
                 return is_preview_changed;
             }
             shown_toast.phase_started_at = Some(phase_ended_at);
+            shown_toast.slide_duration = None;
             match shown_toast.phase {
-                ToastPhase::Appear { .. } => shown_toast.phase = ToastPhase::Stay,
+                ToastPhase::Appear { .. } => {
+                    shown_toast.phase = ToastPhase::Stay;
+                    shown_toast.hidden_per_mille = 0;
+                }
                 ToastPhase::Stay => {
                     shown_toast.phase = ToastPhase::Withdraw {
                         start_hidden_per_mille: 0,
@@ -525,17 +565,19 @@ impl NotificationToastQueue {
     }
 
     /// How long from `current_time` until the clock next has something to
-    /// move, with the phase lengths of `toast_timing`: the next 50 ms step of
-    /// a slide, capped at the end of its phase, and the end of a stay phase.
-    /// A preview that waits, and that the clock has not seen waiting, counts
-    /// as seen at `current_time`. `Duration::ZERO` for a preview the clock has
-    /// not yet advanced with, and for a requested withdraw. `None` while the
-    /// clock is paused, and while no toast shows.
+    /// move, with the phase lengths of `toast_timing`: during a slide,
+    /// `frame_interval` or the time the slide has left when that is shorter,
+    /// and during a stay, its end. A preview that waits, and that the clock has
+    /// not seen waiting, counts as seen at `current_time`. `Duration::ZERO`
+    /// for a preview or a slide the clock has not yet advanced with, and for a
+    /// requested withdraw. `None` while the clock is paused, and while no toast
+    /// shows.
     #[must_use]
     pub(crate) fn find_next_wakeup(
         &self,
         current_time: Instant,
         toast_timing: ToastTiming,
+        frame_interval: Duration,
     ) -> Option<Duration> {
         if self.paused_at.is_some() {
             return None;
@@ -547,27 +589,23 @@ impl NotificationToastQueue {
         if shown_toast.withdraw_request.is_some() {
             return Some(Duration::ZERO);
         }
-        let waiting_preview_seen_at = self
-            .has_waiting_preview()
-            .then(|| self.waiting_preview_seen_at.unwrap_or(current_time));
-        let phase_ended_at = compute_phase_ended_at(
-            shown_toast.phase,
-            phase_started_at,
-            toast_timing,
-            waiting_preview_seen_at,
-        );
-        let next_change_at = match shown_toast.phase {
-            ToastPhase::Stay => phase_ended_at,
-            ToastPhase::Appear { .. } | ToastPhase::Withdraw { .. } => {
-                let elapsed_step_count =
-                    count_elapsed_steps(current_time.saturating_duration_since(phase_started_at));
-                let next_step_at = phase_started_at
-                    + TOAST_FRAME_INTERVAL
-                        * u32::try_from(elapsed_step_count + 1).unwrap_or(u32::MAX);
-                next_step_at.min(phase_ended_at)
-            }
+        if shown_toast.phase == ToastPhase::Stay {
+            let waiting_preview_seen_at = self
+                .has_waiting_preview()
+                .then(|| self.waiting_preview_seen_at.unwrap_or(current_time));
+            let stay_ended_at =
+                compute_stay_ended_at(phase_started_at, toast_timing, waiting_preview_seen_at);
+            return Some(stay_ended_at.saturating_duration_since(current_time));
+        }
+        let Some(slide_duration) = shown_toast.slide_duration else {
+            return Some(Duration::ZERO);
         };
-        Some(next_change_at.saturating_duration_since(current_time))
+        Some(compute_next_motion_wakeup(
+            phase_started_at,
+            slide_duration,
+            current_time,
+            frame_interval,
+        ))
     }
 
     /// The shown preview and the thousandths of its width past its side edge,
@@ -675,72 +713,54 @@ fn compute_phase_duration(
     }
 }
 
-/// When `phase`, started at `phase_started_at`, ends with the lengths of
+/// When the stay that started at `stay_started_at` ends with the lengths of
 /// `toast_timing`. With `waiting_preview_seen_at` `None`, no preview waits,
-/// and the phase runs its full length. With a preview waiting since
-/// `waiting_preview_seen_at`, the phase runs its length while a preview
-/// waits, but does not end before `waiting_preview_seen_at` and does not run
-/// past its full length.
+/// and the stay runs its full length. With a preview waiting since
+/// `waiting_preview_seen_at`, the stay runs its length while a preview waits,
+/// but does not end before `waiting_preview_seen_at` and does not run past its
+/// full length.
 ///
 /// A 60 s stay that started at 1 s, with a preview waiting since 50 s, ends
 /// at 50 s. The same stay with a preview waiting since 1.2 s ends at 1.5 s.
-fn compute_phase_ended_at(
-    phase: ToastPhase,
-    phase_started_at: Instant,
+fn compute_stay_ended_at(
+    stay_started_at: Instant,
     toast_timing: ToastTiming,
     waiting_preview_seen_at: Option<Instant>,
 ) -> Instant {
-    let full_phase_ended_at = phase_started_at + compute_phase_duration(phase, toast_timing, false);
+    let full_stay_ended_at =
+        stay_started_at + compute_phase_duration(ToastPhase::Stay, toast_timing, false);
     let Some(waiting_preview_seen_at) = waiting_preview_seen_at else {
-        return full_phase_ended_at;
+        return full_stay_ended_at;
     };
-    let waiting_phase_ended_at =
-        phase_started_at + compute_phase_duration(phase, toast_timing, true);
-    waiting_phase_ended_at
+    let waiting_stay_ended_at =
+        stay_started_at + compute_phase_duration(ToastPhase::Stay, toast_timing, true);
+    waiting_stay_ended_at
         .max(waiting_preview_seen_at)
-        .min(full_phase_ended_at)
+        .min(full_stay_ended_at)
 }
 
-/// The whole 50 ms steps in `elapsed_duration`.
-fn count_elapsed_steps(elapsed_duration: Duration) -> u128 {
-    elapsed_duration.as_millis() / TOAST_FRAME_INTERVAL.as_millis()
-}
-
-/// The thousandths of the toast's width past its side edge `elapsed_duration`
-/// into `phase`, which runs `phase_duration`. The elapsed time counts in
-/// whole 50 ms steps, and a phase of no length counts as ended.
+/// The thousandths of the toast's width past its side edge at `current_time`,
+/// in `phase` that started at `phase_started_at` and runs `phase_duration`,
+/// eased out ([`compute_motion_progress`]).
 ///
 /// Appear runs from its start to `0`, stay holds `0`, and withdraw runs from
-/// its start to `1000`. 1 s of appear from `1000` at 325 ms gives `700`, and
-/// from `400` gives `280`.
+/// its start to `1000`. Halfway through, an appear from `1000` gives `125`.
 fn compute_hidden_per_mille(
     phase: ToastPhase,
-    elapsed_duration: Duration,
+    phase_started_at: Instant,
     phase_duration: Duration,
+    current_time: Instant,
 ) -> u16 {
-    let stepped_millisecond_count =
-        count_elapsed_steps(elapsed_duration) * TOAST_FRAME_INTERVAL.as_millis();
-    let progress_per_mille = (stepped_millisecond_count * 1000)
-        .checked_div(phase_duration.as_millis())
-        .unwrap_or(1000)
-        .min(1000) as u16;
+    let progress = compute_motion_progress(phase_started_at, phase_duration, current_time);
     match phase {
         ToastPhase::Appear {
             start_hidden_per_mille,
-        } => {
-            let appeared_per_mille =
-                u32::from(start_hidden_per_mille) * u32::from(progress_per_mille) / 1000;
-            start_hidden_per_mille - appeared_per_mille as u16
-        }
+        } => interpolate_coordinate(start_hidden_per_mille, 0, progress),
         ToastPhase::Stay => 0,
         ToastPhase::Withdraw {
             start_hidden_per_mille,
             ..
-        } => {
-            let remaining_per_mille = u32::from(FULLY_HIDDEN_PER_MILLE - start_hidden_per_mille);
-            let withdrawn_per_mille = remaining_per_mille * u32::from(progress_per_mille) / 1000;
-            start_hidden_per_mille + withdrawn_per_mille as u16
-        }
+        } => interpolate_coordinate(start_hidden_per_mille, FULLY_HIDDEN_PER_MILLE, progress),
     }
 }
 
