@@ -341,8 +341,12 @@ pub enum ClientActionKind {
     ToggleNotificationCenter,
     /// Close the notification center and return to the base input mode.
     CloseNotificationCenter,
-    /// Remove every entry from the viewer's notification center and close it.
+    /// Remove every entry from the viewer's notification center but the ones
+    /// that ask a question.
     ClearNotifications,
+    /// Put back the entries the last clear of the open notification center
+    /// removed. Does nothing when no clear removed any.
+    UndoNotificationClear,
     /// Select the notification center's card one entry newer than the
     /// selected one, and scroll the center to show it.
     SelectNewerNotification,
@@ -446,6 +450,7 @@ impl ClientActionKind {
             | Self::ToggleNotificationCenter
             | Self::CloseNotificationCenter
             | Self::ClearNotifications
+            | Self::UndoNotificationClear
             | Self::SelectNewerNotification
             | Self::SelectOlderNotification
             | Self::DismissSelectedNotification
@@ -1043,10 +1048,18 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
         build_core_action_seed(
             "clear-notifications",
             "Clear Notifications",
-            "Remove every entry from this client's notification center and close it",
+            "Remove every entry from this client's notification center but the ones that ask a question",
             Client,
             vec![ClientTarget],
             CoreClient(ClientActionKind::ClearNotifications),
+        ),
+        build_core_action_seed(
+            "undo-notification-clear",
+            "Undo Clear",
+            "Put back the entries the last clear removed from this client's notification center",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::UndoNotificationClear),
         ),
         build_core_action_seed(
             "select-newer-notification",

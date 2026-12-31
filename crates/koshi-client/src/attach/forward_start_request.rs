@@ -13,6 +13,16 @@
 //! | `-R` to a Unix socket in a session folder | is refused |
 //! | `-R` to another Unix socket or named pipe | asks, with `Allow once` and `Deny` |
 //!
+//! A socket or a pipe is the ssh agent of this machine when it is the one
+//! `SSH_AUTH_SOCK` names, or when it answers the key list request of the agent
+//! protocol (`probe_ssh_agent`). A socket that gives no answer is not proven
+//! either way. Nothing is sent to a socket or a pipe before the person allows
+//! its forward. After `Allow once`, an agent is refused, and a socket that is
+//! no agent starts. A socket that is not proven either way asks a second
+//! question, which says that koshi could not tell. After `Allow once` on that
+//! question, the socket is asked again, and every answer but an agent's starts
+//! the forward.
+//!
 //! A `-R` forward to a Unix socket connects to the path that its symbolic links
 //! lead to when the request arrives. The question shows that path.
 //!
@@ -24,8 +34,10 @@
 //! too when the `koshi forward` that asked ends.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::types::format_forward_target;
@@ -34,6 +46,7 @@ use koshi_core::ids::PaneId;
 use koshi_core::text::is_refused_character;
 use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::protocol::{ForwardStartOutcome, IpcRequestKind};
+use koshi_ipc::transport::Connection;
 
 use super::remote_server_list_save::{RemoteServerListKey, RemoteServerListSaver};
 use super::{find_remote_server_config, resolve_config_server_reference, Home, Incoming, Uplink};
@@ -44,6 +57,27 @@ const FORWARD_START_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The refusal of a forward while `allow-remote-actions` is off.
 pub(super) const REMOTE_ACTIONS_OFF_TEXT: &str = "allow-remote-actions is off for this server";
+
+/// The longest one [`probe_ssh_agent`] takes, the connect, the write and the
+/// read together.
+const SSH_AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The sentence the second question adds for a socket whose probe is
+/// [`SshAgentProbeAnswer::Unknown`].
+const SSH_AGENT_UNKNOWN_TEXT: &str = "koshi could not tell whether this is an ssh agent";
+
+/// What one socket or pipe of this machine answered to
+/// [`probe_ssh_agent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SshAgentProbeAnswer {
+    /// It answered as an ssh agent does.
+    Agent,
+    /// It sent other bytes, or closed the connection.
+    NotAgent,
+    /// It could not be connected to, or gave no answer in
+    /// [`SSH_AGENT_PROBE_TIMEOUT`].
+    Unknown,
+}
 
 /// One forward that a pane asks this terminal to carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,24 +114,36 @@ enum ForwardStartRule {
     },
 }
 
-/// One forward whose question waits for the person's answer.
-struct WaitingForwardStart {
+/// One forward that waits for the person's answer, or for the probe that
+/// follows an `Allow once` answer.
+struct HeldForwardStart {
     /// The forward to start.
     requested_forward: RequestedForward,
     /// The server whose `allow-forward-targets` an `Always` answer changes.
     server_reference: String,
     /// The target that `Always` allows from then on.
     rememberable_target: Option<String>,
-    /// The instant the question removes itself.
-    question_deadline: Instant,
+    /// What the question asks, as [`ForwardStartRule::Ask`] gives it.
+    request_text: String,
+    /// Whether the question says that koshi could not tell whether the socket
+    /// is an ssh agent.
+    is_agent_unknown_told: bool,
+    /// The slot the running probe writes its answer into, or `None` while the
+    /// question waits.
+    running_probe: Option<Arc<OnceLock<SshAgentProbeAnswer>>>,
+    /// The instant the forward is refused: 30 seconds after its question
+    /// showed, or after its probe started.
+    deadline: Instant,
 }
 
-/// The forward questions of one attachment.
+/// The forwards of one attachment that wait.
 pub(super) struct ForwardStartRequests {
     /// Writes the target of an `Always` answer into `allow-forward-targets`.
     remote_server_list_saver: RemoteServerListSaver,
-    /// The forwards whose questions wait, by request number.
-    waiting_by_request_id: BTreeMap<u64, WaitingForwardStart>,
+    /// The forwards that wait, by request number.
+    held_by_request_id: BTreeMap<u64, HeldForwardStart>,
+    /// Wakes the attachment's loop when a probe ends.
+    incoming_sender: mpsc::SyncSender<Incoming>,
 }
 
 impl ForwardStartRequests {
@@ -108,15 +154,19 @@ impl ForwardStartRequests {
         incoming_sender: mpsc::SyncSender<Incoming>,
     ) -> Self {
         ForwardStartRequests {
-            remote_server_list_saver: RemoteServerListSaver::new(config_directory, incoming_sender),
-            waiting_by_request_id: BTreeMap::new(),
+            remote_server_list_saver: RemoteServerListSaver::new(
+                config_directory,
+                incoming_sender.clone(),
+            ),
+            held_by_request_id: BTreeMap::new(),
+            incoming_sender,
         }
     }
 
     /// Start, ask about or refuse `requested_forward` of the attachment to
-    /// `home`. A request number that waits already changes nothing. A server
-    /// that the saved-server store does not give, and a question that finds no
-    /// place, refuse the forward.
+    /// `home`. Nothing is sent to its socket or pipe. A request number that
+    /// waits already changes nothing. A server that the saved-server store
+    /// does not give, and a question that finds no place, refuse the forward.
     pub(super) fn take_forward_start_request(
         &mut self,
         uplink: &mut Uplink,
@@ -126,7 +176,7 @@ impl ForwardStartRequests {
     ) {
         let forward_start_request_id = requested_forward.forward_start_request_id;
         if self
-            .waiting_by_request_id
+            .held_by_request_id
             .contains_key(&forward_start_request_id)
         {
             return;
@@ -184,14 +234,43 @@ impl ForwardStartRequests {
                 rememberable_target,
             } => (request_text, rememberable_target),
         };
-        let question_text = format!(
-            "{} on {server_reference} {request_text}",
-            requested_forward.pane_id.format_short_label()
+        self.post_question(
+            uplink,
+            client,
+            HeldForwardStart {
+                requested_forward,
+                server_reference,
+                rememberable_target,
+                request_text,
+                is_agent_unknown_told: false,
+                running_probe: None,
+                deadline: Instant::now(),
+            },
         );
+    }
+
+    /// Post the question about `held`, and hold it for the answer until 30
+    /// seconds from now. A question that finds no place refuses the forward.
+    fn post_question(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        mut held: HeldForwardStart,
+    ) {
+        let forward_start_request_id = held.requested_forward.forward_start_request_id;
+        let mut question_text = format!(
+            "{} on {} {}",
+            held.requested_forward.pane_id.format_short_label(),
+            held.server_reference,
+            held.request_text
+        );
+        if held.is_agent_unknown_told {
+            question_text = format!("{question_text}. {SSH_AGENT_UNKNOWN_TEXT}");
+        }
         if !client.post_forward_start_request_notification(
             &question_text,
             forward_start_request_id,
-            rememberable_target.is_some(),
+            held.rememberable_target.is_some(),
             SystemTime::now(),
         ) {
             refuse_forward_start(
@@ -201,20 +280,89 @@ impl ForwardStartRequests {
             );
             return;
         }
-        self.waiting_by_request_id.insert(
-            forward_start_request_id,
-            WaitingForwardStart {
-                requested_forward,
-                server_reference,
-                rememberable_target,
-                question_deadline: Instant::now() + FORWARD_START_ANSWER_TIMEOUT,
-            },
-        );
+        held.deadline = Instant::now() + FORWARD_START_ANSWER_TIMEOUT;
+        self.held_by_request_id
+            .insert(forward_start_request_id, held);
+    }
+
+    /// Probe `socket_address`, the socket or pipe of `held`, on its own
+    /// thread, and hold `held` until the probe ends
+    /// ([`take_ssh_agent_probe_answers`](Self::take_ssh_agent_probe_answers)).
+    /// A thread that does not start refuses the forward.
+    fn probe_before_start(
+        &mut self,
+        uplink: &mut Uplink,
+        socket_address: String,
+        mut held: HeldForwardStart,
+    ) {
+        let forward_start_request_id = held.requested_forward.forward_start_request_id;
+        let probe_answer_slot = Arc::new(OnceLock::new());
+        let thread_answer_slot = Arc::clone(&probe_answer_slot);
+        let incoming_sender = self.incoming_sender.clone();
+        let spawn_result = thread::Builder::new()
+            .name("koshi-ssh-agent-probe".to_string())
+            .spawn(move || {
+                let _ = thread_answer_slot.set(probe_ssh_agent(&socket_address));
+                let _ = incoming_sender.send(Incoming::SshAgentProbeEnded);
+            });
+        if let Err(spawn_error) = spawn_result {
+            refuse_forward_start(
+                uplink,
+                forward_start_request_id,
+                &format!("the machine of that terminal cannot check the socket: {spawn_error}"),
+            );
+            return;
+        }
+        held.running_probe = Some(probe_answer_slot);
+        held.deadline = Instant::now() + FORWARD_START_ANSWER_TIMEOUT;
+        self.held_by_request_id
+            .insert(forward_start_request_id, held);
+    }
+
+    /// Go on with each forward whose probe ended: refuse it for an agent,
+    /// start it for a socket that is no agent, and for a socket that is not
+    /// proven either way ask the second question, or start it when the person
+    /// answered that question.
+    pub(super) fn take_ssh_agent_probe_answers(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        home: &Home,
+    ) {
+        let ended_probes: Vec<(HeldForwardStart, SshAgentProbeAnswer)> = self
+            .held_by_request_id
+            .extract_if(.., |_, held| {
+                held.running_probe
+                    .as_ref()
+                    .is_some_and(|probe_answer_slot| probe_answer_slot.get().is_some())
+            })
+            .filter_map(|(_, held)| {
+                let probe_answer = *held.running_probe.as_ref()?.get()?;
+                Some((held, probe_answer))
+            })
+            .collect();
+        for (mut held, probe_answer) in ended_probes {
+            if probe_answer == SshAgentProbeAnswer::Agent {
+                refuse_forward_start(
+                    uplink,
+                    held.requested_forward.forward_start_request_id,
+                    &format_ssh_agent_refusal(&held.server_reference),
+                );
+                continue;
+            }
+            if probe_answer == SshAgentProbeAnswer::Unknown && !held.is_agent_unknown_told {
+                held.is_agent_unknown_told = true;
+                held.running_probe = None;
+                self.post_question(uplink, client, held);
+                continue;
+            }
+            start_forward(uplink, home, held.requested_forward);
+        }
     }
 
     /// Apply the answers `client` queued since the last call, oldest first.
     /// An allowed forward is checked against the ssh agent again before it
-    /// starts.
+    /// starts, and the socket or pipe it connects to is probed first.
     pub(super) fn apply_forward_start_answers(
         &mut self,
         uplink: &mut Uplink,
@@ -223,7 +371,7 @@ impl ForwardStartRequests {
     ) {
         for (forward_start_request_id, forward_start_answer) in client.take_forward_start_answers()
         {
-            let Some(waiting) = self.waiting_by_request_id.remove(&forward_start_request_id) else {
+            let Some(held) = self.held_by_request_id.remove(&forward_start_request_id) else {
                 continue;
             };
             if forward_start_answer == ForwardStartAnswer::Deny {
@@ -235,41 +383,44 @@ impl ForwardStartRequests {
                 continue;
             }
             if let Some(message) =
-                find_forward_refusal(&waiting.requested_forward, &waiting.server_reference)
+                find_forward_refusal(&held.requested_forward, &held.server_reference)
             {
                 refuse_forward_start(uplink, forward_start_request_id, &message);
                 continue;
             }
             if let (ForwardStartAnswer::AlwaysAllowTarget, Some(forward_target)) =
-                (forward_start_answer, &waiting.rememberable_target)
+                (forward_start_answer, &held.rememberable_target)
             {
                 self.remote_server_list_saver.queue_save(
                     client,
-                    &waiting.server_reference,
+                    &held.server_reference,
                     RemoteServerListKey::AllowForwardTargets,
                     forward_target,
                 );
-                client.record_allowed_forward_target(&waiting.server_reference, forward_target);
+                client.record_allowed_forward_target(&held.server_reference, forward_target);
             }
-            start_forward(uplink, home, waiting.requested_forward);
+            if let Some(socket_address) = find_probed_address(&held.requested_forward) {
+                self.probe_before_start(uplink, socket_address, held);
+                continue;
+            }
+            start_forward(uplink, home, held.requested_forward);
         }
     }
 
-    /// Refuse every forward whose question waits, and remove the questions,
-    /// while `uplink` last said that the server may not act on this machine.
+    /// Refuse every forward that waits, and remove the questions, while
+    /// `uplink` last said that the server may not act on this machine.
     pub(super) fn refuse_without_permission(&mut self, uplink: &mut Uplink, client: &mut Client) {
         if uplink.sent_viewer_consent.can_server_act_on_viewer {
             return;
         }
-        for forward_start_request_id in std::mem::take(&mut self.waiting_by_request_id).into_keys()
-        {
+        for forward_start_request_id in std::mem::take(&mut self.held_by_request_id).into_keys() {
             client.remove_forward_start_request_notification(forward_start_request_id);
             refuse_forward_start(uplink, forward_start_request_id, REMOTE_ACTIONS_OFF_TEXT);
         }
     }
 
-    /// Refuse every forward whose question reached its deadline at `now`, and
-    /// remove the question.
+    /// Refuse every forward that reached its deadline at `now`, and remove its
+    /// question.
     pub(super) fn expire_forward_start_questions(
         &mut self,
         uplink: &mut Uplink,
@@ -277,8 +428,8 @@ impl ForwardStartRequests {
         now: Instant,
     ) {
         let expired_forward_starts = self
-            .waiting_by_request_id
-            .extract_if(.., |_, waiting| waiting.question_deadline <= now);
+            .held_by_request_id
+            .extract_if(.., |_, held| held.deadline <= now);
         for (forward_start_request_id, _) in expired_forward_starts {
             client.remove_forward_start_request_notification(forward_start_request_id);
             refuse_forward_start(
@@ -292,16 +443,16 @@ impl ForwardStartRequests {
         }
     }
 
-    /// Remove the question of the request `forward_start_request_id`: the pane
-    /// command that made it ended. A request that asks no question changes
-    /// nothing.
+    /// Forget the request `forward_start_request_id` and remove its question:
+    /// the pane command that made it ended. A number that does not wait
+    /// changes nothing.
     pub(super) fn withdraw_forward_start(
         &mut self,
         client: &mut Client,
         forward_start_request_id: u64,
     ) {
         if self
-            .waiting_by_request_id
+            .held_by_request_id
             .remove(&forward_start_request_id)
             .is_some()
         {
@@ -316,7 +467,7 @@ impl ForwardStartRequests {
         client: &mut Client,
         waiting_viewer_requests: &[ViewerRequest],
     ) {
-        let held_request_ids: Vec<u64> = self.waiting_by_request_id.keys().copied().collect();
+        let held_request_ids: Vec<u64> = self.held_by_request_id.keys().copied().collect();
         for forward_start_request_id in held_request_ids {
             let viewer_request = ViewerRequest::ForwardStart {
                 forward_start_request_id,
@@ -327,20 +478,20 @@ impl ForwardStartRequests {
         }
     }
 
-    /// How long from `now` until the next question reaches its deadline, or
+    /// How long from `now` until the next forward reaches its deadline, or
     /// `None` while none waits.
     pub(super) fn compute_next_wakeup(&self, now: Instant) -> Option<Duration> {
-        self.waiting_by_request_id
+        self.held_by_request_id
             .values()
-            .map(|waiting| waiting.question_deadline.saturating_duration_since(now))
+            .map(|held| held.deadline.saturating_duration_since(now))
             .min()
     }
 
-    /// Remove every question and every answer that no call took, and send
-    /// nothing: the connection the requests arrived on ended.
+    /// Forget every forward that waits and every answer that no call took,
+    /// remove the questions, and send nothing: the connection the requests
+    /// arrived on ended.
     pub(super) fn drop_forward_start_questions(&mut self, client: &mut Client) {
-        for forward_start_request_id in std::mem::take(&mut self.waiting_by_request_id).into_keys()
-        {
+        for forward_start_request_id in std::mem::take(&mut self.held_by_request_id).into_keys() {
             client.remove_forward_start_request_notification(forward_start_request_id);
         }
         client.take_forward_start_answers();
@@ -510,6 +661,63 @@ fn resolve_forward_start_rule(
 /// show.
 const UNSHOWN_NAME_TEXT: &str =
     "the forward names an address or a path with a character that a question cannot show";
+
+/// The path of the socket, or the name of the pipe, that `requested_forward`
+/// connects to on this machine, or `None` for every other forward.
+fn find_probed_address(requested_forward: &RequestedForward) -> Option<String> {
+    if requested_forward.direction != ForwardDirection::RouterListen {
+        return None;
+    }
+    match &requested_forward.connect_end {
+        ForwardConnectEnd::Tcp { .. } => None,
+        ForwardConnectEnd::UnixSocket { socket_path_names } => {
+            Some(format_socket_path(socket_path_names))
+        }
+        ForwardConnectEnd::NamedPipe { pipe_name } => Some(pipe_name.clone()),
+    }
+}
+
+/// Ask the socket or pipe at `socket_address` for its list of keys, as
+/// [draft-miller-ssh-agent](https://datatracker.ietf.org/doc/html/draft-miller-ssh-agent)
+/// states. It gets the 5 bytes of `SSH_AGENTC_REQUEST_IDENTITIES`, this reads 5
+/// bytes of its answer, and the connection closes. Takes at most
+/// [`SSH_AGENT_PROBE_TIMEOUT`].
+///
+/// On Windows the pipe's server cannot act as this user
+/// ([`Connection::connect_within`]).
+fn probe_ssh_agent(socket_address: &str) -> SshAgentProbeAnswer {
+    let probe_deadline = Instant::now() + SSH_AGENT_PROBE_TIMEOUT;
+    let Ok(connection) = Connection::connect_within(socket_address, SSH_AGENT_PROBE_TIMEOUT) else {
+        return SshAgentProbeAnswer::Unknown;
+    };
+    let mut answer_head = [0_u8; 5];
+    // A message of 1 byte: SSH_AGENTC_REQUEST_IDENTITIES, 11.
+    match connection.exchange_bytes_before(&[0, 0, 0, 1, 11], &mut answer_head, probe_deadline) {
+        Ok(()) => {
+            let [length_0, length_1, length_2, length_3, message_type] = answer_head;
+            let message_length = u32::from_be_bytes([length_0, length_1, length_2, length_3]);
+            // SSH_AGENT_FAILURE, 5, holds its type alone.
+            // SSH_AGENT_IDENTITIES_ANSWER, 12, holds its type and a key count
+            // of 4 bytes, then the keys.
+            let is_agent_answer = (message_type == 5 && message_length == 1)
+                || (message_type == 12 && message_length >= 5);
+            if is_agent_answer {
+                SshAgentProbeAnswer::Agent
+            } else {
+                SshAgentProbeAnswer::NotAgent
+            }
+        }
+        Err(read_error)
+            if matches!(
+                read_error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            SshAgentProbeAnswer::NotAgent
+        }
+        Err(_) => SshAgentProbeAnswer::Unknown,
+    }
+}
 
 /// Why this terminal never carries `requested_forward`, or `None` when a rule
 /// or the person decides:

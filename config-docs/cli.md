@@ -2274,11 +2274,27 @@ koshi: laptop did not start the forward: the person at that terminal denied the 
 use, the message reads `laptop did not start the forward: localhost:5173 is in
 use on that machine; koshi forward -L 5174:5173 listens on another port`.
 
-A forward never connects to the ssh agent. To share the agent, run `koshi forward
-ssh-agent` as the next section describes. A socket path that the terminal cannot
-read is refused. A forward to a socket connects to the path that its symbolic
-links lead to when you run the command, and the question shows that path. A socket
-in a session folder is refused.
+A forward never connects to the ssh agent. The agent is the socket or pipe that
+`SSH_AUTH_SOCK` names, and every other one that answers as an ssh agent does,
+such as the ones of 1Password and Secretive. The terminal sends nothing to a
+socket or a pipe before you allow its forward:
+
+1. It asks you about the socket or the pipe.
+2. After `Allow once`, it asks the socket for its list of keys. It reads the
+   first 5 bytes of the answer and waits 1 second at most.
+3. If the socket answers as an ssh agent does, the forward is refused. If it
+   answers something else or closes the connection, the forward starts.
+4. If no answer arrives, a second question ends with
+   `koshi could not tell whether this is an ssh agent`. After `Allow once` on
+   that question, the terminal asks the socket again. The forward starts unless
+   the socket answers as an ssh agent does.
+
+`koshi forward` in the pane waits for both questions. An agent behind a TCP port
+is not checked. To share the agent, run `koshi forward ssh-agent` as the next
+section describes. A socket path that the terminal cannot read is refused. A
+forward to a socket connects to the path that its symbolic links lead to when you
+run the command, and the question shows that path. A socket in a session folder
+is refused.
 
 When `allow-remote-actions` turns off, the terminal ends every forward that panes
 started, and the open connections close.

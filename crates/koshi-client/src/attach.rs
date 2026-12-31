@@ -1229,6 +1229,10 @@ impl<B: Backend> Screen<B> {
             .expect("the committed snapshot is pending");
         let displayed_snapshot = displayed_render_snapshot.as_ref().unwrap_or(&snapshot);
         self.committed_regions = committed_regions.clone();
+        client.record_painted_notification_center(
+            frame_paint.chrome.notification_center.is_some(),
+            Instant::now(),
+        );
         let painted_viewer_chrome = frame_paint.chrome.clone();
         self.shown_viewer_paint = Some(frame_paint);
         self.shown_placement_display = placement_display;
@@ -1304,7 +1308,12 @@ impl<B: Backend> Screen<B> {
     /// replaced when the paint fails. A viewer whose viewport no longer matches the
     /// committed region solve draws nothing until the next session frame.
     ///
-    /// Each refresh first advances the toast's clock and the notification
+    /// Each refresh first closes a center that opened for a question once none
+    /// waits ([`Client::close_notification_center_without_questions`]). Each
+    /// frame written to the terminal records whether it draws the center
+    /// ([`Client::record_painted_notification_center`]).
+    ///
+    /// Each refresh then advances the toast's clock and the notification
     /// center's slide ([`Client::advance_notification_clocks`]), with
     /// [`Self::is_pane_content_drawn`] saying which panes this viewer draws.
     /// When that advance makes an attention bell due, the refresh writes
@@ -1327,6 +1336,7 @@ impl<B: Backend> Screen<B> {
     ) -> Option<MouseFrame> {
         self.image_output_state.poll();
         client.hide_expired_reconnected_tag(current_time);
+        client.close_notification_center_without_questions();
         let is_toast_paused = client.get_viewport_size() != self.committed_regions.viewport_size
             || self.last_snapshot.as_ref().is_none_or(|last_snapshot| {
                 !has_notification_toast_room(last_snapshot.build_painted_frame_layout(
@@ -1451,6 +1461,10 @@ impl<B: Backend> Screen<B> {
             return None;
         }
         self.shown_predicted_echo.clone_from(&self.predicted_echo);
+        client.record_painted_notification_center(
+            viewer_paint.chrome.notification_center.is_some(),
+            Instant::now(),
+        );
         let painted_viewer_chrome = viewer_paint.chrome.clone();
         self.shown_viewer_paint = Some(viewer_paint);
         self.shown_placement_display = placement_display;
@@ -2359,6 +2373,8 @@ enum Incoming {
         /// As [`Incoming::ViewerOpenFinished::trust_failure_detail`].
         trust_failure_detail: Option<String>,
     },
+    /// The probe of a socket or pipe that a pane's forward connects to ended.
+    SshAgentProbeEnded,
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
     Painted {
@@ -5974,6 +5990,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         programs,
                     );
                 }
+                Incoming::SshAgentProbeEnded => {
+                    forward_start_requests.take_ssh_agent_probe_answers(uplink, client, home);
+                }
                 Incoming::SessionFolder(session_folder_report) => {
                     uplink.handle_session_folder_report(client, *session_folder_report);
                 }
@@ -6405,6 +6424,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ViewerOpenFinished { .. }
         | Incoming::ClickedOpenFinished { .. }
         | Incoming::ViewerOpenNeedsProgramConsent { .. }
+        | Incoming::SshAgentProbeEnded
         | Incoming::SessionFolder(_)
         | Incoming::ViewerSocketFrame { .. }
         | Incoming::ViewerSocketLocalBytes { .. }
@@ -7916,6 +7936,8 @@ fn run_without_link<B: Backend, W: Write>(
                     pane_link_click::post_clicked_failure(client, &failure_text);
                 }
             }
+            // The forwards that waited for it went with the link.
+            Incoming::SshAgentProbeEnded => {}
             Incoming::SessionFolder(session_folder_report) => {
                 uplink.handle_session_folder_report(client, *session_folder_report);
             }
@@ -8018,6 +8040,9 @@ fn run_without_link<B: Backend, W: Write>(
                     }
                     match runtime_event {
                         RuntimeEvent::KeyInput { key_input, .. } => {
+                            if client.is_key_for_closed_center(read_stamp.read_at) {
+                                continue;
+                            }
                             if key_input.key_event_kind != KeyEventKind::Release {
                                 client.close_tooltip();
                             }
@@ -9505,6 +9530,9 @@ fn process_runtime_input_with_cell_size(
             }
         }
         RuntimeEvent::KeyInput { key_input, .. } => {
+            if client.is_key_for_closed_center(read_stamp.read_at) {
+                return ControlFlow::Continue(());
+            }
             if key_input.key_event_kind != KeyEventKind::Release {
                 client.close_tooltip();
             }

@@ -262,6 +262,7 @@ mode "notification-center" {
     bind "y" "core:accept-selected-question"
     bind "n" "core:decline-selected-question"
     bind "c" "core:clear-notifications"
+    bind "u" "core:undo-notification-clear"
     bind "<Esc>" "core:close-notification-center"
     bind "<A-n>" "core:toggle-notification-center"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"
@@ -739,8 +740,19 @@ and the center consumes every key it does not bind. No key reaches a pane.
   `Overwrite desk` or `Send the deletion`. A click on an answer gives
   that answer. Only an answer removes the card: `x` does nothing on it. `y` and
   `n` do nothing on a card that asks nothing.
-- After the answer to its last question, the center closes. The cards that ask
-  nothing stay in it.
+- A center that opened while a question waited closes when no question waits
+  in it. An answer by key or by mouse, an answer in another terminal, a
+  question that expires, a pane or a session that ends and a lost link all end
+  a question. The cards that ask nothing stay in the list. A center that you
+  opened while no question waited stays open after the answer to its last
+  question.
+- The center that opened for a question becomes a center that you opened when
+  you use it: you select a card that asks nothing, scroll, click such a card,
+  dismiss one, or press `c` or `u`.
+- A key that you press while the closed center is still on the screen reaches
+  neither the center nor the pane. Example: you press `y` twice, fast, on the
+  last question. The first `y` answers it. The second `y` does nothing until
+  the screen shows no center, and after that `y` goes to the pane.
 - After any other answer, the center selects the next card only when that card
   asks nothing, and else no card. The same holds for a question that ends with no
   answer: the sender stops a download, or another terminal saves the answer.
@@ -769,8 +781,13 @@ and the center consumes every key it does not bind. No key reaches a pane.
   and a click on the close button `✕` close the center. Every notification
   stays.
 - `c` (`core:clear-notifications`) and a click on `Clear all` remove every
-  notification but the cards that ask a question, and close the center. A
+  notification but the cards that ask a question. The center stays open. A
   notification that arrives after the clear stays in the center.
+- `u` (`core:undo-notification-clear`) puts back the notifications that the
+  last clear removed, in their places, with the ones that arrived after the
+  clear. The hint bar shows `u` only while there is a clear to undo. A second
+  clear replaces the first. After the center closes, `u` puts back nothing.
+  A clear and its undo change the list of this client only.
 - A click outside the center closes it. The same click then acts as it does
   with no center open.
 

@@ -2869,7 +2869,9 @@ fn a_restarted_session_that_never_answers_the_join_ends_as_restarting_at_the_dea
         }
         unanswered_request_count
     });
-    let restart_deadline = Instant::now() + Duration::from_millis(300);
+    // The connect and both writes of the client run inside this time, on a
+    // machine that runs other tests too.
+    let restart_deadline = Instant::now() + Duration::from_secs(3);
 
     let rejoin_result = rejoin_session(
         runtime_directory.path(),
@@ -2891,6 +2893,7 @@ fn a_restarted_session_that_never_answers_the_join_ends_as_restarting_at_the_dea
         rejoin_result.map(|joined_session| joined_session.attach_answer.client_id),
         Err(AttachmentEnding::Restarting)
     );
+    assert!(rejoin_returned_at >= restart_deadline);
     assert!(rejoin_returned_at < restart_deadline + Duration::from_secs(2));
     assert_eq!(
         stand_in_session_thread
@@ -22432,4 +22435,264 @@ fn a_slide_wakes_once_per_frame_interval_at_each_frame_rate_and_not_after_it_end
         ),
         None
     );
+}
+
+/// A viewer whose screen shows the center that opened on the question whether
+/// `desk` may act on this machine.
+fn build_viewer_with_question_center() -> TestViewerWithoutLink {
+    let mut viewer = TestViewerWithoutLink::new();
+    viewer.client.client_config.should_reduce_motion = true;
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    viewer
+}
+
+#[test]
+fn a_key_pressed_while_the_closed_center_is_drawn_reaches_no_pane() {
+    let mut viewer = build_viewer_with_question_center();
+    let client_id = viewer.client.get_client_id();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let build_press = |character| RuntimeEvent::KeyInput {
+        client_id,
+        key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+    };
+
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('y'),
+        Instant::now(),
+    );
+    let pressed_before_paint_at = Instant::now();
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('y'),
+        pressed_before_paint_at,
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('y'),
+        pressed_before_paint_at,
+    );
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('a'),
+        Instant::now(),
+    );
+
+    let keyboard_requests: Vec<IpcRequestKind> = request_receiver
+        .try_iter()
+        .map(|sent_request| sent_request.request_kind)
+        .filter(|request_kind| matches!(request_kind, IpcRequestKind::Keyboard { .. }))
+        .collect();
+    assert_eq!(
+        keyboard_requests,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
+#[test]
+fn a_center_opened_and_answered_between_two_frames_holds_back_no_key() {
+    let mut viewer = TestViewerWithoutLink::new();
+    viewer.client.client_config.should_reduce_motion = true;
+    let client_id = viewer.client.get_client_id();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+
+    for character in ['y', 'a'] {
+        process_runtime_input(
+            &mut viewer.client,
+            &mut uplink,
+            RuntimeEvent::KeyInput {
+                client_id,
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+            },
+            Instant::now(),
+        );
+    }
+
+    let keyboard_requests: Vec<IpcRequestKind> = request_receiver
+        .try_iter()
+        .map(|sent_request| sent_request.request_kind)
+        .filter(|request_kind| matches!(request_kind, IpcRequestKind::Keyboard { .. }))
+        .collect();
+    assert_eq!(
+        keyboard_requests,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
+#[test]
+fn a_center_whose_frame_failed_to_draw_holds_back_no_key() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+    let mut failing_screen = build_failing_screen();
+    failing_screen.paint_driver.backend.should_fail_draw = true;
+    assert!(failing_screen
+        .draw_snapshot(
+            &mut viewer.client,
+            build_render_snapshot_from_mouse_frame(&viewer.mouse_frame),
+        )
+        .is_none());
+    assert!(failing_screen
+        .refresh(&mut viewer.client, Some(active_tab_id))
+        .is_none());
+
+    viewer.client.remove_remote_action_request_notification();
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_lost_link_holds_back_the_key_of_the_closed_center_and_keeps_the_next_one() {
+    let mut viewer = build_viewer_with_question_center();
+    let client_id = viewer.client.get_client_id();
+    let pressed_at = Instant::now();
+    let leftover_events = vec![viewer.build_key_press_event(build_plain_chord('y'))];
+    viewer.queue_incoming_event(build_input_incoming(
+        RuntimeEvent::KeyInput {
+            client_id,
+            key_input: crate::tests::build_key_input_for_chord(build_plain_chord('a')),
+        },
+        pressed_at + Duration::from_secs(60),
+    ));
+    let (joined_answer, _session_connection) = build_joined_answer(client_id);
+    viewer.queue_incoming_event(joined_answer);
+    let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
+        build_blocked_attempt();
+
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, leftover_events, attempt_rejoin);
+
+    let Ok((_joined_session, held_inputs)) = stretch_result else {
+        panic!("the queued join ends the stretch");
+    };
+    let [HeldInput::Keyboard { key_inputs, .. }] = held_inputs.as_slice() else {
+        panic!("one run of keys is held, not {held_inputs:?}");
+    };
+    assert_eq!(
+        key_inputs,
+        &vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+            'a'
+        ))]
+    );
+}
+
+/// The text of the bottom row `screen` drew last: its hint bar.
+fn find_drawn_hint_bar_text(screen: &Screen<TestBackend>) -> String {
+    let screen_buffer = screen.paint_driver.backend.buffer();
+    let column_count = screen_buffer.area.width as usize;
+    screen_buffer
+        .content()
+        .chunks(column_count)
+        .next_back()
+        .expect("a drawn frame has at least one row")
+        .iter()
+        .map(|buffer_cell| buffer_cell.symbol())
+        .collect::<String>()
+}
+
+#[test]
+fn the_hint_bar_names_the_undo_key_only_while_a_clear_can_be_undone() {
+    let mut viewer = build_viewer_with_question_center();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer.client.post_core_notification(
+        NotificationSeverity::Info,
+        "entry 0",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+
+    viewer.client.apply_client_action(
+        ClientActionKind::ClearNotifications,
+        Some(&viewer.mouse_frame),
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    assert!(find_drawn_hint_bar_text(&viewer.screen).contains("Undo Clear"));
+
+    viewer.client.apply_client_action(
+        ClientActionKind::UndoNotificationClear,
+        Some(&viewer.mouse_frame),
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    assert!(!find_drawn_hint_bar_text(&viewer.screen).contains("Undo Clear"));
+}
+
+#[test]
+fn a_session_frame_without_the_closed_center_lets_the_next_key_through() {
+    let mut viewer = build_viewer_with_question_center();
+    viewer.client.remove_remote_action_request_notification();
+    viewer.client.close_notification_center_without_questions();
+
+    let render_snapshot = build_render_snapshot_from_mouse_frame(&viewer.mouse_frame);
+    viewer
+        .screen
+        .draw_snapshot(&mut viewer.client, render_snapshot);
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_resized_terminal_holds_back_no_key_for_a_center_it_no_longer_shows() {
+    let mut viewer = build_viewer_with_question_center();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer.client.set_viewport_size(Size {
+        column_count: 90,
+        row_count: 30,
+    });
+    viewer.client.remove_remote_action_request_notification();
+
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
 }

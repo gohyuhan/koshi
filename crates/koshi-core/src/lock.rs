@@ -87,8 +87,8 @@ pub enum LockMode {
     ///   answer the download offer the selected card asks about. Each answer
     ///   removes the card's entry; on a card that does not ask, these four
     ///   do nothing. `core:clear-notifications` removes every entry but the
-    ///   entries that ask a question from this viewer's center, and closes
-    ///   it.
+    ///   entries that ask a question from this viewer's center.
+    ///   `core:undo-notification-clear` puts back what the last clear removed.
     /// - `core:close-notification-center` and
     ///   `core:toggle-notification-center` close the center and end the mode.
     /// - A press outside the center closes it and ends the mode.

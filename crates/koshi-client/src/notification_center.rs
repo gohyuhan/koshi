@@ -40,8 +40,8 @@ use crate::mouse::{
 use crate::notification_history::{format_waiting_questions_text, NotificationTakeError};
 use crate::notification_toast::ToastTiming;
 use crate::{
-    Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, ViewerOpenAnswer,
-    ViewerSocketAnswer,
+    Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, PaintedNotificationCenter,
+    ViewerOpenAnswer, ViewerSocketAnswer,
 };
 
 impl Client {
@@ -237,6 +237,16 @@ impl Client {
         }
         self.notification_history
             .open_notification_center(self.client_config.should_reduce_motion);
+        // The keys go to this center now.
+        self.painted_notification_center = match self.painted_notification_center {
+            PaintedNotificationCenter::DrawnAfterItsQuestionsEnded => {
+                PaintedNotificationCenter::Drawn
+            }
+            PaintedNotificationCenter::GoneSince(_) => PaintedNotificationCenter::Absent,
+            painted @ (PaintedNotificationCenter::Absent | PaintedNotificationCenter::Drawn) => {
+                painted
+            }
+        };
         self.pending_key_sequence = None;
         self.reveal_selected_notification(Some(mouse_frame));
     }
@@ -252,15 +262,95 @@ impl Client {
         }
     }
 
-    /// Remove every entry from the open center and close it
-    /// ([`NotificationHistory::clear_merged_entries`](crate::notification_history::NotificationHistory::clear_merged_entries),
-    /// [`close_notification_center`](Self::close_notification_center)). An
-    /// entry that asks a question stays until the question is answered or
+    /// Remove every entry from the open center, which stays open
+    /// ([`NotificationHistory::clear_merged_entries`](crate::notification_history::NotificationHistory::clear_merged_entries)).
+    /// An entry that asks a question stays until the question is answered or
     /// withdrawn. Does nothing while the center is closed or slides out.
     pub(crate) fn clear_notifications(&mut self) {
         if self.notification_history.is_notification_center_open() {
+            self.notification_history
+                .make_notification_center_persons_own();
             self.notification_history.clear_merged_entries();
+        }
+    }
+
+    /// Put back what the last clear of the open center took
+    /// ([`NotificationHistory::restore_cleared_entries`](crate::notification_history::NotificationHistory::restore_cleared_entries)).
+    /// Does nothing while the center is closed or slides out.
+    pub(crate) fn undo_notification_clear(&mut self) {
+        if self.notification_history.is_notification_center_open() {
+            self.notification_history.restore_cleared_entries();
+        }
+    }
+
+    /// Close a center that opened for a question once no entry asks one
+    /// ([`NotificationHistory::is_notification_center_open_for_question`](crate::notification_history::NotificationHistory::is_notification_center_open_for_question)),
+    /// and hold back the keys pressed while the screen still draws it
+    /// ([`is_key_for_closed_center`](Self::is_key_for_closed_center)).
+    pub(crate) fn close_notification_center_without_questions(&mut self) {
+        if self
+            .notification_history
+            .is_notification_center_open_for_question()
+            && !self.notification_history.has_question_entry()
+        {
+            self.close_notification_center_of_ended_question();
+        }
+    }
+
+    /// Close a center that opened for a question, and hold back the keys
+    /// pressed while the terminal still shows it. A center that no written
+    /// frame drew holds back no key. Every other center stays.
+    pub(crate) fn close_notification_center_of_ended_question(&mut self) {
+        if self
+            .notification_history
+            .is_notification_center_open_for_question()
+        {
             self.close_notification_center();
+            if self.painted_notification_center == PaintedNotificationCenter::Drawn {
+                self.painted_notification_center =
+                    PaintedNotificationCenter::DrawnAfterItsQuestionsEnded;
+            }
+        }
+    }
+
+    /// Record that the terminal shows the center since `painted_at`, or with
+    /// `is_center_drawn` `false` that it shows none. Every frame written to the
+    /// terminal calls this, and so does a resize.
+    pub(crate) fn record_painted_notification_center(
+        &mut self,
+        is_center_drawn: bool,
+        painted_at: Instant,
+    ) {
+        use PaintedNotificationCenter::{Absent, Drawn, DrawnAfterItsQuestionsEnded, GoneSince};
+        self.painted_notification_center = match (self.painted_notification_center, is_center_drawn)
+        {
+            (DrawnAfterItsQuestionsEnded, true) => DrawnAfterItsQuestionsEnded,
+            (Absent | Drawn | GoneSince(_), true) => Drawn,
+            (DrawnAfterItsQuestionsEnded, false) => GoneSince(painted_at),
+            (GoneSince(gone_at), false) => GoneSince(gone_at),
+            (Absent | Drawn, false) => Absent,
+        };
+    }
+
+    /// Whether a key read at `read_at` was pressed while the terminal still
+    /// showed a center that closed when its last question ended. Such a key
+    /// goes to no one: not to the center, which is closed, and not to the
+    /// pane. A center whose questions ended closes first.
+    ///
+    /// Example: the terminal stops showing the center at `t`. A `c` read at
+    /// `t - 1 ms` goes to no one, and a `c` read at `t + 1 ms` goes to the pane.
+    pub(crate) fn is_key_for_closed_center(&mut self, read_at: Instant) -> bool {
+        self.close_notification_center_without_questions();
+        match self.painted_notification_center {
+            PaintedNotificationCenter::Absent | PaintedNotificationCenter::Drawn => false,
+            PaintedNotificationCenter::DrawnAfterItsQuestionsEnded => true,
+            PaintedNotificationCenter::GoneSince(gone_at) => {
+                if read_at <= gone_at {
+                    return true;
+                }
+                self.painted_notification_center = PaintedNotificationCenter::Absent;
+                false
+            }
         }
     }
 
@@ -282,6 +372,8 @@ impl Client {
         {
             return;
         }
+        self.notification_history
+            .make_notification_center_persons_own();
         self.notification_history
             .dismiss_merged_entry(selected_notification_id);
         self.reveal_selected_notification(mouse_frame);
@@ -735,15 +827,13 @@ impl Client {
         self.remove_answered_question(notification_id);
     }
 
-    /// Remove the entry `notification_id`, whose question was answered. An open
-    /// center closes when no other entry asks a question
-    /// ([`close_notification_center`](Self::close_notification_center)).
+    /// Remove the entry `notification_id`, whose question was answered. A
+    /// center that opened for a question closes when no other entry asks one
+    /// ([`close_notification_center_without_questions`](Self::close_notification_center_without_questions)).
     fn remove_answered_question(&mut self, notification_id: NotificationId) {
         self.notification_history
             .dismiss_merged_entry(notification_id);
-        if !self.notification_history.has_question_entry() {
-            self.close_notification_center();
-        }
+        self.close_notification_center_without_questions();
     }
 
     /// Record `can_server_act_on_viewer` as the answer to the question whether
@@ -894,6 +984,14 @@ impl Client {
             .notification_history
             .select_adjacent_entry(is_selecting_newer)
         {
+            if self
+                .notification_history
+                .find_entry_question_kind(selected_notification_id)
+                .is_none()
+            {
+                self.notification_history
+                    .make_notification_center_persons_own();
+            }
             self.reveal_notification_card(selected_notification_id, mouse_frame);
         }
     }
@@ -978,6 +1076,8 @@ impl Client {
                 drawn_scroll_row_offset.saturating_add(row_count),
             )
         };
+        self.notification_history
+            .make_notification_center_persons_own();
         self.notification_history
             .set_notification_center_scroll_row_offset(scroll_row_offset);
     }
@@ -1095,6 +1195,14 @@ impl Client {
                 if let Some(toast_notification_id) = toast_notification_id {
                     self.notification_history
                         .select_entry(toast_notification_id);
+                    if self
+                        .notification_history
+                        .find_entry_question_kind(toast_notification_id)
+                        .is_none()
+                    {
+                        self.notification_history
+                            .make_notification_center_persons_own();
+                    }
                     self.reveal_notification_card(toast_notification_id, Some(mouse_frame));
                 }
                 return Some(Vec::new());
@@ -1259,6 +1367,8 @@ impl Client {
         match card_hit.pressed_button {
             Some(CardButton::Dismiss) => {
                 self.notification_history
+                    .make_notification_center_persons_own();
+                self.notification_history
                     .dismiss_merged_entry(card_hit.notification_id);
             }
             Some(CardButton::QuestionAnswer(question_answer)) => {
@@ -1275,6 +1385,8 @@ impl Client {
                 return vec![build_focus_pane_action(focus_pane_id)];
             }
             None => {
+                self.notification_history
+                    .make_notification_center_persons_own();
                 self.notification_history
                     .select_entry(card_hit.notification_id);
             }

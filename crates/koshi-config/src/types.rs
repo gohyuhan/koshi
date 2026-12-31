@@ -1233,6 +1233,10 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             build_bound_action("clear-notifications"),
         ),
         (
+            parse_default_key_sequence("u"),
+            build_bound_action("undo-notification-clear"),
+        ),
+        (
             parse_default_key_sequence("<Esc>"),
             build_bound_action("close-notification-center"),
         ),

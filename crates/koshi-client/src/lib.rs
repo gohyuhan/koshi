@@ -297,6 +297,22 @@ pub(crate) struct ViewerRestorePoint {
     pointer_hover: PointerHover,
 }
 
+/// What the terminal shows of the notification center, as the last frame
+/// written to it draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaintedNotificationCenter {
+    /// It shows no center, and no key is held back.
+    Absent,
+    /// It shows the center.
+    Drawn,
+    /// It shows a center that closed when its last question ended. Every key
+    /// is held back.
+    DrawnAfterItsQuestionsEnded,
+    /// It stopped showing such a center at this instant. A key read at or
+    /// before it is held back.
+    GoneSince(Instant),
+}
+
 /// What a viewer's pointer is over at its pointer cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct PointerHover {
@@ -502,6 +518,9 @@ pub struct Client {
     /// The multi-chord binding being typed, if any. Held chords belong to
     /// koshi and never reach a pane.
     pending_key_sequence: Option<PendingKeySequence>,
+    /// What the terminal shows of the notification center, which decides the
+    /// keys held back ([`Client::is_key_for_closed_center`]).
+    painted_notification_center: PaintedNotificationCenter,
     /// The read times of this terminal's input events, shared with its input
     /// thread: no input timer is judged at the clock while an event the thread
     /// read is still on its way.
@@ -680,6 +699,7 @@ impl Client {
             is_mouse_selection_enabled: false,
             painted_input_view: None,
             pending_key_sequence: None,
+            painted_notification_center: PaintedNotificationCenter::Absent,
             input_read_clock: Arc::default(),
             last_mouse_press: None,
             mouse_capture: None,
@@ -982,9 +1002,12 @@ impl Client {
     /// ([`close_notification_center`](Self::close_notification_center)): the
     /// local input modes that end with the link to the session. Pane
     /// placement mode, the move chooser, floating pane move mode, and the
-    /// keybinding hint popup stay on.
+    /// keybinding hint popup stay on. A center that opened for a question
+    /// holds back the keys pressed while the screen still draws it
+    /// ([`is_key_for_closed_center`](Self::is_key_for_closed_center)).
     pub(crate) fn close_link_bound_input_modes(&mut self) {
         self.close_floating_pane_tray();
+        self.close_notification_center_of_ended_question();
         self.close_notification_center();
     }
 
@@ -1000,6 +1023,10 @@ impl Client {
     /// `12x30` closes it. Any other size that changes the popup's text width
     /// builds the open popup's rows again for that width.
     pub fn set_viewport_size(&mut self, viewport_size: Size) {
+        // A resized terminal no longer shows the frame drawn before.
+        if self.viewport_size != viewport_size {
+            self.record_painted_notification_center(false, Instant::now());
+        }
         self.viewport_size = viewport_size;
         self.fit_keybinding_hint_popup_to_viewport();
     }

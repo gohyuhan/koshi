@@ -983,6 +983,12 @@ fn core_action_seed_order_kind_scope_and_targets_are_stable() {
             vec![ClientTarget],
         ),
         (
+            "core:undo-notification-clear".to_string(),
+            ClientActionKind::UndoNotificationClear,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
             "core:select-newer-notification".to_string(),
             ClientActionKind::SelectNewerNotification,
             Client,
@@ -1487,6 +1493,7 @@ fn core_action_seed_name_snapshot_is_stable() {
         "core:toggle-pane-fullscreen",
         "core:toggle-pane-pinned",
         "core:toggle-pane-placement-stack",
+        "core:undo-notification-clear",
         "core:undock-pane",
         "core:unlock",
         "core:unpin-pane",

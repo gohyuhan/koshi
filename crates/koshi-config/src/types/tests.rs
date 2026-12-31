@@ -1248,6 +1248,12 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         ),
         build_expected_client_binding(
             "notification-center",
+            "u",
+            "undo-notification-clear",
+            ClientActionKind::UndoNotificationClear,
+        ),
+        build_expected_client_binding(
+            "notification-center",
             "<Esc>",
             "close-notification-center",
             ClientActionKind::CloseNotificationCenter,

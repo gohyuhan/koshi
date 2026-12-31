@@ -165,7 +165,7 @@ pub enum HitRegion {
     /// center; clicking it closes the center.
     NotificationCenterClose,
     /// The label `Clear all` on the last content row of the viewer's
-    /// notification center; clicking it clears the center and closes it.
+    /// notification center; clicking it clears the center.
     NotificationCenterClearAll,
     /// A cell of the body of the viewer's notification center, where its
     /// cards sit ([`find_notification_card_at`](crate::notification::find_notification_card_at)

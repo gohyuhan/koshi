@@ -309,14 +309,14 @@ fn the_close_action_closes_the_center_and_keeps_every_entry() {
 }
 
 #[test]
-fn the_clear_action_removes_every_entry_and_closes_the_center() {
+fn the_clear_action_removes_every_entry_and_keeps_the_center_open() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
 
     client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
 
-    assert_eq!(get_center(&client), None);
+    assert!(client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
     assert_eq!(
         client.build_notification_button(),
@@ -650,7 +650,7 @@ fn a_left_press_on_the_close_button_closes_the_center_and_a_right_press_does_not
 }
 
 #[test]
-fn a_left_press_on_clear_all_clears_and_closes_the_center() {
+fn a_left_press_on_clear_all_clears_and_keeps_the_center_open() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
@@ -659,7 +659,7 @@ fn a_left_press_on_clear_all_clears_and_closes_the_center() {
         .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
 
     assert_eq!(clear_answer, Some(Vec::new()));
-    assert_eq!(get_center(&client), None);
+    assert!(client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
 }
 
@@ -2721,6 +2721,238 @@ fn dismissing_and_clearing_keep_a_question_of_every_kind() {
             QueuedTestAnswers::default()
         );
     }
+}
+
+/// A client whose center opened on the question whether `desk` may act on this
+/// machine, with the plain card `entry 0` below it.
+fn build_question_center_client() -> (Client, MouseFrame) {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    post_test_remote_action_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    (client, mouse_frame)
+}
+
+#[test]
+fn a_question_that_ends_with_no_answer_closes_the_center_that_opened_for_it() {
+    for TestQuestion {
+        post_question,
+        withdraw_question,
+        ..
+    } in list_test_questions()
+    {
+        let (mut client, mouse_frame) = build_center_client();
+        post_question(&mut client);
+        open_center(&mut client, &mouse_frame);
+        client.close_notification_center_without_questions();
+        assert!(client.notification_history.is_notification_center_open());
+
+        withdraw_question(&mut client);
+        client.close_notification_center_without_questions();
+
+        assert!(!client.notification_history.is_notification_center_open());
+    }
+}
+
+#[test]
+fn a_press_on_the_last_answer_of_a_card_closes_the_center_that_opened_for_it() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_test_open_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+
+    client.handle_notification_center_mouse(
+        build_left_mouse_press(Point { column: 66, row: 4 }),
+        &painted_mouse_frame,
+    );
+
+    assert_eq!(
+        client.take_viewer_open_answers(),
+        vec![(7, ViewerOpenAnswer::AlwaysOpen)]
+    );
+    assert!(!client.notification_history.is_notification_center_open());
+}
+
+#[test]
+fn a_center_opened_with_no_question_stays_after_its_last_question() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+    post_test_remote_action_request(&mut client);
+    select_entry_with_text(&mut client, REMOTE_ACTION_QUESTION_TEXT);
+
+    client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+    client.close_notification_center_without_questions();
+
+    assert!(client.notification_history.is_notification_center_open());
+}
+
+#[test]
+fn a_center_that_the_person_uses_stays_after_its_last_question() {
+    let use_the_center: [fn(&mut Client, &MouseFrame); 3] = [
+        |client, mouse_frame| {
+            client
+                .apply_client_action(ClientActionKind::SelectOlderNotification, Some(mouse_frame));
+        },
+        |client, mouse_frame| {
+            client.scroll_notification_center(false, 1, Some(mouse_frame));
+        },
+        |client, mouse_frame| {
+            client.apply_client_action(ClientActionKind::ClearNotifications, Some(mouse_frame));
+        },
+    ];
+    for use_center in use_the_center {
+        let (mut client, mouse_frame) = build_question_center_client();
+        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+
+        use_center(&mut client, &painted_mouse_frame);
+        client.remove_remote_action_request_notification();
+        client.close_notification_center_without_questions();
+
+        assert!(client.notification_history.is_notification_center_open());
+    }
+}
+
+#[test]
+fn a_key_read_while_the_screen_draws_the_closed_center_is_held_back() {
+    let (mut client, _mouse_frame) = build_question_center_client();
+    let painted_at = Instant::now();
+    client.record_painted_notification_center(true, painted_at);
+    client.remove_remote_action_request_notification();
+
+    assert!(client.is_key_for_closed_center(painted_at));
+    client.record_painted_notification_center(true, painted_at);
+    assert!(client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 5)));
+    client.record_painted_notification_center(
+        false,
+        compute_instant_after_milliseconds(painted_at, 10),
+    );
+    assert!(client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 9)));
+    assert!(!client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 11)));
+    assert!(!client.is_key_for_closed_center(painted_at));
+}
+
+#[test]
+fn a_center_opened_again_before_the_next_frame_takes_the_keys() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.record_painted_notification_center(true, Instant::now());
+    client.remove_remote_action_request_notification();
+    client.close_notification_center_without_questions();
+
+    open_center(&mut client, &mouse_frame);
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_center_that_no_frame_drew_holds_back_no_key() {
+    let (mut client, _mouse_frame) = build_question_center_client();
+
+    client.remove_remote_action_request_notification();
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_center_that_the_person_closes_holds_back_no_key() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.record_painted_notification_center(true, Instant::now());
+
+    client.apply_client_action(
+        ClientActionKind::CloseNotificationCenter,
+        Some(&mouse_frame),
+    );
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn undo_puts_the_cleared_entries_back_before_the_ones_that_arrived_since() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 2);
+    post_test_remote_action_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        "after the clear",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(
+        list_merged_entry_texts(&client),
+        vec![
+            "entry 0",
+            "entry 1",
+            REMOTE_ACTION_QUESTION_TEXT,
+            "after the clear"
+        ]
+    );
+    assert!(!client.notification_history.has_cleared_entries());
+}
+
+#[test]
+fn undo_leaves_out_a_question_that_ended_since_the_clear() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.remove_remote_action_request_notification();
+
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
+}
+
+#[test]
+fn a_second_clear_that_removes_nothing_keeps_the_first_one_to_undo() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
+}
+
+#[test]
+fn closing_the_center_ends_the_undo() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+
+    client.apply_client_action(
+        ClientActionKind::CloseNotificationCenter,
+        Some(&mouse_frame),
+    );
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+}
+
+#[test]
+fn undo_on_one_terminal_puts_back_only_its_own_entries() {
+    let (mut first_client, mouse_frame) = build_center_client();
+    let (mut second_client, _) = build_center_client();
+    for client in [&mut first_client, &mut second_client] {
+        post_own_entries(client, 1);
+        open_center(client, &mouse_frame);
+        client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    }
+
+    first_client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&first_client), vec!["entry 0"]);
+    assert_eq!(
+        list_merged_entry_texts(&second_client),
+        Vec::<String>::new()
+    );
 }
 
 /// The text of the question whether `desk` may act on this machine.

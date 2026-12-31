@@ -95,6 +95,19 @@ pub(crate) struct NotificationCenterState {
     selected_notification_id: Option<NotificationId>,
     /// Where the center's slide stands.
     slide: NotificationCenterSlide,
+    /// Whether the center closes when no entry asks a question: it opened
+    /// while an entry asked one, and the person did nothing else with it since.
+    is_open_for_question: bool,
+}
+
+/// What the last clear of the open center took.
+#[derive(Debug, Clone)]
+struct ClearedNotifications {
+    /// Every entry the history held right before the clear, oldest first, the
+    /// entries that ask a question included.
+    center_entries: NotificationCenterEntries,
+    /// The dropped count right before the clear.
+    dropped_entry_count: u64,
 }
 
 /// Where the center's slide in or out stands.
@@ -265,6 +278,9 @@ pub(crate) struct NotificationHistory {
     /// The notification center while it is open or slides out, or `None`
     /// while it is closed.
     notification_center: Option<NotificationCenterState>,
+    /// What the open center can put back, or `None` with nothing to undo. It
+    /// goes when the center closes.
+    cleared_notifications: Option<ClearedNotifications>,
     /// The toast and the previews that wait for it.
     notification_toast: NotificationToastQueue,
     /// The rows of the shown toast's text last asked for.
@@ -292,6 +308,7 @@ impl NotificationHistory {
             unread_entry_count: 0,
             is_session_local: false,
             notification_center: None,
+            cleared_notifications: None,
             notification_toast: NotificationToastQueue::default(),
             toast_text_row_cache: ToastTextRowCache::default(),
             revision: 0,
@@ -422,6 +439,7 @@ impl NotificationHistory {
             scroll_row_offset: 0,
             selected_notification_id: self.find_opening_notification_id(),
             slide: NotificationCenterSlide::from_start(false, slide_start_hidden_per_mille),
+            is_open_for_question: self.has_question_entry(),
         });
         self.unread_entry_count = 0;
         self.notification_toast.clear_previews();
@@ -455,6 +473,7 @@ impl NotificationHistory {
         if center_state.slide.is_closing {
             return;
         }
+        self.cleared_notifications = None;
         if should_reduce_motion {
             self.notification_center = None;
         } else {
@@ -467,8 +486,27 @@ impl NotificationHistory {
     /// Remove the center at once, with no slide, whether it is open or slides
     /// out. Does nothing while it is closed.
     pub(crate) fn remove_notification_center(&mut self) {
+        self.cleared_notifications = None;
         if self.notification_center.take().is_some() {
             self.revision += 1;
+        }
+    }
+
+    /// Whether the center is open, opened while an entry asked a question, and
+    /// the person did nothing else with it since
+    /// ([`make_notification_center_persons_own`](Self::make_notification_center_persons_own)).
+    #[must_use]
+    pub(crate) fn is_notification_center_open_for_question(&self) -> bool {
+        self.notification_center.is_some_and(|center_state| {
+            !center_state.slide.is_closing && center_state.is_open_for_question
+        })
+    }
+
+    /// Keep the open center open when no entry asks a question. Does nothing
+    /// while the center is not open.
+    pub(crate) fn make_notification_center_persons_own(&mut self) {
+        if let Some(center_state) = self.find_open_center_state() {
+            center_state.is_open_for_question = false;
         }
     }
 
@@ -566,7 +604,20 @@ impl NotificationHistory {
     /// Example: after a clear, a `Resync` that carries the session's entry
     /// `pane …a1b2 killed by signal 9` again adds nothing, and the next new
     /// entry of the same queue is the only entry the center lists.
+    ///
+    /// A clear that removes an entry or a dropped count is the one that
+    /// [`restore_cleared_entries`](Self::restore_cleared_entries) undoes.
     pub(crate) fn clear_merged_entries(&mut self) {
+        if self.dropped_entry_count > 0
+            || self
+                .list_merged_entries()
+                .any(|merged_entry| !is_question_entry(merged_entry))
+        {
+            self.cleared_notifications = Some(ClearedNotifications {
+                center_entries: self.merged_entries.clone(),
+                dropped_entry_count: self.dropped_entry_count,
+            });
+        }
         self.merged_entries.retain_center_entries(|center_entry| {
             is_question_entry(center_entry.get_notification_entry())
         });
@@ -578,6 +629,89 @@ impl NotificationHistory {
         }
         self.notification_toast.clear_previews();
         self.revision += 1;
+    }
+
+    /// Whether [`restore_cleared_entries`](Self::restore_cleared_entries) has a
+    /// clear to undo.
+    #[must_use]
+    pub(crate) fn has_cleared_entries(&self) -> bool {
+        self.cleared_notifications.is_some()
+    }
+
+    /// Put back what the last clear took, each entry in the order it had, with
+    /// every entry that arrived since the clear after them, and add the dropped
+    /// count the clear removed. An entry that arrived again since the clear
+    /// keeps its newer place. A question that was answered or withdrawn stays
+    /// out. Past [`MAX_MERGED_NOTIFICATION_COUNT`] entries the oldest that ask
+    /// no question go to the dropped count. Does nothing with no clear to undo.
+    ///
+    /// Example: the center lists `a` and `b`, a clear takes both, `c` arrives,
+    /// and this gives `a`, `b`, `c`.
+    pub(crate) fn restore_cleared_entries(&mut self) {
+        let Some(cleared_notifications) = self.cleared_notifications.take() else {
+            return;
+        };
+        let mut restored_entries = NotificationCenterEntries::default();
+        for center_entry in cleared_notifications.center_entries.list_center_entries() {
+            let cleared_entry = center_entry.get_notification_entry();
+            let held_entry_index = self.find_merged_entry_index(cleared_entry.notification_id);
+            if is_question_entry(cleared_entry) {
+                if let Some(held_question) = held_entry_index.and_then(|held_entry_index| {
+                    self.merged_entries.remove_center_entry_at(held_entry_index)
+                }) {
+                    restored_entries.add_newest_center_entry(held_question);
+                }
+            } else if held_entry_index.is_none() && !self.has_session_copy(cleared_entry) {
+                restored_entries.add_newest_center_entry(center_entry.clone());
+            }
+        }
+        while let Some(held_entry) = self.merged_entries.remove_center_entry_at(0) {
+            restored_entries.add_newest_center_entry(held_entry);
+        }
+        self.merged_entries = restored_entries;
+        self.dropped_entry_count = self
+            .dropped_entry_count
+            .saturating_add(cleared_notifications.dropped_entry_count);
+        while self.merged_entries.count_center_entries() > MAX_MERGED_NOTIFICATION_COUNT {
+            self.evict_oldest_entry();
+        }
+        self.revision += 1;
+    }
+
+    /// Whether the history of a local session holds the session's copy of
+    /// `notification_entry`, an entry from koshi of the viewer's own queue.
+    fn has_session_copy(&self, notification_entry: &NotificationEntry) -> bool {
+        self.is_session_local
+            && matches!(
+                notification_entry.notification_id.owner,
+                NotificationQueueOwner::Client(_)
+            )
+            && notification_entry.source == NotificationSource::Core
+            && self.list_merged_entries().any(|merged_entry| {
+                matches!(
+                    merged_entry.notification_id.owner,
+                    NotificationQueueOwner::Session(_)
+                ) && is_core_notice(
+                    merged_entry,
+                    notification_entry.severity,
+                    &notification_entry.text,
+                )
+            })
+    }
+
+    /// Show `pane closed` on the card of every entry that `is_pane_gone` names,
+    /// the ones a clear can put back included. Returns whether a listed card
+    /// changed.
+    fn mark_subject_panes_closed(
+        &mut self,
+        is_pane_gone: impl Fn(&NotificationEntry, PaneId) -> bool,
+    ) -> bool {
+        if let Some(cleared_notifications) = &mut self.cleared_notifications {
+            cleared_notifications
+                .center_entries
+                .mark_subject_panes_closed(&is_pane_gone);
+        }
+        self.merged_entries.mark_subject_panes_closed(is_pane_gone)
     }
 
     /// What the center and the toast draw: every entry, the dropped count,
@@ -824,6 +958,15 @@ impl NotificationHistory {
                 Some((replaced_id, self.find_merged_entry_index(replaced_id)?))
             });
         let mut is_replaced_entry_selected = false;
+        if let (Some(replaced_id), Some(cleared_notifications)) =
+            (replaced_notification_id, &mut self.cleared_notifications)
+        {
+            cleared_notifications
+                .center_entries
+                .retain_center_entries(|center_entry| {
+                    center_entry.get_notification_entry().notification_id != replaced_id
+                });
+        }
         if let Some((replaced_id, replaced_entry_index)) = replaced_entry {
             is_replaced_entry_selected = self.notification_center.is_some_and(|center_state| {
                 center_state.selected_notification_id == Some(replaced_id)
@@ -975,7 +1118,7 @@ impl NotificationHistory {
         let is_pane_gone = |merged_entry: &NotificationEntry, pane_id: PaneId| {
             merged_entry.notification_id.owner == owner && !held_pane_ids.contains(&pane_id)
         };
-        if self.merged_entries.mark_subject_panes_closed(is_pane_gone) {
+        if self.mark_subject_panes_closed(is_pane_gone) {
             self.revision += 1;
         }
         self.session_queue_mark = Some(SessionQueueMark {
@@ -1081,7 +1224,7 @@ impl NotificationHistory {
     pub(crate) fn apply_pane_removal(&mut self, pane_id: PaneId) {
         self.withdraw_pane_previews(pane_id);
         let is_pane_gone = |_: &NotificationEntry, entry_pane_id: PaneId| entry_pane_id == pane_id;
-        if self.merged_entries.mark_subject_panes_closed(is_pane_gone) {
+        if self.mark_subject_panes_closed(is_pane_gone) {
             self.revision += 1;
         }
     }

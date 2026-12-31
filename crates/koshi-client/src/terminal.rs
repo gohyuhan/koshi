@@ -27,11 +27,13 @@ use crate::input::{InputReadClock, InputReadStamp};
 use crate::motion::interpolate_rect;
 use crate::{is_focused_pane_floating, Client};
 use koshi_config::conflict::{ConflictReport, ConflictSeverity};
+use koshi_core::action::ActionReference;
 use koshi_core::command::{PanePlacementAnchor, TiledPlacementTarget};
 use koshi_core::constant::limit_viewport_size;
 use koshi_core::geometry::{PixelCellSize, Point, Rect as CoreRect, Size};
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::key::KeySequence;
+use koshi_core::lock::LockMode;
 use koshi_core::notification::NotificationSeverity;
 use koshi_input::host::{Event, WindowSize};
 use koshi_input::keyboard::decode_key_event;
@@ -1848,6 +1850,27 @@ impl FrameInputs {
     }
 }
 
+/// With `has_cleared_entries`, put the hint of
+/// `core:undo-notification-clear` ahead of the other hints of its modifier
+/// group in `keymap_hints`. Else remove that hint.
+fn show_undo_hint_while_a_clear_can_be_undone(
+    keymap_hints: &mut KeymapHints,
+    has_cleared_entries: bool,
+) {
+    let undo_action_reference = ActionReference::from_core_action_name("undo-notification-clear")
+        .expect("the name of the undo action is a valid action name");
+    let hint_bindings = Arc::make_mut(&mut keymap_hints.hint_bindings);
+    if has_cleared_entries {
+        for hint_binding in hint_bindings {
+            if hint_binding.action_reference == undo_action_reference {
+                hint_binding.is_pinned = true;
+            }
+        }
+    } else {
+        hint_bindings.retain(|hint_binding| hint_binding.action_reference != undo_action_reference);
+    }
+}
+
 /// Draw `displayed_snapshot`, the frame in the pane layout shown to the user,
 /// through `paint_driver`, keeping the outer terminal's window title and
 /// cursor style in step with the focused pane.
@@ -1928,7 +1951,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     let is_window_title_changed = window_title_text != *last_window_title;
     let cursor_style = get_cursor_style(&displayed_snapshot);
     let is_cursor_style_changed = cursor_style != *last_cursor_style;
-    let keymap_hints = client.keymap_catalog.build_frame_hints(
+    let mut keymap_hints = client.keymap_catalog.build_frame_hints(
         frame_paint.lock_mode,
         frame_paint.is_mouse_selection_enabled,
         is_focused_pane_floating(
@@ -1936,6 +1959,12 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             &displayed_snapshot.client_snapshot,
         ),
     );
+    if frame_paint.lock_mode == LockMode::NotificationCenter {
+        show_undo_hint_while_a_clear_can_be_undone(
+            &mut keymap_hints,
+            client.notification_history.has_cleared_entries(),
+        );
+    }
     let terminal_size = client.get_viewport_size();
     let render_area = Rect::new(0, 0, terminal_size.column_count, terminal_size.row_count);
     let frame_geometry = build_frame_geometry_with_client_chip_groups(

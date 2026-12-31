@@ -170,6 +170,7 @@ pub(crate) fn resolve_requested_client_action_modes(
             LockMode::NotificationCenter,
         ]),
         ClientActionKind::ClearNotifications
+        | ClientActionKind::UndoNotificationClear
         | ClientActionKind::SelectNewerNotification
         | ClientActionKind::SelectOlderNotification
         | ClientActionKind::DismissSelectedNotification
@@ -688,6 +689,7 @@ impl Client {
             ClientActionKind::ToggleNotificationCenter
                 | ClientActionKind::CloseNotificationCenter
                 | ClientActionKind::ClearNotifications
+                | ClientActionKind::UndoNotificationClear
                 | ClientActionKind::SelectNewerNotification
                 | ClientActionKind::SelectOlderNotification
                 | ClientActionKind::DismissSelectedNotification
@@ -790,6 +792,10 @@ impl Client {
             }
             ClientActionKind::ClearNotifications => {
                 self.clear_notifications();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::UndoNotificationClear => {
+                self.undo_notification_clear();
                 PlacementInputAction::Consumed
             }
             ClientActionKind::SelectNewerNotification => {

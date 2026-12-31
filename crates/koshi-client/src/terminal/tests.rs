@@ -6436,3 +6436,27 @@ fn a_host_resize_of_one_client_redraws_its_images_and_writes_no_image_to_another
         kitty_expected_image_pixels
     );
 }
+
+#[test]
+fn the_undo_hint_shows_only_while_a_clear_can_be_undone_and_is_pinned_then() {
+    let client = crate::tests::build_test_client();
+    let undo_action_reference = ActionReference::from_core_action_name("undo-notification-clear")
+        .expect("a valid action name");
+
+    for (has_cleared_entries, expected_pinned_flags) in [(false, Vec::new()), (true, vec![true])] {
+        let mut keymap_hints =
+            client
+                .keymap_catalog
+                .build_frame_hints(LockMode::NotificationCenter, false, false);
+
+        show_undo_hint_while_a_clear_can_be_undone(&mut keymap_hints, has_cleared_entries);
+
+        let pinned_flags: Vec<bool> = keymap_hints
+            .hint_bindings
+            .iter()
+            .filter(|hint_binding| hint_binding.action_reference == undo_action_reference)
+            .map(|hint_binding| hint_binding.is_pinned)
+            .collect();
+        assert_eq!(pinned_flags, expected_pinned_flags);
+    }
+}

@@ -1341,6 +1341,32 @@ impl Connection {
         )
     }
 
+    /// Write `request_bytes`, then read until `answer_bytes` is full, with no
+    /// frame shape, and close the connection. Both end by `deadline`.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::TimedOut`] once `deadline` passes,
+    /// [`io::ErrorKind::UnexpectedEof`] when the peer closes before
+    /// `answer_bytes` is full, and every other failure of the write or the read.
+    pub fn exchange_bytes_before(
+        self,
+        request_bytes: &[u8],
+        answer_bytes: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let (reader_half, writer_half) = self.socket_stream.split();
+        let mut reader = LocalSocketReader::from_socket_stream(
+            reader_half,
+            #[cfg(windows)]
+            self.pipe_read_watch,
+        );
+        let mut writer = LocalSocketWriter::from_socket_stream(writer_half);
+        reader.set_deadline(Some(deadline));
+        writer.set_deadline(Some(deadline));
+        writer.write_all(request_bytes)?;
+        reader.read_exact(answer_bytes)
+    }
+
     /// Split the connection into its reading and its writing half, with no
     /// framing: each half carries the bytes as they arrive and as they are
     /// written.
