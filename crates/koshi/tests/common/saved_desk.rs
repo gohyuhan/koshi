@@ -25,9 +25,13 @@ pub const OPEN_CENTER_KEY: &str = "\x1bn";
 /// The label on the last row of the open notification center.
 pub const CLEAR_ALL_LABEL: &str = "Clear all";
 
-/// The right end of the center's top border, and the end of its screen row. A
-/// center that still slides in does not draw it.
-pub const CENTER_RIGHT_CORNER: &str = "✕ ╮\n";
+/// Whether `screen_text` shows the whole top border of the notification center.
+/// A center that still slides in shows no right corner.
+pub fn is_center_in_place(screen_text: &str) -> bool {
+    screen_text.lines().any(|screen_row| {
+        screen_row.contains("╭ Notifications") && screen_row.trim_end().ends_with("✕ ╮")
+    })
+}
 
 /// A session on a server that this home saved as `desk`. The fields drop in
 /// this order: the session, the router, the home.

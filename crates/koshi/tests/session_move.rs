@@ -27,7 +27,7 @@ use tempfile::TempDir;
 
 use common::link_relay::{start_link_relay, LinkRelay};
 use common::saved_desk::{
-    format_screen, wait_for_screen, SavedDesk, CENTER_RIGHT_CORNER, OPEN_CENTER_KEY,
+    format_screen, is_center_in_place, wait_for_screen, SavedDesk, OPEN_CENTER_KEY,
 };
 use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand};
 use common::{
@@ -198,7 +198,7 @@ fn answer_move_question(terminal_client: &mut TerminalKoshiCommand, answer_key: 
     });
     terminal_client.type_text(OPEN_CENTER_KEY);
     wait_for_screen(terminal_client, "opened the center", |screen_text| {
-        screen_text.contains(CENTER_RIGHT_CORNER)
+        is_center_in_place(screen_text)
     });
     terminal_client.type_text(answer_key);
 }

@@ -1130,8 +1130,9 @@ fn receive_changes(edited_folder: &EditedFolder) -> Receiver<SessionMachineChang
 /// Wait for one change for each of `expected_changes`, a path and what changed
 /// there, in that order. Skips the changes outside the home of the edited
 /// file's machine, a change that repeats the one before it, a removal, and a
-/// change of the attributes of the folder that holds the edited file. Desk reports the last
-/// one at any time after an entry of that folder comes or goes.
+/// change of the attributes of an entry that is not in the folder of the edited
+/// file. Desk reports the last one at any time after an entry of a folder comes
+/// or goes.
 fn assert_next_changes(
     edited_folder: &EditedFolder,
     change_receiver: &Receiver<SessionMachineChange>,
@@ -1145,13 +1146,15 @@ fn assert_next_changes(
             let change = change_receiver
                 .recv_timeout(WAIT_DURATION)
                 .expect("the folder sends the change");
-            let is_subject_attributes_change = change.change_kind
+            let is_in_subject_folder = change.path_names.starts_with(&subject_path_names)
+                && change.path_names != subject_path_names;
+            let is_attributes_change_elsewhere = change.change_kind
                 == SessionMachineChangeKind::AttributesChanged
-                && change.path_names == subject_path_names;
+                && !is_in_subject_folder;
             if change.path_names.starts_with(&home_path_names)
                 && change.path_names != home_path_names
                 && previous_change.as_ref() != Some(&change)
-                && !is_subject_attributes_change
+                && !is_attributes_change_elsewhere
                 && !matches!(change.change_kind, SessionMachineChangeKind::Removed { .. })
             {
                 break change;

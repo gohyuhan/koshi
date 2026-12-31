@@ -1095,17 +1095,17 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
             attach_test_client(&mut large_client_connection, 2, LARGE_VIEWPORT_SIZE);
             let (_, source_pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
 
-            let mut small_client_connection =
-                open_session_connection(&runtime_directory, session_id);
-            let small_client_id =
-                attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
-
-            // Read the large client past its own first frame. The next frame it
-            // reads is the one the small client's join caused.
+            // Read the large client past its own first frame, and then attach the
+            // small client. The next frame the large client reads is the one the
+            // small client's join caused.
             let (large_client_connection, _) = read_session_frames_until_tab_size(
                 large_client_connection,
                 LARGE_PANE_VIEWPORT_SIZE,
             );
+            let mut small_client_connection =
+                open_session_connection(&runtime_directory, session_id);
+            let small_client_id =
+                attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
             let (large_client_connection, joined_frame) =
                 read_next_painted_frame(large_client_connection);
             assert_eq!(
